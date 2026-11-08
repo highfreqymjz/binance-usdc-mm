@@ -65,3 +65,11 @@
 `cargo test --locked --workspace` 共 89 项通过，含本机回环 TLS/WebSocket。fmt、all-target clippy（deny warnings）、diff 检查通过。Zstd CLI 为本机 1.5.7；归档测试需要安装该程序。新增代码未添加 Rust 依赖。使用 rustc 1.98，未复验声明的 MSRV 1.94。全部新行情/私有 fixtures 是合成数据；未访问真实账户、上传 S3 或发送交易，不将这些结果解释为联网生产验收、长期稳定性或 P99 性能证据。
 
 内存口径：Recorder 限制排队序列化字节，不声称等于进程 RSS；示例 64 MiB writer/32 MiB bootstrap/4096 dedup/100000 Book 价位是明确的待测工程容量，不是已验证硬件能力。capture/replay 封口时计算整簿 hash，不在每个事件上做整簿序列化。
+
+## 2026-11-08: shared request budgets and Fable handoff
+
+Isolated branch codex/shared-request-budget based on foundation 51ba73f / PR #12. New request_budget.rs, eleven independent tests and integration contract. Covers shared IP/account/connection dimensions, fixed windows with uncertain server time, atomic reservations, retained attempted/UNKNOWN/rejected debits, additional recovery-plan headroom, rule/serial/time-domain rechecks, cooldown, counter reconciliation, restart gating and terminal-identity retirement. The finite two-request reference enumerates 4,800 combinations, including attempted/unknown first requests. Late serials cannot target reused names after safe retirement.
+
+`cargo test --locked --workspace`: 100 passed, including local TLS/WebSocket and actual Zstd tests. fmt, all-target clippy with warnings denied and diff checks passed. Rustc 1.98; MSRV1.94 not locally verified. No Rust dependency changes, venue quota constants, account connection, live send or cloud upload. Unknown response-counter overlap is retained conservatively and may bind request capacity; this is explicitly reported rather than guessed away. #14 still needs actual capability costs, timing/header evidence and atomic WAL/send integration.
+
+Published Fable-available child issues #13-#16 and own claim #17; parent #5/#8 have coordination comments. New issues are available tasks, not proof of Fable acceptance. Pending PR/main capabilities remain separate.
