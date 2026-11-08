@@ -31,3 +31,9 @@
 Added a separate absolute reward-unit truncation bound using the Poisson tail first moment, plus positive/negative high-reward analytic regression and rejection of nonfinite reward rates. Probability error, reward error and unsupported mass remain separate. The shared workspace tests passed before isolation; validation of the isolated branch is recorded below. No live-account or economic acceptance is claimed.
 
 Isolated worktree /private/tmp/binance-codex-collaboration (origin/main 6df3562 plus this PR): cargo fmt --all -- --check, cargo clippy --locked --workspace --all-targets -- -D warnings, and cargo test --locked --workspace all passed. Total 59 tests, including 20 joint-model tests and the local TLS/WebSocket test. Other contributors' uncommitted inference/artifact changes are excluded from this result.
+
+## 2026-11-08: Conditional cancellation kernel
+
+Added six independent checks: finite-bin/offset/geometric-tail normalization and sampled frequencies; impossible physical removals and own-liquidity protection; shared likelihood/sampler normalizer; missing-context rejection versus zero-event exposure; very small supported tail mass; and state-dependent CTMC against the analytic 2->1->0 cancellation chain. The CTMC test also verifies omitted mark mass is retained as unsupported intensity. These tests use synthetic states, not exchange execution or profitability data.
+
+Validation on isolated branch codex/conditional-cancellation-marks: cargo fmt --all -- --check, cargo clippy --locked --workspace --all-targets -- -D warnings and cargo test --locked --workspace all passed. Total 65 tests including 26 joint-model tests and local TLS/WebSocket. No live account was connected.

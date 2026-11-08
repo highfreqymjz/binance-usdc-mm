@@ -2,7 +2,7 @@
 //! An explicit overflow state retains all probability outside the finite support.
 use super::{
     Budget,
-    hawkes::{EventKind, Mark},
+    hawkes::{EventKind, Mark, Memory, Parameters},
     market::{Cancellation, Market, OrderKey},
 };
 use binance_protocol::Result;
@@ -34,13 +34,19 @@ pub fn build(
     events: &[RatedEvent],
     cancel: &Cancellation,
     budget: &Budget,
+    reward: impl FnMut(&Market, &FrozenEvent, &Market) -> Result<f64>,
+) -> Result<SparseGenerator> {
+    build_conditional(initial, |_| Ok(events.to_vec()), cancel, budget, reward)
+}
+pub fn build_conditional(
+    initial: &Market,
+    mut events_for_state: impl FnMut(&Market) -> Result<Vec<RatedEvent>>,
+    cancel: &Cancellation,
+    budget: &Budget,
     mut reward: impl FnMut(&Market, &FrozenEvent, &Market) -> Result<f64>,
 ) -> Result<SparseGenerator> {
     budget.validate()?;
     initial.validate()?;
-    if events.iter().any(|e| !e.rate.is_finite() || e.rate < 0.0) {
-        return Err("invalid frozen rate".into());
-    }
     let tracked: Vec<OrderKey> = initial
         .bids
         .values()
@@ -66,7 +72,11 @@ pub fn build(
         if !tracked.is_empty() && tracked.iter().all(|k| source.remaining(k) == 0) {
             continue;
         }
-        for e in events {
+        let events = events_for_state(&source)?;
+        if events.iter().any(|e| !e.rate.is_finite() || e.rate < 0.0) {
+            return Err("invalid frozen rate".into());
+        }
+        for e in &events {
             if e.rate == 0.0 {
                 continue;
             }
@@ -266,4 +276,89 @@ impl SparseGenerator {
             matrix_products: used,
         })
     }
+}
+
+/// Frozen Hawkes memory, state-dependent geometry and physical mark law. The
+/// quantity caps specify a finite numerical domain; omitted mass enters the
+/// explicit unsupported state and never receives invented queue outcomes.
+pub fn compile_model_events(
+    market: &Market,
+    p: &Parameters,
+    memory: &Memory,
+    quantity_caps: &[i64],
+    budget: &Budget,
+) -> Result<Vec<RatedEvent>> {
+    budget.validate()?;
+    if quantity_caps.len() != p.channels.len() || quantity_caps.iter().any(|n| *n < 0) {
+        return Err("invalid CTMC quantity support".into());
+    }
+    let context = market.mark_context(p)?;
+    let enabled = context.enabled(p)?;
+    let rates = memory.rates(p, &market.features()?)?;
+    let mut events = Vec::new();
+    for (i, c) in p.channels.iter().enumerate() {
+        if !enabled[i] || rates[i] == 0.0 {
+            continue;
+        }
+        let mut mass = 0.0;
+        for (lower, upper, offset) in c
+            .marks
+            .bins
+            .iter()
+            .map(|b| (b.lower, b.upper, b.offset))
+            .chain([(c.marks.tail_start, quantity_caps[i], c.marks.tail_offset)])
+        {
+            let physical = context.bounds[i]
+                .as_ref()
+                .map_or(i64::MAX, |b| b.get(&offset).copied().unwrap_or(0));
+            let hi = upper.min(quantity_caps[i]).min(physical);
+            for quantity in lower..=hi {
+                if events.len() >= budget.states {
+                    return Err("CTMC marked-event support exceeds budget".into());
+                }
+                let mark = Mark { quantity, offset };
+                let probability = context.log_probability(p, i, &mark)?.exp();
+                if probability == 0.0 {
+                    continue;
+                }
+                mass += probability;
+                events.push(RatedEvent {
+                    rate: rates[i] * probability,
+                    event: FrozenEvent::Market { kind: c.kind, mark },
+                });
+            }
+        }
+        if !mass.is_finite() || mass > 1.0 + budget.tolerance {
+            return Err("CTMC mark mass is not normalized".into());
+        }
+        if mass < 1.0 {
+            if events.len() >= budget.states {
+                return Err("CTMC marked-event support exceeds budget".into());
+            }
+            events.push(RatedEvent {
+                rate: rates[i] * (1.0 - mass),
+                event: FrozenEvent::OutsideSupport,
+            });
+        }
+    }
+    Ok(events)
+}
+
+pub fn build_from_model(
+    initial: &Market,
+    p: &Parameters,
+    memory: &Memory,
+    cancel: &Cancellation,
+    quantity_caps: &[i64],
+    budget: &Budget,
+    reward: impl FnMut(&Market, &FrozenEvent, &Market) -> Result<f64>,
+) -> Result<SparseGenerator> {
+    p.validate(budget.tolerance, budget.iterations)?;
+    build_conditional(
+        initial,
+        |state| compile_model_events(state, p, memory, quantity_caps, budget),
+        cancel,
+        budget,
+        reward,
+    )
 }

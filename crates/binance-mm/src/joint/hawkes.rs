@@ -1,6 +1,7 @@
 use super::numeric::{Random, positive_mass, sigmoid, stability_certificate};
 use binance_protocol::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Mark {
@@ -65,6 +66,86 @@ impl MarkLaw {
             .map_or(f64::NEG_INFINITY, |b| {
                 b.probability.ln() - ((b.upper - b.lower + 1) as f64).ln()
             })
+    }
+    /// Finite physical support, conditional on the current removable quantities.
+    /// The geometric tail is integrated analytically, not clipped at a sample cap.
+    pub fn bounded_mass(&self, bounds: &BTreeMap<i64, i64>) -> Result<f64> {
+        self.validate()?;
+        if bounds.values().any(|n| *n < 0) {
+            return Err("negative mark support".into());
+        }
+        let mut mass = 0.0;
+        for b in &self.bins {
+            let hi = b.upper.min(bounds.get(&b.offset).copied().unwrap_or(0));
+            if hi >= b.lower {
+                mass += b.probability * (hi - b.lower + 1) as f64 / (b.upper - b.lower + 1) as f64;
+            }
+        }
+        let max = bounds.get(&self.tail_offset).copied().unwrap_or(0);
+        if max >= self.tail_start {
+            let count = max - self.tail_start + 1;
+            mass +=
+                self.tail_probability * (-(count as f64 * (-self.tail_success).ln_1p()).exp_m1());
+        }
+        Ok(mass)
+    }
+    pub fn bounded_log_probability(&self, mark: &Mark, bounds: &BTreeMap<i64, i64>) -> Result<f64> {
+        let mass = self.bounded_mass(bounds)?;
+        if mass == 0.0
+            || mark.quantity <= 0
+            || mark.quantity > bounds.get(&mark.offset).copied().unwrap_or(0)
+        {
+            return Ok(f64::NEG_INFINITY);
+        }
+        Ok(self.log_probability(mark) - mass.ln())
+    }
+    pub fn sample_bounded(&self, bounds: &BTreeMap<i64, i64>, rng: &mut Random) -> Result<Mark> {
+        self.bounded_mass(bounds)?;
+        let mut weights = Vec::with_capacity(self.bins.len() + 1);
+        for b in &self.bins {
+            let hi = b.upper.min(bounds.get(&b.offset).copied().unwrap_or(0));
+            weights.push(if hi >= b.lower {
+                b.probability * (hi - b.lower + 1) as f64 / (b.upper - b.lower + 1) as f64
+            } else {
+                0.0
+            });
+        }
+        let max = bounds.get(&self.tail_offset).copied().unwrap_or(0);
+        let cdf = if max >= self.tail_start {
+            -((max - self.tail_start + 1) as f64 * (-self.tail_success).ln_1p()).exp_m1()
+        } else {
+            0.0
+        };
+        weights.push(self.tail_probability * cdf);
+        let i = rng.categorical(&weights)?;
+        if i < self.bins.len() {
+            let b = &self.bins[i];
+            let hi = b.upper.min(bounds[&b.offset]);
+            let q = b.lower + (rng.uniform() * (hi - b.lower + 1) as f64).floor() as i64;
+            if q > hi {
+                return Err("bounded uniform mark rounding exceeded support".into());
+            }
+            Ok(Mark {
+                quantity: q,
+                offset: b.offset,
+            })
+        } else {
+            let n = (-rng.uniform() * cdf).ln_1p() / (-self.tail_success).ln_1p();
+            if !n.is_finite() || n >= i64::MAX as f64 {
+                return Err("bounded tail overflow".into());
+            }
+            let q = self
+                .tail_start
+                .checked_add(n.floor() as i64)
+                .ok_or("bounded tail overflow")?;
+            if q > max {
+                return Err("bounded geometric mark rounding exceeded support".into());
+            }
+            Ok(Mark {
+                quantity: q,
+                offset: self.tail_offset,
+            })
+        }
     }
     pub fn sample(&self, rng: &mut Random) -> Result<Mark> {
         let mut weights: Vec<f64> = self.bins.iter().map(|b| b.probability).collect();
@@ -249,12 +330,31 @@ impl Memory {
         Ok(out)
     }
     pub fn integrated_rate(&self, p: &Parameters, features: &[f64], end: f64) -> Result<f64> {
-        if !end.is_finite() || end < self.time {
+        self.integrated_rate_enabled(p, features, end, &vec![true; p.channels.len()])
+    }
+    pub fn integrated_rate_enabled(
+        &self,
+        p: &Parameters,
+        features: &[f64],
+        end: f64,
+        enabled: &[bool],
+    ) -> Result<f64> {
+        if !end.is_finite() || end < self.time || enabled.len() != p.channels.len() {
             return Err("invalid exposure interval".into());
         }
         let dt = end - self.time;
-        let mut v = p.baseline(features)?.iter().sum::<f64>() * dt;
-        for row in &p.excitation {
+        let mut v = p
+            .baseline(features)?
+            .iter()
+            .zip(enabled)
+            .filter(|(_, on)| **on)
+            .map(|(v, _)| *v)
+            .sum::<f64>()
+            * dt;
+        for (row, on) in p.excitation.iter().zip(enabled) {
+            if !on {
+                continue;
+            }
             for (j, a) in row.iter().enumerate() {
                 for (k, x) in a.iter().enumerate() {
                     v += x * self.h[j][k] * (-(-p.beta[k] * dt).exp_m1()) / p.beta[k];
@@ -288,6 +388,8 @@ pub struct ExactEvent {
     pub channel: usize,
     pub mark: Mark,
     pub features_after: Vec<f64>,
+    #[serde(default)]
+    pub mark_context_after: Option<MarkContext>,
 }
 /// Only for actually observed latent events or data-augmentation paths. Public
 /// aggTrade/depth rows must instead go through the marginal observation bridge.
@@ -298,6 +400,23 @@ pub fn exact_nll(
     end: f64,
     events: &[ExactEvent],
 ) -> Result<f64> {
+    exact_nll_with_context(p, initial_features, origin, end, events, None)
+}
+
+/// Initial support covers the no-event exposure; each event supplies the next
+/// interval support. Missing cancellation context is an error, not an approximation.
+pub fn exact_nll_with_context(
+    p: &Parameters,
+    initial_features: &[f64],
+    origin: f64,
+    end: f64,
+    events: &[ExactEvent],
+    initial_context: Option<&MarkContext>,
+) -> Result<f64> {
+    p.validate(0.0, 10000)?;
+    let mut context = initial_context.cloned().unwrap_or_else(|| MarkContext {
+        bounds: vec![None; p.channels.len()],
+    });
     let mut memory = Memory::empty(p, origin)?;
     let mut features = initial_features.to_vec();
     let mut nll = 0.0;
@@ -305,20 +424,63 @@ pub fn exact_nll(
         if event.time > end {
             return Err("training event after cutoff".into());
         }
-        nll += memory.integrated_rate(p, &features, event.time)?;
+        let enabled = context.enabled(p)?;
+        nll += memory.integrated_rate_enabled(p, &features, event.time, &enabled)?;
         memory.advance(p, event.time)?;
         let rate = *memory
             .rates(p, &features)?
             .get(event.channel)
             .ok_or("unknown training channel")?;
-        let lp = p.channels[event.channel].marks.log_probability(&event.mark);
+        let lp = context.log_probability(p, event.channel, &event.mark)?;
         if rate <= 0.0 || !lp.is_finite() {
             return Err("unsupported event in likelihood".into());
         }
         nll -= rate.ln() + lp;
         memory.excite(p, event.channel, &event.mark)?;
         features = event.features_after.clone();
+        context = event
+            .mark_context_after
+            .clone()
+            .unwrap_or_else(|| MarkContext {
+                bounds: vec![None; p.channels.len()],
+            });
     }
-    nll += memory.integrated_rate(p, &features, end)?;
+    nll += memory.integrated_rate_enabled(p, &features, end, &context.enabled(p)?)?;
     Ok(nll)
+}
+
+/// Per-channel support is the physical external quantity by signed tick offset.
+/// None denotes the original unbounded law and is forbidden for cancellation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkContext {
+    pub bounds: Vec<Option<BTreeMap<i64, i64>>>,
+}
+impl MarkContext {
+    pub fn enabled(&self, p: &Parameters) -> Result<Vec<bool>> {
+        if self.bounds.len() != p.channels.len() {
+            return Err("mark context dimensions".into());
+        }
+        self.bounds
+            .iter()
+            .zip(&p.channels)
+            .map(|(bound, c)| match (bound, c.kind) {
+                (Some(b), EventKind::RemoveBid | EventKind::RemoveAsk) => {
+                    Ok(c.marks.bounded_mass(b)? > 0.0)
+                }
+                (None, EventKind::RemoveBid | EventKind::RemoveAsk) => {
+                    Err("cancellation requires physical mark context".into())
+                }
+                (None, _) => Ok(true),
+                (Some(_), _) => Err("unexpected bounded non-cancellation channel".into()),
+            })
+            .collect()
+    }
+    pub fn log_probability(&self, p: &Parameters, channel: usize, mark: &Mark) -> Result<f64> {
+        self.enabled(p)?;
+        let c = p.channels.get(channel).ok_or("unknown mark channel")?;
+        match &self.bounds[channel] {
+            Some(b) => c.marks.bounded_log_probability(mark, b),
+            None => Ok(c.marks.log_probability(mark)),
+        }
+    }
 }
