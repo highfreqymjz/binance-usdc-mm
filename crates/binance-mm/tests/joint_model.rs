@@ -43,6 +43,7 @@ fn parameters(kind: EventKind, rate: f64) -> Parameters {
         beta: vec![2.0],
         excitation: vec![vec![vec![0.2]]],
         channels: vec![Channel {
+            price_step: 1.0,
             kind,
             cap: 2.0 * rate,
             weights: vec![0.0; 8],
@@ -137,6 +138,7 @@ fn simulation() -> Simulation {
         latency_features: vec![vec![]],
         funding: vec![],
         average_reward_rate: None,
+        support: None,
     }
 }
 #[test]
@@ -354,6 +356,8 @@ fn no_future_observations_and_impossible_evidence_are_atomic() {
     let model = model(1e-12);
     let mut belief = Belief::new(&model, market(), &budget()).unwrap();
     let mut o = Observation {
+        reference: None,
+        mark_price: None,
         local_sequence: 1,
         received_at: 0.1,
         source_lower: 0.0,
@@ -453,7 +457,10 @@ fn artifact_hash_and_atomic_acceptance() {
         symbol: "SYNTHETIC".into(),
         version: 1,
         observation_semantics: "joint aggregate bridge".into(),
-        features: (0..8).map(|i| format!("f{i}")).collect(),
+        features: binance_mm::joint::market::FEATURE_NAMES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
         model,
         support: Support {
             minimum_spread_ticks: 1,
@@ -643,6 +650,7 @@ fn sparse_joint_ctmc_matches_erlang_fill_and_reports_support_mass() {
         &[RatedEvent {
             rate: 2.0,
             event: FrozenEvent::Market {
+                price_step: 1.0,
                 kind: EventKind::ConsumeBid,
                 mark: Mark {
                     quantity: 1,
@@ -676,6 +684,7 @@ fn sparse_joint_ctmc_matches_erlang_fill_and_reports_support_mass() {
         &[RatedEvent {
             rate: 2.0,
             event: FrozenEvent::Market {
+                price_step: 1.0,
                 kind: EventKind::ConsumeBid,
                 mark: Mark {
                     quantity: 1,
@@ -754,6 +763,7 @@ fn mpc_compiles_legal_lots_and_holds_incumbent_on_independent_zero_edge() {
         dependencies: dependencies.clone(),
         expires_at: 1.0,
         domain: Domain {
+            reduction: None,
             rules,
             command_id_start: 1,
             slots: vec![Slot {
@@ -1038,6 +1048,7 @@ fn missing_cancellation_context_and_empty_exposure_have_distinct_semantics() {
     let p = parameters(EventKind::RemoveBid, 20.0);
     let features = vec![0.0; 8];
     let empty = MarkContext {
+        allowed_offsets: vec![],
         bounds: vec![Some(BTreeMap::new())],
     };
     assert_eq!(
@@ -1046,6 +1057,7 @@ fn missing_cancellation_context_and_empty_exposure_have_distinct_semantics() {
     );
     assert!(exact_nll_with_context(&p, &features, 0.0, 5.0, &[], None).is_err());
     let bad = MarkContext {
+        allowed_offsets: vec![],
         bounds: vec![Some(BTreeMap::from([(0, -1)]))],
     };
     assert!(bad.enabled(&p).is_err());

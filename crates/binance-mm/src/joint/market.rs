@@ -9,6 +9,18 @@ use binance_protocol::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Ordered production feature contract; artifact labels must match these values.
+pub const FEATURE_NAMES: [&str; 8] = [
+    "intercept",
+    "log_spread_ticks",
+    "log_best_bid_lots",
+    "log_best_ask_lots",
+    "top_imbalance",
+    "log_bid_covered_lots",
+    "log_ask_covered_lots",
+    "reference_basis",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OrderKey {
     pub id: u64,
@@ -76,35 +88,83 @@ pub struct Cancellation {
 impl Market {
     pub fn mark_context(&self, p: &Parameters) -> Result<MarkContext> {
         let (bid, ask) = self.best()?;
-        let mut bounds = Vec::with_capacity(p.channels.len());
+        let mut bounds = Vec::new();
+        let mut allowed_offsets = Vec::new();
         for c in &p.channels {
-            let side = match c.kind {
-                EventKind::RemoveBid => 1,
-                EventKind::RemoveAsk => -1,
-                _ => {
-                    bounds.push(None);
-                    continue;
-                }
-            };
-            let anchor = if side == 1 { bid } else { ask };
-            let mut quantities = BTreeMap::new();
-            for offset in c
+            super::compute::checkpoint()?;
+            let offsets: BTreeSet<i64> = c
                 .marks
                 .bins
                 .iter()
                 .map(|b| b.offset)
                 .chain([c.marks.tail_offset])
-            {
-                let price = anchor
-                    .checked_add(offset)
-                    .ok_or("mark support price overflow")?;
-                self.depth(side, price)?;
-                let book = if side == 1 { &self.bids } else { &self.asks };
-                quantities.insert(offset, book.get(&price).map_or(Ok(0), Level::external)?);
+                .collect();
+            match c.kind {
+                EventKind::AddBid | EventKind::AddAsk => {
+                    let side = if c.kind == EventKind::AddBid { 1 } else { -1 };
+                    let anchor = if side == 1 { bid } else { ask };
+                    let allowed = offsets
+                        .into_iter()
+                        .filter(|offset| {
+                            anchor.checked_add(*offset).is_some_and(|price| {
+                                price > 0 && if side == 1 { price < ask } else { price > bid }
+                            })
+                        })
+                        .collect();
+                    bounds.push(None);
+                    allowed_offsets.push(Some(allowed));
+                }
+                EventKind::ReferenceDown | EventKind::MarkDown => {
+                    let price = if c.kind == EventKind::ReferenceDown {
+                        self.reference
+                    } else {
+                        self.mark_price
+                    };
+                    if !price.is_finite() || price <= 0.0 {
+                        return Err("invalid price support".into());
+                    }
+                    let scaled = price / c.price_step;
+                    if !scaled.is_finite() || scaled >= i64::MAX as f64 {
+                        return Err("price grid exceeds numerical quantity range".into());
+                    }
+                    let price = scaled;
+                    let maximum = if price >= i64::MAX as f64 {
+                        i64::MAX
+                    } else {
+                        (price.floor() as i64) - i64::from(price.fract() == 0.0)
+                    };
+                    bounds.push(Some(offsets.into_iter().map(|o| (o, maximum)).collect()));
+                    allowed_offsets.push(None);
+                }
+                EventKind::RemoveBid | EventKind::RemoveAsk => {
+                    let side = if c.kind == EventKind::RemoveBid {
+                        1
+                    } else {
+                        -1
+                    };
+                    let anchor = if side == 1 { bid } else { ask };
+                    let book = if side == 1 { &self.bids } else { &self.asks };
+                    let mut quantities = BTreeMap::new();
+                    for offset in offsets {
+                        let price = anchor
+                            .checked_add(offset)
+                            .ok_or("mark support price overflow")?;
+                        self.depth(side, price)?;
+                        quantities.insert(offset, book.get(&price).map_or(Ok(0), Level::external)?);
+                    }
+                    bounds.push(Some(quantities));
+                    allowed_offsets.push(None);
+                }
+                _ => {
+                    bounds.push(None);
+                    allowed_offsets.push(None);
+                }
             }
-            bounds.push(Some(quantities));
         }
-        Ok(MarkContext { bounds })
+        Ok(MarkContext {
+            bounds,
+            allowed_offsets,
+        })
     }
     pub fn validate(&self) -> Result<()> {
         if !self.time.is_finite()
@@ -119,7 +179,9 @@ impl Market {
         }
         let mut ids = BTreeSet::new();
         for (side, book) in [(1, &self.bids), (-1, &self.asks)] {
+            super::compute::checkpoint()?;
             for (p, l) in book {
+                super::compute::checkpoint()?;
                 if *p <= 0
                     || (side == 1 && *p < self.bid_floor)
                     || (side == -1 && *p > self.ask_ceiling)
@@ -129,6 +191,7 @@ impl Market {
                 }
                 l.quantity()?;
                 for s in &l.segments {
+                    super::compute::checkpoint()?;
                     if s.quantity <= 0 {
                         return Err("nonpositive queue segment".into());
                     }
@@ -139,7 +202,7 @@ impl Market {
                             }
                         }
                         Owner::Own(key) => {
-                            if !ids.insert(key.clone()) {
+                            if !ids.insert(key.id) {
                                 return Err("duplicate order generation".into());
                             }
                         }
@@ -240,6 +303,31 @@ impl Market {
             });
         Ok(())
     }
+    /// Native amend keeps the venue/client identity. A cancel sent before the
+    /// amend may still cancel the amended generation when it becomes effective.
+    pub fn cancel_identity(&mut self, id: u64) -> Result<i64> {
+        let keys: Vec<OrderKey> = self
+            .bids
+            .values()
+            .chain(self.asks.values())
+            .flat_map(|l| &l.segments)
+            .filter_map(|s| {
+                if let Owner::Own(k) = &s.owner {
+                    if k.id == id { Some(k.clone()) } else { None }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut total = 0_i64;
+        for k in keys {
+            super::compute::checkpoint()?;
+            total = total
+                .checked_add(self.cancel(&k))
+                .ok_or("identity cancel quantity overflow")?;
+        }
+        Ok(total)
+    }
     pub fn cancel(&mut self, key: &OrderKey) -> i64 {
         let mut removed = 0;
         for book in [&mut self.bids, &mut self.asks] {
@@ -279,9 +367,11 @@ impl Market {
             &mut self.asks
         };
         for price in prices {
+            super::compute::checkpoint()?;
             let level = book.get_mut(&price).ok_or("missing queue")?;
             let mut executed = 0_i64;
             for segment in &mut level.segments {
+                super::compute::checkpoint()?;
                 let n = left.min(segment.quantity);
                 if n == 0 {
                     break;
@@ -324,6 +414,7 @@ impl Market {
             self.asks.iter().collect()
         };
         for (p, l) in levels {
+            super::compute::checkpoint()?;
             let n = left.min(l.external()?);
             cash += *p as f64 * n as f64;
             left -= n;
@@ -343,7 +434,19 @@ impl Market {
         cancel: &Cancellation,
         budget: &Budget,
     ) -> Result<Vec<(Self, f64)>> {
-        if mark.quantity <= 0
+        self.event_branches_with_step(kind, mark, 1.0, cancel, budget)
+    }
+    pub fn event_branches_with_step(
+        &self,
+        kind: EventKind,
+        mark: &Mark,
+        price_step: f64,
+        cancel: &Cancellation,
+        budget: &Budget,
+    ) -> Result<Vec<(Self, f64)>> {
+        if !price_step.is_finite()
+            || price_step <= 0.0
+            || mark.quantity <= 0
             || !cancel.age_coefficient.is_finite()
             || !cancel.rank_coefficient.is_finite()
         {
@@ -370,6 +473,7 @@ impl Market {
             let outcomes = cancellation_splits(level, count, self.time, cancel, budget)?;
             let mut result = Vec::with_capacity(outcomes.len());
             for (split, prob) in outcomes {
+                super::compute::checkpoint()?;
                 let mut state = self.clone();
                 let target = if side == 1 {
                     &mut state.bids
@@ -378,6 +482,7 @@ impl Market {
                 };
                 let l = target.get_mut(&price).ok_or("missing cancellation level")?;
                 for (s, n) in l.segments.iter_mut().zip(split) {
+                    super::compute::checkpoint()?;
                     s.quantity -= n;
                 }
                 l.segments.retain(|s| s.quantity > 0);
@@ -409,21 +514,24 @@ impl Market {
                     quantity: mark.quantity,
                 });
             }
-            EventKind::MarkUp => next.mark_price += mark.quantity as f64,
+            EventKind::MarkUp => next.mark_price += mark.quantity as f64 * price_step,
             EventKind::MarkDown => {
-                next.mark_price -= mark.quantity as f64;
+                next.mark_price -= mark.quantity as f64 * price_step;
                 if next.mark_price <= 0.0 {
                     return Err("mark price outside positive support".into());
                 }
             }
-            EventKind::ReferenceUp => next.reference += mark.quantity as f64,
+            EventKind::ReferenceUp => next.reference += mark.quantity as f64 * price_step,
             EventKind::ReferenceDown => {
-                next.reference -= mark.quantity as f64;
+                next.reference -= mark.quantity as f64 * price_step;
                 if next.reference <= 0.0 {
                     return Err("reference outside positive support".into());
                 }
             }
             EventKind::RemoveBid | EventKind::RemoveAsk => unreachable!(),
+        }
+        if !next.reference.is_finite() || !next.mark_price.is_finite() {
+            return Err("exogenous price innovation overflow".into());
         }
         Ok(vec![(next, 1.0)])
     }
@@ -445,6 +553,7 @@ pub fn cancellation_splits(
     let n = level.segments.len();
     let mut suffix = vec![0_i64; n + 1];
     for i in (0..n).rev() {
+        super::compute::checkpoint()?;
         suffix[i] = suffix[i + 1]
             .checked_add(
                 if matches!(level.segments[i].owner, Owner::External { .. }) {
@@ -459,6 +568,7 @@ pub fn cancellation_splits(
     let total = level.quantity()? as f64;
     let mut rank = 0.0;
     for (i, s) in level.segments.iter().enumerate() {
+        super::compute::checkpoint()?;
         let (max, odds) = match s.owner {
             Owner::Own(_) => (0, 0.0),
             Owner::External { born } => (
@@ -471,9 +581,11 @@ pub fn cancellation_splits(
         }
         let mut next = Vec::new();
         for (prefix, left, logp) in states {
+            super::compute::checkpoint()?;
             let lo = (left - suffix[i + 1]).max(0);
             let hi = left.min(max);
             for take in lo..=hi {
+                super::compute::checkpoint()?;
                 if next.len() == budget.states {
                     return Err("exact cancellation support exceeds state budget".into());
                 }
@@ -530,6 +642,7 @@ pub fn next_event(
     let context = market.mark_context(p)?;
     let enabled = context.enabled(p)?;
     for _ in 0..budget.events {
+        super::compute::checkpoint()?;
         let upper: f64 = memory
             .rates(p, &features)?
             .iter()
@@ -549,6 +662,7 @@ pub fn next_event(
         memory.advance(p, t)?;
         let mut rates = memory.rates(p, &features)?;
         for (r, on) in rates.iter_mut().zip(&enabled) {
+            super::compute::checkpoint()?;
             if !on {
                 *r = 0.0;
             }
@@ -556,10 +670,7 @@ pub fn next_event(
         let actual: f64 = rates.iter().sum();
         if rng.uniform() * upper < actual {
             let channel = rng.categorical(&rates)?;
-            let mark = match &context.bounds[channel] {
-                Some(b) => p.channels[channel].marks.sample_bounded(b, rng)?,
-                None => p.channels[channel].marks.sample(rng)?,
-            };
+            let mark = context.sample(p, channel, rng)?;
             memory.excite(p, channel, &mark)?;
             return Ok(Some(LatentEvent {
                 time: t,

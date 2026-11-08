@@ -16,6 +16,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Job {
+    Core(Box<super::core::Cycle>),
+    FinitePomdp {
+        kernel: super::pomdp::Kernel,
+        prior: Vec<f64>,
+        steps: usize,
+        tail_alpha: f64,
+        remaining_tail_budget: f64,
+        budget: Budget,
+    },
     FitExact {
         initial: Parameters,
         windows: Vec<EventWindow>,
@@ -63,6 +72,23 @@ impl Job {
     pub fn run(self) -> Result<serde_json::Value> {
         let json = |x| Ok(x);
         match self {
+            Self::Core(cycle) => serde_json::to_value(cycle.run()?).map_err(|e| e.to_string()),
+            Self::FinitePomdp {
+                kernel,
+                prior,
+                steps,
+                tail_alpha,
+                remaining_tail_budget,
+                budget,
+            } => serde_json::to_value(super::pomdp::solve(
+                &kernel,
+                &prior,
+                steps,
+                tail_alpha,
+                remaining_tail_budget,
+                &budget,
+            )?)
+            .map_err(|e| e.to_string()),
             Self::FitExact {
                 initial,
                 windows,

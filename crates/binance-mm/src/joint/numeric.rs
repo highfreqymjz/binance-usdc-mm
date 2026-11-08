@@ -23,6 +23,7 @@ impl Random {
         let sum = positive_mass(weights)?;
         let mut u = self.uniform() * sum;
         for (i, w) in weights.iter().enumerate() {
+            super::compute::checkpoint()?;
             u -= w;
             if u < 0.0 {
                 return Ok(i);
@@ -122,9 +123,12 @@ pub fn minimize(
     let mut evaluations = 1;
     let mut converged = false;
     for _ in 0..options.iterations {
+        super::compute::checkpoint()?;
         let before = best;
         for j in 0..x.len() {
+            super::compute::checkpoint()?;
             for sign in [-1.0, 1.0] {
+                super::compute::checkpoint()?;
                 let mut candidate = x.clone();
                 candidate[j] += sign * step;
                 evaluations += 1;
@@ -173,6 +177,7 @@ pub fn stability_certificate(
     }
     let mut witness = vec![1.0; n];
     for _ in 0..iterations {
+        super::compute::checkpoint()?;
         let product: Vec<f64> = matrix
             .iter()
             .map(|r| r.iter().zip(&witness).map(|(a, b)| a * b).sum())

@@ -1,7 +1,7 @@
 use super::numeric::{Random, positive_mass, sigmoid, stability_certificate};
 use binance_protocol::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Mark {
@@ -36,6 +36,7 @@ impl MarkLaw {
             return Err("invalid unbounded mark tail".into());
         }
         for (i, b) in self.bins.iter().enumerate() {
+            super::compute::checkpoint()?;
             if b.lower <= 0
                 || b.upper < b.lower
                 || b.upper >= self.tail_start
@@ -76,6 +77,7 @@ impl MarkLaw {
         }
         let mut mass = 0.0;
         for b in &self.bins {
+            super::compute::checkpoint()?;
             let hi = b.upper.min(bounds.get(&b.offset).copied().unwrap_or(0));
             if hi >= b.lower {
                 mass += b.probability * (hi - b.lower + 1) as f64 / (b.upper - b.lower + 1) as f64;
@@ -103,6 +105,7 @@ impl MarkLaw {
         self.bounded_mass(bounds)?;
         let mut weights = Vec::with_capacity(self.bins.len() + 1);
         for b in &self.bins {
+            super::compute::checkpoint()?;
             let hi = b.upper.min(bounds.get(&b.offset).copied().unwrap_or(0));
             weights.push(if hi >= b.lower {
                 b.probability * (hi - b.lower + 1) as f64 / (b.upper - b.lower + 1) as f64
@@ -185,8 +188,15 @@ pub enum EventKind {
     MarkUp,
     MarkDown,
 }
+pub fn unit_price_step() -> f64 {
+    1.0
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Channel {
+    /// Numerical price grid for exogenous reference/mark innovations; quantity
+    /// marks on trade/add/cancel channels remain integer lots.
+    #[serde(default = "unit_price_step")]
+    pub price_step: f64,
     pub kind: EventKind,
     pub cap: f64,
     pub weights: Vec<f64>,
@@ -211,7 +221,10 @@ impl Parameters {
             return Err("invalid Hawkes dimensions".into());
         }
         for c in &self.channels {
-            if !c.cap.is_finite()
+            super::compute::checkpoint()?;
+            if !c.price_step.is_finite()
+                || c.price_step <= 0.0
+                || !c.cap.is_finite()
                 || c.cap <= 0.0
                 || !c.mark_scale.is_finite()
                 || c.mark_scale <= 0.0
@@ -220,9 +233,20 @@ impl Parameters {
             {
                 return Err("invalid bounded queue-reactive baseline".into());
             }
+            if !matches!(
+                c.kind,
+                EventKind::ReferenceUp
+                    | EventKind::ReferenceDown
+                    | EventKind::MarkUp
+                    | EventKind::MarkDown
+            ) && c.price_step != 1.0
+            {
+                return Err("quantity channels require unit price-step metadata".into());
+            }
             c.marks.validate()?;
         }
         for row in &self.excitation {
+            super::compute::checkpoint()?;
             if row.len() != n
                 || row.iter().any(|a| {
                     a.len() != self.beta.len() || a.iter().any(|v| !v.is_finite() || *v < 0.0)
@@ -241,7 +265,13 @@ impl Parameters {
             .collect()
     }
     pub fn baseline(&self, features: &[f64]) -> Result<Vec<f64>> {
-        if features.len() != self.channels[0].weights.len()
+        if features.len()
+            != self
+                .channels
+                .first()
+                .ok_or("empty baseline model")?
+                .weights
+                .len()
             || features.iter().any(|v| !v.is_finite())
         {
             return Err("feature schema mismatch".into());
@@ -264,6 +294,7 @@ pub fn validate_ensemble(models: &[Parameters], margin: f64, iterations: usize) 
     let n = first.channels.len();
     let mut dominating = vec![vec![0.0_f64; n]; n];
     for m in models {
+        super::compute::checkpoint()?;
         m.validate(margin, iterations)?;
         if m.channels.len() != n
             || m.channels
@@ -274,7 +305,9 @@ pub fn validate_ensemble(models: &[Parameters], margin: f64, iterations: usize) 
             return Err("incompatible hidden-state channels".into());
         }
         for (i, row) in m.integrated().iter().enumerate() {
+            super::compute::checkpoint()?;
             for (j, v) in row.iter().enumerate() {
+                super::compute::checkpoint()?;
                 dominating[i][j] = dominating[i][j].max(*v);
             }
         }
@@ -296,6 +329,22 @@ impl Memory {
             h: vec![vec![0.0; p.beta.len()]; p.channels.len()],
         })
     }
+    pub fn validate(&self, p: &Parameters) -> Result<()> {
+        if !self.time.is_finite()
+            || self.h.len() != p.channels.len()
+            || p.excitation.len() != p.channels.len()
+            || self
+                .h
+                .iter()
+                .any(|r| r.len() != p.beta.len() || r.iter().any(|v| !v.is_finite() || *v < 0.0))
+            || p.excitation
+                .iter()
+                .any(|r| r.len() != p.channels.len() || r.iter().any(|ks| ks.len() != p.beta.len()))
+        {
+            return Err("memory dimensions, values or kernel version invalid".into());
+        }
+        Ok(())
+    }
     pub fn advance(&mut self, p: &Parameters, time: f64) -> Result<()> {
         if !time.is_finite()
             || time < self.time
@@ -308,7 +357,9 @@ impl Memory {
             return Err("invalid memory/time or kernel version".into());
         }
         for row in &mut self.h {
+            super::compute::checkpoint()?;
             for (h, b) in row.iter_mut().zip(&p.beta) {
+                super::compute::checkpoint()?;
                 *h *= (-b * (time - self.time)).exp();
             }
         }
@@ -316,10 +367,14 @@ impl Memory {
         Ok(())
     }
     pub fn rates(&self, p: &Parameters, features: &[f64]) -> Result<Vec<f64>> {
+        self.validate(p)?;
         let mut out = p.baseline(features)?;
         for (e, r) in p.excitation.iter().enumerate() {
+            super::compute::checkpoint()?;
             for (j, a) in r.iter().enumerate() {
+                super::compute::checkpoint()?;
                 for (k, v) in a.iter().enumerate() {
+                    super::compute::checkpoint()?;
                     out[e] += v * self.h[j][k];
                 }
             }
@@ -339,6 +394,7 @@ impl Memory {
         end: f64,
         enabled: &[bool],
     ) -> Result<f64> {
+        self.validate(p)?;
         if !end.is_finite() || end < self.time || enabled.len() != p.channels.len() {
             return Err("invalid exposure interval".into());
         }
@@ -352,11 +408,14 @@ impl Memory {
             .sum::<f64>()
             * dt;
         for (row, on) in p.excitation.iter().zip(enabled) {
+            super::compute::checkpoint()?;
             if !on {
                 continue;
             }
             for (j, a) in row.iter().enumerate() {
+                super::compute::checkpoint()?;
                 for (k, x) in a.iter().enumerate() {
+                    super::compute::checkpoint()?;
                     v += x * self.h[j][k] * (-(-p.beta[k] * dt).exp_m1()) / p.beta[k];
                 }
             }
@@ -367,12 +426,14 @@ impl Memory {
         Ok(v)
     }
     pub fn excite(&mut self, p: &Parameters, event: usize, mark: &Mark) -> Result<()> {
+        self.validate(p)?;
         let c = p.channels.get(event).ok_or("unknown event channel")?;
         if mark.quantity <= 0 {
             return Err("invalid event mark".into());
         }
         let g = mark.quantity as f64 / (mark.quantity as f64 + c.mark_scale);
         for (h, b) in self.h[event].iter_mut().zip(&p.beta) {
+            super::compute::checkpoint()?;
             *h += b * g;
             if !h.is_finite() {
                 return Err("memory overflow".into());
@@ -416,11 +477,13 @@ pub fn exact_nll_with_context(
     p.validate(0.0, 10000)?;
     let mut context = initial_context.cloned().unwrap_or_else(|| MarkContext {
         bounds: vec![None; p.channels.len()],
+        allowed_offsets: vec![],
     });
     let mut memory = Memory::empty(p, origin)?;
     let mut features = initial_features.to_vec();
     let mut nll = 0.0;
     for event in events {
+        super::compute::checkpoint()?;
         if event.time > end {
             return Err("training event after cutoff".into());
         }
@@ -443,6 +506,7 @@ pub fn exact_nll_with_context(
             .clone()
             .unwrap_or_else(|| MarkContext {
                 bounds: vec![None; p.channels.len()],
+                allowed_offsets: vec![],
             });
     }
     nll += memory.integrated_rate_enabled(p, &features, end, &context.enabled(p)?)?;
@@ -454,33 +518,122 @@ pub fn exact_nll_with_context(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarkContext {
     pub bounds: Vec<Option<BTreeMap<i64, i64>>>,
+    #[serde(default)]
+    pub allowed_offsets: Vec<Option<BTreeSet<i64>>>,
 }
 impl MarkContext {
+    fn offset_law(&self, p: &Parameters, i: usize) -> Result<MarkLaw> {
+        let c = p.channels.get(i).ok_or("unknown mark channel")?;
+        let mut law = c.marks.clone();
+        if let Some(Some(allowed)) = self.allowed_offsets.get(i) {
+            for bin in &mut law.bins {
+                if !allowed.contains(&bin.offset) {
+                    bin.probability = 0.0;
+                }
+            }
+            if !allowed.contains(&law.tail_offset) {
+                law.tail_probability = 0.0;
+            }
+            let mass = law.bins.iter().map(|b| b.probability).sum::<f64>() + law.tail_probability;
+            if mass > 0.0 {
+                for bin in &mut law.bins {
+                    bin.probability /= mass;
+                }
+                law.tail_probability /= mass;
+            }
+        }
+        Ok(law)
+    }
+    fn mass(&self, p: &Parameters, i: usize) -> Result<f64> {
+        let c = &p.channels[i];
+        let bounded = matches!(
+            c.kind,
+            EventKind::RemoveBid
+                | EventKind::RemoveAsk
+                | EventKind::ReferenceDown
+                | EventKind::MarkDown
+        );
+        let passive = matches!(c.kind, EventKind::AddBid | EventKind::AddAsk);
+        let offsets = self.allowed_offsets.get(i).and_then(Option::as_ref);
+        if bounded && self.bounds[i].is_none() {
+            return Err("bounded physical event requires mark context".into());
+        }
+        if !bounded && self.bounds[i].is_some() {
+            return Err("unexpected quantity bound for event channel".into());
+        }
+        if offsets.is_some() && !passive {
+            return Err("unexpected offset filter for event channel".into());
+        }
+        if passive
+            && offsets.is_none()
+            && c.marks
+                .bins
+                .iter()
+                .map(|b| b.offset)
+                .chain([c.marks.tail_offset])
+                .any(|o| o != 0)
+        {
+            return Err("passive offset support requires geometry context".into());
+        }
+        if let Some(bound) = &self.bounds[i] {
+            c.marks.bounded_mass(bound)
+        } else if let Some(allowed) = offsets {
+            Ok(c.marks
+                .bins
+                .iter()
+                .filter(|b| allowed.contains(&b.offset))
+                .map(|b| b.probability)
+                .sum::<f64>()
+                + if allowed.contains(&c.marks.tail_offset) {
+                    c.marks.tail_probability
+                } else {
+                    0.0
+                })
+        } else {
+            Ok(1.0)
+        }
+    }
     pub fn enabled(&self, p: &Parameters) -> Result<Vec<bool>> {
-        if self.bounds.len() != p.channels.len() {
+        if self.bounds.len() != p.channels.len()
+            || (!self.allowed_offsets.is_empty() && self.allowed_offsets.len() != p.channels.len())
+        {
             return Err("mark context dimensions".into());
         }
-        self.bounds
-            .iter()
-            .zip(&p.channels)
-            .map(|(bound, c)| match (bound, c.kind) {
-                (Some(b), EventKind::RemoveBid | EventKind::RemoveAsk) => {
-                    Ok(c.marks.bounded_mass(b)? > 0.0)
-                }
-                (None, EventKind::RemoveBid | EventKind::RemoveAsk) => {
-                    Err("cancellation requires physical mark context".into())
-                }
-                (None, _) => Ok(true),
-                (Some(_), _) => Err("unexpected bounded non-cancellation channel".into()),
-            })
+        (0..p.channels.len())
+            .map(|i| Ok(self.mass(p, i)? > 0.0))
             .collect()
     }
     pub fn log_probability(&self, p: &Parameters, channel: usize, mark: &Mark) -> Result<f64> {
         self.enabled(p)?;
-        let c = p.channels.get(channel).ok_or("unknown mark channel")?;
-        match &self.bounds[channel] {
-            Some(b) => c.marks.bounded_log_probability(mark, b),
-            None => Ok(c.marks.log_probability(mark)),
+        let mass = self.mass(p, channel)?;
+        if mass == 0.0 {
+            return Ok(f64::NEG_INFINITY);
+        }
+        if let Some(bound) = &self.bounds[channel] {
+            p.channels[channel]
+                .marks
+                .bounded_log_probability(mark, bound)
+        } else {
+            if self
+                .allowed_offsets
+                .get(channel)
+                .and_then(Option::as_ref)
+                .is_some_and(|s| !s.contains(&mark.offset))
+            {
+                return Ok(f64::NEG_INFINITY);
+            }
+            Ok(p.channels[channel].marks.log_probability(mark) - mass.ln())
+        }
+    }
+    pub fn sample(&self, p: &Parameters, channel: usize, rng: &mut Random) -> Result<Mark> {
+        self.enabled(p)?;
+        if self.mass(p, channel)? == 0.0 {
+            return Err("empty physical mark support".into());
+        }
+        if let Some(bound) = &self.bounds[channel] {
+            p.channels[channel].marks.sample_bounded(bound, rng)
+        } else {
+            self.offset_law(p, channel)?.sample(rng)
         }
     }
 }

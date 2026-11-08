@@ -11,7 +11,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FrozenEvent {
-    Market { kind: EventKind, mark: Mark },
+    Market {
+        kind: EventKind,
+        mark: Mark,
+        #[serde(default = "super::hawkes::unit_price_step")]
+        price_step: f64,
+    },
     Cancel(OrderKey),
     OutsideSupport,
 }
@@ -68,6 +73,7 @@ pub fn build_conditional(
     let mut rewards = vec![0.0];
     // Sentinel is rewritten after enumeration, never confused with a real state.
     while let Some(i) = queue.pop_front() {
+        super::compute::checkpoint()?;
         let source = states[i].clone();
         if !tracked.is_empty() && tracked.iter().all(|k| source.remaining(k) == 0) {
             continue;
@@ -77,6 +83,7 @@ pub fn build_conditional(
             return Err("invalid frozen rate".into());
         }
         for e in &events {
+            super::compute::checkpoint()?;
             if e.rate == 0.0 {
                 continue;
             }
@@ -87,14 +94,17 @@ pub fn build_conditional(
                 }
                 FrozenEvent::Cancel(k) => {
                     let mut m = source.clone();
-                    m.cancel(k);
+                    m.cancel_identity(k.id)?;
                     vec![(m, 1.0)]
                 }
-                FrozenEvent::Market { kind, mark } => {
-                    source.event_branches(*kind, mark, cancel, budget)?
-                }
+                FrozenEvent::Market {
+                    kind,
+                    mark,
+                    price_step,
+                } => source.event_branches_with_step(*kind, mark, *price_step, cancel, budget)?,
             };
             for (next, prob) in branches {
+                super::compute::checkpoint()?;
                 let serialized = key(&next)?;
                 let dest = if let Some(j) = indices.get(&serialized) {
                     *j
@@ -126,6 +136,7 @@ pub fn build_conditional(
     }
     let outside = states.len();
     for row in &mut rows {
+        super::compute::checkpoint()?;
         if let Some(rate) = row.remove(&usize::MAX) {
             row.insert(outside, rate);
         }
@@ -176,6 +187,7 @@ impl SparseGenerator {
         }
         let mut exits = Vec::new();
         for (i, row) in self.rows.iter().enumerate() {
+            super::compute::checkpoint()?;
             if row
                 .iter()
                 .any(|(j, v)| *j >= n || *j == i || !v.is_finite() || *v < 0.0)
@@ -219,6 +231,7 @@ impl SparseGenerator {
             .fold(0.0, f64::max);
         let mut omitted_first_moment = 0.0;
         for _ in 0..segments {
+            super::compute::checkpoint()?;
             let mut state = probability.clone();
             let mut path_reward = reward;
             let mut weight = (-mu).exp();
@@ -246,8 +259,10 @@ impl SparseGenerator {
                 let mut next = vec![0.0; n];
                 let mut next_reward = path_reward;
                 for i in 0..n {
+                    super::compute::checkpoint()?;
                     next[i] += state[i] * (1.0 - exits[i] / nu);
                     for (j, rate) in &self.rows[i] {
+                        super::compute::checkpoint()?;
                         next[*j] += state[i] * rate / nu;
                     }
                     next_reward += state[i] * self.reward_rates[i] / nu;
@@ -256,6 +271,7 @@ impl SparseGenerator {
                 path_reward = next_reward;
                 weight = next_weight;
                 for (i, p) in state.iter().enumerate() {
+                    super::compute::checkpoint()?;
                     out[i] += weight * p;
                 }
                 out_reward += weight * path_reward;
@@ -297,6 +313,7 @@ pub fn compile_model_events(
     let rates = memory.rates(p, &market.features()?)?;
     let mut events = Vec::new();
     for (i, c) in p.channels.iter().enumerate() {
+        super::compute::checkpoint()?;
         if !enabled[i] || rates[i] == 0.0 {
             continue;
         }
@@ -308,11 +325,13 @@ pub fn compile_model_events(
             .map(|b| (b.lower, b.upper, b.offset))
             .chain([(c.marks.tail_start, quantity_caps[i], c.marks.tail_offset)])
         {
+            super::compute::checkpoint()?;
             let physical = context.bounds[i]
                 .as_ref()
                 .map_or(i64::MAX, |b| b.get(&offset).copied().unwrap_or(0));
             let hi = upper.min(quantity_caps[i]).min(physical);
             for quantity in lower..=hi {
+                super::compute::checkpoint()?;
                 if events.len() >= budget.states {
                     return Err("CTMC marked-event support exceeds budget".into());
                 }
@@ -324,7 +343,11 @@ pub fn compile_model_events(
                 mass += probability;
                 events.push(RatedEvent {
                     rate: rates[i] * probability,
-                    event: FrozenEvent::Market { kind: c.kind, mark },
+                    event: FrozenEvent::Market {
+                        kind: c.kind,
+                        mark,
+                        price_step: c.price_step,
+                    },
                 });
             }
         }

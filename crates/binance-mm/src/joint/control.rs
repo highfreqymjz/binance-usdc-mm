@@ -51,6 +51,7 @@ impl Plan {
     pub fn validate(&self) -> Result<()> {
         let mut seen = BTreeSet::new();
         for c in &self.commands {
+            super::compute::checkpoint()?;
             if !c.after_ack.iter().all(|id| seen.contains(id)) || !seen.insert(c.id) {
                 return Err("command DAG is cyclic, unordered or duplicates ids".into());
             }
@@ -116,6 +117,15 @@ pub struct Funding {
     pub rates: Vec<(f64, f64)>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForecastSupport {
+    pub minimum_spread_ticks: i64,
+    pub maximum_spread_ticks: i64,
+    pub maximum_order_lots: i64,
+    pub maximum_inventory_lots: i64,
+    pub minimum_reference: f64,
+    pub maximum_reference: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Simulation {
     pub horizon: f64,
     pub continuation_end: f64,
@@ -131,6 +141,8 @@ pub struct Simulation {
     pub funding: Vec<Funding>,
     /// Continuing operation subtracts g*elapsed; None means a finite session.
     pub average_reward_rate: Option<f64>,
+    #[serde(default)]
+    pub support: Option<ForecastSupport>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delivered {
@@ -144,6 +156,106 @@ pub struct Delivered {
     pub acknowledged: BTreeSet<u64>,
     pub cumulative_fills: BTreeMap<u64, i64>,
     pub market_source_time: f64,
+    #[serde(default)]
+    pub order_views: BTreeMap<u64, OrderView>,
+    #[serde(default)]
+    pub command_results: BTreeMap<u64, bool>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderView {
+    pub id: u64,
+    pub generation: u64,
+    pub source_time: f64,
+    pub total: i64,
+    pub terminal: bool,
+}
+impl Delivered {
+    pub fn merge_ack(&mut self, id: u64, success: bool, view: Option<OrderView>) -> Result<()> {
+        if !self.time.is_finite() {
+            return Err("invalid delivered clock".into());
+        }
+        if self
+            .command_results
+            .get(&id)
+            .is_some_and(|old| *old != success)
+        {
+            return Err("conflicting command ACK evidence".into());
+        }
+        if let Some(v) = &view
+            && (!v.source_time.is_finite() || v.source_time > self.time || v.total < 0)
+        {
+            return Err("invalid order ACK view".into());
+        }
+        self.acknowledged.insert(id);
+        self.command_results.insert(id, success);
+        if success && let Some(v) = view {
+            let newer = self.order_views.get(&v.id).is_none_or(|old| {
+                (v.generation > old.generation)
+                    || (v.generation == old.generation && v.source_time >= old.source_time)
+            });
+            if newer {
+                let filled = self.cumulative_fills.get(&v.id).copied().unwrap_or(0);
+                self.remaining.insert(
+                    v.id,
+                    if v.terminal {
+                        0
+                    } else {
+                        v.total.saturating_sub(filled).max(0)
+                    },
+                );
+                self.order_views.insert(v.id, v);
+            }
+        }
+        Ok(())
+    }
+    pub fn merge_private(
+        &mut self,
+        side: i8,
+        quantity: i64,
+        cash_delta: f64,
+        id: u64,
+    ) -> Result<()> {
+        if ![-1, 1].contains(&side) || quantity < 0 || !cash_delta.is_finite() {
+            return Err("invalid private delivery".into());
+        }
+        let position = self
+            .inventory
+            .checked_add(
+                i64::from(side)
+                    .checked_mul(quantity)
+                    .ok_or("private position overflow")?,
+            )
+            .ok_or("private position overflow")?;
+        let cash = self.cash + cash_delta;
+        if !cash.is_finite() {
+            return Err("private cash overflow".into());
+        }
+        let cumulative = self
+            .cumulative_fills
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(quantity)
+            .ok_or("delivered fill overflow")?;
+        self.inventory = position;
+        self.cash = cash;
+        if id != u64::MAX {
+            self.cumulative_fills.insert(id, cumulative);
+            if let Some(view) = self.order_views.get(&id) {
+                self.remaining.insert(
+                    id,
+                    if view.terminal {
+                        0
+                    } else {
+                        view.total.saturating_sub(cumulative).max(0)
+                    },
+                );
+            } else if let Some(remaining) = self.remaining.get_mut(&id) {
+                *remaining = remaining.saturating_sub(quantity).max(0);
+            }
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Decision {
@@ -182,7 +294,7 @@ enum Scheduled {
     Ack {
         id: u64,
         success: bool,
-        order: Option<(u64, i64)>,
+        order: Option<OrderView>,
     },
     Public(Market),
     Private {
@@ -209,6 +321,8 @@ struct World<'a> {
     due: Vec<Due>,
     waiting: Vec<Command>,
     submitted: BTreeSet<u64>,
+    command_history: Vec<Command>,
+    used_order_ids: BTreeSet<u64>,
     ack: BTreeMap<u64, bool>,
     market_rng: Random,
     queue_rng: Random,
@@ -270,6 +384,7 @@ impl Simulation {
         }
         let mut floor = 0.0;
         for tier in &c.margin_tiers {
+            super::compute::checkpoint()?;
             if [tier.floor, tier.cap, tier.rate, tier.cumulative]
                 .iter()
                 .any(|x| !x.is_finite())
@@ -286,10 +401,12 @@ impl Simulation {
             return Err("missing actual margin tiers".into());
         }
         for l in &self.latency {
+            super::compute::checkpoint()?;
             l.validate()?;
         }
         let mut last = start;
         for f in &self.funding {
+            super::compute::checkpoint()?;
             if !f.time.is_finite() || f.time <= last || f.rates.iter().any(|(r, _)| !r.is_finite())
             {
                 return Err("invalid funding settlement schedule".into());
@@ -303,7 +420,9 @@ impl Simulation {
 pub fn observed(m: &Market, inventory: i64, cash: f64) -> Result<Delivered> {
     let mut remaining = BTreeMap::new();
     for l in m.bids.values().chain(m.asks.values()) {
+        super::compute::checkpoint()?;
         for s in &l.segments {
+            super::compute::checkpoint()?;
             if let Owner::Own(k) = &s.owner {
                 *remaining.entry(k.id).or_insert(0_i64) += s.quantity;
             }
@@ -328,6 +447,8 @@ pub fn observed(m: &Market, inventory: i64, cash: f64) -> Result<Delivered> {
         acknowledged: BTreeSet::new(),
         cumulative_fills: BTreeMap::new(),
         market_source_time: m.time,
+        order_views: BTreeMap::new(),
+        command_results: BTreeMap::new(),
     })
 }
 impl<'a> World<'a> {
@@ -360,9 +481,11 @@ impl<'a> World<'a> {
     fn submit(&mut self, plan: Plan) -> Result<()> {
         plan.validate()?;
         for c in plan.commands {
+            super::compute::checkpoint()?;
             if !self.submitted.insert(c.id) {
                 return Err("reused command id in continuation policy".into());
             }
+            self.command_history.push(c.clone());
             self.waiting.push(c);
         }
         self.dispatch()
@@ -370,6 +493,7 @@ impl<'a> World<'a> {
     fn dispatch(&mut self) -> Result<()> {
         let waiting = std::mem::take(&mut self.waiting);
         for c in waiting {
+            super::compute::checkpoint()?;
             if c.after_ack
                 .iter()
                 .any(|id| self.ack.get(id) == Some(&false))
@@ -407,70 +531,66 @@ impl<'a> World<'a> {
         Ok(self.cash + gross - gross.abs() * self.config.money.taker_fee)
     }
     fn risk(&mut self) -> Result<()> {
+        if let Some(s) = &self.config.support {
+            let (b, a) = self.h.market.best()?;
+            if a - b < s.minimum_spread_ticks
+                || a - b > s.maximum_spread_ticks
+                || self.h.market.reference < s.minimum_reference
+                || self.h.market.reference > s.maximum_reference
+                || self.inventory.checked_abs().ok_or("inventory overflow")?
+                    > s.maximum_inventory_lots
+                || self
+                    .h
+                    .market
+                    .bids
+                    .values()
+                    .chain(self.h.market.asks.values())
+                    .flat_map(|l| &l.segments)
+                    .any(|segment| {
+                        matches!(segment.owner, Owner::Own(_))
+                            && segment.quantity > s.maximum_order_lots
+                    })
+            {
+                return Err("forecast left calibrated support".into());
+            }
+        }
         let c = &self.config.constraints;
         let unit = self.config.money.tick_lot_value;
-        let mut buy = 0_i64;
-        let mut sell = 0_i64;
-        let mut orders = 0;
-        for (side, book) in [(1, &self.h.market.bids), (-1, &self.h.market.asks)] {
-            for l in book.values() {
-                for s in &l.segments {
-                    if matches!(s.owner, Owner::Own(_)) {
-                        orders += 1;
-                        if side == 1 {
-                            buy = buy.checked_add(s.quantity).ok_or("exposure overflow")?;
-                        } else {
-                            sell = sell.checked_add(s.quantity).ok_or("exposure overflow")?;
-                        }
-                    }
+        let plan = Plan {
+            commands: self.command_history.clone(),
+        };
+        let mut initial = super::reachability::initial(&self.h.market, self.inventory, &plan)?;
+        for (i, command) in plan.commands.iter().enumerate() {
+            initial.commands[i] = if let Some(ok) = self.ack.get(&command.id) {
+                if *ok {
+                    super::reachability::Status::Success
+                } else {
+                    super::reachability::Status::Rejected
                 }
-            }
-        }
-        // Add every pending new order. For native amend the old/new generations
-        // are exclusive: reserve only the positive increment over the old total.
-        for command in self.waiting.iter().chain(self.due.iter().filter_map(|d| {
-            if let Scheduled::Effective { command: c, .. } = &d.event {
-                Some(c)
+            } else if let Some(success) = self.due.iter().find_map(|d| match d.event {
+                Scheduled::Ack { id, success, .. } if id == command.id => Some(success),
+                _ => None,
+            }) {
+                if success {
+                    super::reachability::Status::SuccessAwaitAck
+                } else {
+                    super::reachability::Status::RejectAwaitAck
+                }
             } else {
-                None
-            }
-        })) {
-            match &command.action {
-                Action::Post { side, lots, .. } => {
-                    orders += 1;
-                    if *side == 1 {
-                        buy = buy.checked_add(*lots).ok_or("pending exposure overflow")?;
-                    } else {
-                        sell = sell.checked_add(*lots).ok_or("pending exposure overflow")?;
-                    }
-                }
-                Action::Amend {
-                    key, total_lots, ..
-                } => {
-                    if let Some((side, _)) = self.find_order(key) {
-                        let filled = self.filled_id(key.id)?;
-                        let extra = (total_lots - filled - self.h.market.remaining(key)).max(0);
-                        if side == 1 {
-                            buy = buy.checked_add(extra).ok_or("amend exposure overflow")?;
-                        } else {
-                            sell = sell.checked_add(extra).ok_or("amend exposure overflow")?;
-                        }
-                    }
-                }
-                _ => {}
-            }
+                super::reachability::Status::Pending
+            };
         }
-        let lo = self
-            .inventory
-            .checked_sub(sell)
-            .ok_or("exposure overflow")?;
-        let hi = self.inventory.checked_add(buy).ok_or("exposure overflow")?;
-        if lo < -c.max_absolute_inventory
-            || hi > c.max_absolute_inventory
-            || orders > c.max_live_orders
-        {
-            return Err("reachable prefix exceeds exposure/order constraint".into());
-        }
+        let reachable = super::reachability::enumerate(initial, &plan, self.budget, |state| {
+            if state.inventory < -c.max_absolute_inventory
+                || state.inventory > c.max_absolute_inventory
+                || state.live.len() > c.max_live_orders
+            {
+                return Err("reachable prefix exceeds exposure/order constraint".into());
+            }
+            Ok(())
+        })?;
+        let lo = reachable.lower_inventory;
+        let hi = reachable.upper_inventory;
         let wealth = self.mark_wealth()?;
         let close = self.close_wealth()?;
         self.maximum_loss = self.maximum_loss.max((c.protected_wealth - close).max(0.0));
@@ -521,6 +641,7 @@ impl<'a> World<'a> {
         let fresh = self.h.market.fills[self.fill_cursor..].to_vec();
         self.fill_cursor = self.h.market.fills.len();
         for f in fresh {
+            super::compute::checkpoint()?;
             let signed = i64::from(f.side)
                 .checked_mul(f.quantity)
                 .ok_or("fill overflow")?;
@@ -562,11 +683,13 @@ impl<'a> World<'a> {
         let mut quantity = 0_i64;
         let mut gross = 0.0;
         for price in prices {
+            super::compute::checkpoint()?;
             if limit.is_some_and(|p| if side == -1 { price < p } else { price > p }) {
                 break;
             }
             let l = book.get_mut(&price).ok_or("missing exit level")?;
             for s in &mut l.segments {
+                super::compute::checkpoint()?;
                 if matches!(s.owner, Owner::External { .. }) {
                     let n = left.min(s.quantity);
                     s.quantity -= n;
@@ -606,6 +729,29 @@ impl<'a> World<'a> {
         Ok(())
     }
     fn execute(&mut self, c: Command, sent_at: f64) -> Result<()> {
+        let cancel_generation = if let Action::Cancel { key } = &c.action {
+            self.h
+                .market
+                .bids
+                .values()
+                .chain(self.h.market.asks.values())
+                .flat_map(|l| &l.segments)
+                .filter_map(|s| {
+                    if let Owner::Own(k) = &s.owner {
+                        if k.id == key.id {
+                            Some(k.generation)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .max()
+                .unwrap_or(key.generation)
+        } else {
+            0
+        };
         let success = match &c.action {
             Action::Post {
                 key,
@@ -614,15 +760,19 @@ impl<'a> World<'a> {
                 lots,
             } => {
                 let (b, a) = self.h.market.best()?;
-                if (*side == 1 && *price >= a) || (*side == -1 && *price <= b) {
+                if self.used_order_ids.contains(&key.id)
+                    || (*side == 1 && *price >= a)
+                    || (*side == -1 && *price <= b)
+                {
                     false
                 } else {
                     self.h.market.post(key.clone(), *side, *price, *lots)?;
+                    self.used_order_ids.insert(key.id);
                     true
                 }
             }
             Action::Cancel { key } => {
-                self.h.market.cancel(key);
+                self.h.market.cancel_identity(key.id)?;
                 true
             }
             Action::Amend {
@@ -669,11 +819,35 @@ impl<'a> World<'a> {
         )?;
         let order = if success {
             match &c.action {
-                Action::Post { key, lots, .. } => Some((key.id, *lots)),
+                Action::Post { key, lots, .. } => Some(OrderView {
+                    id: key.id,
+                    generation: key.generation,
+                    source_time: self.h.market.time,
+                    total: *lots,
+                    terminal: false,
+                }),
                 Action::Amend {
-                    key, total_lots, ..
-                } => Some((key.id, *total_lots)),
-                Action::Cancel { key } => Some((key.id, self.filled_id(key.id)?)),
+                    key,
+                    new_generation,
+                    total_lots,
+                    ..
+                } => Some(OrderView {
+                    id: key.id,
+                    generation: *new_generation,
+                    source_time: self.h.market.time,
+                    total: *total_lots,
+                    terminal: self.h.market.remaining(&OrderKey {
+                        id: key.id,
+                        generation: *new_generation,
+                    }) == 0,
+                }),
+                Action::Cancel { key } => Some(OrderView {
+                    id: key.id,
+                    generation: cancel_generation,
+                    source_time: self.h.market.time,
+                    total: self.filled_id(key.id)?,
+                    terminal: true,
+                }),
                 Action::Reduce { .. } => None,
             }
         } else {
@@ -699,23 +873,14 @@ impl<'a> World<'a> {
             .first()
             .is_some_and(|d| d.time <= self.h.market.time)
         {
+            super::compute::checkpoint()?;
             let event = self.due.remove(0).event;
             match event {
                 Scheduled::Effective { command, sent_at } => self.execute(command, sent_at)?,
                 Scheduled::Ack { id, success, order } => {
                     self.ack.insert(id, success);
-                    if let Some((order_id, total)) = order {
-                        let filled = self
-                            .delivered
-                            .cumulative_fills
-                            .get(&order_id)
-                            .copied()
-                            .unwrap_or(0);
-                        self.delivered
-                            .remaining
-                            .insert(order_id, (total - filled).max(0));
-                    }
-                    self.delivered.acknowledged.insert(id);
+                    self.delivered.time = self.h.market.time;
+                    self.delivered.merge_ack(id, success, order)?;
                     self.dispatch()?;
                 }
                 Scheduled::Public(m) => {
@@ -734,21 +899,8 @@ impl<'a> World<'a> {
                     cash_delta,
                     id,
                 } => {
-                    self.delivered.inventory = self
-                        .delivered
-                        .inventory
-                        .checked_add(i64::from(side) * quantity)
-                        .ok_or("delivered position overflow")?;
-                    self.delivered.cash += cash_delta;
-                    if id != u64::MAX {
-                        let filled = self.delivered.cumulative_fills.entry(id).or_default();
-                        *filled = filled
-                            .checked_add(quantity)
-                            .ok_or("delivered fill overflow")?;
-                        if let Some(remaining) = self.delivered.remaining.get_mut(&id) {
-                            *remaining = (*remaining - quantity).max(0);
-                        }
-                    }
+                    self.delivered
+                        .merge_private(side, quantity, cash_delta, id)?;
                 }
             }
             self.due
@@ -774,6 +926,7 @@ impl<'a> World<'a> {
             })
             .collect();
         for key in keys {
+            super::compute::checkpoint()?;
             let already=self.due.iter().any(|d|matches!(&d.event,Scheduled::Effective { command: Command{action:Action::Cancel{key:k},..}, .. }if k==&key));
             if !already {
                 let id = self
@@ -827,6 +980,24 @@ pub fn rollout(
         due: vec![],
         waiting: vec![],
         submitted: BTreeSet::new(),
+        command_history: Vec::new(),
+        used_order_ids: hypothesis
+            .market
+            .bids
+            .values()
+            .chain(hypothesis.market.asks.values())
+            .flat_map(|l| &l.segments)
+            .filter_map(|s| {
+                if let Owner::Own(k) = &s.owner {
+                    Some(k.id)
+                } else {
+                    None
+                }
+            })
+            .chain(hypothesis.market.fills.iter().map(|f| f.key.id))
+            .chain(config.initial_delivered.remaining.keys().copied())
+            .chain(config.initial_delivered.cumulative_fills.keys().copied())
+            .collect(),
         ack: BTreeMap::new(),
         market_rng: Random::new(seed),
         queue_rng: Random::new(seed ^ 0x72aa491c),
@@ -846,6 +1017,7 @@ pub fn rollout(
     let mut funding_index = 0;
     let mut funding_rng = Random::new(seed ^ 0x77ab210e);
     for _ in 0..budget.events {
+        super::compute::checkpoint()?;
         if w.h.market.time >= config.horizon && horizon_wealth.is_none() {
             horizon_wealth = Some(w.mark_wealth()?);
             horizon_inventory = w.inventory;
@@ -927,9 +1099,10 @@ pub fn rollout(
         {
             let p = &model.parameters[w.h.parameter];
             w.h.market.time = e.time;
-            let branches = w.h.market.event_branches(
+            let branches = w.h.market.event_branches_with_step(
                 p.channels[e.channel].kind,
                 &e.mark,
+                p.channels[e.channel].price_step,
                 &model.cancellations[w.h.parameter],
                 budget,
             )?;
@@ -993,6 +1166,7 @@ pub fn rollout(
     let mut markout = BTreeMap::new();
     let mut volume = BTreeMap::new();
     for f in &w.h.market.fills[hypothesis.market.fills.len()..] {
+        super::compute::checkpoint()?;
         *fills.entry(f.key.id).or_insert(0_i64) += f.quantity;
         *markout.entry(f.key.id).or_insert(0.0) += f64::from(f.side)
             * (w.h.market.reference - f.price as f64)
@@ -1001,6 +1175,7 @@ pub fn rollout(
         *volume.entry(f.key.id).or_insert(0_i64) += f.quantity;
     }
     for (id, v) in &mut markout {
+        super::compute::checkpoint()?;
         *v /= volume[id] as f64;
     }
     Ok(PathValue {
@@ -1024,6 +1199,10 @@ pub struct Evaluation {
     pub minimum_margin_headroom: f64,
     pub samples: usize,
     pub fill_distribution: BTreeMap<u64, BTreeMap<i64, f64>>,
+    #[serde(default)]
+    pub seed_values: Vec<f64>,
+    #[serde(default)]
+    pub seeds: Vec<u64>,
 }
 pub fn evaluate(
     model: &HiddenModel,
@@ -1034,8 +1213,9 @@ pub fn evaluate(
     mut policy_factory: impl FnMut() -> Box<dyn Policy>,
     budget: &Budget,
 ) -> Result<Evaluation> {
-    if seeds.len() < 2 {
-        return Err("at least two independent paths required for Monte Carlo error".into());
+    belief.validate(model, budget)?;
+    if seeds.len() < 2 || seeds.iter().copied().collect::<BTreeSet<_>>().len() != seeds.len() {
+        return Err("at least two unique independent paths required for Monte Carlo error".into());
     }
     let mut mean = 0.0;
     let mut second = 0.0;
@@ -1044,7 +1224,9 @@ pub fn evaluate(
     let mut tail: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
     let mut paths = Vec::new();
     for h in &belief.hypotheses {
+        super::compute::checkpoint()?;
         for seed in seeds {
+            super::compute::checkpoint()?;
             let mut policy = policy_factory();
             let result = rollout(
                 model,
@@ -1071,6 +1253,7 @@ pub fn evaluate(
     }
     let mut worst_es = 0.0_f64;
     for losses in tail.values() {
+        super::compute::checkpoint()?;
         worst_es = worst_es.max(crate::risk::expected_shortfall(
             losses,
             config.constraints.tail_alpha,
@@ -1082,8 +1265,10 @@ pub fn evaluate(
         .collect();
     let mut fill_distribution = BTreeMap::new();
     for id in ids {
+        super::compute::checkpoint()?;
         let mut law = BTreeMap::new();
         for (r, w) in &paths {
+            super::compute::checkpoint()?;
             *law.entry(r.fills.get(&id).copied().unwrap_or(0))
                 .or_insert(0.0) += w;
         }
@@ -1093,6 +1278,7 @@ pub fn evaluate(
     // per-seed posterior mixture, not by pretending particles are independent.
     let mut seed_values = vec![0.0; seeds.len()];
     for (i, (r, w)) in paths.iter().enumerate() {
+        super::compute::checkpoint()?;
         seed_values[i % seeds.len()] += r.objective * w * seeds.len() as f64;
     }
     let variance =
@@ -1105,6 +1291,8 @@ pub fn evaluate(
         standard_error: (variance / seeds.len() as f64).sqrt(),
         worst_parameter_es: worst_es,
         minimum_margin_headroom: minimum_margin,
+        seed_values,
+        seeds: seeds.to_vec(),
         samples: paths.len(),
         fill_distribution,
     })
@@ -1177,9 +1365,11 @@ pub fn anytime_search(
         }
         let mut changed = false;
         for i in (0..point.len()).rev() {
+            super::compute::checkpoint()?;
             if point[i] < axes[i].upper {
                 point[i] = point[i].checked_add(1).ok_or("integer domain overflow")?;
                 for j in i + 1..point.len() {
+                    super::compute::checkpoint()?;
                     point[j] = axes[j].lower;
                 }
                 changed = true;
@@ -1227,10 +1417,12 @@ pub fn finite_bellman(
         return Err("invalid finite continuation model".into());
     }
     for actions in states {
+        super::compute::checkpoint()?;
         if actions.is_empty() {
             return Err("state has no executable fallback".into());
         }
         for a in actions {
+            super::compute::checkpoint()?;
             let ps: Vec<f64> = a.transitions.iter().map(|t| t.probability).collect();
             if (positive_mass(&ps)? - 1.0).abs() > 1e-10
                 || a.transitions.iter().any(|t| {
@@ -1247,13 +1439,16 @@ pub fn finite_bellman(
     let mut values = vec![terminal.to_vec()];
     let mut policy = Vec::new();
     for _ in 0..steps {
+        super::compute::checkpoint()?;
         let previous = values.last().ok_or("missing boundary")?;
         let mut v = Vec::new();
         let mut choices = Vec::new();
         for actions in states {
+            super::compute::checkpoint()?;
             let mut best = f64::NEG_INFINITY;
             let mut chosen = 0;
             for (i, a) in actions.iter().enumerate() {
+                super::compute::checkpoint()?;
                 let value: f64 = a
                     .transitions
                     .iter()
@@ -1299,6 +1494,7 @@ impl ValueGrid {
         let mut total = 1_usize;
         let mut intervals = Vec::new();
         for (axis, x) in self.axes.iter().zip(point) {
+            super::compute::checkpoint()?;
             if axis.len() < 2
                 || axis.iter().any(|v| !v.is_finite())
                 || axis.windows(2).any(|w| w[0] >= w[1])
@@ -1325,9 +1521,11 @@ impl ValueGrid {
             .ok_or("interpolation dimension capacity exceeded")?;
         let mut value = 0.0;
         for mask in 0..corners {
+            super::compute::checkpoint()?;
             let mut index = 0;
             let mut weight = 1.0;
             for (d, (lo, t)) in intervals.iter().enumerate() {
+                super::compute::checkpoint()?;
                 let bit = (mask >> d) & 1;
                 index = index * self.axes[d].len() + lo + bit;
                 weight *= if bit == 1 { *t } else { 1.0 - t };

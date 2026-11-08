@@ -73,6 +73,11 @@ impl Artifact {
             || self.observation_semantics.is_empty()
             || self.features.len() != self.model.parameters[0].channels[0].weights.len()
             || self.features.iter().any(String::is_empty)
+            || self
+                .features
+                .iter()
+                .map(String::as_str)
+                .ne(super::market::FEATURE_NAMES)
             || s.minimum_spread_ticks <= 0
             || s.maximum_spread_ticks < s.minimum_spread_ticks
             || s.maximum_order_lots <= 0
@@ -123,6 +128,7 @@ impl Artifact {
             return Err("action outside calibrated size support".into());
         }
         for h in &belief.hypotheses {
+            super::compute::checkpoint()?;
             let (b, a) = h.market.best()?;
             if a - b < self.support.minimum_spread_ticks
                 || a - b > self.support.maximum_spread_ticks

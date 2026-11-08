@@ -45,15 +45,19 @@ fn decode(template: &Parameters, x: &[f64]) -> Result<Parameters> {
         v.ok_or("short parameter vector")
     };
     for b in &mut p.beta {
+        super::compute::checkpoint()?;
         *b = next()?.exp();
     }
     for c in &mut p.channels {
+        super::compute::checkpoint()?;
         c.cap = next()?.exp();
         c.mark_scale = next()?.exp();
         for w in &mut c.weights {
+            super::compute::checkpoint()?;
             *w = next()?;
         }
         for b in &mut c.marks.bins {
+            super::compute::checkpoint()?;
             b.probability = next()?;
         }
         c.marks.tail_probability = next()?;
@@ -66,14 +70,18 @@ fn decode(template: &Parameters, x: &[f64]) -> Result<Parameters> {
             .collect();
         let total = super::numeric::positive_mass(&masses)?;
         for b in &mut c.marks.bins {
+            super::compute::checkpoint()?;
             b.probability /= total;
         }
         c.marks.tail_probability /= total;
         c.marks.tail_success = super::numeric::sigmoid(next()?);
     }
     for row in &mut p.excitation {
+        super::compute::checkpoint()?;
         for kernels in row {
+            super::compute::checkpoint()?;
             for a in kernels {
+                super::compute::checkpoint()?;
                 *a = next()?;
             }
         }
@@ -107,6 +115,7 @@ pub fn fit_exact(
         p.validate(budget.tolerance, budget.iterations)?;
         let mut nll = 0.0;
         for w in windows {
+            super::compute::checkpoint()?;
             nll += w.weight
                 * exact_nll_with_context(
                     &p,
@@ -179,14 +188,17 @@ pub fn fit_marks(
         .collect();
     // Split where weighted empirical mass differs most from a uniform bin.
     while bins.len() < maximum_bins {
+        super::compute::checkpoint()?;
         let mut best: Option<(usize, i64, f64)> = None;
         for (i, b) in bins.iter().enumerate() {
+            super::compute::checkpoint()?;
             let observations: Vec<_> = samples
                 .iter()
                 .filter(|(q, o, _)| *o == b.offset && *q >= b.lower && *q <= b.upper)
                 .collect();
             let total: f64 = observations.iter().map(|x| x.2).sum();
             for (q, _, _) in &observations {
+                super::compute::checkpoint()?;
                 if *q >= b.upper {
                     continue;
                 }
@@ -217,6 +229,7 @@ pub fn fit_marks(
     let total: f64 =
         samples.iter().map(|x| x.2).sum::<f64>() + pseudocount * (bins.len() + 1) as f64;
     for b in &mut bins {
+        super::compute::checkpoint()?;
         b.probability = (pseudocount
             + samples
                 .iter()
@@ -272,15 +285,18 @@ pub fn fit_aggregated(
     let lengths: Vec<usize> = initial.parameters.iter().map(|p| encode(p).len()).collect();
     let mut start: Vec<f64> = initial.parameters.iter().flat_map(encode).collect();
     for c in &initial.cancellations {
+        super::compute::checkpoint()?;
         start.extend([c.age_coefficient, c.rank_coefficient]);
     }
     start.extend(&initial.state_rates);
     start.extend(&initial.change_rates);
     start.extend(&initial.prior);
     for row in &initial.transition {
+        super::compute::checkpoint()?;
         start.extend(row);
     }
     for h in &initial.deliveries {
+        super::compute::checkpoint()?;
         start.extend(&h.log_rates);
         start.extend(&h.coefficients);
     }
@@ -288,6 +304,7 @@ pub fn fit_aggregated(
         let mut model = initial.clone();
         let mut offset = 0;
         for (i, n) in lengths.iter().enumerate() {
+            super::compute::checkpoint()?;
             model.parameters[i] = decode(&initial.parameters[i], &x[offset..offset + n])?;
             offset += n;
         }
@@ -297,36 +314,47 @@ pub fn fit_aggregated(
             value
         };
         for c in &mut model.cancellations {
+            super::compute::checkpoint()?;
             c.age_coefficient = next()?;
             c.rank_coefficient = next()?;
         }
         for r in &mut model.state_rates {
+            super::compute::checkpoint()?;
             *r = next()?;
         }
         for r in &mut model.change_rates {
+            super::compute::checkpoint()?;
             *r = next()?;
         }
         for p in &mut model.prior {
+            super::compute::checkpoint()?;
             *p = next()?;
         }
         let sum = super::numeric::positive_mass(&model.prior)?;
         for p in &mut model.prior {
+            super::compute::checkpoint()?;
             *p /= sum;
         }
         for row in &mut model.transition {
+            super::compute::checkpoint()?;
             for p in row.iter_mut() {
+                super::compute::checkpoint()?;
                 *p = next()?;
             }
             let sum = super::numeric::positive_mass(row)?;
             for p in row {
+                super::compute::checkpoint()?;
                 *p /= sum;
             }
         }
         for h in &mut model.deliveries {
+            super::compute::checkpoint()?;
             for r in &mut h.log_rates {
+                super::compute::checkpoint()?;
                 *r = next()?;
             }
             for b in &mut h.coefficients {
+                super::compute::checkpoint()?;
                 *b = next()?;
             }
         }
@@ -342,6 +370,7 @@ pub fn fit_aggregated(
         let mut rng = Random::new(seed);
         let mut loss = 0.0;
         for observation in batches {
+            super::compute::checkpoint()?;
             loss -= b
                 .update(&model, observation, paths, &mut rng, budget)?
                 .log_evidence;
@@ -358,12 +387,14 @@ pub fn fit_aggregated(
 pub fn rewarm(belief: &Belief, model: &HiddenModel) -> Result<Belief> {
     let mut next = belief.clone();
     for h in &mut next.hypotheses {
+        super::compute::checkpoint()?;
         let p = model
             .parameters
             .get(h.parameter)
             .ok_or("posterior parameter version mismatch")?;
         let mut memory = super::hawkes::Memory::empty(p, h.origin)?;
         for e in &h.history {
+            super::compute::checkpoint()?;
             memory.advance(p, e.time)?;
             memory.excite(p, e.channel, &e.mark)?;
         }
@@ -389,8 +420,10 @@ pub fn block_ensemble(
     let mut rng = Random::new(seed);
     let mut out = Vec::new();
     for _ in 0..replicates {
+        super::compute::checkpoint()?;
         let mut sample = Vec::with_capacity(blocks.len());
         for _ in blocks {
+            super::compute::checkpoint()?;
             let i = (rng.uniform() * blocks.len() as f64).floor() as usize;
             sample.push(blocks[i].clone());
         }
@@ -425,6 +458,21 @@ pub fn select_structure(
     {
         return Err("invalid time selection contract".into());
     }
+    if let Some(base) = candidates.first() {
+        for candidate in candidates {
+            if candidate.channels.len() != base.channels.len()
+                || candidate.channels.iter().zip(&base.channels).any(|(a, b)| {
+                    a.kind != b.kind
+                        || a.price_step != b.price_step
+                        || a.weights.len() != b.weights.len()
+                })
+            {
+                return Err(
+                    "model selection requires common observation semantics and price units".into(),
+                );
+            }
+        }
+    }
     let train: Vec<_> = windows
         .iter()
         .filter(|w| w.end <= cutoff - purge)
@@ -439,9 +487,11 @@ pub fn select_structure(
     }
     let mut scores = Vec::new();
     for (i, initial) in candidates.iter().enumerate() {
+        super::compute::checkpoint()?;
         let (parameters, fit) = fit_exact(initial, &train, 0.0, options, budget)?;
         let mut validation_nll = 0.0;
         for w in &valid {
+            super::compute::checkpoint()?;
             validation_nll += w.weight
                 * exact_nll_with_context(
                     &parameters,
@@ -485,6 +535,7 @@ pub fn time_rescaling(integrals: &[f64]) -> Result<Calibration> {
     pits.sort_by(f64::total_cmp);
     let mut ks = 0.0_f64;
     for (i, p) in pits.iter().enumerate() {
+        super::compute::checkpoint()?;
         ks = ks
             .max(((i + 1) as f64 / n - p).abs())
             .max((p - i as f64 / n).abs());

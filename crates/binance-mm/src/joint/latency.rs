@@ -75,6 +75,7 @@ impl Hazard {
         let rates = self.rates(features)?;
         let mut total = 0.0;
         for (i, r) in rates.iter().enumerate() {
+            super::compute::checkpoint()?;
             let end = self.knots.get(i + 1).copied().unwrap_or(time).min(time);
             if end > self.knots[i] {
                 total += r * (end - self.knots[i]);
@@ -123,12 +124,19 @@ impl Hazard {
     }
     /// Conditional draw given survival to `age`; returns total age at delivery.
     pub fn sample(&self, age: f64, features: &[f64], rng: &mut Random) -> Result<f64> {
+        self.quantile(age, rng.uniform(), features)
+    }
+    pub fn quantile(&self, age: f64, probability: f64, features: &[f64]) -> Result<f64> {
+        if !probability.is_finite() || !(0.0..1.0).contains(&probability) {
+            return Err("invalid latency quantile".into());
+        }
         if !age.is_finite() || age < 0.0 {
             return Err("invalid unresolved request age".into());
         }
         let rates = self.rates(features)?;
-        let mut exposure = -rng.uniform().ln();
+        let mut exposure = -(-probability).ln_1p();
         for (i, r) in rates.iter().enumerate() {
+            super::compute::checkpoint()?;
             let start = age.max(self.knots[i]);
             let end = self.knots.get(i + 1).copied().unwrap_or(f64::INFINITY);
             if end <= start {
@@ -170,6 +178,7 @@ impl Hazard {
             let candidate = decode(x);
             let mut nll = 0.0;
             for s in samples {
+                super::compute::checkpoint()?;
                 nll -= s.weight * candidate.log_likelihood(s)?;
             }
             nll += ridge * candidate.coefficients.iter().map(|b| b * b).sum::<f64>();
@@ -192,11 +201,13 @@ impl LatencyModel {
             Clock::SocketQueue,
             Clock::DurableIntent,
         ] {
+            super::compute::checkpoint()?;
             if self.clocks.iter().filter(|(c, _)| *c == clock).count() != 1 {
                 return Err("missing/duplicate latency clock".into());
             }
         }
         for (_, h) in &self.clocks {
+            super::compute::checkpoint()?;
             h.validate()?;
         }
         Ok(())
