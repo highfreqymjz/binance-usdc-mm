@@ -142,6 +142,8 @@ pub struct Propagation {
     pub poisson_error_bound: f64,
     pub unsupported_mass: f64,
     pub expected_reward: f64,
+    /// Absolute truncation bound in reward units; excludes model/support error.
+    pub reward_error_bound: f64,
     pub matrix_products: usize,
 }
 impl SparseGenerator {
@@ -152,6 +154,7 @@ impl SparseGenerator {
         if n == 0
             || self.outside >= n
             || self.reward_rates.len() != n
+            || self.reward_rates.iter().any(|v| !v.is_finite())
             || !dt.is_finite()
             || dt < 0.0
             || !tolerance.is_finite()
@@ -184,6 +187,7 @@ impl SparseGenerator {
                 poisson_error_bound: 0.0,
                 unsupported_mass: 0.0,
                 expected_reward: self.reward_rates[0] * dt,
+                reward_error_bound: 0.0,
                 matrix_products: 0,
             });
         }
@@ -198,6 +202,12 @@ impl SparseGenerator {
         let mut error = 0.0;
         let mut used = 0;
         let mut reward = 0.0;
+        let max_reward_rate = self
+            .reward_rates
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0, f64::max);
+        let mut omitted_first_moment = 0.0;
         for _ in 0..segments {
             let mut state = probability.clone();
             let mut path_reward = reward;
@@ -213,6 +223,9 @@ impl SparseGenerator {
                 let bound = next_weight / (1.0 - ratio);
                 if bound <= local {
                     error += bound;
+                    // E[N 1{N>k}] = mu P(N>=k). The retained kth
+                    // weight plus the tail majorant bounds P(N>=k).
+                    omitted_first_moment += mu * (weight + bound) / nu;
                     break;
                 }
                 if used == products {
@@ -240,7 +253,12 @@ impl SparseGenerator {
             probability = out;
             reward = out_reward;
         }
+        let reward_error_bound = max_reward_rate * (dt * error + omitted_first_moment);
+        if !reward.is_finite() || !reward_error_bound.is_finite() {
+            return Err("CTMC reward overflow".into());
+        }
         Ok(Propagation {
+            reward_error_bound,
             unsupported_mass: probability[self.outside],
             probabilities: probability,
             poisson_error_bound: error,
