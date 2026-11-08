@@ -9,7 +9,7 @@ binance-protocol = { path = "../binance-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
 clap = { version = "4", features = ["derive"] }
-sha2 = "0.10"
+sha2 = "0.11"
 # Persistent (structurally shared) maps: O(1) state snapshots for atomic event application.
 imbl = { version = "7", features = ["serde"] }
 
