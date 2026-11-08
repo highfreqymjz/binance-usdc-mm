@@ -3,10 +3,11 @@ name = "binance-mm"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
+default-run = "binance-mm"
 [dependencies]
 binance-protocol = { path = "../binance-protocol" }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = "0.10"
 
