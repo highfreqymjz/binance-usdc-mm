@@ -1,0 +1,24 @@
+{
+  "symbol": "TESTUSDC",
+  "initial_cash": 1000000,
+  "mandate": {
+    "capital_product_atoms": 1000000,
+    "protected_product_atoms": 900000,
+    "maximum_loss_product_atoms": 100000,
+    "max_absolute_quantity_atoms": 100,
+    "experiment_loss_product_atoms": 1000,
+    "provenance": "Synthetic fixture; not live authorization"
+  },
+  "rule_version": 1,
+  "maximum_orders": 4,
+  "accounting": {
+    "units": {
+      "price_decimals": 0,
+      "quantity_decimals": 0,
+      "tick": 1,
+      "lot": 1
+    },
+    "money_scale": 0,
+    "fee_asset": "USDC"
+  }
+}

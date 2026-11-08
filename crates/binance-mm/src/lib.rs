@@ -12,3 +12,5 @@ pub mod search;
 pub mod capture;
 pub mod network;
 pub mod recording;
+
+pub mod private_state;

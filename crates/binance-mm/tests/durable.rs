@@ -25,6 +25,7 @@ fn config() -> Config {
         },
         rule_version: 1,
         maximum_orders: 4,
+        accounting: None,
     }
 }
 fn prepare(id: &str, total: i64) -> Event {
@@ -312,4 +313,112 @@ fn fine_fee_never_loses_fill_and_money_ledger_is_exact() {
     assert_eq!(ledger.position, 20);
     assert_eq!(ledger.wealth(10000).unwrap(), capital - 10_000_000_000);
     assert!(Ledger::with_money_scale("TESTUSDC".into(), capital, &units, 4).is_err());
+}
+
+fn private_config() -> Config {
+    let mut c = config();
+    c.accounting = Some(binance_mm::runtime::Accounting {
+        units: binance_protocol::Units {
+            price_decimals: 0,
+            quantity_decimals: 0,
+            tick: 1,
+            lot: 1,
+        },
+        money_scale: 0,
+        fee_asset: "USDC".into(),
+    });
+    c
+}
+fn frame(value: serde_json::Value) -> Event {
+    Event::PrivateFrame {
+        raw: value.to_string(),
+    }
+}
+fn full(time: u64, trade: u64, qty: i64, cumulative: i64, status: &str) -> Event {
+    frame(
+        serde_json::json!({"e":"ORDER_TRADE_UPDATE","E":time,"T":time,"o":{"s":"TESTUSDC","S":"BUY","ps":"BOTH","c":"a","i":1,"t":trade,"l":qty.to_string(),"L":"100","z":cumulative.to_string(),"q":"50","x":if qty>0 {"TRADE"} else {"NEW"},"X":status,"N":"USDC","n":"1"}}),
+    )
+}
+#[test]
+fn private_cumulative_gap_resolves_without_losing_out_of_order_fills() {
+    let mut s = binance_mm::runtime::State::new(private_config()).unwrap();
+    s.apply(&prepare("a", 50)).unwrap();
+    s.apply(&full(3, 2, 10, 30, "PARTIALLY_FILLED")).unwrap();
+    assert_eq!(s.ledger.position, 10);
+    assert!(s.evidence.issues.contains("fill_gap:a"));
+    s.apply(&full(2, 1, 20, 20, "PARTIALLY_FILLED")).unwrap();
+    assert_eq!(s.ledger.position, 30);
+    assert!(s.evidence.issues.is_empty());
+    s.apply(&full(3, 2, 10, 30, "PARTIALLY_FILLED")).unwrap();
+    assert_eq!(s.ledger.position, 30);
+    assert_eq!(s.orders["a"].filled, 30);
+    assert_eq!(s.ledger.cash_product_atoms, 996998);
+}
+#[test]
+fn fill_does_not_confirm_cancel_and_unknown_fees_do_not_block_cancel() {
+    let mut s = binance_mm::runtime::State::new(private_config()).unwrap();
+    s.apply(&prepare("a", 50)).unwrap();
+    s.apply(&full(1, 0, 0, 0, "NEW")).unwrap();
+    s.apply(&Event::BeginCancel {
+        client_id: "a".into(),
+    })
+    .unwrap();
+    let lite = frame(
+        serde_json::json!({"e":"TRADE_LITE","E":2,"T":2,"s":"TESTUSDC","S":"BUY","c":"a","i":1,"t":1,"l":"20","L":"100"}),
+    );
+    s.apply(&lite).unwrap();
+    assert_eq!(s.orders["a"].pending, Pending::Cancel);
+    s.apply(&Event::SendAttempt {
+        client_id: "a".into(),
+    })
+    .unwrap();
+    s.apply(&full(3, 1, 20, 20, "PARTIALLY_FILLED")).unwrap();
+    assert_eq!(s.orders["a"].pending, Pending::Cancel);
+    assert_eq!(s.ledger.position, 20);
+}
+#[test]
+fn account_partial_update_does_not_clear_position_or_double_book_cash() {
+    let mut s = binance_mm::runtime::State::new(private_config()).unwrap();
+    let update = |time, p| {
+        frame(
+            serde_json::json!({"e":"ACCOUNT_UPDATE","E":time,"T":time,"a":{"m":"ORDER","B":[{"a":"USDC","wb":"1000","cw":"990","bc":"0"}],"P":p}}),
+        )
+    };
+    s.apply(&update(
+        1,
+        serde_json::json!([{"s":"TESTUSDC","ps":"BOTH","pa":"0","mt":"isolated","iw":"10"}]),
+    ))
+    .unwrap();
+    s.apply(&update(2, serde_json::json!([]))).unwrap();
+    assert_eq!(s.evidence.positions["TESTUSDC"].1.isolated_wallet, 10);
+    assert_eq!(s.ledger.cash_product_atoms, 1000000);
+    assert!(s.evidence.issues.is_empty());
+    s.apply(&update(
+        3,
+        serde_json::json!([{"s":"TESTUSDC","ps":"BOTH","pa":"9","mt":"isolated","iw":"10"}]),
+    ))
+    .unwrap();
+    assert!(
+        s.evidence
+            .issues
+            .contains("position_reconciliation:TESTUSDC")
+    );
+    assert!(s.apply(&prepare("b", 10)).is_err());
+}
+#[test]
+fn private_fault_and_orphan_survive_durable_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private.wal");
+    let mut e = DurableEngine::create(&path, private_config(), 65536).unwrap();
+    e.apply(full(1, 1, 20, 20, "PARTIALLY_FILLED")).unwrap();
+    e.apply(Event::PrivateFrame {
+        raw: "malformed".into(),
+    })
+    .unwrap();
+    assert_eq!(e.state().ledger.position, 20);
+    assert!(e.state().evidence.issues.contains("orphan:a"));
+    let state = DurableEngine::recover(&path, 65536).unwrap();
+    assert_eq!(state.ledger.position, 20);
+    assert_eq!(state.evidence.issues, e.state().evidence.issues);
+    assert_eq!(Journal::read(&path, 65536).unwrap().len(), 3);
 }

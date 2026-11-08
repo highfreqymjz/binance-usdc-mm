@@ -10,6 +10,16 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    ReplayPrivate {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        #[arg(long)]
+        frames: std::path::PathBuf,
+        #[arg(long)]
+        journal: std::path::PathBuf,
+        #[arg(long)]
+        max_record_bytes: usize,
+    },
     Capture {
         #[arg(long)]
         config: std::path::PathBuf,
@@ -52,6 +62,41 @@ enum Command {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let fail = |e: String| std::io::Error::other(e);
     let (symbol, snapshot, deltas, units) = match Cli::parse().command {
+        Command::ReplayPrivate {
+            config,
+            frames,
+            journal,
+            max_record_bytes,
+        } => {
+            let cfg: binance_mm::runtime::Config = serde_json::from_slice(&std::fs::read(config)?)?;
+            if cfg.accounting.is_none() {
+                return Err(fail("private replay requires accounting schema".into()).into());
+            }
+            let mut engine =
+                binance_mm::runtime::DurableEngine::create(&journal, cfg, max_record_bytes)
+                    .map_err(fail)?;
+            let mut reader = std::io::BufReader::new(std::fs::File::open(frames)?);
+            loop {
+                let mut bytes = Vec::new();
+                let mut bounded = std::io::Read::take(&mut reader, max_record_bytes as u64 + 1);
+                let n = bounded.read_until(b'\n', &mut bytes)?;
+                if n == 0 {
+                    break;
+                }
+                if n > max_record_bytes {
+                    return Err(fail("private frame capacity exceeded".into()).into());
+                }
+                let raw = String::from_utf8(bytes)?;
+                engine
+                    .apply(binance_mm::runtime::Event::PrivateFrame { raw })
+                    .map_err(fail)?;
+            }
+            println!(
+                "{}",
+                serde_json::json!({"scope":"offline private replay; no network sends", "state":engine.state()})
+            );
+            return Ok(());
+        }
         Command::Capture { config, output } => {
             let cfg = serde_json::from_slice(&std::fs::read(config)?)?;
             let stats = binance_mm::capture::run(cfg, &output).map_err(fail)?;
@@ -122,7 +167,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!(
         "{}",
-        serde_json::json!({"ready":book.ready,"last_update_id":book.last,"applied":applied,"ignored":ignored,"best_bid":book.bids.last_key_value(),"best_ask":book.asks.first_key_value(),"scope":"L2 replay only; no trading"})
+        serde_json::json!({"ready":book.ready,"tradable":book.tradable(),"last_update_id":book.last,"applied":applied,"ignored":ignored,"best_bid":book.bids.last_key_value(),"best_ask":book.asks.first_key_value(),"scope":"L2 replay only; no trading"})
     );
     Ok(())
 }

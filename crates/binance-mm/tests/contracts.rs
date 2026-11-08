@@ -145,3 +145,33 @@ fn protocol_ambiguity_and_decimal() {
     assert_eq!(atoms("0.0001", 4).unwrap(), 1);
     assert!(atoms("0.00001", 4).is_err());
 }
+
+#[test]
+fn finite_snapshot_coverage_cannot_be_invented_from_outer_updates() {
+    let mut b = book();
+    b.apply(1, &delta(9, 10, 8)).unwrap();
+    assert!(b.tradable());
+    assert_eq!(b.quantity_at(1, 98).unwrap(), None);
+    assert_eq!(b.quantity_at(1, 100).unwrap(), Some(0));
+    let mut d = delta(11, 11, 10);
+    d.b = vec![["99".into(), "0".into()], ["90".into(), "5".into()]];
+    b.apply(1, &d).unwrap();
+    assert!(b.ready);
+    assert!(!b.tradable());
+    assert_eq!(b.quantity_at(1, 90).unwrap(), Some(5));
+    assert_eq!(b.quantity_at(1, 98).unwrap(), None);
+}
+
+#[test]
+fn prospective_cross_rejects_both_sides_atomically() {
+    let mut b = book();
+    b.apply(1, &delta(9, 10, 8)).unwrap();
+    let mut d = delta(11, 11, 10);
+    d.b = vec![["99".into(), "0".into()], ["103".into(), "5".into()]];
+    d.a = vec![["101".into(), "0".into()], ["102".into(), "5".into()]];
+    assert!(b.apply(1, &d).is_err());
+    assert_eq!(b.bids.get(&99), Some(&10));
+    assert_eq!(b.asks.get(&101), Some(&10));
+    assert_eq!(b.last, 10);
+    assert!(!b.ready);
+}
