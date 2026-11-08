@@ -192,11 +192,15 @@ impl SparseGenerator {
         let mut probability = vec![0.0; n];
         probability[0] = 1.0;
         if nu == 0.0 || dt == 0.0 {
+            let reward = self.reward_rates[0] * dt;
+            if !reward.is_finite() {
+                return Err("CTMC reward overflow".into());
+            }
             return Ok(Propagation {
                 probabilities: probability,
                 poisson_error_bound: 0.0,
                 unsupported_mass: 0.0,
-                expected_reward: self.reward_rates[0] * dt,
+                expected_reward: reward,
                 reward_error_bound: 0.0,
                 matrix_products: 0,
             });

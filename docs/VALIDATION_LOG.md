@@ -103,3 +103,9 @@ Isolated branch codex/shared-request-budget based on foundation 51ba73f / PR #12
 `cargo test --locked --workspace`: 100 passed, including local TLS/WebSocket and actual Zstd tests. fmt, all-target clippy with warnings denied and diff checks passed. Rustc 1.98; MSRV1.94 not locally verified. No Rust dependency changes, venue quota constants, account connection, live send or cloud upload. Unknown response-counter overlap is retained conservatively and may bind request capacity; this is explicitly reported rather than guessed away. #14 still needs actual capability costs, timing/header evidence and atomic WAL/send integration.
 
 Published Fable-available child issues #13-#16 and own claim #17; parent #5/#8 have coordination comments. New issues are available tasks, not proof of Fable acceptance. Pending PR/main capabilities remain separate.
+
+## 2026-11-08: reviewed integration candidate
+
+Combined PR #3/#4/#10/#11/#12/#18 on an isolated worktree, preserving both structural-sharing/active-index performance changes and all safety/command-generation fields. Added four independent integration regressions and fixed corrupt-budget restoration plus zero-jump CTMC reward overflow. Explicit Zstd installation added to CI.
+
+Local candidate checks: 112 workspace tests passed (one manual performance test ignored in normal run); manual release complexity test passed separately; fmt, all-target clippy, docs with warnings denied, release build, CLI smoke and diff checks passed. GitHub stable/MSRV/audit checks are still required on the published candidate. Details and scope limits: INTEGRATION_REVIEW_20261108.md. This does not validate account execution or production operation.

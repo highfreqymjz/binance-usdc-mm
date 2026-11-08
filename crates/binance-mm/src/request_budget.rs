@@ -118,7 +118,90 @@ impl RequestBudget {
             maximum_windows,
         })
     }
+    fn validate_accounting(&self) -> Result<()> {
+        validate_limits(self.version, &self.limits)?;
+        if self.maximum_reservations == 0
+            || self.maximum_windows == 0
+            || self.reservations.len() > self.maximum_reservations
+        {
+            return Err("invalid request accounting capacity".into());
+        }
+        if !self.protected.is_empty() {
+            self.validate_costs(&self.protected)?;
+        }
+        let mut serials = std::collections::BTreeSet::new();
+        let mut expected: BTreeMap<(String, u64), (u64, u64)> = BTreeMap::new();
+        for (id, r) in &self.reservations {
+            if id.is_empty()
+                || id.len() > 128
+                || r.serial == 0
+                || r.serial > self.last_serial
+                || !serials.insert(r.serial)
+                || r.version == 0
+                || r.version > self.version
+                || r.windows.len() != r.costs.len()
+            {
+                return Err("invalid restored request identity/schema".into());
+            }
+            self.validate_costs(&r.costs)?;
+            for (dimension, cost) in &r.costs {
+                let starts = self.windows(dimension, r.interval)?;
+                if r.windows.get(dimension) != Some(&starts) {
+                    return Err("restored request windows differ from accounting domain".into());
+                }
+                for start in starts {
+                    if start
+                        .checked_add(self.limits[dimension].window_ms)
+                        .is_some_and(|end| end <= self.latest_server_lower_ms)
+                    {
+                        continue;
+                    }
+                    let value = expected.entry((dimension.clone(), start)).or_default();
+                    match r.state {
+                        AttemptState::Prepared => {
+                            value.0 = value
+                                .0
+                                .checked_add(*cost)
+                                .ok_or("restored reservation overflow")?
+                        }
+                        AttemptState::Attempted
+                        | AttemptState::Unknown
+                        | AttemptState::Resolved => {
+                            value.1 = value
+                                .1
+                                .checked_add(*cost)
+                                .ok_or("restored attempt overflow")?
+                        }
+                        AttemptState::Abandoned => {}
+                    }
+                }
+            }
+        }
+        for (dimension, windows) in &self.usage {
+            let width = self
+                .limits
+                .get(dimension)
+                .ok_or("unknown restored counter dimension")?
+                .window_ms;
+            for (start, usage) in windows {
+                if start % width != 0 {
+                    return Err("misaligned restored counter window".into());
+                }
+                let debit = expected
+                    .remove(&(dimension.clone(), *start))
+                    .unwrap_or_default();
+                if (usage.reserved, usage.attempted) != debit {
+                    return Err("restored request debit mismatch".into());
+                }
+            }
+        }
+        if expected.values().any(|v| *v != (0, 0)) {
+            return Err("missing restored request debit bucket".into());
+        }
+        Ok(())
+    }
     fn transact<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.validate_accounting()?;
         let mut next = self.clone();
         let result = action(&mut next)?;
         *self = next;
@@ -403,6 +486,7 @@ impl RequestBudget {
         })
     }
     pub fn mark_unknown(&mut self, id: &str, serial: u64) -> Result<()> {
+        self.validate_accounting()?;
         let request = self.reservations.get_mut(id).ok_or("missing request")?;
         if request.serial != serial
             || !matches!(
@@ -418,6 +502,7 @@ impl RequestBudget {
     /// Definitive response (success OR rejection) resolves transport ambiguity,
     /// not exchange order state, and does not refund consumed request capacity.
     pub fn resolve(&mut self, id: &str, serial: u64) -> Result<()> {
+        self.validate_accounting()?;
         let request = self.reservations.get_mut(id).ok_or("missing request")?;
         if request.serial != serial
             || !matches!(
