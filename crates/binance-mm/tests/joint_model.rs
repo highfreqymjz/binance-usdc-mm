@@ -831,3 +831,28 @@ fn standalone_model_job_roundtrips_nonempty_trade_maps() {
         7
     );
 }
+
+#[test]
+fn ctmc_reward_truncation_has_its_own_units_and_bound() {
+    use binance_mm::joint::ctmc::SparseGenerator;
+    for rate in [1e9, -1e9] {
+        let generator = SparseGenerator {
+            states: vec![market()],
+            rows: vec![BTreeMap::from([(1, 1.0)]), BTreeMap::new()],
+            outside: 1,
+            reward_rates: vec![rate, rate],
+        };
+        let result = generator.propagate(2.0, 0.1, 100).unwrap();
+        let error = (result.expected_reward - 2.0 * rate).abs();
+        assert!(error > result.poisson_error_bound);
+        assert!(error <= result.reward_error_bound);
+        assert!(result.reward_error_bound < 2.0 * rate.abs());
+    }
+    let bad = SparseGenerator {
+        states: vec![market()],
+        rows: vec![BTreeMap::new()],
+        outside: 0,
+        reward_rates: vec![f64::NAN],
+    };
+    assert!(bad.propagate(1.0, 0.1, 100).is_err());
+}
