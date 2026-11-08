@@ -8,7 +8,8 @@ User requested code review followed by merging. This candidate integrates the re
 2. Combined persistent state maps and the active-order index with safety/command-generation fields. StateWire explicitly roundtrips safety, reduce-only identities, command generations and receipts. New terminal results and emergency intents update the same derived active index; restored indexes derive from primary order facts. Growing safety charge/reservation maps also use structural sharing.
 3. Preserved state-conditioned cancellation normalization in sampling, exposure likelihood, physical mechanics and CTMC, plus the separate CTMC reward truncation bound. A zero-jump propagation overflow previously returned success with infinite reward; it now fails explicitly.
 4. Request-budget restoration previously could omit reservation buckets/windows. Before a transactional operation, the component now validates dimensions, serial uniqueness, time-domain windows and debit totals against retained reservation states. Malformed restored data cannot gain readiness or silently skip debit accounting.
-5. CI explicitly installs Zstd for the actual archive tests introduced by the foundation, instead of assuming a runner happens to include it.
+5. Latest stable CI deprecated atomic fetch_update; replaced it with an equivalent MSRV-compatible checked CAS reservation loop and retained deny-warnings validation.
+6. CI explicitly installs Zstd for the actual archive tests introduced by the foundation, instead of assuming a runner happens to include it.
 
 ## Evidence
 

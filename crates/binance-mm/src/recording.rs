@@ -88,12 +88,24 @@ impl Recorder {
         if bytes > self.max_record {
             return Err("record exceeds recorder record bound".into());
         }
-        self.queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|next| *next <= self.byte_budget)
-            })
-            .map_err(|_| "recorder serialized-byte budget exhausted")?;
+        // Explicit CAS keeps the same all-or-nothing byte reservation on both
+        // MSRV and newer stable versions, where fetch_update was deprecated.
+        let mut used = self.queued_bytes.load(Ordering::Acquire);
+        loop {
+            let next = used
+                .checked_add(bytes)
+                .filter(|next| *next <= self.byte_budget)
+                .ok_or("recorder serialized-byte budget exhausted")?;
+            match self.queued_bytes.compare_exchange_weak(
+                used,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => used = actual,
+            }
+        }
         self.tx
             .as_ref()
             .ok_or("recorder closed")?
