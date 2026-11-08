@@ -206,6 +206,16 @@ pub struct Memory {
     pub h: Vec<Vec<f64>>,
 }
 impl Memory {
+    pub fn validate(&self, p: &Parameters) -> Result<()> {
+        if !self.time.is_finite()
+            || self.h.len() != p.channels.len()
+            || self.h.iter().any(|h| h.len() != p.beta.len()
+                || h.iter().any(|v| !v.is_finite() || *v < 0.0))
+        {
+            return Err("invalid memory/time or kernel version".into());
+        }
+        Ok(())
+    }
     pub fn empty(p: &Parameters, time: f64) -> Result<Self> {
         if !time.is_finite() {
             return Err("invalid memory origin".into());
@@ -235,6 +245,7 @@ impl Memory {
         Ok(())
     }
     pub fn rates(&self, p: &Parameters, features: &[f64]) -> Result<Vec<f64>> {
+        self.validate(p)?;
         let mut out = p.baseline(features)?;
         for (e, r) in p.excitation.iter().enumerate() {
             for (j, a) in r.iter().enumerate() {
@@ -249,6 +260,7 @@ impl Memory {
         Ok(out)
     }
     pub fn integrated_rate(&self, p: &Parameters, features: &[f64], end: f64) -> Result<f64> {
+        self.validate(p)?;
         if !end.is_finite() || end < self.time {
             return Err("invalid exposure interval".into());
         }
@@ -267,6 +279,7 @@ impl Memory {
         Ok(v)
     }
     pub fn excite(&mut self, p: &Parameters, event: usize, mark: &Mark) -> Result<()> {
+        self.validate(p)?;
         let c = p.channels.get(event).ok_or("unknown event channel")?;
         if mark.quantity <= 0 {
             return Err("invalid event mark".into());
@@ -298,6 +311,9 @@ pub fn exact_nll(
     end: f64,
     events: &[ExactEvent],
 ) -> Result<f64> {
+    if p.channels.iter().any(|c| matches!(c.kind, EventKind::RemoveBid | EventKind::RemoveAsk)) {
+        return Err("state-conditioned cancellation likelihood requires market paths".into());
+    }
     let mut memory = Memory::empty(p, origin)?;
     let mut features = initial_features.to_vec();
     let mut nll = 0.0;

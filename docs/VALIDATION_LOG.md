@@ -56,6 +56,14 @@
 
 `cargo test --locked --workspace` 共 81 项通过（包括本机回环 TLS/WebSocket），fmt、all-target clippy、diff 检查通过。独立端到端网络执行与真实账户核验尚未完成；精确范围、剩余工作和官方协议来源见 EXECUTION_SAFETY_ACCEPTANCE.md。
 
+## 2026-11-08：v2.1 研究与交付设计复核（仅文档）
+
+阅读用户附件、完整设计与实施/协作记录，并检查 main、public_facts、joint 的训练、控制和 MPC 接口。用户确认历史主要障碍是执行/数据/工程未贯通。新增设计第 28–34 节，修订模型的首版依赖、直接联合结果预测、边际成交单位价值、固定继续策略评价、证据合同和 D0–D4 交付顺序；同步 IMPLEMENTATION_STATUS 与 COLLABORATION。既有代码和此前未提交修改保留。
+
+核对原始论文与官方说明，来源及阅读限制记录于设计第 34 节。没有取得过去两年订单数据，也没有校准真实收益模型。远端 fetch 因 DNS 不可达失败，GitHub 连接器搜索返回仓库不可访问；本次不是远端全部 PR/issue 的完成度审查，没有推送或发布。
+
+验证：章节编号 0–34 连续、S/R 引用全部有定义；用 Decimal 复算单/双 lot 反例（+0.2/-0.1 USDC）和 0.2 bps 收益覆盖 1 USDC/日成本所需 50,000 日成交额；`git diff --check` 通过。仅文档改动，没有新增或重跑 Rust 测试，不引用旧 81 项测试作为本轮执行证据。没有连接账户、发送订单或声明系统已完成/盈利。
+
 ## 2026-11-08：工程底座方案审查及公共事实层
 
 修订方案见 FOUNDATION_REVIEW_AND_PLAN.md，保留事实/推断分离并补齐容量、单位、Mark T、重复语义、归档及安全实施顺序。新增 binance-protocol/market.rs、public_facts.rs、archive.rs 和 tests/public_truth.rs；修改 Book、capture、Journal、Recorder、CLI 和显式容量示例。

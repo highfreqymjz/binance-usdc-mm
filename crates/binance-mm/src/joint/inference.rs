@@ -114,6 +114,10 @@ pub struct HiddenModel {
     pub deliveries: Vec<Hazard>,
 }
 impl HiddenModel {
+    pub fn fingerprint(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self).map_err(|e| e.to_string())?)))
+    }
     pub fn validate(&self, budget: &Budget) -> Result<()> {
         budget.validate()?;
         validate_ensemble(&self.parameters, budget.tolerance, budget.iterations)?;
@@ -160,12 +164,67 @@ pub struct Diagnostics {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Belief {
+    pub kernel_sha256: String,
     pub hypotheses: Vec<Hypothesis>,
     pub available_at: f64,
     pub local_sequence: u64,
     pub diagnostics: Diagnostics,
 }
+impl Hypothesis {
+    pub fn validate(&self, model: &HiddenModel, budget: &Budget) -> Result<()> {
+        let p = model.parameters.get(self.parameter).ok_or("posterior parameter version mismatch")?;
+        self.market.validate()?;
+        self.memory.validate(p)?;
+        if !self.weight.is_finite() || self.weight < 0.0 || !self.origin.is_finite()
+            || self.origin > self.market.time || self.memory.time != self.market.time
+            || self.history.len() > budget.events || self.checkpoints.is_empty()
+            || self.checkpoints.len() > budget.events.saturating_mul(2).saturating_add(1)
+            || self.checkpoints[0].market.time != self.origin
+            || self.history.windows(2).any(|w| w[0].time > w[1].time)
+            || self.checkpoints.windows(2).any(|w| w[0].market.time > w[1].market.time)
+        { return Err("invalid posterior history or clocks".into()); }
+        let mut rebuilt = Memory::empty(p, self.origin)?;
+        for e in &self.history {
+            if !e.time.is_finite() || e.time < self.origin || e.time > self.market.time
+                || e.channel >= p.channels.len() || e.mark.quantity <= 0 {
+                return Err("invalid retained latent history".into());
+            }
+            rebuilt.advance(p, e.time)?;
+            rebuilt.excite(p, e.channel, &e.mark)?;
+        }
+        rebuilt.advance(p, self.market.time)?;
+        if rebuilt.h.iter().flatten().zip(self.memory.h.iter().flatten())
+            .any(|(a,b)| (a-b).abs() > budget.tolerance * (1.0+a.abs())) {
+            return Err("posterior memory was not warmed under this kernel".into());
+        }
+        for c in &self.checkpoints {
+            c.market.validate()?;
+            if c.parameter >= model.parameters.len() || c.market.time > self.market.time {
+                return Err("invalid delayed source checkpoint".into());
+            }
+        }
+        if self.source_cursors.iter().any(|(k,t)| k.is_empty() || !t.is_finite() || *t < self.origin || *t > self.market.time)
+            || self.trade_cursors.iter().any(|(k,c)| k.is_empty() || c.values().any(|q| *q < 0)) {
+            return Err("invalid observation cursors".into());
+        }
+        Ok(())
+    }
+}
 impl Belief {
+    pub fn validate(&self, model: &HiddenModel, budget: &Budget) -> Result<()> {
+        model.validate(budget)?;
+        if self.kernel_sha256 != model.fingerprint()? || !self.available_at.is_finite()
+            || self.hypotheses.len() > budget.states
+            || (positive_mass(&self.hypotheses.iter().map(|h| h.weight).collect::<Vec<_>>())? - 1.0).abs() > budget.tolerance {
+            return Err("invalid posterior mass, capacity or kernel version".into());
+        }
+        for h in &self.hypotheses {
+            h.validate(model, budget)?;
+            if h.market.time != self.available_at { return Err("posterior availability mismatch".into()); }
+        }
+        Ok(())
+    }
+
     pub fn new(model: &HiddenModel, market: Market, budget: &Budget) -> Result<Self> {
         model.validate(budget)?;
         market.validate()?;
@@ -191,6 +250,7 @@ impl Belief {
             }
         }
         Ok(Self {
+            kernel_sha256: model.fingerprint()?,
             hypotheses,
             available_at: time,
             local_sequence: 0,
@@ -208,7 +268,9 @@ impl Belief {
         budget: &Budget,
     ) -> Result<Diagnostics> {
         observation.validate(self.available_at, self.local_sequence)?;
-        model.validate(budget)?;
+        self.validate(model, budget)?;
+        let mut trial_rng = rng.clone();
+        let rng_trial = &mut trial_rng;
         if paths == 0 || paths > budget.states {
             return Err("invalid bridge path budget".into());
         }
@@ -218,12 +280,12 @@ impl Belief {
         }
         let mut resampled_mass = 0.0;
         // Particle allocation samples joint (r,z,theta), preserving correlations.
-        branches = resample(&branches, paths, rng)?;
+        branches = resample(&branches, paths, rng_trial)?;
         let mut particles = propagate(
             branches,
             model,
             observation.received_at,
-            rng,
+            rng_trial,
             budget,
             &mut resampled_mass,
         )?;
@@ -238,7 +300,7 @@ impl Belief {
             let source = if width == 0.0 {
                 lower
             } else {
-                lower + rng.uniform() * width
+                lower + rng_trial.uniform() * width
             };
             if h.source_cursors
                 .get(&observation.source)
@@ -286,6 +348,7 @@ impl Belief {
             maximum_normalized_weight,
             exhausted: effective_samples < 2.0,
         };
+        *rng = trial_rng;
         self.hypotheses = particles;
         self.available_at = observation.received_at;
         self.local_sequence = observation.local_sequence;
@@ -371,6 +434,8 @@ pub fn propagate(
     budget: &Budget,
     resampled_mass: &mut f64,
 ) -> Result<Vec<Hypothesis>> {
+    model.validate(budget)?;
+    for h in &paths { h.validate(model, budget)?; }
     for _ in 0..budget.events {
         let mut next = Vec::new();
         let mut complete = true;
@@ -425,6 +490,11 @@ pub fn advance_kernel(
     rng: &mut Random,
     budget: &Budget,
 ) -> Result<Option<LatentEvent>> {
+    let p = model.parameters.get(h.parameter).ok_or("posterior parameter version mismatch")?;
+    h.memory.validate(p)?;
+    if !end.is_finite() || end < h.market.time || h.memory.time != h.market.time {
+        return Err("invalid shared kernel clocks".into());
+    }
     for _ in 0..budget.events {
         let source = h.parameter;
         let switch_rate = model.state_rates[source] + model.change_rates[source];

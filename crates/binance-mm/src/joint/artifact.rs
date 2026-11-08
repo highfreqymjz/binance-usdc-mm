@@ -122,6 +122,7 @@ impl Artifact {
     }
     pub fn check_support(&self, belief: &Belief, order_lots: i64, inventory: i64) -> Result<()> {
         self.verify()?;
+        belief.validate(&self.model, &self.budget)?;
         if belief.hypotheses.is_empty() {
             return Err("empty posterior has no calibrated support".into());
         }

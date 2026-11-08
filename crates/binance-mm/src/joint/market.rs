@@ -328,10 +328,11 @@ impl Market {
             let price = anchor.checked_add(mark.offset).ok_or("price overflow")?;
             self.depth(side, price)?;
             let book = if side == 1 { &self.bids } else { &self.asks };
-            let Some(level) = book.get(&price) else {
-                return Ok(vec![(next, 1.0)]);
-            };
-            let count = mark.quantity.min(level.external()?);
+            let level = book.get(&price).ok_or("cancellation on absent level")?;
+            let count = mark.quantity;
+            if count > level.external()? {
+                return Err("cancellation mark exceeds removable external quantity".into());
+            }
             let outcomes = cancellation_splits(level, count, self.time, cancel, budget)?;
             let mut result = Vec::with_capacity(outcomes.len());
             for (split, prob) in outcomes {
@@ -478,6 +479,68 @@ pub struct LatentEvent {
     pub channel: usize,
     pub mark: Mark,
 }
+/// Cancellation marks are conditioned on removable external volume at each
+/// offset. Channel intensity is unchanged when Z>0 and disabled when Z=0.
+/// The SAME normalizer is used for sampling and augmented-path likelihood.
+fn cancellation_ranges(market: &Market, kind: EventKind, law: &super::hawkes::MarkLaw)
+    -> Result<Vec<(i64, i64, i64, f64, bool)>> {
+    let (b, a) = market.best()?;
+    let side = if kind == EventKind::RemoveBid { 1 } else { -1 };
+    let anchor = if side == 1 { b } else { a };
+    let book = if side == 1 { &market.bids } else { &market.asks };
+    let available = |offset: i64| -> Result<i64> {
+        let price = anchor.checked_add(offset).ok_or("mark offset overflow")?;
+        // Unknown coverage is excluded from this explicitly conditioned law.
+        if price <= 0 || (side == 1 && price < market.bid_floor)
+            || (side == -1 && price > market.ask_ceiling) { return Ok(0); }
+        book.get(&price).map_or(Ok(0), Level::external)
+    };
+    let mut ranges = Vec::new();
+    for bin in &law.bins {
+        let hi = bin.upper.min(available(bin.offset)?);
+        if hi >= bin.lower && bin.probability > 0.0 {
+            ranges.push((bin.lower, hi, bin.offset,
+                bin.probability * (hi-bin.lower+1) as f64 / (bin.upper-bin.lower+1) as f64, false));
+        }
+    }
+    let hi = available(law.tail_offset)?;
+    if hi >= law.tail_start && law.tail_probability > 0.0 {
+        let mass = -((hi-law.tail_start+1) as f64 * (-law.tail_success).ln_1p()).exp_m1();
+        ranges.push((law.tail_start, hi, law.tail_offset, law.tail_probability * mass, true));
+    }
+    Ok(ranges)
+}
+pub fn mark_normalizer(market: &Market, kind: EventKind, law: &super::hawkes::MarkLaw) -> Result<f64> {
+    if !matches!(kind, EventKind::RemoveBid | EventKind::RemoveAsk) { return Ok(1.0); }
+    Ok(cancellation_ranges(market, kind, law)?.iter().map(|r| r.3).sum())
+}
+pub fn mark_log_probability(market: &Market, kind: EventKind, law: &super::hawkes::MarkLaw, mark: &Mark) -> Result<f64> {
+    let z = mark_normalizer(market, kind, law)?;
+    if z <= 0.0 { return Ok(f64::NEG_INFINITY); }
+    if matches!(kind, EventKind::RemoveBid | EventKind::RemoveAsk)
+        && !cancellation_ranges(market, kind, law)?.iter().any(|r| r.2 == mark.offset && r.0 <= mark.quantity && mark.quantity <= r.1) {
+        return Ok(f64::NEG_INFINITY);
+    }
+    Ok(law.log_probability(mark) - z.ln())
+}
+fn sample_mark(market: &Market, kind: EventKind, law: &super::hawkes::MarkLaw, rng: &mut Random) -> Result<Mark> {
+    if !matches!(kind, EventKind::RemoveBid | EventKind::RemoveAsk) { return law.sample(rng); }
+    let ranges = cancellation_ranges(market, kind, law)?;
+    let r = &ranges[rng.categorical(&ranges.iter().map(|r| r.3).collect::<Vec<_>>())?];
+    let quantity = if r.4 {
+        let cdf = -((r.1-r.0+1) as f64 * (-law.tail_success).ln_1p()).exp_m1();
+        let excess = (-rng.uniform()*cdf).ln_1p() / (-law.tail_success).ln_1p();
+        r.0.checked_add((excess.floor() as i64).min(r.1-r.0)).ok_or("conditional mark overflow")?
+    } else { r.0 + (rng.uniform() * (r.1-r.0+1) as f64).floor() as i64 };
+    Ok(Mark { quantity, offset: r.2 })
+}
+pub fn conditioned_rates(p: &Parameters, memory: &Memory, market: &Market) -> Result<Vec<f64>> {
+    let mut rates = memory.rates(p, &market.features()?)?;
+    for (r, c) in rates.iter_mut().zip(&p.channels) {
+        if mark_normalizer(market, c.kind, &c.marks)? == 0.0 { *r = 0.0; }
+    }
+    Ok(rates)
+}
 /// Exact thinning for bounded QR baseline with decaying nonnegative excitation.
 /// Geometry remains constant between events. Command boundaries call this again.
 pub fn next_event(
@@ -491,9 +554,8 @@ pub fn next_event(
     if !end.is_finite() || end < memory.time {
         return Err("invalid simulation horizon".into());
     }
-    let features = market.features()?;
     for _ in 0..budget.events {
-        let upper: f64 = memory.rates(p, &features)?.iter().sum();
+        let upper: f64 = conditioned_rates(p, memory, market)?.iter().sum();
         if upper == 0.0 {
             memory.advance(p, end)?;
             return Ok(None);
@@ -504,11 +566,12 @@ pub fn next_event(
             return Ok(None);
         }
         memory.advance(p, t)?;
-        let rates = memory.rates(p, &features)?;
+        let rates = conditioned_rates(p, memory, market)?;
         let actual: f64 = rates.iter().sum();
         if rng.uniform() * upper < actual {
             let channel = rng.categorical(&rates)?;
-            let mark = p.channels[channel].marks.sample(rng)?;
+            let c = &p.channels[channel];
+            let mark = sample_mark(market, c.kind, &c.marks, rng)?;
             memory.excite(p, channel, &mark)?;
             return Ok(Some(LatentEvent {
                 time: t,

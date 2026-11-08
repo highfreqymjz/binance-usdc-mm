@@ -2,6 +2,8 @@
 //! model; conversion to exchange atoms is explicit at the boundary. Model output
 //! is not execution authorization. All resource truncations are reported or fail.
 pub mod artifact;
+pub mod outcome;
+pub mod direct;
 pub mod control;
 pub mod ctmc;
 pub mod hawkes;

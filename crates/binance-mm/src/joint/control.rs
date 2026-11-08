@@ -810,6 +810,7 @@ pub fn rollout(
     budget: &Budget,
 ) -> Result<PathValue> {
     model.validate(budget)?;
+    hypothesis.validate(model, budget)?;
     config.validate(model, hypothesis.market.time)?;
     let start = hypothesis.market.time;
     let initial_wealth = config.initial_cash
@@ -1034,7 +1035,8 @@ pub fn evaluate(
     mut policy_factory: impl FnMut() -> Box<dyn Policy>,
     budget: &Budget,
 ) -> Result<Evaluation> {
-    if seeds.len() < 2 {
+    belief.validate(model, budget)?;
+    if seeds.len() < 2 || seeds.iter().collect::<BTreeSet<_>>().len() != seeds.len() {
         return Err("at least two independent paths required for Monte Carlo error".into());
     }
     let mut mean = 0.0;

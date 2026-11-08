@@ -360,6 +360,7 @@ pub fn rewarm(belief: &Belief, model: &HiddenModel) -> Result<Belief> {
         memory.advance(p, h.market.time)?;
         h.memory = memory;
     }
+    next.kernel_sha256 = model.fingerprint()?;
     Ok(next)
 }
 
