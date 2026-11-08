@@ -2,12 +2,13 @@
 use crate::{
     journal::Journal,
     ledger::{Ledger, Trade},
-    orders::{Order, Pending, exposure},
+    orders::{Order, Pending, exposure_of},
     risk::RiskMandate,
 };
 use binance_protocol::Result;
+use imbl::{OrdMap, OrdSet};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Accounting {
     pub units: binance_protocol::Units,
@@ -79,16 +80,56 @@ pub enum Event {
         version: u64,
     },
 }
+/// Event-sourced state. Maps are persistent (structurally shared), so the copy that
+/// `apply` makes for all-or-nothing transitions costs O(1) instead of O(history).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StateWire")]
 pub struct State {
     pub config: Config,
     pub ledger: Ledger,
-    pub orders: BTreeMap<String, Order>,
-    pub sent: BTreeMap<String, bool>,
-    pub intent_rules: BTreeMap<String, u64>,
+    pub orders: OrdMap<String, Order>,
+    pub sent: OrdMap<String, bool>,
+    pub intent_rules: OrdMap<String, u64>,
     pub generation: u64,
     #[serde(default)]
     pub evidence: crate::private_state::Evidence,
+    /// Client IDs of non-terminal orders. Terminal orders stay in `orders` so late
+    /// duplicates and fills still deduplicate, but exposure and capacity scan only this.
+    /// Derived data: never serialized, rebuilt from `orders` on deserialization.
+    #[serde(skip)]
+    active: OrdSet<String>,
+}
+/// Serialized form of `State`; the derived `active` index is rebuilt, never trusted.
+#[derive(Deserialize)]
+struct StateWire {
+    config: Config,
+    ledger: Ledger,
+    orders: OrdMap<String, Order>,
+    sent: OrdMap<String, bool>,
+    intent_rules: OrdMap<String, u64>,
+    generation: u64,
+    #[serde(default)]
+    evidence: crate::private_state::Evidence,
+}
+impl From<StateWire> for State {
+    fn from(w: StateWire) -> Self {
+        let active = w
+            .orders
+            .iter()
+            .filter(|(_, order)| !order.terminal)
+            .map(|(id, _)| id.clone())
+            .collect();
+        Self {
+            config: w.config,
+            ledger: w.ledger,
+            orders: w.orders,
+            sent: w.sent,
+            intent_rules: w.intent_rules,
+            generation: w.generation,
+            evidence: w.evidence,
+            active,
+        }
+    }
 }
 impl State {
     pub fn new(config: Config) -> Result<Self> {
@@ -115,17 +156,35 @@ impl State {
                 None => Ledger::new(config.symbol.clone(), config.initial_cash),
             },
             config,
-            orders: BTreeMap::new(),
-            sent: BTreeMap::new(),
-            intent_rules: BTreeMap::new(),
+            orders: OrdMap::new(),
+            sent: OrdMap::new(),
+            intent_rules: OrdMap::new(),
             generation: 0,
             evidence: crate::private_state::Evidence::default(),
+            active: OrdSet::new(),
         })
     }
     fn order(&mut self, id: &str) -> Result<&mut Order> {
         self.orders
             .get_mut(id)
             .ok_or("unknown local order requires reconciliation".into())
+    }
+    /// Non-terminal orders, i.e. every order that can still add reachable exposure.
+    pub fn active_orders(&self) -> impl Iterator<Item = (&String, &Order)> + '_ {
+        self.active
+            .iter()
+            .filter_map(|id| self.orders.get(id).map(|order| (id, order)))
+    }
+    /// Re-derive index membership after any event that may create or finish an order.
+    fn sync_active(&mut self, id: &str) {
+        match self.orders.get(id) {
+            Some(order) if !order.terminal => {
+                self.active.insert(id.to_owned());
+            }
+            _ => {
+                self.active.remove(id);
+            }
+        }
     }
     pub fn apply(&mut self, event: &Event) -> Result<()> {
         let mut next = self.clone();
@@ -156,13 +215,12 @@ impl State {
                 {
                     return Err("invalid intent identity/version".into());
                 }
-                if self.orders.values().filter(|o| !o.terminal).count()
-                    >= self.config.maximum_orders
-                {
+                if self.active.len() >= self.config.maximum_orders {
                     return Err("order storage capacity".into());
                 }
                 self.orders
                     .insert(client_id.clone(), Order::new(*side, *total)?);
+                self.sync_active(client_id);
                 self.sent.insert(client_id.clone(), false);
                 self.intent_rules
                     .insert(client_id.clone(), self.config.rule_version);
@@ -196,6 +254,7 @@ impl State {
             } => {
                 self.order(client_id)?
                     .reconcile(*total, *filled, *terminal)?;
+                self.sync_active(client_id);
             }
             Event::BeginCancel { client_id } => {
                 self.order(client_id)?.begin(Pending::Cancel)?;
@@ -374,19 +433,36 @@ impl State {
                 // Ordinary fills and duplicate NEWs cannot acknowledge a pending amend/cancel.
             }
         }
+        self.sync_active(&e.client_id);
         Ok(())
     }
     fn check_exposure(&self) -> Result<()> {
         if !self.evidence.issues.is_empty() || self.ledger.missing_fees() != 0 {
             return Err("unresolved private evidence blocks new risk".into());
         }
-        let orders = self.orders.values().cloned().collect::<Vec<_>>();
-        let (lo, hi) = exposure(self.ledger.position, &orders)?;
+        // Terminal orders have a zero remaining bound, so scanning the active index gives
+        // the same bound as scanning all orders. A missing entry would understate exposure.
+        let mut active = Vec::with_capacity(self.active.len());
+        for id in &self.active {
+            active.push(
+                self.orders
+                    .get(id)
+                    .ok_or("active order index out of sync")?,
+            );
+        }
+        let (lo, hi) = exposure_of(self.ledger.position, active)?;
         self.config.mandate.exposure(lo, hi)
     }
     pub fn restart(&mut self) {
-        for (id, order) in &mut self.orders {
-            if self.sent.get(id) == Some(&true) {
+        // Terminal orders never keep a pending command, so only active orders can time out.
+        let sent: Vec<String> = self
+            .active
+            .iter()
+            .filter(|id| self.sent.get(*id) == Some(&true))
+            .cloned()
+            .collect();
+        for id in sent {
+            if let Some(order) = self.orders.get_mut(&id) {
                 order.timeout()
             }
         }

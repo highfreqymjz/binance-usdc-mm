@@ -33,3 +33,13 @@
 `cargo audit` 在 main（6df3562）上报出 6 个漏洞和 1 个 unsound 警告：rustls 0.23.40（RUSTSEC-2026-0285、-0346、-0348、-0349）、rustls-webpki 0.103.13（RUSTSEC-2026-0382）、webpki-roots 1.0.7（RUSTSEC-2026-0381），以及 anyhow 1.0.102（RUSTSEC-2026-0190，unsound）。只更新了 Cargo.lock：rustls 0.23.46、rustls-webpki 0.103.16、webpki-roots 1.0.11、anyhow 1.0.104，全部兼容 MSRV 1.94。
 
 本地结果（macOS arm64，rustc 1.99.1 与 1.94.0）：fmt、clippy、stable 58 项测试、1.94.0 58 项测试、文档构建、release 构建、CLI 冒烟、`cargo audit` 均通过。GitHub Actions 在本分支的结果见 PR。只验证了工程检查，不涉及账户、网络交易或盈利。
+
+## 2026-11-08：运行时事件处理复杂度
+
+问题：`State::apply` 为保证全有或全无，每个事件复制整个状态；`DurableEngine::apply` 再复制一次，`PrivateFrame` 复制第三次。同时容量计数、`check_exposure`、`missing_fees` 和 `Evidence::bind` 都会扫描全部历史。已结束订单从不清理，所以每个事件的成本随运行时间线性增长。
+
+测量方法：release 构建，Apple M5 Max、48 GB、macOS 27.3、rustc 1.99.1。先构建 N 张已结束订单的历史，再计时 300（修复前）或 1,000（修复后）个“下单→发送→终态观察”循环，取每个事件的平均耗时。修复前每事件平均：0 张历史时 10.7 µs，1k 时 76.2 µs，5k 时 353 µs，10k 时 806 µs，20k 时 1,566 µs。修复后：1k 时 1.86 µs，20k 时 2.40 µs，100k 时 3.19 µs。复现命令：`cargo test --release -p binance-mm --test state_scaling -- --ignored --nocapture`。
+
+修复：用持久化映射（imbl）保存状态，复制成本为 O(1)；未结束订单索引、缺费计数与 client→order 反向索引替代全量扫描；派生索引不写入序列化结果，反序列化时从主数据重建。
+
+验证：workspace 60 项测试通过，其中新增 `derived_indexes_match_full_scan_and_rebuild`（40 个随机种子、每个 400 步）与 `terminal_orders_leave_capacity_and_exposure`。README 的 `scenario`、`recover`、`replay-private`（及其 `recover`）、`replay` 输出与 main 逐字节相同，生成的 WAL 也逐字节相同。已结束订单的保留策略和每事件 fsync 仍未处理。只验证了离线合成数据，不涉及账户、网络交易或盈利。

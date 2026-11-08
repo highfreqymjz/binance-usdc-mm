@@ -4,18 +4,54 @@ use binance_protocol::{
     account::{AccountUpdate, Balance, Position},
     private::Execution,
 };
+use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(from = "EvidenceWire")]
 pub struct Evidence {
-    pub order_ids: BTreeMap<u64, String>,
-    pub trade_owners: BTreeMap<u64, String>,
-    pub latest_orders: BTreeMap<String, Execution>,
+    pub order_ids: OrdMap<u64, String>,
+    pub trade_owners: OrdMap<u64, String>,
+    pub latest_orders: OrdMap<String, Execution>,
     pub balances: BTreeMap<String, (u64, Balance)>,
     pub positions: BTreeMap<String, (u64, Position)>,
     /// Sticky issues need explicit recovery evidence, never a timeout to clear.
     pub issues: BTreeSet<String>,
     pub account_reason: Option<String>,
+    /// Reverse index of `order_ids` (client ID → exchange order ID), maintained together
+    /// with it so that binding does not scan every exchange order ever seen.
+    /// Derived data: never serialized, rebuilt from `order_ids` on deserialization.
+    #[serde(skip)]
+    client_order_ids: OrdMap<String, u64>,
+}
+#[derive(Deserialize)]
+struct EvidenceWire {
+    order_ids: OrdMap<u64, String>,
+    trade_owners: OrdMap<u64, String>,
+    latest_orders: OrdMap<String, Execution>,
+    balances: BTreeMap<String, (u64, Balance)>,
+    positions: BTreeMap<String, (u64, Position)>,
+    issues: BTreeSet<String>,
+    account_reason: Option<String>,
+}
+impl From<EvidenceWire> for Evidence {
+    fn from(w: EvidenceWire) -> Self {
+        let client_order_ids = w
+            .order_ids
+            .iter()
+            .map(|(order_id, client)| (client.clone(), *order_id))
+            .collect();
+        Self {
+            order_ids: w.order_ids,
+            trade_owners: w.trade_owners,
+            latest_orders: w.latest_orders,
+            balances: w.balances,
+            positions: w.positions,
+            issues: w.issues,
+            account_reason: w.account_reason,
+            client_order_ids,
+        }
+    }
 }
 impl Evidence {
     pub fn bind(&mut self, e: &Execution) -> Result<()> {
@@ -24,10 +60,8 @@ impl Evidence {
         {
             return Err("exchange order ID bound to conflicting client ID".into());
         }
-        if self
-            .order_ids
-            .iter()
-            .any(|(id, client)| *id != e.order_id && client == &e.client_id)
+        if let Some(order_id) = self.client_order_ids.get(&e.client_id)
+            && *order_id != e.order_id
         {
             return Err("client ID reused across exchange orders".into());
         }
@@ -40,6 +74,8 @@ impl Evidence {
             self.trade_owners.insert(trade, e.client_id.clone());
         }
         self.order_ids.insert(e.order_id, e.client_id.clone());
+        self.client_order_ids
+            .insert(e.client_id.clone(), e.order_id);
         Ok(())
     }
     pub fn account(&mut self, a: &AccountUpdate, economic_position: i64) {
