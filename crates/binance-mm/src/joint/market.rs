@@ -2,7 +2,7 @@
 //! External cancellations are integrated over all feasible queue-segment splits.
 use super::{
     Budget,
-    hawkes::{EventKind, Mark, Memory, Parameters},
+    hawkes::{EventKind, Mark, MarkContext, Memory, Parameters},
     numeric::{Random, normalize_log},
 };
 use binance_protocol::Result;
@@ -74,6 +74,38 @@ pub struct Cancellation {
     pub rank_coefficient: f64,
 }
 impl Market {
+    pub fn mark_context(&self, p: &Parameters) -> Result<MarkContext> {
+        let (bid, ask) = self.best()?;
+        let mut bounds = Vec::with_capacity(p.channels.len());
+        for c in &p.channels {
+            let side = match c.kind {
+                EventKind::RemoveBid => 1,
+                EventKind::RemoveAsk => -1,
+                _ => {
+                    bounds.push(None);
+                    continue;
+                }
+            };
+            let anchor = if side == 1 { bid } else { ask };
+            let mut quantities = BTreeMap::new();
+            for offset in c
+                .marks
+                .bins
+                .iter()
+                .map(|b| b.offset)
+                .chain([c.marks.tail_offset])
+            {
+                let price = anchor
+                    .checked_add(offset)
+                    .ok_or("mark support price overflow")?;
+                self.depth(side, price)?;
+                let book = if side == 1 { &self.bids } else { &self.asks };
+                quantities.insert(offset, book.get(&price).map_or(Ok(0), Level::external)?);
+            }
+            bounds.push(Some(quantities));
+        }
+        Ok(MarkContext { bounds })
+    }
     pub fn validate(&self) -> Result<()> {
         if !self.time.is_finite()
             || !self.reference.is_finite()
@@ -328,10 +360,13 @@ impl Market {
             let price = anchor.checked_add(mark.offset).ok_or("price overflow")?;
             self.depth(side, price)?;
             let book = if side == 1 { &self.bids } else { &self.asks };
-            let Some(level) = book.get(&price) else {
-                return Ok(vec![(next, 1.0)]);
-            };
-            let count = mark.quantity.min(level.external()?);
+            let level = book
+                .get(&price)
+                .ok_or("cancellation targets absent liquidity")?;
+            if mark.quantity > level.external()? {
+                return Err("cancellation exceeds external liquidity".into());
+            }
+            let count = mark.quantity;
             let outcomes = cancellation_splits(level, count, self.time, cancel, budget)?;
             let mut result = Vec::with_capacity(outcomes.len());
             for (split, prob) in outcomes {
@@ -492,8 +527,16 @@ pub fn next_event(
         return Err("invalid simulation horizon".into());
     }
     let features = market.features()?;
+    let context = market.mark_context(p)?;
+    let enabled = context.enabled(p)?;
     for _ in 0..budget.events {
-        let upper: f64 = memory.rates(p, &features)?.iter().sum();
+        let upper: f64 = memory
+            .rates(p, &features)?
+            .iter()
+            .zip(&enabled)
+            .filter(|(_, on)| **on)
+            .map(|(v, _)| *v)
+            .sum();
         if upper == 0.0 {
             memory.advance(p, end)?;
             return Ok(None);
@@ -504,11 +547,19 @@ pub fn next_event(
             return Ok(None);
         }
         memory.advance(p, t)?;
-        let rates = memory.rates(p, &features)?;
+        let mut rates = memory.rates(p, &features)?;
+        for (r, on) in rates.iter_mut().zip(&enabled) {
+            if !on {
+                *r = 0.0;
+            }
+        }
         let actual: f64 = rates.iter().sum();
         if rng.uniform() * upper < actual {
             let channel = rng.categorical(&rates)?;
-            let mark = p.channels[channel].marks.sample(rng)?;
+            let mark = match &context.bounds[channel] {
+                Some(b) => p.channels[channel].marks.sample_bounded(b, rng)?,
+                None => p.channels[channel].marks.sample(rng)?,
+            };
             memory.excite(p, channel, &mark)?;
             return Ok(Some(LatentEvent {
                 time: t,

@@ -1,5 +1,7 @@
 # 项目协作
 
+详细协作、认领与阶段验收流程见 [COLLABORATION.md](docs/COLLABORATION.md)。
+
 唯一设计基准为 `docs/FINAL_SYSTEM_DESIGN.md`；真实完成情况见 `docs/IMPLEMENTATION_STATUS.md`，验证记录见 `docs/VALIDATION_LOG.md`。先阅读这三份文档，再认领实现范围。
 
 ## 工作方式

@@ -81,6 +81,27 @@ impl Order {
         self.pending = p;
         Ok(())
     }
+    /// A definitive rejection resolves the command, not necessarily the order.
+    /// In particular a rejected cancel leaves all remaining quantity live.
+    pub fn reject_command(&mut self) -> Result<()> {
+        match self.pending {
+            Pending::Place | Pending::UnknownPlace => {
+                if self.filled != 0 {
+                    return Err("rejected placement conflicts with confirmed executions".into());
+                }
+                self.terminal = true;
+            }
+            Pending::Cancel | Pending::UnknownCancel => {}
+            Pending::Amend { .. } | Pending::UnknownAmend { .. } => {
+                if self.filled > self.total {
+                    return Err("rejected amendment conflicts with confirmed executions".into());
+                }
+            }
+            Pending::None => return Err("no pending command to reject".into()),
+        }
+        self.pending = Pending::None;
+        Ok(())
+    }
     pub fn timeout(&mut self) {
         self.pending = match self.pending {
             Pending::Place => Pending::UnknownPlace,
@@ -109,6 +130,13 @@ impl Order {
     }
 }
 pub fn exposure(position: i64, orders: &[Order]) -> Result<(i64, i64)> {
+    exposure_of(position, orders)
+}
+/// Same reachable-exposure bound over any order iterator, so callers need not clone orders.
+pub fn exposure_of<'a>(
+    position: i64,
+    orders: impl IntoIterator<Item = &'a Order>,
+) -> Result<(i64, i64)> {
     let (mut lo, mut hi) = (position, position);
     for o in orders {
         let n = o.remaining_bound();

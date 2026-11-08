@@ -167,6 +167,7 @@ fn exact_hawkes_likelihood_includes_integral_marks_and_event_prestate() {
         offset: 0,
     };
     let event = ExactEvent {
+        mark_context_after: None,
         time: 0.5,
         channel: 0,
         mark: mark.clone(),
@@ -418,6 +419,7 @@ fn warm_switch_reconstructs_memory_under_new_decay() {
 fn exact_fit_optimizes_the_actual_likelihood() {
     let p = parameters(EventKind::AddBid, 1.0);
     let windows = vec![EventWindow {
+        initial_mark_context: None,
         origin: 0.0,
         end: 1.0,
         initial_features: vec![0.0; 8],
@@ -830,4 +832,330 @@ fn standalone_model_job_roundtrips_nonempty_trade_maps() {
         value["belief"]["hypotheses"][0]["market"]["trades"]["1:99"],
         7
     );
+}
+
+#[test]
+fn ctmc_reward_truncation_has_its_own_units_and_bound() {
+    use binance_mm::joint::ctmc::SparseGenerator;
+    for rate in [1e9, -1e9] {
+        let generator = SparseGenerator {
+            states: vec![market()],
+            rows: vec![BTreeMap::from([(1, 1.0)]), BTreeMap::new()],
+            outside: 1,
+            reward_rates: vec![rate, rate],
+        };
+        let result = generator.propagate(2.0, 0.1, 100).unwrap();
+        let error = (result.expected_reward - 2.0 * rate).abs();
+        assert!(error > result.poisson_error_bound);
+        assert!(error <= result.reward_error_bound);
+        assert!(result.reward_error_bound < 2.0 * rate.abs());
+    }
+    let bad = SparseGenerator {
+        states: vec![market()],
+        rows: vec![BTreeMap::new()],
+        outside: 0,
+        reward_rates: vec![f64::NAN],
+    };
+    assert!(bad.propagate(1.0, 0.1, 100).is_err());
+}
+
+#[test]
+fn conditional_marks_normalize_across_offsets_and_geometric_tail() {
+    let l = MarkLaw {
+        bins: vec![
+            MarkBin {
+                lower: 1,
+                upper: 3,
+                offset: 0,
+                probability: 0.3,
+            },
+            MarkBin {
+                lower: 1,
+                upper: 3,
+                offset: -1,
+                probability: 0.3,
+            },
+        ],
+        tail_start: 4,
+        tail_probability: 0.4,
+        tail_success: 0.5,
+        tail_offset: 0,
+    };
+    let bounds = BTreeMap::from([(0, 5), (-1, 1)]);
+    // 0.3 finite mass + 0.1 at offset -1 + 0.4*(1-0.5^2).
+    assert!((l.bounded_mass(&bounds).unwrap() - 0.7).abs() < 1e-12);
+    let total: f64 = [(0, 5), (-1, 1)]
+        .into_iter()
+        .flat_map(|(offset, max)| (1..=max).map(move |quantity| Mark { quantity, offset }))
+        .map(|m| l.bounded_log_probability(&m, &bounds).unwrap().exp())
+        .sum();
+    assert!((total - 1.0).abs() < 1e-12);
+    assert_eq!(
+        l.bounded_log_probability(
+            &Mark {
+                quantity: 6,
+                offset: 0
+            },
+            &bounds
+        )
+        .unwrap(),
+        f64::NEG_INFINITY
+    );
+    let mut counts = BTreeMap::new();
+    let mut rng = Random::new(19);
+    for _ in 0..30000 {
+        let m = l.sample_bounded(&bounds, &mut rng).unwrap();
+        assert!(m.quantity <= bounds[&m.offset]);
+        *counts.entry((m.offset, m.quantity)).or_insert(0) += 1;
+    }
+    // Independent PMF for q=4 in the truncated geometric tail.
+    assert!((f64::from(counts[&(0, 4)]) / 30000.0 - 0.2 / 0.7).abs() < 0.015);
+    assert!(l.sample_bounded(&BTreeMap::new(), &mut rng).is_err());
+}
+
+#[test]
+fn physical_cancellation_never_clips_or_removes_own_liquidity() {
+    let mut m = market();
+    m.bids.get_mut(&99).unwrap().segments[0].quantity = 2;
+    let key = OrderKey {
+        id: 7,
+        generation: 0,
+    };
+    m.post(key.clone(), 1, 99, 10).unwrap();
+    let before = serde_json::to_vec(&m).unwrap();
+    let cancel = model(1.0).cancellations[0].clone();
+    assert!(
+        m.event_branches(
+            EventKind::RemoveBid,
+            &Mark {
+                quantity: 3,
+                offset: 0
+            },
+            &cancel,
+            &budget()
+        )
+        .is_err()
+    );
+    assert_eq!(before, serde_json::to_vec(&m).unwrap());
+    assert!(
+        m.event_branches(
+            EventKind::RemoveBid,
+            &Mark {
+                quantity: 1,
+                offset: 1
+            },
+            &cancel,
+            &budget()
+        )
+        .is_err()
+    );
+    let next = m
+        .event_branches(
+            EventKind::RemoveBid,
+            &Mark {
+                quantity: 2,
+                offset: 0,
+            },
+            &cancel,
+            &budget(),
+        )
+        .unwrap()
+        .remove(0)
+        .0;
+    assert_eq!(next.remaining(&key), 10);
+    assert_eq!(next.bids[&99].external().unwrap(), 0);
+    let p = parameters(EventKind::RemoveBid, 100.0);
+    let mut memory = Memory::empty(&p, 0.0).unwrap();
+    // The best level is still present with own liquidity only: no cancellable
+    // quantity, hence neither a fictional event nor Hawkes excitation occurs.
+    let event = binance_mm::joint::market::next_event(
+        &p,
+        &mut memory,
+        &next,
+        1.0,
+        &mut Random::new(2),
+        &budget(),
+    )
+    .unwrap();
+    assert!(event.is_none());
+    assert_eq!(memory.h[0][0], 0.0);
+    assert_eq!(memory.time, 1.0);
+}
+
+#[test]
+fn cancellation_sampler_and_exact_likelihood_share_normalizer() {
+    use binance_mm::joint::hawkes::exact_nll_with_context;
+    let mut p = parameters(EventKind::RemoveBid, 2.0);
+    p.excitation[0][0][0] = 0.0;
+    let mut m = market();
+    m.bids.get_mut(&99).unwrap().segments[0].quantity = 2;
+    let context = m.mark_context(&p).unwrap();
+    let after = m
+        .event_branches(
+            EventKind::RemoveBid,
+            &Mark {
+                quantity: 1,
+                offset: 0,
+            },
+            &model(1.0).cancellations[0],
+            &budget(),
+        )
+        .unwrap()
+        .remove(0)
+        .0;
+    let features = m.features().unwrap();
+    let event = ExactEvent {
+        time: 0.2,
+        channel: 0,
+        mark: Mark {
+            quantity: 1,
+            offset: 0,
+        },
+        features_after: after.features().unwrap(),
+        mark_context_after: Some(after.mark_context(&p).unwrap()),
+    };
+    let nll = exact_nll_with_context(&p, &features, 0.0, 0.5, &[event], Some(&context)).unwrap();
+    // Integral 2*0.5 minus log(2) minus log(1/2) = 1.
+    assert!((nll - 1.0).abs() < 1e-12);
+    assert!(exact_nll(&p, &features, 0.0, 0.5, &[]).is_err());
+    let mut one = 0;
+    let mut rng = Random::new(37);
+    for _ in 0..10000 {
+        let mut memory = Memory::empty(&p, 0.0).unwrap();
+        let e =
+            binance_mm::joint::market::next_event(&p, &mut memory, &m, 20.0, &mut rng, &budget())
+                .unwrap()
+                .unwrap();
+        assert!(e.mark.quantity <= 2);
+        one += usize::from(e.mark.quantity == 1);
+    }
+    assert!((one as f64 / 10000.0 - 0.5).abs() < 0.02);
+}
+
+#[test]
+fn missing_cancellation_context_and_empty_exposure_have_distinct_semantics() {
+    use binance_mm::joint::hawkes::{MarkContext, exact_nll_with_context};
+    let p = parameters(EventKind::RemoveBid, 20.0);
+    let features = vec![0.0; 8];
+    let empty = MarkContext {
+        bounds: vec![Some(BTreeMap::new())],
+    };
+    assert_eq!(
+        exact_nll_with_context(&p, &features, 0.0, 5.0, &[], Some(&empty)).unwrap(),
+        0.0
+    );
+    assert!(exact_nll_with_context(&p, &features, 0.0, 5.0, &[], None).is_err());
+    let bad = MarkContext {
+        bounds: vec![Some(BTreeMap::from([(0, -1)]))],
+    };
+    assert!(bad.enabled(&p).is_err());
+}
+
+#[test]
+fn bounded_geometric_tail_retains_tiny_supported_mass_without_enumeration() {
+    let l = MarkLaw {
+        bins: vec![],
+        tail_start: 1,
+        tail_probability: 1.0,
+        tail_success: 1e-14,
+        tail_offset: 0,
+    };
+    let bounds = BTreeMap::from([(0, 2)]);
+    let mass = l.bounded_mass(&bounds).unwrap();
+    assert!(mass > 0.0);
+    assert!((mass - 2e-14).abs() < 1e-26);
+    let mut rng = Random::new(77);
+    for _ in 0..1000 {
+        let m = l.sample_bounded(&bounds, &mut rng).unwrap();
+        assert!([1, 2].contains(&m.quantity));
+    }
+}
+
+#[test]
+fn state_dependent_ctmc_reconditions_marks_after_each_cancellation() {
+    use binance_mm::joint::ctmc::{FrozenEvent, build_from_model, compile_model_events};
+    let mut p = parameters(EventKind::RemoveBid, 2.0);
+    p.excitation[0][0][0] = 0.0;
+    let mut m = market();
+    m.bids.get_mut(&99).unwrap().segments[0].quantity = 2;
+    let key = OrderKey {
+        id: 19,
+        generation: 0,
+    };
+    m.post(key.clone(), 1, 99, 1).unwrap();
+    let memory = Memory::empty(&p, 0.0).unwrap();
+    let cancellation = model(1.0).cancellations[0].clone();
+    let full = compile_model_events(&m, &p, &memory, &[2], &budget()).unwrap();
+    assert!((full.iter().map(|e| e.rate).sum::<f64>() - 2.0).abs() < 1e-12);
+    let truncated = compile_model_events(&m, &p, &memory, &[1], &budget()).unwrap();
+    let outside: f64 = truncated
+        .iter()
+        .filter(|e| matches!(e.event, FrozenEvent::OutsideSupport))
+        .map(|e| e.rate)
+        .sum();
+    assert!((outside - 1.0).abs() < 1e-12);
+    let generator = build_from_model(
+        &m,
+        &p,
+        &memory,
+        &cancellation,
+        &[2],
+        &budget(),
+        |_, _, _| Ok(0.0),
+    )
+    .unwrap();
+    let propagated = generator.propagate(1.0, 1e-11, 10000).unwrap();
+    let mean_external: f64 = generator
+        .states
+        .iter()
+        .enumerate()
+        .map(|(i, s)| s.bids[&99].external().unwrap() as f64 * propagated.probabilities[i])
+        .sum();
+    // States: 2 -> 1 at rate 1, 2 -> 0 at rate 1, 1 -> 0 at rate 2.
+    assert!((mean_external - 3.0 * (-2.0_f64).exp()).abs() < 1e-10);
+    for state in &generator.states {
+        assert_eq!(state.remaining(&key), 1);
+    }
+    assert!(propagated.unsupported_mass < 1e-12);
+}
+
+#[test]
+fn duplicate_aggregate_keys_are_rejected_before_posterior_changes() {
+    let model = model(1e-12);
+    let mut belief = Belief::new(&model, market(), &budget()).unwrap();
+    let before = serde_json::to_vec(&belief).unwrap();
+    let evidence = DepthEvidence {
+        side: 1,
+        price: 99,
+        lower: 1000,
+        upper: 1000,
+    };
+    let observation = Observation {
+        local_sequence: 1,
+        received_at: 0.1,
+        source_lower: 0.0,
+        source_upper: 0.0,
+        depth: vec![evidence.clone(), evidence],
+        trades: vec![],
+        private: vec![],
+        source: "public".into(),
+        latency_features: vec![],
+    };
+    assert!(
+        belief
+            .update(&model, &observation, 10, &mut Random::new(1), &budget())
+            .unwrap_err()
+            .contains("duplicate evidence")
+    );
+    assert_eq!(before, serde_json::to_vec(&belief).unwrap());
+}
+
+#[test]
+fn hidden_model_rejects_nonfinite_cancellation_law() {
+    let mut model = model(1.0);
+    model.cancellations[0].age_coefficient = f64::NAN;
+    assert!(model.validate(&budget()).is_err());
+    model.cancellations[0].age_coefficient = 0.0;
+    model.cancellations[0].rank_coefficient = f64::INFINITY;
+    assert!(model.validate(&budget()).is_err());
 }

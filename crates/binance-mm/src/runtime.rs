@@ -2,12 +2,13 @@
 use crate::{
     journal::Journal,
     ledger::{Ledger, Trade},
-    orders::{Order, Pending, exposure},
+    orders::{Order, Pending},
     risk::RiskMandate,
 };
 use binance_protocol::Result;
+use imbl::{OrdMap, OrdSet};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Accounting {
     pub units: binance_protocol::Units,
@@ -24,6 +25,24 @@ pub struct Config {
     #[serde(default)]
     pub accounting: Option<Accounting>,
 }
+/// Only authoritative command-specific evidence belongs here. A timeout,
+/// generic transport ACK, or order-not-found response is not a confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOutcome {
+    Rejected,
+    Confirmed {
+        total: i64,
+        filled: i64,
+        terminal: bool,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandReceipt {
+    pub generation: u64,
+    pub outcome: CommandOutcome,
+    pub evidence: String,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
@@ -35,6 +54,46 @@ pub enum Event {
         side: i64,
         total: i64,
         rule_version: u64,
+    },
+    SafetyInstall {
+        policy: crate::safety::Policy,
+    },
+    SafetyHealth {
+        health: crate::safety::Health,
+    },
+    SafetyTrip {
+        reason: String,
+    },
+    ReserveRisk {
+        client_id: String,
+        reservation: crate::safety::Reservation,
+    },
+    ReleaseRisk {
+        client_id: String,
+    },
+    ChargeExperiment {
+        id: String,
+        loss: i128,
+    },
+    DeadmanRequest {
+        now_ms: u64,
+    },
+    DeadmanConfirmed {
+        now_ms: u64,
+        generation: u64,
+        countdown_ms: u64,
+    },
+    SendAttemptAt {
+        client_id: String,
+        now_ms: u64,
+    },
+    PrepareReduce {
+        client_id: String,
+        rules: crate::safety::ExitRules,
+    },
+    CommandResult {
+        client_id: String,
+        receipt: CommandReceipt,
     },
     SendAttempt {
         client_id: String,
@@ -75,20 +134,76 @@ pub enum Event {
     PrivateFault {
         reason: String,
     },
+    /// Durable restart boundary; successful replay alone cannot authorize risk.
+    RecoveryStarted,
     RulesChanged {
         version: u64,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StateWire")]
 pub struct State {
     pub config: Config,
+    #[serde(default)]
+    pub safety: Option<crate::safety::Safety>,
+    #[serde(default)]
+    pub reduce_only_orders: OrdSet<String>,
     pub ledger: Ledger,
-    pub orders: BTreeMap<String, Order>,
-    pub sent: BTreeMap<String, bool>,
-    pub intent_rules: BTreeMap<String, u64>,
+    pub orders: OrdMap<String, Order>,
+    pub sent: OrdMap<String, bool>,
+    pub intent_rules: OrdMap<String, u64>,
     pub generation: u64,
     #[serde(default)]
+    pub command_generations: OrdMap<String, u64>,
+    #[serde(default)]
+    pub command_receipts: OrdMap<String, CommandReceipt>,
+    #[serde(default)]
     pub evidence: crate::private_state::Evidence,
+    #[serde(skip)]
+    active: OrdSet<String>,
+}
+#[derive(Deserialize)]
+struct StateWire {
+    config: Config,
+    #[serde(default)]
+    safety: Option<crate::safety::Safety>,
+    #[serde(default)]
+    reduce_only_orders: OrdSet<String>,
+    ledger: Ledger,
+    orders: OrdMap<String, Order>,
+    sent: OrdMap<String, bool>,
+    intent_rules: OrdMap<String, u64>,
+    generation: u64,
+    #[serde(default)]
+    command_generations: OrdMap<String, u64>,
+    #[serde(default)]
+    command_receipts: OrdMap<String, CommandReceipt>,
+    #[serde(default)]
+    evidence: crate::private_state::Evidence,
+}
+impl From<StateWire> for State {
+    fn from(w: StateWire) -> Self {
+        let active = w
+            .orders
+            .iter()
+            .filter(|(_, o)| !o.terminal)
+            .map(|(id, _)| id.clone())
+            .collect();
+        Self {
+            config: w.config,
+            safety: w.safety,
+            reduce_only_orders: w.reduce_only_orders,
+            ledger: w.ledger,
+            orders: w.orders,
+            sent: w.sent,
+            intent_rules: w.intent_rules,
+            generation: w.generation,
+            command_generations: w.command_generations,
+            command_receipts: w.command_receipts,
+            evidence: w.evidence,
+            active,
+        }
+    }
 }
 impl State {
     pub fn new(config: Config) -> Result<Self> {
@@ -115,11 +230,16 @@ impl State {
                 None => Ledger::new(config.symbol.clone(), config.initial_cash),
             },
             config,
-            orders: BTreeMap::new(),
-            sent: BTreeMap::new(),
-            intent_rules: BTreeMap::new(),
+            safety: None,
+            reduce_only_orders: OrdSet::new(),
+            orders: OrdMap::new(),
+            sent: OrdMap::new(),
+            intent_rules: OrdMap::new(),
             generation: 0,
+            command_generations: OrdMap::new(),
+            command_receipts: OrdMap::new(),
             evidence: crate::private_state::Evidence::default(),
+            active: OrdSet::new(),
         })
     }
     fn order(&mut self, id: &str) -> Result<&mut Order> {
@@ -127,9 +247,134 @@ impl State {
             .get_mut(id)
             .ok_or("unknown local order requires reconciliation".into())
     }
+    pub fn active_orders(&self) -> impl Iterator<Item = (&String, &Order)> + '_ {
+        self.active
+            .iter()
+            .filter_map(|id| self.orders.get(id).map(|o| (id, o)))
+    }
+    fn sync_active(&mut self, id: &str) {
+        if self.orders.get(id).is_some_and(|o| !o.terminal) {
+            self.active.insert(id.into());
+        } else {
+            self.active.remove(id);
+        }
+    }
+    fn next_command(&mut self, id: &str) -> Result<()> {
+        self.sync_active(id);
+        let generation = self
+            .command_generations
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command generation overflow")?;
+        self.command_generations.insert(id.into(), generation);
+        self.sent.insert(id.into(), false);
+        self.intent_rules
+            .insert(id.into(), self.config.rule_version);
+        Ok(())
+    }
+    fn send_attempt(&mut self, client_id: &str) -> Result<()> {
+        if !matches!(
+            self.order(client_id)?.pending,
+            Pending::Place | Pending::Cancel | Pending::Amend { .. }
+        ) {
+            return Err("command is not sendable".into());
+        }
+        if !matches!(self.order(client_id)?.pending, Pending::Cancel)
+            && self.intent_rules.get(client_id) != Some(&self.config.rule_version)
+        {
+            return Err("stale intent rules".into());
+        }
+        if *self.sent.get(client_id).ok_or("missing intent")? {
+            return Err("ambiguous/already attempted: reconcile before resending".into());
+        }
+        if !matches!(self.order(client_id)?.pending, Pending::Cancel)
+            && !self.reduce_only_orders.contains(client_id)
+        {
+            self.check_exposure()?;
+        }
+        if self.reduce_only_orders.contains(client_id)
+            && !matches!(self.orders[client_id].pending, Pending::Cancel)
+        {
+            let order = self
+                .orders
+                .get(client_id)
+                .ok_or("missing emergency order")?;
+            if !crate::safety::position_evidence_consistent(self)
+                || self.ledger.position == 0
+                || order.side != -self.ledger.position.signum()
+                || order.remaining_bound()
+                    > self
+                        .ledger
+                        .position
+                        .checked_abs()
+                        .ok_or("position overflow")?
+            {
+                return Err("emergency position changed before send".into());
+            }
+        }
+        self.sent.insert(client_id.to_owned(), true);
+        Ok(())
+    }
+    fn command_result(&mut self, id: &str, receipt: &CommandReceipt) -> Result<()> {
+        if receipt.evidence.trim().is_empty()
+            || self.command_generations.get(id) != Some(&receipt.generation)
+        {
+            return Err("missing evidence or stale command generation".into());
+        }
+        if let Some(old) = self.command_receipts.get(id)
+            && old.generation == receipt.generation
+        {
+            return if old == receipt {
+                Ok(())
+            } else {
+                Err("conflicting command receipt".into())
+            };
+        }
+        if self.sent.get(id) != Some(&true) {
+            return Err("result for command without durable send attempt".into());
+        }
+        let order = self.order(id)?;
+        match receipt.outcome {
+            CommandOutcome::Rejected => order.reject_command()?,
+            CommandOutcome::Confirmed {
+                total,
+                filled,
+                terminal,
+            } => {
+                let valid = match order.pending {
+                    Pending::Place | Pending::UnknownPlace => total == order.total,
+                    Pending::Cancel | Pending::UnknownCancel => terminal && total == order.total,
+                    Pending::Amend { new_total } | Pending::UnknownAmend { new_total } => {
+                        total == new_total || (terminal && total == order.total)
+                    }
+                    Pending::None => false,
+                };
+                if !valid {
+                    return Err("confirmation conflicts with command semantics".into());
+                }
+                // Cumulative evidence never fabricates missing trade records.
+                order.reconcile(total, filled, terminal)?;
+            }
+        }
+        self.sync_active(id);
+        self.command_receipts.insert(id.into(), receipt.clone());
+        Ok(())
+    }
     pub fn apply(&mut self, event: &Event) -> Result<()> {
         let mut next = self.clone();
         next.apply_inner(event)?;
+        if (next.ledger != self.ledger
+            || next.evidence.issues != self.evidence.issues
+            || matches!(
+                event,
+                Event::Account { .. } | Event::PrivateFrame { .. } | Event::Execution { .. }
+            ))
+            && let Some(safety) = &mut next.safety
+        {
+            safety.health = None;
+        }
         next.generation = next
             .generation
             .checked_add(1)
@@ -140,6 +385,109 @@ impl State {
     fn apply_inner(&mut self, event: &Event) -> Result<()> {
         match event {
             Event::Init { .. } => return Err("duplicate initialization".into()),
+            Event::SafetyInstall { policy } => {
+                if self.safety.is_some() || !self.orders.is_empty() {
+                    return Err("safety policy must be installed once before orders".into());
+                }
+                self.safety = Some(crate::safety::Safety::new(policy.clone())?);
+            }
+            Event::SafetyHealth { health } => {
+                let mark_wealth = self.ledger.wealth(health.mark)?;
+                let loss = self
+                    .config
+                    .initial_cash
+                    .checked_sub(mark_wealth)
+                    .ok_or("loss arithmetic overflow")?
+                    .max(0);
+                let safety = self.safety.as_mut().ok_or("safety not installed")?;
+                safety.tick(health.observed_at_ms)?;
+                if !self.evidence.issues.is_empty() || self.ledger.missing_fees() != 0 {
+                    return Err("unresolved facts cannot grant health".into());
+                }
+                safety.consumed_loss = safety.consumed_loss.max(loss);
+                safety.health = Some(health.clone());
+            }
+            Event::SafetyTrip { reason } => {
+                if reason.trim().is_empty() {
+                    return Err("missing trip reason".into());
+                }
+                let safety = self.safety.as_mut().ok_or("safety not installed")?;
+                safety.emergency_reason = Some(reason.clone());
+                safety.health = None;
+            }
+            Event::ReserveRisk {
+                client_id,
+                reservation,
+            } => {
+                if self.orders.contains_key(client_id) {
+                    return Err("reserve before preparing order".into());
+                }
+                let safety = self.safety.as_mut().ok_or("safety not installed")?;
+                safety.reserve(client_id, reservation.clone())?;
+                safety.check_budget(&self.config.mandate)?;
+            }
+            Event::ReleaseRisk { client_id } => {
+                if self.orders.get(client_id).is_some_and(|o| !o.terminal) {
+                    return Err("cannot release possibly live order reservation".into());
+                }
+                self.safety
+                    .as_mut()
+                    .ok_or("safety not installed")?
+                    .reservations
+                    .remove(client_id);
+            }
+            Event::ChargeExperiment { id, loss } => {
+                self.safety
+                    .as_mut()
+                    .ok_or("safety not installed")?
+                    .charge_experiment(id, *loss)?;
+            }
+            Event::DeadmanRequest { now_ms } => {
+                if !self.evidence.issues.is_empty() || self.ledger.missing_fees() != 0 {
+                    return Err("unresolved facts prohibit deadman renewal".into());
+                }
+                let safety = self.safety.as_mut().ok_or("safety not installed")?;
+                safety.tick(*now_ms)?;
+                safety.request_renewal(self.config.rule_version)?;
+            }
+            Event::DeadmanConfirmed {
+                now_ms,
+                generation,
+                countdown_ms,
+            } => {
+                let safety = self.safety.as_mut().ok_or("safety not installed")?;
+                safety.tick(*now_ms)?;
+                safety.confirm_renewal(*generation, *countdown_ms)?;
+            }
+            Event::SendAttemptAt { client_id, now_ms } => {
+                self.safety
+                    .as_mut()
+                    .ok_or("safety not installed")?
+                    .tick(*now_ms)?;
+                self.send_attempt(client_id)?;
+            }
+            Event::PrepareReduce { client_id, rules } => {
+                if self
+                    .safety
+                    .as_ref()
+                    .and_then(|s| s.emergency_reason.as_ref())
+                    .is_none()
+                {
+                    return Err("independent emergency path not activated".into());
+                }
+                let crate::safety::EmergencyStep::ReduceOnlyMarket { side, quantity } =
+                    crate::safety::emergency_step(self, rules)?
+                else {
+                    return Err("emergency exit is not currently safe/legal".into());
+                };
+                if !valid_client_id(client_id) || self.orders.contains_key(client_id) {
+                    return Err("invalid or reused emergency order identity".into());
+                }
+                self.orders
+                    .insert(client_id.clone(), Order::new(side, quantity)?);
+                self.reduce_only_orders.insert(client_id.clone());
+                self.next_command(client_id)?;
+            }
             Event::Prepare {
                 client_id,
                 side,
@@ -156,37 +504,22 @@ impl State {
                 {
                     return Err("invalid intent identity/version".into());
                 }
-                if self.orders.values().filter(|o| !o.terminal).count()
-                    >= self.config.maximum_orders
-                {
+                if self.active.len() >= self.config.maximum_orders {
                     return Err("order storage capacity".into());
                 }
                 self.orders
                     .insert(client_id.clone(), Order::new(*side, *total)?);
-                self.sent.insert(client_id.clone(), false);
-                self.intent_rules
-                    .insert(client_id.clone(), self.config.rule_version);
+                self.next_command(client_id)?;
                 self.check_exposure()?;
             }
+            Event::CommandResult { client_id, receipt } => {
+                self.command_result(client_id, receipt)?
+            }
             Event::SendAttempt { client_id } => {
-                if !matches!(
-                    self.order(client_id)?.pending,
-                    Pending::Place | Pending::Cancel | Pending::Amend { .. }
-                ) {
-                    return Err("command is not sendable".into());
+                if self.safety.is_some() {
+                    return Err("safety-managed sends require current monotonic timestamp".into());
                 }
-                if !matches!(self.order(client_id)?.pending, Pending::Cancel)
-                    && self.intent_rules.get(client_id) != Some(&self.config.rule_version)
-                {
-                    return Err("stale intent rules".into());
-                }
-                if *self.sent.get(client_id).ok_or("missing intent")? {
-                    return Err("ambiguous/already attempted: reconcile before resending".into());
-                }
-                if !matches!(self.order(client_id)?.pending, Pending::Cancel) {
-                    self.check_exposure()?;
-                }
-                self.sent.insert(client_id.clone(), true);
+                self.send_attempt(client_id)?;
             }
             Event::ObserveOrder {
                 client_id,
@@ -194,22 +527,39 @@ impl State {
                 filled,
                 terminal,
             } => {
-                self.order(client_id)?
-                    .reconcile(*total, *filled, *terminal)?;
+                let order = self.order(client_id)?;
+                let pending = order.pending;
+                if !terminal && *total != order.total {
+                    return Err("uncorrelated snapshot cannot confirm a quantity amendment".into());
+                }
+                order.reconcile(*total, *filled, *terminal)?;
+                // A live snapshot is not proof that a cancel/amend failed: the
+                // request may take effect after the query's matching-engine cut.
+                if !terminal
+                    && matches!(
+                        pending,
+                        Pending::Cancel
+                            | Pending::UnknownCancel
+                            | Pending::Amend { .. }
+                            | Pending::UnknownAmend { .. }
+                    )
+                {
+                    order.pending = pending;
+                }
+                self.sync_active(client_id);
             }
             Event::BeginCancel { client_id } => {
                 self.order(client_id)?.begin(Pending::Cancel)?;
-                self.sent.insert(client_id.clone(), false);
-                self.intent_rules
-                    .insert(client_id.clone(), self.config.rule_version);
+                self.next_command(client_id)?;
             }
             Event::BeginAmend { client_id, total } => {
+                if self.reduce_only_orders.contains(client_id) {
+                    return Err("emergency market orders cannot be amended".into());
+                }
                 self.order(client_id)?
                     .begin(Pending::Amend { new_total: *total })?;
                 self.check_exposure()?;
-                self.sent.insert(client_id.clone(), false);
-                self.intent_rules
-                    .insert(client_id.clone(), self.config.rule_version);
+                self.next_command(client_id)?;
             }
             Event::Timeout { client_id } => self.order(client_id)?.timeout(),
             Event::Trade { client_id, trade } => {
@@ -237,6 +587,10 @@ impl State {
                 self.evidence
                     .issues
                     .insert(format!("private_fault:{reason}"));
+            }
+            Event::RecoveryStarted => {
+                self.restart();
+                self.evidence.issues.insert("recovery_required".into());
             }
             Event::RulesChanged { version } => {
                 if *version <= self.config.rule_version {
@@ -374,20 +728,44 @@ impl State {
                 // Ordinary fills and duplicate NEWs cannot acknowledge a pending amend/cancel.
             }
         }
+        self.sync_active(&e.client_id);
         Ok(())
     }
     fn check_exposure(&self) -> Result<()> {
+        if let Some(safety) = &self.safety {
+            if !safety.healthy(self.config.rule_version) || !safety.armed() {
+                return Err("health or confirmed deadman permit expired".into());
+            }
+            for (id, order) in self.active_orders() {
+                if !order.terminal
+                    && !self.reduce_only_orders.contains(id)
+                    && !safety.reservations.contains_key(id)
+                {
+                    return Err("missing shared risk reservation".into());
+                }
+            }
+            safety.check_budget(&self.config.mandate)?;
+        }
         if !self.evidence.issues.is_empty() || self.ledger.missing_fees() != 0 {
             return Err("unresolved private evidence blocks new risk".into());
         }
-        let orders = self.orders.values().cloned().collect::<Vec<_>>();
-        let (lo, hi) = exposure(self.ledger.position, &orders)?;
+        let (lo, hi) =
+            crate::orders::exposure_of(self.ledger.position, self.active_orders().map(|(_, o)| o))?;
         self.config.mandate.exposure(lo, hi)
     }
     pub fn restart(&mut self) {
-        for (id, order) in &mut self.orders {
-            if self.sent.get(id) == Some(&true) {
-                order.timeout()
+        if let Some(safety) = &mut self.safety {
+            safety.restart();
+        }
+        let sent: Vec<_> = self
+            .active
+            .iter()
+            .filter(|id| self.sent.get(*id) == Some(&true))
+            .cloned()
+            .collect();
+        for id in sent {
+            if let Some(order) = self.orders.get_mut(&id) {
+                order.timeout();
             }
         }
     }
@@ -395,26 +773,80 @@ impl State {
 pub struct DurableEngine {
     state: State,
     journal: Journal,
+    // Process-local high water includes rejected inputs; rejection must not
+    // let a later caller rewind time to resurrect an expired permit.
+    observed_clock: Option<u64>,
 }
 impl DurableEngine {
     pub fn create(path: &Path, config: Config, max_record: usize) -> Result<Self> {
         let state = State::new(config.clone())?;
         let mut journal = Journal::create(path, max_record)?;
         journal.append(&Event::Init { config })?;
-        Ok(Self { state, journal })
+        Ok(Self {
+            state,
+            journal,
+            observed_clock: None,
+        })
     }
     pub fn apply(&mut self, event: Event) -> Result<u64> {
+        let now = match &event {
+            Event::SafetyHealth { health } => Some(health.observed_at_ms),
+            Event::DeadmanRequest { now_ms }
+            | Event::DeadmanConfirmed { now_ms, .. }
+            | Event::SendAttemptAt { now_ms, .. } => Some(*now_ms),
+            _ => None,
+        };
+        if let Some(now) = now {
+            if self.observed_clock.is_some_and(|last| now < last) {
+                return Err("process monotonic clock regression".into());
+            }
+            self.observed_clock = Some(now);
+        }
         let mut next = self.state.clone();
         next.apply(&event)?;
         let seq = self.journal.append(&event)?;
         self.state = next;
         Ok(seq)
     }
+    pub fn observe_health(
+        &mut self,
+        book: &crate::book::Book,
+        health: crate::safety::Health,
+    ) -> Result<u64> {
+        if book.symbol != self.state.config.symbol
+            || !book.tradable()
+            || book.epoch != health.book_epoch
+            || book.last != health.book_sequence
+        {
+            return self.apply(Event::SafetyTrip {
+                reason: "invalid or mismatched L2 health evidence".into(),
+            });
+        }
+        self.apply(Event::SafetyHealth { health })
+    }
     pub fn state(&self) -> &State {
         &self.state
     }
     pub fn recover(path: &Path, max_record: usize) -> Result<State> {
         let records = Journal::read(path, max_record)?;
+        let mut state = Self::replay(records)?;
+        state.restart();
+        Ok(state)
+    }
+    /// Continues the same WAL under an exclusive lock. The recovery boundary is
+    /// durable before callers can apply additional facts or cancellation intents.
+    pub fn resume(path: &Path, max_record: usize) -> Result<Self> {
+        let (journal, records) = Journal::resume(path, max_record)?;
+        let state = Self::replay(records)?;
+        let mut engine = Self {
+            state,
+            journal,
+            observed_clock: None,
+        };
+        engine.apply(Event::RecoveryStarted)?;
+        Ok(engine)
+    }
+    fn replay(records: Vec<crate::journal::Record>) -> Result<State> {
         let mut iter = records.into_iter();
         let first = iter.next().ok_or("empty journal")?;
         let Event::Init { config } =
@@ -426,7 +858,58 @@ impl DurableEngine {
         for r in iter {
             state.apply(&serde_json::from_value(r.payload).map_err(|e| e.to_string())?)?
         }
-        state.restart();
         Ok(state)
+    }
+}
+
+fn valid_client_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 36
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    #[test]
+    fn fsync_failure_never_returns_send_authorization_or_commits_memory() {
+        let config: Config =
+            serde_json::from_str(include_str!("../../../examples/lifecycle-config.json")).unwrap();
+        let mut state = State::new(config).unwrap();
+        state
+            .apply(&Event::Prepare {
+                client_id: "fault".into(),
+                side: 1,
+                total: 1,
+                rule_version: 1,
+            })
+            .unwrap();
+        let before = serde_json::to_vec(&state).unwrap();
+        let mut engine = DurableEngine {
+            state,
+            journal: crate::journal::fault_tests::sync_failure_writer(),
+            observed_clock: None,
+        };
+        assert!(
+            engine
+                .apply(Event::SendAttempt {
+                    client_id: "fault".into()
+                })
+                .unwrap_err()
+                .contains("fsync")
+        );
+        assert_eq!(before, serde_json::to_vec(engine.state()).unwrap());
+        assert!(!engine.state().sent["fault"]);
+        assert!(
+            engine
+                .apply(Event::SendAttempt {
+                    client_id: "fault".into()
+                })
+                .unwrap_err()
+                .contains("poisoned")
+        );
+        assert_eq!(before, serde_json::to_vec(engine.state()).unwrap());
     }
 }

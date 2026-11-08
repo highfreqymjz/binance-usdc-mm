@@ -12,5 +12,9 @@
   "depth_limit": 1000,
   "max_reconnects": 2,
   "reconnect_delay_ms": 1000,
-  "rotate_after_ms": 82800000
+  "rotate_after_ms": 82800000,
+  "recorder_byte_budget": 67108864,
+  "bootstrap_byte_budget": 33554432,
+  "public_dedup_capacity": 4096,
+  "maximum_book_levels": 100000
 }

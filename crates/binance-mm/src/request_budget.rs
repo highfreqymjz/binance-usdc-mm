@@ -1,0 +1,561 @@
+//! Shared venue request accounting. Inputs are versioned capability costs and
+//! bounded server accounting-time intervals, never strategy estimates.
+//! No transport retries, credentials or runtime state mutations live here.
+use binance_protocol::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+pub type Costs = BTreeMap<String, u64>;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    pub window_ms: u64,
+    pub capacity: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRange {
+    pub lower_ms: u64,
+    pub upper_ms: u64,
+}
+impl TimeRange {
+    fn validate(self) -> Result<()> {
+        if self.lower_ms > self.upper_ms {
+            Err("inverted server time interval".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Purpose {
+    IncreaseRisk,
+    Safety,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptState {
+    Prepared,
+    Attempted,
+    Unknown,
+    Resolved,
+    Abandoned,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reservation {
+    pub serial: u64,
+    pub version: u64,
+    pub purpose: Purpose,
+    pub interval: TimeRange,
+    pub costs: Costs,
+    pub windows: BTreeMap<String, Vec<u64>>,
+    pub state: AttemptState,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub observed: u64,
+    pub attempted: u64,
+    pub reserved: u64,
+}
+impl Usage {
+    pub fn upper_bound(&self) -> Result<u64> {
+        self.observed
+            .checked_add(self.attempted)
+            .and_then(|v| v.checked_add(self.reserved))
+            .ok_or("request usage overflow".into())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CounterSnapshot {
+    pub dimension: String,
+    pub window_start_ms: u64,
+    pub used: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestBudget {
+    pub version: u64,
+    pub last_serial: u64,
+    pub limits: BTreeMap<String, Limit>,
+    pub protected: Costs,
+    pub usage: BTreeMap<String, BTreeMap<u64, Usage>>,
+    pub reservations: BTreeMap<String, Reservation>,
+    pub latest_server_lower_ms: u64,
+    pub blocked_until_ms: u64,
+    #[serde(skip_deserializing)]
+    pub ready: bool,
+    pub maximum_reservations: usize,
+    pub maximum_windows: usize,
+}
+fn validate_limits(version: u64, limits: &BTreeMap<String, Limit>) -> Result<()> {
+    if version == 0
+        || limits.is_empty()
+        || limits
+            .iter()
+            .any(|(k, l)| k.trim().is_empty() || l.window_ms == 0 || l.capacity == 0)
+    {
+        return Err("invalid versioned request limits".into());
+    }
+    Ok(())
+}
+impl RequestBudget {
+    pub fn new(
+        version: u64,
+        limits: BTreeMap<String, Limit>,
+        maximum_reservations: usize,
+        maximum_windows: usize,
+    ) -> Result<Self> {
+        validate_limits(version, &limits)?;
+        if maximum_reservations == 0 || maximum_windows == 0 {
+            return Err("zero request accounting capacity".into());
+        }
+        Ok(Self {
+            version,
+            last_serial: 0,
+            limits,
+            protected: Costs::new(),
+            usage: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            latest_server_lower_ms: 0,
+            blocked_until_ms: 0,
+            ready: false,
+            maximum_reservations,
+            maximum_windows,
+        })
+    }
+    fn validate_accounting(&self) -> Result<()> {
+        validate_limits(self.version, &self.limits)?;
+        if self.maximum_reservations == 0
+            || self.maximum_windows == 0
+            || self.reservations.len() > self.maximum_reservations
+        {
+            return Err("invalid request accounting capacity".into());
+        }
+        if !self.protected.is_empty() {
+            self.validate_costs(&self.protected)?;
+        }
+        let mut serials = std::collections::BTreeSet::new();
+        let mut expected: BTreeMap<(String, u64), (u64, u64)> = BTreeMap::new();
+        for (id, r) in &self.reservations {
+            if id.is_empty()
+                || id.len() > 128
+                || r.serial == 0
+                || r.serial > self.last_serial
+                || !serials.insert(r.serial)
+                || r.version == 0
+                || r.version > self.version
+                || r.windows.len() != r.costs.len()
+            {
+                return Err("invalid restored request identity/schema".into());
+            }
+            self.validate_costs(&r.costs)?;
+            for (dimension, cost) in &r.costs {
+                let starts = self.windows(dimension, r.interval)?;
+                if r.windows.get(dimension) != Some(&starts) {
+                    return Err("restored request windows differ from accounting domain".into());
+                }
+                for start in starts {
+                    if start
+                        .checked_add(self.limits[dimension].window_ms)
+                        .is_some_and(|end| end <= self.latest_server_lower_ms)
+                    {
+                        continue;
+                    }
+                    let value = expected.entry((dimension.clone(), start)).or_default();
+                    match r.state {
+                        AttemptState::Prepared => {
+                            value.0 = value
+                                .0
+                                .checked_add(*cost)
+                                .ok_or("restored reservation overflow")?
+                        }
+                        AttemptState::Attempted
+                        | AttemptState::Unknown
+                        | AttemptState::Resolved => {
+                            value.1 = value
+                                .1
+                                .checked_add(*cost)
+                                .ok_or("restored attempt overflow")?
+                        }
+                        AttemptState::Abandoned => {}
+                    }
+                }
+            }
+        }
+        for (dimension, windows) in &self.usage {
+            let width = self
+                .limits
+                .get(dimension)
+                .ok_or("unknown restored counter dimension")?
+                .window_ms;
+            for (start, usage) in windows {
+                if start % width != 0 {
+                    return Err("misaligned restored counter window".into());
+                }
+                let debit = expected
+                    .remove(&(dimension.clone(), *start))
+                    .unwrap_or_default();
+                if (usage.reserved, usage.attempted) != debit {
+                    return Err("restored request debit mismatch".into());
+                }
+            }
+        }
+        if expected.values().any(|v| *v != (0, 0)) {
+            return Err("missing restored request debit bucket".into());
+        }
+        Ok(())
+    }
+    fn transact<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.validate_accounting()?;
+        let mut next = self.clone();
+        let result = action(&mut next)?;
+        *self = next;
+        Ok(result)
+    }
+    fn windows(&self, dimension: &str, time: TimeRange) -> Result<Vec<u64>> {
+        time.validate()?;
+        validate_limits(self.version, &self.limits)?;
+        let limit = self
+            .limits
+            .get(dimension)
+            .ok_or("unrecognized request dimension")?;
+        let first = time.lower_ms / limit.window_ms;
+        let last = time.upper_ms / limit.window_ms;
+        let count = last
+            .checked_sub(first)
+            .and_then(|n| n.checked_add(1))
+            .ok_or("window range overflow")?;
+        if count > self.maximum_windows as u64 {
+            return Err("time uncertainty exceeds accounting window capacity".into());
+        }
+        (first..=last)
+            .map(|n| {
+                n.checked_mul(limit.window_ms)
+                    .ok_or("window start overflow".into())
+            })
+            .collect()
+    }
+    fn advance(&mut self, time: TimeRange) -> Result<()> {
+        time.validate()?;
+        if time.lower_ms < self.latest_server_lower_ms {
+            return Err("server time lower-bound regression".into());
+        }
+        self.latest_server_lower_ms = time.lower_ms;
+        for (key, windows) in &mut self.usage {
+            let width = self
+                .limits
+                .get(key)
+                .ok_or("unknown retained rate dimension")?
+                .window_ms;
+            windows.retain(|start, _| {
+                start
+                    .checked_add(width)
+                    .is_none_or(|end| end > time.lower_ms)
+            });
+        }
+        Ok(())
+    }
+    fn validate_costs(&self, costs: &Costs) -> Result<()> {
+        if costs.is_empty()
+            || costs
+                .iter()
+                .any(|(key, cost)| *cost == 0 || !self.limits.contains_key(key))
+        {
+            return Err("empty/unknown/nonpositive request cost".into());
+        }
+        Ok(())
+    }
+    /// `protected` is the current recovery plan's concrete cost footprint, not a
+    /// percentage. This is additional, unreserved contingency demand. Update
+    /// it when the recovery plan changes; do not automatically subtract any
+    /// arbitrary safety call from a different contingency. All calls share counters.
+    pub fn protect(&mut self, costs: Costs) -> Result<()> {
+        if !costs.is_empty() {
+            self.validate_costs(&costs)?;
+        }
+        if costs
+            .iter()
+            .any(|(key, cost)| *cost > self.limits[key].capacity)
+        {
+            return Err("safety footprint exceeds venue limit".into());
+        }
+        self.protected = costs;
+        Ok(())
+    }
+    /// Response counters do not automatically identify which local requests
+    /// they include. Keep both terms as a conservative upper bound; do not
+    /// subtract guessed overlap. This can bind capacity until the window ends.
+    pub fn reconcile(&mut self, time: TimeRange, snapshots: &[CounterSnapshot]) -> Result<()> {
+        self.transact(|next| {
+            next.advance(time)?;
+            let mut received = BTreeMap::new();
+            for snapshot in snapshots {
+                let limit = next
+                    .limits
+                    .get(&snapshot.dimension)
+                    .ok_or("unknown counter dimension")?;
+                if snapshot.window_start_ms % limit.window_ms != 0 {
+                    return Err("misaligned counter window".into());
+                }
+                let key = (snapshot.dimension.clone(), snapshot.window_start_ms);
+                if received.insert(key, snapshot.used).is_some() {
+                    return Err("duplicate counter evidence".into());
+                }
+            }
+            for dimension in next.limits.keys() {
+                for start in next.windows(dimension, time)? {
+                    let count = *received
+                        .get(&(dimension.clone(), start))
+                        .ok_or("incomplete current-window evidence")?;
+                    let usage = next
+                        .usage
+                        .entry(dimension.clone())
+                        .or_default()
+                        .entry(start)
+                        .or_default();
+                    usage.observed = usage.observed.max(count);
+                }
+            }
+            next.ready = true;
+            Ok(())
+        })
+    }
+    pub fn reserve(
+        &mut self,
+        id: &str,
+        version: u64,
+        costs: Costs,
+        time: TimeRange,
+        purpose: Purpose,
+    ) -> Result<u64> {
+        self.transact(|next| {
+            if !next.ready || version != next.version {
+                return Err("request budget not ready or stale version".into());
+            }
+            if id.is_empty()
+                || id.len() > 128
+                || next.reservations.contains_key(id)
+                || next.reservations.len() >= next.maximum_reservations
+            {
+                return Err("request identity/capacity violation".into());
+            }
+            next.validate_costs(&costs)?;
+            next.advance(time)?;
+            if time.lower_ms < next.blocked_until_ms {
+                return Err("venue throttle/ban cooldown active".into());
+            }
+            let serial = next
+                .last_serial
+                .checked_add(1)
+                .ok_or("request serial overflow")?;
+            let mut windows = BTreeMap::new();
+            // All dimensions are validated before the transaction commits.
+            for (dimension, cost) in &costs {
+                let starts = next.windows(dimension, time)?;
+                for start in &starts {
+                    let bucket = next
+                        .usage
+                        .get_mut(dimension)
+                        .and_then(|windows| windows.get_mut(start))
+                        .ok_or("missing server-counter baseline for possible request window")?;
+                    let reserve = if purpose == Purpose::IncreaseRisk {
+                        next.protected.get(dimension).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let required = bucket
+                        .upper_bound()?
+                        .checked_add(*cost)
+                        .and_then(|n| n.checked_add(reserve))
+                        .ok_or("request cost overflow")?;
+                    if required > next.limits[dimension].capacity {
+                        return Err("shared venue request capacity exceeded".into());
+                    }
+                    bucket.reserved = bucket
+                        .reserved
+                        .checked_add(*cost)
+                        .ok_or("reservation overflow")?;
+                }
+                windows.insert(dimension.clone(), starts);
+            }
+            next.reservations.insert(
+                id.into(),
+                Reservation {
+                    serial,
+                    version,
+                    purpose,
+                    interval: time,
+                    costs,
+                    windows,
+                    state: AttemptState::Prepared,
+                },
+            );
+            next.last_serial = serial;
+            Ok(serial)
+        })
+    }
+    /// Call under the single writer before transport and persist the resulting
+    /// attempt with the command. A crash thereafter must retain the debit.
+    pub fn begin_attempt(
+        &mut self,
+        id: &str,
+        version: u64,
+        serial: u64,
+        time: TimeRange,
+    ) -> Result<()> {
+        self.transact(|next| {
+            if !next.ready || version != next.version {
+                return Err("stale/unready request permit".into());
+            }
+            next.advance(time)?;
+            if time.lower_ms < next.blocked_until_ms {
+                return Err("venue throttle/ban cooldown active".into());
+            }
+            let reservation = next
+                .reservations
+                .get(id)
+                .ok_or("missing request reservation")?
+                .clone();
+            if reservation.serial != serial
+                || reservation.state != AttemptState::Prepared
+                || reservation.version != version
+                || time.lower_ms < reservation.interval.lower_ms
+                || time.upper_ms > reservation.interval.upper_ms
+            {
+                return Err("attempt outside reserved generation/time domain".into());
+            }
+            for (dimension, starts) in &reservation.windows {
+                for start in starts {
+                    if let Some(bucket) =
+                        next.usage.get_mut(dimension).and_then(|w| w.get_mut(start))
+                    {
+                        let cost = reservation.costs[dimension];
+                        bucket.reserved = bucket
+                            .reserved
+                            .checked_sub(cost)
+                            .ok_or("reservation accounting underflow")?;
+                        bucket.attempted = bucket
+                            .attempted
+                            .checked_add(cost)
+                            .ok_or("attempt accounting overflow")?;
+                        let protected = if reservation.purpose == Purpose::IncreaseRisk {
+                            next.protected.get(dimension).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if bucket
+                            .upper_bound()?
+                            .checked_add(protected)
+                            .ok_or("protected request cost overflow")?
+                            > next.limits[dimension].capacity
+                        {
+                            return Err("updated counter exceeds remaining capacity".into());
+                        }
+                    }
+                }
+            }
+            next.reservations
+                .get_mut(id)
+                .ok_or("missing request")?
+                .state = AttemptState::Attempted;
+            Ok(())
+        })
+    }
+    pub fn abandon_unsent(&mut self, id: &str, serial: u64) -> Result<()> {
+        self.transact(|next| {
+            let reservation = next
+                .reservations
+                .get(id)
+                .ok_or("missing request reservation")?
+                .clone();
+            if reservation.serial != serial || reservation.state != AttemptState::Prepared {
+                return Err("cannot refund possibly sent request".into());
+            }
+            for (dimension, starts) in &reservation.windows {
+                for start in starts {
+                    if let Some(bucket) =
+                        next.usage.get_mut(dimension).and_then(|w| w.get_mut(start))
+                    {
+                        bucket.reserved = bucket
+                            .reserved
+                            .checked_sub(reservation.costs[dimension])
+                            .ok_or("reservation underflow")?;
+                    }
+                }
+            }
+            next.reservations
+                .get_mut(id)
+                .ok_or("missing request")?
+                .state = AttemptState::Abandoned;
+            Ok(())
+        })
+    }
+    pub fn mark_unknown(&mut self, id: &str, serial: u64) -> Result<()> {
+        self.validate_accounting()?;
+        let request = self.reservations.get_mut(id).ok_or("missing request")?;
+        if request.serial != serial
+            || !matches!(
+                request.state,
+                AttemptState::Attempted | AttemptState::Unknown
+            )
+        {
+            return Err("request was not attempted".into());
+        }
+        request.state = AttemptState::Unknown;
+        Ok(())
+    }
+    /// Definitive response (success OR rejection) resolves transport ambiguity,
+    /// not exchange order state, and does not refund consumed request capacity.
+    pub fn resolve(&mut self, id: &str, serial: u64) -> Result<()> {
+        self.validate_accounting()?;
+        let request = self.reservations.get_mut(id).ok_or("missing request")?;
+        if request.serial != serial
+            || !matches!(
+                request.state,
+                AttemptState::Attempted | AttemptState::Unknown | AttemptState::Resolved
+            )
+        {
+            return Err("unattempted response".into());
+        }
+        request.state = AttemptState::Resolved;
+        Ok(())
+    }
+    /// Retire rate-request identities only after terminal transport state and
+    /// every possible accounting window has ended. Unknowns stay retained.
+    /// Persistent serials prevent late replies from targeting a reused name.
+    pub fn retire_completed(&mut self, time: TimeRange) -> Result<usize> {
+        self.transact(|next| {
+            next.advance(time)?;
+            let before = next.reservations.len();
+            next.reservations.retain(|_, r| {
+                !matches!(r.state, AttemptState::Resolved | AttemptState::Abandoned)
+                    || r.windows.iter().any(|(key, starts)| {
+                        starts.iter().any(|start| {
+                            start
+                                .checked_add(next.limits[key].window_ms)
+                                .is_none_or(|end| end > time.lower_ms)
+                        })
+                    })
+            });
+            Ok(before - next.reservations.len())
+        })
+    }
+    pub fn cooldown(&mut self, until_server_ms: u64) {
+        self.blocked_until_ms = self.blocked_until_ms.max(until_server_ms);
+    }
+    pub fn after_restart(&mut self) {
+        self.ready = false;
+    }
+    pub fn reconfigure(&mut self, version: u64, limits: BTreeMap<String, Limit>) -> Result<()> {
+        validate_limits(version, &limits)?;
+        if version <= self.version
+            || limits.len() != self.limits.len()
+            || self.limits.iter().any(|(key, old)| {
+                limits
+                    .get(key)
+                    .is_none_or(|new| new.window_ms != old.window_ms)
+            })
+        {
+            return Err("nonmonotonic version or unsupported window-schema change".into());
+        }
+        self.version = version;
+        self.limits = limits;
+        self.ready = false;
+        Ok(())
+    }
+}
