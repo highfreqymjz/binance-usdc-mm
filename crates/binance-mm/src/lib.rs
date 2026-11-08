@@ -1,5 +1,6 @@
 pub mod belief;
 pub mod book;
+pub mod joint;
 pub mod journal;
 pub mod ledger;
 pub mod models;
