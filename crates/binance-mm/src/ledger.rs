@@ -1,7 +1,7 @@
 //! Exact self-financing economic ledger, NOT the exchange wallet or margin balance.
 use binance_protocol::Result;
+use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trade {
     pub symbol: String,
@@ -12,13 +12,42 @@ pub struct Trade {
     pub fee: Option<i128>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "LedgerWire")]
 pub struct Ledger {
     pub symbol: String,
     pub position: i64,
     pub cash_product_atoms: i128,
     notional_multiplier: i128,
-    trades: BTreeMap<u64, Trade>,
-    cash_events: BTreeMap<String, i128>,
+    trades: OrdMap<u64, Trade>,
+    cash_events: OrdMap<String, i128>,
+    /// Number of recorded trades whose fee is still unknown; kept in step with `trades`
+    /// so that `missing_fees` does not scan the whole trade history. Derived data:
+    /// never serialized, recounted from `trades` on deserialization.
+    #[serde(skip)]
+    missing_fee_count: usize,
+}
+#[derive(Deserialize)]
+struct LedgerWire {
+    symbol: String,
+    position: i64,
+    cash_product_atoms: i128,
+    notional_multiplier: i128,
+    trades: OrdMap<u64, Trade>,
+    cash_events: OrdMap<String, i128>,
+}
+impl From<LedgerWire> for Ledger {
+    fn from(w: LedgerWire) -> Self {
+        let missing_fee_count = w.trades.values().filter(|t| t.fee.is_none()).count();
+        Self {
+            symbol: w.symbol,
+            position: w.position,
+            cash_product_atoms: w.cash_product_atoms,
+            notional_multiplier: w.notional_multiplier,
+            trades: w.trades,
+            cash_events: w.cash_events,
+            missing_fee_count,
+        }
+    }
 }
 impl Ledger {
     pub fn new(symbol: String, cash: i128) -> Self {
@@ -27,8 +56,9 @@ impl Ledger {
             position: 0,
             cash_product_atoms: cash,
             notional_multiplier: 1,
-            trades: BTreeMap::new(),
-            cash_events: BTreeMap::new(),
+            trades: OrdMap::new(),
+            cash_events: OrdMap::new(),
+            missing_fee_count: 0,
         }
     }
     /// Construct an exact ledger whose cash and fees use the declared money scale.
@@ -73,11 +103,20 @@ impl Ledger {
                     .cash_product_atoms
                     .checked_sub(fee)
                     .ok_or("fee overflow")?;
+                let missing = self
+                    .missing_fee_count
+                    .checked_sub(1)
+                    .ok_or("missing-fee count out of sync")?;
                 self.cash_product_atoms = cash;
+                self.missing_fee_count = missing;
                 self.trades.insert(t.id, t);
             }
             return Ok(0);
         }
+        let missing = self
+            .missing_fee_count
+            .checked_add(usize::from(t.fee.is_none()))
+            .ok_or("missing-fee count overflow")?;
         let signed = t.quantity.checked_mul(t.side).ok_or("quantity overflow")?;
         let position = self
             .position
@@ -94,6 +133,7 @@ impl Ledger {
             .ok_or("cash overflow")?;
         self.position = position;
         self.cash_product_atoms = cash;
+        self.missing_fee_count = missing;
         self.trades.insert(t.id, t);
         Ok(signed)
     }
@@ -129,6 +169,6 @@ impl Ledger {
             .ok_or("wealth overflow".into())
     }
     pub fn missing_fees(&self) -> usize {
-        self.trades.values().filter(|t| t.fee.is_none()).count()
+        self.missing_fee_count
     }
 }

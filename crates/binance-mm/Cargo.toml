@@ -10,6 +10,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = "0.10"
+# Persistent (structurally shared) maps: O(1) state snapshots for atomic event application.
+imbl = { version = "7", features = ["serde"] }
 
 mio = { version = "1.2", features = ["os-poll", "net"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }

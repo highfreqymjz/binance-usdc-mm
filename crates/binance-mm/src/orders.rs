@@ -109,6 +109,13 @@ impl Order {
     }
 }
 pub fn exposure(position: i64, orders: &[Order]) -> Result<(i64, i64)> {
+    exposure_of(position, orders)
+}
+/// Same reachable-exposure bound over any order iterator, so callers need not clone orders.
+pub fn exposure_of<'a>(
+    position: i64,
+    orders: impl IntoIterator<Item = &'a Order>,
+) -> Result<(i64, i64)> {
     let (mut lo, mut hi) = (position, position);
     for o in orders {
         let n = o.remaining_bound();
