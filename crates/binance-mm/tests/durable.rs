@@ -422,3 +422,465 @@ fn private_fault_and_orphan_survive_durable_recovery() {
     assert_eq!(state.evidence.issues, e.state().evidence.issues);
     assert_eq!(Journal::read(&path, 65536).unwrap().len(), 3);
 }
+
+#[test]
+fn resumed_writer_fences_competitors_and_preserves_hash_chain() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("resume.wal");
+    let mut engine = DurableEngine::create(&path, config(), 10000).unwrap();
+    engine.apply(prepare("old", 20)).unwrap();
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "old".into(),
+        })
+        .unwrap();
+    assert!(DurableEngine::resume(&path, 10000).is_err());
+    drop(engine);
+    let mut resumed = DurableEngine::resume(&path, 10000).unwrap();
+    assert_eq!(resumed.state().orders["old"].pending, Pending::UnknownPlace);
+    assert!(
+        resumed
+            .state()
+            .evidence
+            .issues
+            .contains("recovery_required")
+    );
+    assert!(resumed.apply(prepare("new", 1)).is_err());
+    assert!(DurableEngine::resume(&path, 10000).is_err());
+    resumed
+        .apply(Event::ObserveOrder {
+            client_id: "old".into(),
+            total: 20,
+            filled: 0,
+            terminal: false,
+        })
+        .unwrap();
+    resumed
+        .apply(Event::BeginCancel {
+            client_id: "old".into(),
+        })
+        .unwrap();
+    resumed
+        .apply(Event::SendAttempt {
+            client_id: "old".into(),
+        })
+        .unwrap();
+    drop(resumed);
+    let records = Journal::read(&path, 10000).unwrap();
+    assert_eq!(records.len(), 7);
+    assert_eq!(records.last().unwrap().sequence, 7);
+    let again = DurableEngine::resume(&path, 10000).unwrap();
+    assert_eq!(again.state().orders["old"].pending, Pending::UnknownCancel);
+    assert!(again.state().evidence.issues.contains("recovery_required"));
+}
+
+#[test]
+fn resume_rejects_torn_tail_without_modifying_evidence() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("torn.wal");
+    drop(DurableEngine::create(&path, config(), 10000).unwrap());
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&[100, 0]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let before = std::fs::read(&path).unwrap();
+    assert!(DurableEngine::resume(&path, 10000).is_err());
+    assert_eq!(before, std::fs::read(&path).unwrap());
+}
+
+#[test]
+fn resume_cli_continues_durable_facts_with_risk_latched() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("cli.wal");
+    let events = d.path().join("events.ndjson");
+    drop(DurableEngine::create(&path, config(), 10000).unwrap());
+    // Use the actual tagged event schema, and verify persisted facts through an
+    // independently reopened reader rather than only trusting CLI output.
+    std::fs::write(
+        &events,
+        serde_json::to_vec(&Event::Cash {
+            id: "funding-proof".into(),
+            delta: -7,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_binance-mm"))
+        .args([
+            "resume",
+            "--journal",
+            path.to_str().unwrap(),
+            "--events",
+            events.to_str().unwrap(),
+            "--max-record-bytes",
+            "10000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state = DurableEngine::recover(&path, 10000).unwrap();
+    assert_eq!(state.ledger.cash_product_atoms, 999993);
+    assert!(state.evidence.issues.contains("recovery_required"));
+    assert_eq!(Journal::read(&path, 10000).unwrap().len(), 3);
+}
+
+fn receipt_event(generation: u64, outcome: binance_mm::runtime::CommandOutcome) -> Event {
+    Event::CommandResult {
+        client_id: "a".into(),
+        receipt: binance_mm::runtime::CommandReceipt {
+            generation,
+            outcome,
+            evidence: format!("synthetic-response-{generation}"),
+        },
+    }
+}
+fn live_engine(path: &std::path::Path) -> DurableEngine {
+    use binance_mm::runtime::CommandOutcome;
+    let mut engine = DurableEngine::create(path, config(), 10000).unwrap();
+    engine.apply(prepare("a", 40)).unwrap();
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    engine
+        .apply(receipt_event(
+            1,
+            CommandOutcome::Confirmed {
+                total: 40,
+                filled: 0,
+                terminal: false,
+            },
+        ))
+        .unwrap();
+    engine
+}
+
+#[test]
+fn stale_ack_cannot_clear_new_cancel_and_cancel_rejection_keeps_exposure() {
+    use binance_mm::runtime::CommandOutcome;
+    let d = tempfile::tempdir().unwrap();
+    let mut engine = live_engine(&d.path().join("wal"));
+    engine
+        .apply(Event::BeginCancel {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    let before = serde_json::to_vec(engine.state()).unwrap();
+    assert!(
+        engine
+            .apply(receipt_event(
+                1,
+                CommandOutcome::Confirmed {
+                    total: 40,
+                    filled: 0,
+                    terminal: false
+                }
+            ))
+            .is_err()
+    );
+    assert_eq!(before, serde_json::to_vec(engine.state()).unwrap());
+    engine
+        .apply(Event::Timeout {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    engine
+        .apply(Event::ObserveOrder {
+            client_id: "a".into(),
+            total: 40,
+            filled: 0,
+            terminal: false,
+        })
+        .unwrap();
+    assert_eq!(engine.state().orders["a"].pending, Pending::UnknownCancel);
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 40);
+    engine
+        .apply(receipt_event(2, CommandOutcome::Rejected))
+        .unwrap();
+    assert_eq!(engine.state().orders["a"].pending, Pending::None);
+    assert!(!engine.state().orders["a"].terminal);
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 40);
+    // A new management command gets a distinct durable generation.
+    engine
+        .apply(Event::BeginCancel {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    assert_eq!(engine.state().command_generations["a"], 3);
+}
+
+#[test]
+fn command_result_requires_send_and_conflicts_are_atomic() {
+    use binance_mm::runtime::CommandOutcome;
+    let d = tempfile::tempdir().unwrap();
+    let mut engine = DurableEngine::create(&d.path().join("wal"), config(), 10000).unwrap();
+    engine.apply(prepare("a", 40)).unwrap();
+    let rejection = receipt_event(1, CommandOutcome::Rejected);
+    assert!(engine.apply(rejection.clone()).is_err());
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    engine.apply(rejection.clone()).unwrap();
+    engine.apply(rejection).unwrap();
+    assert!(engine.state().orders["a"].terminal);
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 0);
+    let before = serde_json::to_vec(engine.state()).unwrap();
+    assert!(
+        engine
+            .apply(receipt_event(
+                1,
+                CommandOutcome::Confirmed {
+                    total: 40,
+                    filled: 0,
+                    terminal: false
+                }
+            ))
+            .is_err()
+    );
+    assert_eq!(before, serde_json::to_vec(engine.state()).unwrap());
+}
+
+#[test]
+fn amend_unknown_retains_exclusive_maximum_until_correlated_resolution() {
+    use binance_mm::runtime::CommandOutcome;
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("wal");
+    let mut engine = live_engine(&path);
+    engine
+        .apply(Event::BeginAmend {
+            client_id: "a".into(),
+            total: 80,
+        })
+        .unwrap();
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    drop(engine);
+    let mut engine = DurableEngine::resume(&path, 10000).unwrap();
+    assert_eq!(
+        engine.state().orders["a"].pending,
+        Pending::UnknownAmend { new_total: 80 }
+    );
+    engine
+        .apply(Event::ObserveOrder {
+            client_id: "a".into(),
+            total: 40,
+            filled: 0,
+            terminal: false,
+        })
+        .unwrap();
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 80);
+    // Missing executions cannot be invented from an ACK's cumulative quantity.
+    assert!(
+        engine
+            .apply(receipt_event(
+                2,
+                CommandOutcome::Confirmed {
+                    total: 80,
+                    filled: 20,
+                    terminal: false
+                }
+            ))
+            .is_err()
+    );
+    engine
+        .apply(Event::Trade {
+            client_id: "a".into(),
+            trade: trade(Some(0)),
+        })
+        .unwrap();
+    engine
+        .apply(receipt_event(
+            2,
+            CommandOutcome::Confirmed {
+                total: 80,
+                filled: 20,
+                terminal: false,
+            },
+        ))
+        .unwrap();
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 60);
+    drop(engine);
+    let state = DurableEngine::recover(&path, 10000).unwrap();
+    assert_eq!(state.command_generations["a"], 2);
+    assert_eq!(state.command_receipts["a"].generation, 2);
+    assert_eq!(state.orders["a"].remaining_bound(), 60);
+    assert_eq!(state.ledger.position, 20);
+}
+
+#[test]
+fn rejection_cannot_erase_an_executed_placement_and_cancel_ack_requires_terminal() {
+    use binance_mm::runtime::CommandOutcome;
+    let d = tempfile::tempdir().unwrap();
+    let mut engine = DurableEngine::create(&d.path().join("wal"), config(), 10000).unwrap();
+    engine.apply(prepare("a", 40)).unwrap();
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    engine
+        .apply(Event::Trade {
+            client_id: "a".into(),
+            trade: trade(Some(0)),
+        })
+        .unwrap();
+    assert!(
+        engine
+            .apply(receipt_event(1, CommandOutcome::Rejected))
+            .is_err()
+    );
+    assert_eq!(engine.state().ledger.position, 20);
+    engine
+        .apply(receipt_event(
+            1,
+            CommandOutcome::Confirmed {
+                total: 40,
+                filled: 20,
+                terminal: false,
+            },
+        ))
+        .unwrap();
+    engine
+        .apply(Event::BeginCancel {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    assert!(
+        engine
+            .apply(receipt_event(
+                2,
+                CommandOutcome::Confirmed {
+                    total: 40,
+                    filled: 20,
+                    terminal: false
+                }
+            ))
+            .is_err()
+    );
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 20);
+    engine
+        .apply(receipt_event(
+            2,
+            CommandOutcome::Confirmed {
+                total: 40,
+                filled: 20,
+                terminal: true,
+            },
+        ))
+        .unwrap();
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 0);
+    assert_eq!(engine.state().ledger.position, 20);
+}
+
+#[test]
+fn rejected_amendment_restores_old_quantity_but_never_rolls_back_fills() {
+    use binance_mm::runtime::CommandOutcome;
+    let d = tempfile::tempdir().unwrap();
+    let mut engine = live_engine(&d.path().join("wal"));
+    engine
+        .apply(Event::BeginAmend {
+            client_id: "a".into(),
+            total: 80,
+        })
+        .unwrap();
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    engine
+        .apply(Event::Trade {
+            client_id: "a".into(),
+            trade: trade(Some(0)),
+        })
+        .unwrap();
+    engine
+        .apply(receipt_event(2, CommandOutcome::Rejected))
+        .unwrap();
+    assert_eq!(engine.state().orders["a"].total, 40);
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 20);
+    engine
+        .apply(Event::BeginAmend {
+            client_id: "a".into(),
+            total: 80,
+        })
+        .unwrap();
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    let mut next = trade(Some(0));
+    next.id = 2;
+    next.quantity = 30;
+    engine
+        .apply(Event::Trade {
+            client_id: "a".into(),
+            trade: next,
+        })
+        .unwrap();
+    let before = serde_json::to_vec(engine.state()).unwrap();
+    assert!(
+        engine
+            .apply(receipt_event(3, CommandOutcome::Rejected))
+            .is_err()
+    );
+    assert_eq!(before, serde_json::to_vec(engine.state()).unwrap());
+    assert_eq!(engine.state().ledger.position, 50);
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 30);
+}
+
+#[test]
+fn amendment_can_confirm_cancellation_with_original_total() {
+    use binance_mm::runtime::CommandOutcome;
+    let d = tempfile::tempdir().unwrap();
+    let mut engine = live_engine(&d.path().join("wal"));
+    engine
+        .apply(Event::BeginAmend {
+            client_id: "a".into(),
+            total: 80,
+        })
+        .unwrap();
+    engine
+        .apply(Event::SendAttempt {
+            client_id: "a".into(),
+        })
+        .unwrap();
+    // An amendment may cause cancellation; it is not a rejected amendment
+    // leaving the old order live. The terminal order fact releases its remainder.
+    engine
+        .apply(receipt_event(
+            2,
+            CommandOutcome::Confirmed {
+                total: 40,
+                filled: 0,
+                terminal: true,
+            },
+        ))
+        .unwrap();
+    assert!(engine.state().orders["a"].terminal);
+    assert_eq!(engine.state().orders["a"].remaining_bound(), 0);
+}
