@@ -9,12 +9,20 @@ use binance_protocol::Result;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Accounting {
+    pub units: binance_protocol::Units,
+    pub money_scale: u8,
+    pub fee_asset: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub symbol: String,
     pub initial_cash: i128,
     pub mandate: RiskMandate,
     pub rule_version: u64,
     pub maximum_orders: usize,
+    #[serde(default)]
+    pub accounting: Option<Accounting>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +63,18 @@ pub enum Event {
         id: String,
         delta: i128,
     },
+    PrivateFrame {
+        raw: String,
+    },
+    Execution {
+        execution: binance_protocol::private::Execution,
+    },
+    Account {
+        update: binance_protocol::account::AccountUpdate,
+    },
+    PrivateFault {
+        reason: String,
+    },
     RulesChanged {
         version: u64,
     },
@@ -67,6 +87,8 @@ pub struct State {
     pub sent: BTreeMap<String, bool>,
     pub intent_rules: BTreeMap<String, u64>,
     pub generation: u64,
+    #[serde(default)]
+    pub evidence: crate::private_state::Evidence,
 }
 impl State {
     pub fn new(config: Config) -> Result<Self> {
@@ -78,12 +100,26 @@ impl State {
             return Err("invalid initial configuration".into());
         }
         Ok(Self {
-            ledger: Ledger::new(config.symbol.clone(), config.initial_cash),
+            ledger: match &config.accounting {
+                Some(a) => {
+                    if a.fee_asset != "USDC" {
+                        return Err("unsupported settlement asset".into());
+                    }
+                    Ledger::with_money_scale(
+                        config.symbol.clone(),
+                        config.initial_cash,
+                        &a.units,
+                        a.money_scale,
+                    )?
+                }
+                None => Ledger::new(config.symbol.clone(), config.initial_cash),
+            },
             config,
             orders: BTreeMap::new(),
             sent: BTreeMap::new(),
             intent_rules: BTreeMap::new(),
             generation: 0,
+            evidence: crate::private_state::Evidence::default(),
         })
     }
     fn order(&mut self, id: &str) -> Result<&mut Order> {
@@ -139,13 +175,17 @@ impl State {
                 ) {
                     return Err("command is not sendable".into());
                 }
-                if self.intent_rules.get(client_id) != Some(&self.config.rule_version) {
+                if !matches!(self.order(client_id)?.pending, Pending::Cancel)
+                    && self.intent_rules.get(client_id) != Some(&self.config.rule_version)
+                {
                     return Err("stale intent rules".into());
                 }
                 if *self.sent.get(client_id).ok_or("missing intent")? {
                     return Err("ambiguous/already attempted: reconcile before resending".into());
                 }
-                self.check_exposure()?;
+                if !matches!(self.order(client_id)?.pending, Pending::Cancel) {
+                    self.check_exposure()?;
+                }
                 self.sent.insert(client_id.clone(), true);
             }
             Event::ObserveOrder {
@@ -180,6 +220,24 @@ impl State {
                 }
             }
             Event::Cash { id, delta } => self.ledger.cash_event(id.clone(), *delta)?,
+            Event::PrivateFrame { raw } => {
+                let mut candidate = self.clone();
+                match candidate.private_frame(raw) {
+                    Ok(()) => *self = candidate,
+                    Err(reason) => {
+                        self.evidence
+                            .issues
+                            .insert(format!("private_fault:{reason}"));
+                    }
+                }
+            }
+            Event::Execution { execution } => self.execution(execution)?,
+            Event::Account { update } => self.evidence.account(update, self.ledger.position),
+            Event::PrivateFault { reason } => {
+                self.evidence
+                    .issues
+                    .insert(format!("private_fault:{reason}"));
+            }
             Event::RulesChanged { version } => {
                 if *version <= self.config.rule_version {
                     return Err("nonmonotonic rules version".into());
@@ -189,7 +247,139 @@ impl State {
         }
         Ok(())
     }
+    fn private_frame(&mut self, raw: &str) -> Result<()> {
+        let accounting = self
+            .config
+            .accounting
+            .as_ref()
+            .ok_or("missing accounting schema")?;
+        let wrapper: serde_json::Value =
+            serde_json::from_str(raw).map_err(|_| "malformed private JSON")?;
+        let value = wrapper.get("data").unwrap_or(&wrapper);
+        match value
+            .get("e")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing event type")?
+        {
+            "TRADE_LITE" | "ORDER_TRADE_UPDATE" => {
+                let execution = binance_protocol::private::execution_with_money_scale(
+                    raw.as_bytes(),
+                    &accounting.units,
+                    &self.config.symbol,
+                    &accounting.fee_asset,
+                    accounting.money_scale,
+                )?;
+                self.execution(&execution)
+            }
+            "ACCOUNT_UPDATE" => {
+                let update = binance_protocol::account::decode(
+                    raw.as_bytes(),
+                    &self.config.symbol,
+                    &accounting.units,
+                    accounting.money_scale,
+                )?;
+                self.evidence.account(&update, self.ledger.position);
+                Ok(())
+            }
+            event => Err(format!("requires recovery: {event}")),
+        }
+    }
+    fn execution(&mut self, e: &binance_protocol::private::Execution) -> Result<()> {
+        if e.symbol != self.config.symbol || ![-1, 1].contains(&e.side) {
+            return Err("unexpected execution symbol/side".into());
+        }
+        self.evidence.bind(e)?;
+        if !self.orders.contains_key(&e.client_id) {
+            self.evidence
+                .issues
+                .insert(format!("orphan:{}", e.client_id));
+            // A Lite event does not bound the original order size. Do not fabricate one.
+            if let Some(total) = e.original_quantity {
+                self.orders
+                    .insert(e.client_id.clone(), Order::new(e.side, total)?);
+            }
+        }
+        if let Some(order) = self.orders.get(&e.client_id)
+            && order.side != e.side
+        {
+            return Err("execution side conflicts with intent".into());
+        }
+        if let Some(id) = e.trade_id {
+            let trade = Trade {
+                symbol: e.symbol.clone(),
+                id,
+                side: e.side,
+                quantity: e.last_quantity,
+                price: e.last_price,
+                fee: e.fee,
+            };
+            self.ledger.trade(trade)?;
+            // Late full events may create an order after Lite already recorded the economic fill.
+            // Order trade identities are independently deduplicated.
+            if let Some(order) = self.orders.get_mut(&e.client_id)
+                && let Err(reason) = order.fill(id, e.last_quantity)
+            {
+                self.evidence
+                    .issues
+                    .insert(format!("order_fill:{}:{reason}", e.client_id));
+            }
+        }
+        if e.status.is_some() {
+            if let Some(old) = self.evidence.latest_orders.get(&e.client_id)
+                && old.event_ms == e.event_ms
+                && (old.status != e.status
+                    || old.cumulative_quantity != e.cumulative_quantity
+                    || old.original_quantity != e.original_quantity)
+            {
+                self.evidence
+                    .issues
+                    .insert(format!("ambiguous_order:{}", e.client_id));
+            }
+            let fresh = self
+                .evidence
+                .latest_orders
+                .get(&e.client_id)
+                .is_none_or(|old| e.event_ms > old.event_ms);
+            if fresh {
+                self.evidence
+                    .latest_orders
+                    .insert(e.client_id.clone(), e.clone());
+            }
+        }
+        if let (Some(order), Some(fact)) = (
+            self.orders.get_mut(&e.client_id),
+            self.evidence.latest_orders.get(&e.client_id),
+        ) {
+            let cumulative = fact
+                .cumulative_quantity
+                .ok_or("missing cumulative quantity")?;
+            let total = fact.original_quantity.ok_or("missing original quantity")?;
+            if cumulative != order.filled {
+                self.evidence
+                    .issues
+                    .insert(format!("fill_gap:{}", e.client_id));
+            } else {
+                self.evidence
+                    .issues
+                    .remove(&format!("fill_gap:{}", e.client_id));
+                let terminal = matches!(
+                    fact.status.as_deref(),
+                    Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH")
+                );
+                if terminal {
+                    order.reconcile(total, cumulative, true)?;
+                } else if matches!(order.pending, Pending::Place | Pending::UnknownPlace) {
+                    order.reconcile(total, cumulative, false)?;
+                }
+                // Ordinary fills and duplicate NEWs cannot acknowledge a pending amend/cancel.
+            }
+        }
+        Ok(())
+    }
     fn check_exposure(&self) -> Result<()> {
+        if !self.evidence.issues.is_empty() || self.ledger.missing_fees() != 0 {
+            return Err("unresolved private evidence blocks new risk".into());
+        }
         let orders = self.orders.values().cloned().collect::<Vec<_>>();
         let (lo, hi) = exposure(self.ledger.position, &orders)?;
         self.config.mandate.exposure(lo, hi)

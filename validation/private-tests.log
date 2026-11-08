@@ -1,0 +1,94 @@
+   Compiling binance-mm v0.1.0 (/Users/jackyzhang/Desktop/high freq/binance-usdc-mm/crates/binance-mm)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.98s
+     Running unittests src/lib.rs (target/debug/deps/binance_mm-bbb4119f6e4a65f3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/binance_mm-e53f7a778b2460f7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/capture.rs (target/debug/deps/capture-379411cc28171311)
+
+running 6 tests
+test compile_uses_grids_and_preserves_other_filters ... ok
+test metadata_rejects_duplicates_and_wrong_settlement ... ok
+test raw_corruption_cannot_be_hidden_by_end_seal ... ok
+test capture_replay_buffers_presnapshot_frames_and_requires_seal ... ok
+test async_recorder_flushes_before_finish_returns ... ok
+test gap_is_replayed_then_retired_before_fresh_epoch ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/contracts.rs (target/debug/deps/contracts-86897daf844aa6ab)
+
+running 12 tests
+test cancel_unknown_does_not_release ... ok
+test prospective_cross_rejects_both_sides_atomically ... ok
+test bridge_equality_and_gap_latches ... ok
+test malformed_message_is_atomic ... ok
+test hawkes_memory_decay_and_certificate ... ok
+test finite_snapshot_coverage_cannot_be_invented_from_outer_updates ... ok
+test first_gap_requires_new_snapshot ... ok
+test stale_epoch_cannot_mutate ... ok
+test protocol_ambiguity_and_decimal ... ok
+test uniformization_matches_erlang ... ok
+test unknown_amend_is_exclusive_and_fill_is_idempotent ... ok
+test dynamic_sizes_and_nonconcavity ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/durable.rs (target/debug/deps/durable-eff50136b6887db9)
+
+running 20 tests
+test limit_domain_uses_actual_steps_and_minimum_notional ... ok
+test changepoint_one_shared_likelihood_and_log_stability ... ok
+test margin_brackets_round_up_and_reject_unknown ... ok
+test cash_events_exact_once_and_conflicts ... ok
+test lite_then_full_fees_apply_once ... ok
+test fine_fee_never_loses_fill_and_money_ledger_is_exact ... ok
+test account_partial_update_does_not_clear_position_or_double_book_cash ... ok
+test fill_does_not_confirm_cancel_and_unknown_fees_do_not_block_cancel ... ok
+test queue_conditions_on_fill_and_impossible_evidence_atomic ... ok
+test private_trade_lite_and_full_with_unknown_fee_asset ... ok
+test private_cumulative_gap_resolves_without_losing_out_of_order_fills ... ok
+test queue_service_less_than_ahead_never_negative_fill ... ok
+test weighted_tail_handles_partial_probability ... ok
+test durable_crash_retains_unknown_and_blocks_repeat ... ok
+test wal_detects_tamper_and_create_does_not_overwrite ... ok
+test wal_i128_roundtrip ... ok
+test wal_truncation_is_not_clean_eof ... ok
+test rule_change_rejects_old_send ... ok
+test private_fault_and_orphan_survive_durable_recovery ... ok
+test atomic_overbudget_amend_and_late_fee_replay ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/network.rs (target/debug/deps/network-c21ff1a3c0a54060)
+
+running 1 test
+test native_tls_websocket_routes_and_pongs ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src/lib.rs (target/debug/deps/binance_protocol-ce177ae23dbcb679)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests binance_mm
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests binance_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

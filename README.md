@@ -29,3 +29,11 @@ cargo run --locked -p binance-mm -- replay-capture --journal /tmp/binance-public
 ```
 
 `capture` 仅使用公开行情接口；日志不提交到仓库。采集配置中的资源与时间参数是工程示例。账户对账、生产执行与完整联合模型仍未完成。
+
+私有消息离线回放：
+
+```sh
+cargo run --locked -p binance-mm -- replay-private --config examples/private-config.json --frames examples/private-frames.ndjson --journal /tmp/binance-private-new.wal --max-record-bytes 65536
+```
+
+示例刻意包含未登记的订单，预期得到 `orphan:external-example` 恢复问题；不得将它解释为可恢复交易。资金相关历史字段名带 `product_atoms`，设置 `accounting` 时统一使用其声明的 `money_scale`；无此字段的旧合成场景仍使用价格与数量的乘积单位。

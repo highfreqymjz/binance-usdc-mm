@@ -133,3 +133,5 @@ pub fn wide_atoms(s: &str, scale: u8) -> Result<i128> {
 }
 
 pub mod metadata;
+
+pub mod account;
