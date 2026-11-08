@@ -16,6 +16,31 @@ use binance_mm::joint::{
     training::{EventWindow, fit_exact, fit_marks, rewarm, time_rescaling},
 };
 use std::{collections::BTreeMap, time::Duration};
+
+#[test]
+fn ctmc_reward_truncation_has_its_own_units_and_bound() {
+    use binance_mm::joint::ctmc::SparseGenerator;
+    for rate in [1e9, -1e9] {
+        let generator = SparseGenerator {
+            states: vec![market()],
+            rows: vec![BTreeMap::from([(1, 1.0)]), BTreeMap::new()],
+            outside: 1,
+            reward_rates: vec![rate, rate],
+        };
+        let result = generator.propagate(2.0, 0.1, 100).unwrap();
+        let error = (result.expected_reward - 2.0 * rate).abs();
+        assert!(error > result.poisson_error_bound);
+        assert!(error <= result.reward_error_bound);
+        assert!(result.reward_error_bound < 2.0 * rate.abs());
+    }
+    let bad = SparseGenerator {
+        states: vec![market()],
+        rows: vec![BTreeMap::new()],
+        outside: 0,
+        reward_rates: vec![f64::NAN],
+    };
+    assert!(bad.propagate(1.0, 0.1, 100).is_err());
+}
 fn budget() -> Budget {
     Budget {
         events: 10000,
@@ -830,4 +855,45 @@ fn standalone_model_job_roundtrips_nonempty_trade_maps() {
         value["belief"]["hypotheses"][0]["market"]["trades"]["1:99"],
         7
     );
+}
+
+#[test]
+fn duplicate_aggregate_keys_are_rejected_before_posterior_changes() {
+    let model = model(1e-12);
+    let mut belief = Belief::new(&model, market(), &budget()).unwrap();
+    let before = serde_json::to_vec(&belief).unwrap();
+    let evidence = DepthEvidence {
+        side: 1,
+        price: 99,
+        lower: 1000,
+        upper: 1000,
+    };
+    let observation = Observation {
+        local_sequence: 1,
+        received_at: 0.1,
+        source_lower: 0.0,
+        source_upper: 0.0,
+        depth: vec![evidence.clone(), evidence],
+        trades: vec![],
+        private: vec![],
+        source: "public".into(),
+        latency_features: vec![],
+    };
+    assert!(
+        belief
+            .update(&model, &observation, 10, &mut Random::new(1), &budget())
+            .unwrap_err()
+            .contains("duplicate evidence")
+    );
+    assert_eq!(before, serde_json::to_vec(&belief).unwrap());
+}
+
+#[test]
+fn hidden_model_rejects_nonfinite_cancellation_law() {
+    let mut model = model(1.0);
+    model.cancellations[0].age_coefficient = f64::NAN;
+    assert!(model.validate(&budget()).is_err());
+    model.cancellations[0].age_coefficient = 0.0;
+    model.cancellations[0].rank_coefficient = f64::INFINITY;
+    assert!(model.validate(&budget()).is_err());
 }

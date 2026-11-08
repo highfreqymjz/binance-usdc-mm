@@ -9,7 +9,7 @@ use super::{
 };
 use binance_protocol::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DepthEvidence {
@@ -63,6 +63,21 @@ impl Observation {
             || self.private.iter().any(|p| p.cumulative < 0)
         {
             return Err("invalid causal observation batch".into());
+        }
+        // Each key is a single aggregate constraint. Repeating a key would
+        // silently reinterpret raw prints as independent aggregate evidence.
+        let mut depth = BTreeSet::new();
+        let mut trades = BTreeSet::new();
+        let mut private = BTreeSet::new();
+        if self.depth.iter().any(|d| !depth.insert((d.side, d.price)))
+            || self
+                .trades
+                .iter()
+                .any(|t| !trades.insert((t.side, t.price)))
+            || self.private.iter().any(|p| !private.insert(p.key.clone()))
+            || self.latency_features.iter().any(|x| !x.is_finite())
+        {
+            return Err("duplicate evidence key or invalid delivery condition".into());
         }
         Ok(())
     }
@@ -119,6 +134,13 @@ impl HiddenModel {
             if row.len() != n || (positive_mass(row)? - 1.0).abs() > budget.tolerance {
                 return Err("invalid hidden transition law".into());
             }
+        }
+        if self
+            .cancellations
+            .iter()
+            .any(|c| !c.age_coefficient.is_finite() || !c.rank_coefficient.is_finite())
+        {
+            return Err("invalid cancellation allocation parameters".into());
         }
         for d in &self.deliveries {
             d.validate()?;

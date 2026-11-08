@@ -73,6 +73,12 @@ impl Artifact {
             || self.observation_semantics.is_empty()
             || self.features.len() != self.model.parameters[0].channels[0].weights.len()
             || self.features.iter().any(String::is_empty)
+            || self
+                .features
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.features.len()
             || s.minimum_spread_ticks <= 0
             || s.maximum_spread_ticks < s.minimum_spread_ticks
             || s.maximum_order_lots <= 0
@@ -115,6 +121,10 @@ impl Artifact {
         Ok(())
     }
     pub fn check_support(&self, belief: &Belief, order_lots: i64, inventory: i64) -> Result<()> {
+        self.verify()?;
+        if belief.hypotheses.is_empty() {
+            return Err("empty posterior has no calibrated support".into());
+        }
         if order_lots < 0
             || order_lots > self.support.maximum_order_lots
             || inventory.checked_abs().ok_or("inventory overflow")?
@@ -124,8 +134,10 @@ impl Artifact {
         }
         for h in &belief.hypotheses {
             let (b, a) = h.market.best()?;
-            if a - b < self.support.minimum_spread_ticks
-                || a - b > self.support.maximum_spread_ticks
+            let spread = a.checked_sub(b).ok_or("spread overflow")?;
+            if !h.market.reference.is_finite()
+                || spread < self.support.minimum_spread_ticks
+                || spread > self.support.maximum_spread_ticks
                 || h.market.reference < self.support.minimum_reference
                 || h.market.reference > self.support.maximum_reference
             {

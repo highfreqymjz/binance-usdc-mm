@@ -10,6 +10,26 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    ArchiveCapture {
+        #[arg(long)]
+        source: std::path::PathBuf,
+        #[arg(long)]
+        archive: std::path::PathBuf,
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        zstd: std::path::PathBuf,
+        #[arg(long)]
+        max_record_bytes: usize,
+    },
+    VerifyArchive {
+        #[arg(long)]
+        archive: std::path::PathBuf,
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        zstd: std::path::PathBuf,
+    },
     ReplayPrivate {
         #[arg(long)]
         config: std::path::PathBuf,
@@ -42,6 +62,14 @@ enum Command {
         #[arg(long)]
         max_record_bytes: usize,
     },
+    Resume {
+        #[arg(long)]
+        journal: std::path::PathBuf,
+        #[arg(long)]
+        events: std::path::PathBuf,
+        #[arg(long)]
+        max_record_bytes: usize,
+    },
     Recover {
         #[arg(long)]
         journal: std::path::PathBuf,
@@ -62,6 +90,28 @@ enum Command {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let fail = |e: String| std::io::Error::other(e);
     let (symbol, snapshot, deltas, units) = match Cli::parse().command {
+        Command::ArchiveCapture {
+            source,
+            archive,
+            manifest,
+            zstd,
+            max_record_bytes,
+        } => {
+            let result =
+                binance_mm::archive::seal(&source, &archive, &manifest, &zstd, max_record_bytes)
+                    .map_err(fail)?;
+            println!("{}", serde_json::to_string(&result)?);
+            return Ok(());
+        }
+        Command::VerifyArchive {
+            archive,
+            manifest,
+            zstd,
+        } => {
+            let result = binance_mm::archive::verify(&archive, &manifest, &zstd).map_err(fail)?;
+            println!("{}", serde_json::to_string(&result)?);
+            return Ok(());
+        }
         Command::ReplayPrivate {
             config,
             frames,
@@ -128,6 +178,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "{}",
                 serde_json::json!({"scope":"offline lifecycle scenario; no network sends","state":engine.state()})
+            );
+            return Ok(());
+        }
+        Command::Resume {
+            journal,
+            events,
+            max_record_bytes,
+        } => {
+            let mut engine = binance_mm::runtime::DurableEngine::resume(&journal, max_record_bytes)
+                .map_err(fail)?;
+            let mut reader = std::io::BufReader::new(std::fs::File::open(events)?);
+            loop {
+                let mut bytes = Vec::new();
+                let mut bounded = std::io::Read::take(&mut reader, max_record_bytes as u64 + 1);
+                let n = bounded.read_until(b'\n', &mut bytes)?;
+                if n == 0 {
+                    break;
+                }
+                if n > max_record_bytes {
+                    return Err(fail("recovery event capacity exceeded".into()).into());
+                }
+                engine
+                    .apply(serde_json::from_slice(&bytes)?)
+                    .map_err(fail)?;
+            }
+            println!(
+                "{}",
+                serde_json::json!({"scope":"durable offline recovery; new risk remains blocked", "state":engine.state()})
             );
             return Ok(());
         }

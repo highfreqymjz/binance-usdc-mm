@@ -37,3 +37,22 @@ cargo run --locked -p binance-mm -- replay-private --config examples/private-con
 ```
 
 示例刻意包含未登记的订单，预期得到 `orphan:external-example` 恢复问题；不得将它解释为可恢复交易。资金相关历史字段名带 `product_atoms`，设置 `accounting` 时统一使用其声明的 `money_scale`；无此字段的旧合成场景仍使用价格与数量的乘积单位。
+
+离线继续恢复原日志：
+
+```sh
+cargo run --locked --bin binance-mm -- resume --journal /path/to/state.wal --events /path/to/recovery-events.ndjson --max-record-bytes 1048576
+```
+
+恢复先取得独占写锁并校验整个日志，持久记录重启边界。已尝试命令保留 UNKNOWN，新增风险锁存；可继续合并离线事实和记录取消。损坏尾部拒绝恢复且不截断。此入口没有真实账户对账或网络发送能力。
+
+工程底座修订与审查：[FOUNDATION_REVIEW_AND_PLAN.md](docs/FOUNDATION_REVIEW_AND_PLAN.md)。当前采集写 schema 2，独立校验 Depth/Trade/Ticker/Mark，保留 q/nq 和真实字段时间语义；旧 schema 1 回放保持旧的 depth 验证范围。新采集要求显式 recorder/bootstrap 字节预算、公共去重容量及 Book 容量，示例值是待压测的工程配置，不是服务器能力结论。
+
+已封口采集的冷归档（需要安装 Zstandard CLI，路径通过 `--zstd` 指定）：
+
+```sh
+cargo run --locked --bin binance-mm -- archive-capture --source /tmp/binance-public-new.wal --archive /tmp/binance-public-new.wal.zst --manifest /tmp/binance-public-new.manifest.json --zstd zstd --max-record-bytes 16777216
+cargo run --locked --bin binance-mm -- verify-archive --archive /tmp/binance-public-new.wal.zst --manifest /tmp/binance-public-new.manifest.json --zstd zstd
+```
+
+压缩只处理无活动写者且回放封口有效的日志，执行压缩与全量解压哈希核验，生成带内容哈希的 manifest；拒绝覆盖已有输出，原始日志始终保留。云端上传、无缝分段与删除策略尚未实现。归档测试调用本机 `zstd`；Linux 测试环境须先安装该程序。
