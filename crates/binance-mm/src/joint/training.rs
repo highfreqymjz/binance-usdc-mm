@@ -2,7 +2,7 @@
 //! time selection. No action labels or order-size/spread coefficients are fitted.
 use super::{
     Budget,
-    hawkes::{ExactEvent, MarkBin, MarkLaw, Parameters, exact_nll},
+    hawkes::{ExactEvent, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_with_context},
     inference::{Belief, HiddenModel, Observation},
     numeric::{Fit, FitOptions, Random, minimize},
 };
@@ -14,6 +14,8 @@ pub struct EventWindow {
     pub origin: f64,
     pub end: f64,
     pub initial_features: Vec<f64>,
+    #[serde(default)]
+    pub initial_mark_context: Option<MarkContext>,
     pub events: Vec<ExactEvent>,
     pub weight: f64,
 }
@@ -105,7 +107,15 @@ pub fn fit_exact(
         p.validate(budget.tolerance, budget.iterations)?;
         let mut nll = 0.0;
         for w in windows {
-            nll += w.weight * exact_nll(&p, &w.initial_features, w.origin, w.end, &w.events)?;
+            nll += w.weight
+                * exact_nll_with_context(
+                    &p,
+                    &w.initial_features,
+                    w.origin,
+                    w.end,
+                    &w.events,
+                    w.initial_mark_context.as_ref(),
+                )?;
         }
         let shrink: f64 = p
             .excitation
@@ -432,8 +442,15 @@ pub fn select_structure(
         let (parameters, fit) = fit_exact(initial, &train, 0.0, options, budget)?;
         let mut validation_nll = 0.0;
         for w in &valid {
-            validation_nll +=
-                w.weight * exact_nll(&parameters, &w.initial_features, w.origin, w.end, &w.events)?;
+            validation_nll += w.weight
+                * exact_nll_with_context(
+                    &parameters,
+                    &w.initial_features,
+                    w.origin,
+                    w.end,
+                    &w.events,
+                    w.initial_mark_context.as_ref(),
+                )?;
         }
         let cost = complexity_cost * encode(&parameters).len() as f64;
         scores.push(SelectionScore {
