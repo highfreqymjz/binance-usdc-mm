@@ -1,0 +1,16 @@
+{
+  "environment": "mainnet",
+  "symbol": "ETHUSDC",
+  "duration_ms": 30000,
+  "io_timeout_ms": 10000,
+  "max_message_bytes": 4194304,
+  "max_record_bytes": 16777216,
+  "recorder_capacity": 2048,
+  "bootstrap_capacity": 4096,
+  "read_budget": 128,
+  "poll_ms": 20,
+  "depth_limit": 1000,
+  "max_reconnects": 2,
+  "reconnect_delay_ms": 1000,
+  "rotate_after_ms": 82800000
+}

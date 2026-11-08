@@ -1,0 +1,8 @@
+{"prepare": {"client_id": "test-1", "side": 1, "total": 50, "rule_version": 1}}
+{"send_attempt": {"client_id": "test-1"}}
+{"observe_order": {"client_id": "test-1", "total": 50, "filled": 0, "terminal": false}}
+{"trade": {"client_id": "test-1", "trade": {"symbol": "TESTUSDC", "id": 1, "side": 1, "quantity": 20, "price": 100, "fee": null}}}
+{"trade": {"client_id": "test-1", "trade": {"symbol": "TESTUSDC", "id": 1, "side": 1, "quantity": 20, "price": 100, "fee": 3}}}
+{"begin_cancel": {"client_id": "test-1"}}
+{"send_attempt": {"client_id": "test-1"}}
+{"timeout": {"client_id": "test-1"}}

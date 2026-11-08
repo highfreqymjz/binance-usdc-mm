@@ -1,0 +1,11 @@
+/target/
+.env*
+!.env.example
+.DS_Store
+*.wal
+*.kmmj
+*.pem
+*.key
+/data/
+/captures/
+/secrets/

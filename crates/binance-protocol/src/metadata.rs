@@ -1,0 +1,129 @@
+//! Compile unit grids from exchange filters, never from display precision.
+use crate::{Result, Units, atoms, rules::LimitRules, wide_atoms};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Instrument {
+    pub rules: LimitRules,
+    pub status: String,
+    pub base_asset: String,
+    pub quote_asset: String,
+    pub margin_asset: String,
+    pub additional_filters: Vec<Value>,
+    pub time_in_force: Vec<String>,
+}
+fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .ok_or(format!("missing {key}"))
+}
+fn scale(raw: &str) -> Result<u8> {
+    if raw.is_empty()
+        || raw.bytes().any(|b| !b.is_ascii_digit() && b != b'.')
+        || raw.matches('.').count() > 1
+    {
+        return Err("invalid filter decimal".into());
+    }
+    let trimmed = raw.trim_end_matches('0');
+    let n = trimmed.split_once('.').map_or(0, |(_, frac)| frac.len());
+    let n = u8::try_from(n).map_err(|_| "filter scale overflow")?;
+    if n > 18 {
+        return Err("filter precision unsupported".into());
+    }
+    Ok(n)
+}
+pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
+    let root: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let symbols = root
+        .get("symbols")
+        .and_then(Value::as_array)
+        .ok_or("missing symbol array")?;
+    let mut found = symbols
+        .iter()
+        .filter(|s| s.get("symbol").and_then(Value::as_str) == Some(symbol));
+    let s = found.next().ok_or("symbol not found")?;
+    if found.next().is_some() {
+        return Err("duplicate symbol".into());
+    }
+    if str_field(s, "contractType")? != "PERPETUAL"
+        || str_field(s, "marginAsset")? != "USDC"
+        || str_field(s, "quoteAsset")? != "USDC"
+    {
+        return Err("unsupported contract settlement".into());
+    }
+    if s.get("underlyingType")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t != "COIN")
+    {
+        return Err("unsupported underlying".into());
+    }
+    let filters = s
+        .get("filters")
+        .and_then(Value::as_array)
+        .ok_or("missing filters")?;
+    let get = |name: &str| -> Result<&Value> {
+        let mut it = filters
+            .iter()
+            .filter(|f| f.get("filterType").and_then(Value::as_str) == Some(name));
+        let v = it.next().ok_or(format!("missing {name}"))?;
+        if it.next().is_some() {
+            return Err(format!("duplicate {name}"));
+        }
+        Ok(v)
+    };
+    let price = get("PRICE_FILTER")?;
+    let qty = get("LOT_SIZE")?;
+    let notional = get("MIN_NOTIONAL")?;
+    let pd = scale(str_field(price, "tickSize")?)?;
+    let qd = scale(str_field(qty, "stepSize")?)?;
+    let cash_scale = pd
+        .checked_add(qd)
+        .filter(|x| *x <= 18)
+        .ok_or("unsupported product scale")?;
+    let rules = LimitRules {
+        symbol: symbol.into(),
+        version,
+        units: Units {
+            price_decimals: pd,
+            quantity_decimals: qd,
+            tick: atoms(str_field(price, "tickSize")?, pd)?,
+            lot: atoms(str_field(qty, "stepSize")?, qd)?,
+        },
+        min_price: atoms(str_field(price, "minPrice")?, pd)?,
+        max_price: atoms(str_field(price, "maxPrice")?, pd)?,
+        min_quantity: atoms(str_field(qty, "minQty")?, qd)?,
+        max_quantity: atoms(str_field(qty, "maxQty")?, qd)?,
+        min_notional_product_atoms: wide_atoms(str_field(notional, "notional")?, cash_scale)?,
+    };
+    rules.validate()?;
+    let additional_filters = filters
+        .iter()
+        .filter(|f| {
+            !matches!(
+                f.get("filterType").and_then(Value::as_str),
+                Some("PRICE_FILTER" | "LOT_SIZE" | "MIN_NOTIONAL")
+            )
+        })
+        .cloned()
+        .collect();
+    let time_in_force = s
+        .get("timeInForce")
+        .and_then(Value::as_array)
+        .ok_or("missing timeInForce")?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(str::to_owned)
+                .ok_or("invalid timeInForce".into())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Instrument {
+        rules,
+        status: str_field(s, "status")?.into(),
+        base_asset: str_field(s, "baseAsset")?.into(),
+        quote_asset: str_field(s, "quoteAsset")?.into(),
+        margin_asset: str_field(s, "marginAsset")?.into(),
+        additional_filters,
+        time_in_force,
+    })
+}

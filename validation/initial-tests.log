@@ -1,0 +1,86 @@
+   Compiling proc-macro2 v1.0.106
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.45
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.0
+   Compiling serde_core v1.0.228
+   Compiling libc v0.2.186
+   Compiling zmij v1.0.21
+   Compiling subtle v2.6.1
+   Compiling serde v1.0.228
+   Compiling generic-array v0.14.7
+   Compiling serde_json v1.0.149
+   Compiling utf8parse v0.2.2
+   Compiling memchr v2.8.0
+   Compiling cfg-if v1.0.4
+   Compiling itoa v1.0.18
+   Compiling anstyle-parse v1.0.0
+   Compiling colorchoice v1.0.5
+   Compiling anstyle-query v1.1.5
+   Compiling anstyle v1.0.14
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling clap_lex v1.1.1
+   Compiling heck v0.5.0
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling cpufeatures v0.2.17
+   Compiling digest v0.10.7
+   Compiling anstream v1.0.0
+   Compiling strsim v0.11.1
+   Compiling syn v2.0.117
+   Compiling syn v3.0.9
+   Compiling sha2 v0.10.9
+   Compiling hmac v0.12.1
+   Compiling clap_builder v4.6.7
+   Compiling serde_derive v1.0.228
+   Compiling clap_derive v4.6.7
+   Compiling clap v4.6.7
+   Compiling binance-protocol v0.1.0 (/Users/jackyzhang/Desktop/high freq/binance-usdc-mm/crates/binance-protocol)
+   Compiling binance-mm v0.1.0 (/Users/jackyzhang/Desktop/high freq/binance-usdc-mm/crates/binance-mm)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.33s
+     Running unittests src/lib.rs (target/debug/deps/binance_mm-f458bf166e2c032d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/binance_mm-c9dd223b39dcd951)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/contracts.rs (target/debug/deps/contracts-2888ac12465343aa)
+
+running 10 tests
+test protocol_ambiguity_and_decimal ... ok
+test cancel_unknown_does_not_release ... ok
+test hawkes_memory_decay_and_certificate ... ok
+test first_gap_requires_new_snapshot ... ok
+test malformed_message_is_atomic ... ok
+test stale_epoch_cannot_mutate ... ok
+test bridge_equality_and_gap_latches ... ok
+test uniformization_matches_erlang ... ok
+test unknown_amend_is_exclusive_and_fill_is_idempotent ... ok
+test dynamic_sizes_and_nonconcavity ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/binance_protocol-036b8ac64c86251d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests binance_mm
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests binance_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
