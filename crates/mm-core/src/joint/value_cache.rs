@@ -1,34 +1,26 @@
-//! Continuation-value sparse cache for Q2.
-//! Avoids re-solving the full continuous-value grid on every controller review.
-//! Each entry is keyed by (artifact hash, control mode, quantized information-state
-//! coordinate, physical time) and stores the last computed decision value plus its
-//! operator error contribution. Cache hits short-circuit `ValueFunction::decide`;
-//! misses recompute and insert.
-//!
-//! Cache pollution detection: the cache remembers which artifact hash populated its
-//! entries. A lookup or insert arriving under a different artifact hash invalidates
-//! the entire cache — a changed artifact means previously cached decisions are no
-//! longer trustworthy. The cache is discardable acceleration state, not trust
-//! permission: cold start, hot cache, and disabled cache must all yield consistent
-//! value/action.
+//! Exact-state, discardable decision memoization. This does not solve a grid:
+//! misses call the bounded local decision operator over an offline value artifact.
+//! A key includes immutable artifact identity, mode, physical time and exact
+//! coordinate bits. No neighboring state's action is reused without recomputation.
+//! Both the entry map and FIFO index are bounded by `maximum_entries`.
 use crate::Result;
 use crate::joint::qvi::{self, State};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// One cached continuation decision at an information-state/time cell.
+/// One cached decision at an exact information state and physical time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheEntry {
     pub time: f64,
     /// Discrete control mode (FSM/resource mode) this entry applies to.
     pub mode: usize,
-    /// Quantized information-state coordinates (one key per axis).
-    pub coordinates: Vec<i64>,
+    /// Exact IEEE-754 coordinate bits, populated by insertion.
+    pub coordinates: Vec<u64>,
     pub choice: qvi::Choice,
     pub value: f64,
     pub continuation_value: f64,
-    /// Operator error contribution for this cell, from `ValueFunction::decide`.
-    pub operator_error_money: f64,
+    /// Identified operator error, if supplied. Memoization never manufactures a bound.
+    pub operator_error_money: Option<f64>,
     pub next_review: f64,
 }
 
@@ -37,7 +29,7 @@ pub struct CacheEntry {
 ///
 /// Tracks cold/hot path state: a cache that has never recorded a hit is "cold";
 /// once any hit occurs it transitions to "hot". The cold/hot distinction lets the
-/// caller decide whether to treat a first-decision with extra conservatism.
+/// caller report cache activity; it must not change admission or policy semantics.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ValueCache {
     entries: BTreeMap<String, CacheEntry>,
@@ -47,8 +39,8 @@ pub struct ValueCache {
     misses: u64,
     evictions: u64,
     /// Artifact hash that populated the current entries. `None` until the first
-    /// insert. Any lookup/insert under a different hash invalidates the whole
-    /// cache (pollution detection).
+    /// insert. Insertion under a different hash invalidates the whole cache;
+    /// stale lookups only miss.
     last_hash: Option<String>,
     /// Whether any cache hit has ever been recorded. `false` = cold, `true` = hot.
     hot: bool,
@@ -78,7 +70,7 @@ impl ValueCache {
     pub fn is_cold(&self) -> bool {
         !self.hot
     }
-    fn cache_key(artifact_hash: &str, mode: usize, time: f64, coordinates: &[i64]) -> String {
+    fn cache_key(artifact_hash: &str, mode: usize, time: f64, coordinates: &[u64]) -> String {
         let mut k = artifact_hash.to_owned();
         k.push('|');
         k.push_str(&mode.to_string());
@@ -94,32 +86,32 @@ impl ValueCache {
         );
         k
     }
-    /// Quantize a continuous state coordinate to an integer axis cell.
-    fn quantize(axes: &[Vec<f64>], state: &State) -> Result<Vec<i64>> {
-        if axes.len() != state.coordinates.len() {
-            return Err("cache quantization dimension mismatch".into());
+    fn exact_coordinates(
+        domain: &qvi::Domain,
+        state: &State,
+        mode: usize,
+        time: f64,
+    ) -> Result<Vec<u64>> {
+        if !time.is_finite() || mode != state.mode || mode >= domain.modes {
+            return Err("invalid cache time or mode".into());
         }
-        let mut cells = Vec::with_capacity(axes.len());
-        for (axis, x) in axes.iter().zip(&state.coordinates) {
-            if !x.is_finite() {
-                return Err("cache key coordinate not finite".into());
+        if domain.axes.len() != state.coordinates.len() {
+            return Err("cache coordinate dimension mismatch".into());
+        }
+        let mut coordinates = Vec::with_capacity(domain.axes.len());
+        for (axis, x) in domain.axes.iter().zip(&state.coordinates) {
+            if axis.is_empty()
+                || axis.iter().any(|v| !v.is_finite())
+                || axis.windows(2).any(|w| w[0] >= w[1])
+                || !x.is_finite()
+                || *x < axis[0]
+                || *x > axis[axis.len() - 1]
+            {
+                return Err("state outside cache support".into());
             }
-            let cell = match axis.binary_search_by(|v| v.partial_cmp(x).unwrap()) {
-                Ok(i) => i as i64,
-                Err(i) => {
-                    if i == 0 || i >= axis.len() {
-                        // Outside support: do not cache/extrapolate.
-                        return Err("state outside cache support".into());
-                    }
-                    let lo = axis[i - 1];
-                    let hi = axis[i];
-                    let t = (x - lo) / (hi - lo);
-                    if t < 0.5 { (i - 1) as i64 } else { i as i64 }
-                }
-            };
-            cells.push(cell);
+            coordinates.push(x.to_bits());
         }
-        Ok(cells)
+        Ok(coordinates)
     }
     /// Take ownership of the cache for `artifact_hash` (insert path). If a
     /// different hash owns the cache, invalidate everything and record the new
@@ -132,6 +124,7 @@ impl ValueCache {
                 self.entries.clear();
                 self.order.clear();
                 self.last_hash = Some(artifact_hash.to_owned());
+                self.hot = false;
             }
         }
     }
@@ -143,20 +136,13 @@ impl ValueCache {
         domain: &qvi::Domain,
         state: &State,
     ) -> Result<Option<CacheEntry>> {
-        let coordinates = Self::quantize(&domain.axes, state)?;
+        let coordinates = Self::exact_coordinates(domain, state, mode, time)?;
         let key = Self::cache_key(artifact_hash, mode, time, &coordinates);
-        // Pollution detection: if a different artifact hash owns the cache, any
-        // lookup for a different hash misses immediately — previously cached
-        // decisions under the old hash were already invalidated when the new hash
-        // took ownership at insert time. We do not clear here, so switching back
-        // to the original owner does not spuriously lose its entries.
-        if let Some(h) = &self.last_hash {
-            if h != artifact_hash {
-                self.misses += 1;
-                return Ok(None);
-            }
-        } else {
-            self.last_hash = Some(artifact_hash.to_owned());
+        // A stale reader must not evict the active release's cache. Only an
+        // insertion switches ownership; an unpopulated or other version misses.
+        if self.last_hash.as_deref() != Some(artifact_hash) {
+            self.misses += 1;
+            return Ok(None);
         }
         if let Some(entry) = self.entries.get(&key) {
             self.hits += 1;
@@ -173,11 +159,17 @@ impl ValueCache {
         time: f64,
         domain: &qvi::Domain,
         state: &State,
-        entry: CacheEntry,
+        mut entry: CacheEntry,
     ) -> Result<()> {
-        self.take_ownership(artifact_hash);
-        let coordinates = Self::quantize(&domain.axes, state)?;
+        if self.maximum_entries == 0 {
+            return Err("value cache must have at least one entry".into());
+        }
+        let coordinates = Self::exact_coordinates(domain, state, mode, time)?;
         let key = Self::cache_key(artifact_hash, mode, time, &coordinates);
+        self.take_ownership(artifact_hash);
+        entry.time = time;
+        entry.mode = mode;
+        entry.coordinates = coordinates;
         if self.entries.len() >= self.maximum_entries
             && !self.entries.contains_key(&key)
             && let Some(oldest) = self.order.first().cloned()
@@ -186,8 +178,9 @@ impl ValueCache {
             self.order.remove(0);
             self.evictions += 1;
         }
-        self.entries.insert(key.clone(), entry);
-        self.order.push(key);
+        if self.entries.insert(key.clone(), entry).is_none() {
+            self.order.push(key);
+        }
         Ok(())
     }
     /// Drop all entries when the artifact/model version changes.
@@ -247,9 +240,9 @@ mod tests {
     fn domain() -> qvi::Domain {
         qvi::Domain {
             axes: vec![axis(), axis()],
-            modes: 1,
+            modes: 2,
             simplex_prefix: 0,
-            maximum_nodes: 25,
+            maximum_nodes: 50,
         }
     }
     fn state(x: f64, y: f64) -> State {
@@ -266,7 +259,7 @@ mod tests {
             choice: Choice::Wait("keep".to_owned()),
             value: 1.5,
             continuation_value: 1.5,
-            operator_error_money: 0.01,
+            operator_error_money: Some(0.01),
             next_review: 0.01,
         }
     }
@@ -298,7 +291,17 @@ mod tests {
             .insert("hash", 0, 0.0, &domain, &state(0.5, 0.5), e0)
             .unwrap();
         cache
-            .insert("hash", 1, 0.0, &domain, &state(0.5, 0.5), e1)
+            .insert(
+                "hash",
+                1,
+                0.0,
+                &domain,
+                &State {
+                    mode: 1,
+                    coordinates: vec![0.5, 0.5],
+                },
+                e1,
+            )
             .unwrap();
         // Same state/time but different mode must not collide.
         let hit = cache
@@ -307,7 +310,16 @@ mod tests {
         assert!(hit.is_some());
         assert_eq!(hit.unwrap().value, 1.5);
         let hit = cache
-            .lookup("hash", 1, 0.0, &domain, &state(0.5, 0.5))
+            .lookup(
+                "hash",
+                1,
+                0.0,
+                &domain,
+                &State {
+                    mode: 1,
+                    coordinates: vec![0.5, 0.5],
+                },
+            )
             .unwrap();
         assert!(hit.is_some());
         assert_eq!(hit.unwrap().value, 9.0);
@@ -356,7 +368,7 @@ mod tests {
                 choice: Choice::Wait("keep".to_owned()),
                 value: 0.0,
                 continuation_value: 0.0,
-                operator_error_money: 0.0,
+                operator_error_money: Some(0.0),
                 next_review: 0.0,
             },
         );
@@ -381,7 +393,7 @@ mod tests {
                     choice: Choice::Wait("keep".to_owned()),
                     value: 1.0,
                     continuation_value: 1.0,
-                    operator_error_money: 0.0,
+                    operator_error_money: Some(0.0),
                     next_review: 0.0,
                 },
             )
@@ -412,7 +424,7 @@ mod tests {
                     choice: Choice::Wait("keep".to_owned()),
                     value: 1.0,
                     continuation_value: 1.0,
-                    operator_error_money: 0.0,
+                    operator_error_money: Some(0.0),
                     next_review: 0.0,
                 },
             )
@@ -433,7 +445,7 @@ mod tests {
                     choice: Choice::Wait("keep".to_owned()),
                     value: 2.0,
                     continuation_value: 2.0,
-                    operator_error_money: 0.0,
+                    operator_error_money: Some(0.0),
                     next_review: 0.0,
                 },
             )
@@ -443,7 +455,7 @@ mod tests {
             .unwrap();
         assert!(hit.is_some());
         assert_eq!(hit.unwrap().value, 2.0);
-        // A lookup under the old hash detects pollution and clears everything.
+        // A lookup under the old hash misses without evicting the current release.
         let hit = cache
             .lookup("hash-a", 0, 0.0, &domain, &state(0.5, 0.5))
             .unwrap();
@@ -468,7 +480,7 @@ mod tests {
                     choice: Choice::Wait("keep".to_owned()),
                     value: 1.0,
                     continuation_value: 1.0,
-                    operator_error_money: 0.0,
+                    operator_error_money: Some(0.0),
                     next_review: 0.0,
                 },
             )
@@ -499,7 +511,7 @@ mod tests {
                     choice: Choice::Wait("keep".to_owned()),
                     value: 2.0,
                     continuation_value: 2.0,
-                    operator_error_money: 0.0,
+                    operator_error_money: Some(0.0),
                     next_review: 0.0,
                 },
             )
@@ -534,7 +546,7 @@ mod tests {
                     choice: Choice::Wait("keep".to_owned()),
                     value: 1.0,
                     continuation_value: 1.0,
-                    operator_error_money: 0.0,
+                    operator_error_money: Some(0.0),
                     next_review: 0.0,
                 },
             )

@@ -59,7 +59,8 @@ pub struct Artifact {
     pub binding: Binding,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Ephemeral acceleration state; never part of release identity or WAL semantics.
+    #[serde(skip)]
     pub value_cache: Option<value_cache::ValueCache>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,14 +257,9 @@ impl Artifact {
         }
         let information = self.information_state(state, delivered)?;
         let artifact_hash = controller::fingerprint(self)?;
-        // Cache hit: return the cached decision without recomputing the grid.
-        // The cache key includes mode/time/coordinates so a different control
-        // state never collides with a previously cached entry.
-        if let Some(entry) = self
-            .value_cache
-            .as_mut()
-            .and_then(|c| {
-                c.lookup(
+        let cached = self.value_cache.as_mut().and_then(|cache| {
+            cache
+                .lookup(
                     &artifact_hash,
                     information.mode,
                     delivered.time,
@@ -271,41 +267,48 @@ impl Artifact {
                     &information,
                 )
                 .ok()
-            })
-            .flatten()
-        {
-            return Ok(Proposal {
-                identity: self.model.identity.clone(),
-                artifact_hash,
-                engine_sequence: state.sequence,
-                information_sequence: state.sequence,
-                account_version: state.health.as_ref().map(|h| h.facts_version).unwrap_or(0),
-                now_ns,
-                expires_ns: self.expires_ns,
-                decision: qvi::Decision {
+                .flatten()
+        });
+        let decision = if let Some(entry) = cached {
+            qvi::Decision {
+                time: delivered.time,
+                state: information.clone(),
+                choice: entry.choice,
+                value: entry.value,
+                continuation_value: entry.continuation_value,
+                next_review: entry.next_review,
+            }
+        } else {
+            let decision = self.value.decide(
+                &self.model,
+                delivered.time,
+                &information,
+                self.maximum_review_seconds,
+            )?;
+            if let Some(cache) = &mut self.value_cache {
+                // The local decision operator supplies no separate operator-error
+                // certificate. The artifact's error contract remains authoritative.
+                let entry = value_cache::CacheEntry {
                     time: delivered.time,
-                    state: information.clone(),
-                    choice: entry.choice.clone(),
-                    value: entry.value,
-                    continuation_value: entry.continuation_value,
-                    next_review: entry.next_review,
-                },
-                plan: match &entry.choice {
-                    qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => {
-                        self.model.plan(information.mode, id)?
-                    }
-                    qvi::Choice::Boundary | qvi::Choice::Terminal => {
-                        return Err("resolved boundary requires session exit lifecycle".into());
-                    }
-                },
-            });
-        }
-        let decision = self.value.decide(
-            &self.model,
-            delivered.time,
-            &information,
-            self.maximum_review_seconds,
-        )?;
+                    mode: information.mode,
+                    coordinates: vec![],
+                    choice: decision.choice.clone(),
+                    value: decision.value,
+                    continuation_value: decision.continuation_value,
+                    operator_error_money: None,
+                    next_review: decision.next_review,
+                };
+                let _ = cache.insert(
+                    &artifact_hash,
+                    information.mode,
+                    delivered.time,
+                    &self.value.domain,
+                    &information,
+                    entry,
+                );
+            }
+            decision
+        };
         let plan = match &decision.choice {
             qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => {
                 self.model.plan(information.mode, id)?
@@ -314,26 +317,7 @@ impl Artifact {
                 return Err("resolved boundary requires session exit lifecycle".into());
             }
         };
-        let entry = value_cache::CacheEntry {
-            time: delivered.time,
-            mode: information.mode,
-            coordinates: vec![],
-            choice: decision.choice.clone(),
-            value: decision.value,
-            continuation_value: decision.continuation_value,
-            operator_error_money: 0.0,
-            next_review: decision.next_review,
-        };
-        let _ = self.value_cache.as_mut().map(|c| {
-            c.insert(
-                &artifact_hash,
-                information.mode,
-                delivered.time,
-                &self.value.domain,
-                &information,
-                entry,
-            )
-        });
+        // Admission is identical for a cache hit, a miss, or disabled cache.
         let increases_risk = plan.commands.iter().any(|c| {
             matches!(
                 c.action,
@@ -365,7 +349,7 @@ impl Artifact {
             .ok_or("account reconciliation missing")?;
         Ok(Proposal {
             identity: self.model.identity.clone(),
-            artifact_hash: controller::fingerprint(self)?,
+            artifact_hash,
             engine_sequence: state.sequence,
             information_sequence: state.sequence,
             account_version: health.facts_version,

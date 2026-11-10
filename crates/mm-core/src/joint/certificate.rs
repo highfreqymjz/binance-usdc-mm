@@ -112,7 +112,7 @@ impl Contract {
         let eta = inspect("policy_suboptimality", &self.policy_suboptimality)?;
         let scope = inspect("scope_gap", &self.scope_gap)?;
         let path_err = inspect("path_error", &self.path_error)?;
-        let _tail = inspect("event_tail", &self.event_tail)?;
+        let tail = inspect("event_tail", &self.event_tail)?;
         if self
             .maximum_stages
             .is_none_or(|n| n == 0 || n != self.operators.len())
@@ -136,7 +136,7 @@ impl Contract {
             }
         }
         // Pathwise accumulated operator error along the finite Bellman path.
-        delta += path_err;
+        delta += path_err + tail;
         let regret = 2.0 * delta + eta + scope;
         if !delta.is_finite() || !regret.is_finite() {
             return Err("control certificate arithmetic overflow".into());
