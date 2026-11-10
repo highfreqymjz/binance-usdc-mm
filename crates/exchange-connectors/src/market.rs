@@ -52,8 +52,14 @@ impl MarketAdapter {
     }
     pub fn decode(&mut self, raw: &[u8], receive_ns: u64) -> Result<Option<Frame>> {
         let result = self.decode_fact(raw, receive_ns);
-        let fact = match result {
+        let fact = match &result {
             Ok(None) => return Ok(None),
+            Ok(Some(_)) => true,
+            Err(_) => false,
+        };
+        let decoded_ok = fact;
+        let fact = match result {
+            Ok(None) => unreachable!(),
             Ok(Some(f)) => f,
             Err(e) => {
                 self.book.invalid = Some(e.clone());
@@ -66,9 +72,11 @@ impl MarketAdapter {
             .ok_or("frame sequence overflow")?;
         let mut facts = vec![fact];
         // Preserve independent index/reference evidence carried by mark/ticker
-        // messages. A missing index stays missing; mark is never its fallback.
-        if facts.iter().any(|f| matches!(f, Fact::OfficialMark(_))) {
-            let v: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+        // messages. A missing index stays missing; mark is never its fallback,
+        // and reference/index is extracted independently of an OfficialMark.
+        // Only attempt extraction when the raw frame decoded successfully;
+        // an invalid frame yields BookInvalid and has no index to read.
+        if decoded_ok && let Ok(v) = serde_json::from_slice::<Value>(raw) {
             let v = v.get("data").unwrap_or(&v);
             let index = if self.venue == Venue::Binance {
                 &v["i"]

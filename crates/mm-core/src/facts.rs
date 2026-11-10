@@ -187,6 +187,23 @@ impl Book {
         }
         next.sequence = delta.sequence;
         next.receive_ns = delta.receive_ns;
+        // Recalculate coverage from the live book so deltas that remove the
+        // best bid/ask tighten the known-depth range instead of leaving a
+        // stale floor/ceiling. Delta range is not itself known-depth coverage.
+        let bid_floor = next.bids.iter().map(|l| l.0).min();
+        let ask_ceiling = next.asks.iter().map(|l| l.0).max();
+        match (bid_floor, ask_ceiling) {
+            (Some(bf), Some(ac)) if *bf < *ac => {
+                next.coverage = Some(Coverage {
+                    bid_floor: *bf,
+                    ask_ceiling: *ac,
+                });
+            }
+            _ => {
+                next.coverage = None;
+                return Err("delta leaves empty or crossed canonical book".into());
+            }
+        }
         *self = next;
         Ok(())
     }

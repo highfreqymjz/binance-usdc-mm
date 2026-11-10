@@ -84,6 +84,16 @@ cargo run -p exchange-connectors -- --venue kraken --symbol PF_XBTUSD control --
 
 `watchdog` 当前实现等待 primary 租约失效，取得新 fencing term，复制受限数量 source WAL 到独立 emergency WAL，以 emergency-only driver 继续恢复和撤单/减仓。它需要已审核的 private/execution 配置及独立存储；公共 service 示例缺少这些必需条件，不能用于启动 watchdog。用 `watchdog --help` 查看路径和记录上限参数，真实部署配置、残仓/unclean 结果及独立进程故障演练由 #54/#58 交付。
 
+### watchdog 必需条件（生产前核对）
+
+- `execution` 字段已填写，且 `execution.emergency_only = true`；
+- `execution.owner` 会被 watchdog 自动追加 `/watchdog` 后缀；
+- `emergency_wal` 与 `emergency_evidence` 必须与主 `core_wal` / `evidence_wal` 路径不同，且互不相同；
+- `control_socket` 在应急配置中为 `None`（应急不接管控制 socket，只走独立 emergency WAL）；
+- `maximum_source_records > 0`，为受限数量的 source WAL 复制上限；
+- `--seconds` 可限制 watchdog 运行时长，超时未接管则返回 `took_over: false`；
+- 应急 driver 只能 Cancel / Reduce，**不能 Post / Amend**；独立进程故障演练须在独立 worktree 中完成并记录。
+
 ## 验证和来源
 
 历史只读证据：Kraken live instruments 返回200，约5秒公开采集有1个快照、3924个连续增量、0个无效盘口；另有服务启动/恢复 smoke。Kraken demo 曾返回301，Binance demo 曾返回451。这些是当次环境结果，不是持续可用保证。未记录真实私有执行验收，不能将历史公开连通升级为已完成双所实盘。

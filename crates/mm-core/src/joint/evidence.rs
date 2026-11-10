@@ -329,8 +329,10 @@ pub fn calibrate(rows: &[FillCalibrationRow], seed: u64) -> Result<Calibration> 
         unsupported_outcomes: unsupported,
     })
 }
-/// A predeclared fixed-window decision; repeated peeking needs a different
-/// statistical contract. This multiplier is not a distribution-free guarantee.
+/// 离线固定窗口统计决策。本函数仅用于离线发布证据的诊断，不得在实盘
+/// 生产路径中作为模型晋级、参数切换或持续认证的依据。重复窥视需要
+/// 不同的统计合同（置信序列/e-process），且本函数不解决相关性、
+/// 重尾、延迟标签或参数切换。生产只检查已发布权限和真实事实有效性。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Promotion {
     Promote,

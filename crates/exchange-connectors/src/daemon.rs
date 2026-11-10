@@ -17,7 +17,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError},
+        mpsc::{self},
     },
     time::{Duration, Instant},
 };
@@ -303,9 +303,125 @@ pub(crate) fn run_claimed(
             if shutdown_deadline.is_none() {
                 session.tick_model(&mut engine, now)?;
             }
-            let queued = rx.try_recv();
-            // One driver turn per bounded ingress turn: safety and leases do
-            // not depend on a quiet market.
+            // Drain a bounded batch of ingress records per turn. The batch is
+            // bounded by queue_capacity so a continuously full queue cannot starve
+            // the safety/lease driver tick: the driver runs every loop iteration,
+            // not only when the ingress queue is empty.
+            let mut drained = 0usize;
+            while drained < config.queue_capacity {
+                let received = match rx.try_recv() {
+                    Ok(record) => record,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                };
+                drained = drained.checked_add(1).ok_or("drain count overflow")?;
+                match received {
+                    Ok(record) => {
+                        if let Some(driver) = &mut driver {
+                            driver.invalidate_pending();
+                        }
+                        if record.venue != config.binding.venue
+                            || record.environment != config.binding.environment
+                            || record.symbol != config.binding.contract.identity.instrument
+                        {
+                            return Err("foreign stream record identity".into());
+                        }
+                        journal.append(&Evidence::Input(record.clone()))?;
+                        records = records.checked_add(1).ok_or("record count overflow")?;
+                        let now = base_ns
+                            .checked_add(
+                                u64::try_from(origin.elapsed().as_nanos())
+                                    .map_err(|_| "service clock overflow")?,
+                            )
+                            .ok_or("service clock overflow")?;
+                        if let Some(execution) = &config.execution
+                            && now.saturating_sub(record.receive_ns)
+                                > execution
+                                    .recovery
+                                    .health_ttl_ms
+                                    .checked_mul(1_000_000)
+                                    .ok_or("delivery bound overflow")?
+                        {
+                            let private = record.kind.starts_with("private");
+                            session.disconnect(&mut engine, private)?;
+                            if private {
+                                restart_private.store(true, Ordering::Relaxed);
+                            } else {
+                                restart_public.store(true, Ordering::Relaxed);
+                            }
+                            journal.append(&Evidence::Fault {
+                                private,
+                                reason: "input delivery deadline exceeded".into(),
+                            })?;
+                            failures += 1;
+                            continue;
+                        }
+                        let raw = record.raw.as_deref().map(str::as_bytes);
+                        let applied = match record.kind.as_str() {
+                            "private_ready" | "private_heartbeat" => session
+                                .transport_at(&mut engine, true, record.receive_ns, now)
+                                .map(|_| ()),
+                            "public_heartbeat" => session
+                                .transport_at(&mut engine, false, record.receive_ns, now)
+                                .map(|_| ()),
+                            "disconnect" => session.disconnect(&mut engine, false),
+                            "private_disconnect" => session.disconnect(&mut engine, true),
+                            "public" => {
+                                if let Some(raw) = raw {
+                                    session
+                                        .public_at(&mut engine, raw, record.receive_ns, now)
+                                        .map(|_| ())
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                            "canonical" => {
+                                let frame: mm_core::input::Frame =
+                                    serde_json::from_value(record.payload.clone())
+                                        .map_err(|_| "invalid canonical stream frame")?;
+                                if frame.receive_ns != record.receive_ns {
+                                    return Err("canonical stream receive clock mismatch".into());
+                                }
+                                session.canonical(&mut engine, frame, now).map(|_| ())
+                            }
+                            "private" => {
+                                if let Some(raw) = raw {
+                                    session
+                                        .private_at(&mut engine, raw, record.receive_ns, now)
+                                        .map(|_| ())
+                                } else {
+                                    Err("private raw evidence missing".into())
+                                }
+                            }
+                            _ => Err("unknown stream record kind".into()),
+                        };
+                        if record.kind == "public" && engine.state().book.invalid.is_some() {
+                            restart_public.store(true, Ordering::Relaxed);
+                        }
+                        if let Err(reason) = applied {
+                            if record.kind == "private" {
+                                restart_private.store(true, Ordering::Relaxed);
+                            }
+                            failures += 1;
+                            journal.append(&Evidence::Fault {
+                                private: record.kind.starts_with("private"),
+                                reason,
+                            })?;
+                        }
+                    }
+                    Err((private, reason)) => {
+                        session.disconnect(&mut engine, private)?;
+                        journal.append(&Evidence::Fault { private, reason })?;
+                        failures += 1;
+                        return Err(
+                            "stream worker exhausted; service remains recovery-locked".into()
+                        );
+                    }
+                }
+            }
+            // Safety, leases, deadman, recovery and timeouts are served every
+            // loop iteration under bounded ingress; they do not wait for a quiet
+            // market or an empty ingress queue.
             if let Some(driver) = &mut driver
                 && let Err(reason) = driver.tick(&mut engine, &mut session)
             {
@@ -321,114 +437,6 @@ pub(crate) fn run_claimed(
             }
             if driver.as_ref().is_some_and(|d| d.bootstrapped()) {
                 gate.store(true, Ordering::Relaxed);
-            }
-            let received = match queued {
-                Ok(record) => Ok(record),
-                Err(mpsc::TryRecvError::Empty) => rx.recv_timeout(Duration::from_millis(1)),
-                Err(mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-            };
-            match received {
-                Ok(Ok(record)) => {
-                    if let Some(driver) = &mut driver {
-                        driver.invalidate_pending();
-                    }
-                    if record.venue != config.binding.venue
-                        || record.environment != config.binding.environment
-                        || record.symbol != config.binding.contract.identity.instrument
-                    {
-                        return Err("foreign stream record identity".into());
-                    }
-                    journal.append(&Evidence::Input(record.clone()))?;
-                    records = records.checked_add(1).ok_or("record count overflow")?;
-                    let now = base_ns
-                        .checked_add(
-                            u64::try_from(origin.elapsed().as_nanos())
-                                .map_err(|_| "service clock overflow")?,
-                        )
-                        .ok_or("service clock overflow")?;
-                    if let Some(execution) = &config.execution
-                        && now.saturating_sub(record.receive_ns)
-                            > execution
-                                .recovery
-                                .health_ttl_ms
-                                .checked_mul(1_000_000)
-                                .ok_or("delivery bound overflow")?
-                    {
-                        let private = record.kind.starts_with("private");
-                        session.disconnect(&mut engine, private)?;
-                        if private {
-                            restart_private.store(true, Ordering::Relaxed);
-                        } else {
-                            restart_public.store(true, Ordering::Relaxed);
-                        }
-                        journal.append(&Evidence::Fault {
-                            private,
-                            reason: "input delivery deadline exceeded".into(),
-                        })?;
-                        failures += 1;
-                        continue;
-                    }
-                    let raw = record.raw.as_deref().map(str::as_bytes);
-                    let applied = match record.kind.as_str() {
-                        "private_ready" | "private_heartbeat" => session
-                            .transport_at(&mut engine, true, record.receive_ns, now)
-                            .map(|_| ()),
-                        "public_heartbeat" => session
-                            .transport_at(&mut engine, false, record.receive_ns, now)
-                            .map(|_| ()),
-                        "disconnect" => session.disconnect(&mut engine, false),
-                        "private_disconnect" => session.disconnect(&mut engine, true),
-                        "public" => {
-                            if let Some(raw) = raw {
-                                session
-                                    .public_at(&mut engine, raw, record.receive_ns, now)
-                                    .map(|_| ())
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        "canonical" => {
-                            let frame: mm_core::input::Frame =
-                                serde_json::from_value(record.payload.clone())
-                                    .map_err(|_| "invalid canonical stream frame")?;
-                            if frame.receive_ns != record.receive_ns {
-                                return Err("canonical stream receive clock mismatch".into());
-                            }
-                            session.canonical(&mut engine, frame, now).map(|_| ())
-                        }
-                        "private" => {
-                            if let Some(raw) = raw {
-                                session
-                                    .private_at(&mut engine, raw, record.receive_ns, now)
-                                    .map(|_| ())
-                            } else {
-                                Err("private raw evidence missing".into())
-                            }
-                        }
-                        _ => Err("unknown stream record kind".into()),
-                    };
-                    if record.kind == "public" && engine.state().book.invalid.is_some() {
-                        restart_public.store(true, Ordering::Relaxed);
-                    }
-                    if let Err(reason) = applied {
-                        if record.kind == "private" {
-                            restart_private.store(true, Ordering::Relaxed);
-                        }
-                        failures += 1;
-                        journal.append(&Evidence::Fault {
-                            private: record.kind.starts_with("private"),
-                            reason,
-                        })?;
-                    }
-                }
-                Ok(Err((private, reason))) => {
-                    session.disconnect(&mut engine, private)?;
-                    journal.append(&Evidence::Fault { private, reason })?;
-                    failures += 1;
-                    return Err("stream worker exhausted; service remains recovery-locked".into());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         Ok(())

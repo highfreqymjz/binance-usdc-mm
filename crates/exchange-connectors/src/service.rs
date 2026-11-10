@@ -608,7 +608,8 @@ mod async_tests {
                         &client,
                         &credentials,
                         options,
-                        &mut clock
+                        &mut clock,
+                        None,
                     )
                     .unwrap_err(),
                 READ_PENDING

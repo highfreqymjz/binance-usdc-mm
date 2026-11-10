@@ -256,7 +256,14 @@ impl Artifact {
             return Err("expired continuous policy or clock mismatch".into());
         }
         let information = self.information_state(state, delivered)?;
-        let artifact_hash = controller::fingerprint(self)?;
+        // D2 修复：制品语义身份不得随缓存命中/未命中计数而变化。对缓存置空
+        // 后的不可变快照做指纹，使 lookup/insert 无副作用，冷/热缓存与
+        // 禁用缓存产生完全一致的制品身份和安全结论。
+        let identity = Self {
+            value_cache: None,
+            ..self.clone()
+        };
+        let artifact_hash = controller::fingerprint(&identity)?;
         let cached = self.value_cache.as_mut().and_then(|cache| {
             cache
                 .lookup(
@@ -291,7 +298,11 @@ impl Artifact {
                 let entry = value_cache::CacheEntry {
                     time: delivered.time,
                     mode: information.mode,
-                    coordinates: vec![],
+                    coordinates: information
+                        .coordinates
+                        .iter()
+                        .map(|c| c.to_bits())
+                        .collect(),
                     choice: decision.choice.clone(),
                     value: decision.value,
                     continuation_value: decision.continuation_value,
@@ -309,6 +320,8 @@ impl Artifact {
             }
             decision
         };
+        // D1 修复：缓存命中/未命中必须走同一最终风控门，命中不得提前绕过
+        // increases_risk、mark/health 同步与 contract_hash 检查。
         let plan = match &decision.choice {
             qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => {
                 self.model.plan(information.mode, id)?

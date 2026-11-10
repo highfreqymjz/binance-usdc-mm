@@ -1181,12 +1181,17 @@ fn model_projection_preserves_index_mark_and_canonical_book_identity() {
     assert_eq!(d.reference, 1004. / 5.);
     assert_eq!(d.bids.keys().next_back(), Some(&198));
     assert_eq!(d.asks.keys().next(), Some(&202));
-    let mut support = observation_bridge::SupportDomain::default();
-    support.maximum_inventory_lots = 0;
-    support.maximum_order_lots = 0;
+    let support = observation_bridge::SupportDomain {
+        maximum_inventory_lots: 0,
+        maximum_order_lots: 0,
+        ..Default::default()
+    };
     assert!(support.validate().is_err());
-    support.maximum_order_lots = 10;
-    support.maximum_spread_ticks = 1;
+    let support = observation_bridge::SupportDomain {
+        maximum_order_lots: 10,
+        maximum_spread_ticks: 1,
+        ..Default::default()
+    };
     assert!(observation_bridge::delivered(e.state(), 3, &support, 100).is_err());
     assert!(observation_bridge::delivered(e.state(), 1000, &Default::default(), 10).is_err());
 }
