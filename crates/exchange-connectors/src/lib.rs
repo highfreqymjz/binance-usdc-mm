@@ -15,7 +15,7 @@ pub mod network;
 pub mod private;
 pub mod registry;
 pub mod rest;
-pub use adapter::ExecutionAdapter;
+pub use adapter::{ExecutionAdapter, ProtocolBinding};
 pub use registry::{AdapterRegistry, default_registry};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
