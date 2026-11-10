@@ -15,10 +15,7 @@ pub mod network;
 pub mod private;
 pub mod registry;
 pub mod rest;
-pub use adapter::{
-    AdapterContext, AdapterError, Capabilities, Command, CommandKind, CommandReceipt,
-    ConnectionInfo, ExecutionAdapter, HealthStatus, Query, QueryResponse, Subscription,
-};
+pub use adapter::ExecutionAdapter;
 pub use registry::{AdapterRegistry, default_registry};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

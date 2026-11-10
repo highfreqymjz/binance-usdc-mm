@@ -3,7 +3,8 @@
 //! Each manifest records method, path, environment, signature scheme, units,
 //! parameter inter-include rules, response/error shapes, rate weight,
 //! idempotency scope, history retention, verification date, and fixture path.
-//! All fixtures are clearly marked as synthetic and never represent real
+//! These are unverified examples, not authority for account capabilities or
+//! request-budget configuration. All fixtures are marked synthetic and never represent real
 //! account data or live venue responses.
 
 use crate::Environment;
@@ -33,8 +34,9 @@ pub struct CapabilityManifest {
     pub idempotent_scope: Option<String>,
     /// History retention period, if any.
     pub history_retention: Option<String>,
-    /// Date the manifest was verified against official documentation.
-    pub verified_at: String,
+    /// Verification requires inspectable source/fixture evidence. Synthetic
+    /// examples alone are unverified and cannot grant production capability.
+    pub verified_at: Option<String>,
     /// Path to synthetic fixture (clearly marked as synthetic).
     pub fixture: String,
 }
@@ -75,7 +77,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/sendorder.json".into(),
         },
         CapabilityManifest {
@@ -94,7 +96,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/sendorder.json".into(),
         },
         CapabilityManifest {
@@ -108,7 +110,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/cancelorder.json".into(),
         },
         CapabilityManifest {
@@ -122,7 +124,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/cancelorder.json".into(),
         },
         CapabilityManifest {
@@ -136,7 +138,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/editorder.json".into(),
         },
         CapabilityManifest {
@@ -150,7 +152,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/editorder.json".into(),
         },
         CapabilityManifest {
@@ -164,7 +166,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/instruments.json".into(),
         },
         CapabilityManifest {
@@ -178,7 +180,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/instruments.json".into(),
         },
         CapabilityManifest {
@@ -192,7 +194,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/orderbook.json".into(),
         },
         CapabilityManifest {
@@ -206,7 +208,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/orderbook.json".into(),
         },
         CapabilityManifest {
@@ -220,7 +222,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/accounts.json".into(),
         },
         CapabilityManifest {
@@ -234,7 +236,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/accounts.json".into(),
         },
         CapabilityManifest {
@@ -248,7 +250,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/openorders.json".into(),
         },
         CapabilityManifest {
@@ -262,7 +264,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/openorders.json".into(),
         },
         CapabilityManifest {
@@ -276,7 +278,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/fills.json".into(),
         },
         CapabilityManifest {
@@ -290,7 +292,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/fills.json".into(),
         },
         CapabilityManifest {
@@ -304,7 +306,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/order_status.json".into(),
         },
         CapabilityManifest {
@@ -318,7 +320,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/order_status.json".into(),
         },
         CapabilityManifest {
@@ -332,7 +334,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/openpositions.json".into(),
         },
         CapabilityManifest {
@@ -346,7 +348,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/openpositions.json".into(),
         },
         CapabilityManifest {
@@ -360,7 +362,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/tickers.json".into(),
         },
         CapabilityManifest {
@@ -374,7 +376,7 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://kraken/fixtures/tickers.json".into(),
         },
     ]
@@ -403,7 +405,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: Some("newClientOrderId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/order.json".into(),
         },
         CapabilityManifest {
@@ -423,7 +425,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: Some("newClientOrderId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/order.json".into(),
         },
         CapabilityManifest {
@@ -437,7 +439,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: Some("origClientOrderId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/cancel_order.json".into(),
         },
         CapabilityManifest {
@@ -451,7 +453,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: Some("origClientOrderId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/cancel_order.json".into(),
         },
         CapabilityManifest {
@@ -470,7 +472,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: Some("origClientOrderId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/amend_order.json".into(),
         },
         CapabilityManifest {
@@ -489,7 +491,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: Some("origClientOrderId".into()),
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/amend_order.json".into(),
         },
         CapabilityManifest {
@@ -503,7 +505,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/exchange_info.json".into(),
         },
         CapabilityManifest {
@@ -517,7 +519,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/exchange_info.json".into(),
         },
         CapabilityManifest {
@@ -531,7 +533,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/depth.json".into(),
         },
         CapabilityManifest {
@@ -545,7 +547,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/depth.json".into(),
         },
         CapabilityManifest {
@@ -559,7 +561,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/account.json".into(),
         },
         CapabilityManifest {
@@ -573,7 +575,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/account.json".into(),
         },
         CapabilityManifest {
@@ -587,7 +589,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/position_risk.json".into(),
         },
         CapabilityManifest {
@@ -601,7 +603,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/position_risk.json".into(),
         },
         CapabilityManifest {
@@ -615,7 +617,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/open_orders.json".into(),
         },
         CapabilityManifest {
@@ -629,7 +631,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/open_orders.json".into(),
         },
         CapabilityManifest {
@@ -643,7 +645,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/user_trades.json".into(),
         },
         CapabilityManifest {
@@ -657,7 +659,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/user_trades.json".into(),
         },
         CapabilityManifest {
@@ -671,7 +673,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/order_query.json".into(),
         },
         CapabilityManifest {
@@ -685,7 +687,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/order_query.json".into(),
         },
         CapabilityManifest {
@@ -699,7 +701,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/premium_index.json".into(),
         },
         CapabilityManifest {
@@ -713,7 +715,7 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             weight: 1,
             idempotent_scope: None,
             history_retention: None,
-            verified_at: "2026-11-10".into(),
+            verified_at: None,
             fixture: "synthetic://binance/fixtures/premium_index.json".into(),
         },
     ]

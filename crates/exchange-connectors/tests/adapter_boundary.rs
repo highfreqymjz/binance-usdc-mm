@@ -1,0 +1,205 @@
+//! The registry exercises actual worker callbacks and pure durable encoding.
+//! No account credentials and no exchange network access.
+use exchange_connectors::{
+    Environment, Venue,
+    adapters::synthetic::{SyntheticAdapter, SyntheticConfig},
+    execution::Binding,
+    registry::{AdapterRegistry, default_registry},
+    rest::{Client, Query},
+    stream::{Options, Record},
+};
+use mm_core::{
+    engine::{Config, State},
+    joint::control::{Action, Command},
+    joint::market::OrderKey,
+};
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+fn options() -> Options {
+    Options {
+        broker: None,
+        gate: None,
+        venue: Venue::Kraken,
+        environment: Environment::Demo,
+        symbol: "PF_XBTUSD".into(),
+        timeout_ms: 10,
+        maximum_bytes: 4096,
+        duration: None,
+        reconnects: 0,
+        private: false,
+        origin: Instant::now(),
+        base_ns: 1,
+        restart: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(AtomicBool::new(false)),
+    }
+}
+fn record() -> Record {
+    Record {
+        venue: Venue::Kraken,
+        environment: Environment::Demo,
+        symbol: "PF_XBTUSD".into(),
+        connection: 1,
+        receive_ns: 1,
+        kind: "public".into(),
+        payload: serde_json::json!({"feed":"heartbeat"}),
+        raw: Some("{}".into()),
+    }
+}
+fn binding() -> (Binding, State) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+    let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+    let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    (binding, State::new(config).unwrap())
+}
+#[test]
+fn fixture_and_live_adapters_use_the_same_registry_worker_entry() {
+    let mut registry = default_registry();
+    registry.register(
+        "synthetic".into(),
+        Box::new(SyntheticAdapter::new(SyntheticConfig {
+            records: vec![record()],
+            failure: None,
+        })),
+    );
+    let mut received = vec![];
+    registry
+        .run_stream("synthetic", options(), &mut |r| {
+            received.push(r);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].receive_ns, 1);
+    assert!(
+        registry
+            .run_stream("unknown", options(), &mut |_| panic!(
+                "unknown key emitted a fact"
+            ))
+            .is_err()
+    );
+    let mut wrong = options();
+    wrong.venue = Venue::Binance;
+    assert!(
+        registry
+            .run_stream("kraken", wrong, &mut |_| panic!("foreign venue connected"))
+            .is_err()
+    );
+}
+#[test]
+fn fixture_backpressure_fault_and_identity_are_not_silently_dropped() {
+    let mut registry = AdapterRegistry::new();
+    registry.register(
+        "synthetic".into(),
+        Box::new(SyntheticAdapter::new(SyntheticConfig {
+            records: vec![record()],
+            failure: Some("source exhausted".into()),
+        })),
+    );
+    assert_eq!(
+        registry
+            .run_stream("synthetic", options(), &mut |_| Err("queue full".into()))
+            .unwrap_err(),
+        "queue full"
+    );
+    assert_eq!(
+        registry
+            .run_stream("synthetic", options(), &mut |_| Ok(()))
+            .unwrap_err(),
+        "source exhausted"
+    );
+    let mut wrong = options();
+    wrong.environment = Environment::Live;
+    assert!(
+        registry
+            .run_stream("synthetic", wrong, &mut |_| panic!("foreign facts"))
+            .is_err()
+    );
+}
+#[test]
+fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
+    let registry = default_registry();
+    let (binding, mut state) = binding();
+    let adapter = registry.get("kraken").unwrap();
+    let command = Command {
+        id: 1,
+        after_ack: vec![],
+        action: Action::Post {
+            key: OrderKey {
+                id: 1,
+                generation: 0,
+            },
+            side: 1,
+            price: 10,
+            lots: 3,
+        },
+    };
+    assert!(
+        adapter.prepare(&binding, &state, &command).is_err(),
+        "undurable command must have no wire request"
+    );
+    assert!(
+        registry
+            .get("binance")
+            .unwrap()
+            .capabilities(&binding)
+            .is_err()
+    );
+    state.commands.insert(
+        command.id,
+        mm_core::engine::Intent {
+            command: command.clone(),
+            status: mm_core::engine::CommandStatus::Prepared,
+            created_ns: 0,
+            expires_ns: 10_000_000,
+            rule_version: 1,
+            account_version: 1,
+            resolved_evidence: None,
+            receipt: None,
+            request_serial: None,
+            previous_price: None,
+        },
+    );
+    let wire = adapter.prepare(&binding, &state, &command).unwrap();
+    assert_eq!(wire.parameters["size"], "0.003");
+    assert_eq!(wire.parameters["limitPrice"], "5.0");
+    assert_eq!(wire.parameters["symbol"], "PF_XBTUSD");
+    let mut changed = command.clone();
+    changed.action = Action::Post {
+        key: OrderKey {
+            id: 1,
+            generation: 0,
+        },
+        side: -1,
+        price: 10,
+        lots: 3,
+    };
+    assert!(adapter.prepare(&binding, &state, &changed).is_err());
+    let client = Client::new(
+        Venue::Kraken,
+        Environment::Demo,
+        Duration::from_millis(10),
+        4096,
+    )
+    .unwrap();
+    let (wire, private) = adapter
+        .query_request(&binding, &client, Query::Book, None)
+        .unwrap();
+    assert_eq!(wire.path, "/derivatives/api/v3/orderbook");
+    assert_eq!(wire.parameters["symbol"], "PF_XBTUSD");
+    assert!(!private);
+    let client = Client::new(
+        Venue::Kraken,
+        Environment::Live,
+        Duration::from_millis(10),
+        4096,
+    )
+    .unwrap();
+    assert!(
+        adapter
+            .query_request(&binding, &client, Query::Account, None)
+            .is_err()
+    );
+}
