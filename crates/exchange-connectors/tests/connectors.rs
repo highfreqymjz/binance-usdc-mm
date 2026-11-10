@@ -1375,3 +1375,115 @@ fn test_identity() -> mm_core::joint::controller::Identity {
         mandate_version: 1,
     }
 }
+
+#[test]
+fn recovery_requires_observed_private_watermark_even_on_fresh_session() {
+    let b = binding(Venue::Kraken);
+    let mut state = State::new(config(&b)).unwrap();
+    let snapshot = mm_core::recovery::Snapshot {
+        identity: b.contract.identity.clone(),
+        started_ns: 1,
+        completed_ns: 10,
+        private_watermarks: BTreeMap::from([("private:fills".into(), 5)]),
+        complete_orders: true,
+        complete_fills: true,
+        complete_cash: true,
+        position: state.ledger.position,
+        equivalent_cash: state.ledger.cash_product_atoms,
+        money_decimals: b.contract.money_decimals,
+        orders: vec![],
+        evidence_hash: "a".repeat(64),
+    };
+    for cursor in [None, Some(4), Some(5), Some(6)] {
+        state.source_sequences.clear();
+        if let Some(cursor) = cursor {
+            state
+                .source_sequences
+                .insert("private:fills".into(), (cursor, "b".repeat(64)));
+        }
+        let report = mm_core::recovery::reconcile(&state, &snapshot).unwrap();
+        assert_eq!(
+            report
+                .issues
+                .contains(&"private_overlap:private:fills".into()),
+            cursor.is_none_or(|n| n < 5),
+            "cursor={cursor:?}"
+        );
+    }
+}
+
+#[test]
+fn unfinished_venue_facades_cannot_claim_connections_or_send_commands() {
+    use exchange_connectors::adapter::{
+        AdapterContext, AdapterError, Capabilities, Command, CommandKind, Query,
+    };
+    let registry = exchange_connectors::registry::default_registry();
+    for venue in [Venue::Kraken, Venue::Binance] {
+        let b = binding(venue);
+        let ctx = AdapterContext {
+            venue,
+            environment: b.environment,
+            instrument: b.contract.identity.instrument.clone(),
+            binding: b,
+        };
+        let adapter = registry.get(venue.name()).unwrap();
+        assert_eq!(
+            adapter.connect_public(&ctx).unwrap_err(),
+            AdapterError::Unsupported
+        );
+        assert_eq!(
+            adapter.connect_private(&ctx).unwrap_err(),
+            AdapterError::Unsupported
+        );
+        assert_eq!(
+            adapter
+                .subscribe_public(&ctx, vec!["book".into()])
+                .unwrap_err(),
+            AdapterError::Unsupported
+        );
+        assert_eq!(
+            adapter
+                .subscribe_private(&ctx, vec!["fills".into()])
+                .unwrap_err(),
+            AdapterError::Unsupported
+        );
+        for kind in [
+            CommandKind::Place {
+                side: 1,
+                price: 12345,
+                quantity: 37,
+                post_only: true,
+            },
+            CommandKind::Cancel { order_id: 7 },
+            CommandKind::Amend {
+                order_id: 7,
+                price: 12350,
+                quantity: 21,
+            },
+            CommandKind::Reduce {
+                side: -1,
+                quantity: 37,
+            },
+        ] {
+            assert_eq!(
+                adapter
+                    .send_command(
+                        &ctx,
+                        Command {
+                            id: 7,
+                            kind,
+                            client_order_id: Some("test".into())
+                        }
+                    )
+                    .unwrap_err(),
+                AdapterError::Unsupported
+            );
+        }
+        assert_eq!(
+            adapter.query(&ctx, Query::Account).unwrap_err(),
+            AdapterError::Unsupported
+        );
+        assert_eq!(adapter.capabilities(&ctx).unwrap(), Capabilities::default());
+        assert!(!adapter.health(&ctx).unwrap().healthy);
+    }
+}

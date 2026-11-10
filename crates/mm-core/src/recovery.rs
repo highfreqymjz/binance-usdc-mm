@@ -64,10 +64,12 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
         issues.push("cash_not_complete".into());
     }
     for (source, watermark) in &snapshot.private_watermarks {
-        // Only compare watermarks for sources that have been seen in state.
-        // Unseen sources (fresh session) don't imply overlap failure.
-        if let Some((seen, _)) = state.source_sequences.get(source)
-            && seen < watermark
+        // A snapshot cursor is a requirement, not proof that this writer has
+        // received the corresponding private evidence (including fresh starts).
+        if state
+            .source_sequences
+            .get(source)
+            .is_none_or(|(seen, _)| seen < watermark)
         {
             issues.push(format!("private_overlap:{source}"));
         }
