@@ -21,10 +21,12 @@ pub struct Config {
     pub contract: Contract,
     pub mandate: RiskMandate,
     pub initial_cash: i128,
+    /// Concurrent nonterminal orders; resolved evidence is retained for replay.
     pub maximum_orders: usize,
     pub maximum_book_levels: usize,
     pub maximum_frame_facts: usize,
     pub maximum_sources: usize,
+    /// Concurrent unresolved intents, not lifetime turnover.
     pub maximum_commands: usize,
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
@@ -476,7 +478,15 @@ impl State {
         if expires <= now {
             return Err("expired core intent".into());
         }
-        plan.validate_after(&self.commands.keys().copied().collect())?;
+        // Only identities referenced by this bounded candidate matter to its
+        // DAG. Retained turnover history need not be copied for each preview.
+        let prior = plan
+            .commands
+            .iter()
+            .flat_map(|c| std::iter::once(c.id).chain(c.after_ack.iter().copied()))
+            .filter(|id| self.commands.contains_key(id))
+            .collect();
+        plan.validate_after(&prior)?;
         if self
             .commands
             .values()
