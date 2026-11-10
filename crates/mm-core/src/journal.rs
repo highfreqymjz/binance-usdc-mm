@@ -163,6 +163,25 @@ impl Journal {
     /// Acquire the execution fence before reading, and keep it for the entire
     /// writer lifetime. An incomplete or corrupt tail is never silently repaired.
     pub fn resume(path: &Path, max_record: usize) -> Result<(Self, Vec<Record>)> {
+        let mut records = Vec::new();
+        let journal = Self::resume_with(path, max_record, |record| {
+            records.push(Record {
+                sequence: record.sequence,
+                previous_hash: record.previous_hash,
+                payload: record.payload.clone(),
+            });
+            Ok(())
+        })?;
+        Ok((journal, records))
+    }
+    /// Resume under the writer lock without retaining historical payloads.
+    /// The visitor runs after each record has passed chain/checksum validation;
+    /// rejecting a header or record never grants a writable journal.
+    pub fn resume_with(
+        path: &Path,
+        max_record: usize,
+        mut visit: impl FnMut(&Record) -> Result<()>,
+    ) -> Result<Self> {
         if max_record == 0 || max_record > u32::MAX as usize {
             return Err("invalid journal capacity".into());
         }
@@ -172,17 +191,28 @@ impl Journal {
             .open(path)
             .map_err(err)?;
         file.try_lock().map_err(err)?;
-        let (records, next, hash) = Self::scan(&mut file, max_record)?;
-        Ok((
-            Self {
-                file: Box::new(file),
-                next,
-                hash,
-                max_record,
-                poisoned: false,
-            },
-            records,
-        ))
+        let mut magic = [0; 8];
+        file.read_exact(&mut magic).map_err(err)?;
+        if &magic != MAGIC {
+            return Err("journal schema mismatch".into());
+        }
+        let mut next = 1u64;
+        let mut hash = [0; 32];
+        while let Some((record, current)) = read_record(&mut file, max_record, next, hash)? {
+            visit(&record)?;
+            next = next.checked_add(1).ok_or("sequence overflow")?;
+            hash = current;
+        }
+        Ok(Self {
+            file: Box::new(file),
+            next,
+            hash,
+            max_record,
+            poisoned: false,
+        })
+    }
+    pub fn resume_streaming(path: &Path, max_record: usize) -> Result<Self> {
+        Self::resume_with(path, max_record, |_| Ok(()))
     }
     pub fn reader(path: &Path, max_record: usize) -> Result<RecordReader> {
         if max_record == 0 || max_record > u32::MAX as usize {
@@ -204,22 +234,6 @@ impl Journal {
     }
     pub fn read(path: &Path, max_record: usize) -> Result<Vec<Record>> {
         Self::reader(path, max_record)?.collect()
-    }
-    fn scan(f: &mut File, max_record: usize) -> Result<(Vec<Record>, u64, [u8; 32])> {
-        let mut magic = [0; 8];
-        f.read_exact(&mut magic).map_err(err)?;
-        if &magic != MAGIC {
-            return Err("journal schema mismatch".into());
-        }
-        let mut records = vec![];
-        let mut previous = [0; 32];
-        let mut sequence = 1u64;
-        while let Some((record, hash)) = read_record(f, max_record, sequence, previous)? {
-            previous = hash;
-            sequence = sequence.checked_add(1).ok_or("sequence overflow")?;
-            records.push(record);
-        }
-        Ok((records, sequence, previous))
     }
 }
 
