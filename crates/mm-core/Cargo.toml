@@ -1,0 +1,14 @@
+[package]
+name = "mm-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+[dependencies]
+trading-types = { path = "../trading-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
+sha2 = "0.10"
+imbl = { version = "7", features = ["serde"] }
+
+[features]
+fault-injection = []

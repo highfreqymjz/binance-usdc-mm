@@ -1,0 +1,1053 @@
+//! Finite-horizon HJB-QVI on a continuous information-state domain.
+//! Monotone Markov-chain approximation of drift/diffusion, nonlocal jump and
+//! intervention operators. Inventory, order/FSM and resource modes stay discrete.
+//! A grid solution is an approximation; unbounded-domain and model errors are
+//! never inferred from a small algebraic residual.
+use crate::Result;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Domain {
+    pub axes: Vec<Vec<f64>>,
+    pub modes: usize,
+    #[serde(default)]
+    pub simplex_prefix: usize,
+    pub maximum_nodes: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct State {
+    pub mode: usize,
+    pub coordinates: Vec<f64>,
+}
+#[derive(Debug, Clone)]
+pub struct Jump {
+    pub intensity: f64,
+    pub destination: State,
+    pub wealth_change: f64,
+}
+#[derive(Debug, Clone)]
+pub struct Flow {
+    pub id: String,
+    pub drift: Vec<f64>,
+    /// Diagonal instantaneous covariance. Correlated factors must first be
+    /// represented in a basis admitting a positive monotone stencil.
+    pub variance: Vec<f64>,
+    pub jumps: Vec<Jump>,
+    pub wealth_rate: f64,
+}
+#[derive(Debug, Clone)]
+pub struct Intervention {
+    pub id: String,
+    /// Observable post-command state, including in-flight execution uncertainty.
+    pub outcomes: Vec<(f64, State, f64)>,
+}
+#[derive(Debug, Clone)]
+pub struct BatchAction {
+    pub id: String,
+    pub duration: f64,
+    pub outcomes: Vec<(f64, State, f64)>,
+}
+/// Implementations operate on information states, not simulator truth. Their
+/// generator must jointly describe observations, posterior evolution, wealth,
+/// queue/execution and risk-resource evolution under the selected action.
+pub trait InformationModel {
+    fn version(&self) -> Result<String>;
+    fn viable(&self, _time: f64, _state: &State, _terminal: bool) -> Result<bool> {
+        Ok(true)
+    }
+    fn terminal(&self, time: f64, state: &State) -> Result<f64>;
+    /// A resolved boundary value, or None for an interior point. Reaching an
+    /// artificial truncation edge does not itself create a boundary value.
+    fn boundary(&self, time: f64, state: &State) -> Result<Option<f64>>;
+    fn flows(&self, time: f64, state: &State) -> Result<Vec<Flow>>;
+    fn batches(&self, _time: f64, _state: &State) -> Result<Vec<BatchAction>> {
+        Ok(Vec::new())
+    }
+    fn interventions(&self, time: f64, state: &State) -> Result<Vec<Intervention>>;
+    /// Same-time interventions must strictly decrease a nonnegative resource
+    /// rank (for example requests remaining). Waiting replenishes resources
+    /// through the generator, not through an instantaneous control cycle.
+    fn intervention_rank(&self, state: &State) -> Result<u64>;
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Options {
+    pub start: f64,
+    pub end: f64,
+    pub time_step: f64,
+    pub maximum_steps: usize,
+    pub maximum_actions: usize,
+    pub maximum_branches: usize,
+    pub cfl: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Choice {
+    Boundary,
+    Terminal,
+    Wait(String),
+    Intervene(String),
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Slice {
+    pub time: f64,
+    pub value: Vec<f64>,
+    pub supported: Vec<bool>,
+    pub policy: Vec<Choice>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorBudget {
+    pub interpolation: Option<f64>,
+    pub time_discretization: Option<f64>,
+    pub state_truncation: Option<f64>,
+    pub action_restriction: Option<f64>,
+    pub belief_compression: Option<f64>,
+    pub statistical: Option<f64>,
+    pub structural: Option<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValueFunction {
+    pub model_version: String,
+    pub domain: Domain,
+    /// Terminal first, then strictly decreasing physical times.
+    pub slices: Vec<Slice>,
+    pub largest_exit_rate: f64,
+    pub error: ErrorBudget,
+}
+impl Domain {
+    pub fn size(&self) -> Result<usize> {
+        if self.modes == 0 || self.maximum_nodes == 0 || self.axes.is_empty() {
+            return Err("empty continuous-state domain".into());
+        }
+        if self.simplex_prefix > self.axes.len() {
+            return Err("simplex dimension exceeds domain".into());
+        }
+        if self.simplex_prefix > 0 {
+            let axis = &self.axes[0];
+            if axis.len() < 2 || axis[0] != 0.0 || axis[axis.len() - 1] != 1.0 {
+                return Err("posterior mesh must span the closed unit simplex".into());
+            }
+            let cells = axis.len() - 1;
+            for other in self.axes.iter().take(self.simplex_prefix) {
+                if other.len() != axis.len()
+                    || other
+                        .iter()
+                        .enumerate()
+                        .any(|(i, x)| (*x - i as f64 / cells as f64).abs() > 1e-12)
+                {
+                    return Err("posterior mesh requires a common barycentric lattice".into());
+                }
+            }
+        }
+        let mut n = self.modes;
+        for axis in &self.axes {
+            if axis.len() < 2
+                || axis.iter().any(|x| !x.is_finite())
+                || axis.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err("invalid continuous-state mesh".into());
+            }
+            n = n
+                .checked_mul(axis.len())
+                .ok_or("mesh cardinality overflow")?;
+            if n > self.maximum_nodes {
+                return Err("continuous-state capacity exceeded".into());
+            }
+        }
+        Ok(n)
+    }
+    fn point(&self, index: usize) -> Result<State> {
+        let n = self.size()?;
+        if index >= n {
+            return Err("mesh index outside domain".into());
+        }
+        let mut digit = index / self.modes;
+        let coordinates = self
+            .axes
+            .iter()
+            .map(|axis| {
+                let value = axis[digit % axis.len()];
+                digit /= axis.len();
+                value
+            })
+            .collect();
+        Ok(State {
+            mode: index % self.modes,
+            coordinates,
+        })
+    }
+    /// Positive multilinear interpolation. No extrapolation or clipping.
+    pub fn weights(&self, state: &State) -> Result<Vec<(usize, f64)>> {
+        self.size()?;
+        if state.mode >= self.modes || state.coordinates.len() != self.axes.len() {
+            return Err("continuous state dimension mismatch".into());
+        }
+        let (mut stencil, mut stride) = if self.simplex_prefix > 0 {
+            self.simplex_weights(state)?
+        } else {
+            (vec![(state.mode, 1.0)], self.modes)
+        };
+        for (axis, x) in self
+            .axes
+            .iter()
+            .zip(&state.coordinates)
+            .skip(self.simplex_prefix)
+        {
+            if !x.is_finite() || *x < axis[0] || *x > axis[axis.len() - 1] {
+                return Err("continuous state outside value support".into());
+            }
+            let upper = axis.partition_point(|v| v < x);
+            let (lo, hi, w) = if upper < axis.len() && axis[upper] == *x {
+                (upper, upper, 0.0)
+            } else {
+                let lo = upper.checked_sub(1).ok_or("invalid interpolation cell")?;
+                (lo, upper, (*x - axis[lo]) / (axis[upper] - axis[lo]))
+            };
+            let mut next = Vec::new();
+            for (base, mass) in stencil {
+                if w < 1.0 {
+                    next.push((base + lo * stride, mass * (1.0 - w)));
+                }
+                if w > 0.0 {
+                    next.push((base + hi * stride, mass * w));
+                }
+            }
+            if next.len() > self.maximum_nodes {
+                return Err("interpolation stencil capacity exceeded".into());
+            }
+            stencil = next;
+            stride = stride
+                .checked_mul(axis.len())
+                .ok_or("mesh stride overflow")?;
+        }
+        Ok(stencil)
+    }
+    /// Dependent rounding on the barycentric lattice: each vertex stays in
+    /// the simplex, masses are nonnegative, and expected coordinates equal the
+    /// requested posterior. No rectangular cell reaches an impossible belief.
+    fn simplex_weights(&self, state: &State) -> Result<(Vec<(usize, f64)>, usize)> {
+        let d = self.simplex_prefix;
+        let cells = self.axes[0].len() - 1;
+        let p = &state.coordinates[..d];
+        let sum: f64 = p.iter().sum();
+        if p.iter().any(|x| !x.is_finite() || *x < 0.0) || sum > 1.0 {
+            return Err("interpolation outside posterior simplex".into());
+        }
+        let mut probabilities = p.to_vec();
+        probabilities.push(1.0 - sum);
+        let scaled: Vec<_> = probabilities.iter().map(|p| p * cells as f64).collect();
+        let floors: Vec<_> = scaled.iter().map(|x| x.floor() as usize).collect();
+        let mut cumulative = vec![0.0];
+        for (x, floor) in scaled.iter().zip(&floors) {
+            cumulative.push(cumulative.last().copied().unwrap_or(0.0) + (x - *floor as f64));
+        }
+        let mut breaks = vec![0.0, 1.0];
+        for x in &cumulative {
+            let fraction = x - x.floor();
+            if fraction > 0.0 && fraction < 1.0 {
+                breaks.push(fraction);
+            }
+        }
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+        let mut vertices = std::collections::BTreeMap::<usize, f64>::new();
+        let mut full_stride = self.modes;
+        for _ in 0..d {
+            full_stride = full_stride
+                .checked_mul(cells + 1)
+                .ok_or("simplex stride overflow")?;
+        }
+        for interval in breaks.windows(2) {
+            let u = (interval[0] + interval[1]) / 2.0;
+            let mass = interval[1] - interval[0];
+            if mass == 0.0 {
+                continue;
+            }
+            let mut index = state.mode;
+            let mut stride = self.modes;
+            for i in 0..d {
+                let a = cumulative[i];
+                let b = cumulative[i + 1];
+                let point = u + (a - u).ceil();
+                let selected = point >= a && point < b;
+                let vertex = floors[i] + usize::from(selected);
+                if vertex > cells {
+                    return Err("simplex interpolation vertex overflow".into());
+                }
+                index += vertex * stride;
+                stride *= cells + 1;
+            }
+            *vertices.entry(index).or_default() += mass;
+        }
+        Ok((vertices.into_iter().collect(), full_stride))
+    }
+    pub fn interpolate(&self, state: &State, values: &[f64]) -> Result<f64> {
+        if values.len() != self.size()? {
+            return Err("value mesh dimension mismatch".into());
+        }
+        finite(
+            self.weights(state)?
+                .into_iter()
+                .map(|(i, w)| values[i] * w)
+                .sum(),
+        )
+    }
+}
+fn finite(x: f64) -> Result<f64> {
+    if x.is_finite() {
+        Ok(x)
+    } else {
+        Err("HJB-QVI arithmetic overflow".into())
+    }
+}
+struct Row {
+    id: String,
+    rate: f64,
+    reward: f64,
+    destinations: Vec<(f64, State)>,
+}
+fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Row> {
+    if flow.id.is_empty()
+        || flow.drift.len() != domain.axes.len()
+        || flow.variance.len() != domain.axes.len()
+        || !flow.wealth_rate.is_finite()
+        || flow.jumps.len() > capacity
+    {
+        return Err("invalid continuous generator action".into());
+    }
+    let mut destinations = Vec::new();
+    let mut rate = 0.0;
+    let mut reward = flow.wealth_rate;
+    let mut transport_rate: f64 = 0.0;
+    for (d, axis) in domain.axes.iter().enumerate() {
+        let x = state.coordinates[d];
+        let b = flow.drift[d];
+        if !b.is_finite() {
+            return Err("invalid drift".into());
+        }
+        if b == 0.0 {
+            continue;
+        }
+        let distance = if b > 0.0 {
+            axis.iter().find(|v| **v > x).map(|v| *v - x)
+        } else {
+            axis.iter().rev().find(|v| **v < x).map(|v| x - *v)
+        }
+        .ok_or("outward drift at unresolved truncation boundary")?;
+        transport_rate = transport_rate.max(b.abs() / distance);
+    }
+    if transport_rate > 0.0 {
+        let destination = State {
+            mode: state.mode,
+            coordinates: state
+                .coordinates
+                .iter()
+                .zip(&flow.drift)
+                .map(|(x, b)| x + b / transport_rate)
+                .collect(),
+        };
+        domain.weights(&destination)?;
+        destinations.push((transport_rate, destination));
+        rate += transport_rate;
+    }
+    for (d, axis) in domain.axes.iter().enumerate() {
+        let x = state.coordinates[d];
+        if !x.is_finite() || x < axis[0] || x > axis[axis.len() - 1] {
+            return Err("generator state outside continuous domain".into());
+        }
+        let upper = axis.partition_point(|a| *a < x);
+        let exact = upper < axis.len() && axis[upper] == x;
+        let at = if exact { upper } else { upper - 1 };
+        let b: f64 = 0.0;
+        let variance = flow.variance[d];
+        if !b.is_finite() || !variance.is_finite() || variance < 0.0 {
+            return Err("invalid drift/covariance".into());
+        }
+        if (x == axis[0] && (b < 0.0 || variance > 0.0))
+            || (x == axis[axis.len() - 1] && (b > 0.0 || variance > 0.0))
+        {
+            return Err("outward generator at unresolved truncation boundary".into());
+        }
+        let left_index = if exact { at.checked_sub(1) } else { Some(at) };
+        let right_index = if exact {
+            if at + 1 < axis.len() {
+                Some(at + 1)
+            } else {
+                None
+            }
+        } else {
+            Some(upper)
+        };
+        let left = left_index.map_or(0.0, |i| x - axis[i]);
+        let right = right_index.map_or(0.0, |i| axis[i] - x);
+        for side in [-1_i8, 1] {
+            let distance = if side < 0 { left } else { right };
+            if distance == 0.0 {
+                continue;
+            }
+            let diffusion = if variance == 0.0 {
+                0.0
+            } else {
+                variance / (distance * (left + right))
+            };
+            let upwind = 0.0;
+            let intensity = finite(diffusion + upwind)?;
+            if intensity > 0.0 {
+                let mut destination = state.clone();
+                destination.coordinates[d] = if side < 0 {
+                    axis[left_index.ok_or("missing left stencil")?]
+                } else {
+                    axis[right_index.ok_or("missing right stencil")?]
+                };
+                destinations.push((intensity, destination));
+                rate += intensity;
+            }
+        }
+    }
+    for jump in flow.jumps {
+        if !jump.intensity.is_finite() || jump.intensity < 0.0 || !jump.wealth_change.is_finite() {
+            return Err("invalid marked jump law".into());
+        }
+        if jump.intensity == 0.0 {
+            continue;
+        }
+        domain.weights(&jump.destination)?;
+        reward += jump.intensity * jump.wealth_change;
+        rate += jump.intensity;
+        destinations.push((jump.intensity, jump.destination));
+    }
+    if destinations.len() > capacity {
+        return Err("generator stencil capacity exceeded".into());
+    }
+    Ok(Row {
+        id: flow.id,
+        rate: finite(rate)?,
+        reward: finite(reward)?,
+        destinations,
+    })
+}
+/// Solve max{u_t + sup_a(L^a u + r^a), M u - u}=0 backward
+/// on a bounded mesh, with physical-time CFL subdivision and same-time impulse
+/// closure in strictly increasing resource rank. No artificial discount.
+pub fn solve(
+    model: &impl InformationModel,
+    domain: &Domain,
+    options: &Options,
+) -> Result<ValueFunction> {
+    let n = domain.size()?;
+    if !options.start.is_finite()
+        || !options.end.is_finite()
+        || options.end <= options.start
+        || !options.time_step.is_finite()
+        || options.time_step <= 0.0
+        || options.maximum_steps == 0
+        || options.maximum_actions == 0
+        || options.maximum_branches == 0
+        || !options.cfl.is_finite()
+        || options.cfl <= 0.0
+        || options.cfl > 1.0
+    {
+        return Err("invalid HJB-QVI physical-time/resources contract".into());
+    }
+    let states: Vec<_> = (0..n).map(|i| domain.point(i)).collect::<Result<_>>()?;
+    let ranks: Vec<_> = states
+        .iter()
+        .map(|s| model.intervention_rank(s))
+        .collect::<Result<_>>()?;
+    let mut closure_order: Vec<_> = (0..n).collect();
+    closure_order.sort_by_key(|&i| ranks[i]);
+    let terminal_support = states
+        .iter()
+        .map(|s| model.viable(options.end, s, true))
+        .collect::<Result<Vec<_>>>()?;
+    let terminal = states
+        .iter()
+        .zip(&terminal_support)
+        .map(|(s, valid)| {
+            if *valid {
+                finite(model.terminal(options.end, s)?)
+            } else {
+                Ok(0.0)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut output = ValueFunction {
+        model_version: model.version()?,
+        domain: domain.clone(),
+        slices: vec![Slice {
+            time: options.end,
+            value: terminal,
+            supported: terminal_support,
+            policy: vec![Choice::Terminal; n],
+        }],
+        largest_exit_rate: 0.0,
+        error: ErrorBudget {
+            interpolation: None,
+            time_discretization: None,
+            state_truncation: None,
+            action_restriction: None,
+            belief_compression: None,
+            statistical: None,
+            structural: None,
+        },
+    };
+    let mut time = options.end;
+    while time > options.start {
+        if output.slices.len() > options.maximum_steps {
+            return Err("HJB-QVI time capacity exceeded".into());
+        }
+        let mut dt = options.time_step.min(time - options.start);
+        // Time-dependent coefficients are evaluated at the earlier endpoint.
+        // Recompile after any CFL reduction; do not reuse future coefficients.
+        let (rows, boundaries, batches) = loop {
+            let at = time - dt;
+            let mut all = Vec::with_capacity(n);
+            let mut boundaries = Vec::with_capacity(n);
+            let mut batches = Vec::with_capacity(n);
+            let mut minimum_batch = f64::INFINITY;
+            let mut maximum: f64 = 0.0;
+            for state in &states {
+                if !model.viable(at, state, false)? {
+                    boundaries.push(None);
+                    all.push(Vec::new());
+                    batches.push(Vec::new());
+                    continue;
+                }
+                let boundary = model.boundary(at, state)?;
+                if let Some(value) = boundary {
+                    finite(value)?;
+                    boundaries.push(Some(value));
+                    all.push(Vec::new());
+                    batches.push(Vec::new());
+                    continue;
+                }
+                boundaries.push(None);
+                let flows = model.flows(at, state)?;
+                if flows.len() > options.maximum_actions {
+                    return Err("excessive HJB action domain".into());
+                }
+                let mut compiled = Vec::new();
+                let mut ids = std::collections::BTreeSet::new();
+                for flow in flows {
+                    if !ids.insert(flow.id.clone()) {
+                        return Err("duplicate HJB action identity".into());
+                    }
+                    let row = match row(domain, state, flow, options.maximum_branches) {
+                        Ok(row) => row,
+                        Err(error) if unsupported_operator(&error) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    maximum = maximum.max(row.rate);
+                    compiled.push(row);
+                }
+                let scheduled = model.batches(at, state)?;
+                if scheduled.len() + compiled.len() > options.maximum_actions {
+                    return Err("excessive joint Bellman action domain".into());
+                }
+                for batch in &scheduled {
+                    if batch.id.is_empty()
+                        || !ids.insert(batch.id.clone())
+                        || !batch.duration.is_finite()
+                        || batch.duration <= 0.0
+                        || batch.outcomes.len() > options.maximum_branches
+                    {
+                        return Err("invalid scheduled action domain".into());
+                    }
+                    minimum_batch = minimum_batch.min(batch.duration);
+                }
+                batches.push(scheduled);
+                all.push(compiled);
+            }
+            if minimum_batch < dt {
+                dt = minimum_batch;
+                if dt <= 0.0 || time - dt == time {
+                    return Err("scheduled Bellman step underflow".into());
+                }
+                continue;
+            }
+            if maximum * dt <= options.cfl {
+                output.largest_exit_rate = output.largest_exit_rate.max(maximum);
+                break (all, boundaries, batches);
+            }
+            dt = (dt * 0.5).min(options.cfl / maximum);
+            if dt <= 0.0 || time - dt == time {
+                return Err("HJB-QVI CFL step underflow".into());
+            }
+        };
+        let previous_slice = output.slices.last().ok_or("missing terminal slice")?;
+        let previous = &previous_slice.value;
+        let mut supported = vec![false; n];
+        let mut values = vec![f64::NEG_INFINITY; n];
+        let mut policy = vec![Choice::Boundary; n];
+        for i in 0..n {
+            if let Some(value) = boundaries[i] {
+                values[i] = value;
+                supported[i] = true;
+                continue;
+            }
+            for row in &rows[i] {
+                if !previous_slice.supported[i]
+                    || row.destinations.iter().any(|(_, s)| {
+                        self_support(domain, s, &previous_slice.supported).is_ok_and(|valid| !valid)
+                    })
+                {
+                    continue;
+                }
+                let mut value = (1.0 - dt * row.rate) * previous[i] + dt * row.reward;
+                for (rate, destination) in &row.destinations {
+                    value += dt * rate * domain.interpolate(destination, previous)?;
+                }
+                finite(value)?;
+                if value > values[i] {
+                    values[i] = value;
+                    supported[i] = true;
+                    policy[i] = Choice::Wait(row.id.clone());
+                }
+            }
+        }
+        let at = time - dt;
+        for i in 0..n {
+            for batch in &batches[i] {
+                if let Some(value) = output.batch_value(model, at, batch)?
+                    && (!supported[i] || value > values[i])
+                {
+                    values[i] = value;
+                    supported[i] = true;
+                    policy[i] = Choice::Wait(batch.id.clone());
+                }
+            }
+        }
+        for &i in &closure_order {
+            if boundaries[i].is_some() || !model.viable(at, &states[i], false)? {
+                continue;
+            }
+            let interventions = model.interventions(at, &states[i])?;
+            if interventions.len() > options.maximum_actions {
+                return Err("intervention action capacity exceeded".into());
+            }
+            let mut ids = std::collections::BTreeSet::new();
+            for intervention in interventions {
+                if intervention.id.is_empty()
+                    || !ids.insert(intervention.id.clone())
+                    || intervention.outcomes.is_empty()
+                    || intervention.outcomes.len() > options.maximum_branches
+                {
+                    return Err("invalid intervention domain".into());
+                }
+                let mut mass = 0.0;
+                let mut value = 0.0;
+                let mut supported_outcomes = true;
+                for (probability, destination, reward) in intervention.outcomes {
+                    if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
+                        return Err("invalid intervention outcome".into());
+                    }
+                    let stencil = domain.weights(&destination)?;
+                    if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
+                        return Err(
+                            "instantaneous control cycle or missing resource-state augmentation"
+                                .into(),
+                        );
+                    }
+                    mass += probability;
+                    if !self_support(domain, &destination, &supported)? {
+                        supported_outcomes = false;
+                        continue;
+                    }
+                    value += probability * (reward + domain.interpolate(&destination, &values)?);
+                }
+                if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
+                    return Err("intervention law is not normalized".into());
+                }
+                if !supported_outcomes {
+                    continue;
+                }
+                finite(value)?;
+                if value > values[i] {
+                    values[i] = value;
+                    supported[i] = true;
+                    policy[i] = Choice::Intervene(intervention.id);
+                }
+            }
+        }
+        for i in 0..n {
+            if !supported[i] {
+                values[i] = 0.0;
+            } else {
+                finite(values[i])?;
+            }
+        }
+        time = at;
+        output.slices.push(Slice {
+            time,
+            value: values,
+            supported,
+            policy,
+        });
+    }
+    Ok(output)
+}
+impl ValueFunction {
+    pub fn value(&self, time: f64, state: &State, model_version: &str) -> Result<f64> {
+        if model_version != self.model_version || !time.is_finite() {
+            return Err("stale HJB-QVI model version".into());
+        }
+        let first = self.slices.first().ok_or("empty value function")?;
+        let last = self.slices.last().ok_or("empty value function")?;
+        let clock_tolerance = 8.0 * f64::EPSILON * time.abs().max(first.time.abs()).max(1.0);
+        if time > first.time + clock_tolerance || time < last.time - clock_tolerance {
+            return Err("time outside value support".into());
+        }
+        for slice in &self.slices {
+            if (time - slice.time).abs() <= clock_tolerance {
+                if !self_support(&self.domain, state, &slice.supported)? {
+                    return Err("state outside risk-feasible value support".into());
+                }
+                return self.domain.interpolate(state, &slice.value);
+            }
+        }
+        for pair in self.slices.windows(2) {
+            if pair[0].time > time && time > pair[1].time {
+                if !self_support(&self.domain, state, &pair[0].supported)?
+                    || !self_support(&self.domain, state, &pair[1].supported)?
+                {
+                    return Err("time interpolation crosses infeasible value support".into());
+                }
+                let w = (time - pair[1].time) / (pair[0].time - pair[1].time);
+                return finite(
+                    w * self.domain.interpolate(state, &pair[0].value)?
+                        + (1.0 - w) * self.domain.interpolate(state, &pair[1].value)?,
+                );
+            }
+        }
+        Err("missing time interpolation cell".into())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Decision {
+    pub time: f64,
+    pub state: State,
+    pub choice: Choice,
+    pub value: f64,
+    pub continuation_value: f64,
+    pub next_review: f64,
+}
+impl ValueFunction {
+    fn batch_value(
+        &self,
+        model: &impl InformationModel,
+        time: f64,
+        batch: &BatchAction,
+    ) -> Result<Option<f64>> {
+        if !batch.duration.is_finite() || batch.duration <= 0.0 || batch.outcomes.is_empty() {
+            return Err("invalid scheduled joint transition".into());
+        }
+        let end = self.slices.first().ok_or("empty continuation value")?.time;
+        let future = time + batch.duration;
+        if future <= time {
+            return Err("scheduled physical clock underflow".into());
+        }
+        if future > end + 1e-12 * end.abs().max(1.0) {
+            return Ok(None);
+        }
+        let future = future.min(end);
+        let mut mass = 0.0;
+        let mut value = 0.0;
+        let version = &self.model_version;
+        let mut supported = true;
+        for (probability, destination, reward) in &batch.outcomes {
+            if !probability.is_finite() || *probability <= 0.0 || !reward.is_finite() {
+                return Err("invalid scheduled transition probability or wealth".into());
+            }
+            mass += probability;
+            if !model.viable(future, destination, future == end)? {
+                supported = false;
+                continue;
+            }
+            match self.value(future, destination, version) {
+                Ok(next) => value += probability * (reward + next),
+                Err(e) if e.contains("value support") => supported = false,
+                Err(e) => return Err(e),
+            }
+        }
+        if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
+            return Err("scheduled joint law is not normalized".into());
+        }
+        if supported {
+            Ok(Some(finite(value)?))
+        } else {
+            Ok(None)
+        }
+    }
+    /// Recompute the maximization at the actual continuous state, instead of
+    /// rounding to a neighboring mesh policy. Waiting uses the same positive
+    /// generator stencil and interpolated future value as backward solution.
+    pub fn decide(
+        &self,
+        model: &impl InformationModel,
+        time: f64,
+        state: &State,
+        maximum_step: f64,
+    ) -> Result<Decision> {
+        let version = model.version()?;
+        if version != self.model_version || !maximum_step.is_finite() || maximum_step <= 0.0 {
+            return Err("invalid online QVI contract".into());
+        }
+        let end = self.slices.first().ok_or("empty QVI value")?.time;
+        self.value(time, state, &version)?;
+        if time >= end {
+            return Err("terminal state requires resolved session closure".into());
+        }
+        if let Some(value) = model.boundary(time, state)? {
+            return Ok(Decision {
+                time,
+                state: state.clone(),
+                choice: Choice::Boundary,
+                value,
+                continuation_value: value,
+                next_review: end,
+            });
+        }
+        let flows = model.flows(time, state)?;
+        let batches = model.batches(time, state)?;
+
+        let mut rows = Vec::new();
+        let mut rate: f64 = 0.0;
+        for flow in flows {
+            let r = match row(&self.domain, state, flow, self.domain.maximum_nodes) {
+                Ok(row) => row,
+                Err(error) if unsupported_operator(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            rate = rate.max(r.rate);
+            rows.push(r);
+        }
+        let dt =
+            maximum_step
+                .min(end - time)
+                .min(if rate > 0.0 { 0.9 / rate } else { maximum_step });
+        if dt <= 0.0 || time + dt == time {
+            return Err("online QVI step underflow".into());
+        }
+        let center = self.value(time + dt, state, &version);
+        let mut value = f64::NEG_INFINITY;
+        let mut choice = Choice::Boundary;
+        for r in rows {
+            let center = match &center {
+                Ok(v) => *v,
+                Err(error) if error.contains("value support") => continue,
+                Err(error) => return Err(error.clone()),
+            };
+            let mut candidate = (1.0 - dt * r.rate) * center + dt * r.reward;
+            let mut supported = true;
+            for (intensity, destination) in r.destinations {
+                match self.value(time + dt, &destination, &version) {
+                    Ok(next) => candidate += dt * intensity * next,
+                    Err(error) if error.contains("value support") => {
+                        supported = false;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if !supported {
+                continue;
+            }
+            finite(candidate)?;
+            if candidate > value {
+                value = candidate;
+                choice = Choice::Wait(r.id);
+            }
+        }
+        let mut next_review = time + dt;
+        for batch in batches {
+            if batch.duration > maximum_step {
+                continue;
+            }
+            if let Some(candidate) = self.batch_value(model, time, &batch)?
+                && candidate > value
+            {
+                value = candidate;
+                choice = Choice::Wait(batch.id);
+                next_review = time + batch.duration;
+            }
+        }
+        let continuation_value = value;
+        let rank = model.intervention_rank(state)?;
+        for action in model.interventions(time, state)? {
+            let mut candidate = 0.0;
+            let mut mass = 0.0;
+            let mut supported = true;
+            for (probability, destination, reward) in action.outcomes {
+                if !probability.is_finite()
+                    || probability <= 0.0
+                    || !reward.is_finite()
+                    || model.intervention_rank(&destination)? >= rank
+                {
+                    return Err("invalid online intervention law/rank".into());
+                }
+                for (node, _) in self.domain.weights(&destination)? {
+                    if model.intervention_rank(&self.domain.point(node)?)? >= rank {
+                        return Err("interpolated intervention creates resource cycle".into());
+                    }
+                }
+                mass += probability;
+                match self.value(time, &destination, &version) {
+                    Ok(next) => candidate += probability * (reward + next),
+                    Err(error) if error.contains("value support") => supported = false,
+                    Err(error) => return Err(error),
+                }
+            }
+            if (mass - 1.0).abs() > 1e-12 {
+                return Err("online intervention probability defect".into());
+            }
+            if !supported {
+                continue;
+            }
+            finite(candidate)?;
+            if candidate >= value {
+                value = candidate;
+                choice = Choice::Intervene(action.id);
+                next_review = time + dt;
+            }
+        }
+        finite(value)?;
+        let continuation_value = if continuation_value.is_finite() {
+            continuation_value
+        } else {
+            value
+        };
+        Ok(Decision {
+            time,
+            state: state.clone(),
+            choice,
+            value,
+            continuation_value,
+            next_review,
+        })
+    }
+}
+
+fn self_support(domain: &Domain, state: &State, supported: &[bool]) -> Result<bool> {
+    if supported.len() != domain.size()? {
+        return Err("viability mask dimension mismatch".into());
+    }
+    Ok(domain.weights(state)?.iter().all(|(i, _)| supported[*i]))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Refinement {
+    pub maximum_rounds: usize,
+    pub maximum_cells_per_axis: usize,
+    pub value_tolerance: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveValue {
+    pub value: ValueFunction,
+    pub rounds: usize,
+    /// Nested-grid empirical change in money units, not a global error proof.
+    pub last_grid_change: Option<f64>,
+    pub stabilized: bool,
+}
+/// Nested monotone meshes retain the same generator, terminal, observation and
+/// intervention law. Refinement never changes model parameters to improve a
+/// numerical residual. Capacity limits remain explicit in the returned status.
+pub fn solve_adaptive(
+    model: &impl InformationModel,
+    initial: &Domain,
+    options: &Options,
+    refinement: &Refinement,
+) -> Result<AdaptiveValue> {
+    if refinement.maximum_rounds == 0
+        || refinement.maximum_cells_per_axis < 2
+        || !refinement.value_tolerance.is_finite()
+        || refinement.value_tolerance <= 0.0
+    {
+        return Err("invalid continuous-state refinement contract".into());
+    }
+    let mut value = solve(model, initial, options)?;
+    let mut change = None;
+    for round in 1..=refinement.maximum_rounds {
+        let mut domain = value.domain.clone();
+        let mut capacity = false;
+        for axis in &mut domain.axes {
+            let size = axis
+                .len()
+                .checked_mul(2)
+                .and_then(|n| n.checked_sub(1))
+                .ok_or("refined mesh overflow")?;
+            if size > refinement.maximum_cells_per_axis {
+                capacity = true;
+                break;
+            }
+            let mut refined = Vec::with_capacity(size);
+            for cell in axis.windows(2) {
+                refined.push(cell[0]);
+                let midpoint = cell[0] + (cell[1] - cell[0]) / 2.0;
+                if midpoint == cell[0] || midpoint == cell[1] {
+                    return Err("continuous mesh refinement underflow".into());
+                }
+                refined.push(midpoint);
+            }
+            refined.push(*axis.last().ok_or("empty mesh axis")?);
+            *axis = refined;
+        }
+        if capacity || domain.size().is_err() {
+            return Ok(AdaptiveValue {
+                value,
+                rounds: round - 1,
+                last_grid_change: change,
+                stabilized: false,
+            });
+        }
+        let fine = solve(model, &domain, options)?;
+        let coarse_start = value.slices.last().ok_or("empty coarse solution")?;
+        let fine_start = fine.slices.last().ok_or("empty fine solution")?;
+        let mut maximum: f64 = 0.0;
+        let mut compared = 0;
+        let mut support_changed = false;
+        for i in 0..value.domain.size()? {
+            let state = value.domain.point(i)?;
+            let fine_supported = self_support(&fine.domain, &state, &fine_start.supported)?;
+            if fine_supported != coarse_start.supported[i] {
+                support_changed = true;
+                continue;
+            }
+            if !fine_supported {
+                continue;
+            }
+            maximum = maximum.max(
+                (fine.domain.interpolate(&state, &fine_start.value)? - coarse_start.value[i]).abs(),
+            );
+            compared += 1;
+        }
+        value = fine;
+        change = if compared > 0 && !support_changed {
+            Some(maximum)
+        } else {
+            None
+        };
+        if change.is_some_and(|v| v <= refinement.value_tolerance) {
+            return Ok(AdaptiveValue {
+                value,
+                rounds: round,
+                last_grid_change: change,
+                stabilized: true,
+            });
+        }
+    }
+    Ok(AdaptiveValue {
+        value,
+        rounds: refinement.maximum_rounds,
+        last_grid_change: change,
+        stabilized: false,
+    })
+}
+
+fn unsupported_operator(error: &str) -> bool {
+    matches!(
+        error,
+        "outward drift at unresolved truncation boundary"
+            | "outward generator at unresolved truncation boundary"
+            | "continuous state outside value support"
+            | "interpolation outside posterior simplex"
+    )
+}

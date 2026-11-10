@@ -1,0 +1,538 @@
+//! Fixed-continuation one-step improvement, paired Monte Carlo and sensitivity.
+//! All candidates share a session endpoint and the same declared continuation.
+use super::{
+    Budget,
+    numeric::Random,
+    outcome::{Action, Predictor, State},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
+use trading_types::Result;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Policy {
+    pub version: String,
+    /// An explicit EXPERIMENT protocol, not a learned optimal lifetime.
+    pub cancel_at_order_age: f64,
+    pub cancel_after_partial: bool,
+    pub session_end: f64,
+    pub resolution_end: f64,
+}
+impl Policy {
+    pub fn validate(&self, start: f64) -> Result<()> {
+        if self.version.is_empty()
+            || [
+                self.cancel_at_order_age,
+                self.session_end,
+                self.resolution_end,
+            ]
+            .iter()
+            .any(|v| !v.is_finite())
+            || self.cancel_at_order_age <= 0.0
+            || self.session_end <= start
+            || self.resolution_end <= self.session_end
+        {
+            return Err("invalid fixed continuation protocol".into());
+        }
+        Ok(())
+    }
+    pub fn action(&self, s: &State) -> Action {
+        if s.pending_commands > 0 {
+            return Action::Keep;
+        }
+        if s.status.terminal() {
+            if s.inventory != 0 {
+                Action::Exit
+            } else {
+                Action::Wait
+            }
+        } else if s.time >= self.session_end
+            || s.order_age >= self.cancel_at_order_age
+            || (self.cancel_after_partial && s.status == super::outcome::Status::Partial)
+        {
+            if matches!(
+                s.status,
+                super::outcome::Status::Live
+                    | super::outcome::Status::Partial
+                    | super::outcome::Status::Unknown
+            ) {
+                Action::Cancel
+            } else {
+                Action::Keep
+            }
+        } else {
+            Action::Keep
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Path {
+    pub objective: f64,
+    pub maximum_loss: f64,
+    pub filled_lots: i64,
+    pub first_fill: Option<f64>,
+    pub last_fill: Option<f64>,
+    pub terminal: State,
+    pub events: usize,
+}
+#[allow(clippy::too_many_arguments)]
+pub fn rollout(
+    p: &dyn Predictor,
+    initial: &State,
+    first: &Action,
+    policy: &Policy,
+    seed: u64,
+    cost: f64,
+    protected: f64,
+    budget: &Budget,
+) -> Result<Path> {
+    budget.validate()?;
+    initial.check_action(first)?;
+    policy.validate(initial.time)?;
+    if p.policy_version() != policy.version
+        || !cost.is_finite()
+        || cost < 0.0
+        || !protected.is_finite()
+    {
+        return Err("continuation version/cost contract".into());
+    }
+    let mut rng = Random::new(seed);
+    let mut s = initial.clone();
+    let mut action = first.clone();
+    let mut maximum_loss = (protected - s.cash - s.close_value).max(0.0);
+    let mut fills = 0_i64;
+    let mut first_fill = None;
+    let mut last_fill = None;
+    for events in 0..budget.events {
+        if s.resolved() && matches!(action, Action::Wait | Action::Keep) {
+            // Flat waiting still occupies the complete evaluation window.
+            if s.time < policy.session_end {
+                s.cash -= cost * (policy.session_end - s.time);
+                s.time = policy.session_end;
+            }
+            maximum_loss = maximum_loss.max((protected - s.cash).max(0.0));
+            return Ok(Path {
+                objective: s.cash - initial.wealth(p.unit()),
+                maximum_loss,
+                filled_lots: fills,
+                first_fill,
+                last_fill,
+                terminal: s,
+                events,
+            });
+        }
+        let event = p.sample(&s, &action, 0.0, &mut rng)?;
+        let mut deadline = policy.resolution_end;
+        if s.time < policy.session_end {
+            deadline = deadline.min(policy.session_end);
+        }
+        if action == Action::Keep
+            && s.order_age < policy.cancel_at_order_age
+            && !s.status.terminal()
+        {
+            deadline = deadline.min(s.time + policy.cancel_at_order_age - s.order_age);
+        }
+        if s.time + event.elapsed > deadline {
+            // Survival to a management boundary; the new action has its own
+            // conditional kernel. Do not fabricate a cancel/fill at this time.
+            let dt = deadline - s.time;
+            s.cash -= cost * dt;
+            s.time = deadline;
+            s.order_age += dt;
+            if deadline >= policy.resolution_end {
+                return Err("decision_unidentified: unresolved tail beyond outcome support".into());
+            }
+            maximum_loss = maximum_loss.max((protected - s.cash - s.close_value).max(0.0));
+            let next = policy.action(&s);
+            if next == action {
+                // The previously sampled event already has the correct law
+                // conditional on survival to this boundary. Retain that draw;
+                // resetting a non-exponential waiting clock biases the tail.
+                let remaining = event.elapsed - dt;
+                if s.time + remaining > policy.resolution_end {
+                    return Err(
+                        "decision_unidentified: unresolved tail beyond outcome support".into(),
+                    );
+                }
+                let mut after = event.mark.apply(&s, &action, remaining, p.unit())?;
+                after.cash -= cost * remaining;
+                if event.mark.fill_lots > 0 {
+                    fills = fills
+                        .checked_add(event.mark.fill_lots)
+                        .ok_or("fill overflow")?;
+                    first_fill.get_or_insert(after.time);
+                    last_fill = Some(after.time);
+                }
+                s = after;
+            } else {
+                action = next;
+                continue;
+            }
+        } else {
+            let mut after = event.mark.apply(&s, &action, event.elapsed, p.unit())?;
+            after.cash -= cost * event.elapsed;
+            if event.mark.fill_lots > 0 {
+                fills = fills
+                    .checked_add(event.mark.fill_lots)
+                    .ok_or("fill overflow")?;
+                first_fill.get_or_insert(after.time);
+                last_fill = Some(after.time);
+            }
+            s = after;
+        }
+        s.validate()?;
+        maximum_loss = maximum_loss.max((protected - s.cash - s.close_value).max(0.0));
+        action = policy.action(&s);
+    }
+    Err("outcome rollout event capacity exhausted with unresolved exposure".into())
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Estimate {
+    pub mean: f64,
+    pub standard_error: f64,
+    pub samples: usize,
+}
+pub fn estimate(xs: &[f64]) -> Result<Estimate> {
+    if xs.len() < 2 || xs.iter().any(|x| !x.is_finite()) {
+        return Err("at least two finite independent replicate values required".into());
+    }
+    let n = xs.len() as f64;
+    let mean = xs.iter().sum::<f64>() / n;
+    let variance = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    if !mean.is_finite() || !variance.is_finite() {
+        return Err("estimate overflow".into());
+    }
+    Ok(Estimate {
+        mean,
+        standard_error: (variance / n).sqrt(),
+        samples: xs.len(),
+    })
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Evaluation {
+    pub value: Estimate,
+    pub paired_improvement: Estimate,
+    pub expected_shortfall: f64,
+    pub fill_distribution: BTreeMap<i64, f64>,
+    pub first_fill_probability: f64,
+    pub marginal_fill_probabilities: Vec<f64>,
+    pub paths: Vec<Path>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub seeds: Vec<u64>,
+    pub tail_alpha: f64,
+    pub protected_wealth: f64,
+    pub operating_cost_per_second: f64,
+}
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        if self.seeds.len() < 2
+            || self.seeds.iter().collect::<BTreeSet<_>>().len() != self.seeds.len()
+            || !self.tail_alpha.is_finite()
+            || !(0.0..1.0).contains(&self.tail_alpha)
+            || !self.protected_wealth.is_finite()
+            || !self.operating_cost_per_second.is_finite()
+            || self.operating_cost_per_second < 0.0
+        {
+            return Err("invalid outcome Monte Carlo contract".into());
+        }
+        Ok(())
+    }
+}
+pub fn evaluate(
+    p: &dyn Predictor,
+    s: &State,
+    a: &Action,
+    baseline: &Action,
+    policy: &Policy,
+    cfg: &Settings,
+    budget: &Budget,
+) -> Result<Evaluation> {
+    cfg.validate()?;
+    if cfg.seeds.len() > budget.states {
+        return Err("outcome sample capacity exhausted".into());
+    }
+    p.validate()?;
+    if s.time <= p.available_after() {
+        return Err("model was not available at decision time".into());
+    }
+    let mut paths = Vec::new();
+    let mut differences = Vec::new();
+    let mut law = BTreeMap::new();
+    for seed in &cfg.seeds {
+        let candidate = rollout(
+            p,
+            s,
+            a,
+            policy,
+            *seed,
+            cfg.operating_cost_per_second,
+            cfg.protected_wealth,
+            budget,
+        )?;
+        let reference = rollout(
+            p,
+            s,
+            baseline,
+            policy,
+            *seed,
+            cfg.operating_cost_per_second,
+            cfg.protected_wealth,
+            budget,
+        )?;
+        differences.push(candidate.objective - reference.objective);
+        *law.entry(candidate.filled_lots).or_insert(0.0) += 1.0 / cfg.seeds.len() as f64;
+        paths.push(candidate);
+    }
+    let maximum = paths.iter().map(|p| p.filled_lots).max().unwrap_or(0);
+    if maximum as u128 > budget.states as u128 {
+        return Err("marginal fill output exceeds state capacity".into());
+    }
+    let marginal_fill_probabilities = (1..=maximum)
+        .map(|k| paths.iter().filter(|p| p.filled_lots >= k).count() as f64 / paths.len() as f64)
+        .collect();
+    Ok(Evaluation {
+        value: estimate(&paths.iter().map(|p| p.objective).collect::<Vec<_>>())?,
+        paired_improvement: estimate(&differences)?,
+        expected_shortfall: crate::risk::expected_shortfall(
+            &paths
+                .iter()
+                .map(|p| (p.maximum_loss, 1.0))
+                .collect::<Vec<_>>(),
+            cfg.tail_alpha,
+        )?,
+        first_fill_probability: 1.0 - law.get(&0).copied().unwrap_or(0.0),
+        fill_distribution: law,
+        marginal_fill_probabilities,
+        paths,
+    })
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub dependencies: super::mpc::Dependencies,
+    pub expires_at: f64,
+    pub policy: Policy,
+    pub initial: State,
+    pub baseline: Action,
+    pub candidates: Vec<Action>,
+    pub search: Settings,
+    pub holdout: Settings,
+    pub maximum_evaluations: usize,
+    pub deadline_millis: u64,
+    pub standard_error_multiple: f64,
+    pub minimum_improvement: f64,
+    pub remaining_tail_budget: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comparison {
+    pub action: Action,
+    pub by_model: Vec<Evaluation>,
+    pub robust_lower_improvement: f64,
+    pub rankings_disagree: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Proposal {
+    pub issued_at: f64,
+    pub dependencies: super::mpc::Dependencies,
+    pub expires_at: f64,
+    pub model_hashes: Vec<String>,
+    pub search_comparisons: Vec<SearchComparison>,
+    pub statistical_error_bound: Option<f64>,
+    pub structural_error_bound: Option<f64>,
+    pub unseen_tail_error_bound: Option<f64>,
+    pub model_versions: Vec<String>,
+    pub policy_version: String,
+    pub action: Action,
+    pub comparisons: Vec<Comparison>,
+    pub retained_baseline: bool,
+    pub decision_unidentified: bool,
+    pub excluded: Vec<(Action, String)>,
+    pub search_complete: bool,
+    pub search_gap: Option<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchComparison {
+    pub action: Action,
+    pub robust_lower_improvement: f64,
+    pub rankings_disagree: bool,
+    pub values: Vec<Estimate>,
+    pub paired_differences: Vec<Estimate>,
+    pub expected_shortfalls: Vec<f64>,
+    pub fill_distributions: Vec<BTreeMap<i64, f64>>,
+}
+impl Proposal {
+    pub fn check_versions(
+        &self,
+        current: &super::mpc::Dependencies,
+        model_hashes: &[String],
+        policy: &str,
+        now: f64,
+    ) -> Result<()> {
+        if !now.is_finite()
+            || now < self.issued_at
+            || now > self.expires_at
+            || current != &self.dependencies
+            || model_hashes != self.model_hashes
+            || policy != self.policy_version
+        {
+            return Err("expired/stale outcome proposal".into());
+        }
+        Ok(())
+    }
+}
+fn compare(
+    models: &[&dyn Predictor],
+    request: &Request,
+    a: &Action,
+    cfg: &Settings,
+    budget: &Budget,
+) -> Result<Comparison> {
+    let mut by_model = Vec::new();
+    let mut lower = f64::INFINITY;
+    let mut positive = false;
+    let mut negative = false;
+    for m in models {
+        let e = evaluate(
+            *m,
+            &request.initial,
+            a,
+            &request.baseline,
+            &request.policy,
+            cfg,
+            budget,
+        )?;
+        if e.expected_shortfall > request.remaining_tail_budget {
+            return Err("candidate exceeds modeled tail budget".into());
+        }
+        let d = &e.paired_improvement;
+        positive |= d.mean > 0.0;
+        negative |= d.mean < 0.0;
+        lower = lower.min(d.mean - request.standard_error_multiple * d.standard_error);
+        by_model.push(e);
+    }
+    Ok(Comparison {
+        action: a.clone(),
+        by_model,
+        robust_lower_improvement: lower,
+        rankings_disagree: positive && negative,
+    })
+}
+pub fn solve(models: &[&dyn Predictor], r: &Request, budget: &Budget) -> Result<Proposal> {
+    budget.validate()?;
+    r.search.validate()?;
+    r.holdout.validate()?;
+    if !r.expires_at.is_finite()
+        || r.expires_at <= r.initial.time
+        || models
+            .iter()
+            .any(|m| m.rules_version().is_some_and(|v| v != r.dependencies.rules))
+        || models.is_empty()
+        || r.candidates.is_empty()
+        || r.candidates.len() > budget.states
+        || r.maximum_evaluations == 0
+        || r.deadline_millis == 0
+        || [
+            r.standard_error_multiple,
+            r.minimum_improvement,
+            r.remaining_tail_budget,
+        ]
+        .iter()
+        .any(|x| !x.is_finite() || *x < 0.0)
+        || r.search.seeds.iter().any(|s| r.holdout.seeds.contains(s))
+        || models
+            .iter()
+            .any(|m| m.policy_version() != r.policy.version || m.unit() != models[0].unit())
+    {
+        return Err("invalid one-step comparison contract".into());
+    }
+    // A model-risk failure of baseline goes to the independent safety owner.
+    let baseline_comparison = compare(models, r, &r.baseline, &r.holdout, budget)?;
+    let start = Instant::now();
+    let mut best = r.baseline.clone();
+    let mut best_value = 0.0;
+    let mut excluded = Vec::new();
+    let mut search_comparisons = Vec::new();
+    let mut completed = true;
+    let mut unidentified = false;
+    for (i, a) in r.candidates.iter().enumerate() {
+        if i >= r.maximum_evaluations
+            || start.elapsed().as_millis() >= u128::from(r.deadline_millis)
+        {
+            completed = false;
+            break;
+        }
+        match compare(models, r, a, &r.search, budget) {
+            Ok(c) => {
+                search_comparisons.push(SearchComparison {
+                    action: c.action.clone(),
+                    robust_lower_improvement: c.robust_lower_improvement,
+                    rankings_disagree: c.rankings_disagree,
+                    values: c.by_model.iter().map(|e| e.value.clone()).collect(),
+                    paired_differences: c
+                        .by_model
+                        .iter()
+                        .map(|e| e.paired_improvement.clone())
+                        .collect(),
+                    expected_shortfalls: c.by_model.iter().map(|e| e.expected_shortfall).collect(),
+                    fill_distributions: c
+                        .by_model
+                        .iter()
+                        .map(|e| e.fill_distribution.clone())
+                        .collect(),
+                });
+                unidentified |= c.rankings_disagree;
+                if c.robust_lower_improvement > best_value {
+                    best_value = c.robust_lower_improvement;
+                    best = a.clone();
+                }
+            }
+            Err(e) => {
+                unidentified = true;
+                excluded.push((a.clone(), e));
+            }
+        }
+    }
+    let selected = match compare(models, r, &best, &r.holdout, budget) {
+        Ok(c) => c,
+        Err(e) => {
+            excluded.push((best.clone(), e));
+            unidentified = true;
+            best = r.baseline.clone();
+            baseline_comparison.clone()
+        }
+    };
+    unidentified |= selected.rankings_disagree;
+    let retained =
+        selected.robust_lower_improvement <= r.minimum_improvement || selected.rankings_disagree;
+    let mut comparisons = vec![selected];
+    if retained && best != r.baseline {
+        comparisons.push(baseline_comparison);
+    }
+    let search_gap = if completed && excluded.is_empty() {
+        Some(0.0)
+    } else {
+        None
+    };
+    Ok(Proposal {
+        issued_at: r.initial.time,
+        dependencies: r.dependencies.clone(),
+        expires_at: r.expires_at,
+        model_hashes: models.iter().map(|m| m.fingerprint()).collect(),
+        search_comparisons,
+        statistical_error_bound: None,
+        structural_error_bound: None,
+        unseen_tail_error_bound: None,
+        model_versions: models.iter().map(|m| m.version().to_owned()).collect(),
+        policy_version: r.policy.version.clone(),
+        action: if retained { r.baseline.clone() } else { best },
+        comparisons,
+        retained_baseline: retained,
+        decision_unidentified: unidentified,
+        excluded,
+        search_complete: completed,
+        search_gap,
+    })
+}

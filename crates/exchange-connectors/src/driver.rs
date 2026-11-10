@@ -1,0 +1,654 @@
+//! Single-owner scheduler driver. No alternative strategy or quote calculation.
+use crate::{
+    Result,
+    auth::Credentials,
+    execution::{Binding, DispatchOptions},
+    rest::Client,
+    session::Session,
+};
+use mm_core::{
+    engine::Engine,
+    fencing::{Authority, ClockSample},
+    handoff::MonotonicClock,
+    request_budget::TimeRange,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub bootstrap: crate::bootstrap::Policy,
+    pub recovery: crate::auto_recovery::Policy,
+    #[serde(default)]
+    pub emergency_only: bool,
+    pub authority: PathBuf,
+    pub owner: String,
+    pub clock_epoch: String,
+    pub lease_ms: u64,
+    pub maximum_admission_ms: u64,
+    pub server_uncertainty_ms: u64,
+}
+pub struct Clock {
+    pub origin: Instant,
+    pub base_ns: u64,
+    pub epoch: String,
+}
+impl MonotonicClock for Clock {
+    fn now_ns(&mut self) -> Result<u64> {
+        self.base_ns
+            .checked_add(
+                u64::try_from(self.origin.elapsed().as_nanos()).map_err(|_| "clock overflow")?,
+            )
+            .ok_or("clock overflow".into())
+    }
+    fn fencing_sample(&mut self) -> Result<ClockSample> {
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // CLOCK_MONOTONIC shares an origin across local processes and is not
+        // advanced or rolled back by NTP/wall-clock corrections.
+        let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) };
+        if result != 0 {
+            return Err("shared monotonic clock unavailable".into());
+        }
+        // Successful clock_gettime initialized the complete timespec.
+        let ts = unsafe { ts.assume_init() };
+        let n = u64::try_from(ts.tv_sec)
+            .ok()
+            .and_then(|s| s.checked_mul(1_000_000_000))
+            .and_then(|n| {
+                u64::try_from(ts.tv_nsec)
+                    .ok()
+                    .and_then(|ns| n.checked_add(ns))
+            })
+            .ok_or("shared clock overflow")?;
+        Ok(ClockSample {
+            epoch: self.epoch.clone(),
+            lower_ns: n,
+            upper_ns: n,
+        })
+    }
+}
+pub struct Driver {
+    bootstrap_proof: Option<crate::bootstrap::Proof>,
+    bootstrapped: bool,
+    recovery: Option<crate::auto_recovery::Recovery>,
+    last_recovery_ns: u64,
+    config: Config,
+    authority: Authority,
+    term: u64,
+    credentials: Credentials,
+    client: Client,
+    clock: Clock,
+    last_renew: Instant,
+    maximum_bytes: usize,
+}
+impl Driver {
+    pub fn new(
+        config: Config,
+        binding: &Binding,
+        origin: Instant,
+        base_ns: u64,
+        timeout_ms: u64,
+        maximum_bytes: usize,
+    ) -> Result<Self> {
+        Self::with_claim(
+            config,
+            binding,
+            origin,
+            base_ns,
+            timeout_ms,
+            maximum_bytes,
+            None,
+        )
+    }
+    pub(crate) fn with_claim(
+        config: Config,
+        binding: &Binding,
+        origin: Instant,
+        base_ns: u64,
+        timeout_ms: u64,
+        maximum_bytes: usize,
+        claimed: Option<u64>,
+    ) -> Result<Self> {
+        if config.owner.is_empty()
+            || config.clock_epoch.is_empty()
+            || config.maximum_admission_ms < timeout_ms
+            || config.lease_ms
+                <= config
+                    .maximum_admission_ms
+                    .checked_mul(3)
+                    .ok_or("lease bound overflow")?
+        {
+            return Err("invalid driver lease/write bounds".into());
+        }
+        let credentials = Credentials::from_env(binding.venue)?;
+        let client = Client::new(
+            binding.venue,
+            binding.environment,
+            std::time::Duration::from_millis(timeout_ms),
+            maximum_bytes,
+        )?;
+        let mut clock = Clock {
+            origin,
+            base_ns,
+            epoch: config.clock_epoch.clone(),
+        };
+        let authority = if config.authority.exists() {
+            Authority::open(&config.authority, maximum_bytes)?
+        } else {
+            Authority::create(&config.authority, config.clock_epoch.clone(), maximum_bytes)?
+        };
+        let term = if let Some(term) = claimed {
+            let _guard = authority.guard(
+                &config.owner,
+                term,
+                &clock.fencing_sample()?,
+                config
+                    .maximum_admission_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("guard overflow")?,
+            )?;
+            term
+        } else {
+            authority
+                .acquire(
+                    &config.owner,
+                    &clock.fencing_sample()?,
+                    config
+                        .lease_ms
+                        .checked_mul(1_000_000)
+                        .ok_or("lease overflow")?,
+                )?
+                .term
+        };
+        config.recovery.validate()?;
+        Ok(Self {
+            bootstrap_proof: None,
+            bootstrapped: false,
+            recovery: None,
+            last_recovery_ns: 0,
+            config,
+            authority,
+            term,
+            credentials,
+            client,
+            clock,
+            last_renew: Instant::now(),
+            maximum_bytes,
+        })
+    }
+    pub fn admit_stream(
+        &mut self,
+        engine: &mut Engine,
+        kind: mm_core::service::Kind,
+    ) -> Result<crate::broker::Ticket> {
+        if !self.bootstrapped {
+            return Err("request budget bootstrap not complete".into());
+        }
+        let io = RecoveryTransport {
+            client: &self.client,
+            credentials: &self.credentials,
+            authority: &self.authority,
+            config: &self.config,
+            term: self.term,
+            clock: &mut self.clock,
+            maximum_bytes: self.maximum_bytes,
+            exclusive_since_ms: self
+                .bootstrap_proof
+                .as_ref()
+                .map_or(u64::MAX, |p| p.exclusive_since_ms),
+            proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
+        };
+        let options = io.options()?;
+        let time = options.accounting_time;
+        let proof = self
+            .bootstrap_proof
+            .as_ref()
+            .ok_or("bootstrap proof absent")?;
+        engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
+            time,
+            exclusive_since_ms: proof.exclusive_since_ms,
+            proof_hash: mm_core::joint::controller::fingerprint(proof)?,
+        })?;
+        let now = self.clock.now_ns()?;
+        let sample = self.clock.fencing_sample()?;
+        let _guard = self.authority.guard(
+            &self.config.owner,
+            self.term,
+            &sample,
+            self.config
+                .maximum_admission_ms
+                .checked_mul(1_000_000)
+                .ok_or("write bound overflow")?,
+        )?;
+        let id = engine
+            .state()
+            .last_service_id
+            .checked_add(1)
+            .ok_or("service id overflow")?;
+        engine.apply(mm_core::engine::Event::ServiceAttempt(
+            mm_core::service::Attempt {
+                id,
+                kind,
+                request_hash: crate::hash(format!("stream:{kind:?}:{id}").as_bytes()),
+                now_ns: now,
+                accounting_time: time,
+            },
+        ))?;
+        let remaining = now
+            .checked_sub(self.clock.base_ns)
+            .ok_or("clock regression")?;
+        let expires = self
+            .clock
+            .origin
+            .checked_add(std::time::Duration::from_nanos(remaining))
+            .and_then(|t| {
+                t.checked_add(std::time::Duration::from_millis(
+                    self.config.maximum_admission_ms,
+                ))
+            })
+            .ok_or("ticket expiry overflow")?;
+        Ok(crate::broker::Ticket { id, expires })
+    }
+    pub fn finish_stream(
+        &mut self,
+        engine: &mut Engine,
+        id: u64,
+        evidence: Option<String>,
+        status: Option<u16>,
+        retry: Option<u64>,
+    ) -> Result<()> {
+        if !engine.state().services.contains_key(&id) {
+            return Ok(());
+        } // retired old generation
+        engine.apply(mm_core::engine::Event::ServiceResult {
+            id,
+            evidence_hash: evidence,
+        })?;
+        if matches!(status, Some(418 | 429)) {
+            let now = u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| "invalid UTC")?
+                    .as_millis(),
+            )
+            .map_err(|_| "UTC overflow")?;
+            let until = retry
+                .and_then(|r| r.checked_mul(1000))
+                .and_then(|d| now.checked_add(d))
+                .unwrap_or(u64::MAX);
+            engine.apply(mm_core::engine::Event::RequestCooldown {
+                until_server_ms: until,
+            })?;
+        }
+        Ok(())
+    }
+    pub fn bootstrapped(&self) -> bool {
+        self.bootstrapped
+    }
+    pub fn tick(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+    ) -> Result<crate::session::Step> {
+        if self.last_renew.elapsed().as_millis() >= u128::from(self.config.lease_ms / 3) {
+            self.authority.renew(
+                &self.config.owner,
+                self.term,
+                &self.clock.fencing_sample()?,
+                self.config
+                    .lease_ms
+                    .checked_mul(1000000)
+                    .ok_or("lease overflow")?,
+            )?;
+            self.last_renew = Instant::now();
+        }
+        let timestamp = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "invalid server clock")?
+                .as_millis(),
+        )
+        .map_err(|_| "server time overflow")?;
+        let lower = timestamp
+            .checked_sub(self.config.server_uncertainty_ms)
+            .ok_or("server interval underflow")?;
+        let upper = timestamp
+            .checked_add(self.config.server_uncertainty_ms)
+            .and_then(|t| t.checked_add(self.config.maximum_admission_ms))
+            .ok_or("server interval overflow")?;
+        let time = TimeRange {
+            lower_ms: lower,
+            upper_ms: upper,
+        };
+        if self.bootstrap_proof.is_none() {
+            let proof = crate::bootstrap::prepare(engine, &self.config.bootstrap, time)?;
+            crate::bootstrap::commit(engine, &proof)?;
+            self.bootstrap_proof = Some(proof);
+        }
+        if !crate::bootstrap::ready(
+            self.bootstrap_proof.as_ref().ok_or("bootstrap missing")?,
+            time,
+        ) {
+            return Ok(crate::session::Step::NeedsEvidence(
+                mm_core::engine::Work::WaitUntil {
+                    at_ns: self
+                        .clock
+                        .now_ns()?
+                        .checked_add(100_000_000)
+                        .ok_or("clock overflow")?,
+                },
+            ));
+        }
+        self.bootstrapped = true;
+        let proof = self
+            .bootstrap_proof
+            .as_ref()
+            .ok_or("bootstrap proof absent")?;
+        engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
+            time,
+            exclusive_since_ms: proof.exclusive_since_ms,
+            proof_hash: mm_core::joint::controller::fingerprint(proof)?,
+        })?;
+        if time.lower_ms < engine.state().requests.budget.blocked_until_ms {
+            return Ok(crate::session::Step::NeedsEvidence(
+                mm_core::engine::Work::WaitUntil {
+                    at_ns: self
+                        .clock
+                        .now_ns()?
+                        .checked_add(100_000_000)
+                        .ok_or("clock overflow")?,
+                },
+            ));
+        }
+        engine.apply(mm_core::engine::Event::RetireRequests { time })?;
+        let now = self.clock.now_ns()?;
+        let expired: Vec<_> = engine
+            .state()
+            .commands
+            .iter()
+            .filter(|(_, i)| {
+                i.status == mm_core::engine::CommandStatus::Attempted && now >= i.expires_ns
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            engine.apply(mm_core::engine::Event::Timeout { command_id: id })?;
+        }
+        let private_ready = engine
+            .state()
+            .source_sequences
+            .contains_key("private/transport");
+        if private_ready && engine.state().book.invalid.is_none() {
+            let interval = self
+                .config
+                .recovery
+                .refresh_ms
+                .checked_mul(1_000_000)
+                .ok_or("recovery interval overflow")?;
+            let needs_recovery = engine.state().health.is_none()
+                || !engine.state().halted.is_empty()
+                || now.saturating_sub(self.last_recovery_ns) >= interval;
+            if needs_recovery && self.recovery.is_none() {
+                self.recovery = Some(crate::auto_recovery::Recovery::new(
+                    session.binding.clone(),
+                    self.config.recovery.clone(),
+                    now,
+                    timestamp,
+                )?);
+            }
+            if let Some(mut recovery) = self.recovery.take() {
+                let strategy = if self.config.emergency_only {
+                    Some(
+                        now.checked_add(
+                            self.config
+                                .recovery
+                                .health_ttl_ms
+                                .checked_mul(1_000_000)
+                                .ok_or("strategy TTL overflow")?,
+                        )
+                        .ok_or("strategy TTL overflow")?,
+                    )
+                } else {
+                    engine.state().continuous.as_ref().map(|a| a.expires_ns)
+                };
+                let mut io = RecoveryTransport {
+                    client: &self.client,
+                    credentials: &self.credentials,
+                    authority: &self.authority,
+                    config: &self.config,
+                    term: self.term,
+                    clock: &mut self.clock,
+                    maximum_bytes: self.maximum_bytes,
+                    exclusive_since_ms: self
+                        .bootstrap_proof
+                        .as_ref()
+                        .ok_or("bootstrap proof absent")?
+                        .exclusive_since_ms,
+                    proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
+                };
+                let progress = match recovery.step(engine, session, &mut io, strategy) {
+                    Ok(progress) => progress,
+                    Err(reason)
+                        if matches!(
+                            reason.as_str(),
+                            "shared venue request capacity exceeded"
+                                | "shared venue token capacity exceeded"
+                                | "venue throttle/ban cooldown active"
+                                | "updated counter exceeds remaining capacity"
+                        ) =>
+                    {
+                        self.recovery = Some(recovery);
+                        return Ok(crate::session::Step::NeedsEvidence(
+                            mm_core::engine::Work::Reconcile,
+                        ));
+                    }
+                    Err(reason) => return Err(reason),
+                };
+                match progress {
+                    crate::auto_recovery::Progress::Pending => self.recovery = Some(recovery),
+                    crate::auto_recovery::Progress::Recovered => self.last_recovery_ns = now,
+                    crate::auto_recovery::Progress::AccountChanged => self.last_recovery_ns = 0,
+                }
+                return Ok(crate::session::Step::Progress);
+            }
+        }
+        if self.config.emergency_only {
+            let has_pending = engine.state().commands.values().any(|i| {
+                matches!(
+                    i.status,
+                    mm_core::engine::CommandStatus::Prepared
+                        | mm_core::engine::CommandStatus::Waiting
+                        | mm_core::engine::CommandStatus::Attempted
+                        | mm_core::engine::CommandStatus::Unknown
+                )
+            });
+            if !has_pending {
+                let id = engine
+                    .state()
+                    .commands
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or("command id overflow")?;
+                let plan = engine.emergency_plan(id)?;
+                if !plan.commands.is_empty() {
+                    engine.apply(mm_core::engine::Event::Prepare {
+                        plan,
+                        now_ns: now,
+                        expires_ns: now
+                            .checked_add(
+                                self.config
+                                    .maximum_admission_ms
+                                    .checked_mul(3_000_000)
+                                    .ok_or("emergency TTL overflow")?,
+                            )
+                            .ok_or("emergency deadline overflow")?,
+                    })?;
+                }
+            }
+            if engine.state().commands.values().any(|i| {
+                i.status == mm_core::engine::CommandStatus::Prepared
+                    && matches!(
+                        i.command.action,
+                        mm_core::joint::control::Action::Post { .. }
+                            | mm_core::joint::control::Action::Amend { .. }
+                    )
+            }) {
+                return Err("watchdog cannot submit risk-increasing commands".into());
+            }
+        }
+        session.step(
+            engine,
+            &self.client,
+            &self.credentials,
+            DispatchOptions {
+                accounting_time: TimeRange {
+                    lower_ms: lower,
+                    upper_ms: upper,
+                },
+                maximum_admission_ns: self
+                    .config
+                    .maximum_admission_ms
+                    .checked_mul(1000000)
+                    .ok_or("admission overflow")?,
+                maximum_response_bytes: self.maximum_bytes,
+                authority: &self.authority,
+                owner: &self.config.owner,
+                term: self.term,
+                timestamp_ms: timestamp,
+            },
+            &mut self.clock,
+        )
+    }
+}
+
+struct RecoveryTransport<'a> {
+    exclusive_since_ms: u64,
+    proof_hash: String,
+    client: &'a Client,
+    credentials: &'a Credentials,
+    authority: &'a Authority,
+    config: &'a Config,
+    term: u64,
+    clock: &'a mut Clock,
+    maximum_bytes: usize,
+}
+impl RecoveryTransport<'_> {
+    fn options(&self) -> Result<DispatchOptions<'_>> {
+        let timestamp = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "invalid UTC time")?
+                .as_millis(),
+        )
+        .map_err(|_| "UTC overflow")?;
+        Ok(DispatchOptions {
+            accounting_time: TimeRange {
+                lower_ms: timestamp
+                    .checked_sub(self.config.server_uncertainty_ms)
+                    .ok_or("time underflow")?,
+                upper_ms: timestamp
+                    .checked_add(self.config.server_uncertainty_ms)
+                    .and_then(|n| n.checked_add(self.config.maximum_admission_ms))
+                    .ok_or("time overflow")?,
+            },
+            maximum_admission_ns: self
+                .config
+                .maximum_admission_ms
+                .checked_mul(1_000_000)
+                .ok_or("admission overflow")?,
+            maximum_response_bytes: self.maximum_bytes,
+            authority: self.authority,
+            owner: &self.config.owner,
+            term: self.term,
+            timestamp_ms: timestamp,
+        })
+    }
+}
+impl crate::auto_recovery::Io for RecoveryTransport<'_> {
+    fn now_ns(&mut self) -> Result<u64> {
+        self.clock.now_ns()
+    }
+    fn query(
+        &mut self,
+        engine: &mut Engine,
+        binding: &Binding,
+        query: crate::rest::Query,
+        client_id: Option<&str>,
+    ) -> Result<crate::rest::Response> {
+        let id = engine
+            .state()
+            .last_service_id
+            .checked_add(1)
+            .ok_or("service id overflow")?;
+        let options = self.options()?;
+        engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
+            time: options.accounting_time,
+            exclusive_since_ms: self.exclusive_since_ms,
+            proof_hash: self.proof_hash.clone(),
+        })?;
+        // Options borrow only immutable fields; the clock is an independent field.
+        let options = DispatchOptions {
+            accounting_time: options.accounting_time,
+            maximum_admission_ns: options.maximum_admission_ns,
+            maximum_response_bytes: options.maximum_response_bytes,
+            authority: self.authority,
+            owner: &self.config.owner,
+            term: self.term,
+            timestamp_ms: options.timestamp_ms,
+        };
+        crate::service::query(
+            engine,
+            binding,
+            id,
+            query,
+            client_id,
+            self.client,
+            self.credentials,
+            options,
+            self.clock,
+        )
+    }
+    fn page(
+        &mut self,
+        engine: &mut Engine,
+        binding: &Binding,
+        pager: &mut crate::history::Pager,
+    ) -> Result<Vec<serde_json::Value>> {
+        let id = engine
+            .state()
+            .last_service_id
+            .checked_add(1)
+            .ok_or("service id overflow")?;
+        let options = self.options()?;
+        engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
+            time: options.accounting_time,
+            exclusive_since_ms: self.exclusive_since_ms,
+            proof_hash: self.proof_hash.clone(),
+        })?;
+        let options = DispatchOptions {
+            accounting_time: options.accounting_time,
+            maximum_admission_ns: options.maximum_admission_ns,
+            maximum_response_bytes: options.maximum_response_bytes,
+            authority: self.authority,
+            owner: &self.config.owner,
+            term: self.term,
+            timestamp_ms: options.timestamp_ms,
+        };
+        crate::service::history_page(
+            engine,
+            binding,
+            id,
+            pager,
+            self.client,
+            self.credentials,
+            options,
+            self.clock,
+        )
+    }
+}

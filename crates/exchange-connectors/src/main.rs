@@ -1,0 +1,378 @@
+use clap::{Parser, Subcommand};
+use exchange_connectors::{
+    Environment, Result, Venue,
+    auth::Credentials,
+    execution::Binding,
+    market::MarketAdapter,
+    rest::{Client, Query},
+};
+use serde::Serialize;
+use std::{
+    io::{BufRead, Write},
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+#[derive(Parser)]
+#[command(about = "Kraken Futures / Binance USD-M connections and deterministic replay")]
+struct Cli {
+    #[arg(long, value_enum)]
+    venue: Venue,
+    #[arg(long, value_enum, default_value = "demo")]
+    environment: Environment,
+    #[arg(long)]
+    symbol: String,
+    #[arg(long, default_value_t = 10000)]
+    timeout_ms: u64,
+    #[arg(long, default_value_t = 4194304)]
+    maximum_bytes: usize,
+    #[command(subcommand)]
+    command: Mode,
+}
+#[derive(Subcommand)]
+enum Mode {
+    /// Independently fence and recover a failed owner into separate emergency WALs.
+    Watchdog {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        emergency_wal: PathBuf,
+        #[arg(long)]
+        emergency_evidence: PathBuf,
+        #[arg(long, default_value_t = 1000000)]
+        maximum_source_records: usize,
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
+    /// Submit a bounded typed request to the owner-only service socket.
+    Control {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        input: Option<PathBuf>,
+    },
+    /// Run a bounded offline job using the shared model implementation.
+    Model {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Run the single-writer public/private evidence service until stop-file.
+    Serve {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
+    /// Public discovery or authenticated read. Secrets come only from environment variables.
+    Query {
+        #[arg(value_enum)]
+        query: Query,
+        #[arg(long)]
+        client_id: Option<String>,
+    },
+    /// Collect bounded public or private WebSocket evidence, with bounded reconnects.
+    Capture {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 60)]
+        seconds: u64,
+        #[arg(long, default_value_t = 3)]
+        reconnects: u32,
+        #[arg(long)]
+        private: bool,
+    },
+    /// Normalize archived public book evidence. Optional WAL receives canonical facts only.
+    Replay {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        binding: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        wal: Option<PathBuf>,
+        #[arg(long, default_value_t = 20000)]
+        maximum_levels: usize,
+    },
+}
+use exchange_connectors::stream::Record;
+fn now_ms() -> Result<u64> {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock before epoch")?
+            .as_millis(),
+    )
+    .map_err(|_| "system clock overflow".into())
+}
+fn write_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *out, value).map_err(|e| e.to_string())?;
+    out.write_all(b"\n").map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())
+}
+fn create(path: &PathBuf) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| e.to_string())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1)
+    }
+}
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    exchange_connectors::validate_symbol(&cli.symbol)?;
+    let client = Client::new(
+        cli.venue,
+        cli.environment,
+        Duration::from_millis(cli.timeout_ms),
+        cli.maximum_bytes,
+    )?;
+    match &cli.command {
+        Mode::Watchdog {
+            config,
+            emergency_wal,
+            emergency_evidence,
+            maximum_source_records,
+            seconds,
+        } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("watchdog CLI/config identity mismatch".into());
+            }
+            let result = exchange_connectors::watchdog::run(
+                config,
+                emergency_wal.clone(),
+                emergency_evidence.clone(),
+                *maximum_source_records,
+                seconds.map(Duration::from_secs),
+            )?;
+            write_json(&mut std::io::stdout().lock(), &result)
+        }
+        Mode::Control { socket, input } => {
+            use std::io::Read;
+            let request = if let Some(input) = input {
+                let mut bytes = Vec::new();
+                std::fs::File::open(input)
+                    .map_err(|e| e.to_string())?
+                    .take(cli.maximum_bytes as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                if bytes.len() > cli.maximum_bytes {
+                    return Err("control input exceeds byte bound".into());
+                }
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?
+            } else {
+                exchange_connectors::control::Request::Status
+            };
+            let reply = exchange_connectors::control::request(socket, &request, cli.maximum_bytes)?;
+            write_json(&mut std::io::stdout().lock(), &reply)
+        }
+        Mode::Model { input, output } => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(input)
+                .map_err(|e| e.to_string())?
+                .take(cli.maximum_bytes as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() > cli.maximum_bytes {
+                return Err("model input exceeds byte bound".into());
+            }
+            let job: mm_core::joint::job::Job =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let result = job.run()?;
+            if let Some(path) = output {
+                write_json(&mut create(path)?, &result)
+            } else {
+                write_json(&mut std::io::stdout().lock(), &result)
+            }
+        }
+        Mode::Serve {
+            config,
+            resume,
+            seconds,
+        } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("service CLI/config identity mismatch".into());
+            }
+            let report = exchange_connectors::daemon::run(
+                config,
+                *resume,
+                seconds.map(Duration::from_secs),
+            )?;
+            write_json(&mut std::io::stdout().lock(), &report)
+        }
+        Mode::Query { query, client_id } => {
+            let credentials = if matches!(query, Query::Instruments | Query::Book) {
+                None
+            } else {
+                Some(Credentials::from_env(cli.venue)?)
+            };
+            let r = client.query(
+                *query,
+                &cli.symbol,
+                credentials.as_ref(),
+                now_ms()?,
+                client_id.as_deref(),
+            )?;
+            let payload: serde_json::Value =
+                serde_json::from_slice(&r.body).map_err(|_| "non-JSON REST response")?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({"venue":cli.venue,"environment":cli.environment,"status":r.status,"payload":payload}),
+            )?;
+            if !(200..300).contains(&r.status)
+                || payload.get("error").is_some()
+                || payload["result"] == "error"
+            {
+                return Err("REST query rejected".into());
+            }
+            Ok(())
+        }
+        Mode::Capture {
+            output,
+            seconds,
+            reconnects,
+            private,
+        } => capture(&cli, &client, output, *seconds, *reconnects, *private),
+        Mode::Replay {
+            input,
+            binding,
+            output,
+            wal,
+            maximum_levels,
+        } => {
+            let b: Binding =
+                serde_json::from_slice(&std::fs::read(binding).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            b.validate()?;
+            if b.venue != cli.venue
+                || b.environment != cli.environment
+                || b.contract.identity.instrument != cli.symbol
+            {
+                return Err("replay identity mismatch".into());
+            }
+            let mut adapter = MarketAdapter::new(
+                b.venue,
+                b.contract.identity.clone(),
+                b.contract.units().clone(),
+                *maximum_levels,
+            )?;
+            let mut engine = wal
+                .as_ref()
+                .map(|p| mm_core::engine::Engine::resume(p, cli.maximum_bytes))
+                .transpose()?;
+            if let Some(e) = &engine {
+                b.check_state(e.state())?;
+                adapter.seed_sequence(
+                    e.state()
+                        .source_sequences
+                        .get("public_book")
+                        .map_or(0, |v| v.0),
+                    e.state().book.epoch,
+                );
+            }
+            let mut out = create(output)?;
+            let mut reader =
+                std::io::BufReader::new(std::fs::File::open(input).map_err(|e| e.to_string())?);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let n = std::io::Read::take(&mut reader, (cli.maximum_bytes as u64) + 1)
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                if n > cli.maximum_bytes {
+                    return Err("archive record exceeds bound".into());
+                }
+                let r: Record = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
+                if r.venue != b.venue || r.environment != b.environment || r.symbol != cli.symbol {
+                    return Err("foreign archive record".into());
+                }
+                if r.kind == "disconnect" {
+                    adapter.disconnect();
+                    if let Some(e) = &mut engine {
+                        e.apply(mm_core::engine::Event::BookInvalid {
+                            reason: "archive_disconnect".into(),
+                        })?;
+                    }
+                    continue;
+                }
+                if r.kind != "public" {
+                    continue;
+                }
+                let raw = if let Some(raw) = r.raw {
+                    if serde_json::from_str::<serde_json::Value>(&raw)
+                        .map_err(|_| "invalid archived raw frame")?
+                        != r.payload
+                    {
+                        return Err("archive payload/raw mismatch".into());
+                    }
+                    raw.into_bytes()
+                } else {
+                    serde_json::to_vec(&r.payload).map_err(|e| e.to_string())?
+                };
+                if let Some(frame) = adapter.decode(&raw, r.receive_ns)? {
+                    if let Some(e) = &mut engine {
+                        e.apply(mm_core::engine::Event::EvidenceFrame(Box::new(
+                            frame.clone(),
+                        )))?;
+                    }
+                    write_json(&mut out, &frame)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+fn capture(
+    cli: &Cli,
+    _client: &Client,
+    path: &PathBuf,
+    seconds: u64,
+    reconnects: u32,
+    private: bool,
+) -> Result<()> {
+    if seconds == 0 {
+        return Err("capture duration must be positive".into());
+    }
+    let mut out = create(path)?;
+    exchange_connectors::stream::run(
+        exchange_connectors::stream::Options {
+            broker: None,
+            gate: None,
+            venue: cli.venue,
+            environment: cli.environment,
+            symbol: cli.symbol.clone(),
+            timeout_ms: cli.timeout_ms,
+            maximum_bytes: cli.maximum_bytes,
+            duration: Some(Duration::from_secs(seconds)),
+            reconnects,
+            private,
+            origin: Instant::now(),
+            base_ns: 0,
+            restart: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        },
+        |record| write_json(&mut out, &record),
+    )
+}

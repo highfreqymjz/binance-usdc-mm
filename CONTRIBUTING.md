@@ -4,6 +4,8 @@
 
 唯一设计基准为 `docs/FINAL_SYSTEM_DESIGN.md`；真实完成情况见 `docs/IMPLEMENTATION_STATUS.md`，验证记录见 `docs/VALIDATION_LOG.md`。先阅读这三份文档，再认领实现范围。
 
+新增开发约束：先读 FINAL_SYSTEM_DESIGN 第 2.1–2.2 节；优先实现与验证 Kraken，Binance 在线验收等待连通恢复。两所必须调用同一内核，协议和校准参数独立；不得复制第二套策略。现有旧交易所实现不直接恢复，按当前合同实现适配。
+
 ## 工作方式
 
 - 每项改动使用独立分支，经 Pull Request 讨论、验证后合并至 `main`。说明解决的问题、涉及的设计条款、测试结果与剩余限制。

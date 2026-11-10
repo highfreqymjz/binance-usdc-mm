@@ -1,0 +1,25 @@
+//! Shared market-making kernel. No exchange protocol or networking dependency.
+pub use trading_types::{Result, Units};
+pub mod contracts;
+pub mod engine;
+pub mod joint;
+pub mod journal;
+pub mod ledger;
+pub mod orders;
+pub mod request_budget;
+pub mod risk;
+pub mod safety;
+
+pub mod facts;
+
+pub mod input;
+
+pub mod fencing;
+pub mod handoff;
+pub mod recovery;
+
+pub mod actions;
+
+pub mod status;
+
+pub mod service;

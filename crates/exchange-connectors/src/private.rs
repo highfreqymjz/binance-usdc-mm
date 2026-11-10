@@ -1,0 +1,270 @@
+//! Private evidence preserves external identifiers and unknown fees. Normalization
+//! does not claim REST snapshots are atomic or historical pages are complete.
+use crate::{Result, Venue, decimal, execution::Binding, hash};
+use mm_core::{engine::State, input::Fact, ledger::Trade};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Fill {
+    pub external_id: String,
+    pub client_id: Option<String>,
+    pub exchange_order_id: String,
+    pub symbol: String,
+    pub side: i64,
+    pub quantity: i64,
+    pub price: i64,
+    pub fee: Option<i128>,
+    pub fee_currency: Option<String>,
+    pub event_ms: u64,
+    pub evidence_hash: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Order {
+    pub client_id: Option<String>,
+    pub exchange_order_id: String,
+    pub symbol: String,
+    pub price: Option<i64>,
+    pub side: i64,
+    pub total: i64,
+    pub filled: i64,
+    pub terminal: bool,
+    pub evidence_hash: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivateEvidence {
+    pub fills: Vec<Fill>,
+    pub orders: Vec<Order>,
+    pub raw: Value,
+    pub evidence_hash: String,
+}
+fn text(v: &Value) -> Result<String> {
+    match v {
+        Value::String(s) if !s.is_empty() => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        _ => Err("missing private identifier".into()),
+    }
+}
+fn fee(v: &Value, scale: u8) -> Result<Option<i128>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let s = text(v)?;
+    trading_types::wide_atoms(&s, scale).map(Some)
+}
+pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
+    binding.validate()?;
+    let root: Value = serde_json::from_slice(raw).map_err(|_| "invalid private JSON")?;
+    let v = root.get("data").unwrap_or(&root);
+    let mut fills = Vec::new();
+    let mut orders = Vec::new();
+    let h = hash(raw);
+    let u = binding.contract.units();
+    if binding.venue == Venue::Kraken {
+        match v["feed"].as_str() {
+            Some("fills" | "fills_snapshot") => {
+                for f in v["fills"].as_array().ok_or("missing Kraken fills")? {
+                    let symbol = text(&f["instrument"])?;
+                    if symbol != binding.contract.identity.instrument {
+                        continue;
+                    }
+                    let currency = f["fee_currency"].as_str().map(str::to_owned);
+                    fills.push(Fill {
+                        external_id: text(&f["fill_id"])?,
+                        client_id: f["cli_ord_id"].as_str().map(str::to_owned),
+                        exchange_order_id: text(&f["order_id"])?,
+                        symbol,
+                        side: if f["buy"].as_bool().ok_or("missing fill direction")? {
+                            1
+                        } else {
+                            -1
+                        },
+                        quantity: decimal(&f["qty"], u.quantity_decimals)?,
+                        price: decimal(&f["price"], u.price_decimals)?,
+                        fee: if currency.as_deref()
+                            == Some(&binding.contract.identity.settlement_currency)
+                        {
+                            fee(&f["fee_paid"], binding.contract.money_decimals)?
+                        } else {
+                            None
+                        },
+                        fee_currency: currency,
+                        event_ms: f["time"].as_u64().ok_or("missing fill clock")?,
+                        evidence_hash: h.clone(),
+                    });
+                }
+            }
+            Some("open_orders" | "open_orders_snapshot") => {
+                let list: Vec<&Value> = if v["feed"] == "open_orders_snapshot" {
+                    v["orders"]
+                        .as_array()
+                        .ok_or("missing open orders")?
+                        .iter()
+                        .collect()
+                } else {
+                    vec![&v["order"]]
+                };
+                for o in list {
+                    // Removal-only messages do not contain cumulative quantities.
+                    // Keep raw evidence; do not invent a filled/zero total.
+                    if o.is_null() || o.get("qty").is_none() {
+                        continue;
+                    }
+                    let symbol = text(&o["instrument"])?;
+                    if symbol != binding.contract.identity.instrument {
+                        continue;
+                    }
+                    orders.push(Order {
+                        client_id: o["cli_ord_id"].as_str().map(str::to_owned),
+                        exchange_order_id: text(&o["order_id"])?,
+                        symbol,
+                        total: decimal(&o["qty"], u.quantity_decimals)?,
+                        filled: decimal(&o["filled"], u.quantity_decimals)?,
+                        price: if o["limit_price"].is_null() {
+                            None
+                        } else {
+                            Some(decimal(&o["limit_price"], u.price_decimals)?)
+                        },
+                        side: match o["direction"].as_u64() {
+                            Some(0) => 1,
+                            Some(1) => -1,
+                            _ => return Err("invalid Kraken order direction".into()),
+                        },
+                        terminal: v["is_cancel"] == true,
+                        evidence_hash: h.clone(),
+                    });
+                }
+            }
+            Some(
+                "open_positions" | "open_positions_snapshot" | "balances" | "balances_snapshot",
+            ) => {}
+            _ => return Err("unsupported Kraken private feed".into()),
+        }
+    } else if v["e"] == "ORDER_TRADE_UPDATE" {
+        let o = &v["o"];
+        let symbol = text(&o["s"])?;
+        if symbol != binding.contract.identity.instrument {
+            return Err("foreign private symbol".into());
+        }
+        let client_id = o["c"].as_str().map(str::to_owned);
+        let exchange_order_id = text(&o["i"])?;
+        orders.push(Order {
+            client_id: client_id.clone(),
+            exchange_order_id: exchange_order_id.clone(),
+            symbol: symbol.clone(),
+            price: Some(decimal(&o["p"], u.price_decimals)?),
+            side: match o["S"].as_str() {
+                Some("BUY") => 1,
+                Some("SELL") => -1,
+                _ => return Err("invalid order side".into()),
+            },
+            total: decimal(&o["q"], u.quantity_decimals)?,
+            filled: decimal(&o["z"], u.quantity_decimals)?,
+            terminal: matches!(
+                o["X"].as_str(),
+                Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH")
+            ),
+            evidence_hash: h.clone(),
+        });
+        if o["x"] == "TRADE" {
+            let currency = o["N"].as_str().map(str::to_owned);
+            fills.push(Fill {
+                external_id: text(&o["t"])?,
+                client_id,
+                exchange_order_id,
+                symbol,
+                side: match o["S"].as_str() {
+                    Some("BUY") => 1,
+                    Some("SELL") => -1,
+                    _ => return Err("invalid fill side".into()),
+                },
+                quantity: decimal(&o["l"], u.quantity_decimals)?,
+                price: decimal(&o["L"], u.price_decimals)?,
+                fee: if currency.as_deref() == Some(&binding.contract.identity.settlement_currency)
+                {
+                    fee(&o["n"], binding.contract.money_decimals)?
+                } else {
+                    None
+                },
+                fee_currency: currency,
+                event_ms: o["T"].as_u64().ok_or("missing fill clock")?,
+                evidence_hash: h.clone(),
+            });
+        }
+    } else if v["e"] != "ACCOUNT_UPDATE" && v["e"] != "MARGIN_CALL" {
+        return Err("unsupported Binance private event".into());
+    }
+    for f in &fills {
+        if f.quantity <= 0 || f.price <= 0 {
+            return Err("invalid private fill amount".into());
+        }
+    }
+    for o in &orders {
+        if o.total <= 0 || o.filled < 0 || o.filled > o.total {
+            return Err("invalid order cumulative quantities".into());
+        }
+    }
+    Ok(PrivateEvidence {
+        fills,
+        orders,
+        raw: root,
+        evidence_hash: h,
+    })
+}
+/// Persist this registry with adapter checkpoints, or rebuild from the raw
+/// archive before resuming. Colliding external IDs fail closed, never dedupe.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct FillRegistry {
+    ids: BTreeMap<u64, String>,
+}
+impl FillRegistry {
+    pub fn facts(
+        &mut self,
+        binding: &Binding,
+        state: &State,
+        evidence: &PrivateEvidence,
+    ) -> Result<Vec<Fact>> {
+        binding.check_state(state)?;
+        let mut next = self.clone();
+        let mut facts = Vec::new();
+        for f in &evidence.fills {
+            let id = binding.order_id(
+                f.client_id
+                    .as_deref()
+                    .ok_or("external fill without managed client id; reconciliation required")?,
+            )?;
+            if !state.orders.contains_key(&id) {
+                return Err("unknown managed order; reconciliation required".into());
+            }
+            let identity = serde_json::to_string(&(
+                binding.venue,
+                binding.environment,
+                &binding.contract.identity.account,
+                &f.symbol,
+                &f.external_id,
+            ))
+            .map_err(|e| e.to_string())?;
+            let trade_id = u64::from_str_radix(&hash(identity.as_bytes())[..16], 16)
+                .map_err(|_| "fill identifier overflow")?;
+            if next.ids.get(&trade_id).is_some_and(|old| old != &identity) {
+                return Err("external fill identity collision".into());
+            }
+            next.ids.insert(trade_id, identity);
+            facts.push(Fact::Fill {
+                order_id: id,
+                trade: Trade {
+                    symbol: f.symbol.clone(),
+                    id: trade_id,
+                    side: f.side,
+                    quantity: f.quantity,
+                    price: f.price,
+                    fee: f.fee,
+                },
+            });
+        }
+        // Receipts require command-specific account evidence. An open-order
+        // snapshot or transport ACK alone never resolves UNKNOWN.
+        *self = next;
+        Ok(facts)
+    }
+}

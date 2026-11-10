@@ -1,42 +1,36 @@
-# 实施状态：2026-11-08
+# 当前实施状态：2026-11-09
 
-按唯一 v2.0 规范实施，整个项目尚未完成。旧 Kraken crate、入口、配置、数据和构建产物已从活动项目移出；通用精确十进制解析已迁入 binance-protocol，不依赖旧 engine-core。
+唯一目标设计是 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)。验证证据在 [VALIDATION_LOG.md](VALIDATION_LOG.md)，连接层说明在 [EXCHANGE_CONNECTIONS.md](EXCHANGE_CONNECTIONS.md)。本文只列当前实现和缺口，不保留旧阶段、备用策略或模型晋级路线。历史状态已并入验证日志。
 
-| 阶段 | 实际状态 |
-|---|---|
-| B0 | 部分：depth、普通私有执行事件解码、精确单位、LIMIT 基础过滤器、REST HMAC、HTTP 分类；exchangeInfo 编译器已实现基础 LIMIT 过滤器并保留其他过滤器；完整 capabilities、其余过滤器与全部私有事件待实现 |
-| B1 | 部分：L2 快照/增量序列、失效锁存、原子更新和离线 replay CLI；已加入公共 TLS/WebSocket 采集、有界日志线程、原始行情日志与封口校验回放；已加入有限快照 coverage 和独立 tradable 判定；模型参考流消费待实现 |
-| B2–B3 | 已有经济等价账本、迟到费用合并、hash-chain WAL、持久 intent/send-attempt、离线恢复、规则版本检查、敞口预留，以及 ES/维护保证金算子。已有原始私有帧持久回放、订单身份绑定、乱序逐笔/累计缺口合并、账户部分更新及恢复锁存。尚无真实私有连接、REST 钱包/逐仓闭环对账、完整风险审核、生产恢复和网络执行。 |
-| B4 | main 已有 joint 离线检查点：QR-Hawkes、共同核稳定性证书、数量标记尾部、共享 FIFO/撤单分配、潜在路径观测桥、隐状态、删失延迟、稀疏 CTMC、拟合及制品。真实流适配、条件撤单标记归一化、完整校准、误差和可识别性验收、生产接入仍未完成；见 GitHub #6、#7 |
-| B5 | main 已有联合 rollout、有限 Bellman/续值插值、整数全域 anytime 搜索、动作 DAG、留出评估和 Proposal。自适应时域、计算截止控制、完整前缀可达集合和独立账户安全核接入仍未完成；见 #7、#8 |
-| B6 | 未进行账户连接或实盘；没有真实盈利与容量证据 |
+## 当前已实现
 
-模型检查点合入后有 58 项测试；本轮增加 CTMC 收益截断误差回归。实际运行结果见 VALIDATION_LOG。不能将参考算子或合成测试称为已经完成的生产联合模型。
+- 共享 mm-core / trading-types 和独立 exchange-connectors；原 binance-mm 可执行项目已由连接层任务迁出，保留的生命周期/协议回归位于 tests/legacy-regression，不能作为第二个交易入口。
+- 事件驱动的局部联合观测强度、无消息后验/似然、联合标签后验；周期批次的联合分类 law、已知记忆衰减、批次似然和有限时间 Bellman 算子。两种交付机制属于同一个模型合同，不是策略竞争。
+- 观测似然拟合与评分、共享 core-model 工具；解析测试核对混合生存概率、观测密度、Poisson MLE、周期分类 MLE、联合财富和两步 Bellman 值。
+- 直接接受局部联合 law 的模型编译器，删除自动附加全市场队列/执行重建的入口。JointWealthAttachment 验证同一局部路径的库存、费用、官方 mark 与合约单位；MarkPrice 与 Reference 分开绑定。
+- 运行时使用持久局部先验，移除旧 JointPosterior、InstallPolicy/ObservePolicy 和独立会话安装接口。参数更新绑定旧哈希、当前事实版本和重算后验；不改变会话终点或补回风险预算。
+- 模型观测失败不会回滚同帧真实现金/成交/盘口事实或来源游标，而是锁住策略。重启回放保留事实，账户恢复锁独立保持。
+- 有界联合搜索已改为以部分策略 Bellman 松弛为上界的分支限界；在64组小型风险约束问题中与穷举结果逐一对照。单节点改善与全策略穷举只编入单元测试。
+- 当前合法整数动作域可绑定到已校准的命令/后验重置模板。精确FSM预览不匹配、无执行支持或同一命令存在竞争模板均明确处理，不自动补造队列分布。
+- 已删除 BOCPD、隐藏 regime、run-length 和切换率，旧策略 CLI 分派与工作流示例已删除。旧结构数据迁入测试 fixture。
+- 账本、WAL、UNKNOWN、请求预算、fencing、发送门及恢复/连接库保持共享。连接层的分页、重叠对账、deadman 与 Session 调度接口由另一个任务负责。
 
-CLI 已有 replay、scenario、recover、capture 和 replay-capture。scenario 仅处理离线合成事件；SendAttempt 只记录状态，不发送网络请求。recover 只重建状态，不授权恢复交易。
+## 尚未完成的交付项
 
-新增风险算子尚未组成完整保证金/尾损/健康/限频联合安全内核，不能用通过敞口检查替代通过全部安全要求。队列和变点是条件参考算子，不是已经校准完成的主联合模型。
+1. **真实规范化数据到模型 schema 的自动适配**：把实际接收的盘口、交易、私有订单/成交和 mark 绑定到联合标签、局部状态与特征，完成真实时间外校准和支持域检查。现有通用核和合成闭环不能代替这项。
+2. **动态控制与计算合同的完整贯通**：合法动作域/校准模板绑定和原子模型更新已有接口；还需自动动作扩展、继续价值缓存/稀疏化、增量计算及主循环截止调度，避免依赖大网格重建。
+3. **持续运行整合与故障验收**：把模型刷新、账户恢复、调度和发送接入同一长期服务，部署独立 watchdog，并运行断流、未知命令、恢复、WAL 和保护动作的整合矩阵。连接库能力不能直接签作整个服务完成。
+4. **最终清理与发布验证**：稳定另一任务迁移后的入口/依赖，更新所有示例与文档；最终全测试、部署配置和真实账户条件。声明 MSRV 1.94，本机未安装 1.94（仅稳定 1.98），MSRV 仍未本地验证，留待 CI。真实账户条件（真实费用、延迟、净优势、容量、尾损）均标记为 `实测待验收`，需要真实账户授权才能验收，绝不以合成离线检查或测试通过替代实盘验收，不编造数字，不宣称盈利。
 
-资金账本新增显式 money scale 构造器，支持 18 位十进制资金单位；费用无法精确解析时保留原文并记录成交，迟到费用只扣一次。生产账户对接仍待完成，旧离线场景继续使用显式合成单位。
+## 最近验证
 
-2026-11-07 私有处理增量：`replay-private` 按声明的资金精度处理原始 NDJSON；未知事件或解析冲突持久化为恢复问题。累计缺口在逐笔补齐后解除，孤儿订单、账户差异与关键事件故障仍保持锁存，不用计时器清除。取消发送不因缺手续费或规则版本更新而被新风险检查拦截。此入口仍是离线工具；尚未实现经 REST 证据核验后解除恢复锁的完整流程。
+2026-11-09：工作区测试194通过、0失败、1项既有忽略、1项本地TLS测试明确过滤。workspace all-target严格Clippy通过，workspace fmt通过。新增覆盖包括参数不随机切换、旧schema拒绝、示例hash一致性、构造取消、未搜索候选目标检查、联合动作陷阱、预算计数及重复风险证据。
 
-L2 的 `ready` 仅表示序列桥接；`tradable()` 还要求两侧最优价位在已知覆盖范围内。不能将外层零星更新扩展为连续覆盖。盘口增量先校验所有变更及潜在交叉，再提交受影响价位，不再复制整本盘口。
+不带过滤的全测试命令因自动审批用量限制未能执行；这不是本地TLS测试通过。声明MSRV 1.94，本机stable 1.98，MSRV仍未验证。活动Git index保留未完成合并记录；未暂存、提交或更改相邻main目录。没有发送真实订单。
 
-2026-11-08 协作检查：远端 main 为 6df3562，包含 PR #1/#2；#3（CI/依赖安全）和 #4（运行时性能）仍待审，claude/quirky-gates-k1vxpb 的参考流、Markout、轮换与日志批处理改动尚未合入。协作总控 #5，具体任务 #6–#9；是否认领以 issue 评论为准。完整流程见 COLLABORATION.md。
 
-2026-11-08 模型合同增量：joint 目录已有 Hawkes、潜在路径过滤、共享队列、CTMC、延迟、训练、制品、续值和 MPC 实现，但上述旧表尚不能作为这些代码的逐条验收结果。本次补强观测去重、参数有限性和制品支持域校验，60 项离线测试通过，网络测试受沙箱监听权限限制。B4/B5 保持实现中；完整规范覆盖与生产接入尚未验收。
+## Connection service migration, 2026-11-09
 
-2026-11-08 条件撤单实现增量（codex/conditional-cancellation-marks，依赖 #10）：联合预测、潜在路径训练和状态相关 CTMC 编译已使用同一物理支持条件 law；不再截断超量撤单或把空价位撤单当自循环。训练支持上下文缺失时拒绝计算，CTMC 数量域外质量保留为 unsupported。此项对应 #7 的一个缺陷；真实流适配、账户执行恢复、截止控制、校准和经济验收仍未完成，B4/B5 不标记完成。
+The default application is now exchange-connectors. The binance-mm and joint-model binaries were removed; shared model jobs are in mm-core and exposed by the unified model subcommand. Historical fault/protocol fixtures are isolated under tests/legacy-regression and excluded from production dependencies. The clean duplicate main worktree was removed without deleting its branch history.
 
-2026-11-08 系统恢复增量：已实现独占锁下原 WAL 校验续写、持久重启边界和离线 resume CLI。重启保留 UNKNOWN、阻止新增风险并允许取消；残缺日志失败关闭。尚无真实账户恢复证据解除锁存、私有连接和生产执行闭环，整个系统仍未完成。
-
-2026-11-08 命令代际增量（实现，待独立审核）：每张订单的每轮 Prepare/Cancel/Amend 分配持久递增代际；CommandResult 必须关联当前代际、已有发送尝试和非空证据来源。拒绝旧代际、冲突重复和缺失逐笔成交的确认；拒绝撤单不释放剩余风险，拒绝改单恢复旧数量且不回滚成交。非终态 ObserveOrder 保留管理命令的 pending/UNKNOWN，不将查询时的 Live 状态当作命令失败。该结果接口尚待真实传输/协议适配器接入，证据字符串只是来源记录，不是自动验证 REST 证据的实现；恢复锁仍须后续完整账户对账才能解除。
-
-2026-11-08 执行安全优先增量：新增 safety.rs，接通 WAL 的健康许可、deadman 请求/确认代际、共享损失/试验/保证金预留，以及策略之外的应急动作/减仓 intent。安全模式发送强制带单调时间；私有/账户/资金变化使旧许可失效；UNKNOWN 禁止释放预算或重复减仓。新增 11 项故障测试，完整 workspace 81 项通过。详细覆盖与生产阻塞见 EXECUTION_SAFETY_ACCEPTANCE.md。尚无真实倒计时/减仓传输、独立看门狗进程、完整前缀风险审核或 REST 账户恢复闭环；B2–B3 保持实现中，不以本地故障测试替代实盘能力。
-
-2026-11-08 用户工程底座方案审查与实施：修订见 FOUNDATION_REVIEW_AND_PLAN.md，并同步唯一总设计。新增公共协议精确字段类型与独立 PublicFacts，接入 capture schema 2 的原始—标准化—快照提交—事实封口校验；旧 schema 1 保留原 depth 验证范围。Book 新增 generation、显式 knowledge、受连续 coverage 限制的 observed sweep 和资源失败关闭。新增流式日志读取、采集 serialized-byte 预算、异常退出 worker join，以及本地 Zstd 双哈希归档及 manifest 校验 CLI。新增 8 项合同/集成测试，完整 workspace 89 项通过。尚未完成云端归档、无缝分段、实际账户与生产执行闭环，不称为整个修订方案完整落地。
-
-2026-11-08 handoff/request-budget increment: Fable-available child issues #13 private/REST recovery, #14 transport/deadman/emergency, #15 continuous archive/operations and #16 independent acceptance were published under #5/#8; no acceptance or GitHub identity is assumed. Codex #17 adds request_budget.rs and isolated tests. It implements versioned shared windows, uncertain accounting-time coverage, atomic admission, protected contingency, serial-correlated attempts, UNKNOWN debit retention, conservative counter merging, restart gating and safe identity retirement. It is an independent component, not a live transport integration; #14 must bind its state atomically to command WAL before socket writes. See REMAINING_WORK.md and tasks/shared-request-budget.md. Foundation PR #12 and other pending PRs are not merged-main capabilities.
-
-2026-11-08 reviewed integration candidate: PR #3/#4/#10/#11/#12/#18 combined with semantic conflict fixes, four new integration regressions, 112 passing ordinary tests and separate release complexity validation. Status is an integration candidate until its PR and CI confirm merge; see INTEGRATION_REVIEW_20261108.md. Conditioned cancellation law is present in this candidate; live execution and recovery/cloud gaps remain. Active WIP model branches are excluded.
+The continuous evidence service now provides bounded public/private workers, one raw-WAL/core writer, protocol-triggered reconnection, restart locking and graceful stop-file shutdown. An optional owner-only control socket feeds typed evidence/model inputs and an optional fenced driver executes the shared scheduler. Automatic history/counter bootstrap and separate watchdog takeover remain implementation gaps, not merely missing live tests.

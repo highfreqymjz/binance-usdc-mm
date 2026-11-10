@@ -1,0 +1,2166 @@
+//! Single-writer, exchange-neutral control/FSM/ledger/WAL transaction boundary.
+//! Adapters consume durable commands and return evidence; this module never
+//! authenticates, opens sockets, or derives facts from model predictions.
+use crate::{
+    Result,
+    contracts::Contract,
+    joint::control::{Action, Command, Delivered, Plan},
+    journal::Journal,
+    ledger::{Ledger, Trade},
+    orders::{Order, Pending},
+    risk::RiskMandate,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub contract: Contract,
+    pub mandate: RiskMandate,
+    pub initial_cash: i128,
+    pub maximum_orders: usize,
+    pub maximum_book_levels: usize,
+    pub maximum_frame_facts: usize,
+    pub maximum_sources: usize,
+    pub maximum_commands: usize,
+    pub requests: crate::request_budget::ManagedRequests,
+    pub safety_policy: crate::safety::Policy,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountHealth {
+    pub observed_ns: u64,
+    pub valid_until_ns: u64,
+    pub mark_price: i64,
+    pub equity: i128,
+    pub free_margin: i128,
+    pub reconciled_position: i64,
+    pub facts_version: u64,
+    pub public_valid_until_ns: u64,
+    pub private_valid_until_ns: u64,
+    pub strategy_valid_until_ns: u64,
+    pub transport_valid_until_ns: u64,
+    pub book_epoch: u64,
+    pub book_sequence: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandStatus {
+    Waiting,
+    Prepared,
+    Attempted,
+    Unknown,
+    Confirmed,
+    Rejected,
+    Abandoned,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Intent {
+    pub command: Command,
+    pub status: CommandStatus,
+    pub created_ns: u64,
+    pub expires_ns: u64,
+    pub rule_version: u64,
+    pub account_version: u64,
+    pub resolved_evidence: Option<String>,
+    pub receipt: Option<Receipt>,
+    pub request_serial: Option<u64>,
+    pub previous_price: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedOrder {
+    pub order: Order,
+    pub generation: u64,
+    pub price: i64,
+    pub reduce_only: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub command_id: u64,
+    pub accepted: bool,
+    /// Authoritative cumulative order evidence in quantity atoms.
+    pub total: i64,
+    pub filled: i64,
+    pub terminal: bool,
+    pub evidence: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Event {
+    OfficialMark(crate::facts::OfficialMark),
+    PublicTrade(crate::facts::PublicTrade),
+    Ticker(crate::facts::Ticker),
+    ReplaceObservedModel {
+        artifact: Box<crate::joint::qvi_runtime::Artifact>,
+        initial: Box<crate::joint::qvi::State>,
+        received: Box<Delivered>,
+        previous_artifact_hash: String,
+        evidence_hash: String,
+        expected_sequence: u64,
+        now_ns: u64,
+    },
+
+    /// Causal local queue/execution prior. Its evidence identity is persisted;
+    /// it cannot reset an active filter or replenish session risk resources.
+    ObservedPrior {
+        initial: Box<crate::joint::qvi::State>,
+        received: Box<Delivered>,
+        model_hash: String,
+        evidence_hash: String,
+        now_ns: u64,
+    },
+
+    ServiceRenewed {
+        id: u64,
+        now_ns: u64,
+        countdown_ms: u64,
+        evidence_hash: String,
+    },
+    ServiceAttempt(crate::service::Attempt),
+    ServiceResponse {
+        id: u64,
+        raw: String,
+    },
+    RequestExclusiveWindows {
+        time: crate::request_budget::TimeRange,
+        exclusive_since_ms: u64,
+        proof_hash: String,
+    },
+    RetireRequests {
+        time: crate::request_budget::TimeRange,
+    },
+    ServiceResult {
+        id: u64,
+        evidence_hash: Option<String>,
+    },
+    Initialize(Box<Config>),
+    /// Opaque adapter/environment/deployment identity, immutable for this WAL.
+    BindAdapter {
+        fingerprint: String,
+    },
+    ContractChanged {
+        contract: Box<Contract>,
+    },
+    RequestPolicyChanged {
+        version: u64,
+        limits: BTreeMap<String, crate::request_budget::Limit>,
+        command_costs: BTreeMap<String, crate::request_budget::Costs>,
+    },
+    Reconciliation(Box<crate::recovery::Snapshot>),
+    ClearTrip {
+        reason: String,
+        reconciliation_hash: String,
+    },
+    TransportEvidence {
+        command_id: u64,
+        evidence_hash: String,
+    },
+    EvidenceFrame(Box<crate::input::Frame>),
+    BookSnapshot(crate::facts::Snapshot),
+    BookDelta(crate::facts::Delta),
+    BookInvalid {
+        reason: String,
+    },
+    InstallContinuous {
+        artifact: Box<crate::joint::qvi_runtime::Artifact>,
+        risk_resources: Vec<f64>,
+    },
+    ContinuousEvidence {
+        flow_id: String,
+        label: Option<String>,
+        received: Delivered,
+        options: crate::joint::belief_qvi::Propagation,
+    },
+    ContinuousDecision {
+        proposal: Box<crate::joint::qvi_runtime::Proposal>,
+        delivered: Delivered,
+    },
+    DeadmanRequested {
+        now_ns: u64,
+    },
+    DeadmanConfirmed {
+        now_ns: u64,
+        generation: u64,
+        countdown_ms: u64,
+    },
+    ChargeExperiment {
+        id: String,
+        loss: i128,
+    },
+    Health(AccountHealth),
+    Prepare {
+        plan: Plan,
+        now_ns: u64,
+        expires_ns: u64,
+    },
+    Attempt {
+        command_id: u64,
+        now_ns: u64,
+        accounting_time: crate::request_budget::TimeRange,
+    },
+    RequestCounters {
+        time: crate::request_budget::TimeRange,
+        counters: Vec<crate::request_budget::CounterSnapshot>,
+    },
+    ProtectRequests {
+        costs: crate::request_budget::Costs,
+    },
+    RequestCooldown {
+        until_server_ms: u64,
+    },
+    CompleteSession,
+    ExpireUnsent {
+        now_ns: u64,
+    },
+    Timeout {
+        command_id: u64,
+    },
+    Receipt(Receipt),
+    Fill {
+        order_id: u64,
+        trade: Trade,
+    },
+    Cash {
+        id: String,
+        delta: i128,
+    },
+    Trip {
+        reason: String,
+    },
+    Restart,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default)]
+    pub official_mark: Option<crate::facts::OfficialMark>,
+    #[serde(default)]
+    pub last_service_id: u64,
+    #[serde(default)]
+    pub model_fault: Option<String>,
+    #[serde(default)]
+    pub services: BTreeMap<u64, crate::service::Record>,
+    #[serde(default)]
+    pub adapter_binding: Option<String>,
+    pub config: Config,
+    pub ledger: Ledger,
+    pub book: crate::facts::Book,
+    pub orders: BTreeMap<u64, ManagedOrder>,
+    pub commands: BTreeMap<u64, Intent>,
+    pub health: Option<AccountHealth>,
+    pub continuous: Option<crate::joint::qvi_runtime::Artifact>,
+    pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
+    pub continuous_resources: Vec<f64>,
+    pub continuous_state: Option<crate::joint::qvi::State>,
+    pub continuous_time: Option<f64>,
+    pub safety: crate::safety::Safety,
+    pub halted: BTreeSet<String>,
+    pub sequence: u64,
+    pub clock_ns: u64,
+    pub source_sequences: BTreeMap<String, (u64, String)>,
+    pub recovery: Option<crate::recovery::Report>,
+    pub transport_evidence: BTreeMap<u64, String>,
+    pub requests: crate::request_budget::ManagedRequests,
+    pub last_public_trade: Option<crate::facts::PublicTrade>,
+    pub last_ticker: Option<crate::facts::Ticker>,
+}
+impl State {
+    pub fn new(config: Config) -> Result<Self> {
+        config.contract.validate()?;
+        config.mandate.validate()?;
+        if config.maximum_orders == 0
+            || config.maximum_commands == 0
+            || config.maximum_frame_facts == 0
+            || config.maximum_sources == 0
+            || config.initial_cash < 0
+        {
+            return Err("invalid core resource bounds".into());
+        }
+        let ledger = Ledger::with_contract(&config.contract, config.initial_cash)?;
+        let requests = config.requests.clone();
+        let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
+        let book =
+            crate::facts::Book::new(config.contract.units().clone(), config.maximum_book_levels)?;
+        Ok(Self {
+            official_mark: None,
+            model_fault: None,
+            last_service_id: 0,
+            services: BTreeMap::new(),
+            adapter_binding: None,
+            config,
+            ledger,
+            book,
+            orders: BTreeMap::new(),
+            commands: BTreeMap::new(),
+            health: None,
+            continuous: None,
+            last_continuous: None,
+            continuous_resources: Vec::new(),
+            continuous_state: None,
+            continuous_time: None,
+            safety,
+            halted: BTreeSet::from(["reconciliation_required".into()]),
+            sequence: 0,
+            clock_ns: 0,
+            source_sequences: BTreeMap::new(),
+            recovery: None,
+            transport_evidence: BTreeMap::new(),
+            requests,
+            last_public_trade: None,
+            last_ticker: None,
+        })
+    }
+    fn clock(&mut self, now: u64) -> Result<()> {
+        if now < self.clock_ns {
+            return Err("core monotonic clock regression".into());
+        }
+        self.clock_ns = now;
+        Ok(())
+    }
+    fn reconciled(&self, now: u64) -> Result<&AccountHealth> {
+        let health = self
+            .health
+            .as_ref()
+            .ok_or("missing reconciled account facts")?;
+        if now < health.observed_ns
+            || now >= health.valid_until_ns
+            || self.ledger.missing_fees() != 0
+            || health.reconciled_position != self.ledger.position
+            || self.halted.contains("reconciliation_required")
+        {
+            return Err("stale or unresolved core facts".into());
+        }
+        Ok(health)
+    }
+    fn healthy(&self, now: u64) -> Result<&AccountHealth> {
+        if !self.halted.is_empty() || self.book.invalid.is_some() {
+            return Err("core risk halt active".into());
+        }
+        self.reconciled(now)
+    }
+    fn check_delivered(&self, delivered: &Delivered, now: u64) -> Result<()> {
+        let lot = self.config.contract.units().lot;
+        let money_scale = 10_f64.powi(i32::from(self.config.contract.money_decimals));
+        if seconds_ns(delivered.time)? != now
+            || self.ledger.position % lot != 0
+            || delivered.inventory != self.ledger.position / lot
+            || !delivered.cash.is_finite()
+            || delivered.cash != self.ledger.cash_product_atoms as f64 / money_scale
+        {
+            return Err(
+                "controller observations disagree with authoritative ledger or clock".into(),
+            );
+        }
+        if !delivered.reference.is_finite()
+            || delivered.reference <= 0.0
+            || !delivered.market_source_time.is_finite()
+            || delivered.market_source_time > delivered.time
+        {
+            return Err("invalid causal public observation".into());
+        }
+        for (observed, canonical) in [
+            (&delivered.bids, &self.book.bids),
+            (&delivered.asks, &self.book.asks),
+        ] {
+            for (price, quantity) in observed {
+                let price = price
+                    .checked_mul(self.config.contract.units().tick)
+                    .ok_or("observed price overflow")?;
+                let quantity = quantity
+                    .checked_mul(lot)
+                    .ok_or("observed quantity overflow")?;
+                if quantity <= 0 || canonical.get(&price) != Some(&quantity) {
+                    return Err("model depth differs from canonical public evidence".into());
+                }
+            }
+        }
+        for (id, order) in &self.orders {
+            // An unacknowledged placement is reachable exposure, not a
+            // delivered live order. Pending amendments retain confirmed totals.
+            let remaining = if order.order.terminal
+                || matches!(order.order.pending, Pending::Place | Pending::UnknownPlace)
+            {
+                0
+            } else {
+                order.order.total - order.order.filled
+            };
+            if remaining % lot != 0
+                || delivered.remaining.get(id).copied().unwrap_or(0) != remaining / lot
+            {
+                return Err("controller order facts disagree with FSM".into());
+            }
+        }
+        if delivered
+            .remaining
+            .iter()
+            .any(|(id, quantity)| *quantity != 0 && !self.orders.contains_key(id))
+        {
+            return Err("controller contains an unregistered live order".into());
+        }
+        Ok(())
+    }
+    fn units(&self, price: i64, lots: i64) -> Result<(i64, i64)> {
+        Ok((
+            price
+                .checked_mul(self.config.contract.units().tick)
+                .ok_or("price overflow")?,
+            lots.checked_mul(self.config.contract.units().lot)
+                .ok_or("quantity overflow")?,
+        ))
+    }
+    fn check_risk(&self, now: u64) -> Result<()> {
+        let h = self.healthy(now)?;
+        let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
+        if active.len() > self.config.maximum_orders {
+            return Err("active order capacity exceeded".into());
+        }
+        let (low, high) =
+            crate::orders::exposure_of(self.ledger.position, active.iter().map(|o| &o.order))?;
+        self.config.mandate.exposure(low, high)?;
+        let quantity = low
+            .checked_abs()
+            .ok_or("exposure overflow")?
+            .max(high.checked_abs().ok_or("exposure overflow")?);
+        let price = active.iter().map(|o| o.price).fold(h.mark_price, i64::max);
+        let notional = self.config.contract.notional(price, quantity)?;
+        let margin = self.config.contract.required_margin(notional)?;
+        let position_notional = self.config.contract.notional(
+            h.mark_price,
+            self.ledger
+                .position
+                .checked_abs()
+                .ok_or("position overflow")?,
+        )?;
+        let existing_margin = self.config.contract.required_margin(position_notional)?;
+        if margin > h.equity || margin.saturating_sub(existing_margin) > h.free_margin {
+            return Err("reachable prefix violates account margin".into());
+        }
+        let wealth = self.ledger.wealth(h.mark_price)?;
+        let loss = self
+            .config
+            .initial_cash
+            .checked_sub(wealth)
+            .ok_or("wealth overflow")?
+            .max(0);
+        if wealth < self.config.mandate.protected_product_atoms
+            || loss > self.config.mandate.maximum_loss_product_atoms
+        {
+            return Err("wealth loss mandate exceeded".into());
+        }
+        Ok(())
+    }
+    /// Side-effect-free FSM/prefix compilation for the controller. Does not
+    /// admit a send, consume a request token or mutate the authoritative state.
+    pub fn preview_plan(&self, plan: &Plan, now_ns: u64, expires_ns: u64) -> Result<Self> {
+        let mut next = self.clone();
+        next.prepare(plan, now_ns, expires_ns)?;
+        Ok(next)
+    }
+    fn prepare(&mut self, plan: &Plan, now: u64, expires: u64) -> Result<()> {
+        self.clock(now)?;
+        if expires <= now {
+            return Err("expired core intent".into());
+        }
+        plan.validate_after(&self.commands.keys().copied().collect())?;
+        if self
+            .commands
+            .len()
+            .checked_add(plan.commands.len())
+            .ok_or("command capacity overflow")?
+            > self.config.maximum_commands
+        {
+            return Err("command history capacity exceeded".into());
+        }
+        for command in &plan.commands {
+            if self.commands.contains_key(&command.id) {
+                return Err("duplicate core command identity".into());
+            }
+            let cancel = matches!(command.action, Action::Cancel { .. });
+            let version = if cancel {
+                self.health.as_ref().map_or(0, |h| h.facts_version)
+            } else if matches!(command.action, Action::Reduce { .. }) {
+                self.reconciled(now)?.facts_version
+            } else {
+                self.healthy(now)?.facts_version
+            };
+            if command.after_ack.iter().any(|id| {
+                self.commands.get(id).is_some_and(|i| {
+                    matches!(i.status, CommandStatus::Rejected | CommandStatus::Abandoned)
+                })
+            }) {
+                return Err("dependency definitively failed".into());
+            }
+            self.commands.insert(
+                command.id,
+                Intent {
+                    command: command.clone(),
+                    status: CommandStatus::Waiting,
+                    created_ns: now,
+                    expires_ns: expires,
+                    rule_version: self.config.contract.identity.rules_version,
+                    account_version: version,
+                    resolved_evidence: None,
+                    receipt: None,
+                    request_serial: None,
+                    previous_price: None,
+                },
+            );
+        }
+        self.activate_ready(now)?;
+        if plan.commands.iter().any(|c| {
+            self.commands
+                .get(&c.id)
+                .is_some_and(|i| i.status == CommandStatus::Abandoned)
+        }) {
+            return Err("control plan contains an illegal execution prefix".into());
+        }
+        Ok(())
+    }
+    fn activate_ready(&mut self, now: u64) -> Result<()> {
+        let ids: Vec<_> = self.commands.keys().copied().collect();
+        for id in ids {
+            let intent = self.commands[&id].clone();
+            if intent.status != CommandStatus::Waiting {
+                continue;
+            }
+            if intent.command.after_ack.iter().any(|d| {
+                self.commands.get(d).is_some_and(|i| {
+                    matches!(i.status, CommandStatus::Rejected | CommandStatus::Abandoned)
+                })
+            }) {
+                self.commands.get_mut(&id).ok_or("missing intent")?.status =
+                    CommandStatus::Abandoned;
+                continue;
+            }
+            if !intent.command.after_ack.iter().all(|d| {
+                self.commands
+                    .get(d)
+                    .is_some_and(|i| i.status == CommandStatus::Confirmed)
+            }) {
+                continue;
+            }
+            if (matches!(
+                intent.command.action,
+                Action::Post { .. } | Action::Amend { .. }
+            ) && self.healthy(now).is_err())
+                || (matches!(intent.command.action, Action::Reduce { .. })
+                    && self.reconciled(now).is_err())
+            {
+                continue;
+            }
+            // A fact event must never be rejected because a subsequent command
+            // is now illegal. Activation failures abandon only the unsent child.
+            let mut trial = self.clone();
+            match trial.activate(&intent, now) {
+                Ok(()) => {
+                    trial.commands.get_mut(&id).ok_or("missing intent")?.status =
+                        CommandStatus::Prepared;
+                    *self = trial;
+                }
+                Err(reason) => {
+                    let item = self.commands.get_mut(&id).ok_or("missing intent")?;
+                    item.status = CommandStatus::Abandoned;
+                    item.resolved_evidence = Some(reason);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn activate(&mut self, intent: &Intent, now: u64) -> Result<()> {
+        if now >= intent.expires_ns {
+            return Err("unsent command expired".into());
+        }
+        let caps = &self.config.contract.capabilities;
+        match &intent.command.action {
+            Action::Post {
+                key,
+                side,
+                price,
+                lots,
+            } => {
+                if !caps.post_only
+                    || self.orders.len() >= self.config.maximum_orders
+                    || self.orders.contains_key(&key.id)
+                {
+                    return Err("unsupported post or reused order identity".into());
+                }
+                let (price, quantity) = self.units(*price, *lots)?;
+                self.config.contract.limits.check(price, quantity, false)?;
+                let bid = *self
+                    .book
+                    .bids
+                    .last_key_value()
+                    .ok_or("missing canonical bid")?
+                    .0;
+                let ask = *self
+                    .book
+                    .asks
+                    .first_key_value()
+                    .ok_or("missing canonical ask")?
+                    .0;
+                if (*side == 1 && price >= ask) || (*side == -1 && price <= bid) {
+                    return Err("post-only command crosses canonical book".into());
+                }
+                self.orders.insert(
+                    key.id,
+                    ManagedOrder {
+                        order: Order::new(i64::from(*side), quantity)?,
+                        generation: key.generation,
+                        price,
+                        reduce_only: false,
+                    },
+                );
+                self.check_risk(now)?;
+            }
+            Action::Cancel { key } => {
+                if !caps.cancel {
+                    return Err("cancel capability absent".into());
+                }
+                let order = self.orders.get_mut(&key.id).ok_or("unknown cancel order")?;
+                if order.generation != key.generation {
+                    return Err("stale cancel generation".into());
+                }
+                order.order.begin(Pending::Cancel)?;
+            }
+            Action::Amend {
+                key,
+                new_generation,
+                price,
+                total_lots,
+            } => {
+                if !caps.amend_loses_priority {
+                    return Err("unsupported amendment semantics".into());
+                }
+                let (price, quantity) = self.units(*price, *total_lots)?;
+                self.config.contract.limits.check(price, quantity, false)?;
+                let order = self.orders.get_mut(&key.id).ok_or("unknown amend order")?;
+                if order.generation != key.generation || *new_generation <= key.generation {
+                    return Err("stale amend generation".into());
+                }
+                self.commands
+                    .get_mut(&intent.command.id)
+                    .ok_or("missing amendment intent")?
+                    .previous_price = Some(order.price);
+                order.order.begin(Pending::Amend {
+                    new_total: quantity,
+                })?;
+                // Reserve both old and prospective price until definitive outcome.
+                order.price = order.price.max(price);
+                self.check_risk(now)?;
+            }
+            Action::Reduce { side, lots, limit } => {
+                if self.orders.len() >= self.config.maximum_orders
+                    || self.orders.contains_key(&intent.command.id)
+                    || self.orders.values().any(|o| !o.order.terminal)
+                    || i64::from(*side) != -self.ledger.position.signum()
+                {
+                    return Err(
+                        "reduce identity reused, outstanding orders or wrong direction".into(),
+                    );
+                }
+                let mark = self.reconciled(now)?.mark_price;
+                let quantity = lots
+                    .checked_mul(self.config.contract.units().lot)
+                    .ok_or("reduce quantity overflow")?;
+                if quantity
+                    > self
+                        .ledger
+                        .position
+                        .checked_abs()
+                        .ok_or("position overflow")?
+                {
+                    return Err("reduce exceeds confirmed inventory".into());
+                }
+                let price = if let Some(limit) = limit {
+                    if !caps.reduce_only_limit {
+                        return Err("reduce-only limit unsupported".into());
+                    }
+                    let price = limit
+                        .checked_mul(self.config.contract.units().tick)
+                        .ok_or("reduce price overflow")?;
+                    self.config.contract.limits.check(price, quantity, true)?;
+                    price
+                } else {
+                    if !caps.reduce_only_market {
+                        return Err("reduce-only market unsupported".into());
+                    }
+                    let rules = self
+                        .config
+                        .contract
+                        .market_limits
+                        .as_ref()
+                        .ok_or("missing market rules")?;
+                    if quantity < rules.min_quantity
+                        || quantity > rules.max_quantity
+                        || quantity % rules.units.lot != 0
+                    {
+                        return Err("reduce market quantity outside support".into());
+                    }
+                    mark
+                };
+                self.orders.insert(
+                    intent.command.id,
+                    ManagedOrder {
+                        order: Order::new(i64::from(*side), quantity)?,
+                        generation: 0,
+                        price,
+                        reduce_only: true,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+    fn target(command: &Command) -> Result<u64> {
+        match &command.action {
+            Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => {
+                Ok(key.id)
+            }
+            Action::Reduce { .. } => Ok(command.id),
+        }
+    }
+    fn apply_inner(&mut self, event: &Event) -> Result<()> {
+        match event {
+            Event::Initialize(_) => return Err("duplicate core initialization".into()),
+            Event::RequestExclusiveWindows {
+                time,
+                exclusive_since_ms,
+                proof_hash,
+            } => {
+                if self.adapter_binding.is_none()
+                    || proof_hash.len() != 64
+                    || !proof_hash.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Err("exclusive baseline lacks adapter/ownership proof".into());
+                }
+                self.requests
+                    .budget
+                    .open_exclusive_windows(*time, *exclusive_since_ms)?;
+            }
+            Event::RetireRequests { time } => {
+                self.requests.budget.retire_completed(*time)?;
+                self.requests.budget.retire_service_windows(*time)?;
+                self.services.retain(|id, _| {
+                    self.requests
+                        .budget
+                        .reservations
+                        .contains_key(&format!("service/{id}"))
+                });
+            }
+            Event::ServiceAttempt(attempt) => {
+                if attempt.id <= self.last_service_id {
+                    return Err("reused service generation".into());
+                }
+                self.clock(attempt.now_ns)?;
+                self.last_service_id = attempt.id;
+                let generation = if attempt.kind == crate::service::Kind::Deadman {
+                    self.apply_inner(&Event::DeadmanRequested {
+                        now_ns: attempt.now_ns,
+                    })?;
+                    Some(self.safety.renewal_generation)
+                } else {
+                    None
+                };
+                crate::service::begin(
+                    &mut self.services,
+                    &mut self.requests,
+                    attempt,
+                    generation,
+                    self.config.maximum_commands,
+                )?;
+            }
+            Event::ServiceRenewed {
+                id,
+                now_ns,
+                countdown_ms,
+                evidence_hash,
+            } => {
+                let generation = self
+                    .services
+                    .get(id)
+                    .and_then(|r| r.deadman_generation)
+                    .ok_or("missing renewal attempt")?;
+                self.apply_inner(&Event::DeadmanConfirmed {
+                    now_ns: *now_ns,
+                    generation,
+                    countdown_ms: *countdown_ms,
+                })?;
+                crate::service::finish(
+                    &mut self.services,
+                    &mut self.requests,
+                    *id,
+                    Some(evidence_hash),
+                )?;
+            }
+            Event::ServiceResponse { id, raw } => {
+                if !self.services.contains_key(id) || raw.is_empty() {
+                    return Err("unsolicited service response".into());
+                }
+            }
+            Event::ServiceResult { id, evidence_hash } => {
+                crate::service::finish(
+                    &mut self.services,
+                    &mut self.requests,
+                    *id,
+                    evidence_hash.as_deref(),
+                )?;
+            }
+            Event::BindAdapter { fingerprint } => {
+                if fingerprint.len() != 64
+                    || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+                    || self
+                        .adapter_binding
+                        .as_ref()
+                        .is_some_and(|old| old != fingerprint)
+                    || (self.adapter_binding.is_none()
+                        && self.commands.values().any(|i| {
+                            matches!(
+                                i.status,
+                                CommandStatus::Attempted
+                                    | CommandStatus::Unknown
+                                    | CommandStatus::Confirmed
+                            )
+                        }))
+                {
+                    return Err("adapter binding mismatch or unsafe legacy migration".into());
+                }
+                self.adapter_binding = Some(fingerprint.clone());
+            }
+            Event::ContractChanged { contract } => {
+                contract.validate()?;
+                let old = &self.config.contract;
+                if old.identity.venue != contract.identity.venue
+                    || old.identity.account != contract.identity.account
+                    || old.identity.instrument != contract.identity.instrument
+                    || old.identity.settlement_currency != contract.identity.settlement_currency
+                    || contract.identity.rules_version <= old.identity.rules_version
+                    || old.units().price_decimals != contract.units().price_decimals
+                    || old.units().quantity_decimals != contract.units().quantity_decimals
+                    || old.money_decimals != contract.money_decimals
+                    || old.notional_multiplier()? != contract.notional_multiplier()?
+                {
+                    return Err(
+                        "rule change alters accounting identity or does not advance version".into(),
+                    );
+                }
+                let ids: Vec<_> = self
+                    .commands
+                    .iter()
+                    .filter(|(_, i)| {
+                        matches!(i.status, CommandStatus::Waiting | CommandStatus::Prepared)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in ids {
+                    let intent = self
+                        .commands
+                        .get(&id)
+                        .ok_or("missing stale intent")?
+                        .clone();
+                    if intent.status == CommandStatus::Prepared {
+                        let target = Self::target(&intent.command)?;
+                        let order = self.orders.get_mut(&target).ok_or("missing stale order")?;
+                        order.order.reject_command()?;
+                        if let Some(price) = intent.previous_price {
+                            order.price = price;
+                        }
+                    }
+                    self.commands
+                        .get_mut(&id)
+                        .ok_or("missing stale command")?
+                        .status = CommandStatus::Abandoned;
+                }
+                self.config.contract = (**contract).clone();
+                self.health = None;
+                self.safety.health = None;
+                self.continuous = None;
+                self.last_continuous = None;
+                self.continuous_state = None;
+                self.continuous_time = None;
+                self.recovery = None;
+                self.halted.insert("reconciliation_required".into());
+            }
+            Event::RequestPolicyChanged {
+                version,
+                limits,
+                command_costs,
+            } => {
+                let fresh = crate::request_budget::ManagedRequests::new(
+                    *version,
+                    limits.clone(),
+                    command_costs.clone(),
+                    self.requests.budget.maximum_reservations,
+                    self.requests.budget.maximum_windows,
+                )?;
+                self.requests.budget.reconfigure(*version, limits.clone())?;
+                self.requests.command_costs = fresh.command_costs;
+                self.health = None;
+                self.safety.health = None;
+            }
+            Event::Reconciliation(snapshot) => {
+                let report = crate::recovery::reconcile(self, snapshot)?;
+                self.clock(snapshot.completed_ns)?;
+                if report.issues.is_empty() {
+                    self.halted.remove("reconciliation_required");
+                } else {
+                    self.halted.insert("reconciliation_required".into());
+                }
+                self.recovery = Some(report);
+                self.health = None;
+                self.safety.health = None;
+            }
+            Event::ClearTrip {
+                reason,
+                reconciliation_hash,
+            } => {
+                let report = self
+                    .recovery
+                    .as_ref()
+                    .ok_or("clear trip requires reconciliation")?;
+                if !report.issues.is_empty()
+                    || report.snapshot_hash != *reconciliation_hash
+                    || report.completed_ns != self.clock_ns
+                    || reason == "reconciliation_required"
+                {
+                    return Err("trip clear lacks current complete recovery evidence".into());
+                }
+                self.halted.remove(reason);
+                if self.halted.is_empty() {
+                    self.safety.emergency_reason = None;
+                }
+            }
+            Event::TransportEvidence {
+                command_id,
+                evidence_hash,
+            } => {
+                if evidence_hash.len() != 64
+                    || !evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    || self.commands.get(command_id).is_none_or(|c| {
+                        !matches!(c.status, CommandStatus::Attempted | CommandStatus::Unknown)
+                    })
+                {
+                    return Err("transport evidence lacks an admitted attempt".into());
+                }
+                if self
+                    .transport_evidence
+                    .get(command_id)
+                    .is_some_and(|old| old != evidence_hash)
+                {
+                    return Err("conflicting transport evidence".into());
+                }
+                self.transport_evidence
+                    .insert(*command_id, evidence_hash.clone());
+            }
+            Event::EvidenceFrame(frame) => {
+                frame.validate(self.config.maximum_frame_facts)?;
+                if frame.identity != self.config.contract.identity {
+                    return Err("input belongs to another account/product".into());
+                }
+                if let Some((sequence, hash)) = self.source_sequences.get(&frame.source) {
+                    if frame.sequence == *sequence && frame.evidence_hash == *hash {
+                        return Ok(());
+                    }
+                    if frame.sequence <= *sequence {
+                        return Err("duplicate/conflicting or backward input source".into());
+                    }
+                } else if self.source_sequences.len() >= self.config.maximum_sources {
+                    return Err("input-source capacity exceeded".into());
+                }
+                self.clock(frame.receive_ns)?;
+                for fact in &frame.facts {
+                    use crate::input::Fact;
+                    let event = match fact {
+                        Fact::OfficialMark(mark) => {
+                            if mark.receive_ns != frame.receive_ns {
+                                return Err("official mark frame clock mismatch".into());
+                            }
+                            Event::OfficialMark(mark.clone())
+                        }
+                        Fact::PublicTrade(trade) => {
+                            if trade.receive_ns != frame.receive_ns {
+                                return Err("public trade frame clock mismatch".into());
+                            }
+                            Event::PublicTrade(trade.clone())
+                        }
+                        Fact::Ticker(ticker) => {
+                            if ticker.receive_ns != frame.receive_ns {
+                                return Err("ticker frame clock mismatch".into());
+                            }
+                            Event::Ticker(ticker.clone())
+                        }
+                        Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
+                        Fact::BookDelta(d) => Event::BookDelta(d.clone()),
+                        Fact::BookInvalid(reason) => Event::BookInvalid {
+                            reason: reason.clone(),
+                        },
+                        Fact::Fill { order_id, trade } => Event::Fill {
+                            order_id: *order_id,
+                            trade: trade.clone(),
+                        },
+                        Fact::Receipt(r) => Event::Receipt(r.clone()),
+                        Fact::Cash { id, delta } => Event::Cash {
+                            id: id.clone(),
+                            delta: *delta,
+                        },
+                        Fact::Health(h) => {
+                            if h.observed_ns != frame.receive_ns {
+                                return Err("health frame clock mismatch".into());
+                            }
+                            Event::Health(h.clone())
+                        }
+                        Fact::RequestCounters { time, counters } => Event::RequestCounters {
+                            time: *time,
+                            counters: counters.clone(),
+                        },
+                        Fact::Deadman {
+                            generation,
+                            countdown_ms,
+                        } => Event::DeadmanConfirmed {
+                            now_ns: frame.receive_ns,
+                            generation: *generation,
+                            countdown_ms: *countdown_ms,
+                        },
+                    };
+                    self.apply_inner(&event)?;
+                }
+                if let Some(observation) = &frame.continuous {
+                    let update = self.apply_inner(&Event::ContinuousEvidence {
+                        flow_id: observation.flow_id.clone(),
+                        label: observation.label.clone(),
+                        received: frame
+                            .delivered
+                            .as_ref()
+                            .ok_or("missing delivered observation")?
+                            .clone(),
+                        options: observation.options.clone(),
+                    });
+                    if let Err(reason) = update {
+                        // Real fills/cash/book facts cannot be rolled back because
+                        // a statistical model does not support the new observation.
+                        self.model_fault = Some(reason);
+                        self.halted.insert("model_observation_unsupported".into());
+                        if let Some(health) = &mut self.health {
+                            health.strategy_valid_until_ns = frame.receive_ns;
+                        }
+                        self.safety.health = None;
+                    }
+                }
+                self.source_sequences.insert(
+                    frame.source.clone(),
+                    (frame.sequence, frame.evidence_hash.clone()),
+                );
+            }
+            Event::OfficialMark(mark) => {
+                if mark.price_atoms <= 0
+                    || self
+                        .official_mark
+                        .as_ref()
+                        .is_some_and(|old| mark.receive_ns < old.receive_ns)
+                {
+                    return Err("invalid or backward official mark evidence".into());
+                }
+                self.clock(mark.receive_ns)?;
+                self.official_mark = Some(mark.clone());
+                self.health = None;
+                self.safety.health = None;
+                let wealth = self.ledger.wealth(mark.price_atoms)?;
+                let loss = self
+                    .config
+                    .initial_cash
+                    .checked_sub(wealth)
+                    .ok_or("mark loss overflow")?
+                    .max(0);
+                if wealth < self.config.mandate.protected_product_atoms
+                    || loss > self.config.mandate.maximum_loss_product_atoms
+                {
+                    self.halted.insert("mark_loss_limit".into());
+                }
+            }
+            Event::PublicTrade(trade) => {
+                self.clock(trade.receive_ns)?;
+                if self
+                    .last_public_trade
+                    .as_ref()
+                    .is_some_and(|t| trade.trade_id <= t.trade_id)
+                {
+                    return Err("public trade identifier regression".into());
+                }
+                if trade.price <= 0 || trade.quantity <= 0 {
+                    return Err("invalid public trade amount".into());
+                }
+                self.last_public_trade = Some(trade.clone());
+                self.health = None;
+                self.safety.health = None;
+            }
+            Event::Ticker(ticker) => {
+                self.clock(ticker.receive_ns)?;
+                if self
+                    .last_ticker
+                    .as_ref()
+                    .is_some_and(|t| ticker.receive_ns <= t.receive_ns)
+                {
+                    return Err("ticker timestamp regression".into());
+                }
+                if ticker.bid <= 0 || ticker.ask <= 0 || ticker.bid >= ticker.ask {
+                    return Err("crossed or invalid ticker".into());
+                }
+                self.last_ticker = Some(ticker.clone());
+                self.health = None;
+                self.safety.health = None;
+            }
+            Event::BookSnapshot(snapshot) => {
+                self.clock(snapshot.receive_ns)?;
+                self.book.snapshot(snapshot)?;
+                self.health = None;
+                self.safety.health = None;
+            }
+            Event::BookDelta(delta) => {
+                self.clock(delta.receive_ns)?;
+                if self.book.delta(delta).is_err() {
+                    self.health = None;
+                    self.safety.health = None;
+                }
+            }
+            Event::BookInvalid { reason } => {
+                if reason.is_empty() {
+                    return Err("empty book invalidation".into());
+                }
+                self.book.invalid = Some(reason.clone());
+                self.health = None;
+                self.safety.health = None;
+            }
+            Event::ReplaceObservedModel {
+                artifact,
+                initial,
+                received,
+                previous_artifact_hash,
+                evidence_hash,
+                expected_sequence,
+                now_ns,
+            } => {
+                if *expected_sequence != self.sequence {
+                    return Err("stale model replacement evidence".into());
+                }
+                self.clock(*now_ns)?;
+                self.check_delivered(received, *now_ns)?;
+                artifact.validate()?;
+                let previous = self.continuous.as_ref().ok_or("observed model missing")?;
+                if self.continuous_state.is_none()
+                    || self.continuous_time != Some(received.time)
+                    || previous_artifact_hash != &crate::joint::controller::fingerprint(previous)?
+                    || evidence_hash.len() != 64
+                    || !evidence_hash.bytes().all(|v| v.is_ascii_hexdigit())
+                    || !artifact
+                        .model
+                        .identity
+                        .same_market_rules(&self.config.contract.identity)
+                    || artifact.model.identity.model_version
+                        <= previous.model.identity.model_version
+                    || artifact.model.feature_version != previous.model.feature_version
+                    || artifact.model.observation_version != previous.model.observation_version
+                    || artifact.model.dimension != previous.model.dimension
+                    || artifact.model.hidden_states != previous.model.hidden_states
+                    || crate::joint::controller::fingerprint(&artifact.binding.features)?
+                        != crate::joint::controller::fingerprint(&previous.binding.features)?
+                    || crate::joint::controller::fingerprint(&artifact.model.risk_budgets)?
+                        != crate::joint::controller::fingerprint(&previous.model.risk_budgets)?
+                    || artifact.value.slices.first().map(|s| s.time)
+                        != previous.value.slices.first().map(|s| s.time)
+                    || *now_ns >= artifact.expires_ns
+                {
+                    return Err(
+                        "model replacement changes session, evidence, market or risk contract"
+                            .into(),
+                    );
+                }
+                artifact.model.probabilities(initial)?;
+                artifact.value.domain.weights(initial)?;
+                artifact
+                    .value
+                    .value(received.time, initial, &artifact.value.model_version)?;
+                artifact.check_received(self, initial, received)?;
+                for (budget, remaining) in artifact
+                    .model
+                    .risk_budgets
+                    .iter()
+                    .zip(&self.continuous_resources)
+                {
+                    let resource = initial.coordinates[budget.axis];
+                    if resource < budget.minimum || resource > *remaining {
+                        return Err("model replacement replenishes risk budget".into());
+                    }
+                }
+                self.continuous_resources = artifact
+                    .model
+                    .risk_budgets
+                    .iter()
+                    .map(|b| initial.coordinates[b.axis])
+                    .collect();
+                self.continuous = Some((**artifact).clone());
+                self.continuous_state = Some((**initial).clone());
+                self.continuous_time = Some(received.time);
+                self.model_fault = None;
+                self.halted.remove("model_observation_unsupported");
+                self.last_continuous = None;
+            }
+            Event::ObservedPrior {
+                initial,
+                received,
+                model_hash,
+                evidence_hash,
+                now_ns,
+            } => {
+                self.clock(*now_ns)?;
+                if self.continuous_state.is_some()
+                    || self.last_continuous.is_some()
+                    || evidence_hash.len() != 64
+                    || !evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err("invalid or repeated observed local prior".into());
+                }
+                self.check_delivered(received, *now_ns)?;
+                let artifact = self.continuous.as_ref().ok_or("observed model missing")?;
+                if model_hash != &crate::joint::controller::fingerprint(&artifact.model)?
+                    || *now_ns >= artifact.expires_ns
+                {
+                    return Err("observed prior model identity or expiry mismatch".into());
+                }
+                artifact.model.probabilities(initial)?;
+                artifact.value.domain.weights(initial)?;
+                artifact
+                    .value
+                    .value(received.time, initial, &artifact.value.model_version)?;
+                artifact.check_received(self, initial, received)?;
+                for (budget, resource) in artifact
+                    .model
+                    .risk_budgets
+                    .iter()
+                    .zip(&self.continuous_resources)
+                {
+                    if initial.coordinates[budget.axis] != *resource {
+                        return Err("observed prior changes delegated risk resource".into());
+                    }
+                }
+                self.continuous_state = Some((**initial).clone());
+                self.continuous_time = Some(received.time);
+                self.model_fault = None;
+                self.halted.remove("model_observation_unsupported");
+            }
+            Event::InstallContinuous {
+                artifact,
+                risk_resources,
+            } => {
+                artifact.validate()?;
+                if !artifact
+                    .model
+                    .identity
+                    .same_market_rules(&self.config.contract.identity)
+                    || self.continuous.is_some()
+                    || self.orders.values().any(|o| !o.order.terminal)
+                {
+                    return Err("continuous artifact changes active session or account".into());
+                }
+                if risk_resources.len() != artifact.model.risk_budgets.len()
+                    || risk_resources
+                        .iter()
+                        .zip(&artifact.model.risk_budgets)
+                        .any(|(r, b)| !r.is_finite() || *r < b.minimum || *r > b.maximum)
+                {
+                    return Err("continuous path-risk resource dimension/domain mismatch".into());
+                }
+                self.continuous_resources = risk_resources.clone();
+                self.continuous = Some((**artifact).clone());
+                self.continuous_state = None;
+                self.continuous_time = None;
+            }
+            Event::ContinuousEvidence {
+                flow_id,
+                label,
+                received,
+                options,
+            } => {
+                self.clock(seconds_ns(received.time)?)?;
+                self.check_delivered(received, seconds_ns(received.time)?)?;
+                let artifact = self.continuous.as_ref().ok_or("continuous model missing")?;
+                let initial = self
+                    .continuous_state
+                    .as_ref()
+                    .ok_or("continuous filter not initialized")?;
+                let start = self
+                    .continuous_time
+                    .ok_or("continuous filter clock missing")?;
+                if received.time <= start {
+                    return Err("duplicate or backward continuous evidence".into());
+                }
+                if let Some(last) = &self.last_continuous
+                    && let crate::joint::qvi::Choice::Wait(id) = &last.decision.choice
+                    && id != flow_id
+                {
+                    return Err("observation is conditioned on a different active flow".into());
+                }
+                let (next, _) = artifact.model.receive(
+                    initial,
+                    flow_id,
+                    start,
+                    received.time,
+                    label.as_deref(),
+                    options,
+                )?;
+                artifact.value.domain.weights(&next)?;
+                artifact.check_received(self, &next, received)?;
+                self.continuous_resources = artifact
+                    .model
+                    .risk_budgets
+                    .iter()
+                    .map(|b| next.coordinates[b.axis])
+                    .collect();
+                self.continuous_state = Some(next);
+                self.continuous_time = Some(received.time);
+            }
+            Event::ContinuousDecision {
+                proposal,
+                delivered,
+            } => {
+                if proposal.engine_sequence != self.sequence {
+                    return Err("parallel controller or stale continuous proposal".into());
+                }
+                let state_snapshot = self.clone();
+                let artifact = self
+                    .continuous
+                    .as_mut()
+                    .ok_or("continuous value artifact missing")?;
+                let expected = artifact.propose(&state_snapshot, delivered, proposal.now_ns)?;
+                if crate::joint::controller::fingerprint(&expected)?
+                    != crate::joint::controller::fingerprint(proposal.as_ref())?
+                {
+                    return Err("continuous plan/value certificate mismatch".into());
+                }
+                if self
+                    .last_continuous
+                    .as_ref()
+                    .is_some_and(|last| proposal.now_ns <= last.now_ns)
+                {
+                    return Err("continuous decision did not advance physical time".into());
+                }
+                self.check_delivered(delivered, proposal.now_ns)?;
+                self.prepare(&proposal.plan, proposal.now_ns, proposal.expires_ns)?;
+                let artifact = self
+                    .continuous
+                    .as_ref()
+                    .ok_or("continuous artifact missing")?;
+                let mut next = proposal.decision.state.clone();
+                if let crate::joint::qvi::Choice::Intervene(id) = &proposal.decision.choice {
+                    use crate::joint::qvi::InformationModel;
+                    let intervention = artifact
+                        .model
+                        .interventions(delivered.time, &next)?
+                        .into_iter()
+                        .find(|a| &a.id == id)
+                        .ok_or("missing selected intervention")?;
+                    if intervention.outcomes.len() != 1 || intervention.outcomes[0].0 != 1.0 {
+                        return Err(
+                            "command submission cannot observe a latent random outcome".into()
+                        );
+                    }
+                    next = intervention.outcomes[0].1.clone();
+                }
+                self.continuous_resources = artifact
+                    .model
+                    .risk_budgets
+                    .iter()
+                    .map(|b| next.coordinates[b.axis])
+                    .collect();
+                self.continuous_state = Some(next);
+                self.continuous_time = Some(delivered.time);
+                self.last_continuous = Some((**proposal).clone());
+            }
+            Event::DeadmanRequested { now_ns } => {
+                self.clock(*now_ns)?;
+                self.healthy(*now_ns)?;
+                self.safety.tick(*now_ns / 1_000_000)?;
+                self.safety
+                    .request_renewal(self.config.contract.identity.rules_version)?;
+            }
+            Event::DeadmanConfirmed {
+                now_ns,
+                generation,
+                countdown_ms,
+            } => {
+                self.clock(*now_ns)?;
+                self.safety.tick(*now_ns / 1_000_000)?;
+                self.safety.confirm_renewal(*generation, *countdown_ms)?;
+            }
+            Event::ChargeExperiment { id, loss } => {
+                self.safety.charge_experiment(id, *loss)?;
+                self.safety.check_budget(&self.config.mandate)?;
+            }
+            Event::Health(h) => {
+                self.clock(h.observed_ns)?;
+                if h.valid_until_ns <= h.observed_ns
+                    || h.mark_price <= 0
+                    || h.equity < 0
+                    || h.free_margin < 0
+                    || h.reconciled_position != self.ledger.position
+                    || self.ledger.missing_fees() != 0
+                    || self
+                        .health
+                        .as_ref()
+                        .is_some_and(|old| h.facts_version <= old.facts_version)
+                    || self.commands.values().any(|i| {
+                        matches!(i.status, CommandStatus::Attempted | CommandStatus::Unknown)
+                    })
+                {
+                    return Err("incomplete or stale reconciliation evidence".into());
+                }
+                if self.book.invalid.is_some()
+                    || h.book_epoch != self.book.epoch
+                    || h.book_sequence != self.book.sequence
+                {
+                    return Err("health evidence disagrees with canonical book".into());
+                }
+                if h.public_valid_until_ns <= h.observed_ns
+                    || h.private_valid_until_ns <= h.observed_ns
+                    || h.strategy_valid_until_ns <= h.observed_ns
+                    || h.transport_valid_until_ns <= h.observed_ns
+                    || h.book_epoch == 0
+                    || h.book_sequence == 0
+                {
+                    return Err("invalid public/private/strategy health evidence".into());
+                }
+                self.safety.tick(h.observed_ns / 1_000_000)?;
+                let loss = self
+                    .config
+                    .initial_cash
+                    .checked_sub(self.ledger.wealth(h.mark_price)?)
+                    .ok_or("loss overflow")?
+                    .max(0);
+                self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
+                let notional = self.config.contract.notional(
+                    h.mark_price,
+                    self.ledger
+                        .position
+                        .checked_abs()
+                        .ok_or("position overflow")?,
+                )?;
+                self.safety.health = Some(crate::safety::Health {
+                    observed_at_ms: h.observed_ns / 1_000_000,
+                    public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
+                    private_valid_until_ms: h.private_valid_until_ns / 1_000_000,
+                    strategy_valid_until_ms: h.strategy_valid_until_ns / 1_000_000,
+                    account_valid_until_ms: h.valid_until_ns / 1_000_000,
+                    transport_valid_until_ms: h.transport_valid_until_ns / 1_000_000,
+                    book_epoch: h.book_epoch,
+                    book_sequence: h.book_sequence,
+                    mark: h.mark_price,
+                    rules_version: self.config.contract.identity.rules_version,
+                    isolated_equity: h.equity,
+                    maintenance_and_exit: self.config.contract.required_margin(notional)?,
+                    free_margin: h.free_margin,
+                });
+                self.safety.check_budget(&self.config.mandate)?;
+                if self.official_mark.is_none() {
+                    self.official_mark = Some(crate::facts::OfficialMark {
+                        price_atoms: h.mark_price,
+                        receive_ns: h.observed_ns,
+                    });
+                }
+                self.health = Some(h.clone());
+                if self.recovery.as_ref().is_none_or(|r| !r.issues.is_empty()) {
+                    return Err("health cannot bypass complete account reconciliation".into());
+                }
+                self.activate_ready(h.observed_ns)?;
+            }
+            Event::Prepare {
+                plan,
+                now_ns,
+                expires_ns,
+            } => {
+                // External/manual plans cannot inject a parallel strategy.
+                if plan
+                    .commands
+                    .iter()
+                    .any(|c| !matches!(c.action, Action::Cancel { .. } | Action::Reduce { .. }))
+                {
+                    return Err("risk-increasing plans require the unified controller".into());
+                }
+                self.prepare(plan, *now_ns, *expires_ns)?;
+            }
+            Event::RequestCounters { time, counters } => {
+                self.requests.budget.reconcile(*time, counters)?
+            }
+            Event::ProtectRequests { costs } => self.requests.budget.protect(costs.clone())?,
+            Event::RequestCooldown { until_server_ms } => {
+                self.requests.budget.cooldown(*until_server_ms)
+            }
+            Event::ExpireUnsent { now_ns } => {
+                self.clock(*now_ns)?;
+                let expired: Vec<_> = self
+                    .commands
+                    .iter()
+                    .filter(|(_, c)| {
+                        matches!(c.status, CommandStatus::Waiting | CommandStatus::Prepared)
+                            && *now_ns >= c.expires_ns
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in expired {
+                    let intent = self
+                        .commands
+                        .get(&id)
+                        .ok_or("expired intent missing")?
+                        .clone();
+                    if intent.status == CommandStatus::Prepared {
+                        let order_id = Self::target(&intent.command)?;
+                        let order = self
+                            .orders
+                            .get_mut(&order_id)
+                            .ok_or("expired order missing")?;
+                        order.order.reject_command()?;
+                        if let Some(price) = intent.previous_price {
+                            order.price = price;
+                        }
+                    }
+                    self.commands
+                        .get_mut(&id)
+                        .ok_or("expired command missing")?
+                        .status = CommandStatus::Abandoned;
+                }
+                self.activate_ready(*now_ns)?;
+            }
+            Event::CompleteSession => {
+                if self.ledger.position != 0
+                    || self.orders.values().any(|o| !o.order.terminal)
+                    || self.commands.values().any(|i| {
+                        !matches!(
+                            i.status,
+                            CommandStatus::Confirmed
+                                | CommandStatus::Rejected
+                                | CommandStatus::Abandoned
+                        )
+                    })
+                {
+                    return Err("session has unresolved inventory or commands".into());
+                }
+                self.healthy(self.clock_ns)?;
+                self.continuous = None;
+                self.last_continuous = None;
+            }
+            Event::Attempt {
+                command_id,
+                now_ns,
+                accounting_time,
+            } => {
+                self.clock(*now_ns)?;
+                let intent = self
+                    .commands
+                    .get(command_id)
+                    .ok_or("unknown command")?
+                    .clone();
+                if intent.status != CommandStatus::Prepared
+                    || *now_ns >= intent.expires_ns
+                    || intent.rule_version != self.config.contract.identity.rules_version
+                {
+                    return Err("stale or already attempted intent".into());
+                }
+                match &intent.command.action {
+                    Action::Cancel { .. } => {}
+                    Action::Reduce { side, lots, .. } => {
+                        self.reconciled(*now_ns)?;
+                        let quantity = lots
+                            .checked_mul(self.config.contract.units().lot)
+                            .ok_or("reduce quantity overflow")?;
+                        if i64::from(*side) != -self.ledger.position.signum()
+                            || quantity
+                                > self
+                                    .ledger
+                                    .position
+                                    .checked_abs()
+                                    .ok_or("position overflow")?
+                        {
+                            return Err(
+                                "reduce intent no longer matches confirmed inventory".into()
+                            );
+                        }
+                    }
+                    _ => self.check_risk(*now_ns)?,
+                }
+                self.safety.tick(*now_ns / 1_000_000)?;
+                if matches!(
+                    intent.command.action,
+                    Action::Post { .. } | Action::Amend { .. }
+                ) && (!self
+                    .safety
+                    .healthy(self.config.contract.identity.rules_version)
+                    || !self.safety.armed())
+                {
+                    return Err("independent health/deadman gate is not armed".into());
+                }
+                self.safety.check_budget(&self.config.mandate)?;
+                let (kind, purpose) = match &intent.command.action {
+                    Action::Post { .. } => ("place", crate::request_budget::Purpose::IncreaseRisk),
+                    Action::Amend { .. } => ("amend", crate::request_budget::Purpose::IncreaseRisk),
+                    Action::Cancel { .. } => ("cancel", crate::request_budget::Purpose::Safety),
+                    Action::Reduce { .. } => ("reduce", crate::request_budget::Purpose::Safety),
+                };
+                let costs = self
+                    .requests
+                    .command_costs
+                    .get(kind)
+                    .ok_or("request costs absent")?
+                    .clone();
+                let request_id = format!("core/{command_id}");
+                let version = self.requests.budget.version;
+                let serial = self.requests.budget.reserve(
+                    &request_id,
+                    version,
+                    costs,
+                    *accounting_time,
+                    purpose,
+                )?;
+                self.requests.budget.begin_attempt(
+                    &request_id,
+                    version,
+                    serial,
+                    *accounting_time,
+                )?;
+                let command = self.commands.get_mut(command_id).ok_or("missing command")?;
+                command.status = CommandStatus::Attempted;
+                command.request_serial = Some(serial);
+            }
+            Event::Timeout { command_id } => {
+                let intent = self.commands.get_mut(command_id).ok_or("unknown command")?;
+                if !matches!(
+                    intent.status,
+                    CommandStatus::Attempted | CommandStatus::Unknown
+                ) {
+                    return Err("timeout without send attempt".into());
+                }
+                intent.status = CommandStatus::Unknown;
+                self.requests.budget.mark_unknown(
+                    &format!("core/{command_id}"),
+                    intent.request_serial.ok_or("missing request serial")?,
+                )?;
+                let id = Self::target(&intent.command)?;
+                self.orders
+                    .get_mut(&id)
+                    .ok_or("missing order")?
+                    .order
+                    .timeout();
+                self.health = None;
+                self.halted.insert("reconciliation_required".into());
+            }
+            Event::Receipt(receipt) => {
+                let intent = self
+                    .commands
+                    .get(&receipt.command_id)
+                    .ok_or("unknown receipt command")?
+                    .clone();
+                if intent.receipt.as_ref() == Some(receipt) {
+                    return Ok(());
+                }
+                if !matches!(
+                    intent.status,
+                    CommandStatus::Attempted | CommandStatus::Unknown
+                ) || receipt.evidence.trim().is_empty()
+                {
+                    return Err("receipt lacks attempt or authoritative evidence".into());
+                }
+                let id = Self::target(&intent.command)?;
+                let order = self.orders.get_mut(&id).ok_or("receipt order absent")?;
+                if receipt.accepted {
+                    let expected_total = match &intent.command.action {
+                        Action::Post { lots, .. } | Action::Reduce { lots, .. } => lots
+                            .checked_mul(self.config.contract.units().lot)
+                            .ok_or("receipt quantity overflow")?,
+                        Action::Amend { total_lots, .. } => total_lots
+                            .checked_mul(self.config.contract.units().lot)
+                            .ok_or("receipt quantity overflow")?,
+                        Action::Cancel { .. } => order.order.total,
+                    };
+                    if receipt.total != expected_total {
+                        return Err("receipt changes durable order quantity".into());
+                    }
+                    if matches!(intent.command.action, Action::Cancel { .. }) && !receipt.terminal {
+                        return Err("cancel receipt is not terminal".into());
+                    }
+                    order
+                        .order
+                        .reconcile(receipt.total, receipt.filled, receipt.terminal)?;
+                    if let Action::Amend {
+                        new_generation,
+                        price,
+                        ..
+                    } = intent.command.action
+                    {
+                        order.generation = new_generation;
+                        order.price = price
+                            .checked_mul(self.config.contract.units().tick)
+                            .ok_or("price overflow")?;
+                    }
+                } else {
+                    order.order.reject_command()?;
+                    if let Some(price) = intent.previous_price {
+                        order.price = price;
+                    }
+                }
+                let item = self
+                    .commands
+                    .get_mut(&receipt.command_id)
+                    .ok_or("missing receipt command")?;
+                item.status = if receipt.accepted {
+                    CommandStatus::Confirmed
+                } else {
+                    CommandStatus::Rejected
+                };
+                item.resolved_evidence = Some(receipt.evidence.clone());
+                item.receipt = Some(receipt.clone());
+                self.requests.budget.resolve(
+                    &format!("core/{}", receipt.command_id),
+                    intent
+                        .request_serial
+                        .ok_or("missing receipt request serial")?,
+                )?;
+                self.health = None;
+                self.activate_ready(self.clock_ns)?;
+            }
+            Event::Fill { order_id, trade } => {
+                let order = self.orders.get_mut(order_id).ok_or("orphan execution")?;
+                if trade.side != order.order.side {
+                    return Err("execution side mismatch".into());
+                }
+                let position_delta = order.order.fill(trade.id, trade.quantity)?;
+                if self.ledger.trade(trade.clone())? != position_delta {
+                    return Err("ledger and order fill identity disagree".into());
+                }
+                self.health = None;
+                self.safety.health = None;
+            }
+            Event::Cash { id, delta } => {
+                self.ledger.cash_event(id.clone(), *delta)?;
+                self.health = None;
+                self.safety.health = None;
+            }
+            Event::Trip { reason } => {
+                if reason.trim().is_empty() {
+                    return Err("empty core halt reason".into());
+                }
+                self.halted.insert(reason.clone());
+                self.health = None;
+                self.safety.health = None;
+                self.safety.emergency_reason = Some(reason.clone());
+            }
+            Event::Restart => {
+                for intent in self.commands.values_mut() {
+                    if matches!(
+                        intent.status,
+                        CommandStatus::Waiting | CommandStatus::Prepared
+                    ) {
+                        if intent.status == CommandStatus::Prepared {
+                            let id = Self::target(&intent.command)?;
+                            self.orders
+                                .get_mut(&id)
+                                .ok_or("missing unsent order")?
+                                .order
+                                .reject_command()?;
+                            if let Some(price) = intent.previous_price {
+                                self.orders
+                                    .get_mut(&id)
+                                    .ok_or("missing unsent order")?
+                                    .price = price;
+                            }
+                        }
+                        intent.status = CommandStatus::Abandoned;
+                    } else if intent.status == CommandStatus::Attempted {
+                        intent.status = CommandStatus::Unknown;
+                        let id = Self::target(&intent.command)?;
+                        self.orders
+                            .get_mut(&id)
+                            .ok_or("missing restarted order")?
+                            .order
+                            .timeout();
+                    }
+                }
+                self.requests.budget.after_restart();
+                self.recovery = None;
+                self.safety.restart();
+                self.continuous = None;
+                self.last_continuous = None;
+                self.continuous_state = None;
+                self.continuous_time = None;
+                self.health = None;
+                self.halted.insert("reconciliation_required".into());
+            }
+        }
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or("core state sequence overflow")?;
+        Ok(())
+    }
+}
+
+pub struct Engine {
+    state: State,
+    journal: Journal,
+}
+impl Engine {
+    pub fn create(path: &Path, config: Config, max_record: usize) -> Result<Self> {
+        let state = State::new(config.clone())?;
+        let mut journal = Journal::create(path, max_record)?;
+        journal.append(&Event::Initialize(Box::new(config)))?;
+        Ok(Self { state, journal })
+    }
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+    pub fn apply(&mut self, event: Event) -> Result<u64> {
+        let mut next = self.state.clone();
+        next.apply_inner(&event)?;
+        let sequence = self.journal.append(&event)?;
+        self.state = next;
+        Ok(sequence)
+    }
+    /// Returning a command is the durable handoff boundary. Failure after this
+    /// point is UNKNOWN; no automatic retry or replay of external effects.
+    pub fn take_command(
+        &mut self,
+        command_id: u64,
+        now_ns: u64,
+        accounting_time: crate::request_budget::TimeRange,
+    ) -> Result<Command> {
+        self.apply(Event::Attempt {
+            command_id,
+            now_ns,
+            accounting_time,
+        })?;
+        Ok(self.state.commands[&command_id].command.clone())
+    }
+    pub fn compile_continuous(
+        &mut self,
+        program: &crate::joint::compile::Program,
+        risk_resources: Vec<f64>,
+    ) -> Result<crate::joint::compile::Compiled> {
+        if !program
+            .identity
+            .same_market_rules(&self.state.config.contract.identity)
+        {
+            return Err("compiler program account/product identity mismatch".into());
+        }
+        let compiled = program.compile()?;
+        self.install_continuous(compiled.artifact.clone(), risk_resources)?;
+        Ok(compiled)
+    }
+    pub fn install_continuous(
+        &mut self,
+        artifact: crate::joint::qvi_runtime::Artifact,
+        risk_resources: Vec<f64>,
+    ) -> Result<u64> {
+        self.apply(Event::InstallContinuous {
+            artifact: Box::new(artifact),
+            risk_resources,
+        })
+    }
+    pub fn decide_continuous(
+        &mut self,
+        delivered: Delivered,
+        now_ns: u64,
+    ) -> Result<crate::joint::qvi_runtime::Proposal> {
+        let state = self.state.clone();
+        let artifact = self
+            .state
+            .continuous
+            .as_mut()
+            .ok_or("continuous value artifact missing")?;
+        let proposal = artifact.propose(&state, &delivered, now_ns)?;
+        self.apply(Event::ContinuousDecision {
+            proposal: Box::new(proposal.clone()),
+            delivered,
+        })?;
+        Ok(proposal)
+    }
+    /// End-of-session and emergency cancellation do not depend on forecasts.
+    /// A pending/UNKNOWN command must be reconciled before another command on
+    /// that order; a cancel request never proves the inventory disappeared.
+    pub fn emergency_plan(&self, first_command_id: u64) -> Result<Plan> {
+        let mut commands = Vec::new();
+        let mut id = first_command_id;
+        for (order_id, managed) in &self.state.orders {
+            if managed.order.terminal {
+                continue;
+            }
+            if managed.order.pending != Pending::None {
+                return Err("reconcile pending order before emergency continuation".into());
+            }
+            commands.push(Command {
+                id,
+                after_ack: Vec::new(),
+                action: Action::Cancel {
+                    key: crate::joint::market::OrderKey {
+                        id: *order_id,
+                        generation: managed.generation,
+                    },
+                },
+            });
+            id = id.checked_add(1).ok_or("emergency identity overflow")?;
+        }
+        if commands.is_empty() && self.state.ledger.position != 0 {
+            let lot = self.state.config.contract.units().lot;
+            let quantity = self
+                .state
+                .ledger
+                .position
+                .checked_abs()
+                .ok_or("position overflow")?;
+            if quantity % lot != 0 {
+                return Err("residual inventory cannot be represented in model lots".into());
+            }
+            commands.push(Command {
+                id,
+                after_ack: Vec::new(),
+                action: Action::Reduce {
+                    side: -self.state.ledger.position.signum() as i8,
+                    lots: quantity / lot,
+                    limit: None,
+                },
+            });
+        }
+        Ok(Plan { commands })
+    }
+    pub fn resume(path: &Path, max_record: usize) -> Result<Self> {
+        let (journal, records) = Journal::resume(path, max_record)?;
+        let mut state: Option<State> = None;
+        for record in records {
+            let event: Event = serde_json::from_value(record.payload).map_err(|e| e.to_string())?;
+            match (&mut state, event) {
+                (None, Event::Initialize(config)) => state = Some(State::new(*config)?),
+                (Some(state), event) => state.apply_inner(&event)?,
+                _ => return Err("core journal missing initialization".into()),
+            }
+        }
+        let mut engine = Self {
+            state: state.ok_or("empty core journal")?,
+            journal,
+        };
+        engine.apply(Event::Restart)?;
+        Ok(engine)
+    }
+}
+
+fn seconds_ns(seconds: f64) -> Result<u64> {
+    let nanos = seconds * 1e9;
+    if !nanos.is_finite()
+        || nanos < 0.0
+        || nanos >= u64::MAX as f64
+        || (nanos - nanos.round()).abs() > 1e-3
+    {
+        return Err("core timestamp cannot be represented in nanoseconds".into());
+    }
+    Ok(nanos.round() as u64)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Work {
+    Reconcile,
+    ExpireUnsent { at_ns: u64 },
+    RefreshPublicBook,
+    RefreshHealth,
+    RenewDeadman,
+    DecideContinuous { at_ns: u64 },
+    Submit { command_id: u64 },
+    Emergency { plan: Plan },
+    FinishSession,
+    WaitUntil { at_ns: u64 },
+}
+impl Engine {
+    /// Scheduler is deliberately independent of network I/O. It emits work
+    /// from durable facts and the QVI's timer; an adapter never chooses prices,
+    /// quantities, TTL or recovery authority.
+    pub fn next_work(&self, now_ns: u64, next_command_id: u64) -> Result<Work> {
+        if now_ns < self.state.clock_ns {
+            return Err("scheduler clock regression".into());
+        }
+        if self.state.commands.values().any(|c| {
+            matches!(c.status, CommandStatus::Waiting | CommandStatus::Prepared)
+                && now_ns >= c.expires_ns
+        }) {
+            return Ok(Work::ExpireUnsent { at_ns: now_ns });
+        }
+        if self
+            .state
+            .commands
+            .values()
+            .any(|c| matches!(c.status, CommandStatus::Unknown))
+        {
+            return Ok(Work::Reconcile);
+        }
+        if self.state.book.invalid.is_some() {
+            return Ok(Work::RefreshPublicBook);
+        }
+        if !self.state.halted.is_empty() {
+            if self.state.halted.contains("reconciliation_required") {
+                return Ok(Work::Reconcile);
+            }
+            return Ok(Work::Emergency {
+                plan: self.emergency_plan(next_command_id)?,
+            });
+        }
+        let health = match &self.state.health {
+            Some(h)
+                if now_ns < h.valid_until_ns
+                    && now_ns < h.public_valid_until_ns
+                    && now_ns < h.private_valid_until_ns =>
+            {
+                h
+            }
+            _ => return Ok(Work::RefreshHealth),
+        };
+        if now_ns >= health.strategy_valid_until_ns {
+            return Ok(Work::Emergency {
+                plan: self.emergency_plan(next_command_id)?,
+            });
+        }
+        if let Some(artifact) = &self.state.continuous {
+            let end = artifact
+                .value
+                .slices
+                .first()
+                .ok_or("missing QVI terminal horizon")?
+                .time;
+            if now_ns >= artifact.expires_ns || now_ns >= seconds_ns(end)? {
+                if self.state.ledger.position == 0
+                    && self.state.orders.values().all(|o| o.order.terminal)
+                    && self.state.commands.values().all(|c| {
+                        matches!(
+                            c.status,
+                            CommandStatus::Confirmed
+                                | CommandStatus::Rejected
+                                | CommandStatus::Abandoned
+                        )
+                    })
+                {
+                    return Ok(Work::FinishSession);
+                }
+                return Ok(Work::Emergency {
+                    plan: self.emergency_plan(next_command_id)?,
+                });
+            }
+        }
+        // No send is automatically replayed. Attempted commands need a response
+        // or an explicit timeout event, even when a scheduler is called twice.
+        for (id, command) in &self.state.commands {
+            if command.status == CommandStatus::Prepared && now_ns < command.expires_ns {
+                if matches!(
+                    command.command.action,
+                    Action::Post { .. } | Action::Amend { .. }
+                ) {
+                    let mut safety = self.state.safety.clone();
+                    safety.tick(now_ns / 1_000_000)?;
+                    if !safety.armed() {
+                        return Ok(Work::RenewDeadman);
+                    }
+                }
+                return Ok(Work::Submit { command_id: *id });
+            }
+        }
+        let mut safety = self.state.safety.clone();
+        safety.tick(now_ns / 1_000_000)?;
+        if !safety.armed() {
+            return Ok(Work::RenewDeadman);
+        }
+        if self.state.continuous.is_some() {
+            let at_ns = if let Some(last) = &self.state.last_continuous {
+                seconds_ns(last.decision.next_review)?
+            } else {
+                now_ns
+            };
+            return Ok(if now_ns >= at_ns {
+                Work::DecideContinuous { at_ns: now_ns }
+            } else {
+                Work::WaitUntil { at_ns }
+            });
+        }
+        Ok(Work::WaitUntil {
+            at_ns: health.valid_until_ns,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Processed {
+    pub wal_sequence: u64,
+    pub proposal: Option<crate::joint::qvi_runtime::Proposal>,
+    pub next: Work,
+}
+impl Engine {
+    /// Complete non-network reactor step: persist and apply received evidence,
+    /// advance the joint information state, then run the one selected controller
+    /// if due. Returning Submit is advisory until take_command durably admits it.
+    pub fn process(
+        &mut self,
+        frame: crate::input::Frame,
+        next_command_id: u64,
+    ) -> Result<Processed> {
+        let now = frame.receive_ns;
+        let delivered = frame.delivered.clone();
+        let repeated = self
+            .state
+            .source_sequences
+            .get(&frame.source)
+            .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
+        let sequence = self.apply(Event::EvidenceFrame(Box::new(frame)))?;
+        let mut proposal = None;
+        let work = self.next_work(now, next_command_id)?;
+        if !repeated && matches!(work, Work::DecideContinuous { .. }) {
+            let received =
+                delivered.ok_or("scheduled QVI review requires current canonical observation")?;
+            proposal = Some(self.decide_continuous(received, now)?);
+        }
+        let next = self.next_work(now, next_command_id)?;
+        Ok(Processed {
+            wal_sequence: sequence,
+            proposal,
+            next,
+        })
+    }
+}
+
+impl Engine {
+    /// Fork a verified prefix into independent emergency storage after fencing
+    /// the former writer. A torn source tail is an error, never silently dropped.
+    pub fn fork_recovery(
+        source: &Path,
+        destination: &Path,
+        max_record: usize,
+        maximum_records: usize,
+        mut progress: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        if source == destination || maximum_records == 0 {
+            return Err("invalid emergency journal bounds".into());
+        }
+        let reader = Journal::reader(source, max_record)?;
+        let mut journal = Journal::create(destination, max_record)?;
+        let mut state = None;
+        for (index, row) in reader.enumerate() {
+            if index >= maximum_records {
+                return Err("source journal exceeds takeover record bound".into());
+            }
+            progress()?;
+            let row = row?;
+            let event: Event = serde_json::from_value(row.payload).map_err(|e| e.to_string())?;
+            match (&mut state, &event) {
+                (None, Event::Initialize(config)) => state = Some(State::new((**config).clone())?),
+                (Some(state), event) => state.apply_inner(event)?,
+                _ => return Err("source journal initialization missing".into()),
+            }
+            journal.append(&event)?;
+        }
+        let mut engine = Self {
+            state: state.ok_or("empty takeover source")?,
+            journal,
+        };
+        engine.apply(Event::Restart)?;
+        engine.apply(Event::Trip {
+            reason: "watchdog_takeover".into(),
+        })?;
+        Ok(engine)
+    }
+}

@@ -1,0 +1,98 @@
+{
+  "solve_finite_belief": {
+    "model": {
+      "times_ns": [
+        0,
+        5,
+        10
+      ],
+      "prior": [
+        0.5,
+        0.5
+      ],
+      "terminal_usdc": [
+        0,
+        0
+      ],
+      "maximum_nodes": 100,
+      "maximum_branches": 100,
+      "intervals": [
+        [
+          {
+            "id": "wait",
+            "rows": [
+              [
+                {
+                  "next_hidden": 0,
+                  "observation": "timer",
+                  "probability": 1.0,
+                  "reward_usdc": 10,
+                  "risk_hit": false
+                }
+              ],
+              [
+                {
+                  "next_hidden": 1,
+                  "observation": "timer",
+                  "probability": 1.0,
+                  "reward_usdc": -10,
+                  "risk_hit": false
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          {
+            "id": "buy",
+            "rows": [
+              [
+                {
+                  "next_hidden": 0,
+                  "observation": "timer",
+                  "probability": 1.0,
+                  "reward_usdc": 1,
+                  "risk_hit": false
+                }
+              ],
+              [
+                {
+                  "next_hidden": 1,
+                  "observation": "timer",
+                  "probability": 1.0,
+                  "reward_usdc": -1,
+                  "risk_hit": false
+                }
+              ]
+            ]
+          },
+          {
+            "id": "sell",
+            "rows": [
+              [
+                {
+                  "next_hidden": 0,
+                  "observation": "timer",
+                  "probability": 1.0,
+                  "reward_usdc": -1,
+                  "risk_hit": false
+                }
+              ],
+              [
+                {
+                  "next_hidden": 1,
+                  "observation": "timer",
+                  "probability": 1.0,
+                  "reward_usdc": 1,
+                  "risk_hit": false
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "risk_limit": 0,
+    "maximum_policies": 100
+  }
+}

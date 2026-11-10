@@ -93,7 +93,7 @@ jobs:
       # Runs the README replay/scenario/recover commands on synthetic data and checks
       # that journals are never overwritten and tampering is rejected.
       - name: CLI smoke
-        run: ./scripts/smoke.sh target/release/binance-mm
+        run: ./scripts/smoke.sh target/release/exchange-connectors
 
   audit:
     name: Dependency advisories (cargo audit)

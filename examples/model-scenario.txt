@@ -1,0 +1,12 @@
+Synthetic marginal-lot counterexample v1. This is not market data.
+Symbol SYNTHETICUSDC, tick-lot value 1 USDC, zero maker/taker fees.
+For either offered size: probability .5 fills only the first lot with net +1;
+probability .1 fills all offered lots with net -3 per filled lot;
+probability .4 rejects the synthetic new order without any fill.
+Entry price 100; profitable exit 101; adverse exit 97.
+The fixed continuation cancels residual quantity after a partial fill and exits
+filled inventory; all events in the label fixture are one second apart.
+Each ten-episode block has exactly five profitable, one adverse, four rejected.
+Fit block starts at 0, selection block at 100; final blocks at 200 and 300.
+The independent decision is at 400, with separate search and holdout seeds.
+Historical synthetic specification; the former direct-workflow command and fixture were removed.

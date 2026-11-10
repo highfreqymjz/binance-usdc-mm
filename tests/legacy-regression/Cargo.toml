@@ -1,0 +1,31 @@
+[package]
+name = "legacy-regression"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+autobins = false
+
+[lib]
+name = "binance_mm"
+[dependencies]
+exchange-connectors = { path = "../../crates/exchange-connectors" }
+mm-core = { path = "../../crates/mm-core" }
+binance-protocol = { path = "../../crates/binance-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+# Persistent (structurally shared) maps: O(1) state snapshots for atomic event application.
+imbl = { version = "7", features = ["serde"] }
+
+mio = { version = "1.2", features = ["os-poll", "net"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+webpki-roots = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[dev-dependencies]
+mm-core = { path = "../../crates/mm-core", features = ["fault-injection"] }
+tempfile = "3"
+rcgen = "0.14"

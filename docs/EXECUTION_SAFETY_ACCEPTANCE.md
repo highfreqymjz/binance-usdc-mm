@@ -1,6 +1,6 @@
 # 执行基础设施故障验收（2026-11-08）
 
-状态：本地安全合同已实现并通过本文列出的合成故障注入；整个生产执行基础设施仍处于实现中，未完成端到端验收。用户要求在模型/策略扩展之前优先完成此项。
+状态：本地安全合同已实现并通过本文列出的合成故障注入；整个生产执行基础设施仍处于实现中，未完成端到端验收。真实资金实验必须先完成相应执行安全；无资金的数学与公开数据研究按唯一总设计 Q0–Q2 推进。本文是既有执行验收记录，不是第二设计规范。
 
 ## 本轮文件与接口
 
@@ -41,3 +41,11 @@
 6. 在受控服务和获准环境中注入断网、长时间停机、限频、交易所错误、原始流乱序及账户活动；核验残余敞口，不能从合成测试外推“不可出错”。
 
 协议核对来源：[Binance USDⓈ-M Trade REST API](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)。countdownCancelAll 需重复续期，0 表示停用倒计时；本地安全合同拒绝以 0/错误值 ACK 激活许可。该文档核对不等于本账户能力实测。
+
+## 2026-11-08: Durable request accounting and authenticated wire gate
+
+Installed runtime-owned request capabilities/costs, counter reconciliation, protected contingency, cooldown and completed identity retirement as WAL events. BudgetedSendAttempt binds command generation, safety clock, inferred request purpose and capability costs; reservation/attempt debit and send flag commit in one state/WAL transaction. Legacy send events cannot bypass an installed managed budget. Restart retains uncertain debits and clears budget readiness. Definitive command evidence resolves accounting without refunding consumed capacity.
+
+WirePrepared persists exact normalized method/path/parameters after symbol/rule/unit/price/quantity checks. Same-generation replacement is rejected. transport::dispatch invokes the sender only after durable admission, then checks authority through its bounded write delay; failures keep UNKNOWN and debit. Signed REST adapter supports One-way LIMIT GTX, cancellation and limit amendment; credentials/signatures never enter serialized state. Hosts are restricted, redirects disabled, each request uses a fresh agent, mutations have no explicit retry loop, responses are bounded and HTTP success does not confirm an order. 429/418 preserve response evidence and latch cooldown; missing retry timing remains blocked conservatively. MARKET reduce-only is explicitly unsupported pending a separate validated market-order capability.
+
+Five new regressions inspect recoverable WAL inside the mock socket callback, assert a single request debit, no second send, UNKNOWN retention/restart gating, atomic rejection, post-WAL permission expiry, definitive response accounting/retirement and cancellation wire binding. Strict clippy and workspace regression were run. No real signed HTTP was invoked; authenticated venue fixtures/account mode/recovery/watchdog/controller scheduling remain incomplete. No credentials were read and no order was sent. This increment does not mark the system complete; current gaps are in IMPLEMENTATION_STATUS.md.

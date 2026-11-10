@@ -1,6 +1,6 @@
 Owner: Codex implementation, independent tests open for Fable to claim. Coordination: #5.
 
-Audit design sections 7-12, 14-15 and 25 against src/joint. The merged checkpoint is not full production acceptance.
+Audit FINAL_SYSTEM_DESIGN sections 3-8, 14 and 16-17 against src/joint. The following historical defects must be checked against the actual current head; some have documented fixes. The merged checkpoint is not full production acceptance.
 
 Concrete gaps found in source:
 - market.rs clips a cancellation mark with min(mark.quantity, external quantity) and turns a cancellation on a missing level into a self event. Specify and implement the state-conditioned mark law, including its normalizer in both simulation and aggregate/exact likelihood. Reject unsupported paths rather than silently changing economic marks.

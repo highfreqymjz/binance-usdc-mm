@@ -1,0 +1,390 @@
+//! Single-writer evidence service with bounded stream workers and durable raw input.
+//! Runs observation/recovery ingress; it never synthesizes model or account permits.
+use crate::{
+    Result,
+    execution::Binding,
+    session::Session,
+    stream::{self, Record},
+};
+use mm_core::{
+    engine::{Config, Engine, Event},
+    journal::Journal,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    time::{Duration, Instant},
+};
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigFile {
+    #[serde(default)]
+    pub control_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub execution: Option<crate::driver::Config>,
+    pub binding: Binding,
+    pub core: Config,
+    pub core_wal: PathBuf,
+    pub evidence_wal: PathBuf,
+    pub stop_file: PathBuf,
+    pub queue_capacity: usize,
+    pub maximum_record_bytes: usize,
+    pub timeout_ms: u64,
+    pub reconnects: u32,
+    pub private: bool,
+}
+#[derive(Serialize, Deserialize)]
+enum Evidence {
+    Initialize { binding_hash: String },
+    Input(Record),
+    Fault { private: bool, reason: String },
+    Stopped,
+}
+#[derive(Serialize)]
+pub struct Report {
+    pub records: u64,
+    pub failures: u64,
+    pub core_sequence: u64,
+    pub position: i64,
+    pub halted: Vec<String>,
+}
+impl ConfigFile {
+    pub fn validate(&self) -> Result<()> {
+        self.binding.validate()?;
+        if mm_core::joint::controller::fingerprint(&self.core.contract)?
+            != mm_core::joint::controller::fingerprint(&self.binding.contract)?
+            || self.queue_capacity == 0
+            || self.maximum_record_bytes == 0
+            || self.timeout_ms == 0
+            || self.core_wal == self.evidence_wal
+            || self.stop_file == self.core_wal
+            || self.stop_file == self.evidence_wal
+        {
+            return Err("invalid service identity/resources/paths".into());
+        }
+        Ok(())
+    }
+}
+/// Finite duration is useful for smoke tests. None runs until stop_file appears.
+pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
+    run_claimed(config, resume, duration, None)
+}
+pub(crate) fn run_claimed(
+    config: ConfigFile,
+    resume: bool,
+    duration: Option<Duration>,
+    claimed: Option<u64>,
+) -> Result<Report> {
+    config.validate()?;
+    if config.stop_file.exists() {
+        return Err("remove existing stop file before starting service".into());
+    }
+    let mut engine = if resume {
+        Engine::resume(&config.core_wal, config.maximum_record_bytes)?
+    } else {
+        Engine::create(
+            &config.core_wal,
+            config.core.clone(),
+            config.maximum_record_bytes,
+        )?
+    };
+    config.binding.bind_engine(&mut engine)?;
+    let hash = mm_core::joint::controller::fingerprint(&config.binding)?;
+    let mut journal = if resume {
+        let (j, rows) = Journal::resume(&config.evidence_wal, config.maximum_record_bytes)?;
+        let first = rows.first().ok_or("empty evidence journal")?;
+        let Evidence::Initialize { binding_hash } =
+            serde_json::from_value(first.payload.clone())
+                .map_err(|_| "invalid service evidence header")?
+        else {
+            return Err("missing service evidence header".into());
+        };
+        if binding_hash != hash {
+            return Err("service evidence identity mismatch".into());
+        }
+        j
+    } else {
+        let mut j = Journal::create(&config.evidence_wal, config.maximum_record_bytes)?;
+        j.append(&Evidence::Initialize { binding_hash: hash })?;
+        j
+    };
+    // New connections always require new snapshots. An existing trading account
+    // remains reconciliation-locked until historical evidence is restored.
+    let mut session = Session::new(config.binding.clone(), &engine)?;
+    let origin = Instant::now();
+    let base_ns = engine
+        .state()
+        .clock_ns
+        .checked_add(1)
+        .ok_or("clock overflow")?;
+    if config
+        .execution
+        .as_ref()
+        .is_some_and(|e| !config.private || (!e.emergency_only && config.control_socket.is_none()))
+    {
+        return Err("execution requires private evidence and owner control ingress".into());
+    }
+    let control = config
+        .control_socket
+        .as_ref()
+        .map(|p| crate::control::Server::bind(p, config.maximum_record_bytes))
+        .transpose()?;
+    let mut driver = config
+        .execution
+        .clone()
+        .map(|c| {
+            crate::driver::Driver::with_claim(
+                c,
+                &config.binding,
+                origin,
+                base_ns,
+                config.timeout_ms,
+                config.maximum_record_bytes,
+                claimed,
+            )
+        })
+        .transpose()?;
+    let gate = Arc::new(AtomicBool::new(config.execution.is_none()));
+    let (budget_tx, budget_rx) = mpsc::sync_channel(config.queue_capacity);
+    let broker = if config.execution.is_some() {
+        Some(crate::broker::Broker::new(
+            budget_tx,
+            Duration::from_millis(config.timeout_ms),
+        ))
+    } else {
+        None
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel(config.queue_capacity);
+    let mut workers = Vec::new();
+    let restart_public = Arc::new(AtomicBool::new(false));
+    let restart_private = Arc::new(AtomicBool::new(false));
+    for private in [false, true] {
+        if private && !config.private {
+            continue;
+        }
+        let tx = tx.clone();
+        let options = stream::Options {
+            broker: broker.clone(),
+            gate: Some(gate.clone()),
+            venue: config.binding.venue,
+            environment: config.binding.environment,
+            symbol: config.binding.contract.identity.instrument.clone(),
+            timeout_ms: config.timeout_ms,
+            maximum_bytes: config.maximum_record_bytes,
+            duration,
+            reconnects: config.reconnects,
+            private,
+            origin,
+            base_ns,
+            restart: if private {
+                restart_private.clone()
+            } else {
+                restart_public.clone()
+            },
+            stop: stop.clone(),
+        };
+        workers.push(std::thread::spawn(move || {
+            let result = stream::run(options, |r| {
+                tx.try_send(Ok(r)).map_err(|_| {
+                    "evidence queue full or consumer closed; reconnect required".into()
+                })
+            });
+            if let Err(reason) = result {
+                let _ = tx.send(Err((private, reason)));
+            }
+        }));
+    }
+    drop(tx);
+    let mut records = 0u64;
+    let mut failures = 0u64;
+    let result = (|| -> Result<()> {
+        loop {
+            if config.stop_file.exists() || duration.is_some_and(|d| origin.elapsed() >= d) {
+                break;
+            }
+            for _ in 0..config.queue_capacity {
+                let Ok(message) = budget_rx.try_recv() else {
+                    break;
+                };
+                if let Some(driver) = &mut driver {
+                    match message {
+                        crate::broker::Message::Authorize { kind, reply } => {
+                            let result = driver.admit_stream(&mut engine, kind);
+                            if let Err(sent) = reply.send(result)
+                                && let Ok(ticket) = sent.0
+                            {
+                                driver.finish_stream(&mut engine, ticket.id, None, None, None)?;
+                            }
+                        }
+                        crate::broker::Message::Complete {
+                            id,
+                            evidence,
+                            status,
+                            retry_after,
+                        } => {
+                            driver.finish_stream(&mut engine, id, evidence, status, retry_after)?
+                        }
+                    }
+                }
+            }
+            let now = base_ns
+                .checked_add(
+                    u64::try_from(origin.elapsed().as_nanos())
+                        .map_err(|_| "service clock overflow")?,
+                )
+                .ok_or("service clock overflow")?;
+            if let Some(control) = &control {
+                control.poll(&mut engine, &session, now)?;
+            }
+            let queued = rx.try_recv();
+            if matches!(&queued, Err(mpsc::TryRecvError::Empty))
+                && let Some(driver) = &mut driver
+                && let Err(reason) = driver.tick(&mut engine, &mut session)
+            {
+                engine.apply(Event::Trip {
+                    reason: "driver_failure".into(),
+                })?;
+                journal.append(&Evidence::Fault {
+                    private: true,
+                    reason,
+                })?;
+                failures += 1;
+                return Err("scheduler driver lost authority or failed; service stopped".into());
+            }
+            if driver.as_ref().is_some_and(|d| d.bootstrapped()) {
+                gate.store(true, Ordering::Relaxed);
+            }
+            let received = match queued {
+                Ok(record) => Ok(record),
+                Err(mpsc::TryRecvError::Empty) => rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+            };
+            match received {
+                Ok(Ok(record)) => {
+                    journal.append(&Evidence::Input(record.clone()))?;
+                    records = records.checked_add(1).ok_or("record count overflow")?;
+                    let now = base_ns
+                        .checked_add(
+                            u64::try_from(origin.elapsed().as_nanos())
+                                .map_err(|_| "service clock overflow")?,
+                        )
+                        .ok_or("service clock overflow")?;
+                    if let Some(execution) = &config.execution
+                        && now.saturating_sub(record.receive_ns)
+                            > execution
+                                .recovery
+                                .health_ttl_ms
+                                .checked_mul(1_000_000)
+                                .ok_or("delivery bound overflow")?
+                    {
+                        let private = record.kind.starts_with("private");
+                        session.disconnect(&mut engine, private)?;
+                        if private {
+                            restart_private.store(true, Ordering::Relaxed);
+                        } else {
+                            restart_public.store(true, Ordering::Relaxed);
+                        }
+                        journal.append(&Evidence::Fault {
+                            private,
+                            reason: "input delivery deadline exceeded".into(),
+                        })?;
+                        failures += 1;
+                        continue;
+                    }
+                    let raw = record.raw.as_deref().map(str::as_bytes);
+                    let applied = match record.kind.as_str() {
+                        "private_ready" | "private_heartbeat" => {
+                            session.transport(&mut engine, true, now).map(|_| ())
+                        }
+                        "public_heartbeat" => {
+                            session.transport(&mut engine, false, now).map(|_| ())
+                        }
+                        "disconnect" => session.disconnect(&mut engine, false),
+                        "private_disconnect" => session.disconnect(&mut engine, true),
+                        "public" => {
+                            if let Some(raw) = raw {
+                                session.public(&mut engine, raw, now).map(|_| ())
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        "private" => {
+                            if let Some(raw) = raw {
+                                session.private(&mut engine, raw, now).map(|_| ())
+                            } else {
+                                Err("private raw evidence missing".into())
+                            }
+                        }
+                        _ => Err("unknown stream record kind".into()),
+                    };
+                    if record.kind == "public" && engine.state().book.invalid.is_some() {
+                        restart_public.store(true, Ordering::Relaxed);
+                    }
+                    if let Err(reason) = applied {
+                        if record.kind == "private" {
+                            restart_private.store(true, Ordering::Relaxed);
+                        }
+                        failures += 1;
+                        journal.append(&Evidence::Fault {
+                            private: record.kind.starts_with("private"),
+                            reason,
+                        })?;
+                    }
+                }
+                Ok(Err((private, reason))) => {
+                    session.disconnect(&mut engine, private)?;
+                    journal.append(&Evidence::Fault { private, reason })?;
+                    failures += 1;
+                    return Err("stream worker exhausted; service remains recovery-locked".into());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    })();
+    stop.store(true, Ordering::Relaxed);
+    drop(budget_rx);
+    drop(rx);
+    for worker in workers {
+        if worker.join().is_err() {
+            return Err("stream worker panicked".into());
+        }
+    }
+    engine.apply(Event::BookInvalid {
+        reason: "service_stopped".into(),
+    })?;
+    if config.private {
+        engine.apply(Event::Trip {
+            reason: "private_connection_lost".into(),
+        })?;
+    }
+    result?;
+    journal.append(&Evidence::Stopped)?;
+    Ok(Report {
+        records,
+        failures,
+        core_sequence: engine.state().sequence,
+        position: engine.state().ledger.position,
+        halted: engine.state().halted.iter().cloned().collect(),
+    })
+}
+pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(maximum_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > maximum_bytes {
+        return Err("service config exceeds byte bound".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}

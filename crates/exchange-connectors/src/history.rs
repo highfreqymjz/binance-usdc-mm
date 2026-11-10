@@ -1,0 +1,269 @@
+//! Bounded history pagination. Preserve page proofs and reject stalled cursors;
+//! completion describes only the requested retained range, never all-time history.
+use crate::{
+    Result, Venue,
+    execution::{Binding, WireRequest},
+    hash,
+    rest::Response,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, clap::ValueEnum)]
+pub enum Kind {
+    Fills,
+    Cash,
+    Orders,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pager {
+    pub binding: Binding,
+    pub kind: Kind,
+    pub since_ms: u64,
+    pub before_ms: u64,
+    pub maximum_pages: usize,
+    pub pages: usize,
+    pub complete: bool,
+    pub evidence_hashes: Vec<String>,
+    next_id: Option<u64>,
+    next_token: Option<String>,
+    page: u64,
+    seen_tokens: BTreeSet<String>,
+    seen: BTreeMap<String, String>,
+    account_uid: Option<String>,
+}
+impl Pager {
+    pub fn new(
+        binding: Binding,
+        kind: Kind,
+        since_ms: u64,
+        before_ms: u64,
+        maximum_pages: usize,
+    ) -> Result<Self> {
+        binding.validate()?;
+        if since_ms >= before_ms || maximum_pages == 0 {
+            return Err("invalid bounded history interval".into());
+        }
+        // Binance userTrades supports at most seven days per time-range query.
+        if binding.venue == Venue::Binance && before_ms - since_ms > 7 * 86400000 {
+            return Err("split Binance history into intervals of at most seven days".into());
+        }
+        Ok(Self {
+            binding,
+            kind,
+            since_ms,
+            before_ms,
+            maximum_pages,
+            pages: 0,
+            complete: false,
+            evidence_hashes: vec![],
+            next_id: None,
+            next_token: None,
+            page: 1,
+            seen_tokens: BTreeSet::new(),
+            seen: BTreeMap::new(),
+            account_uid: None,
+        })
+    }
+    pub fn request(&self) -> Result<WireRequest> {
+        if self.complete || self.pages >= self.maximum_pages {
+            return Err("history complete or page budget exhausted".into());
+        }
+        let mut p = BTreeMap::new();
+        let path = match (self.binding.venue, self.kind) {
+            (Venue::Kraken, Kind::Fills | Kind::Orders) => {
+                p.insert("since".into(), self.since_ms.to_string());
+                p.insert("before".into(), self.before_ms.to_string());
+                p.insert("sort".into(), "asc".into());
+                p.insert("count".into(), "1000".into());
+                p.insert(
+                    "tradeable".into(),
+                    self.binding.contract.identity.instrument.clone(),
+                );
+                if let Some(token) = &self.next_token {
+                    p.insert("continuation_token".into(), token.clone());
+                }
+                if matches!(self.kind, Kind::Orders) {
+                    "/api/history/v3/orders"
+                } else {
+                    "/api/history/v3/executions"
+                }
+            }
+            (Venue::Kraken, Kind::Cash) => {
+                p.insert("since".into(), self.since_ms.to_string());
+                p.insert("before".into(), self.before_ms.to_string());
+                p.insert("sort".into(), "asc".into());
+                p.insert("count".into(), "1000".into());
+                if let Some(id) = self.next_id {
+                    p.insert("from".into(), id.to_string());
+                }
+                "/api/history/v3/account-log"
+            }
+            (Venue::Binance, Kind::Fills) => {
+                p.insert(
+                    "symbol".into(),
+                    self.binding.contract.identity.instrument.clone(),
+                );
+                p.insert("limit".into(), "1000".into());
+                if let Some(id) = self.next_id {
+                    p.insert("fromId".into(), id.to_string());
+                } else {
+                    p.insert("startTime".into(), self.since_ms.to_string());
+                    p.insert("endTime".into(), (self.before_ms - 1).to_string());
+                }
+                "/fapi/v1/userTrades"
+            }
+            (Venue::Binance, Kind::Orders) => {
+                p.insert(
+                    "symbol".into(),
+                    self.binding.contract.identity.instrument.clone(),
+                );
+                p.insert("limit".into(), "1000".into());
+                if let Some(id) = self.next_id {
+                    p.insert("orderId".into(), id.to_string());
+                } else {
+                    p.insert("startTime".into(), self.since_ms.to_string());
+                    p.insert("endTime".into(), (self.before_ms - 1).to_string());
+                }
+                "/fapi/v1/allOrders"
+            }
+            (Venue::Binance, Kind::Cash) => {
+                p.insert(
+                    "symbol".into(),
+                    self.binding.contract.identity.instrument.clone(),
+                );
+                p.insert("startTime".into(), self.since_ms.to_string());
+                p.insert("endTime".into(), (self.before_ms - 1).to_string());
+                p.insert("limit".into(), "1000".into());
+                p.insert("page".into(), self.page.to_string());
+                "/fapi/v1/income"
+            }
+        };
+        Ok(WireRequest {
+            method: "GET".into(),
+            path: path.into(),
+            parameters: p,
+        })
+    }
+    pub fn accept(&mut self, response: &Response) -> Result<Vec<Value>> {
+        self.request()?;
+        if !response.complete || response.status != 200 {
+            return Err("incomplete/rejected history response".into());
+        }
+        let v: Value =
+            serde_json::from_slice(&response.body).map_err(|_| "invalid history JSON")?;
+        let mut next = self.clone();
+        if self.binding.venue == Venue::Kraken {
+            let account = v["accountUid"]
+                .as_str()
+                .ok_or("missing history account identity")?;
+            if next.account_uid.as_deref().is_some_and(|s| s != account) {
+                return Err("history account changed between pages".into());
+            }
+            next.account_uid = Some(account.into());
+        }
+        let rows = match (self.binding.venue, self.kind) {
+            (Venue::Kraken, Kind::Fills | Kind::Orders) => v["elements"].as_array(),
+            (Venue::Kraken, Kind::Cash) => v["logs"].as_array(),
+            _ => v.as_array(),
+        }
+        .ok_or("missing history records")?;
+        if rows.len() > 1000 {
+            return Err("history page exceeds requested count".into());
+        }
+        let mut out = Vec::new();
+        let mut max_id = None;
+        let mut reached_end = false;
+        for row in rows {
+            let id = match (self.binding.venue, self.kind) {
+                (Venue::Kraken, Kind::Fills | Kind::Orders) => row["uid"]
+                    .as_str()
+                    .ok_or("missing execution event id")?
+                    .to_string(),
+                (Venue::Binance, Kind::Cash) => format!(
+                    "{}:{}",
+                    row["incomeType"].as_str().ok_or("missing cash type")?,
+                    row["tranId"].as_u64().ok_or("missing cash id")?
+                ),
+                _ => {
+                    let id = if matches!(self.kind, Kind::Orders) {
+                        row["orderId"].as_u64()
+                    } else {
+                        row["id"].as_u64()
+                    }
+                    .ok_or("missing history id")?;
+                    if self.next_id.is_some_and(|n| id < n) {
+                        return Err("regressed history id".into());
+                    }
+                    max_id = Some(max_id.map_or(id, |old: u64| old.max(id)));
+                    id.to_string()
+                }
+            };
+            if self.binding.venue == Venue::Binance {
+                let t = row["time"].as_u64().ok_or("missing history time")?;
+                if t >= self.before_ms {
+                    reached_end = true;
+                    continue;
+                }
+                if t < self.since_ms {
+                    return Err("history outside lower time bound".into());
+                }
+            }
+            let digest = hash(
+                serde_json::to_string(row)
+                    .map_err(|e| e.to_string())?
+                    .as_bytes(),
+            );
+            if let Some(old) = next.seen.get(&id) {
+                if old != &digest {
+                    return Err("conflicting historical identity".into());
+                }
+            } else {
+                next.seen.insert(id, digest);
+                out.push(row.clone());
+            }
+        }
+        match (self.binding.venue, self.kind) {
+            (Venue::Kraken, Kind::Fills | Kind::Orders) => {
+                let body = v["continuationToken"].as_str().filter(|s| !s.is_empty());
+                let header = response
+                    .continuation_token
+                    .as_deref()
+                    .filter(|s| !s.is_empty());
+                if body.is_some() && header.is_some() && body != header {
+                    return Err("history continuation proofs disagree".into());
+                }
+                if let Some(token) = header.or(body) {
+                    if !next.seen_tokens.insert(token.into()) || token.len() > 8192 {
+                        return Err("history cursor stalled or oversized".into());
+                    }
+                    next.next_token = Some(token.into());
+                } else {
+                    next.complete = true;
+                }
+            }
+            (Venue::Binance, Kind::Cash) => {
+                next.complete = rows.len() < 1000;
+                next.page = next.page.checked_add(1).ok_or("history page overflow")?;
+            }
+            _ => {
+                next.complete = rows.len() < 1000 || reached_end;
+                if !next.complete {
+                    next.next_id = Some(
+                        max_id
+                            .ok_or("full history page lacks progress")?
+                            .checked_add(1)
+                            .ok_or("history id overflow")?,
+                    );
+                }
+            }
+        }
+        if !next.complete && out.is_empty() {
+            return Err("history pagination made no progress".into());
+        }
+        next.pages += 1;
+        next.evidence_hashes.push(hash(&response.body));
+        *self = next;
+        Ok(out)
+    }
+}
