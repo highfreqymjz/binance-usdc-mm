@@ -256,12 +256,16 @@ impl Artifact {
         }
         let information = self.information_state(state, delivered)?;
         let artifact_hash = controller::fingerprint(self)?;
+        // Cache hit: return the cached decision without recomputing the grid.
+        // The cache key includes mode/time/coordinates so a different control
+        // state never collides with a previously cached entry.
         if let Some(entry) = self
             .value_cache
             .as_mut()
             .and_then(|c| {
                 c.lookup(
                     &artifact_hash,
+                    information.mode,
                     delivered.time,
                     &self.value.domain,
                     &information,
@@ -312,6 +316,7 @@ impl Artifact {
         };
         let entry = value_cache::CacheEntry {
             time: delivered.time,
+            mode: information.mode,
             coordinates: vec![],
             choice: decision.choice.clone(),
             value: decision.value,
@@ -322,6 +327,7 @@ impl Artifact {
         let _ = self.value_cache.as_mut().map(|c| {
             c.insert(
                 &artifact_hash,
+                information.mode,
                 delivered.time,
                 &self.value.domain,
                 &information,

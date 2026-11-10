@@ -3,6 +3,7 @@
 use crate::{
     Result,
     execution::Binding,
+    observation_bridge::SupportDomain,
     session::Session,
     stream::{self, Record},
 };
@@ -115,7 +116,7 @@ pub(crate) fn run_claimed(
     };
     // New connections always require new snapshots. An existing trading account
     // remains reconciliation-locked until historical evidence is restored.
-    let mut session = Session::new(config.binding.clone(), &engine)?;
+    let mut session = Session::new(config.binding.clone(), &engine, SupportDomain::default())?;
     let origin = Instant::now();
     let base_ns = engine
         .state()

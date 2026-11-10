@@ -1,14 +1,28 @@
 //! Venue adapters around the single mm-core. No strategy or account defaults.
+//!
+//! `adapter`/`registry`/`adapters` form the extensible exchange connection
+//! interface: a venue-neutral `ExecutionAdapter` contract plus a registry that
+//! selects the implementation by config key. The shared core never imports any
+//! venue protocol, auth or endpoint code.
+pub mod adapter;
+pub mod adapters;
 pub mod auth;
+pub mod capability;
 pub mod execution;
 pub mod instrument;
 pub mod market;
 pub mod network;
 pub mod private;
+pub mod registry;
 pub mod rest;
+pub use adapter::{
+    AdapterContext, AdapterError, Capabilities, Command, CommandKind, CommandReceipt,
+    ConnectionInfo, ExecutionAdapter, HealthStatus, Query, QueryResponse, Subscription,
+};
+pub use registry::{AdapterRegistry, default_registry};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-pub use trading_types::Result;
+pub use trading_types::{Result, Units};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Venue {

@@ -12,10 +12,10 @@ use mm_core::{
         controller::Identity,
         market::OrderKey,
     },
-    request_budget::TimeRange,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
+
 fn binding(venue: Venue) -> Binding {
     let symbol = if venue == Venue::Kraken {
         "PF_XBTUSD"
@@ -149,10 +149,17 @@ fn state_command(b: &Binding, action: Action) -> (State, Command) {
 }
 fn adapter(venue: Venue) -> MarketAdapter {
     let b = binding(venue);
-    MarketAdapter::new(venue, b.contract.identity, b.contract.limits.units, 100).unwrap()
+    MarketAdapter::new(
+        venue,
+        b.contract.identity.clone(),
+        b.contract.units().clone(),
+        100,
+    )
+    .unwrap()
 }
 fn kraken_snapshot() -> Vec<u8> {
-    serde_json::to_vec(&json!({"feed":"book_snapshot","product_id":"PF_XBTUSD","seq":10,"bids":[{"price":"100.0","qty":"1.000"}],"asks":[{"price":"101.0","qty":"2.000"}]})).unwrap()
+    serde_json::to_vec(&json!({"feed":"book_snapshot","product_id":"PF_XBTUSD","seq":10,"bids":[{"price":"100.0","qty":"1.000"}],"asks":[{"price":"101.0","qty":"2.000"}]}))
+        .unwrap()
 }
 #[test]
 fn kraken_signature_matches_independent_python_vector() {
@@ -420,7 +427,7 @@ fn foreign_contract_is_rejected() {
 fn private_fees_remain_unknown_when_missing_or_foreign() {
     let b = binding(Venue::Kraken);
     for currency in [serde_json::Value::Null, json!("BTC"), json!("USD")] {
-        let raw=serde_json::to_vec(&json!({"feed":"fills","fills":[{"instrument":"PF_XBTUSD","fill_id":"external-uuid","order_id":"order-uuid","cli_ord_id":b.client_id(1).unwrap(),"time":1,"buy":true,"qty":0.125,"price":100,"fee_paid":"0.01","fee_currency":currency}]})).unwrap();
+        let raw = serde_json::to_vec(&json!({"feed":"fills","fills":[{"instrument":"PF_XBTUSD","fill_id":"external-uuid","order_id":"order-uuid","cli_ord_id":b.client_id(1).unwrap(),"time":1,"buy":true,"qty":0.125,"price":100,"fee_paid":"0.01","fee_currency":currency}]})).unwrap();
         let e = private::decode(&b, &raw).unwrap();
         assert_eq!(e.fills[0].quantity, 125);
         assert_eq!(
@@ -437,7 +444,6 @@ fn kraken_instrument_rules_reject_inverse_and_grid_mismatch() {
     v["instruments"][0]["type"] = json!("futures_inverse");
     assert!(instrument::validate(&b, &serde_json::to_vec(&v).unwrap()).is_err());
 }
-
 #[test]
 fn cli_replays_both_archives_and_preserves_raw_hashes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -504,7 +510,7 @@ fn repeated_fills_have_stable_ids_and_unknown_fees_are_not_zero() {
             reduce_only: false,
         },
     );
-    let raw=serde_json::to_vec(&json!({"feed":"fills","fills":[{"instrument":"PF_XBTUSD","fill_id":"uuid-1","order_id":"order-1","cli_ord_id":b.client_id(1).unwrap(),"time":1,"buy":true,"qty":0.125,"price":100}]})).unwrap();
+    let raw = serde_json::to_vec(&json!({"feed":"fills","fills":[{"instrument":"PF_XBTUSD","fill_id":"uuid-1","order_id":"order-1","cli_ord_id":b.client_id(1).unwrap(),"time":1,"buy":true,"qty":0.125,"price":100}]})).unwrap();
     let e = private::decode(&b, &raw).unwrap();
     let mut registry = private::FillRegistry::default();
     let a = registry.facts(&b, &state, &e).unwrap();
@@ -524,7 +530,6 @@ fn repeated_fills_have_stable_ids_and_unknown_fees_are_not_zero() {
     assert_eq!(state.ledger.position, 125);
     assert_eq!(state.ledger.missing_fees(), 1);
 }
-
 fn response(v: serde_json::Value) -> rest::Response {
     rest::Response {
         complete: true,
@@ -634,16 +639,14 @@ fn account_valuation_rejects_unverified_collateral() {
     let obs = account::decode(&b, &serde_json::to_vec(&a).unwrap(), &pos).unwrap();
     assert_eq!(obs.equivalent_cash, 1000000);
 }
-
 #[test]
 fn session_private_gap_latches_recovery() {
     let b = binding(Venue::Kraken);
     let t = tempfile::tempdir().unwrap();
     let mut e = Engine::create(&t.path().join("wal"), config(&b), 100000).unwrap();
-    let mut session = session::Session::new(b, &e).unwrap();
+    let mut session = session::Session::new(b, &e, Default::default()).unwrap();
     // An empty snapshot establishes no invented server cursor. A subsequent
     // unanchored delta must require overlapping recovery.
-
     let delta = br#"{"feed":"fills","fills":[{"instrument":"OTHER","seq":42}]}"#;
     assert!(session.private(&mut e, delta, 2).is_err());
     assert!(e.state().halted.contains("private_evidence_invalid"));
@@ -658,7 +661,6 @@ fn order_not_found_never_confirms_rejection() {
     let orders = reconcile::order_status(&b, br#"{"result":"success","orders":[]}"#).unwrap();
     assert!(orders.is_empty());
 }
-
 #[test]
 fn service_stop_and_resume_keep_account_locked_without_network() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -686,13 +688,12 @@ fn obsolete_executables_are_not_workspace_targets() {
     assert!(!root.join("crates/binance-mm/src/main.rs").exists());
     assert!(!root.join("tests/legacy-regression/src/main.rs").exists());
 }
-
 #[test]
 fn control_cannot_forge_transport_admission() {
     let b = binding(Venue::Kraken);
     let t = tempfile::tempdir().unwrap();
     let mut engine = Engine::create(&t.path().join("wal"), config(&b), 100000).unwrap();
-    let session = session::Session::new(b, &engine).unwrap();
+    let session = session::Session::new(b, &engine, Default::default()).unwrap();
     let before = engine.state().sequence;
     assert!(
         control::apply(
@@ -714,7 +715,6 @@ fn control_cannot_forge_transport_admission() {
     let status = control::apply(control::Request::Status, &mut engine, &session, 1).unwrap();
     assert_eq!(status["position"], 0);
 }
-
 #[test]
 fn bootstrap_burns_current_windows_and_preserves_cooldown() {
     use mm_core::{
@@ -962,4 +962,416 @@ fn exact_account_entry_valuation_cancels_scales_before_multiplication() {
     let p=serde_json::to_vec(&json!({"result":"success","openPositions":[{"symbol":"PF_XBTUSD","side":"long","size":1,"price":100000,"pnlCurrency":"USD"}]})).unwrap();
     let r = account::decode(&b, &a, &p).unwrap();
     assert_eq!(r.equivalent_cash, 100000i128 * 10i128.pow(16));
+}
+
+// =====================================================================
+// Q3/Q4: Continuous service integration & fault-acceptance regression tests
+// All synthetic/offline: no real credentials, no real orders, no network.
+// =====================================================================
+#[test]
+fn cache_key_includes_time() {
+    let mut cache = mm_core::joint::value_cache::ValueCache::new(4).unwrap();
+    let domain = mm_core::joint::qvi::Domain {
+        axes: vec![vec![0.0, 0.5, 1.0], vec![0.0, 0.5, 1.0]],
+        modes: 1,
+        simplex_prefix: 0,
+        maximum_nodes: 25,
+    };
+    let state = mm_core::joint::qvi::State {
+        mode: 0,
+        coordinates: vec![0.5, 0.5],
+    };
+    let choice = mm_core::joint::qvi::Choice::Wait("keep".to_owned());
+    let entry = mm_core::joint::value_cache::CacheEntry {
+        time: 10.0,
+        mode: 0,
+        coordinates: vec![1, 1],
+        choice: choice.clone(),
+        value: 42.0,
+        continuation_value: 42.0,
+        operator_error_money: 0.01,
+        next_review: 10.1,
+    };
+    cache
+        .insert("artifact-hash", 0, 10.0, &domain, &state, entry.clone())
+        .unwrap();
+    // A cache hit returns exactly the cached decision fields.
+    let hit = cache
+        .lookup("artifact-hash", 0, 10.0, &domain, &state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hit.choice, mm_core::joint::qvi::Choice::Wait(ref c) if c == "keep"));
+    assert_eq!(hit.value, 42.0);
+    assert_eq!(hit.continuation_value, 42.0);
+    assert_eq!(hit.operator_error_money, 0.01);
+    assert_eq!(hit.next_review, 10.1);
+    assert!(cache.is_hot());
+}
+
+#[test]
+fn cache_pollution_detection_on_artifact_change() {
+    let mut cache = mm_core::joint::value_cache::ValueCache::new(8).unwrap();
+    let domain = mm_core::joint::qvi::Domain {
+        axes: vec![vec![0.0, 0.5, 1.0], vec![0.0, 0.5, 1.0]],
+        modes: 1,
+        simplex_prefix: 0,
+        maximum_nodes: 25,
+    };
+    let state = mm_core::joint::qvi::State {
+        mode: 0,
+        coordinates: vec![0.5, 0.5],
+    };
+    let entry_a = mm_core::joint::value_cache::CacheEntry {
+        time: 10.0,
+        mode: 0,
+        coordinates: vec![1, 1],
+        choice: mm_core::joint::qvi::Choice::Wait("keep".to_owned()),
+        value: 1.0,
+        continuation_value: 1.0,
+        operator_error_money: 0.0,
+        next_review: 10.0,
+    };
+    let entry_b = mm_core::joint::value_cache::CacheEntry {
+        time: 10.0,
+        mode: 0,
+        coordinates: vec![1, 1],
+        choice: mm_core::joint::qvi::Choice::Wait("keep".to_owned()),
+        value: 999.0,
+        continuation_value: 999.0,
+        operator_error_money: 0.0,
+        next_review: 10.0,
+    };
+    cache
+        .insert("hash-a", 0, 10.0, &domain, &state, entry_a)
+        .unwrap();
+    cache
+        .insert("hash-b", 0, 10.0, &domain, &state, entry_b)
+        .unwrap();
+    // Under the old hash, the cache was invalidated by the pollution event.
+    let hit = cache.lookup("hash-a", 0, 10.0, &domain, &state).unwrap();
+    assert!(hit.is_none(), "stale artifact hash must be evicted");
+    // Under the new hash, the fresh entry is served.
+    let hit = cache.lookup("hash-b", 0, 10.0, &domain, &state).unwrap();
+    assert!(hit.is_some());
+    assert_eq!(hit.unwrap().value, 999.0);
+}
+
+#[test]
+fn cold_hot_path_consistency() {
+    let mut cache = mm_core::joint::value_cache::ValueCache::new(8).unwrap();
+    let domain = mm_core::joint::qvi::Domain {
+        axes: vec![vec![0.0, 0.5, 1.0], vec![0.0, 0.5, 1.0]],
+        modes: 1,
+        simplex_prefix: 0,
+        maximum_nodes: 25,
+    };
+    let state = mm_core::joint::qvi::State {
+        mode: 0,
+        coordinates: vec![0.5, 0.5],
+    };
+    assert!(cache.is_cold(), "fresh cache starts cold");
+    let entry = mm_core::joint::value_cache::CacheEntry {
+        time: 10.0,
+        mode: 0,
+        coordinates: vec![1, 1],
+        choice: mm_core::joint::qvi::Choice::Wait("keep".to_owned()),
+        value: 7.0,
+        continuation_value: 7.0,
+        operator_error_money: 0.0,
+        next_review: 10.0,
+    };
+    cache
+        .insert("hash", 0, 10.0, &domain, &state, entry)
+        .unwrap();
+    // A miss does not make the cache hot.
+    let _ = cache.lookup("hash", 0, 999.0, &domain, &state).unwrap();
+    assert!(cache.is_cold(), "miss-only cache stays cold");
+    // A hit makes it hot, and the decision matches the freshly inserted entry.
+    let hit = cache
+        .lookup("hash", 0, 10.0, &domain, &state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.value, 7.0);
+    assert!(cache.is_hot(), "any hit makes the cache hot");
+}
+
+#[test]
+fn cache_mode_and_time_are_part_of_key() {
+    let mut cache = mm_core::joint::value_cache::ValueCache::new(8).unwrap();
+    let domain = mm_core::joint::qvi::Domain {
+        axes: vec![vec![0.0, 0.5, 1.0], vec![0.0, 0.5, 1.0]],
+        modes: 2,
+        simplex_prefix: 0,
+        maximum_nodes: 25,
+    };
+    let state = mm_core::joint::qvi::State {
+        mode: 0,
+        coordinates: vec![0.5, 0.5],
+    };
+    let entry_0 = mm_core::joint::value_cache::CacheEntry {
+        time: 10.0,
+        mode: 0,
+        coordinates: vec![1, 1],
+        choice: mm_core::joint::qvi::Choice::Wait("keep-0".to_owned()),
+        value: 1.0,
+        continuation_value: 1.0,
+        operator_error_money: 0.0,
+        next_review: 10.0,
+    };
+    let entry_1 = mm_core::joint::value_cache::CacheEntry {
+        time: 10.0,
+        mode: 1,
+        coordinates: vec![1, 1],
+        choice: mm_core::joint::qvi::Choice::Wait("keep-1".to_owned()),
+        value: 2.0,
+        continuation_value: 2.0,
+        operator_error_money: 0.0,
+        next_review: 10.0,
+    };
+    cache
+        .insert("hash", 0, 10.0, &domain, &state, entry_0)
+        .unwrap();
+    cache
+        .insert("hash", 1, 10.0, &domain, &state, entry_1)
+        .unwrap();
+    let hit = cache
+        .lookup("hash", 0, 10.0, &domain, &state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hit.choice, mm_core::joint::qvi::Choice::Wait(ref c) if c == "keep-0"));
+    let hit = cache
+        .lookup("hash", 1, 10.0, &domain, &state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hit.choice, mm_core::joint::qvi::Choice::Wait(ref c) if c == "keep-1"));
+    // Different time under same mode/state must not collide.
+    let hit = cache.lookup("hash", 0, 20.0, &domain, &state).unwrap();
+    assert!(hit.is_none(), "different time must not collide");
+}
+
+// =====================================================================
+// D #55: Observation bridge production integration tests
+// All synthetic/offline fixtures. No real credentials, no real orders,
+// no network.
+// =====================================================================
+#[test]
+fn d55_multi_arch_bbo_derivation() {
+    // Full book coverage: best bid is the highest bid price, best ask is the
+    // lowest ask price. All levels are retained in bid_levels/ask_levels.
+    let mut b = adapter(Venue::Binance);
+    let raw = serde_json::to_vec(&json!({
+        "lastUpdateId": 10,
+        "bids": [["99.0","1"], ["98.0","5"], ["97.0","20"]],
+        "asks": [["101.0","10"], ["102.0","5"], ["103.0","20"]]
+    }))
+    .unwrap();
+    let frame = b.decode(&raw, 1).unwrap().unwrap();
+    let mut bridge =
+        observation_bridge::ObservationBridge::new(Venue::Binance, b.identity().clone()).unwrap();
+    let support = observation_bridge::SupportDomain::default();
+    let obs = bridge.apply_frame(&frame, &support).unwrap();
+    assert!(obs.is_none()); // snapshot alone does not emit a ContinuousObservation
+    assert_eq!(bridge.public_features().best_bid, Some((990, 1000)));
+    assert_eq!(bridge.public_features().best_ask, Some((1010, 10000)));
+    assert_eq!(bridge.public_features().bid_levels.get(&990), Some(&1000));
+    assert_eq!(bridge.public_features().bid_levels.get(&970), Some(&20000));
+    assert_eq!(bridge.public_features().ask_levels.len(), 3);
+}
+
+#[test]
+fn d55_support_domain_fail_closed_on_spread_and_reference() {
+    // Spread outside calibrated support → fail closed.
+    let mut b = adapter(Venue::Binance);
+    let raw = serde_json::to_vec(&json!({
+        "lastUpdateId": 10,
+        "bids": [["99.0","1"]],
+        "asks": [["100.0","1"]]
+    }))
+    .unwrap();
+    let frame = b.decode(&raw, 1).unwrap().unwrap();
+    let mut bridge =
+        observation_bridge::ObservationBridge::new(Venue::Binance, b.identity().clone()).unwrap();
+    let support = observation_bridge::SupportDomain {
+        minimum_spread_ticks: 1000,
+        ..Default::default()
+    };
+    let err = bridge.apply_frame(&frame, &support).unwrap_err();
+    assert!(err.contains("spread outside calibrated support"));
+    assert!(bridge.invalid().is_some());
+    // Fail closed: no further observation accepted.
+    let err2 = bridge.apply_frame(&frame, &support).unwrap_err();
+    assert!(err2.contains("bridge support invalid"));
+}
+
+#[test]
+fn d55_deterministic_replay_and_hash() {
+    // Replaying identical frames on two independent bridges converges to
+    // identical public features — deterministic replay.
+    let mut b1 = adapter(Venue::Binance);
+    let raw = serde_json::to_vec(&json!({
+        "lastUpdateId": 10,
+        "bids": [["99.0","1"]],
+        "asks": [["101.0","1"]]
+    }))
+    .unwrap();
+    let f1 = b1.decode(&raw, 1).unwrap().unwrap();
+
+    let mut bridge1 =
+        observation_bridge::ObservationBridge::new(Venue::Binance, b1.identity().clone()).unwrap();
+    let mut bridge2 =
+        observation_bridge::ObservationBridge::new(Venue::Binance, b1.identity().clone()).unwrap();
+    let support = observation_bridge::SupportDomain::default();
+    let o1 = bridge1.apply_frame(&f1, &support).unwrap();
+    let o2 = bridge2.apply_frame(&f1, &support).unwrap();
+    assert_eq!(o1.is_some(), o2.is_some());
+    assert_eq!(
+        bridge1.public_features().best_bid,
+        bridge2.public_features().best_bid
+    );
+    assert_eq!(
+        bridge1.public_features().best_ask,
+        bridge2.public_features().best_ask
+    );
+}
+
+#[test]
+fn d55_no_double_use_of_trade_evidence() {
+    // Aggregate trade messages are never equated with original order counts;
+    // each trade id must be used only once.
+    let mut b = adapter(Venue::Binance);
+    let trade_raw = serde_json::to_vec(&json!({
+        "e": "aggTrade",
+        "s": "BTCUSDC",
+        "a": 42,
+        "f": 40,
+        "l": 42,
+        "p": "100.0",
+        "q": "1.0",
+        "m": false,
+        "E": 1,
+        "T": 1
+    }))
+    .unwrap();
+    let frame = b.decode(&trade_raw, 1).unwrap().unwrap();
+    let mut bridge =
+        observation_bridge::ObservationBridge::new(Venue::Binance, b.identity().clone()).unwrap();
+    let support = observation_bridge::SupportDomain::default();
+    let _ = bridge.apply_frame(&frame, &support).unwrap();
+    // Same trade id again under a new sequence — must reject as trade-id
+    // regression (double use of trade evidence).
+    let frame2 = mm_core::input::Frame {
+        identity: test_identity(),
+        source: "public_trade".to_owned(),
+        sequence: 2,
+        receive_ns: 2,
+        evidence_hash: "0".repeat(64),
+        facts: vec![mm_core::input::Fact::PublicTrade(
+            mm_core::facts::PublicTrade {
+                trade_id: 42,
+                side: 1,
+                price: 100_000,
+                quantity: 1,
+                receive_ns: 2,
+            },
+        )],
+        delivered: None,
+        continuous: None,
+    };
+    let err = bridge.apply_frame(&frame2, &support).unwrap_err();
+    assert!(err.contains("public trade identifier regression"));
+    assert!(bridge.invalid().is_some());
+}
+
+#[test]
+fn d55_no_double_use_of_depth_evidence() {
+    // Depth sequence must not be applied twice — sequence regression fails closed.
+    let mut b = adapter(Venue::Binance);
+    let raw = serde_json::to_vec(&json!({
+        "lastUpdateId": 10,
+        "bids": [["99.0","1"]],
+        "asks": [["101.0","1"]]
+    }))
+    .unwrap();
+    let frame = b.decode(&raw, 1).unwrap().unwrap();
+    let mut bridge =
+        observation_bridge::ObservationBridge::new(Venue::Binance, b.identity().clone()).unwrap();
+    let support = observation_bridge::SupportDomain::default();
+    let _ = bridge.apply_frame(&frame, &support).unwrap();
+    // Re-applying same sequence → duplicate evidence rejected.
+    let err = bridge.apply_frame(&frame, &support).unwrap_err();
+    assert!(err.contains("duplicate or backward sequence"));
+    assert!(bridge.invalid().is_some());
+}
+
+#[test]
+fn d55_multi_event_frame_handling() {
+    // A frame carrying multiple public event types is applied atomically:
+    // each fact updates its feature domain without interference.
+    let mut bridge =
+        observation_bridge::ObservationBridge::new(Venue::Binance, test_identity()).unwrap();
+    let support = observation_bridge::SupportDomain::default();
+    let frame = mm_core::input::Frame {
+        identity: test_identity(),
+        source: "public_book".to_owned(),
+        sequence: 1,
+        receive_ns: 1_000_000_000,
+        evidence_hash: "0".repeat(64),
+        facts: vec![
+            mm_core::input::Fact::BookSnapshot(mm_core::facts::Snapshot {
+                epoch: 1,
+                sequence: 1,
+                receive_ns: 1_000_000_000,
+                bids: vec![mm_core::facts::Level {
+                    price: 99_000,
+                    quantity: 10,
+                }],
+                asks: vec![mm_core::facts::Level {
+                    price: 101_000,
+                    quantity: 10,
+                }],
+                coverage: mm_core::facts::Coverage {
+                    bid_floor: 99_000,
+                    ask_ceiling: 101_000,
+                },
+            }),
+            mm_core::input::Fact::OfficialMark(mm_core::facts::OfficialMark {
+                price_atoms: 100_000,
+                receive_ns: 1_000_000_000,
+            }),
+            mm_core::input::Fact::PublicTrade(mm_core::facts::PublicTrade {
+                trade_id: 1,
+                side: 1,
+                price: 100_000,
+                quantity: 2,
+                receive_ns: 1_000_000_000,
+            }),
+        ],
+        delivered: None,
+        continuous: None,
+    };
+    let obs = bridge.apply_frame(&frame, &support).unwrap();
+    assert!(obs.is_some()); // mark event emits a ContinuousObservation
+    assert_eq!(bridge.public_features().official_mark, Some(100_000));
+    assert_eq!(bridge.public_features().reference, Some(100_000));
+    assert_eq!(
+        bridge
+            .public_features()
+            .last_trade
+            .as_ref()
+            .unwrap()
+            .trade_id,
+        1
+    );
+}
+
+fn test_identity() -> mm_core::joint::controller::Identity {
+    mm_core::joint::controller::Identity {
+        venue: "binance".to_owned(),
+        account: "synthetic".to_owned(),
+        instrument: "BTCUSDC".to_owned(),
+        settlement_currency: "USDC".to_owned(),
+        rules_version: 1,
+        model_version: 1,
+        mandate_version: 1,
+    }
 }

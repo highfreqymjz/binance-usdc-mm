@@ -38,6 +38,10 @@ impl MarketAdapter {
     pub fn book(&self) -> &Book {
         &self.book
     }
+
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
     pub fn disconnect(&mut self) {
         self.book.invalid = Some("connection_lost_snapshot_required".into());
     }

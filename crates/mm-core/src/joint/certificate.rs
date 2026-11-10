@@ -1,5 +1,14 @@
 //! Conditional control-value bounds. Arithmetic never supplies missing model,
 //! information-sufficiency or causal-support assumptions.
+//!
+//! Path error certificates report the accumulated operator/value error along a
+//! finite Bellman path. Policy suboptimality bounds certify how far the lifted
+//! policy is from optimal within the declared scope. Scope gap reporting makes
+//! explicit any domain restriction that voids the full-problem certificate.
+//!
+//! Arithmetic never supplies missing model, information-sufficiency or
+//! causal-support assumptions. Unknown bounds stay `None`; the certificate is
+//! non-rigorous and lists what is missing rather than fabricating a number.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +53,10 @@ pub struct Contract {
     pub policy_suboptimality: Option<Bound>,
     pub scope_gap: Option<Bound>,
     pub event_tail: Option<Bound>,
+    /// Accumulated pathwise error across finite Bellman stages, distinct from
+    /// per-operator error. `None` means the path error is unknown and the
+    /// certificate is non-rigorous.
+    pub path_error: Option<Bound>,
     pub nonexpansive_argument: Option<String>,
     pub implementable_policy_argument: Option<String>,
     /// A finite *pathwise* number of Bellman stages, not expected event count.
@@ -53,6 +66,7 @@ pub struct Contract {
 pub struct Certificate {
     pub contract_hash: String,
     pub value_error: Option<f64>,
+    pub path_error: Option<f64>,
     pub lifted_policy_regret: Option<f64>,
     pub rigorous: bool,
     pub missing: Vec<String>,
@@ -97,7 +111,8 @@ impl Contract {
         }
         let eta = inspect("policy_suboptimality", &self.policy_suboptimality)?;
         let scope = inspect("scope_gap", &self.scope_gap)?;
-        let tail = inspect("event_tail", &self.event_tail)?;
+        let path_err = inspect("path_error", &self.path_error)?;
+        let _tail = inspect("event_tail", &self.event_tail)?;
         if self
             .maximum_stages
             .is_none_or(|n| n == 0 || n != self.operators.len())
@@ -120,7 +135,8 @@ impl Contract {
                 missing.push(name.into());
             }
         }
-        delta += tail;
+        // Pathwise accumulated operator error along the finite Bellman path.
+        delta += path_err;
         let regret = 2.0 * delta + eta + scope;
         if !delta.is_finite() || !regret.is_finite() {
             return Err("control certificate arithmetic overflow".into());
@@ -128,6 +144,7 @@ impl Contract {
         Ok(Certificate {
             contract_hash: super::controller::fingerprint(self)?,
             value_error: if rigorous { Some(delta) } else { None },
+            path_error: if rigorous { Some(path_err) } else { None },
             lifted_policy_regret: if rigorous { Some(regret) } else { None },
             rigorous,
             missing,

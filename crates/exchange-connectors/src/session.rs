@@ -5,13 +5,14 @@ use crate::{
     auth::Credentials,
     execution::{Binding, DispatchOptions},
     market::MarketAdapter,
+    observation_bridge::{ObservationBridge, SupportDomain},
     private::{self, FillRegistry},
     rest::Client,
 };
 use mm_core::{
     engine::{Engine, Event, Work},
     handoff::{MonotonicClock, Outcome},
-    input::Frame,
+    input::{ContinuousObservation, Frame},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,15 +26,18 @@ pub struct Session {
     #[serde(default)]
     private_snapshots: std::collections::BTreeSet<String>,
     market: MarketAdapter,
+    bridge: ObservationBridge,
+    support: SupportDomain,
     fills: FillRegistry,
     private_sequences: BTreeMap<String, u64>,
 }
 impl Session {
-    pub fn new(binding: Binding, engine: &Engine) -> Result<Self> {
+    pub fn new(binding: Binding, engine: &Engine, support: SupportDomain) -> Result<Self> {
         binding.check_state(engine.state())?;
+        let identity = binding.contract.identity.clone();
         let mut market = MarketAdapter::new(
             binding.venue,
-            binding.contract.identity.clone(),
+            identity.clone(),
             binding.contract.units().clone(),
             engine.state().config.maximum_book_levels,
         )?;
@@ -45,12 +49,15 @@ impl Session {
                 .map_or(0, |x| x.0),
             engine.state().book.epoch,
         );
+        let bridge = ObservationBridge::new(binding.venue, identity)?;
         Ok(Self {
             binding,
             last_private_transport_ns: 0,
             last_public_transport_ns: 0,
             private_snapshots: std::collections::BTreeSet::new(),
             market,
+            bridge,
+            support,
             fills: FillRegistry::default(),
             private_sequences: BTreeMap::new(),
         })
@@ -62,8 +69,23 @@ impl Session {
         receive_ns: u64,
     ) -> Result<Option<u64>> {
         self.binding.bind_engine(engine)?;
+        // Fail closed if the observation bridge is already invalid: no further
+        // public evidence may be admitted until recovery.
+        if self.bridge.invalid.is_some() {
+            return Err("observation bridge support invalid; no public event allowed".into());
+        }
         let mut next = self.market.clone();
-        if let Some(frame) = next.decode(raw, receive_ns)? {
+        if let Some(mut frame) = next.decode(raw, receive_ns)? {
+            // Observation bridge: canonical facts -> joint model observation with support-domain check.
+            // Fail closed on support violation: no continuous observation is emitted and the bridge
+            // is marked invalid so no further public observation is accepted until recovered.
+            if let Some(obs) = self.bridge.apply_frame(&frame, &self.support)? {
+                frame.continuous = Some(ContinuousObservation {
+                    flow_id: obs.flow_id,
+                    label: obs.label,
+                    options: obs.options,
+                });
+            }
             let seq = engine.apply(Event::EvidenceFrame(Box::new(frame)))?;
             self.market = next;
             self.last_public_transport_ns = receive_ns;
