@@ -100,7 +100,7 @@ raw record 保留 `record.receive_ns`，但规范化事实使用晚一些的 `no
 - `cargo test --locked --workspace`：在到达本地 TLS/WebSocket 测试时因监听 socket 的沙箱 `PermissionDenied / Operation not permitted` 失败；该次此前汇总 169 通过、1 失败，不等于运行了后续全部测试。
 - `cargo test --locked --workspace -- --skip native_tls_websocket_routes_and_pongs`：231 通过、0 失败、1 既有忽略、1 明确过滤。本地网络测试未通过认证。
 - 临时 `design_review_cache_probe`：3 个期望安全合同的断言全部失败，复现 D1 的两个状态复用问题和 D2 的序列化身份变化；这组探针不计入前述既有测试通过数。临时测试入口已移除，没有改动生产 Rust 源码。
-- 保留可复现探针源码于 [cache_contract_probe.rs](reviews/20261110/cache_contract_probe.rs)，它不是常驻任务或默认 Cargo 测试；预期当前代码失败，修复后应通过。运行方法：临时复制到 `crates/mm-core/tests/design_review_cache_probe.rs`，执行 `cargo test --locked -p mm-core --test design_review_cache_probe`，运行完移除临时入口。
+- 后续修复已将这些反例纳入正式回归 [cache_runtime_regression.rs](../crates/mm-core/tests/cache_runtime_regression.rs) 和 value_cache 单元测试；重复的临时探针源码已删除。本报告的失败结论只对应当时审查对象，当前结果以验证日志为准。
 - `verify_architecture_decisions.py`、`verify_qvi_contract_examples.py`、`evaluate_design_scenarios.py` 均运行通过；结果只证明合成合同算术，不证明本账户收益。
 - 未测实盘延迟、实际 fees、真实净收益、容量或清算尾损；未读取密钥、未下单、未修改部署。该次审查未提交生产修改；当前Git和集成状态以管理文档为准。
 
