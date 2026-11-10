@@ -145,15 +145,13 @@ impl ValueCache {
     ) -> Result<Option<CacheEntry>> {
         let coordinates = Self::quantize(&domain.axes, state)?;
         let key = Self::cache_key(artifact_hash, mode, time, &coordinates);
-        // Pollution detection: if a different artifact hash owns the cache,
-        // invalidate everything before serving the lookup. A subsequent lookup
-        // for the new hash will miss (empty cache) but subsequent lookups for
-        // the new hash will hit once entries are inserted.
+        // Pollution detection: if a different artifact hash owns the cache, any
+        // lookup for a different hash misses immediately; the insert path will
+        // invalidate via take_ownership.
         if let Some(h) = &self.last_hash {
             if h != artifact_hash {
-                self.entries.clear();
-                self.order.clear();
-                self.last_hash = Some(artifact_hash.to_owned());
+                self.misses += 1;
+                return Ok(None);
             }
         } else {
             self.last_hash = Some(artifact_hash.to_owned());

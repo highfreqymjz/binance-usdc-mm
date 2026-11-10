@@ -20,16 +20,16 @@ PR 必须指向任务，包含能复现原缺陷的测试和非作者审核。�
 
 ## 统筹控制台
 
-唯一目标规范是 FINAL_SYSTEM_DESIGN；本文件是本地工作入口，GitHub #51 是协作认领入口。统筹负责主线排序、接口冻结、文件争议、验收状态及集成；实现由其他 agent 认领。当前没有任何任务被默认视为已接单。
+唯一目标规范是 FINAL_SYSTEM_DESIGN；本文件是本地工作入口，GitHub #51 是协作认领入口。统筹负责主线排序、接口冻结、文件争议、验收状态及集成；实现由其他 agent 认领。本轮明确认领与审核见下表；已有源码不代表任务验收通过。
 
 | 任务 | 工作与文件归属摘要 | 前置 | 状态 / owner |
 |---|---|---|---|
-| [A #52](https://github.com/highfreqymjz/binance-usdc-mm/issues/52) | 公共连接/能力/事实/命令合同、注册与第三适配器；trading-types、新 facade、lib 导出 | 无 | 未开始 / 待认领 |
-| [B #53](https://github.com/highfreqymjz/binance-usdc-mm/issues/53) | 双所协议/认证/规则/查询/执行/历史，独立 venue 模块 | A 接口冻结 | 未开始 / 待认领 |
-| [C #54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) | daemon/driver/session/stream/broker、恢复/预算/保护/控制；不占用模型文件 | A、B、D、F 接口 | 未开始 / 待认领 |
-| [D #55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55) | observation_bridge 与独立测试，canonical 状态/时钟/schema | A/F schema 协调 | 未开始 / 待认领 |
-| [E #56](https://github.com/highfreqymjz/binance-usdc-mm/issues/56) | 独立 conformance/故障测试、CI、依赖、示例与状态文档 | 全程参与 | 未开始 / 待认领 |
-| [F #57](https://github.com/highfreqymjz/binance-usdc-mm/issues/57) | mm-core/joint 和 engine 模型决策路径，缓存身份、离线发布和有限候选 | A/D 合同协调 | 未开始 / 待认领 |
+| [A #52](https://github.com/highfreqymjz/binance-usdc-mm/issues/52) | 公共连接/能力/事实/命令合同、注册与第三适配器；trading-types、新 facade、lib 导出 | 无 | 实现中（接口草案已有，后续owner待认领） |
+| [B #53](https://github.com/highfreqymjz/binance-usdc-mm/issues/53) | 双所协议/认证/规则/查询/执行/历史，独立 venue 模块 | A 接口冻结 | 实现中（旧wire已有，新facade未实现）/ 待认领 |
+| [C #54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) | daemon/driver/session/stream/broker、恢复/预算/保护/控制；不占用模型文件 | A、B、D、F 接口 | 实现中（存在阻断项）/ 待认领 |
+| [D #55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55) | observation_bridge 与独立测试，canonical 状态/时钟/schema | A/F schema 协调 | 待审核（局部Session修复）/ audit_bridge_now；完整D未完成 |
+| [E #56](https://github.com/highfreqymjz/binance-usdc-mm/issues/56) | 独立 conformance/故障测试、CI、依赖、示例与状态文档 | 全程参与 | 实现中 / 统筹集成验证 + review_safety_patch独立审核；完整E待认领 |
+| [F #57](https://github.com/highfreqymjz/binance-usdc-mm/issues/57) | mm-core/joint 和 engine 模型决策路径，缓存身份、离线发布和有限候选 | A/D 合同协调 | 实现中 / audit_model_now（局部缓存/证书修复） |
 | [G #58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58) | 发布/运维包和按需离线经济工具，与 E 先分文件 | A–F 可验证交付 | 未开始 / 待认领 |
 
 ### 任务执行与完成要求
@@ -73,7 +73,7 @@ E负责MSRV、依赖/advisory、完整loopback、fmt/clippy/release/smoke、文�
 
 ## 冻结框架后的实施排程（2026-11-10）
 
-以最终设计16.3–16.7为完整流水线和验收来源。模型框架冻结；只补全计算、校准、修错和优化。以下是实施排程，不表示任务已被认领。本轮 `model_completeness` 与 `pipeline_review` 两个只读审查 agent 已提交审查意见，没有修改实现或认领 A–G。
+以最终设计16.3–16.7为完整流水线和验收来源。模型框架冻结；只补全计算、校准、修错和优化。以下是完整实施排程，当前认领以控制台和GitHub评论为准。本轮 `model_completeness` 与 `pipeline_review` 两个只读审查 agent 已提交审查意见，没有修改实现或认领 A–G。
 
 | 排班 | 就绪任务 | 唯一阶段门引用 |
 |---|---|---|
@@ -103,3 +103,16 @@ E负责MSRV、依赖/advisory、完整loopback、fmt/clippy/release/smoke、文�
 - [ ] 交接：列下游能使用的接口/示例、仍阻塞的事项；更新实施状态及验证日志。无证据项不得标已完成。
 
 遇到规范矛盾、缺失必需输入或需要改变模型框架时，提交具体冲突和建议给统筹；可继续独立且不受影响的工作。禁止自行增添常驻服务、用历史设计覆盖当前目标或静默删除未完成需求。
+
+## 本轮实施复核与下一次交接
+
+用户本轮授权检查、修复和更新任务。基于用户实现快照d25e7ff安排：F使用`/tmp/highfreq-57`（agent/57-model-review-fix）独占joint缓存/运行时/证书及新回归；D使用`/tmp/highfreq-55`（agent/55-bridge-review-fix）独占session及新回归。统筹集成修复recovery、危险facade和独立connector反例；review_safety_patch已独立审核该部分。临时worktree提交集成后即可移除，不作为另一套产品版本。
+
+下一轮按以下交接顺序执行，具体行为仍以最终设计为准：
+
+1. **A/D/F冻结接口**：A给持有连接/事件/预算/UNKNOWN合同；D给已提交canonical状态到Delivered/观测schema；F给增量状态和有限决策入口。禁止让Session注入缺字段的ContinuousObservation或让adapter伪造成功。
+2. **B/C接入生产**：B复用现有精确wire路径，禁止重复实现签名/回执；C完成有界公平调度、异步恢复和独立时钟，再连完整模型链。新增facade当前Unsupported必须保留到实际实现与验收通过。
+3. **E独立验收**：满队列+慢REST+私有流缺失+重启+WAL+UNKNOWN；第三adapter须穿过同一daemon。修复核对函数不代表auto_recovery完整性成立。
+4. **公开采集与F/G离线验收**：可先采集无资金数据；发布包必须绑定真实支持域、模型/规则/数据hash。真实账户恢复和小额试验等待明确授权，后续发布按16.4，不添加常驻研究服务。
+
+本次发现已整合进原有GitHub #51–#58正文，不另建重复任务。每轮更新替换“当前实现审查”段落，历史复现只留验证日志。
