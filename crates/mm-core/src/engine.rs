@@ -256,8 +256,8 @@ pub struct State {
     pub config: Config,
     pub ledger: Ledger,
     pub book: crate::facts::Book,
-    pub orders: BTreeMap<u64, ManagedOrder>,
-    pub commands: BTreeMap<u64, Intent>,
+    pub orders: imbl::OrdMap<u64, ManagedOrder>,
+    pub commands: imbl::OrdMap<u64, Intent>,
     pub health: Option<AccountHealth>,
     pub continuous: Option<crate::joint::qvi_runtime::Artifact>,
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
@@ -304,8 +304,8 @@ impl State {
             config,
             ledger,
             book,
-            orders: BTreeMap::new(),
-            commands: BTreeMap::new(),
+            orders: imbl::OrdMap::new(),
+            commands: imbl::OrdMap::new(),
             health: None,
             continuous: None,
             last_continuous: None,
@@ -479,12 +479,22 @@ impl State {
         plan.validate_after(&self.commands.keys().copied().collect())?;
         if self
             .commands
-            .len()
+            .values()
+            .filter(|intent| {
+                matches!(
+                    intent.status,
+                    CommandStatus::Waiting
+                        | CommandStatus::Prepared
+                        | CommandStatus::Attempted
+                        | CommandStatus::Unknown
+                )
+            })
+            .count()
             .checked_add(plan.commands.len())
             .ok_or("command capacity overflow")?
             > self.config.maximum_commands
         {
-            return Err("command history capacity exceeded".into());
+            return Err("pending command capacity exceeded".into());
         }
         for command in &plan.commands {
             if self.commands.contains_key(&command.id) {
@@ -594,7 +604,8 @@ impl State {
                 lots,
             } => {
                 if !caps.post_only
-                    || self.orders.len() >= self.config.maximum_orders
+                    || self.orders.values().filter(|o| !o.order.terminal).count()
+                        >= self.config.maximum_orders
                     || self.orders.contains_key(&key.id)
                 {
                     return Err("unsupported post or reused order identity".into());
@@ -664,7 +675,8 @@ impl State {
                 self.check_risk(now)?;
             }
             Action::Reduce { side, lots, limit } => {
-                if self.orders.len() >= self.config.maximum_orders
+                if self.orders.values().filter(|o| !o.order.terminal).count()
+                    >= self.config.maximum_orders
                     || self.orders.contains_key(&intent.command.id)
                     || self.orders.values().any(|o| !o.order.terminal)
                     || i64::from(*side) != -self.ledger.position.signum()
@@ -1814,7 +1826,12 @@ impl State {
                 self.safety.emergency_reason = Some(reason.clone());
             }
             Event::Restart => {
-                for intent in self.commands.values_mut() {
+                let command_ids: Vec<_> = self.commands.keys().copied().collect();
+                for id in command_ids {
+                    let intent = self
+                        .commands
+                        .get_mut(&id)
+                        .ok_or("missing retained intent")?;
                     if matches!(
                         intent.status,
                         CommandStatus::Waiting | CommandStatus::Prepared

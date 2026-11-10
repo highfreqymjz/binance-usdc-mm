@@ -1279,3 +1279,41 @@ fn venue_adapter_queries_are_pure_and_bound_to_the_transport_environment() {
         );
     }
 }
+
+#[test]
+fn completed_commands_do_not_consume_pending_capacity_or_lose_replay_identity() {
+    let b = binding(Venue::Kraken);
+    let (mut state, _) = state_command(
+        &b,
+        Action::Cancel {
+            key: OrderKey {
+                id: 1,
+                generation: 1,
+            },
+        },
+    );
+    state.config.maximum_commands = 1;
+    let mut resolved = state.commands.get(&77).unwrap().clone();
+    resolved.status = CommandStatus::Confirmed;
+    state.commands.clear();
+    for id in 1..=10 {
+        let mut intent = resolved.clone();
+        intent.command.id = id;
+        state.commands.insert(id, intent);
+    }
+    let next = state
+        .preview_plan(&mm_core::joint::control::Plan::default(), 1, 10)
+        .unwrap();
+    assert_eq!(
+        next.commands.len(),
+        10,
+        "retain resolved identities for dedup/dependencies"
+    );
+    state.commands.get_mut(&1).unwrap().status = CommandStatus::Unknown;
+    state.commands.get_mut(&2).unwrap().status = CommandStatus::Attempted;
+    assert!(
+        state
+            .preview_plan(&mm_core::joint::control::Plan::default(), 1, 10)
+            .is_err()
+    );
+}
