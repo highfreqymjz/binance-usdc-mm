@@ -38,7 +38,7 @@
 
 2026-11-09：工作区测试194通过、0失败、1项既有忽略、1项本地TLS测试明确过滤。workspace all-target严格Clippy通过，workspace fmt通过。新增覆盖包括参数不随机切换、旧schema拒绝、示例hash一致性、构造取消、未搜索候选目标检查、联合动作陷阱、预算计数及重复风险证据。
 
-不带过滤的全测试命令因自动审批用量限制未能执行；这不是本地TLS测试通过。声明MSRV 1.94，本机stable 1.98，MSRV仍未验证。活动Git index保留未完成合并记录；未暂存、提交或更改相邻main目录。没有发送真实订单。
+不带过滤的全测试命令因自动审批用量限制未能执行；这不是本地TLS测试通过。声明MSRV 1.94，本机stable 1.98，MSRV仍未验证。该记录为同步前历史验证；当前 Git/协作状态见 AGENT_COORDINATION.md。没有发送真实订单。
 
 
 ## Connection service migration, 2026-11-09
@@ -46,3 +46,7 @@
 The default application is now exchange-connectors. The binance-mm and joint-model binaries were removed; shared model jobs are in mm-core and exposed by the unified model subcommand. Historical fault/protocol fixtures are isolated under tests/legacy-regression and excluded from production dependencies. The clean duplicate main worktree was removed without deleting its branch history.
 
 The continuous evidence service now provides bounded public/private workers, one raw-WAL/core writer, protocol-triggered reconnection, restart locking and graceful stop-file shutdown. An optional owner-only control socket feeds typed evidence/model inputs and an optional fenced driver executes the shared scheduler. This was the migration-time status. The 2026-11-10 source audit above supersedes it: bootstrap, automatic recovery and watchdog paths now exist, while production scheduling and end-to-end acceptance remain incomplete.
+
+## 当前交付与统筹
+
+完整交付按最终设计16.2核对；本地任务、owner、主线和杂项见 [AGENT_COORDINATION.md](AGENT_COORDINATION.md)，GitHub 总控 #51、子任务 #52–#58。目前这些实现任务待 agent 认领，不能把本次文档收敛写为项目完成。
