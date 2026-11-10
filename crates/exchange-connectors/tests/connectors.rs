@@ -989,7 +989,7 @@ fn cache_key_includes_time() {
         choice: choice.clone(),
         value: 42.0,
         continuation_value: 42.0,
-        operator_error_money: 0.01,
+        operator_error_money: Some(0.01),
         next_review: 10.1,
     };
     cache
@@ -1003,7 +1003,7 @@ fn cache_key_includes_time() {
     assert!(matches!(hit.choice, mm_core::joint::qvi::Choice::Wait(ref c) if c == "keep"));
     assert_eq!(hit.value, 42.0);
     assert_eq!(hit.continuation_value, 42.0);
-    assert_eq!(hit.operator_error_money, 0.01);
+    assert_eq!(hit.operator_error_money, Some(0.01));
     assert_eq!(hit.next_review, 10.1);
     assert!(cache.is_hot());
 }
@@ -1028,7 +1028,7 @@ fn cache_pollution_detection_on_artifact_change() {
         choice: mm_core::joint::qvi::Choice::Wait("keep".to_owned()),
         value: 1.0,
         continuation_value: 1.0,
-        operator_error_money: 0.0,
+        operator_error_money: Some(0.0),
         next_review: 10.0,
     };
     let entry_b = mm_core::joint::value_cache::CacheEntry {
@@ -1038,7 +1038,7 @@ fn cache_pollution_detection_on_artifact_change() {
         choice: mm_core::joint::qvi::Choice::Wait("keep".to_owned()),
         value: 999.0,
         continuation_value: 999.0,
-        operator_error_money: 0.0,
+        operator_error_money: Some(0.0),
         next_review: 10.0,
     };
     cache
@@ -1077,7 +1077,7 @@ fn cold_hot_path_consistency() {
         choice: mm_core::joint::qvi::Choice::Wait("keep".to_owned()),
         value: 7.0,
         continuation_value: 7.0,
-        operator_error_money: 0.0,
+        operator_error_money: Some(0.0),
         next_review: 10.0,
     };
     cache
@@ -1108,6 +1108,10 @@ fn cache_mode_and_time_are_part_of_key() {
         mode: 0,
         coordinates: vec![0.5, 0.5],
     };
+    let state_1 = mm_core::joint::qvi::State {
+        mode: 1,
+        coordinates: state.coordinates.clone(),
+    };
     let entry_0 = mm_core::joint::value_cache::CacheEntry {
         time: 10.0,
         mode: 0,
@@ -1115,7 +1119,7 @@ fn cache_mode_and_time_are_part_of_key() {
         choice: mm_core::joint::qvi::Choice::Wait("keep-0".to_owned()),
         value: 1.0,
         continuation_value: 1.0,
-        operator_error_money: 0.0,
+        operator_error_money: Some(0.0),
         next_review: 10.0,
     };
     let entry_1 = mm_core::joint::value_cache::CacheEntry {
@@ -1125,14 +1129,14 @@ fn cache_mode_and_time_are_part_of_key() {
         choice: mm_core::joint::qvi::Choice::Wait("keep-1".to_owned()),
         value: 2.0,
         continuation_value: 2.0,
-        operator_error_money: 0.0,
+        operator_error_money: Some(0.0),
         next_review: 10.0,
     };
     cache
         .insert("hash", 0, 10.0, &domain, &state, entry_0)
         .unwrap();
     cache
-        .insert("hash", 1, 10.0, &domain, &state, entry_1)
+        .insert("hash", 1, 10.0, &domain, &state_1, entry_1)
         .unwrap();
     let hit = cache
         .lookup("hash", 0, 10.0, &domain, &state)
@@ -1140,7 +1144,7 @@ fn cache_mode_and_time_are_part_of_key() {
         .unwrap();
     assert!(matches!(hit.choice, mm_core::joint::qvi::Choice::Wait(ref c) if c == "keep-0"));
     let hit = cache
-        .lookup("hash", 1, 10.0, &domain, &state)
+        .lookup("hash", 1, 10.0, &domain, &state_1)
         .unwrap()
         .unwrap();
     assert!(matches!(hit.choice, mm_core::joint::qvi::Choice::Wait(ref c) if c == "keep-1"));
