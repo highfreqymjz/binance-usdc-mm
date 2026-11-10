@@ -23,7 +23,7 @@ PR 必须指向任务，包含能复现原缺陷的测试和非作者审核。�
 - Kraken 曾通过公开行情 smoke；Binance 测试环境受到 HTTP 451 限制。不能据此声称两个交易所的私有执行都已实测。
 - 旧 issue 关闭仅表示任务入口被替代，不表示其所有需求完成。历史需求必须逐条映射为当前已实现证据、后续任务或明确暂缓原因。
 
-2026-11-10: Explicit user approval received. Removed 4 obsolete worktrees, 13 local branches and 14 remote branches, including unmerged work. Only main and coord/architecture-baseline-20261110 remain locally and remotely. Old archive and superseded task/PR entries were already removed/closed. Commit history was not rewritten.
+2026-11-10 用户明确批准后，已删除4个旧 worktree、13个旧本地分支和14个旧远端分支（含未合并内容）；本地/远端仅保留 main 与 coord/architecture-baseline-20261110。旧归档和旧任务入口已清理，提交历史未重写。
 
 ## 本轮最终架构验收
 
@@ -67,4 +67,38 @@ PR 必须指向任务，包含能复现原缺陷的测试和非作者审核。�
 
 - 新架构基线 PR：[#59](https://github.com/highfreqymjz/binance-usdc-mm/pull/59)，draft，尚未合入 main；agent 从该分支最新远端 SHA 开始。
 - 共享目录发现其他 agent 持续修改 connectors.rs 测试；这些实现改动不随统筹文档提交，需作者关联任务并转入独立 worktree。
-- Cleanup completed after explicit user approval; the earlier approval block is resolved. Other agents' uncommitted connectors.rs tests remain in the active worktree and are excluded from this coordination commit.
+- 清理已完成，先前审批阻塞已解除。其他 agent 在当前目录未提交的 connectors.rs 测试保留，不随统筹文档提交。
+
+## 文档维护与接口冻结（2026-11-10 全面审查）
+
+最终设计新增15.6–15.8（调度/时间/背压、启动/控制权限/退出、发布与升级）和17.1–17.5（依赖、模块归属、公共接口、数据schema、验收追溯）。各任务必须覆盖这些合同，不能只完成最初issue标题中的部分。
+
+| 主线接口/交付 | 冻结责任与先后 | 结项证据 |
+|---|---|---|
+| adapter/registry、能力/类型化错误/请求及结果 DTO | A 起草，B/C审核；A 独占 lib/公共类型；依赖变更先与E排期 | 接口草案及SHA、第三adapter conformance |
+| raw/canonical/已提交Frame、时钟、schema、支持域 | A/D/F共同确认，D实现映射，C生产接线；engine具体区段先认领 | 多事件/来源/时钟/失败反例、端到端数据链 |
+| 异步恢复/网络工作/结果提交、预算及fencing | C 起草，B提供wire与完整性合同，E审核故障；禁止同步REST阻塞写者 | 持续输入/慢I/O/丢结果/旧owner故障证据 |
+| 模型发布、缓存、Proposal和有限动作 | F起草，D/C确认输入/期限/状态；engine模型区段F独占 | 语义hash、冷/热/禁用缓存和WAL一致 |
+| 配置/manifest/checkpoint兼容、控制面/停机 | C/F给schema及权限，E验证示例，G完成运行/升级/回滚手册 | 版本兼容矩阵、clean/unclean与恢复演练 |
+| 使用及状态文档 | E负责README/连接指南/实施状态；G负责发布与运维；最终设计/本文件由统筹整合 | 无失效命令/旧入口，设计→实现→测试逐条可追溯 |
+
+杂项补充：移除无效control示例引用；不再把公共-only配置写作watchdog可启动配置；最终交付仍须提供经过验证的执行/应急配置模板。旧独立集成报告与验证日志中重复的旧状态/任务/接口手册已移除；保留的历史记录不构成当前开发指令。当前审查结论见 [DOCUMENTATION_AUDIT.md](DOCUMENTATION_AUDIT.md)。
+
+
+## 冻结框架后的实施排程（2026-11-10）
+
+以最终设计16.3–16.7为完整流水线和验收来源。模型框架冻结；只补全计算、校准、修错和优化。以下是实施排程，不表示任务已被认领。本轮 `model_completeness` 与 `pipeline_review` 两个只读审查 agent 已提交审查意见，没有修改实现或认领 A–G。
+
+| 波次 | 安排 | 交接结果与启动条件 |
+|---|---|---|
+| 0 | 统筹＋A/D/F，E 独立审查 | 冻结共同 schema、单位、时钟、状态所有者、最小端到端样例；无互相等待的接口 |
+| 1 | A 基础抽象；D 观测桥；F 缓存/身份/完整计算；E 先固定反例 | 独立 worktree 和文件 owner；每项以原缺陷转绿和调用链证据交接 |
+| 2 | B 双所适配；C 模拟垂直链路与有界调度；D/B 真实公开采集 | 最小接口冻结即启动，不等完整模型；公开采集不等私有或资金授权 |
+| 3 | F 离线拟合与继续价值；C 恢复/保护；G 数据与运维交付；E 集成故障测试 | 真实数据质量报告、发布包、压力/性能/重放证据 |
+| 4 | B/C 授权私有只读与受限执行；F/G 分析；E 独立复核 | 实际费用/执行支持；实验预算单列；未证明盈利不阻塞获准识别实验 |
+| 5 | 统筹发布裁决，C/G 部署，E 验证回滚 | 小范围单版本生产；工程、真实可用、经济有效分别签证据 |
+| 后续 | F/G 按需离线改进，E 复验，统筹安排发布 | 固定框架内问题→数据→修订→时间外验证→受控发布；资金范围不自动扩大 |
+
+实施 agent 每次交付必须列出：设计条款、输入/输出接口版本、精确文件、base/commit/PR、复现与验收命令、数据 manifest、未解决风险、下游可用接口。上游不能以“已有函数”代替真实调用；下游不能以 mock 通过替代真实协议验收。
+
+共享接口变动先交统筹协调；E 对每个关键实现安排非作者审核，不能由作者自签关闭。四个并发槽位下按就绪依赖滚动安排，不为同时启动七个角色制造文件冲突。真实资金发布需账户/动作/资本/损失/退出权限明确；本轮规划本身不启动订单。

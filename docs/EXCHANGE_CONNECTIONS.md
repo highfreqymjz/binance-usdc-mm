@@ -1,34 +1,31 @@
-# Kraken / Binance 连接层
+# 统一交易所连接指南
 
-2026-11-08，本地实现，待审核。统一入口是 `exchange-connectors`；依赖同一份 `mm-core`，没有复制交易策略。
+更新：2026-11-10。本文说明当前源码的配置和使用边界；目标合同以 [最终设计](FINAL_SYSTEM_DESIGN.md) 第2、15–17节为准，当前缺口见 [实施状态](IMPLEMENTATION_STATUS.md)，实现由 [任务管理](AGENT_COORDINATION.md) 统筹。两个具体 venue 的代码已经存在，可扩展公共 adapter 合同尚待 #52 完成，不能把 `Venue::{Kraken,Binance}` 二选一视为第三家交易所已经可插拔。
 
-## 可直接使用
+## 当前入口和环境
+
+唯一应用入口是 `exchange-connectors`。`query`、`capture` 是诊断工具，`replay`、`model` 是离线工具，`serve` 是长期服务，`control` 是本地管理入口，`watchdog` 是独立应急接管入口。所有命令显式绑定 venue、environment、symbol，默认环境 `demo`；不因不可达自动改用 live。
 
 ```sh
-cargo build -p exchange-connectors
-
-# 正式环境只读公共查询，不需要 API key。
+cargo build --locked --workspace
 cargo run -p exchange-connectors -- --venue kraken --environment live --symbol PF_XBTUSD query instruments
 cargo run -p exchange-connectors -- --venue binance --environment live --symbol BTCUSDC query instruments
-
-# 5 秒公开盘口采集。输出必须是不存在的新文件。
 cargo run -p exchange-connectors -- --venue kraken --environment live --symbol PF_XBTUSD capture --seconds 5 --output /tmp/kraken-book.ndjson
-cargo run -p exchange-connectors -- --venue binance --environment live --symbol BTCUSDC capture --seconds 5 --output /tmp/binance-book.ndjson
-
-# 完全离线、可重复的两所回放。
 cargo run -p exchange-connectors -- --venue kraken --symbol PF_XBTUSD replay --input examples/kraken-connection.ndjson --binding examples/kraken-connection.json --output /tmp/kraken-facts.ndjson
 cargo run -p exchange-connectors -- --venue binance --symbol BTCUSDC replay --input examples/binance-connection.ndjson --binding examples/binance-connection.json --output /tmp/binance-facts.ndjson
 ```
 
-`--environment` 默认 `demo`，不会因 demo 不可达自动切换实盘。`--timeout-ms` 和 `--maximum-bytes` 约束请求。`capture` 支持 `--reconnects`，指数退避有上限；断线记录进入归档，下一连接必须重建盘口。Kraken 使用 WS 原生快照和逐条序号；Binance 先开 WS 再读 REST 快照，用 U/u 桥接，随后检查 pu。
+输出文件必须不存在。`--timeout-ms`、`--maximum-bytes` 约束诊断请求；`capture` 的 `--reconnects` 限制重连次数。离线绑定和示例均为合成规则，不代表真实账户网格、费率、保证金或权限。诊断工具不等于生产预算调度器，不能在交易运行时额外消耗同一账户/IP 的独占额度。
 
-归档保留 venue/environment/symbol、连接 epoch、单次采集的单调接收时钟、原始 JSON 文本及解析后的 payload。回放核对 raw/payload 一致性，原文 hash 进入规范化事实。不要拼接不同采集进程的时钟当成同一个时钟。输出权限为 0600；不会覆盖旧文件。读取每条回放记录有字节上限。
+当前 Kraken adapter 限定支持的 PF 线性永续，Binance adapter 限定 USDC 永续；产品必须经规则及账户能力核验。新增交易所/产品的流程按最终设计2.3，不只换 hostname 或 symbol。
 
-`replay --wal PATH` 可将公共事实交给现有 `mm-core` WAL，校验市场和规则身份并从 WAL 的 source/epoch 接续；它不会伪造账户健康或解锁交易。示例绑定仅为合成离线规则，全部交易能力关闭，不能当成真实账户配置。
+## 公共和私有证据
 
-## 私有连接
+Kraken 公共盘口使用其原生快照/序列；Binance 开 WS 后获取 REST 快照并按适用协议桥接与校验。缺口失效并重建，不把 ticker/mark 当完整 L2。采集保留 venue/environment/symbol、连接 epoch、接收时钟、raw JSON 和 payload；回放核对 raw/payload 和 hash。不同进程的本地接收时钟不能直接拼接。
 
-从密钥管理器注入 `KRAKEN_API_KEY` / `KRAKEN_API_SECRET` 或 `BINANCE_API_KEY` / `BINANCE_API_SECRET`。Kraken 使用 **Futures** 密钥及 base64 secret，不能用 Spot 密钥替代。不要把密钥写进示例、命令行参数、归档或 Git。
+`replay --wal PATH` 可将公共事实交给共享 core WAL，检查身份和来源游标，不制造账户健康或交易许可。输出权限0600，读取逐条有字节上限。
+
+私有连接从环境读取 `KRAKEN_API_KEY` / `KRAKEN_API_SECRET` 或 `BINANCE_API_KEY` / `BINANCE_API_SECRET`。Kraken Derivatives 交易/私有流使用 Futures 凭据；费用资格可能涉及独立官方查询能力，不把 Spot key 当作 Futures 交易凭据，也不在当前命令中假定已支持额外费用接口。密钥不写入参数、配置、Git、归档或错误消息。
 
 ```sh
 cargo run -p exchange-connectors -- --venue kraken --environment live --symbol PF_XBTUSD query account
@@ -38,62 +35,65 @@ cargo run -p exchange-connectors -- --venue kraken --environment live --symbol P
 cargo run -p exchange-connectors -- --venue kraken --environment live --symbol PF_XBTUSD capture --private --seconds 60 --output /tmp/kraken-private.ndjson
 ```
 
-Binance 使用相同命令，将 venue 和 symbol 替换为 `binance` / `BTCUSDC`。支持按 `--client-id` 查询单个订单。Kraken 私有 WS 做 challenge 签名后订阅 fills/open_orders/open_positions/balances；Binance 创建 listenKey、每 30 分钟续期并检测过期。鉴权响应可能回显密钥/签名，因此不会归档它们。HTTP 不跟随重定向，不自动重试交易请求，不把带签名 URL 放进错误消息。
+Binance 对应命令替换 venue/symbol；`query order --client-id ID` 查询单一订单。单次 fills 不是完整历史，HTTP 成功不是订单已生效的证据。Kraken challenge 私有订阅和 Binance listenKey 生命周期各自实现；鉴权回显不归档。历史与私有流的重叠、稳定成交 ID、迟到费用和完整性证明仍须独立验收。
 
-私有 REST 查询返回带状态的原始证据；单次 fills 查询**不是完整历史**。`private::decode` 输出精确成交、已知订单字段及原文；无法换算到记账币的手续费保留未知。`FillRegistry` 将外部成交 ID 稳定映射到内核 ID，检测碰撞，重放重复成交由共享账本去重。它必须随检查点保存或由完整原始归档重建。
+## 长期服务配置
 
-## 内核发送接口
+`daemon::ConfigFile` 位于 `crates/exchange-connectors/src/daemon.rs`，拒绝未知配置字段。字段如下，结构类型以源码为准，不将目标接口名称当成已实现 API。
 
-`execution::Binding` 绑定交易所、环境、账户、产品、完整规则及部署标识；`instrument::validate` 检查公开合约身份/网格/乘数，不从公开信息猜账户保证金或费率。Kraken 当前限定 PF 线性永续，Binance 限定 USDC 永续。
+| 字段 | 当前含义和约束 |
+|---|---|
+| `binding` / `core` | 环境、部署及市场规则身份一致；core 含风险委托、状态容量、预算/成本和保护策略 |
+| `core_wal` / `evidence_wal` | 不同路径；共享事实事务与原始证据分别持久化，启动/恢复核对绑定 |
+| `stop_file` | 启动前不得存在；出现后结束服务并失效健康，当前不能据此宣称撤单和平仓已完成 |
+| `queue_capacity` / `maximum_record_bytes` | 有界队列和记录字节上限，不能用无界缓冲绕过过载 |
+| `timeout_ms` / `reconnects` | 网络时间界和重连限制 |
+| `private` | 是否启用私有 worker；公共示例为 false |
+| `control_socket` | 可选本地 owner socket，权限0600；已有路径不会被启动代码直接删除 |
+| `execution` | 可选 driver；普通执行要求 private 和 control socket；应急模式允许无控制 socket |
 
-`execution::prepare` 可离线检查 Post/Cancel/Amend/Reduce 编码。内核动作的 tick/lot 数转换为精确十进制；Kraken 改单显式使用 `qtyMode=ABSOLUTE`，避免默认剩余量语义。Post 使用 Kraken `post` / Binance `LIMIT+GTX`，reduce-only 使用 IOC 或各所 MARKET 编码。Kraken `mkt` 带交易所价格保护，不能解释为保证全部退出。
+```sh
+cargo run -p exchange-connectors -- --venue kraken --symbol PF_XBTUSD serve --config examples/kraken-service.json
+# 另一终端请求结束证据服务：
+touch /tmp/kraken-service.stop
+# 停止后确认状态，移除 stop 文件；用原始配置和两份原始 WAL 加 --resume 恢复。
+```
 
-唯一公开的订单网络发送入口是 `execution::dispatch`，具体 Sender 私有。发送前检查完整规则和持久命令，持久化不可变 adapter binding，再调用共享 `mm-core::handoff` 的预算、WAL、期限和 fencing 门。不同环境/部署不能复用同一 WAL 发送。HTTP/传输失败保留 UNKNOWN，429/418/apiLimitExceeded 冻结请求；未知 Retry-After 不推测恢复时刻。HTTP 成功只记录传输证据，不当作账户确认。
+两个 checked-in service 示例均为合成公共观测配置：不启用 private、execution 或 control socket，不作为可交易配置。`--seconds N` 仅限制 smoke 时长。服务有单写者和有界 worker，raw 先持久化再应用，重连及重启保持恢复锁。当前调度饥饿、同步恢复 I/O 和 receive/apply 时间混用由 #54 修复，不能宣称这些目标已经达成。
 
-The legacy executable entry points have been removed. Historical lifecycle and wire regression fixtures now live exclusively in `tests/legacy-regression`, an unpublished library with no binaries. The clean duplicate main worktree was removed through Git; its main branch history remains available.
+## 执行、预算和恢复
 
-## 验收边界
+`driver::Config` 当前必需字段：`authority`、`owner`、`clock_epoch`、`lease_ms`、`maximum_admission_ms`、`server_uncertainty_ms`、`bootstrap`、`recovery`；`emergency_only` 默认 false。
 
-这次完成的是连接、认证、采集、规范化与共享发送适配。**不是已验收的全自动实盘系统**：账户规则核验、完整历史分页与私有流重叠对账、命令级证据确认、持续 QVI 调度、deadman 实际续期和独立 watchdog 仍按系统设计逐项验收。诊断查询/采集不是生产共享请求预算调度器，不应绕过正在运行的交易进程单独消耗同一账户额度。未经确认的原生动作能力必须保持关闭。
+- `bootstrap`：`exclusive_scopes`、`transport_drain_ms`。声明全部预算作用域的真实独占；按可能窗口满额占用，等待排空和补充时界后建立新基线，不是假造已观测零计数。不满足独占不能直接开启此模式。
+- `recovery`：`inception_ms`、`retained_since_ms`、`maximum_pages`、`refresh_ms`、`health_ttl_ms`、`maximum_cycle_ms`。起点必须在可保留区间内，刷新/新鲜度/页数/周期有界。当前代码阶段包括合约、前后账户/仓位、订单/成交/现金历史和 mark；缺少独立活动订单阶段等完整性缺口仍由 #53/#54 处理。
+- 时间：fencing 使用本机共享单调时钟及部署 epoch；`server_uncertainty_ms` 是配置声明，代码不会自动证明服务器时间误差。必须在发布前提供实测/校准依据。
+- 请求成本：每个 REST、WS 连接/消息、快照、私有续期和 deadman 均须在共享成本模型覆盖，按真实 IP/账户/连接作用域保留保护额度。生产成本清单和 quiet bootstrap 故障验收尚待完成。
 
-2026-11-08 本机只读结果：Kraken live instruments 200；新 CLI 成功采集约 5 秒，规范化为 1 个快照 + 3,924 个连续增量，0 个无效盘口。Kraken demo instruments 返回 301 到官网；Binance demo exchangeInfo 返回 451。两者均没有绕过限制或自动切换环境。未使用真实账户凭据，私有在线与执行在线均待验收。
+`execution::Binding` 绑定账户、产品、单位/乘数、规则、能力和部署；`prepare` 只编码被支持动作。`execution::dispatch` 是订单发送门，`service`/`broker` 为查询与连接服务请求共用准入。风险、期限、WAL、fencing 和请求占用必须都有效才发送；网络不明保留 UNKNOWN，不按目标重发。当前 HTTP 响应分类、历史查询和能力映射仍须双所 conformance 测试，不能称为全部官方 API 已完成。
 
-## 协议来源
+## 管理和独立应急
 
-- [Kraken Futures REST 签名](https://docs.kraken.com/exchange/guides/futures/rest)
-- [Kraken Futures book](https://docs.kraken.com/api/docs/futures-api/websocket/book/)
-- [Kraken 下单](https://docs.kraken.com/api-reference/order-management/send-order)
-- [Kraken 改单及 qtyMode](https://docs.kraken.com/api-reference/order-management/edit-order)
-- [Kraken 私有成交](https://docs.kraken.com/exchange/api-reference/futures-websocket/fills)
-- [Kraken 私有订单](https://docs.kraken.com/exchange/api-reference/futures-websocket/open_orders)
-- [Binance WS public/market/private 路由](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Connect)
+在已启用 socket 的配置中读取状态：
 
-## 2026-11-09 implementation increment
+```sh
+cargo run -p exchange-connectors -- --venue kraken --symbol PF_XBTUSD control --socket /tmp/kraken-service.sock
+```
 
-The earlier backlog paragraph above is superseded for the following library capabilities:
+`control::Request` 当前支持 status、frame、event、order_evidence；typed 请求仍需经过内核检查。当前实现接受部分模型/账户事件不代表首版生产允许在线训练、自动模型替换或手工制造交易许可；目标权限收敛由 #54/#57 验收。没有 checked-in `control-request.json` 示例，不引用不存在的文件。
 
-- `account::decode`: exact independent account valuation for supported dedicated linear accounts; rejects unsupported collateral, hedge mode and unverifiable margin configuration.
-- `history::Pager`: bounded Kraken execution-token/account-log-ID pagination and Binance trade/income pagination; detects repeated cursors and records page proofs. Completion covers the requested retained interval, not unbounded history.
-- `Session::public/private`: canonical evidence ingestion through the shared core WAL; private disconnects, missing snapshots and gaps latch recovery.
-- `Session::confirm_order/recover`: command-specific order evidence and explicit history/private-overlap reconciliation. Missing orders never prove rejection; incomplete coverage never unlocks trading.
-- `service::query/history_page/renew_deadman`: durable request admission and fencing shared with order execution. Configure explicit `query` and `deadman` request costs. Renewal confirmation and response hash commit atomically. Kraken cancellation scope is account-wide and requires a dedicated verified account.
-- `Session::step`: shared scheduler submission, deadman renewal, expiry and emergency plan execution. Account/model refresh work is returned to the host; it cannot manufacture calibration or healthy account facts.
+`watchdog` 当前实现等待 primary 租约失效，取得新 fencing term，复制受限数量 source WAL 到独立 emergency WAL，以 emergency-only driver 继续恢复和撤单/减仓。它需要已审核的 private/execution 配置及独立存储；公共 service 示例缺少这些必需条件，不能用于启动 watchdog。用 `watchdog --help` 查看路径和记录上限参数，真实部署配置、残仓/unclean 结果及独立进程故障演练由 #54/#58 交付。
 
-Real private-account connectivity, trading acceptance and deployment of an independent watchdog process remain unverified. No real order was submitted during development.
+## 验证和来源
 
+历史只读证据：Kraken live instruments 返回200，约5秒公开采集有1个快照、3924个连续增量、0个无效盘口；另有服务启动/恢复 smoke。Kraken demo 曾返回301，Binance demo 曾返回451。这些是当次环境结果，不是持续可用保证。未记录真实私有执行验收，不能将历史公开连通升级为已完成双所实盘。
 
-## 2026-11-09 unified service and cleanup
+源码/测试存在与官方协议核验是两项证据。每个 adapter 交付 endpoint/cost/capability manifest、核验日期、官方 URL 和 fixture，详见最终设计15.4及任务 #53。
 
-`cargo run -- --venue kraken --symbol PF_XBTUSD serve --config examples/kraken-service.json` starts the unified evidence service; the corresponding Binance configuration uses `BTCUSDC`. `--seconds N` bounds a smoke run. Without it the process runs until the configured stop file appears. After removing the stop file, `--resume` reopens the original core and evidence WALs and checks their binding identity.
+- [Kraken Futures REST](https://docs.kraken.com/exchange/guides/futures/rest)
+- [Kraken Derivatives 限流](https://docs.kraken.com/exchange/guides/futures/ratelimits)
+- [Kraken Futures WS](https://docs.kraken.com/exchange/guides/futures/websockets)
+- [Kraken 已弃用费用接口说明](https://docs.kraken.com/api-reference/fee-schedules/get-fee-schedules)
+- [Binance USDⓈ-M General Info](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info)
 
-Both public/private workers share one monotonic origin. A bounded channel feeds one WAL/core writer; overflow fails closed. The writer durably records original frames before canonical application. Book invalidation requests a fresh subscription; private gaps invalidate health and request reconnection. Backoff is bounded and interruptible. Shutdown invalidates connection health, and restart never assumes the account is reconciled.
-
-This is a continuous evidence service. Automatic complete account recovery, order scheduling and a separately deployed watchdog are still integration gaps; `Session` exposes gated APIs for them. `serve` currently does not issue trading orders. Do not interpret synthetic observation-only example configurations as live trading configurations.
-
-## Optional owner control and scheduler driver
-
-`control_socket` enables an owner-only Unix socket (mode 0600). The unified `control --socket PATH` command reads status; `--input REQUEST.json` submits one bounded newline-delimited typed request. Accepted inputs are canonical frames, approved model/account/rule evidence and prepared plans. Direct attempt, initialization and transport-confirmation events are rejected. Each request has byte and total-time bounds; an existing socket is never unlinked during startup.
-
-An optional `execution` object enables the shared `Session::step` driver in the service coordinator. It requires private evidence and a control socket. Fields are `authority`, `owner`, `clock_epoch`, `lease_ms`, `maximum_admission_ms`, and `server_uncertainty_ms`. Values must come from verified deployment clock, request and risk policies; the driver does not verify a configured server clock bound itself. It loads keys from environment, acquires/renews the shared fencing lease, and drives already-admitted commands and deadman work. Missing health, historical coverage, request counter evidence or model permits keeps execution locked. A driver error trips safety and stops the service rather than retrying an uncertain mutation.
-
-Automatic account-history coverage construction, bootstrap counter discovery and a separate watchdog takeover process are not implemented by this service. They remain required work before calling the entire production network system complete. The optional driver connects the existing gated APIs to the coordinator; it does not remove those remaining dependencies.
+官方链接是实施依据，不代表当前仓库已经逐端点通过验收。

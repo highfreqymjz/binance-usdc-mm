@@ -1,6 +1,6 @@
 # 2026-11-10 设计与源码审查
 
-审查对象：用户粘贴的“持续在线验证、实时自适应与高周转盈利方案”和当前活动工作树。本文只记录证据、问题与验收建议；唯一目标规范是 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)。用户随后明确要求实盘专注做市，因此不采纳三套常驻交易/研究/统计治理闭环。
+审查对象：2026-11-10当时的模型、缓存、调度、时间和观测桥源码。本文是有日期的缺陷证据，不是现行任务清单或第二套目标；唯一规范是 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)，修复与审核由 [AGENT_COORDINATION.md](AGENT_COORDINATION.md) 跟踪。生产专注做市，研究与统计验收按需离线进行。
 
 ## 结论
 
@@ -84,15 +84,15 @@ raw record 保留 `record.receive_ns`，但规范化事实使用晚一些的 `no
 
 这是有用的离线诊断，但不是 e-process/置信序列，没有自动解决相关性、重尾、重复选择、延迟标签或参数切换。用户要求精简实盘后，无需把它扩展成线上治理系统。统计验收在离线工具完善，生产只检查已发布权限和真实事实有效性。
 
-## 2. 贴文还需要纠正的设计判断
+## 2. 设计判断与证据边界
 
 1. **费率来源**：基础 2/5 bp 与公开 1 亿零 maker、2.5 亿 −0.3 bp 档位仍可在当前表找到；真正的问题是旧 Futures 费率接口失效，以及资格不再只能由 Futures 成交量决定。官方要求转向 Spot `GetTradeVolume`；不能只凭账户可连接就假定已取得真实费用。[Kraken Pro fees](https://www.kraken.com/pro/fees)、[旧接口弃用说明](https://docs.kraken.com/api-reference/fee-schedules/get-fee-schedules)。
-2. **请求预算**：Derivatives 与 History 各有预算，fills/accountlog 参数影响权重，恢复也要付费。贴文的 nominal 50 requests/s 不能直接成为可持续报价频率；需把安全/查询/续期算入。[官方限频](https://docs.kraken.com/exchange/guides/futures/ratelimits)。
+2. **请求预算**：Derivatives 与 History 各有预算，fills/accountlog 参数影响权重，恢复也要付费。nominal 50 requests/s 不能直接成为可持续报价频率；需把安全/查询/续期算入。[官方限频](https://docs.kraken.com/exchange/guides/futures/ratelimits)。
 3. **不确定性不能写成零**：数值证书只对声明模型/域有效，参数和结构误差不能被一条缓存 `0.0` 取代。与 Keep 相比有改善不等于绝对盈利；Keep 也不必然安全。
 4. **取消不是普通独立删失**：策略因为行情变坏而取消，其未成交样本和剩余成交机会有关。必须区分按实际管理策略的成交分布和假设一直保留订单的反事实分布。
 5. **收益分母与尾部**：全部成交额与往返单边名义额相差约两倍；账户财富不能由重叠 markout 相加。未平仓、迟到费用、失败退出和停机均计入，不只统计完成的盈利回合。
 6. **统计不证明未来稳定**：confidence sequences 也需要条件和目标量；过去平均盈利不等于当前市场的正优势，不同版本/尺寸不能无条件继承证据。[原始统计论文](https://arxiv.org/abs/1810.08240)。
-7. **论文可借鉴，不能代替本所实验**：贴文的 latency 论文研究 Bybit/Binance 主动执行，不直接识别 Kraken 被动排队或盈利；它支持“实测执行选择效应”的动机。[论文](https://doi.org/10.1080/14697688.2025.2515933)。
+7. **论文可借鉴，不能代替本所实验**：所引 latency 论文研究 Bybit/Binance 主动执行，不直接识别 Kraken 被动排队或盈利；它支持“实测执行选择效应”的动机。[论文](https://doi.org/10.1080/14697688.2025.2515933)。
 8. **实时适应不等于实时训练**：增量市场记忆/队列后验和库存控制足以让固定发布模型动态报价；无需让所有研究常驻。越域时收缩或停新增，修订模型后重新部署。
 
 ## 3. 本轮验证与限制
@@ -102,6 +102,6 @@ raw record 保留 `record.receive_ns`，但规范化事实使用晚一些的 `no
 - 临时 `design_review_cache_probe`：3 个期望安全合同的断言全部失败，复现 D1 的两个状态复用问题和 D2 的序列化身份变化；这组探针不计入前述既有测试通过数。临时测试入口已移除，没有改动生产 Rust 源码。
 - 保留可复现探针源码于 [cache_contract_probe.rs](reviews/20261110/cache_contract_probe.rs)，它不是常驻任务或默认 Cargo 测试；预期当前代码失败，修复后应通过。运行方法：临时复制到 `crates/mm-core/tests/design_review_cache_probe.rs`，执行 `cargo test --locked -p mm-core --test design_review_cache_probe`，运行完移除临时入口。
 - `verify_architecture_decisions.py`、`verify_qvi_contract_examples.py`、`evaluate_design_scenarios.py` 均运行通过；结果只证明合成合同算术，不证明本账户收益。
-- 未测实盘延迟、实际 fees、真实净收益、容量或清算尾损；未读取密钥、未下单、未修改部署。原有 staged/unstaged/unmerged 状态保留，不暂存或提交。
+- 未测实盘延迟、实际 fees、真实净收益、容量或清算尾损；未读取密钥、未下单、未修改部署。该次审查未提交生产修改；当前Git和集成状态以管理文档为准。
 
 源码结论针对审查时工作树，未来修改需重核。公开接口已存在、服务可启动、恢复/watchdog 模块已写出，与真实账户能力/端到端故障验收完成，是不同证据等级。旧状态文档中“完全未实现恢复/watchdog”的表述不能作为当前源码事实继续引用。

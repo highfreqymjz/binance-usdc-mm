@@ -1,6 +1,6 @@
 # Kraken / Binance unified market-making workspace
 
-The default application is `exchange-connectors`. It provides the same public/private connection service for Kraken Futures and Binance USDC perpetuals. Exchange-specific wire formats live outside the shared `mm-core` risk, accounting, model and durable execution kernel.
+The default application is `exchange-connectors`. The target is one extensible exchange contract, implemented first by Kraken Futures and Binance USDC perpetual adapters. Both use the shared `mm-core` model, risk, accounting and durable execution kernel. Venue-specific code exists today; the extensible adapter contract and complete production integration are still open work, not accepted capabilities.
 
 ```sh
 cargo build --workspace
@@ -19,23 +19,15 @@ touch /tmp/kraken-service.stop
 
 The examples use synthetic rules and disable every trading capability. Their default environment is demo. Do not change only the hostname and use synthetic account rules for trading. Public-only mode does not load credentials; private mode uses `KRAKEN_API_KEY` / `KRAKEN_API_SECRET` or the corresponding `BINANCE_` variables.
 
-The service runs bounded public/private stream workers, journals raw evidence before applying canonical facts, resubscribes after protocol gaps, and invalidates health on disconnect or shutdown. Existing account state remains reconciliation-locked after restart. The service does not manufacture account coverage, model calibration or trading permits. An optional owner control socket and execution driver connect `Session::step` to this coordinator. Complete recovery coverage and verified counter/model/clock inputs are still required; autonomous bootstrap recovery and an independent watchdog remain unfinished.
+The service has bounded public/private workers, raw evidence journaling, canonical ingestion, reconnection, an optional execution driver, conservative request-budget bootstrap, staged account recovery and a separate watchdog takeover path. These implementations still need end-to-end acceptance. Production observation/model integration, scheduler fairness, nonblocking recovery and complete account coverage remain open; see [implementation status](docs/IMPLEMENTATION_STATUS.md). Stop-file shutdown invalidates health; complete cancellation and inventory exit must not be assumed.
 
-Owner control socket (typed request, no direct transport admission):
-
-```sh
-cargo run -- --venue kraken --symbol PF_XBTUSD control --socket /tmp/kraken-service.sock --input examples/control-request.json
-```
-
-Graceful watchdog (separate emergency WALs, bounded source records):
+If a reviewed configuration explicitly enables `control_socket`, status is read with:
 
 ```sh
-cargo run -- --venue kraken --symbol PF_XBTUSD watchdog \
-  --config examples/kraken-service.json \
-  --emergency-wal /tmp/kraken-emergency.wal \
-  --emergency-evidence /tmp/kraken-emergency-evidence.wal \
-  --maximum-source-records 100000 --seconds 60
+cargo run -- --venue kraken --symbol PF_XBTUSD control --socket /tmp/kraken-service.sock
 ```
+
+The checked-in public-only service examples do not enable a control socket or execution. Watchdog requires a separately reviewed private/execution configuration, fencing authority and independent emergency WAL paths; those public-only examples cannot start it. Configuration fields and current limitations are in the [connection guide](docs/EXCHANGE_CONNECTIONS.md).
 
 Offline replay and model jobs use the same application:
 
@@ -56,4 +48,4 @@ cargo run -- --venue kraken --symbol PF_XBTUSD model --input examples/fit-observ
 
 The old `binance-mm` / `joint-model` executable entry points and duplicate main worktree have been removed. Useful legacy fault tests and historical WAL fixtures remain under `tests`, rather than being exposed as an alternative trading runtime.
 
-See [system design](docs/FINAL_SYSTEM_DESIGN.md), [connection guide](docs/EXCHANGE_CONNECTIONS.md), [implementation status](docs/IMPLEMENTATION_STATUS.md), and [validation log](docs/VALIDATION_LOG.md). Real private-account and execution acceptance is still required; passing offline checks is not a live trading certification.
+Read the [system design](docs/FINAL_SYSTEM_DESIGN.md) for the target contracts, [agent work plan](docs/AGENT_COORDINATION.md) for ownership and dependencies, [connection guide](docs/EXCHANGE_CONNECTIONS.md) for current CLI behavior, [implementation status](docs/IMPLEMENTATION_STATUS.md) for gaps, and [validation log](docs/VALIDATION_LOG.md) for dated evidence. [GitHub #51](https://github.com/highfreqymjz/binance-usdc-mm/issues/51) coordinates implementation; [PR #59](https://github.com/highfreqymjz/binance-usdc-mm/pull/59) is the unmerged baseline. Real private-account and execution acceptance is still required; passing offline checks is not a live trading certification.
