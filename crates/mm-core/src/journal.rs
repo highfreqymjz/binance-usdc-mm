@@ -92,6 +92,8 @@ pub struct Journal {
     hash: [u8; 32],
     max_record: usize,
     poisoned: bool,
+    bytes_written: u64,
+    maximum_bytes: Option<u64>,
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -127,7 +129,18 @@ impl Journal {
             hash: [0; 32],
             max_record,
             poisoned: false,
+            bytes_written: 8,
+            maximum_bytes: None,
         })
+    }
+    /// Bound the complete file, including header and record framing. Existing
+    /// history is never truncated to meet a new limit.
+    pub fn set_maximum_bytes(&mut self, limit: u64) -> Result<()> {
+        if limit < self.bytes_written {
+            return Err("journal already exceeds byte budget".into());
+        }
+        self.maximum_bytes = Some(limit);
+        Ok(())
     }
     pub fn append<T: Serialize>(&mut self, event: &T) -> Result<u64> {
         if self.poisoned {
@@ -147,6 +160,17 @@ impl Journal {
             .next
             .checked_add(1)
             .ok_or("journal sequence overflow")?;
+        let resulting_bytes = self
+            .bytes_written
+            .checked_add(bytes.len() as u64)
+            .and_then(|n| n.checked_add(36))
+            .ok_or("journal byte count overflow")?;
+        if self
+            .maximum_bytes
+            .is_some_and(|limit| resulting_bytes > limit)
+        {
+            return Err("journal total byte budget exceeded".into());
+        }
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
         self.poisoned = true;
         self.file
@@ -156,6 +180,7 @@ impl Journal {
         self.file.write_all(&hash).map_err(err)?;
         self.file.durable_sync().map_err(err)?;
         self.hash = hash;
+        self.bytes_written = resulting_bytes;
         self.next = next;
         self.poisoned = false;
         Ok(record.sequence)
@@ -203,12 +228,15 @@ impl Journal {
             next = next.checked_add(1).ok_or("sequence overflow")?;
             hash = current;
         }
+        let bytes_written = file.metadata().map_err(err)?.len();
         Ok(Self {
             file: Box::new(file),
             next,
             hash,
             max_record,
             poisoned: false,
+            bytes_written,
+            maximum_bytes: None,
         })
     }
     pub fn resume_streaming(path: &Path, max_record: usize) -> Result<Self> {
@@ -276,6 +304,8 @@ pub mod fault_tests {
             hash: [0; 32],
             max_record: 10000,
             poisoned: false,
+            bytes_written: 8,
+            maximum_bytes: None,
         }
     }
     #[test]
@@ -298,6 +328,8 @@ pub mod fault_tests {
                 hash: [0; 32],
                 max_record: 10000,
                 poisoned: false,
+                bytes_written: 8,
+                maximum_bytes: None,
             };
             assert!(journal.append(&event).is_err(), "cut={cut}");
             assert!(journal.poisoned);

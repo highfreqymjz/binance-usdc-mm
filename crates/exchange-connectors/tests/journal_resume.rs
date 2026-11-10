@@ -45,3 +45,22 @@ fn streaming_resume_checks_header_chain_lock_and_append_position() {
     assert!(Journal::resume_streaming(&path, 4096).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn total_byte_limit_is_checked_before_writing_and_includes_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounded.wal");
+    let mut writer = Journal::create(&path, 4096).unwrap();
+    writer.append(&"first").unwrap();
+    let length = std::fs::metadata(&path).unwrap().len();
+    writer.set_maximum_bytes(length).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(writer.append(&"second").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(writer);
+    let mut writer = Journal::resume_streaming(&path, 4096).unwrap();
+    assert!(writer.set_maximum_bytes(length - 1).is_err());
+    writer.set_maximum_bytes(length).unwrap();
+    assert!(writer.append(&"second").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
