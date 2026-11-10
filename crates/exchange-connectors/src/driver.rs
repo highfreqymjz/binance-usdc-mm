@@ -31,6 +31,7 @@ pub struct Config {
     pub maximum_admission_ms: u64,
     pub server_uncertainty_ms: u64,
 }
+#[derive(Clone)]
 pub struct Clock {
     pub origin: Instant,
     pub base_ns: u64,
@@ -75,6 +76,9 @@ pub struct Driver {
     bootstrapped: bool,
     recovery: Option<crate::auto_recovery::Recovery>,
     last_recovery_ns: u64,
+    reads: crate::service::AsyncReads,
+    protection: crate::service::AsyncReads,
+    dispatch: Option<crate::execution::AsyncDispatch>,
     config: Config,
     authority: Authority,
     term: u64,
@@ -169,6 +173,9 @@ impl Driver {
             bootstrapped: false,
             recovery: None,
             last_recovery_ns: 0,
+            reads: crate::service::AsyncReads::default(),
+            protection: crate::service::AsyncReads::default(),
+            dispatch: None,
             config,
             authority,
             term,
@@ -200,6 +207,7 @@ impl Driver {
                 .as_ref()
                 .map_or(u64::MAX, |p| p.exclusive_since_ms),
             proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
+            reads: None,
         };
         let options = io.options()?;
         let time = options.accounting_time;
@@ -285,6 +293,15 @@ impl Driver {
         }
         Ok(())
     }
+    pub fn invalidate_pending(&mut self) {
+        if let Some(task) = &self.dispatch {
+            task.cancel_unsent();
+        }
+    }
+    pub fn begin_shutdown(&mut self) {
+        self.invalidate_pending();
+        self.config.emergency_only = true;
+    }
     pub fn bootstrapped(&self) -> bool {
         self.bootstrapped
     }
@@ -293,7 +310,10 @@ impl Driver {
         engine: &mut Engine,
         session: &mut Session,
     ) -> Result<crate::session::Step> {
-        if self.last_renew.elapsed().as_millis() >= u128::from(self.config.lease_ms / 3) {
+        if self.dispatch.is_none()
+            && !self.protection.write_pending()
+            && self.last_renew.elapsed().as_millis() >= u128::from(self.config.lease_ms / 3)
+        {
             self.authority.renew(
                 &self.config.owner,
                 self.term,
@@ -304,6 +324,13 @@ impl Driver {
                     .ok_or("lease overflow")?,
             )?;
             self.last_renew = Instant::now();
+        }
+        if let Some(task) = &mut self.dispatch {
+            if let Some(outcome) = task.poll(engine)? {
+                self.dispatch = None;
+                return Ok(crate::session::Step::Sent(outcome));
+            }
+            return Ok(crate::session::Step::Progress);
         }
         let timestamp = u64::try_from(
             SystemTime::now()
@@ -347,11 +374,19 @@ impl Driver {
             .bootstrap_proof
             .as_ref()
             .ok_or("bootstrap proof absent")?;
-        engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-            time,
-            exclusive_since_ms: proof.exclusive_since_ms,
-            proof_hash: mm_core::joint::controller::fingerprint(proof)?,
-        })?;
+        let budget = &engine.state().requests.budget;
+        let mut next_budget = budget.clone();
+        next_budget.open_exclusive_windows(time, proof.exclusive_since_ms)?;
+        if mm_core::joint::controller::fingerprint(&next_budget.usage)?
+            != mm_core::joint::controller::fingerprint(&budget.usage)?
+            || next_budget.ready != budget.ready
+        {
+            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
+                time,
+                exclusive_since_ms: proof.exclusive_since_ms,
+                proof_hash: mm_core::joint::controller::fingerprint(proof)?,
+            })?;
+        }
         if time.lower_ms < engine.state().requests.budget.blocked_until_ms {
             return Ok(crate::session::Step::NeedsEvidence(
                 mm_core::engine::Work::WaitUntil {
@@ -363,7 +398,12 @@ impl Driver {
                 },
             ));
         }
-        engine.apply(mm_core::engine::Event::RetireRequests { time })?;
+        let mut next_budget = engine.state().requests.budget.clone();
+        next_budget.retire_completed(time)?;
+        next_budget.retire_service_windows(time)?;
+        if next_budget.reservations.len() != engine.state().requests.budget.reservations.len() {
+            engine.apply(mm_core::engine::Event::RetireRequests { time })?;
+        }
         let now = self.clock.now_ns()?;
         let expired: Vec<_> = engine
             .state()
@@ -377,6 +417,110 @@ impl Driver {
         for id in expired {
             engine.apply(mm_core::engine::Event::Timeout { command_id: id })?;
         }
+        // Protection has its own one-slot worker and never waits for a slow
+        // recovery read. Completion is committed only by this writer.
+        let next_id = engine
+            .state()
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command id overflow")?;
+        if self.protection.write_pending()
+            || matches!(
+                engine.next_work(now, next_id)?,
+                mm_core::engine::Work::RenewDeadman
+            )
+        {
+            let countdown = engine.state().config.safety_policy.countdown_ms;
+            let wire = crate::service::deadman_request(&session.binding, countdown)?;
+            if !self.protection.write_pending() {
+                let deadline = now
+                    .checked_add(
+                        self.config
+                            .maximum_admission_ms
+                            .checked_mul(1_000_000)
+                            .ok_or("write bound overflow")?,
+                    )
+                    .ok_or("write deadline overflow")?;
+                let h = engine
+                    .state()
+                    .health
+                    .as_ref()
+                    .ok_or("deadman health unavailable")?;
+                if [
+                    h.valid_until_ns,
+                    h.public_valid_until_ns,
+                    h.private_valid_until_ns,
+                    h.strategy_valid_until_ns,
+                    h.transport_valid_until_ns,
+                ]
+                .iter()
+                .any(|t| deadline >= *t)
+                {
+                    return Err("deadman health expires before bounded write".into());
+                }
+            }
+            let proof = crate::service::WriteAuthority {
+                path: self.config.authority.clone(),
+                owner: self.config.owner.clone(),
+                term: self.term,
+                maximum_bytes: self.maximum_bytes,
+                clock: self.clock.clone(),
+            };
+            let options = DispatchOptions {
+                accounting_time: time,
+                maximum_admission_ns: self
+                    .config
+                    .maximum_admission_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("admission overflow")?,
+                maximum_response_bytes: self.maximum_bytes,
+                authority: &self.authority,
+                owner: &self.config.owner,
+                term: self.term,
+                timestamp_ms: timestamp,
+            };
+            match self.protection.poll(
+                engine,
+                &session.binding,
+                &wire,
+                true,
+                &self.client,
+                &self.credentials,
+                options,
+                &mut self.clock,
+                Some(proof),
+            ) {
+                Ok(response) => {
+                    if let Err(reason) = crate::service::validate_deadman_response(
+                        &session.binding,
+                        countdown,
+                        &response,
+                    ) {
+                        engine.apply(mm_core::engine::Event::ServiceResult {
+                            id: self.protection.completed_id().ok_or("deadman id missing")?,
+                            evidence_hash: None,
+                        })?;
+                        return Err(reason);
+                    }
+                    // No other mutation can run while protection is in flight;
+                    // its service id is retained independently of read work.
+                    let id = self.protection.completed_id().ok_or("deadman id missing")?;
+                    engine.apply(mm_core::engine::Event::ServiceRenewed {
+                        id,
+                        now_ns: self.clock.now_ns()?,
+                        countdown_ms: countdown,
+                        evidence_hash: crate::hash(&response.body),
+                    })?;
+                }
+                Err(reason) if reason == crate::service::READ_PENDING => {}
+                Err(reason) => return Err(reason),
+            }
+            return Ok(crate::session::Step::Progress);
+        }
         let private_ready = engine
             .state()
             .source_sequences
@@ -388,8 +532,10 @@ impl Driver {
                 .refresh_ms
                 .checked_mul(1_000_000)
                 .ok_or("recovery interval overflow")?;
+            // Trip already invalidates health. Persistent operational halts
+            // (shutdown/takeover) must not cause an endless recovery loop after
+            // a successful account check and starve the safety continuation.
             let needs_recovery = engine.state().health.is_none()
-                || !engine.state().halted.is_empty()
                 || now.saturating_sub(self.last_recovery_ns) >= interval;
             if needs_recovery && self.recovery.is_none() {
                 self.recovery = Some(crate::auto_recovery::Recovery::new(
@@ -428,13 +574,15 @@ impl Driver {
                         .ok_or("bootstrap proof absent")?
                         .exclusive_since_ms,
                     proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
+                    reads: Some(&mut self.reads),
                 };
                 let progress = match recovery.step(engine, session, &mut io, strategy) {
                     Ok(progress) => progress,
                     Err(reason)
                         if matches!(
                             reason.as_str(),
-                            "shared venue request capacity exceeded"
+                            crate::service::READ_PENDING
+                                | "shared venue request capacity exceeded"
                                 | "shared venue token capacity exceeded"
                                 | "venue throttle/ban cooldown active"
                                 | "updated counter exceeds remaining capacity"
@@ -475,7 +623,14 @@ impl Driver {
                     .unwrap_or(0)
                     .checked_add(1)
                     .ok_or("command id overflow")?;
-                let plan = engine.emergency_plan(id)?;
+                let plan = match engine.emergency_plan(id) {
+                    Ok(plan) => plan,
+                    Err(_) => {
+                        return Ok(crate::session::Step::NeedsEvidence(
+                            mm_core::engine::Work::Reconcile,
+                        ));
+                    }
+                };
                 if !plan.commands.is_empty() {
                     engine.apply(mm_core::engine::Event::Prepare {
                         plan,
@@ -502,28 +657,85 @@ impl Driver {
                 return Err("watchdog cannot submit risk-increasing commands".into());
             }
         }
-        session.step(
-            engine,
-            &self.client,
-            &self.credentials,
-            DispatchOptions {
-                accounting_time: TimeRange {
-                    lower_ms: lower,
-                    upper_ms: upper,
-                },
-                maximum_admission_ns: self
-                    .config
-                    .maximum_admission_ms
-                    .checked_mul(1000000)
-                    .ok_or("admission overflow")?,
-                maximum_response_bytes: self.maximum_bytes,
-                authority: &self.authority,
-                owner: &self.config.owner,
-                term: self.term,
-                timestamp_ms: timestamp,
-            },
-            &mut self.clock,
-        )
+        let safety_command = engine
+            .state()
+            .commands
+            .iter()
+            .find(|(_, intent)| {
+                intent.status == mm_core::engine::CommandStatus::Prepared
+                    && now < intent.expires_ns
+                    && matches!(
+                        intent.command.action,
+                        mm_core::joint::control::Action::Cancel { .. }
+                            | mm_core::joint::control::Action::Reduce { .. }
+                    )
+            })
+            .map(|(id, _)| *id);
+        let id = engine
+            .state()
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command id overflow")?;
+        let work = safety_command.map_or_else(
+            || engine.next_work(now, id),
+            |command_id| Ok(mm_core::engine::Work::Submit { command_id }),
+        )?;
+        match work {
+            mm_core::engine::Work::Submit { command_id } => {
+                let options = DispatchOptions {
+                    accounting_time: time,
+                    maximum_admission_ns: self
+                        .config
+                        .maximum_admission_ms
+                        .checked_mul(1_000_000)
+                        .ok_or("admission overflow")?,
+                    maximum_response_bytes: self.maximum_bytes,
+                    authority: &self.authority,
+                    owner: &self.config.owner,
+                    term: self.term,
+                    timestamp_ms: timestamp,
+                };
+                self.dispatch = Some(crate::execution::AsyncDispatch::start(
+                    engine,
+                    &session.binding,
+                    command_id,
+                    &self.client,
+                    &self.credentials,
+                    options,
+                    &mut self.clock,
+                    self.config.authority.clone(),
+                )?);
+                Ok(crate::session::Step::Progress)
+            }
+            mm_core::engine::Work::ExpireUnsent { at_ns } => {
+                engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: at_ns })?;
+                Ok(crate::session::Step::Progress)
+            }
+            mm_core::engine::Work::Emergency { plan } if !plan.commands.is_empty() => {
+                engine.apply(mm_core::engine::Event::Prepare {
+                    plan,
+                    now_ns: now,
+                    expires_ns: now
+                        .checked_add(
+                            self.config
+                                .maximum_admission_ms
+                                .checked_mul(3_000_000)
+                                .ok_or("emergency deadline overflow")?,
+                        )
+                        .ok_or("emergency deadline overflow")?,
+                })?;
+                Ok(crate::session::Step::Progress)
+            }
+            mm_core::engine::Work::FinishSession => {
+                engine.apply(mm_core::engine::Event::CompleteSession)?;
+                Ok(crate::session::Step::Progress)
+            }
+            other => Ok(crate::session::Step::NeedsEvidence(other)),
+        }
     }
 }
 
@@ -537,6 +749,7 @@ struct RecoveryTransport<'a> {
     term: u64,
     clock: &'a mut Clock,
     maximum_bytes: usize,
+    reads: Option<&'a mut crate::service::AsyncReads>,
 }
 impl RecoveryTransport<'_> {
     fn options(&self) -> Result<DispatchOptions<'_>> {
@@ -581,11 +794,6 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         query: crate::rest::Query,
         client_id: Option<&str>,
     ) -> Result<crate::rest::Response> {
-        let id = engine
-            .state()
-            .last_service_id
-            .checked_add(1)
-            .ok_or("service id overflow")?;
         let options = self.options()?;
         engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
             time: options.accounting_time,
@@ -602,16 +810,19 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
             term: self.term,
             timestamp_ms: options.timestamp_ms,
         };
-        crate::service::query(
+        let (wire, private) =
+            self.client
+                .query_wire(query, &binding.contract.identity.instrument, client_id)?;
+        self.reads.as_mut().ok_or("async reader absent")?.poll(
             engine,
             binding,
-            id,
-            query,
-            client_id,
+            &wire,
+            private,
             self.client,
             self.credentials,
             options,
             self.clock,
+            None,
         )
     }
     fn page(
@@ -620,11 +831,6 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         binding: &Binding,
         pager: &mut crate::history::Pager,
     ) -> Result<Vec<serde_json::Value>> {
-        let id = engine
-            .state()
-            .last_service_id
-            .checked_add(1)
-            .ok_or("service id overflow")?;
         let options = self.options()?;
         engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
             time: options.accounting_time,
@@ -640,15 +846,21 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
             term: self.term,
             timestamp_ms: options.timestamp_ms,
         };
-        crate::service::history_page(
+        let wire = pager.request()?;
+        let response = self.reads.as_mut().ok_or("async reader absent")?.poll(
             engine,
             binding,
-            id,
-            pager,
+            &wire,
+            true,
             self.client,
             self.credentials,
             options,
             self.clock,
-        )
+            None,
+        )?;
+        let mut next = pager.clone();
+        let rows = next.accept(&response)?;
+        *pager = next;
+        Ok(rows)
     }
 }

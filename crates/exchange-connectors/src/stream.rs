@@ -137,16 +137,22 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             crate::broker::finish(ticket, result.is_ok(), None, None);
             let mut feed = result?;
             if cli.venue == Venue::Kraken {
-                let request = if let Some(c) = &credentials {
-                    c.challenge_request()
+                if let Some(c) = &credentials {
+                    send(
+                        &mut feed,
+                        tungstenite::Message::Text(c.challenge_request().to_string().into()),
+                        &options.broker,
+                    )?;
                 } else {
-                    serde_json::json!({"event":"subscribe","feed":"book","product_ids":[cli.symbol]})
-                };
-                send(
-                    &mut feed,
-                    tungstenite::Message::Text(request.to_string().into()),
-                    &options.broker,
-                )?;
+                    for name in ["book", "trade", "ticker"] {
+                        let request = serde_json::json!({"event":"subscribe","feed":name,"product_ids":[cli.symbol]});
+                        send(
+                            &mut feed,
+                            tungstenite::Message::Text(request.to_string().into()),
+                            &options.broker,
+                        )?;
+                    }
+                }
             } else if !private {
                 // Socket established before REST snapshot: subsequent reads include buffered updates.
                 let ticket =
@@ -251,7 +257,10 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                                     if let Some(name) = v["feed"].as_str() {
                                         subscriptions.insert(name.to_owned());
                                     }
-                                    if subscriptions.len() == 4 {
+                                    if ["fills", "open_orders", "open_positions", "balances"]
+                                        .iter()
+                                        .all(|name| subscriptions.contains(*name))
+                                    {
                                         emit(
                                             attempt,
                                             "private_ready",

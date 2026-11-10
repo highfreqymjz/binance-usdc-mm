@@ -25,6 +25,12 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
     #[serde(default)]
+    pub model_release: Option<crate::observation_bridge::ModelRelease>,
+    #[serde(default = "default_wal_bytes")]
+    pub maximum_core_wal_bytes: u64,
+    #[serde(default = "default_wal_bytes")]
+    pub maximum_evidence_wal_bytes: u64,
+    #[serde(default)]
     pub control_socket: Option<PathBuf>,
     #[serde(default)]
     pub execution: Option<crate::driver::Config>,
@@ -39,6 +45,9 @@ pub struct ConfigFile {
     pub reconnects: u32,
     pub private: bool,
 }
+fn default_wal_bytes() -> u64 {
+    1 << 30
+}
 #[derive(Serialize, Deserialize)]
 enum Evidence {
     Initialize { binding_hash: String },
@@ -48,6 +57,7 @@ enum Evidence {
 }
 #[derive(Serialize)]
 pub struct Report {
+    pub clean_shutdown: bool,
     pub records: u64,
     pub failures: u64,
     pub core_sequence: u64,
@@ -62,6 +72,8 @@ impl ConfigFile {
             || self.queue_capacity == 0
             || self.maximum_record_bytes == 0
             || self.timeout_ms == 0
+            || self.maximum_core_wal_bytes < self.maximum_record_bytes as u64
+            || self.maximum_evidence_wal_bytes < self.maximum_record_bytes as u64
             || self.core_wal == self.evidence_wal
             || self.stop_file == self.core_wal
             || self.stop_file == self.evidence_wal
@@ -94,29 +106,43 @@ pub(crate) fn run_claimed(
             config.maximum_record_bytes,
         )?
     };
+    engine.set_journal_maximum_bytes(config.maximum_core_wal_bytes)?;
     config.binding.bind_engine(&mut engine)?;
     let hash = mm_core::joint::controller::fingerprint(&config.binding)?;
     let mut journal = if resume {
-        let (j, rows) = Journal::resume(&config.evidence_wal, config.maximum_record_bytes)?;
-        let first = rows.first().ok_or("empty evidence journal")?;
-        let Evidence::Initialize { binding_hash } =
-            serde_json::from_value(first.payload.clone())
-                .map_err(|_| "invalid service evidence header")?
-        else {
-            return Err("missing service evidence header".into());
-        };
-        if binding_hash != hash {
-            return Err("service evidence identity mismatch".into());
+        let mut first = true;
+        let journal =
+            Journal::resume_with(&config.evidence_wal, config.maximum_record_bytes, |row| {
+                if first {
+                    let Evidence::Initialize { binding_hash } =
+                        serde_json::from_value(row.payload.clone())
+                            .map_err(|_| "invalid service evidence header")?
+                    else {
+                        return Err("missing service evidence header".into());
+                    };
+                    if binding_hash != hash {
+                        return Err("service evidence identity mismatch".into());
+                    }
+                    first = false;
+                }
+                Ok(())
+            })?;
+        if first {
+            return Err("empty evidence journal".into());
         }
-        j
+        journal
     } else {
         let mut j = Journal::create(&config.evidence_wal, config.maximum_record_bytes)?;
         j.append(&Evidence::Initialize { binding_hash: hash })?;
         j
     };
+    journal.set_maximum_bytes(config.maximum_evidence_wal_bytes)?;
     // New connections always require new snapshots. An existing trading account
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine, SupportDomain::default())?;
+    if let Some(release) = config.model_release.clone() {
+        session.configure_model(&mut engine, release)?;
+    }
     let origin = Instant::now();
     let base_ns = engine
         .state()
@@ -126,9 +152,9 @@ pub(crate) fn run_claimed(
     if config
         .execution
         .as_ref()
-        .is_some_and(|e| !config.private || (!e.emergency_only && config.control_socket.is_none()))
+        .is_some_and(|e| !config.private || (!e.emergency_only && config.model_release.is_none()))
     {
-        return Err("execution requires private evidence and owner control ingress".into());
+        return Err("execution requires private evidence and a fixed model release".into());
     }
     let control = config
         .control_socket
@@ -191,11 +217,17 @@ pub(crate) fn run_claimed(
             stop: stop.clone(),
         };
         workers.push(std::thread::spawn(move || {
-            let result = stream::run(options, |r| {
-                tx.try_send(Ok(r)).map_err(|_| {
-                    "evidence queue full or consumer closed; reconnect required".into()
-                })
-            });
+            let registry = crate::registry::default_registry();
+            let result = registry
+                .get(options.venue.name())
+                .ok_or("venue adapter not registered".into())
+                .and_then(|adapter| {
+                    adapter.run_stream(options, &mut |r| {
+                        tx.try_send(Ok(r)).map_err(|_| {
+                            "evidence queue full or consumer closed; reconnect required".into()
+                        })
+                    })
+                });
             if let Err(reason) = result {
                 let _ = tx.send(Err((private, reason)));
             }
@@ -204,10 +236,35 @@ pub(crate) fn run_claimed(
     drop(tx);
     let mut records = 0u64;
     let mut failures = 0u64;
+    let mut shutdown_deadline = None;
+    let mut clean_shutdown = false;
     let result = (|| -> Result<()> {
         loop {
-            if config.stop_file.exists() || duration.is_some_and(|d| origin.elapsed() >= d) {
-                break;
+            if shutdown_deadline.is_none()
+                && (config.stop_file.exists() || duration.is_some_and(|d| origin.elapsed() >= d))
+            {
+                engine.apply(Event::Trip {
+                    reason: "shutdown_requested".into(),
+                })?;
+                if let Some(driver) = &mut driver {
+                    driver.begin_shutdown();
+                }
+                shutdown_deadline = Some(
+                    Instant::now()
+                        .checked_add(Duration::from_millis(
+                            config
+                                .execution
+                                .as_ref()
+                                .map_or(config.timeout_ms, |e| e.recovery.maximum_cycle_ms),
+                        ))
+                        .ok_or("shutdown deadline overflow")?,
+                );
+            }
+            if let Some(deadline) = shutdown_deadline {
+                clean_shutdown = shutdown_is_flat(engine.state());
+                if clean_shutdown || Instant::now() >= deadline {
+                    break;
+                }
             }
             for _ in 0..config.queue_capacity {
                 let Ok(message) = budget_rx.try_recv() else {
@@ -243,9 +300,13 @@ pub(crate) fn run_claimed(
             if let Some(control) = &control {
                 control.poll(&mut engine, &session, now)?;
             }
+            if shutdown_deadline.is_none() {
+                session.tick_model(&mut engine, now)?;
+            }
             let queued = rx.try_recv();
-            if matches!(&queued, Err(mpsc::TryRecvError::Empty))
-                && let Some(driver) = &mut driver
+            // One driver turn per bounded ingress turn: safety and leases do
+            // not depend on a quiet market.
+            if let Some(driver) = &mut driver
                 && let Err(reason) = driver.tick(&mut engine, &mut session)
             {
                 engine.apply(Event::Trip {
@@ -263,11 +324,20 @@ pub(crate) fn run_claimed(
             }
             let received = match queued {
                 Ok(record) => Ok(record),
-                Err(mpsc::TryRecvError::Empty) => rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::TryRecvError::Empty) => rx.recv_timeout(Duration::from_millis(1)),
                 Err(mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
             };
             match received {
                 Ok(Ok(record)) => {
+                    if let Some(driver) = &mut driver {
+                        driver.invalidate_pending();
+                    }
+                    if record.venue != config.binding.venue
+                        || record.environment != config.binding.environment
+                        || record.symbol != config.binding.contract.identity.instrument
+                    {
+                        return Err("foreign stream record identity".into());
+                    }
                     journal.append(&Evidence::Input(record.clone()))?;
                     records = records.checked_add(1).ok_or("record count overflow")?;
                     let now = base_ns
@@ -300,24 +370,37 @@ pub(crate) fn run_claimed(
                     }
                     let raw = record.raw.as_deref().map(str::as_bytes);
                     let applied = match record.kind.as_str() {
-                        "private_ready" | "private_heartbeat" => {
-                            session.transport(&mut engine, true, now).map(|_| ())
-                        }
-                        "public_heartbeat" => {
-                            session.transport(&mut engine, false, now).map(|_| ())
-                        }
+                        "private_ready" | "private_heartbeat" => session
+                            .transport_at(&mut engine, true, record.receive_ns, now)
+                            .map(|_| ()),
+                        "public_heartbeat" => session
+                            .transport_at(&mut engine, false, record.receive_ns, now)
+                            .map(|_| ()),
                         "disconnect" => session.disconnect(&mut engine, false),
                         "private_disconnect" => session.disconnect(&mut engine, true),
                         "public" => {
                             if let Some(raw) = raw {
-                                session.public(&mut engine, raw, now).map(|_| ())
+                                session
+                                    .public_at(&mut engine, raw, record.receive_ns, now)
+                                    .map(|_| ())
                             } else {
                                 Ok(())
                             }
                         }
+                        "canonical" => {
+                            let frame: mm_core::input::Frame =
+                                serde_json::from_value(record.payload.clone())
+                                    .map_err(|_| "invalid canonical stream frame")?;
+                            if frame.receive_ns != record.receive_ns {
+                                return Err("canonical stream receive clock mismatch".into());
+                            }
+                            session.canonical(&mut engine, frame, now).map(|_| ())
+                        }
                         "private" => {
                             if let Some(raw) = raw {
-                                session.private(&mut engine, raw, now).map(|_| ())
+                                session
+                                    .private_at(&mut engine, raw, record.receive_ns, now)
+                                    .map(|_| ())
                             } else {
                                 Err("private raw evidence missing".into())
                             }
@@ -369,6 +452,7 @@ pub(crate) fn run_claimed(
     result?;
     journal.append(&Evidence::Stopped)?;
     Ok(Report {
+        clean_shutdown,
         records,
         failures,
         core_sequence: engine.state().sequence,
@@ -388,4 +472,19 @@ pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
         return Err("service config exceeds byte bound".into());
     }
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// A clean stop requires facts, not elapsed time or a successful cancel HTTP.
+pub fn shutdown_is_flat(state: &mm_core::engine::State) -> bool {
+    state.ledger.position == 0
+        && state.orders.values().all(|o| o.order.terminal)
+        && state.commands.values().all(|c| {
+            !matches!(
+                c.status,
+                mm_core::engine::CommandStatus::Prepared
+                    | mm_core::engine::CommandStatus::Waiting
+                    | mm_core::engine::CommandStatus::Attempted
+                    | mm_core::engine::CommandStatus::Unknown
+            )
+        })
 }

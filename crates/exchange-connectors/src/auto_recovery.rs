@@ -64,6 +64,7 @@ enum Stage {
     Instrument,
     AccountBefore,
     PositionsBefore,
+    ActiveOrders,
     Orders,
     Fills,
     Cash,
@@ -80,6 +81,7 @@ pub struct Recovery {
     end_ms: u64,
     account_before: Option<Response>,
     positions_before: Option<Response>,
+    active_orders: Vec<crate::private::Order>,
     account_after: Option<Response>,
     positions_after: Option<Response>,
     pager: Pager,
@@ -109,6 +111,7 @@ impl Recovery {
             end_ms,
             account_before: None,
             positions_before: None,
+            active_orders: vec![],
             account_after: None,
             positions_after: None,
             pager,
@@ -151,6 +154,12 @@ impl Recovery {
             }
             Stage::PositionsBefore => {
                 self.positions_before = Some(io.query(engine, binding, Query::Positions, None)?);
+                self.stage = Stage::ActiveOrders;
+            }
+            Stage::ActiveOrders => {
+                let response = io.query(engine, binding, Query::OpenOrders, None)?;
+                self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
+                self.hashes.push(crate::hash(&response.body));
                 self.stage = Stage::Orders;
             }
             Stage::Orders | Stage::Fills | Stage::Cash => {
@@ -231,6 +240,9 @@ impl Recovery {
                 self.stage = Stage::Commit;
             }
             Stage::Commit => {
+                if !session.private_ready() {
+                    return Ok(Progress::Pending);
+                }
                 let ttl = self
                     .policy
                     .health_ttl_ms
@@ -275,7 +287,23 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }
-                let orders = history_facts::orders(binding, &self.order_rows)?;
+                let mut orders = history_facts::orders(binding, &self.order_rows)?;
+                // Retained history does not enumerate every currently active
+                // order. Merge the independently queried live snapshot and keep
+                // contradictions blocked instead of treating absence as cancel.
+                for active in &self.active_orders {
+                    if let Some(old) = orders
+                        .iter_mut()
+                        .find(|o| o.exchange_order_id == active.exchange_order_id)
+                    {
+                        if old.terminal {
+                            return Err("active order conflicts with terminal history".into());
+                        }
+                        *old = active.clone();
+                    } else {
+                        orders.push(active.clone());
+                    }
+                }
                 let clients: BTreeMap<_, _> = orders
                     .iter()
                     .filter_map(|o| {

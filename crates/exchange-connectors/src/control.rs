@@ -85,6 +85,15 @@ impl Server {
             }
             let request: Request =
                 serde_json::from_slice(&bytes).map_err(|_| "invalid control request")?;
+            // Production control is operational, never a source of fabricated
+            // market/account health, budget counters, reconciliation or plans.
+            if !match &request {
+                Request::Status => true,
+                Request::Event(event) => matches!(&**event, Event::Trip { .. }),
+                _ => false,
+            } {
+                return Err("production control permits status and trip only".into());
+            }
             apply(request, engine, session, now_ns)
         })();
         let value = match response {
