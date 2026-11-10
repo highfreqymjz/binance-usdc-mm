@@ -230,3 +230,28 @@ fn active_snapshot_retains_partial_fill_and_rejects_unknown_scope() {
         exchange_connectors::reconcile::open_orders(&binding, br#"{"result":"success"}"#).is_err()
     );
 }
+
+#[test]
+fn protocol_binding_reads_old_json_and_preserves_namespaces_without_venue_enum() {
+    use exchange_connectors::adapter::ProtocolBinding;
+    let (legacy, _) = binding();
+    let generic: ProtocolBinding =
+        serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
+    assert_eq!(
+        generic.client_id(42).unwrap(),
+        legacy.client_id(42).unwrap()
+    );
+    assert_eq!(
+        generic.order_id(&legacy.client_id(42).unwrap()).unwrap(),
+        42
+    );
+    let mut third = generic;
+    third.adapter_key = "third_protocol".into();
+    third.contract.identity.venue = "third_protocol".into();
+    third.validate().unwrap();
+    assert!(
+        third.builtin().is_err(),
+        "custom protocol must not fall back to Kraken/Binance"
+    );
+    assert_ne!(third.client_id(42).unwrap(), legacy.client_id(42).unwrap());
+}
