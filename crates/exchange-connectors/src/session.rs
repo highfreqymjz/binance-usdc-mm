@@ -5,7 +5,7 @@ use crate::{
     auth::Credentials,
     execution::{Binding, DispatchOptions},
     market::MarketAdapter,
-    observation_bridge::SupportDomain,
+    observation_bridge::{self, ModelRelease, SupportDomain},
     private::{self, FillRegistry},
     rest::Client,
 };
@@ -28,7 +28,20 @@ pub struct Session {
     market: MarketAdapter,
     fills: FillRegistry,
     private_sequences: BTreeMap<String, u64>,
+    #[serde(default)]
+    model: Option<ModelIngress>,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ModelIngress {
+    initial: mm_core::joint::qvi::State,
+    prior_evidence_hash: String,
+    support: SupportDomain,
+    batch_labels: BTreeMap<String, Option<String>>,
+    initial_flow: String,
+    maximum_market_age_ns: u64,
+}
+
 impl Session {
     /// The support argument is retained for caller compatibility. Model ingestion
     /// requires a versioned observation schema and complete Delivered payload;
@@ -58,13 +71,173 @@ impl Session {
             market,
             fills: FillRegistry::default(),
             private_sequences: BTreeMap::new(),
+            model: None,
         })
+    }
+    /// Load only a precomputed release. No compile/fit/solve call is reachable here.
+    pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
+        release.validate()?;
+        if release.artifact.contract_hash.as_ref()
+            != Some(&mm_core::joint::controller::fingerprint(
+                &engine.state().config.contract,
+            )?)
+        {
+            return Err("release contract identity mismatch".into());
+        }
+        if let Some(active) = &engine.state().continuous {
+            if mm_core::joint::controller::fingerprint(active)? != release.artifact_hash {
+                return Err("resume release differs from WAL model".into());
+            }
+        } else {
+            engine.install_continuous(release.artifact, release.risk_resources)?;
+        }
+        self.model = Some(ModelIngress {
+            initial: release.initial,
+            prior_evidence_hash: release.prior_evidence_hash,
+            support: release.support,
+            batch_labels: release.batch_labels,
+            initial_flow: release.initial_flow,
+            maximum_market_age_ns: release.maximum_market_age_ns,
+        });
+        Ok(())
+    }
+    pub fn private_ready(&self) -> bool {
+        if self.binding.venue == Venue::Kraken {
+            ["fills", "open_orders", "open_positions", "balances"]
+                .iter()
+                .all(|s| self.private_snapshots.contains(&format!("private/{s}")))
+        } else {
+            self.last_private_transport_ns != 0
+        }
+    }
+    pub fn tick_model(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
+        self.observe_model(engine, None, now_ns)
+    }
+    fn observe_model(
+        &self,
+        engine: &mut Engine,
+        signature: Option<&str>,
+        now_ns: u64,
+    ) -> Result<()> {
+        let Some(config) = &self.model else {
+            return Ok(());
+        };
+        if engine.state().model_fault.is_some() {
+            return Ok(());
+        }
+        // Bootstrap lacks a book/reference/mark by construction. This is not a
+        // likelihood event and must not initialize a fictional posterior.
+        if engine.state().book.invalid.is_some()
+            || engine.state().reference_price.is_none()
+            || engine.state().official_mark.is_none()
+        {
+            return Ok(());
+        }
+        let result = (|| -> Result<()> {
+            let received = observation_bridge::delivered(
+                engine.state(),
+                now_ns,
+                &config.support,
+                config.maximum_market_age_ns,
+            )?;
+            let artifact = engine
+                .state()
+                .continuous
+                .as_ref()
+                .ok_or("fixed model absent")?;
+            if engine.state().continuous_state.is_none() {
+                engine.apply(Event::ObservedPrior {
+                    initial: Box::new(config.initial.clone()),
+                    model_hash: mm_core::joint::controller::fingerprint(&artifact.model)?,
+                    evidence_hash: config.prior_evidence_hash.clone(),
+                    received: Box::new(received.clone()),
+                    now_ns,
+                })?;
+            } else {
+                let last = engine
+                    .state()
+                    .continuous_time
+                    .ok_or("posterior time absent")?;
+                if received.time <= last {
+                    if signature.is_some() {
+                        return Err("multiple model batches share a physical timestamp".into());
+                    }
+                    return Ok(());
+                }
+                let label = match signature {
+                    Some(s) => config
+                        .batch_labels
+                        .get(s)
+                        .ok_or("received batch outside released observation schema")?
+                        .clone(),
+                    None => None,
+                };
+                let flow_id = engine
+                    .state()
+                    .last_continuous
+                    .as_ref()
+                    .and_then(|p| match &p.decision.choice {
+                        mm_core::joint::qvi::Choice::Wait(id) => Some(id.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| config.initial_flow.clone());
+                engine.apply(Event::ContinuousEvidence {
+                    flow_id,
+                    label,
+                    received: received.clone(),
+                    options: config.support.propagation(),
+                })?;
+            }
+            let id = engine
+                .state()
+                .commands
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or("command id overflow")?;
+            if matches!(engine.next_work(now_ns, id)?, Work::DecideContinuous { .. }) {
+                engine.decide_continuous(received, now_ns)?;
+            }
+            Ok(())
+        })();
+        if let Err(reason) = result {
+            engine.apply(Event::ModelFault { reason })?;
+        }
+        Ok(())
+    }
+    /// All registered adapters, including synthetic sources, use this boundary.
+    pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
+        let repeated = engine
+            .state()
+            .source_sequences
+            .get(&frame.source)
+            .is_some_and(|(seq, hash)| *seq == frame.sequence && *hash == frame.evidence_hash);
+        let signature = observation_bridge::batch_signature(&frame.facts);
+        let sequence = engine.apply(Event::EvidenceApplied {
+            frame: Box::new(frame),
+            applied_ns: apply_ns,
+        })?;
+        if !repeated {
+            self.observe_model(engine, Some(&signature), apply_ns)?;
+        }
+        Ok(sequence)
     }
     pub fn public(
         &mut self,
         engine: &mut Engine,
         raw: &[u8],
         receive_ns: u64,
+    ) -> Result<Option<u64>> {
+        self.public_at(engine, raw, receive_ns, receive_ns)
+    }
+    pub fn public_at(
+        &mut self,
+        engine: &mut Engine,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
     ) -> Result<Option<u64>> {
         self.binding.bind_engine(engine)?;
         let mut next = self.market.clone();
@@ -73,7 +246,7 @@ impl Session {
             // core even when statistical observations are not supported. Do not
             // attach a placeholder ContinuousObservation without Delivered.
             // Commit adapter cursors only after the core accepts the frame.
-            let seq = engine.apply(Event::EvidenceFrame(Box::new(frame)))?;
+            let seq = self.canonical(engine, frame, apply_ns)?;
             self.market = next;
             self.last_public_transport_ns = receive_ns;
             Ok(Some(seq))
@@ -82,7 +255,16 @@ impl Session {
         }
     }
     pub fn private(&mut self, engine: &mut Engine, raw: &[u8], receive_ns: u64) -> Result<u64> {
-        let result = self.private_inner(engine, raw, receive_ns);
+        self.private_at(engine, raw, receive_ns, receive_ns)
+    }
+    pub fn private_at(
+        &mut self,
+        engine: &mut Engine,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
+    ) -> Result<u64> {
+        let result = self.private_inner(engine, raw, receive_ns, apply_ns);
         if result.is_err() {
             engine.apply(Event::Trip {
                 reason: "private_evidence_invalid".into(),
@@ -90,7 +272,13 @@ impl Session {
         }
         result
     }
-    fn private_inner(&mut self, engine: &mut Engine, raw: &[u8], receive_ns: u64) -> Result<u64> {
+    fn private_inner(
+        &mut self,
+        engine: &mut Engine,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
+    ) -> Result<u64> {
         self.binding.bind_engine(engine)?;
         let evidence = private::decode(&self.binding, raw)?;
         let v = evidence.raw.get("data").unwrap_or(&evidence.raw);
@@ -159,7 +347,7 @@ impl Session {
             delivered: None,
             continuous: None,
         };
-        let mut seq = engine.apply(Event::EvidenceFrame(Box::new(frame)))?;
+        let mut seq = next.canonical(engine, frame, apply_ns)?;
         if !evidence.orders.is_empty()
             || matches!(v["feed"].as_str(), Some("open_positions" | "balances"))
             || matches!(v["e"].as_str(), Some("ACCOUNT_UPDATE" | "MARGIN_CALL"))
@@ -199,6 +387,15 @@ impl Session {
         ))
     }
     pub fn transport(&mut self, engine: &mut Engine, private: bool, now_ns: u64) -> Result<u64> {
+        self.transport_at(engine, private, now_ns, now_ns)
+    }
+    pub fn transport_at(
+        &mut self,
+        engine: &mut Engine,
+        private: bool,
+        now_ns: u64,
+        apply_ns: u64,
+    ) -> Result<u64> {
         let source = if private {
             "private/transport"
         } else {
@@ -212,16 +409,19 @@ impl Session {
                 s.0.checked_add(1).ok_or("transport sequence overflow")
             })?;
         let evidence_hash = crate::hash(format!("{source}:{sequence}:{now_ns}").as_bytes());
-        let sequence = engine.apply(Event::EvidenceFrame(Box::new(Frame {
-            identity: self.binding.contract.identity.clone(),
-            source: source.into(),
-            sequence,
-            receive_ns: now_ns,
-            evidence_hash,
-            facts: vec![],
-            delivered: None,
-            continuous: None,
-        })))?;
+        let sequence = engine.apply(Event::EvidenceApplied {
+            frame: Box::new(Frame {
+                identity: self.binding.contract.identity.clone(),
+                source: source.into(),
+                sequence,
+                receive_ns: now_ns,
+                evidence_hash,
+                facts: vec![],
+                delivered: None,
+                continuous: None,
+            }),
+            applied_ns: apply_ns,
+        })?;
         if private {
             self.last_private_transport_ns = now_ns;
         } else {
@@ -317,6 +517,7 @@ impl Session {
         engine.apply(Event::Receipt(
             receipt.ok_or("status does not prove command; UNKNOWN retained")?,
         ))?;
+        self.observe_model(engine, Some("receipt"), engine.state().clock_ns)?;
         Ok(())
     }
     /// Executes at most one already-authorized core task. Caller refreshes
@@ -360,15 +561,19 @@ impl Session {
             engine.next_work(now, next_id)?
         };
         match work {
-            Work::Submit { command_id } => Ok(Step::Sent(crate::execution::dispatch(
-                engine,
-                &self.binding,
-                command_id,
-                client,
-                credentials,
-                options,
-                clock,
-            )?)),
+            Work::Submit { command_id } => {
+                let outcome = crate::execution::dispatch(
+                    engine,
+                    &self.binding,
+                    command_id,
+                    client,
+                    credentials,
+                    options,
+                    clock,
+                )?;
+                self.observe_model(engine, Some("receipt"), clock.now_ns()?)?;
+                Ok(Step::Sent(outcome))
+            }
             Work::RenewDeadman => {
                 let id = engine
                     .state()

@@ -64,13 +64,31 @@ impl MarketAdapter {
             .frame_sequence
             .checked_add(1)
             .ok_or("frame sequence overflow")?;
+        let mut facts = vec![fact];
+        // Preserve independent index/reference evidence carried by mark/ticker
+        // messages. A missing index stays missing; mark is never its fallback.
+        if facts.iter().any(|f| matches!(f, Fact::OfficialMark(_))) {
+            let v: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+            let v = v.get("data").unwrap_or(&v);
+            let index = if self.venue == Venue::Binance {
+                &v["i"]
+            } else {
+                &v["index"]
+            };
+            if !index.is_null() {
+                facts.push(Fact::ReferencePrice(mm_core::facts::OfficialMark {
+                    price_atoms: decimal(index, self.book.units.price_decimals)?,
+                    receive_ns,
+                }));
+            }
+        }
         Ok(Some(Frame {
             identity: self.identity.clone(),
             source: "public_book".into(),
             sequence: self.frame_sequence,
             receive_ns,
             evidence_hash: hash(raw),
-            facts: vec![fact],
+            facts,
             delivered: None,
             continuous: None,
         }))

@@ -88,6 +88,7 @@ pub struct Receipt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     OfficialMark(crate::facts::OfficialMark),
+    ReferencePrice(crate::facts::OfficialMark),
     PublicTrade(crate::facts::PublicTrade),
     Ticker(crate::facts::Ticker),
     ReplaceObservedModel {
@@ -156,6 +157,15 @@ pub enum Event {
         evidence_hash: String,
     },
     EvidenceFrame(Box<crate::input::Frame>),
+    /// Network receive time remains inside the frame; only apply time advances
+    /// the single-writer clock. A delayed cross-source record is not fresh data.
+    EvidenceApplied {
+        frame: Box<crate::input::Frame>,
+        applied_ns: u64,
+    },
+    ModelFault {
+        reason: String,
+    },
     BookSnapshot(crate::facts::Snapshot),
     BookDelta(crate::facts::Delta),
     BookInvalid {
@@ -232,6 +242,8 @@ pub enum Event {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
+    pub reference_price: Option<crate::facts::OfficialMark>,
+    #[serde(default)]
     pub official_mark: Option<crate::facts::OfficialMark>,
     #[serde(default)]
     pub last_service_id: u64,
@@ -257,6 +269,8 @@ pub struct State {
     pub sequence: u64,
     pub clock_ns: u64,
     pub source_sequences: BTreeMap<String, (u64, String)>,
+    #[serde(default)]
+    pub source_receive_ns: BTreeMap<String, u64>,
     pub recovery: Option<crate::recovery::Report>,
     pub transport_evidence: BTreeMap<u64, String>,
     pub requests: crate::request_budget::ManagedRequests,
@@ -282,6 +296,7 @@ impl State {
             crate::facts::Book::new(config.contract.units().clone(), config.maximum_book_levels)?;
         Ok(Self {
             official_mark: None,
+            reference_price: None,
             model_fault: None,
             last_service_id: 0,
             services: BTreeMap::new(),
@@ -302,6 +317,7 @@ impl State {
             sequence: 0,
             clock_ns: 0,
             source_sequences: BTreeMap::new(),
+            source_receive_ns: BTreeMap::new(),
             recovery: None,
             transport_evidence: BTreeMap::new(),
             requests,
@@ -935,7 +951,14 @@ impl State {
                 if evidence_hash.len() != 64
                     || !evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
                     || self.commands.get(command_id).is_none_or(|c| {
-                        !matches!(c.status, CommandStatus::Attempted | CommandStatus::Unknown)
+                        c.request_serial.is_none()
+                            || !matches!(
+                                c.status,
+                                CommandStatus::Attempted
+                                    | CommandStatus::Unknown
+                                    | CommandStatus::Confirmed
+                                    | CommandStatus::Rejected
+                            )
                     })
                 {
                     return Err("transport evidence lacks an admitted attempt".into());
@@ -949,6 +972,33 @@ impl State {
                 }
                 self.transport_evidence
                     .insert(*command_id, evidence_hash.clone());
+            }
+            Event::ModelFault { reason } => {
+                self.model_fault = Some(reason.clone());
+                self.halted.insert("model_observation_unsupported".into());
+                self.safety.health = None;
+            }
+            Event::EvidenceApplied { frame, applied_ns } => {
+                if *applied_ns < self.clock_ns
+                    || frame.receive_ns > *applied_ns
+                    || frame.continuous.is_some()
+                    || frame.delivered.is_some()
+                {
+                    return Err("invalid evidence apply clock or embedded model update".into());
+                }
+                // The fact handler validates per-source sequence and individual
+                // book/mark/trade clocks; receipt timestamps are never rewritten.
+                // This transient clock is local to the atomic apply candidate.
+                if self
+                    .source_receive_ns
+                    .get(&frame.source)
+                    .is_some_and(|old| frame.receive_ns < *old)
+                {
+                    return Err("backward source receive timestamp".into());
+                }
+                self.clock_ns = frame.receive_ns;
+                self.apply_inner(&Event::EvidenceFrame(frame.clone()))?;
+                self.clock_ns = *applied_ns;
             }
             Event::EvidenceFrame(frame) => {
                 frame.validate(self.config.maximum_frame_facts)?;
@@ -969,6 +1019,7 @@ impl State {
                 for fact in &frame.facts {
                     use crate::input::Fact;
                     let event = match fact {
+                        Fact::ReferencePrice(price) => Event::ReferencePrice(price.clone()),
                         Fact::OfficialMark(mark) => {
                             if mark.receive_ns != frame.receive_ns {
                                 return Err("official mark frame clock mismatch".into());
@@ -1044,10 +1095,24 @@ impl State {
                         self.safety.health = None;
                     }
                 }
+                self.source_receive_ns
+                    .insert(frame.source.clone(), frame.receive_ns);
                 self.source_sequences.insert(
                     frame.source.clone(),
                     (frame.sequence, frame.evidence_hash.clone()),
                 );
+            }
+            Event::ReferencePrice(price) => {
+                if price.price_atoms <= 0
+                    || self
+                        .reference_price
+                        .as_ref()
+                        .is_some_and(|old| price.receive_ns < old.receive_ns)
+                {
+                    return Err("invalid or backward reference price".into());
+                }
+                self.clock(price.receive_ns)?;
+                self.reference_price = Some(price.clone());
             }
             Event::OfficialMark(mark) => {
                 if mark.price_atoms <= 0
@@ -1782,7 +1847,12 @@ impl State {
                 self.requests.budget.after_restart();
                 self.recovery = None;
                 self.safety.restart();
-                self.continuous = None;
+                // Retain release identity and spent risk resources. A gap cannot
+                // reset session capital or reuse the original calibration prior.
+                if self.continuous.is_some() {
+                    self.model_fault = Some("restart requires causal posterior recovery".into());
+                    self.halted.insert("model_observation_unsupported".into());
+                }
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;

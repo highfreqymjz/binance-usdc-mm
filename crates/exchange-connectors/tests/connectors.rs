@@ -1153,231 +1153,61 @@ fn cache_mode_and_time_are_part_of_key() {
     assert!(hit.is_none(), "different time must not collide");
 }
 
-// =====================================================================
-// D #55: Observation bridge production integration tests
-// All synthetic/offline fixtures. No real credentials, no real orders,
-// no network.
-// =====================================================================
+// Canonical model bridge regressions. The bridge projects the single core book;
+// ticker and mark evidence cannot replace its executable depth or index.
 #[test]
-fn d55_multi_arch_bbo_derivation() {
-    // Full book coverage: best bid is the highest bid price, best ask is the
-    // lowest ask price. All levels are retained in bid_levels/ask_levels.
-    let mut b = adapter(Venue::Binance);
-    let raw = serde_json::to_vec(&json!({
-        "lastUpdateId": 10,
-        "bids": [["99.0","1"], ["98.0","5"], ["97.0","20"]],
-        "asks": [["101.0","10"], ["102.0","5"], ["103.0","20"]]
-    }))
-    .unwrap();
-    let frame = b.decode(&raw, 1).unwrap().unwrap();
-    let mut bridge =
-        observation_bridge::ObservationBridge::new(Venue::Binance, b.identity().clone()).unwrap();
-    let support = observation_bridge::SupportDomain::default();
-    let obs = bridge.apply_frame(&frame, &support).unwrap();
-    assert!(obs.is_none()); // snapshot alone does not emit a ContinuousObservation
-    assert_eq!(bridge.public_features().best_bid, Some((990, 1000)));
-    assert_eq!(bridge.public_features().best_ask, Some((1010, 10000)));
-    assert_eq!(bridge.public_features().bid_levels.get(&990), Some(&1000));
-    assert_eq!(bridge.public_features().bid_levels.get(&970), Some(&20000));
-    assert_eq!(bridge.public_features().ask_levels.len(), 3);
+fn model_projection_preserves_index_mark_and_canonical_book_identity() {
+    let b = binding(Venue::Binance);
+    let t = tempfile::tempdir().unwrap();
+    let mut e = Engine::create(&t.path().join("wal"), config(&b), 1_000_000).unwrap();
+    let mut session = session::Session::new(b, &e, Default::default()).unwrap();
+    session
+        .public(
+            &mut e,
+            br#"{"lastUpdateId":10,"bids":[["99.0","1"]],"asks":[["101.0","1"]]}"#,
+            1,
+        )
+        .unwrap();
+    session.public(&mut e, br#"{"e":"markPriceUpdate","s":"BTCUSDC","p":"100.5","i":"100.4","r":"0","T":1000,"E":100}"#, 2).unwrap();
+    session
+        .public(
+            &mut e,
+            br#"{"u":100,"s":"BTCUSDC","b":"98.0","B":"2","a":"102.0","A":"2"}"#,
+            3,
+        )
+        .unwrap();
+    let d = observation_bridge::delivered(e.state(), 3, &Default::default(), 100).unwrap();
+    assert_eq!(e.state().official_mark.as_ref().unwrap().price_atoms, 1005);
+    assert_eq!(d.reference, 1004. / 5.);
+    assert_eq!(d.bids.keys().next_back(), Some(&198));
+    assert_eq!(d.asks.keys().next(), Some(&202));
+    let mut support = observation_bridge::SupportDomain::default();
+    support.maximum_inventory_lots = 0;
+    support.maximum_order_lots = 0;
+    assert!(support.validate().is_err());
+    support.maximum_order_lots = 10;
+    support.maximum_spread_ticks = 1;
+    assert!(observation_bridge::delivered(e.state(), 3, &support, 100).is_err());
+    assert!(observation_bridge::delivered(e.state(), 1000, &Default::default(), 10).is_err());
 }
-
 #[test]
-fn d55_support_domain_fail_closed_on_spread_and_reference() {
-    // Spread outside calibrated support → fail closed.
-    let mut b = adapter(Venue::Binance);
-    let raw = serde_json::to_vec(&json!({
-        "lastUpdateId": 10,
-        "bids": [["99.0","1"]],
-        "asks": [["100.0","1"]]
-    }))
-    .unwrap();
-    let frame = b.decode(&raw, 1).unwrap().unwrap();
-    let mut bridge =
-        observation_bridge::ObservationBridge::new(Venue::Binance, b.identity().clone()).unwrap();
-    let support = observation_bridge::SupportDomain {
-        minimum_spread_ticks: 1000,
-        ..Default::default()
-    };
-    let err = bridge.apply_frame(&frame, &support).unwrap_err();
-    assert!(err.contains("spread outside calibrated support"));
-    assert!(bridge.invalid().is_some());
-    // Fail closed: no further observation accepted.
-    let err2 = bridge.apply_frame(&frame, &support).unwrap_err();
-    assert!(err2.contains("bridge support invalid"));
-}
-
-#[test]
-fn d55_deterministic_replay_and_hash() {
-    // Replaying identical frames on two independent bridges converges to
-    // identical public features — deterministic replay.
-    let mut b1 = adapter(Venue::Binance);
-    let raw = serde_json::to_vec(&json!({
-        "lastUpdateId": 10,
-        "bids": [["99.0","1"]],
-        "asks": [["101.0","1"]]
-    }))
-    .unwrap();
-    let f1 = b1.decode(&raw, 1).unwrap().unwrap();
-
-    let mut bridge1 =
-        observation_bridge::ObservationBridge::new(Venue::Binance, b1.identity().clone()).unwrap();
-    let mut bridge2 =
-        observation_bridge::ObservationBridge::new(Venue::Binance, b1.identity().clone()).unwrap();
-    let support = observation_bridge::SupportDomain::default();
-    let o1 = bridge1.apply_frame(&f1, &support).unwrap();
-    let o2 = bridge2.apply_frame(&f1, &support).unwrap();
-    assert_eq!(o1.is_some(), o2.is_some());
+fn complete_batch_signature_retains_multiplicity_without_mark_fallback() {
+    let mark = mm_core::input::Fact::OfficialMark(mm_core::facts::OfficialMark {
+        price_atoms: 10,
+        receive_ns: 1,
+    });
+    let reference = mm_core::input::Fact::ReferencePrice(mm_core::facts::OfficialMark {
+        price_atoms: 9,
+        receive_ns: 1,
+    });
     assert_eq!(
-        bridge1.public_features().best_bid,
-        bridge2.public_features().best_bid
+        observation_bridge::batch_signature(&[mark.clone(), reference]),
+        "mark+reference"
     );
     assert_eq!(
-        bridge1.public_features().best_ask,
-        bridge2.public_features().best_ask
+        observation_bridge::batch_signature(&[mark.clone(), mark]),
+        "mark+mark"
     );
-}
-
-#[test]
-fn d55_no_double_use_of_trade_evidence() {
-    // Aggregate trade messages are never equated with original order counts;
-    // each trade id must be used only once.
-    let mut b = adapter(Venue::Binance);
-    let trade_raw = serde_json::to_vec(&json!({
-        "e": "aggTrade",
-        "s": "BTCUSDC",
-        "a": 42,
-        "f": 40,
-        "l": 42,
-        "p": "100.0",
-        "q": "1.0",
-        "m": false,
-        "E": 1,
-        "T": 1
-    }))
-    .unwrap();
-    let frame = b.decode(&trade_raw, 1).unwrap().unwrap();
-    let mut bridge =
-        observation_bridge::ObservationBridge::new(Venue::Binance, b.identity().clone()).unwrap();
-    let support = observation_bridge::SupportDomain::default();
-    let _ = bridge.apply_frame(&frame, &support).unwrap();
-    // Same trade id again under a new sequence — must reject as trade-id
-    // regression (double use of trade evidence).
-    let frame2 = mm_core::input::Frame {
-        identity: test_identity(),
-        source: "public_trade".to_owned(),
-        sequence: 2,
-        receive_ns: 2,
-        evidence_hash: "0".repeat(64),
-        facts: vec![mm_core::input::Fact::PublicTrade(
-            mm_core::facts::PublicTrade {
-                trade_id: 42,
-                side: 1,
-                price: 100_000,
-                quantity: 1,
-                receive_ns: 2,
-            },
-        )],
-        delivered: None,
-        continuous: None,
-    };
-    let err = bridge.apply_frame(&frame2, &support).unwrap_err();
-    assert!(err.contains("public trade identifier regression"));
-    assert!(bridge.invalid().is_some());
-}
-
-#[test]
-fn d55_no_double_use_of_depth_evidence() {
-    // Depth sequence must not be applied twice — sequence regression fails closed.
-    let mut b = adapter(Venue::Binance);
-    let raw = serde_json::to_vec(&json!({
-        "lastUpdateId": 10,
-        "bids": [["99.0","1"]],
-        "asks": [["101.0","1"]]
-    }))
-    .unwrap();
-    let frame = b.decode(&raw, 1).unwrap().unwrap();
-    let mut bridge =
-        observation_bridge::ObservationBridge::new(Venue::Binance, b.identity().clone()).unwrap();
-    let support = observation_bridge::SupportDomain::default();
-    let _ = bridge.apply_frame(&frame, &support).unwrap();
-    // Re-applying same sequence → duplicate evidence rejected.
-    let err = bridge.apply_frame(&frame, &support).unwrap_err();
-    assert!(err.contains("duplicate or backward sequence"));
-    assert!(bridge.invalid().is_some());
-}
-
-#[test]
-fn d55_multi_event_frame_handling() {
-    // A frame carrying multiple public event types is applied atomically:
-    // each fact updates its feature domain without interference.
-    let mut bridge =
-        observation_bridge::ObservationBridge::new(Venue::Binance, test_identity()).unwrap();
-    let support = observation_bridge::SupportDomain::default();
-    let frame = mm_core::input::Frame {
-        identity: test_identity(),
-        source: "public_book".to_owned(),
-        sequence: 1,
-        receive_ns: 1_000_000_000,
-        evidence_hash: "0".repeat(64),
-        facts: vec![
-            mm_core::input::Fact::BookSnapshot(mm_core::facts::Snapshot {
-                epoch: 1,
-                sequence: 1,
-                receive_ns: 1_000_000_000,
-                bids: vec![mm_core::facts::Level {
-                    price: 99_000,
-                    quantity: 10,
-                }],
-                asks: vec![mm_core::facts::Level {
-                    price: 101_000,
-                    quantity: 10,
-                }],
-                coverage: mm_core::facts::Coverage {
-                    bid_floor: 99_000,
-                    ask_ceiling: 101_000,
-                },
-            }),
-            mm_core::input::Fact::OfficialMark(mm_core::facts::OfficialMark {
-                price_atoms: 100_000,
-                receive_ns: 1_000_000_000,
-            }),
-            mm_core::input::Fact::PublicTrade(mm_core::facts::PublicTrade {
-                trade_id: 1,
-                side: 1,
-                price: 100_000,
-                quantity: 2,
-                receive_ns: 1_000_000_000,
-            }),
-        ],
-        delivered: None,
-        continuous: None,
-    };
-    let obs = bridge.apply_frame(&frame, &support).unwrap();
-    assert!(obs.is_some()); // mark event emits a ContinuousObservation
-    assert_eq!(bridge.public_features().official_mark, Some(100_000));
-    assert_eq!(bridge.public_features().reference, Some(100_000));
-    assert_eq!(
-        bridge
-            .public_features()
-            .last_trade
-            .as_ref()
-            .unwrap()
-            .trade_id,
-        1
-    );
-}
-
-fn test_identity() -> mm_core::joint::controller::Identity {
-    mm_core::joint::controller::Identity {
-        venue: "binance".to_owned(),
-        account: "synthetic".to_owned(),
-        instrument: "BTCUSDC".to_owned(),
-        settlement_currency: "USDC".to_owned(),
-        rules_version: 1,
-        model_version: 1,
-        mandate_version: 1,
-    }
 }
 
 #[test]

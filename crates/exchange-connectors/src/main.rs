@@ -30,6 +30,18 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Mode {
+    /// Offline compile and pack a fixed model release; never authenticates or sends.
+    BuildRelease {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Verify hashes/schema/support of a fixed release without running the service.
+    VerifyRelease {
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Independently fence and recover a failed owner into separate emergency WALs.
     Watchdog {
         #[arg(long)]
@@ -122,6 +134,19 @@ fn create(path: &PathBuf) -> Result<std::fs::File> {
         .open(path)
         .map_err(|e| e.to_string())
 }
+fn read_bounded(path: &PathBuf, maximum: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(maximum as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > maximum {
+        return Err("release input exceeds byte bound".into());
+    }
+    Ok(bytes)
+}
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
@@ -138,6 +163,22 @@ fn run() -> Result<()> {
         cli.maximum_bytes,
     )?;
     match &cli.command {
+        Mode::BuildRelease { input, output } => {
+            let bytes = read_bounded(input, cli.maximum_bytes)?;
+            let request: exchange_connectors::observation_bridge::ReleaseBuild =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            write_json(&mut create(output)?, &request.build()?)
+        }
+        Mode::VerifyRelease { input } => {
+            let bytes = read_bounded(input, cli.maximum_bytes)?;
+            let release: exchange_connectors::observation_bridge::ModelRelease =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            release.validate()?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({"validated":true,"artifact_hash":release.artifact_hash}),
+            )
+        }
         Mode::Watchdog {
             config,
             emergency_wal,

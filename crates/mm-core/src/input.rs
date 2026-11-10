@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Fact {
     OfficialMark(facts::OfficialMark),
+    ReferencePrice(facts::OfficialMark),
     PublicTrade(facts::PublicTrade),
     Ticker(facts::Ticker),
     BookSnapshot(facts::Snapshot),
