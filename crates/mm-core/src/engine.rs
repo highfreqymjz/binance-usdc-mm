@@ -1879,6 +1879,9 @@ impl Engine {
         journal.append(&Event::Initialize(Box::new(config)))?;
         Ok(Self { state, journal })
     }
+    pub fn set_journal_maximum_bytes(&mut self, limit: u64) -> Result<()> {
+        self.journal.set_maximum_bytes(limit)
+    }
     pub fn state(&self) -> &State {
         &self.state
     }
