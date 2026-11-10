@@ -237,3 +237,82 @@ pub fn snapshot(
         ),
     })
 }
+
+/// Current active-order snapshot, distinct from retained order history.
+/// Kraken schema: https://docs.kraken.com/api-reference/order-management/get-open-orders
+/// `unfilledSize` is remaining, so total = remaining + filledSize. Never
+/// interpret an empty history page as proof of no currently active orders.
+pub fn open_orders(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
+    binding.validate()?;
+    let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid open orders JSON")?;
+    let mut result = Vec::new();
+    let evidence_hash = hash(bytes);
+    if binding.venue == Venue::Binance {
+        for row in root.as_array().ok_or("missing active order array")? {
+            let mut orders = order_status(
+                binding,
+                &serde_json::to_vec(row).map_err(|e| e.to_string())?,
+            )?;
+            if orders.iter().any(|order| order.terminal) {
+                return Err("terminal order in active snapshot".into());
+            }
+            for order in &mut orders {
+                order.evidence_hash = evidence_hash.clone();
+            }
+            result.extend(orders);
+        }
+    } else {
+        if root["result"] != "success" {
+            return Err("active order snapshot rejected".into());
+        }
+        let units = binding.contract.units();
+        for row in root["openOrders"]
+            .as_array()
+            .ok_or("missing active orders")?
+        {
+            if row["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
+                return Err("foreign active order blocks dedicated-account recovery".into());
+            }
+            let remaining = decimal(&row["unfilledSize"], units.quantity_decimals)?;
+            let filled = decimal(&row["filledSize"], units.quantity_decimals)?;
+            if remaining <= 0 || filled < 0 {
+                return Err("invalid active cumulative quantities".into());
+            }
+            let total = remaining
+                .checked_add(filled)
+                .ok_or("active order quantity overflow")?;
+            let exchange_order_id = row["order_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("active exchange order identity missing")?
+                .to_owned();
+            result.push(Order {
+                client_id: row["cliOrdId"].as_str().map(str::to_owned),
+                exchange_order_id,
+                symbol: binding.contract.identity.instrument.clone(),
+                price: if row["limitPrice"].is_null() {
+                    None
+                } else {
+                    Some(decimal(&row["limitPrice"], units.price_decimals)?)
+                },
+                side: match row["side"].as_str() {
+                    Some("buy") => 1,
+                    Some("sell") => -1,
+                    _ => return Err("invalid active order side".into()),
+                },
+                total,
+                filled,
+                terminal: false,
+                evidence_hash: evidence_hash.clone(),
+            });
+        }
+    }
+    let mut ids = BTreeSet::new();
+    if result
+        .iter()
+        .any(|order| !ids.insert(order.exchange_order_id.clone()))
+    {
+        return Err("duplicate active order identity".into());
+    }
+    Ok(result)
+}

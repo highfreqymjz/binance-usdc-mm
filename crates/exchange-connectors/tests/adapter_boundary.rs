@@ -205,3 +205,28 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
             .is_err()
     );
 }
+
+#[test]
+fn active_snapshot_retains_partial_fill_and_rejects_unknown_scope() {
+    let (binding, _) = binding();
+    let raw = serde_json::to_vec(&serde_json::json!({"result":"success", "openOrders":[{
+        "order_id":"exchange-1", "cliOrdId":binding.client_id(1).unwrap(),
+        "symbol":"PF_XBTUSD", "side":"buy", "limitPrice":"100.0",
+        "unfilledSize":"1.250", "filledSize":"0.750"
+    }]}))
+    .unwrap();
+    let orders = exchange_connectors::reconcile::open_orders(&binding, &raw).unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].total, 2000);
+    assert_eq!(orders[0].filled, 750);
+    assert!(!orders[0].terminal);
+    let mut root: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    root["openOrders"][0]["symbol"] = serde_json::json!("PF_ETHUSD");
+    assert!(
+        exchange_connectors::reconcile::open_orders(&binding, &serde_json::to_vec(&root).unwrap())
+            .is_err()
+    );
+    assert!(
+        exchange_connectors::reconcile::open_orders(&binding, br#"{"result":"success"}"#).is_err()
+    );
+}

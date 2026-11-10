@@ -421,3 +421,258 @@ pub fn dispatch(
     }
     Ok(outcome)
 }
+
+/// At most one bounded order write, with no Engine or WAL in the I/O worker.
+/// Dropping/cancelling this handle never releases the admitted UNKNOWN risk.
+pub struct AsyncDispatch {
+    id: u64,
+    upper_server_ms: u64,
+    maximum_response_bytes: usize,
+    permit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    receiver: std::sync::mpsc::Receiver<Result<Response>>,
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finished: bool,
+}
+impl AsyncDispatch {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start<C: MonotonicClock + Clone + Send + 'static>(
+        engine: &mut Engine,
+        binding: &Binding,
+        id: u64,
+        client: &Client,
+        credentials: &Credentials,
+        options: DispatchOptions<'_>,
+        clock: &mut C,
+        authority_path: std::path::PathBuf,
+    ) -> Result<Self> {
+        binding.check_state(engine.state())?;
+        if client.venue != binding.venue || client.environment != binding.environment {
+            return Err("transport environment mismatch".into());
+        }
+        let timeout_ns =
+            u64::try_from(client.timeout().as_nanos()).map_err(|_| "timeout overflow")?;
+        let timeout_ms =
+            u64::try_from(client.timeout().as_millis()).map_err(|_| "timeout overflow")?;
+        if options.maximum_admission_ns < timeout_ns
+            || options.maximum_response_bytes == 0
+            || options.timestamp_ms < options.accounting_time.lower_ms
+            || options
+                .timestamp_ms
+                .checked_add(timeout_ms)
+                .is_none_or(|t| t > options.accounting_time.upper_ms)
+        {
+            return Err("asynchronous write outside admitted resource bounds".into());
+        }
+        binding.bind_engine(engine)?;
+        let command = &engine
+            .state()
+            .commands
+            .get(&id)
+            .ok_or("missing durable command")?
+            .command;
+        let wire = prepare(binding, engine.state(), command)?;
+        let mut deadline = engine.state().commands[&id].expires_ns;
+        if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
+            let h = engine
+                .state()
+                .health
+                .as_ref()
+                .ok_or("account health missing")?;
+            deadline = [
+                deadline,
+                h.valid_until_ns,
+                h.public_valid_until_ns,
+                h.private_valid_until_ns,
+                h.strategy_valid_until_ns,
+                h.transport_valid_until_ns,
+            ]
+            .into_iter()
+            .min()
+            .unwrap();
+        }
+        let before = clock.now_ns()?;
+        if before
+            .checked_add(options.maximum_admission_ns)
+            .and_then(|t| t.checked_add(timeout_ns))
+            .is_none_or(|t| t >= deadline)
+        {
+            return Err("intent cannot cover asynchronous bounded write".into());
+        }
+        // Fail before admission if authority cannot cover the complete request.
+        let guard = options.authority.guard(
+            options.owner,
+            options.term,
+            &clock.fencing_sample()?,
+            options.maximum_admission_ns,
+        )?;
+        drop(guard);
+        engine.take_command(id, before, options.accounting_time)?;
+        let client = client.clone();
+        let credentials = Credentials::new(credentials.key.clone(), credentials.secret.clone())?;
+        let mut worker_clock = clock.clone();
+        let owner = options.owner.to_owned();
+        let term = options.term;
+        let maximum_admission_ns = options.maximum_admission_ns;
+        let maximum_response_bytes = options.maximum_response_bytes;
+        let timestamp_ms = options.timestamp_ms;
+        let permit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_permit = permit.clone();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_started = started.clone();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("order-write".into())
+            .spawn(move || {
+                let result = (|| {
+                    let after = worker_clock.now_ns()?;
+                    if after < before
+                        || after.saturating_sub(before) > maximum_admission_ns
+                        || after.checked_add(timeout_ns).is_none_or(|t| t >= deadline)
+                    {
+                        return Err("asynchronous write permit expired".into());
+                    }
+                    let authority =
+                        Authority::open(&authority_path, maximum_response_bytes.max(4096))?;
+                    let _guard = authority.guard(
+                        &owner,
+                        term,
+                        &worker_clock.fencing_sample()?,
+                        timeout_ns,
+                    )?;
+                    // This atomic handoff is the start of the socket attempt. New
+                    // facts may revoke an unsent permit, never roll back a sent one.
+                    send_if_permitted(&worker_permit, &worker_started, || {
+                        client.request(
+                            &wire.method,
+                            &wire.path,
+                            &wire.parameters,
+                            Some(&credentials),
+                            timestamp_ms,
+                        )
+                    })
+                })();
+                let _ = sender.send(result);
+            });
+        if spawned.is_err() {
+            engine.apply(Event::Timeout { command_id: id })?;
+            return Err("order worker could not start; admitted command remains unknown".into());
+        }
+        Ok(Self {
+            id,
+            upper_server_ms: options.accounting_time.upper_ms,
+            maximum_response_bytes,
+            permit,
+            receiver,
+            started,
+            finished: false,
+        })
+    }
+    pub fn cancel_unsent(&self) {
+        self.permit
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+    pub fn poll(&mut self, engine: &mut Engine) -> Result<Option<handoff::Outcome>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let result = match self.receiver.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("order worker result lost".into())
+            }
+        };
+        self.finished = true;
+        let mut response = None;
+        let uncertainty = match result {
+            Ok(raw) => {
+                if matches!(raw.status, 418 | 429)
+                    || serde_json::from_slice::<serde_json::Value>(&raw.body)
+                        .ok()
+                        .is_some_and(|v| v["error"] == "apiLimitExceeded")
+                {
+                    engine.apply(Event::RequestCooldown {
+                        until_server_ms: raw
+                            .retry_after_seconds
+                            .and_then(|s| s.checked_mul(1000))
+                            .and_then(|ms| self.upper_server_ms.checked_add(ms))
+                            .unwrap_or(u64::MAX),
+                    })?;
+                }
+                let payload = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
+                if payload.len() <= self.maximum_response_bytes && raw.complete {
+                    let evidence_hash = hash(&payload);
+                    engine.apply(Event::TransportEvidence {
+                        command_id: self.id,
+                        evidence_hash: evidence_hash.clone(),
+                    })?;
+                    response = Some(handoff::Response {
+                        evidence_hash,
+                        payload,
+                    });
+                }
+                // A transport ACK never confirms an order or frees its risk.
+                Some("order write requires private/query reconciliation".into())
+            }
+            Err(reason) => Some(reason),
+        };
+        if engine.state().commands.get(&self.id).is_some_and(|i| {
+            matches!(
+                i.status,
+                mm_core::engine::CommandStatus::Attempted | mm_core::engine::CommandStatus::Unknown
+            )
+        }) {
+            engine.apply(Event::Timeout {
+                command_id: self.id,
+            })?;
+        }
+        Ok(Some(handoff::Outcome {
+            command_id: self.id,
+            sent: self.started.load(std::sync::atomic::Ordering::Acquire),
+            response,
+            uncertainty,
+        }))
+    }
+}
+impl Drop for AsyncDispatch {
+    fn drop(&mut self) {
+        self.cancel_unsent();
+    }
+}
+
+fn send_if_permitted<T>(
+    permit: &std::sync::atomic::AtomicBool,
+    started: &std::sync::atomic::AtomicBool,
+    send: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    use std::sync::atomic::Ordering;
+    if !permit.swap(false, Ordering::AcqRel) {
+        return Err("asynchronous write permit revoked before send".into());
+    }
+    started.store(true, Ordering::Release);
+    send()
+}
+
+#[cfg(test)]
+mod asynchronous_write_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[test]
+    fn revoked_or_consumed_permit_never_calls_socket_sender() {
+        let permit = AtomicBool::new(false);
+        let started = AtomicBool::new(false);
+        assert!(
+            send_if_permitted::<()>(&permit, &started, || panic!("revoked write reached socket"))
+                .is_err()
+        );
+        assert!(!started.load(Ordering::Acquire));
+        permit.store(true, Ordering::Release);
+        let response = send_if_permitted(&permit, &started, || Ok("one write")).unwrap();
+        assert_eq!(response, "one write");
+        assert!(started.load(Ordering::Acquire));
+        assert!(send_if_permitted::<()>(&permit, &started, || panic!("write repeated")).is_err());
+    }
+}
