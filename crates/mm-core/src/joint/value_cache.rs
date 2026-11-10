@@ -146,8 +146,10 @@ impl ValueCache {
         let coordinates = Self::quantize(&domain.axes, state)?;
         let key = Self::cache_key(artifact_hash, mode, time, &coordinates);
         // Pollution detection: if a different artifact hash owns the cache, any
-        // lookup for a different hash misses immediately; the insert path will
-        // invalidate via take_ownership.
+        // lookup for a different hash misses immediately — previously cached
+        // decisions under the old hash were already invalidated when the new hash
+        // took ownership at insert time. We do not clear here, so switching back
+        // to the original owner does not spuriously lose its entries.
         if let Some(h) = &self.last_hash {
             if h != artifact_hash {
                 self.misses += 1;
@@ -449,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup_with_different_hash_invalidates_cache() {
+    fn lookup_with_different_hash_misses_without_clearing() {
         let mut cache = ValueCache::new(4).unwrap();
         let domain = domain();
         cache
@@ -471,16 +473,46 @@ mod tests {
                 },
             )
             .unwrap();
-        // A lookup under a different hash invalidates the whole cache.
+        // A lookup under a different hash misses but does not clear the cache;
+        // invalidation happens at insert time via take_ownership.
         let hit = cache
             .lookup("hash-b", 0, 0.0, &domain, &state(0.5, 0.5))
             .unwrap();
         assert!(hit.is_none());
-        // The old hash entry is gone.
+        // The old hash entry is still present (no invalidation at lookup time).
         let hit = cache
             .lookup("hash-a", 0, 0.0, &domain, &state(0.5, 0.5))
             .unwrap();
-        assert!(hit.is_none());
+        assert!(hit.is_some());
+        // Inserting under hash-b now invalidates hash-a's entries.
+        cache
+            .insert(
+                "hash-b",
+                0,
+                0.0,
+                &domain,
+                &state(0.5, 0.5),
+                CacheEntry {
+                    time: 0.0,
+                    mode: 0,
+                    coordinates: vec![2, 2],
+                    choice: Choice::Wait("keep".to_owned()),
+                    value: 2.0,
+                    continuation_value: 2.0,
+                    operator_error_money: 0.0,
+                    next_review: 0.0,
+                },
+            )
+            .unwrap();
+        let hit = cache
+            .lookup("hash-a", 0, 0.0, &domain, &state(0.5, 0.5))
+            .unwrap();
+        assert!(hit.is_none(), "stale artifact hash must be evicted");
+        let hit = cache
+            .lookup("hash-b", 0, 0.0, &domain, &state(0.5, 0.5))
+            .unwrap();
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().value, 2.0);
     }
 
     #[test]

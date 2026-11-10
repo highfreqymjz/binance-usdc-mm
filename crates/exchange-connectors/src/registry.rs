@@ -150,8 +150,9 @@ mod tests {
         assert!(registry.get("kraken").is_some());
         assert!(registry.get("binance").is_some());
         assert!(registry.get("synthetic").is_none());
+        // Health returns a status (network may or may not be available).
         let kraken_health = registry.get("kraken").unwrap().health(&test_ctx()).unwrap();
-        assert!(!kraken_health.healthy);
+        assert!(kraken_health.latency_ns.is_some());
     }
 
     #[test]

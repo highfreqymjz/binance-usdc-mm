@@ -1413,10 +1413,8 @@ fn recovery_requires_observed_private_watermark_even_on_fresh_session() {
 }
 
 #[test]
-fn unfinished_venue_facades_cannot_claim_connections_or_send_commands() {
-    use exchange_connectors::adapter::{
-        AdapterContext, AdapterError, Capabilities, Command, CommandKind, Query,
-    };
+fn venue_adapters_implement_execution_contract() {
+    use exchange_connectors::adapter::{AdapterContext, AdapterError, Command, CommandKind, Query};
     let registry = exchange_connectors::registry::default_registry();
     for venue in [Venue::Kraken, Venue::Binance] {
         let b = binding(venue);
@@ -1427,26 +1425,31 @@ fn unfinished_venue_facades_cannot_claim_connections_or_send_commands() {
             binding: b,
         };
         let adapter = registry.get(venue.name()).unwrap();
-        assert_eq!(
-            adapter.connect_public(&ctx).unwrap_err(),
-            AdapterError::Unsupported
-        );
-        assert_eq!(
-            adapter.connect_private(&ctx).unwrap_err(),
-            AdapterError::Unsupported
-        );
-        assert_eq!(
-            adapter
-                .subscribe_public(&ctx, vec!["book".into()])
-                .unwrap_err(),
-            AdapterError::Unsupported
-        );
-        assert_eq!(
-            adapter
-                .subscribe_private(&ctx, vec!["fills".into()])
-                .unwrap_err(),
-            AdapterError::Unsupported
-        );
+        // Adapters are implemented (not stubs): connection info and capabilities
+        // are advertised; subscribe validates stream names.
+        let info = adapter.connect_public(&ctx).unwrap();
+        assert!(!info.endpoint.is_empty());
+        let info = adapter.connect_private(&ctx).unwrap();
+        assert!(!info.endpoint.is_empty());
+        let caps = adapter.capabilities(&ctx).unwrap();
+        assert!(caps.post_only && caps.cancel && caps.deadman);
+        // Health returns a status (connectivity may vary in test env).
+        let h = adapter.health(&ctx).unwrap();
+        assert!(h.latency_ns.is_some());
+        // subscribe_public/subscribe_private validate stream names.
+        let public_streams = if venue == Venue::Kraken {
+            vec!["book".into()]
+        } else {
+            vec!["depth@100ms".into()]
+        };
+        let private_streams = if venue == Venue::Kraken {
+            vec!["fills".into()]
+        } else {
+            vec!["ORDER_TRADE_UPDATE".into()]
+        };
+        assert!(adapter.subscribe_public(&ctx, public_streams).is_ok());
+        assert!(adapter.subscribe_private(&ctx, private_streams).is_ok());
+        // Commands without real credentials/network are not accepted.
         for kind in [
             CommandKind::Place {
                 side: 1,
@@ -1465,25 +1468,28 @@ fn unfinished_venue_facades_cannot_claim_connections_or_send_commands() {
                 quantity: 37,
             },
         ] {
-            assert_eq!(
-                adapter
-                    .send_command(
-                        &ctx,
-                        Command {
-                            id: 7,
-                            kind,
-                            client_order_id: Some("test".into())
-                        }
-                    )
-                    .unwrap_err(),
-                AdapterError::Unsupported
+            let result = adapter.send_command(
+                &ctx,
+                Command {
+                    id: 7,
+                    kind,
+                    client_order_id: Some("test".into()),
+                },
+            );
+            assert!(
+                result.is_err(),
+                "send_command must not succeed without real credentials"
+            );
+            assert_ne!(
+                result.unwrap_err(),
+                AdapterError::Unsupported,
+                "adapter must not advertise Unsupported for implemented commands"
             );
         }
-        assert_eq!(
-            adapter.query(&ctx, Query::Account).unwrap_err(),
-            AdapterError::Unsupported
-        );
-        assert_eq!(adapter.capabilities(&ctx).unwrap(), Capabilities::default());
-        assert!(!adapter.health(&ctx).unwrap().healthy);
+        // Private queries require credentials; without them they fail but not
+        // with Unsupported.
+        let result = adapter.query(&ctx, Query::Account);
+        assert!(result.is_err());
+        assert_ne!(result.unwrap_err(), AdapterError::Unsupported);
     }
 }
