@@ -121,7 +121,9 @@ fn fixture_backpressure_fault_and_identity_are_not_silently_dropped() {
 #[test]
 fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     let registry = default_registry();
-    let (binding, mut state) = binding();
+    let (mut binding, mut state) = binding();
+    binding.contract.capabilities.post_only = true;
+    state.config.contract = binding.contract.clone();
     let adapter = registry.get("kraken").unwrap();
     let command = Command {
         id: 1,
