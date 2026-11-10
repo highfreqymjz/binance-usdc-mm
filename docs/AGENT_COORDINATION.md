@@ -23,7 +23,7 @@ PR 必须指向任务，包含能复现原缺陷的测试和非作者审核。�
 - Kraken 曾通过公开行情 smoke；Binance 测试环境受到 HTTP 451 限制。不能据此声称两个交易所的私有执行都已实测。
 - 旧 issue 关闭仅表示任务入口被替代，不表示其所有需求完成。历史需求必须逐条映射为当前已实现证据、后续任务或明确暂缓原因。
 
-旧归档已删除，旧任务/PR 已关闭；历史 worktree 和分支的批量删除被自动审批拒绝（可能包含其他 agent 未合并工作），尚未执行，不得视为已清理。它们不作为后续开发入口，Git 提交历史不重写。
+2026-11-10: Explicit user approval received. Removed 4 obsolete worktrees, 13 local branches and 14 remote branches, including unmerged work. Only main and coord/architecture-baseline-20261110 remain locally and remotely. Old archive and superseded task/PR entries were already removed/closed. Commit history was not rewritten.
 
 ## 本轮最终架构验收
 
@@ -67,4 +67,4 @@ PR 必须指向任务，包含能复现原缺陷的测试和非作者审核。�
 
 - 新架构基线 PR：[#59](https://github.com/highfreqymjz/binance-usdc-mm/pull/59)，draft，尚未合入 main；agent 从该分支最新远端 SHA 开始。
 - 共享目录发现其他 agent 持续修改 connectors.rs 测试；这些实现改动不随统筹文档提交，需作者关联任务并转入独立 worktree。
-- 清理阻塞：自动审批拒绝批量强制删除旧 worktree/所有旧分支；归档已按用户要求删除，不得声称剩余工作均有归档。
+- Cleanup completed after explicit user approval; the earlier approval block is resolved. Other agents' uncommitted connectors.rs tests remain in the active worktree and are excluded from this coordination commit.
