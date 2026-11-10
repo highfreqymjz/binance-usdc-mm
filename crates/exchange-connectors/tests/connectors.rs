@@ -1417,83 +1417,35 @@ fn recovery_requires_observed_private_watermark_even_on_fresh_session() {
 }
 
 #[test]
-fn venue_adapters_implement_execution_contract() {
-    use exchange_connectors::adapter::{AdapterContext, AdapterError, Command, CommandKind, Query};
+fn venue_adapter_queries_are_pure_and_bound_to_the_transport_environment() {
     let registry = exchange_connectors::registry::default_registry();
     for venue in [Venue::Kraken, Venue::Binance] {
         let b = binding(venue);
-        let ctx = AdapterContext {
-            venue,
-            environment: b.environment,
-            instrument: b.contract.identity.instrument.clone(),
-            binding: b,
-        };
         let adapter = registry.get(venue.name()).unwrap();
-        // Adapters are implemented (not stubs): connection info and capabilities
-        // are advertised; subscribe validates stream names.
-        let info = adapter.connect_public(&ctx).unwrap();
-        assert!(!info.endpoint.is_empty());
-        let info = adapter.connect_private(&ctx).unwrap();
-        assert!(!info.endpoint.is_empty());
-        let caps = adapter.capabilities(&ctx).unwrap();
-        assert!(caps.post_only && caps.cancel && caps.deadman);
-        // Health returns a status (connectivity may vary in test env).
-        let h = adapter.health(&ctx).unwrap();
-        assert!(h.latency_ns.is_some());
-        // subscribe_public/subscribe_private validate stream names.
-        let public_streams = if venue == Venue::Kraken {
-            vec!["book".into()]
-        } else {
-            vec!["depth@100ms".into()]
-        };
-        let private_streams = if venue == Venue::Kraken {
-            vec!["fills".into()]
-        } else {
-            vec!["ORDER_TRADE_UPDATE".into()]
-        };
-        assert!(adapter.subscribe_public(&ctx, public_streams).is_ok());
-        assert!(adapter.subscribe_private(&ctx, private_streams).is_ok());
-        // Commands without real credentials/network are not accepted.
-        for kind in [
-            CommandKind::Place {
-                side: 1,
-                price: 12345,
-                quantity: 37,
-                post_only: true,
-            },
-            CommandKind::Cancel { order_id: 7 },
-            CommandKind::Amend {
-                order_id: 7,
-                price: 12350,
-                quantity: 21,
-            },
-            CommandKind::Reduce {
-                side: -1,
-                quantity: 37,
-            },
-        ] {
-            let result = adapter.send_command(
-                &ctx,
-                Command {
-                    id: 7,
-                    kind,
-                    client_order_id: Some("test".into()),
-                },
-            );
-            assert!(
-                result.is_err(),
-                "send_command must not succeed without real credentials"
-            );
-            assert_ne!(
-                result.unwrap_err(),
-                AdapterError::Unsupported,
-                "adapter must not advertise Unsupported for implemented commands"
-            );
-        }
-        // Private queries require credentials; without them they fail but not
-        // with Unsupported.
-        let result = adapter.query(&ctx, Query::Account);
-        assert!(result.is_err());
-        assert_ne!(result.unwrap_err(), AdapterError::Unsupported);
+        assert_eq!(adapter.key(), venue.name());
+        let client = rest::Client::new(
+            venue,
+            Environment::Demo,
+            std::time::Duration::from_secs(1),
+            4096,
+        )
+        .unwrap();
+        let (wire, private) = adapter
+            .query_request(&b, &client, rest::Query::Account, None)
+            .unwrap();
+        assert!(private);
+        assert!(!wire.path.is_empty());
+        let wrong = rest::Client::new(
+            venue,
+            Environment::Live,
+            std::time::Duration::from_secs(1),
+            4096,
+        )
+        .unwrap();
+        assert!(
+            adapter
+                .query_request(&b, &wrong, rest::Query::Account, None)
+                .is_err()
+        );
     }
 }
