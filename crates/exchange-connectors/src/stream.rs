@@ -88,7 +88,12 @@ pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Resu
 pub fn run_with_transport(
     options: Options,
     tuning: Tuning,
-    mut dial: impl FnMut(&str, &str, Duration, usize) -> Result<network::Feed>,
+    mut dial: impl FnMut(
+        &str,
+        &str,
+        Duration,
+        usize,
+    ) -> std::result::Result<network::Feed, network::ConnectError>,
     mut callback: impl FnMut(Record) -> Result<()>,
 ) -> Result<()> {
     if tuning.ping_interval.is_zero() || tuning.silence_timeout.is_zero() || tuning.read_batch == 0
