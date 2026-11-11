@@ -1025,3 +1025,7 @@ mod public_restart_tests {
         assert_eq!(report.records, 9);
     }
 }
+
+#[cfg(test)]
+#[path = "daemon_throughput.rs"]
+mod throughput_tests;

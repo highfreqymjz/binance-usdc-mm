@@ -1,0 +1,188 @@
+//! Offline persistence throughput of the public-only service.
+//!
+//! A synthetic Kraken book stream (one snapshot, then minified deltas shaped
+//! like live PF_XBTUSD traffic) is pushed through `daemon::run_with` as fast as
+//! the bounded ingress queue accepts it. Every record takes the production
+//! path: evidence WAL, `Session::public_at`, the core WAL and health. No
+//! network, no credentials, no execution.
+//!
+//! `cargo test --release -p exchange-connectors throughput -- --ignored --nocapture`
+use crate::stream::{Options, Record};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const SNAPSHOT: &str = include_str!("../tests/fixtures/kraken/book_snapshot.json");
+
+fn delta(i: u64) -> String {
+    // Alternating levels on both sides, as live deltas do.
+    let side = if i % 2 == 0 { "buy" } else { "sell" };
+    let price = if i % 2 == 0 {
+        34_892.5 - (i % 8) as f64
+    } else {
+        34_911.5 + (i % 8) as f64
+    };
+    serde_json::json!({"feed":"book","product_id":"PF_XBTUSD","side":side,
+        "seq":326_072_249u64 + i,"price":price,"qty":(i % 50) + 1,"timestamp":1612269825817u64 + i})
+    .to_string()
+}
+
+#[derive(Debug)]
+struct Flood {
+    records: u64,
+    first_ns: Arc<AtomicU64>,
+}
+impl crate::ExecutionAdapter for Flood {
+    fn key(&self) -> &str {
+        "kraken"
+    }
+    fn run_stream(
+        &self,
+        options: Options,
+        callback: &mut dyn FnMut(Record) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        let now = || options.base_ns + u64::try_from(options.origin.elapsed().as_nanos()).unwrap();
+        self.first_ns.store(now(), Ordering::Relaxed);
+        for i in 0..self.records {
+            let raw = if i == 0 { SNAPSHOT.to_owned() } else { delta(i) };
+            loop {
+                let record = Record {
+                    venue: options.venue,
+                    environment: options.environment,
+                    symbol: options.symbol.clone(),
+                    connection: 0,
+                    receive_ns: now(),
+                    kind: "public".into(),
+                    payload: serde_json::from_str(&raw).unwrap(),
+                    raw: Some(raw.clone()),
+                };
+                // A full queue is back-pressure here, not a lost connection.
+                match callback(record) {
+                    Ok(()) => break,
+                    Err(_) if options.stop.load(Ordering::Relaxed) => return Ok(()),
+                    Err(_) => std::thread::sleep(Duration::from_micros(50)),
+                }
+            }
+        }
+        Ok(())
+    }
+    fn prepare(
+        &self,
+        _: &crate::ProtocolBinding,
+        _: &mm_core::engine::State,
+        _: &mm_core::joint::control::Command,
+    ) -> crate::Result<crate::execution::WireRequest> {
+        Err("fixture".into())
+    }
+    fn query_request(
+        &self,
+        _: &crate::ProtocolBinding,
+        _: &crate::rest::Client,
+        _: crate::rest::Query,
+        _: Option<&str>,
+    ) -> crate::Result<(crate::execution::WireRequest, bool)> {
+        Err("fixture".into())
+    }
+    fn capabilities(
+        &self,
+        _: &crate::ProtocolBinding,
+    ) -> crate::Result<mm_core::contracts::Capabilities> {
+        Err("fixture".into())
+    }
+}
+
+pub(crate) struct Measured {
+    pub records: u64,
+    pub seconds: f64,
+    pub core_bytes: u64,
+    pub evidence_bytes: u64,
+}
+impl Measured {
+    pub fn per_second(&self) -> f64 {
+        self.records as f64 / self.seconds
+    }
+    pub fn bytes_per_record(&self) -> f64 {
+        (self.core_bytes + self.evidence_bytes) as f64 / self.records as f64
+    }
+}
+
+fn wal_bytes(dir: &Path, name: &str) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(name))
+        .map(|e| e.metadata().unwrap().len())
+        .sum::<u64>()
+        + std::fs::read_dir(dir.join("archive"))
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(name))
+                    .map(|e| e.metadata().unwrap().len())
+                    .sum()
+            })
+            .unwrap_or(0)
+}
+
+pub(crate) fn run(records: u64, edit: impl FnOnce(&mut serde_json::Value)) -> Measured {
+    let mut v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
+    v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
+    v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
+    v["maximum_core_wal_bytes"] = (8u64 << 30).into();
+    v["maximum_evidence_wal_bytes"] = (8u64 << 30).into();
+    edit(&mut v);
+    let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+    let first_ns = Arc::new(AtomicU64::new(0));
+    let mut registry = crate::registry::AdapterRegistry::new();
+    registry.register(
+        "kraken".into(),
+        Box::new(Flood {
+            records,
+            first_ns: first_ns.clone(),
+        }),
+    );
+    let started = Instant::now();
+    let report = super::run_with(config, false, None, None, Arc::new(registry)).unwrap();
+    let seconds = started.elapsed().as_secs_f64();
+    assert_eq!(report.records, records);
+    assert_eq!(report.failures, 0);
+    Measured {
+        records,
+        seconds,
+        core_bytes: wal_bytes(t.path(), "core.wal"),
+        evidence_bytes: wal_bytes(t.path(), "raw.wal"),
+    }
+}
+
+fn print(label: &str, m: &Measured) {
+    let per_minute_at_xbt = m.bytes_per_record() * 600.0 * 60.0 / 1e6;
+    eprintln!(
+        "{label}: {} records in {:.2} s = {:.0} records/s; core {:.0} B/rec, evidence {:.0} B/rec, total {:.0} B/rec; at 600 rec/s {:.1} MB/min",
+        m.records,
+        m.seconds,
+        m.per_second(),
+        m.core_bytes as f64 / m.records as f64,
+        m.evidence_bytes as f64 / m.records as f64,
+        m.bytes_per_record(),
+        per_minute_at_xbt
+    );
+}
+
+/// Benchmark: report only, numbers depend on the disk.
+#[test]
+#[ignore = "benchmark; run with --ignored --nocapture"]
+fn throughput_public_book_stream() {
+    let records = std::env::var("THROUGHPUT_RECORDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5_000);
+    let m = run(records, |_| {});
+    print("public book stream", &m);
+}
