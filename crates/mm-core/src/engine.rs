@@ -5,7 +5,7 @@ use crate::{
     Result,
     contracts::Contract,
     joint::control::{Action, Command, Delivered, Plan},
-    journal::Journal,
+    journal::{Class, Journal, TailPolicy, TornTail},
     ledger::{Ledger, Trade},
     orders::{Order, Pending},
     risk::RiskMandate,
@@ -15,6 +15,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
+/// Halt latched when the core journal passes its soft byte watermark.
+pub const WAL_BUDGET_HALT: &str = "wal_budget";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -1939,13 +1942,80 @@ impl Engine {
     pub fn set_journal_maximum_bytes(&mut self, limit: u64) -> Result<()> {
         self.journal.set_maximum_bytes(limit)
     }
+    /// See `Journal::set_reserves`. Near the soft watermark the engine latches
+    /// `WAL_BUDGET_HALT`, so the scheduler turns to cancel/reduce work while the
+    /// remaining bytes can still record it.
+    pub fn set_journal_reserves(&mut self, soft: u64, reserved: u64) -> Result<()> {
+        self.journal.set_reserves(soft, reserved)
+    }
     pub fn state(&self) -> &State {
         &self.state
     }
+    /// Byte-budget class of an event. Only records that can add or re-enable
+    /// exposure are Risk; public market data is Routine; everything an exit,
+    /// reconciliation or halt needs is Safety.
+    pub fn journal_class(&self, event: &Event) -> Class {
+        let public = |frame: &crate::input::Frame| {
+            use crate::input::Fact;
+            !frame.source.starts_with("private")
+                && frame.facts.iter().all(|fact| {
+                    matches!(
+                        fact,
+                        Fact::OfficialMark(_)
+                            | Fact::ReferencePrice(_)
+                            | Fact::PublicTrade(_)
+                            | Fact::Ticker(_)
+                            | Fact::BookSnapshot(_)
+                            | Fact::BookDelta(_)
+                    )
+                })
+        };
+        match event {
+            Event::Attempt { command_id, .. } => {
+                match self
+                    .state
+                    .commands
+                    .get(command_id)
+                    .map(|i| &i.command.action)
+                {
+                    Some(Action::Cancel { .. } | Action::Reduce { .. }) => Class::Safety,
+                    _ => Class::Risk,
+                }
+            }
+            Event::ContinuousDecision { .. }
+            | Event::InstallContinuous { .. }
+            | Event::ReplaceObservedModel { .. }
+            | Event::ObservedPrior { .. } => Class::Risk,
+            Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
+            Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
+                Class::Routine
+            }
+            Event::OfficialMark(_)
+            | Event::ReferencePrice(_)
+            | Event::PublicTrade(_)
+            | Event::Ticker(_)
+            | Event::BookSnapshot(_)
+            | Event::BookDelta(_)
+            | Event::ContinuousEvidence { .. } => Class::Routine,
+            _ => Class::Safety,
+        }
+    }
     pub fn apply(&mut self, event: Event) -> Result<u64> {
+        // One maximum frame early, so the halt is durable before any Risk
+        // record can be refused for budget.
+        if self.journal.risk_headroom_exhausted() && !self.state.halted.contains(WAL_BUDGET_HALT) {
+            self.commit(Event::Trip {
+                reason: WAL_BUDGET_HALT.into(),
+            })?;
+        }
+        self.commit(event)
+    }
+    fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
-        let sequence = self.journal.append(&event)?;
+        let sequence = self
+            .journal
+            .append_class(&event, self.journal_class(&event))?;
         self.state = next;
         Ok(sequence)
     }
@@ -2056,22 +2126,35 @@ impl Engine {
         Ok(Plan { commands })
     }
     pub fn resume(path: &Path, max_record: usize) -> Result<Self> {
-        let (journal, records) = Journal::resume(path, max_record)?;
+        Self::resume_with_policy(path, max_record, TailPolicy::Strict).map(|(engine, _)| engine)
+    }
+    /// As `resume`; under `TailPolicy::RepairTorn` an incomplete final record
+    /// is quarantined and dropped before replay, and reported to the caller.
+    pub fn resume_with_policy(
+        path: &Path,
+        max_record: usize,
+        policy: TailPolicy,
+    ) -> Result<(Self, Option<TornTail>)> {
+        // Replay inside the visitor: a repair happens only after every complete
+        // record has been accepted by the state machine.
         let mut state: Option<State> = None;
-        for record in records {
-            let event: Event = serde_json::from_value(record.payload).map_err(|e| e.to_string())?;
-            match (&mut state, event) {
-                (None, Event::Initialize(config)) => state = Some(State::new(*config)?),
-                (Some(state), event) => state.apply_inner(&event)?,
-                _ => return Err("core journal missing initialization".into()),
-            }
-        }
+        let (journal, repaired) =
+            Journal::resume_with_policy(path, max_record, policy, |record| {
+                let event: Event =
+                    serde_json::from_value(record.payload.clone()).map_err(|e| e.to_string())?;
+                match (&mut state, event) {
+                    (None, Event::Initialize(config)) => state = Some(State::new(*config)?),
+                    (Some(state), event) => state.apply_inner(&event)?,
+                    _ => return Err("core journal missing initialization".into()),
+                }
+                Ok(())
+            })?;
         let mut engine = Self {
             state: state.ok_or("empty core journal")?,
             journal,
         };
         engine.apply(Event::Restart)?;
-        Ok(engine)
+        Ok((engine, repaired))
     }
 }
 
@@ -2261,15 +2344,36 @@ impl Engine {
         destination: &Path,
         max_record: usize,
         maximum_records: usize,
-        mut progress: impl FnMut() -> Result<()>,
+        progress: impl FnMut() -> Result<()>,
     ) -> Result<Self> {
+        Self::fork_recovery_with_policy(
+            source,
+            destination,
+            max_record,
+            maximum_records,
+            TailPolicy::Strict,
+            progress,
+        )
+        .map(|(engine, _)| engine)
+    }
+    /// As `fork_recovery`; under `TailPolicy::RepairTorn` an incomplete final
+    /// source record is left out of the fork and reported. The source file is
+    /// read-only here and is never truncated.
+    pub fn fork_recovery_with_policy(
+        source: &Path,
+        destination: &Path,
+        max_record: usize,
+        maximum_records: usize,
+        policy: TailPolicy,
+        mut progress: impl FnMut() -> Result<()>,
+    ) -> Result<(Self, Option<TornTail>)> {
         if source == destination || maximum_records == 0 {
             return Err("invalid emergency journal bounds".into());
         }
-        let reader = Journal::reader(source, max_record)?;
+        let mut reader = Journal::reader_with_policy(source, max_record, policy)?;
         let mut journal = Journal::create(destination, max_record)?;
         let mut state = None;
-        for (index, row) in reader.enumerate() {
+        for (index, row) in reader.by_ref().enumerate() {
             if index >= maximum_records {
                 return Err("source journal exceeds takeover record bound".into());
             }
@@ -2291,6 +2395,105 @@ impl Engine {
         engine.apply(Event::Trip {
             reason: "watchdog_takeover".into(),
         })?;
-        Ok(engine)
+        Ok((engine, reader.torn().cloned()))
+    }
+}
+
+#[cfg(test)]
+mod journal_class_tests {
+    use super::*;
+    use crate::joint::market::OrderKey;
+
+    fn intent(id: u64, action: Action) -> Intent {
+        Intent {
+            command: Command {
+                id,
+                after_ack: vec![],
+                action,
+            },
+            status: CommandStatus::Prepared,
+            created_ns: 0,
+            expires_ns: 1,
+            rule_version: 0,
+            account_version: 0,
+            resolved_evidence: None,
+            receipt: None,
+            request_serial: None,
+            previous_price: None,
+        }
+    }
+
+    #[test]
+    fn only_exit_attempts_may_use_the_safety_reserve() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "journal-class-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut engine = Engine::create(&dir.join("core.wal"), config, 1 << 20).unwrap();
+        let key = OrderKey {
+            id: 1,
+            generation: 1,
+        };
+        let actions = [
+            (
+                Action::Post {
+                    key: key.clone(),
+                    side: 1,
+                    price: 99,
+                    lots: 1,
+                },
+                Class::Risk,
+            ),
+            (
+                Action::Amend {
+                    key: key.clone(),
+                    new_generation: 2,
+                    price: 98,
+                    total_lots: 1,
+                },
+                Class::Risk,
+            ),
+            (Action::Cancel { key }, Class::Safety),
+            (
+                Action::Reduce {
+                    side: -1,
+                    lots: 1,
+                    limit: None,
+                },
+                Class::Safety,
+            ),
+        ];
+        for (id, (action, class)) in (1..).zip(actions) {
+            engine.state.commands.insert(id, intent(id, action));
+            let attempt = Event::Attempt {
+                command_id: id,
+                now_ns: 0,
+                accounting_time: crate::request_budget::TimeRange {
+                    lower_ms: 0,
+                    upper_ms: 1,
+                },
+            };
+            assert_eq!(engine.journal_class(&attempt), class, "command {id}");
+        }
+        // An attempt the state cannot resolve is treated as risk.
+        let unknown = Event::Attempt {
+            command_id: 99,
+            now_ns: 0,
+            accounting_time: crate::request_budget::TimeRange {
+                lower_ms: 0,
+                upper_ms: 1,
+            },
+        };
+        assert_eq!(engine.journal_class(&unknown), Class::Risk);
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

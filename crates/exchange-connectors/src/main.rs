@@ -28,6 +28,22 @@ struct Cli {
     #[command(subcommand)]
     command: Mode,
 }
+/// Mirrors `mm_core::journal::TailPolicy`; overrides `wal_tail_policy` in the config.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum TailPolicy {
+    /// Refuse a WAL whose final record is incomplete.
+    Strict,
+    /// Quarantine and drop one incomplete final record, then continue.
+    RepairTorn,
+}
+impl From<TailPolicy> for mm_core::journal::TailPolicy {
+    fn from(policy: TailPolicy) -> Self {
+        match policy {
+            TailPolicy::Strict => Self::Strict,
+            TailPolicy::RepairTorn => Self::RepairTorn,
+        }
+    }
+}
 #[derive(Subcommand)]
 enum Mode {
     /// Offline compile and pack a fixed model release; never authenticates or sends.
@@ -52,6 +68,9 @@ enum Mode {
         emergency_evidence: PathBuf,
         #[arg(long, default_value_t = 1000000)]
         maximum_source_records: usize,
+        /// Incomplete final record of the primary core WAL: refuse, or fork without it.
+        #[arg(long, value_enum)]
+        tail_policy: Option<TailPolicy>,
         #[arg(long)]
         seconds: Option<u64>,
     },
@@ -75,6 +94,9 @@ enum Mode {
         config: PathBuf,
         #[arg(long)]
         resume: bool,
+        /// Incomplete final WAL record on --resume: refuse, or quarantine and drop it.
+        #[arg(long, value_enum, requires = "resume")]
+        tail_policy: Option<TailPolicy>,
         #[arg(long)]
         seconds: Option<u64>,
     },
@@ -184,9 +206,13 @@ fn run() -> Result<()> {
             emergency_wal,
             emergency_evidence,
             maximum_source_records,
+            tail_policy,
             seconds,
         } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            let mut config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if let Some(policy) = tail_policy {
+                config.wal_tail_policy = (*policy).into();
+            }
             if config.binding.venue != cli.venue
                 || config.binding.environment != cli.environment
                 || config.binding.contract.identity.instrument != cli.symbol
@@ -244,9 +270,13 @@ fn run() -> Result<()> {
         Mode::Serve {
             config,
             resume,
+            tail_policy,
             seconds,
         } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            let mut config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if let Some(policy) = tail_policy {
+                config.wal_tail_policy = (*policy).into();
+            }
             if config.binding.venue != cli.venue
                 || config.binding.environment != cli.environment
                 || config.binding.contract.identity.instrument != cli.symbol
