@@ -110,6 +110,8 @@ fn reason_and_category_codes_are_stable() {
         "halt_public_ingress_overload",
         "halt_reduce_refused_repeatedly",
         "public_stopped_wal_reserve",
+        "latency_wal_commit",
+        "ingress_batch",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);
@@ -456,6 +458,47 @@ fn latency_windows_report_stage_quantiles() {
     assert_eq!(kept[0].reason, Reason::LatencyEvidenceAppend);
     assert_eq!(kept[0].values["count"], 1);
     assert_eq!(kept[0].values["max_ns"], 5_000);
+}
+
+/// Live soak 2: a public overload was shed while every processed record had
+/// waited under 1 s, so neither the ingress queue depth nor the WAL commit
+/// (the only blocking step of the loop) was visible. The drained batch size
+/// per loop turn bounds the queue depth from below; commits are timed.
+#[test]
+fn latency_windows_report_ingress_batches_and_wal_commits() {
+    let t = tempfile::tempdir().unwrap();
+    let config = Config::new(t.path().to_path_buf());
+    let (log, guard) = start(&config, Instant::now(), 0, meta()).unwrap();
+    let mut latency = Latency::new(10_000);
+    latency.record(Stage::WalCommit, 7_000_000);
+    latency.record_batch(0); // idle turns are not batches
+    latency.record_batch(3);
+    latency.record_batch(4096);
+    latency.record_batch(5);
+    latency.flush(&log);
+    latency.record_batch(0);
+    latency.flush(&log); // nothing drained: no batch record
+    guard.finish(Duration::from_secs(5)).unwrap();
+    let kept = lines(t.path());
+    assert_eq!(
+        kept.len(),
+        2,
+        "{:?}",
+        kept.iter().map(|e| e.reason).collect::<Vec<_>>()
+    );
+    let commit = kept
+        .iter()
+        .find(|e| e.reason == Reason::LatencyWalCommit)
+        .unwrap();
+    assert_eq!(commit.values["max_ns"], 7_000_000);
+    let batch = kept
+        .iter()
+        .find(|e| e.reason == Reason::IngressBatch)
+        .unwrap();
+    assert_eq!(batch.category, Category::Latency);
+    assert_eq!(batch.values["batches"], 3);
+    assert_eq!(batch.values["records"], 4104);
+    assert_eq!(batch.values["max"], 4096);
 }
 
 /// Fixture stream: the public worker drops one connection and reconnects; the

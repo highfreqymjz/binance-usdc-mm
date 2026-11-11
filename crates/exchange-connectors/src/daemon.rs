@@ -1037,7 +1037,10 @@ pub(crate) fn run_with(
             }
             // The batch is durable before the model, the driver, the control
             // socket or the next turn can act on it.
+            latency.record_batch(drained);
+            let committing = Instant::now();
             commit(&journal, &mut engine)?;
+            latency.record_since(Stage::WalCommit, committing);
             if let Some(keep) = config.evidence_wal_retained_segments {
                 journal.with(|j| {
                     if j.sealed_segments() > keep + 1 {
