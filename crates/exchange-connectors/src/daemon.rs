@@ -46,6 +46,9 @@ pub struct ConfigFile {
     pub control_socket: Option<PathBuf>,
     #[serde(default)]
     pub execution: Option<crate::driver::Config>,
+    /// Discardable diagnostics log; never read back, never part of recovery.
+    #[serde(default)]
+    pub runlog: Option<crate::runlog::Config>,
     pub binding: Binding,
     pub core: Config,
     pub core_wal: PathBuf,
@@ -121,6 +124,15 @@ impl ConfigFile {
         {
             return Err("invalid service identity/resources/paths".into());
         }
+        if let Some(runlog) = &self.runlog {
+            runlog.validate()?;
+            if [&self.core_wal, &self.evidence_wal, &self.stop_file]
+                .iter()
+                .any(|p| p.starts_with(&runlog.directory))
+            {
+                return Err("run log directory must not contain WAL or stop paths".into());
+            }
+        }
         Ok(())
     }
 }
@@ -134,6 +146,23 @@ pub(crate) fn run_claimed(
     duration: Option<Duration>,
     claimed: Option<u64>,
 ) -> Result<Report> {
+    run_with(
+        config,
+        resume,
+        duration,
+        claimed,
+        Arc::new(crate::registry::default_registry()),
+    )
+}
+/// Same service with an injected adapter registry (fixture streams in tests).
+pub(crate) fn run_with(
+    config: ConfigFile,
+    resume: bool,
+    duration: Option<Duration>,
+    claimed: Option<u64>,
+    registry: Arc<crate::registry::AdapterRegistry>,
+) -> Result<Report> {
+    use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
     // Before WALs are created and before any worker can resolve or connect.
     crate::network::arm(&state_dir(&config))?;
@@ -223,6 +252,26 @@ pub(crate) fn run_claimed(
     {
         return Err("execution requires private evidence and a fixed model release".into());
     }
+    let (runlog, runlog_guard) = crate::runlog::open(
+        config.runlog.as_ref(),
+        origin,
+        base_ns,
+        &crate::hash(&serde_json::to_vec(&config).unwrap_or_default()),
+        &[
+            ("resume", i128::from(resume)),
+            ("private", i128::from(config.private)),
+            ("execution", i128::from(config.execution.is_some())),
+        ],
+    );
+    let mut watch = crate::runlog::Watch::default();
+    let mut connections = crate::runlog::Connections::default();
+    let mut latency = crate::runlog::Latency::new(
+        config
+            .runlog
+            .as_ref()
+            .map_or(u64::MAX, |r| r.latency_window_ms),
+    );
+    watch.observe(&runlog, engine.state(), base_ns);
     let control = config
         .control_socket
         .as_ref()
@@ -243,6 +292,9 @@ pub(crate) fn run_claimed(
             )
         })
         .transpose()?;
+    if let Some(driver) = &mut driver {
+        driver.set_runlog(runlog.clone());
+    }
     let gate = Arc::new(AtomicBool::new(config.execution.is_none()));
     let (budget_tx, budget_rx) = mpsc::sync_channel(config.queue_capacity);
     let broker = if config.execution.is_some() {
@@ -263,6 +315,7 @@ pub(crate) fn run_claimed(
             continue;
         }
         let tx = tx.clone();
+        let registry = registry.clone();
         let options = stream::Options {
             broker: broker.clone(),
             gate: Some(gate.clone()),
@@ -284,7 +337,6 @@ pub(crate) fn run_claimed(
             stop: stop.clone(),
         };
         workers.push(std::thread::spawn(move || {
-            let registry = crate::registry::default_registry();
             let result = registry
                 .get(options.venue.name())
                 .ok_or("venue adapter not registered".into())
@@ -428,7 +480,10 @@ pub(crate) fn run_claimed(
                         {
                             return Err("foreign stream record identity".into());
                         }
+                        let appended = Instant::now();
                         journal.append(&Evidence::Input(record.clone()))?;
+                        latency.record_since(Stage::EvidenceAppend, appended);
+                        connections.record(&runlog, &record);
                         if journal.past_soft_watermark()
                             && !engine.state().halted.contains(WAL_BUDGET_HALT)
                         {
@@ -443,6 +498,7 @@ pub(crate) fn run_claimed(
                                     .map_err(|_| "service clock overflow")?,
                             )
                             .ok_or("service clock overflow")?;
+                        latency.record(Stage::IngressLag, now.saturating_sub(record.receive_ns));
                         if let Some(execution) = &config.execution
                             && now.saturating_sub(record.receive_ns)
                                 > execution
@@ -465,6 +521,12 @@ pub(crate) fn run_claimed(
                                 private,
                                 reason: "input delivery deadline exceeded".into(),
                             })?;
+                            runlog.emit(
+                                Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
+                                    .stream(private)
+                                    .epoch(record.connection.into())
+                                    .value("lag_ns", now.saturating_sub(record.receive_ns)),
+                            );
                             failures += 1;
                             continue;
                         }
@@ -474,6 +536,7 @@ pub(crate) fn run_claimed(
                             driver.reset_recovery(&mut engine)?;
                         }
                         let raw = record.raw.as_deref().map(str::as_bytes);
+                        let applying = Instant::now();
                         let applied = match record.kind.as_str() {
                             "private_ready" | "private_heartbeat" => session
                                 .transport_at(&mut engine, true, record.receive_ns, now)
@@ -512,6 +575,7 @@ pub(crate) fn run_claimed(
                             }
                             _ => Err("unknown stream record kind".into()),
                         };
+                        latency.record_since(Stage::SessionApply, applying);
                         if record.kind == "public" {
                             let book_invalid = engine
                                 .state()
@@ -519,13 +583,40 @@ pub(crate) fn run_claimed(
                                 .as_ref()
                                 .is_none_or(|h| !h.book.is_usable(now))
                                 || engine.state().book.invalid.is_some();
-                            if book_invalid {
-                                restart_public.store(true, Ordering::Relaxed);
+                            if book_invalid && !restart_public.swap(true, Ordering::Relaxed) {
+                                runlog.emit(
+                                    Log::new(Category::Connection, Reason::ReconnectBookInvalid)
+                                        .stream(false)
+                                        .epoch(record.connection.into())
+                                        .detail(
+                                            engine
+                                                .state()
+                                                .book
+                                                .invalid
+                                                .as_deref()
+                                                .unwrap_or("book feed not usable"),
+                                        ),
+                                );
                             }
                         }
                         if let Err(reason) = applied {
+                            let private = record.kind.starts_with("private");
+                            runlog.emit(
+                                Log::new(Category::Connection, Reason::ApplyFailed)
+                                    .stream(private)
+                                    .epoch(record.connection.into())
+                                    .detail(&reason),
+                            );
                             if record.kind == "private" {
                                 restart_private.store(true, Ordering::Relaxed);
+                                runlog.emit(
+                                    Log::new(
+                                        Category::Connection,
+                                        Reason::ReconnectPrivateApplyFailed,
+                                    )
+                                    .stream(true)
+                                    .epoch(record.connection.into()),
+                                );
                             }
                             failures += 1;
                             journal.append(&Evidence::Fault {
@@ -535,6 +626,11 @@ pub(crate) fn run_claimed(
                         }
                     }
                     Err((private, reason)) => {
+                        runlog.emit(
+                            Log::new(Category::Connection, Reason::StreamWorkerExhausted)
+                                .stream(private)
+                                .detail(&reason),
+                        );
                         session.disconnect(&mut engine, private)?;
                         journal.append(&Evidence::Fault { private, reason })?;
                         failures += 1;
@@ -560,9 +656,22 @@ pub(crate) fn run_claimed(
             // Safety, leases, deadman, recovery and timeouts are served every
             // loop iteration under bounded ingress; they do not wait for a quiet
             // market or an empty ingress queue.
-            if let Some(driver) = &mut driver
-                && let Err(reason) = driver.tick_with_ingress(&mut engine, &mut session, no_backlog)
-            {
+            let ticking = Instant::now();
+            let tick = driver
+                .as_mut()
+                .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog));
+            if tick.is_some() {
+                latency.record_since(Stage::DriverTick, ticking);
+            }
+            if let Some(Ok(step)) = &tick {
+                crate::runlog::note_step(&runlog, step, engine.state());
+            }
+            if let Some(Err(reason)) = tick {
+                runlog.emit(
+                    Log::new(Category::Trip, Reason::HaltDriverFailure)
+                        .wal_seq(engine.state().sequence)
+                        .detail(&reason),
+                );
                 engine.apply(Event::Trip {
                     reason: "driver_failure".into(),
                 })?;
@@ -576,6 +685,8 @@ pub(crate) fn run_claimed(
             if driver.as_ref().is_some_and(|d| d.bootstrapped()) {
                 gate.store(true, Ordering::Relaxed);
             }
+            watch.observe(&runlog, engine.state(), now);
+            latency.flush_if_due(&runlog);
             if drained == 0 {
                 // A short bounded park avoids an unbounded idle spin while
                 // preserving deadline turns and waking immediately on evidence.
@@ -591,32 +702,47 @@ pub(crate) fn run_claimed(
     stop.store(true, Ordering::Relaxed);
     drop(budget_rx);
     drop(rx);
-    for worker in workers {
-        if worker.join().is_err() {
-            return Err("stream worker panicked".into());
+    let report = (|| -> Result<Report> {
+        for worker in workers {
+            if worker.join().is_err() {
+                return Err("stream worker panicked".into());
+            }
         }
-    }
-    engine.apply(Event::BookInvalid {
-        reason: "service_stopped".into(),
-    })?;
-    if config.private {
-        engine.apply(Event::Trip {
-            reason: "private_connection_lost".into(),
+        engine.apply(Event::BookInvalid {
+            reason: "service_stopped".into(),
         })?;
-    }
-    result?;
-    journal.append(&Evidence::Stopped {
-        clean: clean_shutdown,
-    })?;
-    Ok(Report {
-        repaired_tails,
-        clean_shutdown,
-        records,
-        failures,
-        core_sequence: engine.state().sequence,
-        position: engine.state().ledger.position,
-        halted: engine.state().halted.iter().cloned().collect(),
-    })
+        if config.private {
+            engine.apply(Event::Trip {
+                reason: "private_connection_lost".into(),
+            })?;
+        }
+        watch.observe(&runlog, engine.state(), engine.state().clock_ns);
+        result?;
+        journal.append(&Evidence::Stopped {
+            clean: clean_shutdown,
+        })?;
+        Ok(Report {
+            repaired_tails,
+            clean_shutdown,
+            records,
+            failures,
+            core_sequence: engine.state().sequence,
+            position: engine.state().ledger.position,
+            halted: engine.state().halted.iter().cloned().collect(),
+        })
+    })();
+    latency.flush(&runlog);
+    watch.observe(&runlog, engine.state(), engine.state().clock_ns);
+    crate::runlog::exit(
+        &runlog,
+        runlog_guard,
+        report
+            .as_ref()
+            .map(|r| r.clean_shutdown)
+            .map_err(String::as_str),
+        engine.state(),
+    );
+    report
 }
 /// Directory holding `compliance_halt.json`: next to the core WAL.
 pub fn state_dir(config: &ConfigFile) -> PathBuf {
