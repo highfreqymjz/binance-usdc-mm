@@ -2,6 +2,61 @@
 //! 净优势（e_all）、盈亏平衡交易额等经济指标。纯离线计算，不接触
 //! 真实账户，不制造合成收益作为生产证据。
 use serde::{Deserialize, Serialize};
+use std::{fs::File, io::Read, path::PathBuf};
+
+#[derive(clap::Parser)]
+struct Cli {
+    #[arg(long)]
+    input: PathBuf,
+    #[arg(long)]
+    output: Option<PathBuf>,
+    #[arg(long, default_value_t = 32_000_000)]
+    maximum_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReportInput {
+    policy_version: String,
+    windows: Vec<WindowInput>,
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    use clap::Parser;
+    let cli = Cli::parse();
+    let mut bytes = Vec::new();
+    File::open(&cli.input)
+        .map_err(|e| e.to_string())?
+        .take(cli.maximum_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > cli.maximum_bytes {
+        return Err("economic input exceeds byte bound".into());
+    }
+    let request: ReportInput = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let report = aggregate_report(&request.policy_version, &request.windows)?;
+    let mut output = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
+    output.push(b'\n');
+    if let Some(path) = cli.output {
+        use std::io::Write;
+        File::create_new(path)
+            .map_err(|e| e.to_string())?
+            .write_all(&output)
+            .map_err(|e| e.to_string())
+    } else {
+        use std::io::Write;
+        std::io::stdout()
+            .lock()
+            .write_all(&output)
+            .map_err(|e| e.to_string())
+    }
+}
 
 /// 单个账户评价窗口的输入数据。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,17 +123,41 @@ pub fn evaluate_window(input: &WindowInput) -> Result<WindowResult, String> {
     if elapsed <= 0.0 {
         return Err("elapsed time must be positive".into());
     }
-    let net_wealth_change =
-        input.end_close_wealth - input.start_close_wealth - input.external_net_inflow - input.operating_cost;
+    if [
+        input.start_close_wealth,
+        input.end_close_wealth,
+        input.external_net_inflow,
+        input.operating_cost,
+        input.realized_fees,
+        input.realized_funding,
+        input.all_execution_notional,
+    ]
+    .iter()
+    .any(|v| !v.is_finite())
+        || input.operating_cost < 0.0
+        || input.all_execution_notional < 0.0
+    {
+        return Err("nonfinite or negative economic input".into());
+    }
+    let net_wealth_change = input.end_close_wealth
+        - input.start_close_wealth
+        - input.external_net_inflow
+        - input.operating_cost;
     let usdc_per_second = net_wealth_change / elapsed;
     let e_all_bp = if input.all_execution_notional > 0.0 {
         Some(net_wealth_change / input.all_execution_notional * 10000.0)
     } else {
         None
     };
-    let break_even_volume_usdc = e_all_bp
-        .filter(|&e| e > 0.0)
-        .map(|e| input.operating_cost * 10000.0 / e);
+    // Gross advantage excludes operating cost. Using net advantage here would
+    // subtract that cost twice in the break-even calculation.
+    let gross_edge_bp = if input.all_execution_notional > 0.0 {
+        (net_wealth_change + input.operating_cost) / input.all_execution_notional * 10000.0
+    } else {
+        0.0
+    };
+    let break_even_volume_usdc =
+        (gross_edge_bp > 0.0).then_some(input.operating_cost * 10000.0 / gross_edge_bp);
     Ok(WindowResult {
         id: input.id.clone(),
         net_wealth_change,
@@ -97,17 +176,23 @@ pub fn aggregate_report(
     if windows.is_empty() {
         return Err("at least one window is required".into());
     }
-    let mut results = Vec::new();
+    if policy_version.is_empty() {
+        return Err("policy version is required".into());
+    }
     let mut elapsed = 0.0;
     let mut net_wealth_change = 0.0;
     let mut total_fees = 0.0;
     let mut total_funding = 0.0;
     let mut total_operating_cost = 0.0;
     let mut total_notional = 0.0;
-    let mut e_all_sum = 0.0;
-    let mut e_all_count = 0;
+    let mut previous_end = None;
+    let mut seen_ids = std::collections::HashSet::new();
 
     for w in windows {
+        if !seen_ids.insert(w.id.as_str()) || previous_end.is_some_and(|end| w.start_ns < end) {
+            return Err("duplicate or overlapping economic windows".into());
+        }
+        previous_end = Some(w.end_ns);
         let r = evaluate_window(w)?;
         elapsed += r.elapsed_seconds;
         net_wealth_change += r.net_wealth_change;
@@ -115,15 +200,10 @@ pub fn aggregate_report(
         total_funding += w.realized_funding;
         total_operating_cost += w.operating_cost;
         total_notional += w.all_execution_notional;
-        if let Some(e) = r.e_all_bp {
-            e_all_sum += e;
-            e_all_count += 1;
-        }
-        results.push(r);
     }
 
-    let aggregate_e_all_bp = if e_all_count > 0 {
-        Some(e_all_sum / e_all_count as f64)
+    let aggregate_e_all_bp = if total_notional > 0.0 {
+        Some(net_wealth_change / total_notional * 10000.0)
     } else {
         None
     };
@@ -164,7 +244,7 @@ mod tests {
         assert!((r.net_wealth_change - 4.0).abs() < 1e-9);
         assert!((r.usdc_per_second - 0.4).abs() < 1e-9);
         assert!((r.e_all_bp.unwrap() - 0.2).abs() < 1e-9);
-        assert!((r.break_even_volume_usdc.unwrap() - 150_000.0).abs() < 1e-6);
+        assert!((r.break_even_volume_usdc.unwrap() - 85_714.28571428571).abs() < 1e-6);
     }
 
     #[test]
@@ -195,8 +275,41 @@ mod tests {
         };
         let report = aggregate_report("test-policy", &[w1, w2]).unwrap();
         assert_eq!(report.windows, 2);
-        assert!((report.net_wealth_change - 8.0).abs() < 1e-9);
-        assert!((report.usdc_per_second - 0.4).abs() < 1e-9);
-        assert!((report.aggregate_e_all_bp.unwrap() - 0.2).abs() < 1e-9);
+        assert!((report.net_wealth_change - 5.0).abs() < 1e-9);
+        assert!((report.usdc_per_second - 0.25).abs() < 1e-9);
+        assert!((report.aggregate_e_all_bp.unwrap() - 0.125).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aggregate_uses_total_notional_and_rejects_overlap() {
+        let first = WindowInput {
+            id: "first".into(),
+            start_ns: 0,
+            end_ns: 1_000_000_000,
+            start_close_wealth: 0.0,
+            end_close_wealth: 10.0,
+            external_net_inflow: 0.0,
+            operating_cost: 0.0,
+            realized_fees: 0.0,
+            realized_funding: 0.0,
+            all_execution_notional: 100.0,
+        };
+        let second = WindowInput {
+            id: "second".into(),
+            start_ns: 1_000_000_000,
+            end_ns: 2_000_000_000,
+            start_close_wealth: 10.0,
+            end_close_wealth: 20.0,
+            external_net_inflow: 0.0,
+            operating_cost: 0.0,
+            realized_fees: 0.0,
+            realized_funding: 0.0,
+            all_execution_notional: 900.0,
+        };
+        let report = aggregate_report("v1", &[first.clone(), second.clone()]).unwrap();
+        assert_eq!(report.aggregate_e_all_bp, Some(200.0));
+        let mut overlap = second;
+        overlap.start_ns = 500_000_000;
+        assert!(aggregate_report("v1", &[first, overlap]).is_err());
     }
 }

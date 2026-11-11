@@ -19,4 +19,7 @@ for venue in kraken binance; do
 done
 "$BIN" --venue kraken --symbol PF_XBTUSD model --input examples/fit-observed-local.json --output "$SMOKE_DIR/model.json"
 "$BIN" --venue kraken --symbol PF_XBTUSD serve --help >/dev/null
+ECON_BIN="$(dirname "$BIN")/account-economics"
+"$ECON_BIN" --input examples/account-economics-synthetic.json --output "$SMOKE_DIR/economics.json"
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["windows"])' "$SMOKE_DIR/economics.json") -eq 1 ]]
 printf 'Unified entry smoke passed\n'

@@ -1267,7 +1267,7 @@ fn venue_adapter_queries_are_pure_and_bound_to_the_transport_environment() {
         )
         .unwrap();
         let (wire, private) = adapter
-            .query_request(&b, &client, rest::Query::Account, None)
+            .query_request(&(&b).into(), &client, rest::Query::Account, None)
             .unwrap();
         assert!(private);
         assert!(!wire.path.is_empty());
@@ -1280,7 +1280,7 @@ fn venue_adapter_queries_are_pure_and_bound_to_the_transport_environment() {
         .unwrap();
         assert!(
             adapter
-                .query_request(&b, &wrong, rest::Query::Account, None)
+                .query_request(&(&b).into(), &wrong, rest::Query::Account, None)
                 .is_err()
         );
     }

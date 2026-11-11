@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 
+[[bin]]
+name = "account-economics"
+path = "../../scripts/account_economics.rs"
+
 [dependencies]
 mm-core = { path = "../mm-core" }
 trading-types = { path = "../trading-types" }
