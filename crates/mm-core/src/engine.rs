@@ -2629,6 +2629,11 @@ impl Engine {
     pub fn commit_due(&self) -> bool {
         self.journal.commit_due()
     }
+    /// See `Journal::routine_headroom_exhausted`: public market records may
+    /// soon be refused by the core WAL's safety reserve.
+    pub fn routine_headroom_exhausted(&self) -> bool {
+        self.journal.routine_headroom_exhausted()
+    }
     pub fn pending_records(&self) -> usize {
         self.journal.pending_records()
     }

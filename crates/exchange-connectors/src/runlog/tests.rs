@@ -109,6 +109,7 @@ fn reason_and_category_codes_are_stable() {
         "private_ingress_overload",
         "halt_public_ingress_overload",
         "halt_reduce_refused_repeatedly",
+        "public_stopped_wal_reserve",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);

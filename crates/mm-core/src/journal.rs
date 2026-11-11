@@ -767,6 +767,24 @@ impl Journal {
                     > limit - self.soft_bytes
         })
     }
+    /// True once a maximum-size Routine record could be refused by the
+    /// safety reserve. The owner should stop feeding routine (public market)
+    /// records before they start failing. False without reserves.
+    pub fn routine_headroom_exhausted(&self) -> bool {
+        self.maximum_bytes.is_some_and(|limit| {
+            self.reserved_bytes > 0
+                && self
+                    .bytes_written
+                    .saturating_add(self.max_record as u64)
+                    .saturating_add(FRAMING)
+                    .saturating_add(if self.segment_bytes.is_some() {
+                        SEGMENT_HEADER
+                    } else {
+                        0
+                    })
+                    > limit - self.reserved_bytes
+        })
+    }
     /// Durable append: returns only after this record and every record
     /// appended before it (deferred ones included) are written and fsynced,
     /// with the barrier run first.

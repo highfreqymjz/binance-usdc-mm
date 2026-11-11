@@ -143,6 +143,9 @@ impl OverloadWindow {
     }
 }
 pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
+/// Book invalidation (and evidence fault) once the core WAL can no longer
+/// record public observations: public observation stops for this run.
+pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
 fn default_wal_bytes() -> u64 {
     1 << 30
 }
@@ -242,7 +245,9 @@ pub struct Report {
     pub clean_shutdown: bool,
     pub records: u64,
     pub failures: u64,
-    /// Queued public records of overloaded connections dropped unjournaled.
+    /// Public records dropped unjournaled: queued backlog of overloaded
+    /// connections, and every public record once the core WAL reached its
+    /// safety reserve.
     pub shed_records: u64,
     pub core_sequence: u64,
     pub position: i64,
@@ -633,6 +638,8 @@ pub(crate) fn run_with(
     // Latest public connection whose backlog is being dropped.
     let mut shed_public: Option<u32> = None;
     let mut dropped = 0u64;
+    // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
+    let mut public_stopped = false;
     let mut overloads = OverloadWindow::new(
         config.public_overload.maximum,
         Duration::from_millis(config.public_overload.window_ms),
@@ -813,6 +820,34 @@ pub(crate) fn run_with(
                     && !record.kind.starts_with("private")
                     && shed_public.is_some_and(|shed| record.connection <= shed)
                 {
+                    dropped = dropped.saturating_add(1);
+                    continue;
+                }
+                // A core WAL at its safety reserve can no longer record public
+                // observations: stop them for this run, before one is refused.
+                // Resubscribing cannot help, and journaling unusable records
+                // would spend the evidence budget private records need.
+                if let Ok(record) = &received
+                    && !record.kind.starts_with("private")
+                    && (public_stopped || engine.routine_headroom_exhausted())
+                {
+                    if !public_stopped {
+                        public_stopped = true;
+                        commit(&journal, &mut engine)?;
+                        session.disconnect_public(&mut engine, PUBLIC_WAL_RESERVE)?;
+                        journal.append(&Evidence::Fault {
+                            private: false,
+                            reason: format!(
+                                "{PUBLIC_WAL_RESERVE}: public observation stopped for this run"
+                            ),
+                        })?;
+                        runlog.emit(
+                            Log::new(Category::Connection, Reason::PublicStoppedWalReserve)
+                                .stream(false)
+                                .epoch(record.connection.into())
+                                .wal_seq(engine.state().sequence),
+                        );
+                    }
                     dropped = dropped.saturating_add(1);
                     continue;
                 }
@@ -1602,6 +1637,78 @@ mod public_restart_tests {
         )
         .unwrap();
         assert_eq!((report.records, report.failures), (6, 0));
+    }
+
+    /// Live soak 2, PF_XBTUSD: once the core WAL reached its safety reserve,
+    /// every public record was refused, the book broke on the missing deltas
+    /// and the service resubscribed every ~3 s (connections 2 to 5 in 10 s)
+    /// while each fresh snapshot was refused again, filling the evidence WAL
+    /// with records the core could never use. Policy: public observation stops
+    /// for good once a routine record could be refused; the book stays
+    /// invalid, no resubscription, and the evidence budget is kept for
+    /// private and safety records.
+    #[test]
+    fn a_core_wal_at_its_reserve_stops_public_observation_without_resubscribing() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
+        v["maximum_record_bytes"] = (16u64 << 10).into();
+        v["maximum_core_wal_bytes"] = (400u64 << 10).into();
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register(
+            "kraken".into(),
+            Box::new(Scripted(|options, emit| {
+                emit(0, "public", Some(SNAPSHOT.into()), now(options));
+                for i in 1..=2000 {
+                    emit(0, "public", Some(delta(i)), now(options));
+                }
+                if wait_for_restart(options, 0, Duration::from_secs(1)) {
+                    return Err("a full core WAL led to a resubscription".into());
+                }
+                // A fresh connection (the worker's own reconnect) is not
+                // observed either.
+                emit(0, "disconnect", None, now(options));
+                emit(1, "public", Some(SNAPSHOT.into()), now(options));
+                if wait_for_restart(options, 1, Duration::from_millis(300)) {
+                    return Err("a full core WAL led to a resubscription".into());
+                }
+                Ok(())
+            })),
+        );
+        let report = super::run_with(config, false, None, None, Arc::new(registry)).unwrap();
+        assert!(report.halted.contains(&super::WAL_BUDGET_HALT.to_string()));
+        // No record was refused by the core, so none failed.
+        assert_eq!(report.failures, 0, "{:?}", report.halted);
+        assert!(report.shed_records > 0);
+        assert_eq!(report.records + report.shed_records, 2003);
+        let evidence = payloads(&t.path().join("raw.wal"));
+        let inputs = evidence.iter().filter(|p| p.get("Input").is_some()).count() as u64;
+        assert_eq!(inputs, report.records, "dropped records were journaled");
+        assert!(evidence.iter().any(|p| p.get("Fault").is_some_and(|f| {
+            f["reason"]
+                .as_str()
+                .unwrap()
+                .contains(super::PUBLIC_WAL_RESERVE)
+        })));
+        let core = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22).unwrap();
+        let applied = core
+            .iter()
+            .filter(|r| r.payload.get("EvidenceApplied").is_some())
+            .count() as u64;
+        assert_eq!(applied, report.records);
+        let invalid: Vec<_> = core
+            .iter()
+            .filter_map(|r| r.payload.get("BookInvalid"))
+            .map(|b| b["reason"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            invalid.iter().any(|r| r == super::PUBLIC_WAL_RESERVE),
+            "{invalid:?}"
+        );
     }
 
     #[test]

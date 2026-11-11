@@ -194,6 +194,8 @@ pub enum Reason {
     PrivateIngressOverload,
     HaltPublicIngressOverload,
     HaltReduceRefusedRepeatedly,
+    // Added with the core WAL reserve stop of public observation.
+    PublicStoppedWalReserve,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -375,6 +377,10 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (
         Reason::HaltReduceRefusedRepeatedly,
         "halt_reduce_refused_repeatedly",
+    ),
+    (
+        Reason::PublicStoppedWalReserve,
+        "public_stopped_wal_reserve",
     ),
 ];
 
