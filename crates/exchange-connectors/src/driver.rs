@@ -314,6 +314,97 @@ impl Driver {
         self.config.emergency_only = true;
         Ok(())
     }
+    /// Journals the kernel-derived emergency step, if it has commands. A
+    /// refused step (e.g. command capacity held by UNKNOWN intents) is left
+    /// for recovery to unblock; it must not stop the service mid-exit.
+    fn plan_exit(&mut self, engine: &mut Engine, now: u64) -> Result<bool> {
+        let id = engine
+            .state()
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command id overflow")?;
+        let Some((exit, plan)) = engine.state().exit_plan(now, id)? else {
+            return Ok(false);
+        };
+        if plan.commands.is_empty() {
+            return Ok(false);
+        }
+        let expires_ns = now
+            .checked_add(
+                self.config
+                    .maximum_admission_ms
+                    .checked_mul(3_000_000)
+                    .ok_or("emergency TTL overflow")?,
+            )
+            .ok_or("emergency deadline overflow")?;
+        Ok(engine
+            .apply(mm_core::engine::Event::SafeExit {
+                exit,
+                plan,
+                now_ns: now,
+                expires_ns,
+            })
+            .is_ok())
+    }
+    fn safe_exit(
+        &mut self,
+        engine: &mut Engine,
+        session: &Session,
+        now: u64,
+        time: TimeRange,
+        timestamp: u64,
+    ) -> Result<Option<crate::session::Step>> {
+        let prepared = engine
+            .state()
+            .commands
+            .keys()
+            .copied()
+            .find(|id| engine.state().safety_sendable(*id, now));
+        if let Some(command_id) = prepared {
+            let options = DispatchOptions {
+                accounting_time: time,
+                maximum_admission_ns: self
+                    .config
+                    .maximum_admission_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("admission overflow")?,
+                maximum_response_bytes: self.maximum_bytes,
+                authority: &self.authority,
+                owner: &self.config.owner,
+                term: self.term,
+                timestamp_ms: timestamp,
+            };
+            self.dispatch = Some(crate::execution::AsyncDispatch::start(
+                engine,
+                &session.binding,
+                command_id,
+                &self.client,
+                &self.credentials,
+                options,
+                &mut self.clock,
+                self.config.authority.clone(),
+            )?);
+            return Ok(Some(crate::session::Step::Progress));
+        }
+        // An expired unsent safety command would otherwise keep its order
+        // marked pending and hide it from the next emergency step.
+        if engine.state().commands.values().any(|intent| {
+            matches!(
+                intent.status,
+                mm_core::engine::CommandStatus::Waiting | mm_core::engine::CommandStatus::Prepared
+            ) && now >= intent.expires_ns
+        }) {
+            engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: now })?;
+            return Ok(Some(crate::session::Step::Progress));
+        }
+        Ok(self
+            .plan_exit(engine, now)?
+            .then_some(crate::session::Step::Progress))
+    }
     pub fn mutation_inflight(&self) -> bool {
         self.dispatch.is_some() || self.protection.write_pending()
     }
@@ -547,6 +638,11 @@ impl Driver {
             }
             return Ok(crate::session::Step::Progress);
         }
+        // Safe exit outranks recovery: a prepared cancel/reduce is sent, and
+        // the kernel's next emergency step is journaled, before account reads.
+        if let Some(step) = self.safe_exit(engine, session, now, time, timestamp)? {
+            return Ok(step);
+        }
         let private_ready = engine
             .state()
             .source_sequences
@@ -630,74 +726,24 @@ impl Driver {
                 return Ok(crate::session::Step::Progress);
             }
         }
-        if self.config.emergency_only {
-            let has_pending = engine.state().commands.values().any(|i| {
-                matches!(
-                    i.status,
-                    mm_core::engine::CommandStatus::Prepared
-                        | mm_core::engine::CommandStatus::Waiting
-                        | mm_core::engine::CommandStatus::Attempted
-                        | mm_core::engine::CommandStatus::Unknown
-                )
-            });
-            if !has_pending {
-                let id = engine
-                    .state()
-                    .commands
-                    .keys()
-                    .next_back()
-                    .copied()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or("command id overflow")?;
-                let plan = match engine.emergency_plan(id) {
-                    Ok(plan) => plan,
-                    Err(_) => {
-                        return Ok(crate::session::Step::NeedsEvidence(
-                            mm_core::engine::Work::Reconcile,
-                        ));
-                    }
-                };
-                if !plan.commands.is_empty() {
-                    engine.apply(mm_core::engine::Event::Prepare {
-                        plan,
-                        now_ns: now,
-                        expires_ns: now
-                            .checked_add(
-                                self.config
-                                    .maximum_admission_ms
-                                    .checked_mul(3_000_000)
-                                    .ok_or("emergency TTL overflow")?,
-                            )
-                            .ok_or("emergency deadline overflow")?,
-                    })?;
-                }
-            }
-            if engine.state().commands.values().any(|i| {
+        if self.config.emergency_only
+            && engine.state().commands.values().any(|i| {
                 i.status == mm_core::engine::CommandStatus::Prepared
                     && matches!(
                         i.command.action,
                         mm_core::joint::control::Action::Post { .. }
                             | mm_core::joint::control::Action::Amend { .. }
                     )
-            }) {
-                return Err("watchdog cannot submit risk-increasing commands".into());
-            }
+            })
+        {
+            return Err("watchdog cannot submit risk-increasing commands".into());
         }
         let safety_command = engine
             .state()
             .commands
-            .iter()
-            .find(|(_, intent)| {
-                intent.status == mm_core::engine::CommandStatus::Prepared
-                    && now < intent.expires_ns
-                    && matches!(
-                        intent.command.action,
-                        mm_core::joint::control::Action::Cancel { .. }
-                            | mm_core::joint::control::Action::Reduce { .. }
-                    )
-            })
-            .map(|(id, _)| *id);
+            .keys()
+            .copied()
+            .find(|id| engine.state().safety_sendable(*id, now));
         let id = engine
             .state()
             .commands
@@ -755,19 +801,8 @@ impl Driver {
                 engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: at_ns })?;
                 Ok(crate::session::Step::Progress)
             }
-            mm_core::engine::Work::Emergency { plan } if !plan.commands.is_empty() => {
-                engine.apply(mm_core::engine::Event::Prepare {
-                    plan,
-                    now_ns: now,
-                    expires_ns: now
-                        .checked_add(
-                            self.config
-                                .maximum_admission_ms
-                                .checked_mul(3_000_000)
-                                .ok_or("emergency deadline overflow")?,
-                        )
-                        .ok_or("emergency deadline overflow")?,
-                })?;
+            mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {
+                self.plan_exit(engine, now)?;
                 Ok(crate::session::Step::Progress)
             }
             mm_core::engine::Work::FinishSession => {

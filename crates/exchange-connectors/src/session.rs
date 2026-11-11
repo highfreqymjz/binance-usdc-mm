@@ -784,17 +784,9 @@ impl Session {
         let safety_command = engine
             .state()
             .commands
-            .iter()
-            .find(|(_, i)| {
-                i.status == mm_core::engine::CommandStatus::Prepared
-                    && now < i.expires_ns
-                    && matches!(
-                        i.command.action,
-                        mm_core::joint::control::Action::Cancel { .. }
-                            | mm_core::joint::control::Action::Reduce { .. }
-                    )
-            })
-            .map(|(id, _)| *id);
+            .keys()
+            .copied()
+            .find(|id| engine.state().safety_sendable(*id, now));
         let work = if let Some(command_id) = safety_command {
             Work::Submit { command_id }
         } else {
@@ -835,12 +827,13 @@ impl Session {
                 engine.apply(Event::ExpireUnsent { now_ns: at_ns })?;
                 Ok(Step::Progress)
             }
-            Work::Emergency { ref plan } if !plan.commands.is_empty() => {
+            Work::Emergency { ref plan, ref exit } if !plan.commands.is_empty() => {
                 let lifetime = options
                     .maximum_admission_ns
                     .checked_mul(3)
                     .ok_or("emergency lifetime overflow")?;
-                engine.apply(Event::Prepare {
+                engine.apply(Event::SafeExit {
+                    exit: exit.clone(),
                     plan: plan.clone(),
                     now_ns: now,
                     expires_ns: now

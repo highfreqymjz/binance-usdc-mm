@@ -86,6 +86,21 @@ impl Contract {
         }
         Ok(())
     }
+    /// Startup gate for any deployment that may hold orders or inventory:
+    /// it must be able to cancel and to send at least one reduce-only form.
+    /// Offline replay and observation-only configurations do not call this.
+    pub fn validate_safe_exit(&self) -> Result<()> {
+        self.validate()?;
+        if !self.capabilities.cancel {
+            return Err("contract lacks the cancel capability required to exit".into());
+        }
+        if !self.capabilities.reduce_only_limit
+            && !(self.capabilities.reduce_only_market && self.market_limits.is_some())
+        {
+            return Err("contract lacks a usable reduce-only exit (limit or market)".into());
+        }
+        Ok(())
+    }
     pub fn units(&self) -> &Units {
         &self.limits.units
     }
