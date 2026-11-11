@@ -224,6 +224,42 @@ fn default_silence_timeout_ms() -> u64 {
 const REFERENCE_PERIOD_MS: u64 = 1_000;
 /// Feed TTL in reference periods, so one late or lost push is not an outage.
 const REFERENCE_PERIODS_PER_TTL: u64 = 3;
+/// With execution, the oldest index/reference and executable depth a released
+/// model may decide on (`ModelRelease::maximum_market_age_ns`). Three
+/// reference periods: one late ticker push is tolerated, a stalled market is
+/// not. The feed TTL (`core.safety_policy.health_ttl_ms`) only proves the
+/// connection alive and may be far longer.
+pub const MAXIMUM_EXECUTION_MARKET_AGE_NS: u64 =
+    REFERENCE_PERIOD_MS * REFERENCE_PERIODS_PER_TTL * 1_000_000;
+/// With execution, the longest ingress delivery deadline and account health
+/// lifetime (`execution.recovery.health_ttl_ms`).
+pub const MAXIMUM_EXECUTION_DELIVERY_MS: u64 = 5_000;
+/// Market freshness of a service that can hold orders: the delivery deadline
+/// is bounded, and a released model's market age is bounded.
+pub fn validate_execution_freshness(
+    execution: &crate::driver::Config,
+    maximum_market_age_ns: Option<u64>,
+) -> Result<()> {
+    let delivery = execution.recovery.health_ttl_ms;
+    if delivery > MAXIMUM_EXECUTION_DELIVERY_MS {
+        return Err(format!(
+            "execution.recovery.health_ttl_ms ({delivery}) exceeds \
+             {MAXIMUM_EXECUTION_DELIVERY_MS} ms: it bounds how late market and account \
+             evidence may be applied"
+        ));
+    }
+    match maximum_market_age_ns {
+        None if !execution.emergency_only => {
+            Err("execution that may quote requires model_release.maximum_market_age_ns".into())
+        }
+        Some(age) if age == 0 || age > MAXIMUM_EXECUTION_MARKET_AGE_NS => Err(format!(
+            "model_release.maximum_market_age_ns ({age}) must be positive and at most \
+             {MAXIMUM_EXECUTION_MARKET_AGE_NS} with execution; health_ttl_ms is feed \
+             liveness, not market freshness"
+        )),
+        _ => Ok(()),
+    }
+}
 /// Kraken closes a connection that sends no ping for a minute.
 const KRAKEN_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
 /// Pure public observations are fsynced in batches bounded by a record count
@@ -421,8 +457,17 @@ impl ConfigFile {
         }
         // A service that can hold orders must be able to leave; refuse to
         // start rather than discover the missing capability in an emergency.
-        if self.execution.is_some() {
+        if let Some(execution) = &self.execution {
             self.core.contract.validate_safe_exit()?;
+            if !self.private {
+                return Err("execution requires private evidence".into());
+            }
+            validate_execution_freshness(
+                execution,
+                self.model_release
+                    .as_ref()
+                    .map(|release| release.maximum_market_age_ns),
+            )?;
         }
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
@@ -1468,8 +1513,10 @@ mod safe_exit_tests {
         let mut config: super::ConfigFile =
             serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
         config.validate().unwrap();
+        config.private = true;
         config.execution = Some(
             serde_json::from_value(serde_json::json!({
+                "emergency_only": true,
                 "bootstrap": {"exclusive_scopes": ["account"], "transport_drain_ms": 1},
                 "recovery": {
                     "inception_ms": 0, "retained_since_ms": 0, "maximum_pages": 1,
@@ -1486,6 +1533,58 @@ mod safe_exit_tests {
             contract.capabilities.reduce_only_limit = true;
         }
         config.validate().unwrap();
+    }
+
+    fn execution(health_ttl_ms: u64, emergency_only: bool) -> super::ConfigFile {
+        let mut config: super::ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        for contract in [&mut config.core.contract, &mut config.binding.contract] {
+            contract.capabilities.cancel = true;
+            contract.capabilities.reduce_only_limit = true;
+        }
+        config.private = true;
+        config.execution = Some(
+            serde_json::from_value(serde_json::json!({
+                "emergency_only": emergency_only,
+                "bootstrap": {"exclusive_scopes": ["account"], "transport_drain_ms": 1},
+                "recovery": {
+                    "inception_ms": 0, "retained_since_ms": 0, "maximum_pages": 1,
+                    "refresh_ms": 1, "health_ttl_ms": health_ttl_ms, "maximum_cycle_ms": 1
+                },
+                "authority": "authority", "owner": "test", "clock_epoch": "test",
+                "lease_ms": 1000, "maximum_admission_ms": 10, "server_uncertainty_ms": 1
+            }))
+            .unwrap(),
+        );
+        config
+    }
+
+    // Review 2 §2: with execution, the 20 s feed TTL of the example is only a
+    // liveness proof. Market freshness rests on the model release's
+    // maximum_market_age_ns and the delivery deadline recovery.health_ttl_ms,
+    // so both are required and bounded before the service may start.
+    #[test]
+    fn execution_requires_bounded_market_age_and_delivery_deadline() {
+        let config = execution(2_000, true);
+        config.validate().unwrap();
+        let refused = execution(super::MAXIMUM_EXECUTION_DELIVERY_MS + 1, true)
+            .validate()
+            .unwrap_err();
+        assert!(refused.contains("recovery.health_ttl_ms"), "{refused}");
+        // Quoting without a released model has no market age bound at all.
+        let refused = execution(2_000, false).validate().unwrap_err();
+        assert!(refused.contains("maximum_market_age_ns"), "{refused}");
+        let execution = config.execution.as_ref().unwrap();
+        let fresh = super::MAXIMUM_EXECUTION_MARKET_AGE_NS;
+        super::validate_execution_freshness(execution, Some(fresh)).unwrap();
+        let refused = super::validate_execution_freshness(execution, Some(fresh + 1)).unwrap_err();
+        assert!(refused.contains("maximum_market_age_ns"), "{refused}");
+        // The example release build allows 60 s: refused with execution.
+        let build: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/release-build-kraken.json"))
+                .unwrap();
+        let age = build["maximum_market_age_ns"].as_u64().unwrap();
+        assert!(super::validate_execution_freshness(execution, Some(age)).is_err());
     }
 }
 
