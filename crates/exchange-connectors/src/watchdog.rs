@@ -13,6 +13,8 @@ use std::{
 };
 #[derive(Serialize)]
 pub struct Outcome {
+    /// Incomplete final record of the primary core WAL left out of the fork.
+    pub source_torn_tail: Option<mm_core::journal::TornTail>,
     pub took_over: bool,
     pub report: Option<Report>,
 }
@@ -52,6 +54,7 @@ pub fn run(
     let term = loop {
         if duration.is_some_and(|d| started.elapsed() >= d) {
             return Ok(Outcome {
+                source_torn_tail: None,
                 took_over: false,
                 report: None,
             });
@@ -76,11 +79,12 @@ pub fn run(
         std::thread::sleep(Duration::from_millis(100));
     };
     let mut last_renew = Instant::now();
-    let mut engine = Engine::fork_recovery(
+    let (mut engine, source_torn_tail) = Engine::fork_recovery_with_policy(
         &config.core_wal,
         &emergency_wal,
         config.maximum_record_bytes,
         maximum_source_records,
+        config.wal_tail_policy,
         || {
             if last_renew.elapsed().as_nanos() >= u128::from(lease_ns / 3) {
                 authority.renew(&owner, term, &clock.fencing_sample()?, lease_ns)?;
@@ -89,6 +93,12 @@ pub fn run(
             Ok(())
         },
     )?;
+    if let Some(tail) = &source_torn_tail {
+        eprintln!(
+            "watchdog fork left out a torn source tail: {}",
+            serde_json::to_string(tail).map_err(|e| e.to_string())?
+        );
+    }
     config.binding.bind_engine(&mut engine)?;
     drop(engine);
     config.stop_file = emergency_wal.with_extension("stop");
@@ -104,6 +114,7 @@ pub fn run(
     let remaining = duration.map(|d| d.saturating_sub(started.elapsed()));
     let report = crate::daemon::run_claimed(config, true, remaining, Some(term))?;
     Ok(Outcome {
+        source_torn_tail,
         took_over: true,
         report: Some(report),
     })

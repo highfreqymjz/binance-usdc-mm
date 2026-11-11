@@ -8,8 +8,8 @@ use crate::{
     stream::{self, Record},
 };
 use mm_core::{
-    engine::{Config, Engine, Event},
-    journal::Journal,
+    engine::{Config, Engine, Event, WAL_BUDGET_HALT},
+    journal::{Journal, TailPolicy, TornTail},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +30,18 @@ pub struct ConfigFile {
     pub maximum_core_wal_bytes: u64,
     #[serde(default = "default_wal_bytes")]
     pub maximum_evidence_wal_bytes: u64,
+    /// Distance below `maximum_core_wal_bytes` at which the core stops
+    /// admitting risk and latches `wal_budget`. Default: one eighth.
+    #[serde(default)]
+    pub core_wal_soft_bytes: Option<u64>,
+    /// Final core WAL bytes kept for cancel/reduce/reconciliation/halt
+    /// records. Default: one sixteenth.
+    #[serde(default)]
+    pub core_wal_reserved_bytes: Option<u64>,
+    /// `strict` (default) refuses a WAL with an incomplete final record;
+    /// `repair_torn` quarantines and drops that one record on resume.
+    #[serde(default)]
+    pub wal_tail_policy: TailPolicy,
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
     #[serde(default)]
@@ -57,6 +69,8 @@ enum Evidence {
 }
 #[derive(Serialize)]
 pub struct Report {
+    /// Incomplete final records dropped on resume (core WAL, evidence WAL).
+    pub repaired_tails: Vec<TornTail>,
     pub clean_shutdown: bool,
     pub records: u64,
     pub failures: u64,
@@ -65,8 +79,22 @@ pub struct Report {
     pub halted: Vec<String>,
 }
 impl ConfigFile {
+    /// (soft, reserved) distances below `maximum_core_wal_bytes`.
+    pub fn core_wal_reserves(&self) -> (u64, u64) {
+        let soft = self
+            .core_wal_soft_bytes
+            .unwrap_or(self.maximum_core_wal_bytes / 8);
+        let reserved = self
+            .core_wal_reserved_bytes
+            .unwrap_or((self.maximum_core_wal_bytes / 16).min(soft));
+        (soft, reserved)
+    }
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
+        let (soft, reserved) = self.core_wal_reserves();
+        if reserved > soft || soft > self.maximum_core_wal_bytes {
+            return Err("invalid core WAL reserves".into());
+        }
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
             || self.queue_capacity == 0
@@ -97,8 +125,15 @@ pub(crate) fn run_claimed(
     if config.stop_file.exists() {
         return Err("remove existing stop file before starting service".into());
     }
+    let mut repaired_tails = Vec::new();
     let mut engine = if resume {
-        Engine::resume(&config.core_wal, config.maximum_record_bytes)?
+        let (engine, repaired) = Engine::resume_with_policy(
+            &config.core_wal,
+            config.maximum_record_bytes,
+            config.wal_tail_policy,
+        )?;
+        repaired_tails.extend(repaired);
+        engine
     } else {
         Engine::create(
             &config.core_wal,
@@ -107,12 +142,17 @@ pub(crate) fn run_claimed(
         )?
     };
     engine.set_journal_maximum_bytes(config.maximum_core_wal_bytes)?;
+    let (soft, reserved) = config.core_wal_reserves();
+    engine.set_journal_reserves(soft, reserved)?;
     config.binding.bind_engine(&mut engine)?;
     let hash = mm_core::joint::controller::fingerprint(&config.binding)?;
     let mut journal = if resume {
         let mut first = true;
-        let journal =
-            Journal::resume_with(&config.evidence_wal, config.maximum_record_bytes, |row| {
+        let (journal, repaired) = Journal::resume_with_policy(
+            &config.evidence_wal,
+            config.maximum_record_bytes,
+            config.wal_tail_policy,
+            |row| {
                 if first {
                     let Evidence::Initialize { binding_hash } =
                         serde_json::from_value(row.payload.clone())
@@ -126,10 +166,12 @@ pub(crate) fn run_claimed(
                     first = false;
                 }
                 Ok(())
-            })?;
+            },
+        )?;
         if first {
             return Err("empty evidence journal".into());
         }
+        repaired_tails.extend(repaired);
         journal
     } else {
         let mut j = Journal::create(&config.evidence_wal, config.maximum_record_bytes)?;
@@ -137,6 +179,16 @@ pub(crate) fn run_claimed(
         j
     };
     journal.set_maximum_bytes(config.maximum_evidence_wal_bytes)?;
+    // Evidence records are logged before the core applies them, so none can be
+    // refused early. Its watermark only halts the core while room remains.
+    journal.set_reserves(config.maximum_evidence_wal_bytes / 8, 0)?;
+    // The run report is only written at exit; a repair must be visible now.
+    for tail in &repaired_tails {
+        eprintln!(
+            "wal torn tail repaired: {}",
+            serde_json::to_string(tail).map_err(|e| e.to_string())?
+        );
+    }
     // New connections always require new snapshots. An existing trading account
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine, SupportDomain::default())?;
@@ -345,6 +397,13 @@ pub(crate) fn run_claimed(
                             return Err("foreign stream record identity".into());
                         }
                         journal.append(&Evidence::Input(record.clone()))?;
+                        if journal.past_soft_watermark()
+                            && !engine.state().halted.contains(WAL_BUDGET_HALT)
+                        {
+                            engine.apply(Event::Trip {
+                                reason: WAL_BUDGET_HALT.into(),
+                            })?;
+                        }
                         records = records.checked_add(1).ok_or("record count overflow")?;
                         let now = base_ns
                             .checked_add(
@@ -518,6 +577,7 @@ pub(crate) fn run_claimed(
         clean: clean_shutdown,
     })?;
     Ok(Report {
+        repaired_tails,
         clean_shutdown,
         records,
         failures,
