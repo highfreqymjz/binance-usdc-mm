@@ -224,7 +224,7 @@ impl Reason {
             Self::WsConnectFailed
         } else if has("subscription") {
             Self::SubscriptionRejected
-        } else if has("snapshot unavailable") {
+        } else if has("snapshot unavailable") || has("snapshot timeout") {
             Self::SnapshotUnavailable
         } else if has("listen-key") || has("listen key") {
             Self::ListenKeyFailed

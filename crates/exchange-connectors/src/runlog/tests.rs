@@ -159,6 +159,11 @@ fn worker_disconnect_and_halt_reasons_map_to_codes() {
             Reason::SubscriptionRejected,
         ),
         ("Binance snapshot unavailable", Reason::SnapshotUnavailable),
+        ("Kraken book snapshot timeout", Reason::SnapshotUnavailable),
+        (
+            "public subscription withdrawn",
+            Reason::SubscriptionRejected,
+        ),
         (
             "protocol recovery requested; fresh subscription required",
             Reason::ProtocolResubscribe,
