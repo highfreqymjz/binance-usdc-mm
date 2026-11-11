@@ -9,6 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use trading_types::Result;
 const MAGIC: &[u8; 8] = b"BMMWAL01";
@@ -338,19 +339,76 @@ impl Iterator for RecordReader {
         }
     }
 }
+/// Group-commit bounds for deferred appends (see `Journal::append_deferred`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCommit {
+    /// Commit once this many records are pending.
+    pub maximum_records: usize,
+    /// Commit once this many frame bytes are pending (bounds memory).
+    pub maximum_bytes: usize,
+    /// Commit once the oldest pending record is this old.
+    pub maximum_age: Duration,
+}
+impl Default for GroupCommit {
+    fn default() -> Self {
+        Self {
+            maximum_records: 1024,
+            maximum_bytes: 4 << 20,
+            maximum_age: Duration::from_millis(5),
+        }
+    }
+}
+/// Runs before every fsync of the journal it is installed on; see
+/// `Journal::set_barrier`.
+pub type Barrier = Box<dyn FnMut() -> Result<()> + Send>;
 pub struct Journal {
     file: Box<dyn DurableWrite>,
+    /// Logical chain head, including pending (not yet durable) records.
     next: u64,
     hash: [u8; 32],
     max_record: usize,
     poisoned: bool,
+    /// Logical size, including pending frames; every budget check uses it.
     bytes_written: u64,
     maximum_bytes: Option<u64>,
     /// Distances below `maximum_bytes`; `reserved_bytes <= soft_bytes`.
     soft_bytes: u64,
     reserved_bytes: u64,
+    /// Complete frames accepted by `append_deferred` and not yet written.
+    pending: Vec<u8>,
+    pending_records: usize,
+    pending_since: Option<Instant>,
+    group: GroupCommit,
+    barrier: Option<Barrier>,
+    /// Chain head and size as of the last successful fsync.
+    durable: (u64, [u8; 32], u64),
 }
 impl Journal {
+    fn writer(
+        file: Box<dyn DurableWrite>,
+        next: u64,
+        hash: [u8; 32],
+        bytes: u64,
+        max_record: usize,
+    ) -> Self {
+        Self {
+            file,
+            next,
+            hash,
+            max_record,
+            poisoned: false,
+            bytes_written: bytes,
+            maximum_bytes: None,
+            soft_bytes: 0,
+            reserved_bytes: 0,
+            pending: Vec::new(),
+            pending_records: 0,
+            pending_since: None,
+            group: GroupCommit::default(),
+            barrier: None,
+            durable: (next, hash, bytes),
+        }
+    }
     pub fn create(path: &Path, max_record: usize) -> Result<Self> {
         check_capacity(max_record)?;
         let mut options = OpenOptions::new();
@@ -365,17 +423,7 @@ impl Journal {
         file.write_all(MAGIC).map_err(err)?;
         file.sync_all().map_err(err)?;
         sync_directory(directory(path))?;
-        Ok(Self {
-            file: Box::new(file),
-            next: 1,
-            hash: [0; 32],
-            max_record,
-            poisoned: false,
-            bytes_written: 8,
-            maximum_bytes: None,
-            soft_bytes: 0,
-            reserved_bytes: 0,
-        })
+        Ok(Self::writer(Box::new(file), 1, [0; 32], 8, max_record))
     }
     /// Bound the complete file, including header and record framing. Existing
     /// history is never truncated to meet a new limit.
@@ -422,12 +470,89 @@ impl Journal {
                     > limit - self.soft_bytes
         })
     }
+    /// Durable append: returns only after this record and every record
+    /// appended before it (deferred ones included) are written and fsynced,
+    /// with the barrier run first.
     pub fn append<T: Serialize>(&mut self, event: &T) -> Result<u64> {
         self.append_class(event, Class::Routine)
     }
     /// Budget refusals are decided before any byte is written and do not
     /// poison the writer.
     pub fn append_class<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+        let sequence = self.stage(event, class)?;
+        self.commit()?;
+        Ok(sequence)
+    }
+    /// Group commit: the record joins the chain now and becomes durable with
+    /// the next durable append or `commit`, or here once a `GroupCommit`
+    /// bound is reached. It must not be the last record before an external
+    /// effect: whoever sends after it commits first.
+    pub fn append_deferred<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+        let sequence = self.stage(event, class)?;
+        if self.commit_due() {
+            self.commit()?;
+        }
+        Ok(sequence)
+    }
+    pub fn set_group_commit(&mut self, group: GroupCommit) -> Result<()> {
+        if group.maximum_records == 0 || group.maximum_bytes == 0 {
+            return Err("invalid group commit bounds".into());
+        }
+        self.group = group;
+        Ok(())
+    }
+    /// Run `barrier` before every fsync of this journal. A barrier failure
+    /// poisons the writer and nothing pending is written. Used to make the
+    /// raw evidence WAL durable before core records derived from it.
+    pub fn set_barrier(&mut self, barrier: Barrier) {
+        self.barrier = Some(barrier);
+    }
+    /// Records accepted but not yet durable.
+    pub fn pending_records(&self) -> usize {
+        self.pending_records
+    }
+    /// A `GroupCommit` bound is reached.
+    pub fn commit_due(&self) -> bool {
+        self.pending_records > 0
+            && (self.pending_records >= self.group.maximum_records
+                || self.pending.len() >= self.group.maximum_bytes
+                || self
+                    .pending_since
+                    .is_some_and(|t| t.elapsed() >= self.group.maximum_age))
+    }
+    /// Write every pending frame with one `write_all` and one fsync, after the
+    /// barrier. A failure poisons the writer and leaves the durable chain head.
+    pub fn commit(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err("journal writer poisoned".into());
+        }
+        if self.pending_records == 0 {
+            return Ok(());
+        }
+        self.poisoned = true;
+        let result = (|| -> Result<()> {
+            if let Some(barrier) = &mut self.barrier {
+                barrier()?;
+            }
+            self.file.write_all(&self.pending).map_err(err)?;
+            self.file.durable_sync().map_err(err)
+        })();
+        if let Err(error) = result {
+            (self.next, self.hash, self.bytes_written) = self.durable;
+            self.pending.clear();
+            self.pending_records = 0;
+            self.pending_since = None;
+            return Err(error);
+        }
+        self.pending.clear();
+        self.pending_records = 0;
+        self.pending_since = None;
+        self.durable = (self.next, self.hash, self.bytes_written);
+        self.poisoned = false;
+        Ok(())
+    }
+    /// Validate, budget and frame one record onto the pending batch.
+    fn stage<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
@@ -467,18 +592,18 @@ impl Journal {
             }
         }
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
-        // One write per frame: a crash leaves at most a prefix of this frame.
-        let mut frame = Vec::with_capacity(bytes.len() + FRAMING as usize);
-        frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&bytes);
-        frame.extend_from_slice(&hash);
-        self.poisoned = true;
-        self.file.write_all(&frame).map_err(err)?;
-        self.file.durable_sync().map_err(err)?;
+        // Each frame is contiguous in the batch, so a crash during the one
+        // write leaves complete frames and at most a prefix of one more.
+        self.pending.reserve(bytes.len() + FRAMING as usize);
+        self.pending
+            .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        self.pending.extend_from_slice(&bytes);
+        self.pending.extend_from_slice(&hash);
+        self.pending_records += 1;
+        self.pending_since.get_or_insert_with(Instant::now);
         self.hash = hash;
         self.bytes_written = resulting_bytes;
         self.next = next;
-        self.poisoned = false;
         Ok(record.sequence)
     }
     /// Acquire the execution fence before reading, and keep it for the entire
@@ -536,17 +661,13 @@ impl Journal {
             (true, TailPolicy::RepairTorn) => Some(scan.repair(path)?),
         };
         Ok((
-            Self {
-                file: Box::new(scan.file),
-                next: scan.next,
-                hash: scan.hash,
+            Self::writer(
+                Box::new(scan.file),
+                scan.next,
+                scan.hash,
+                scan.offset,
                 max_record,
-                poisoned: false,
-                bytes_written: scan.offset,
-                maximum_bytes: None,
-                soft_bytes: 0,
-                reserved_bytes: 0,
-            },
+            ),
             repaired,
         ))
     }
@@ -598,6 +719,157 @@ impl Journal {
         }
     }
 }
+/// Best effort: records already accepted reach the disk when the writer goes
+/// away without a final commit. Nothing external ever depended on them.
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if !self.poisoned && self.pending_records > 0 {
+            let _ = self.commit();
+        }
+    }
+}
+
+#[cfg(test)]
+mod group_commit_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Fresh directory under the system temp dir (mm-core has no tempfile).
+    pub(super) struct TempDir(PathBuf);
+    impl TempDir {
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    pub(super) fn tempdir() -> TempDir {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mm-core-journal-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn on_disk(path: &Path) -> Vec<u64> {
+        Journal::read(path, 1 << 20)
+            .unwrap()
+            .iter()
+            .map(|r| r.sequence)
+            .collect()
+    }
+
+    #[test]
+    fn deferred_records_reach_disk_with_the_next_durable_record_after_the_barrier() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal.append(&"head").unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let seen = order.clone();
+        let watched = path.clone();
+        journal.set_barrier(Box::new(move || {
+            // The barrier runs before the batch is written.
+            seen.lock().unwrap().push(on_disk(&watched).len());
+            Ok(())
+        }));
+        for i in 0..10 {
+            journal.append_deferred(&i, Class::Routine).unwrap();
+        }
+        assert_eq!(journal.pending_records(), 10);
+        assert_eq!(on_disk(&path), vec![1], "deferred records are not on disk");
+        assert!(order.lock().unwrap().is_empty(), "no fsync yet");
+        // A durable record cannot be durable before what precedes it.
+        assert_eq!(journal.append(&"send").unwrap(), 12);
+        assert_eq!(on_disk(&path), (1..=12).collect::<Vec<_>>());
+        assert_eq!(*order.lock().unwrap(), vec![1]);
+        assert_eq!(journal.pending_records(), 0);
+    }
+
+    #[test]
+    fn group_bounds_commit_without_a_durable_record() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal
+            .set_group_commit(GroupCommit {
+                maximum_records: 4,
+                maximum_bytes: 1 << 20,
+                maximum_age: Duration::from_secs(3600),
+            })
+            .unwrap();
+        for i in 0..3 {
+            journal.append_deferred(&i, Class::Routine).unwrap();
+        }
+        assert_eq!(on_disk(&path).len(), 0);
+        journal.append_deferred(&3, Class::Routine).unwrap();
+        assert_eq!(on_disk(&path).len(), 4, "record bound reached");
+        journal
+            .set_group_commit(GroupCommit {
+                maximum_records: 1000,
+                maximum_bytes: 1 << 20,
+                maximum_age: Duration::from_millis(1),
+            })
+            .unwrap();
+        journal.append_deferred(&4, Class::Routine).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(journal.commit_due(), "age bound reached");
+        journal.commit().unwrap();
+        assert_eq!(on_disk(&path).len(), 5);
+    }
+
+    #[test]
+    fn a_failed_barrier_poisons_and_writes_nothing() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal.append(&"head").unwrap();
+        journal.set_barrier(Box::new(|| Err("evidence fsync failed".into())));
+        journal.append_deferred(&1, Class::Routine).unwrap();
+        assert!(journal.append(&2).is_err());
+        assert!(journal.append(&3).unwrap_err().contains("poisoned"));
+        assert!(journal.commit().is_err());
+        drop(journal);
+        assert_eq!(on_disk(&path), vec![1]);
+    }
+
+    #[test]
+    fn budgets_count_pending_bytes() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal.set_maximum_bytes(400).unwrap();
+        let mut accepted = 0;
+        while journal
+            .append_deferred(&"0123456789", Class::Routine)
+            .is_ok()
+        {
+            accepted += 1;
+        }
+        assert!(accepted > 0);
+        journal.commit().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= 400);
+        assert_eq!(on_disk(&path).len(), accepted);
+    }
+
+    #[test]
+    fn a_dropped_writer_flushes_accepted_records() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal.append_deferred(&1, Class::Routine).unwrap();
+        drop(journal);
+        assert_eq!(on_disk(&path), vec![1]);
+    }
+}
 
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod fault_tests {
@@ -629,20 +901,16 @@ pub mod fault_tests {
         }
     }
     pub fn sync_failure_writer() -> Journal {
-        Journal {
-            file: Box::new(FaultSink {
+        Journal::writer(
+            Box::new(FaultSink {
                 remaining: usize::MAX,
                 fail_sync: true,
             }),
-            next: 1,
-            hash: [0; 32],
-            max_record: 10000,
-            poisoned: false,
-            bytes_written: 8,
-            maximum_bytes: None,
-            soft_bytes: 0,
-            reserved_bytes: 0,
-        }
+            1,
+            [0; 32],
+            8,
+            10000,
+        )
     }
     #[test]
     fn every_partial_wal_write_and_sync_failure_poison_the_writer() {
@@ -655,20 +923,16 @@ pub mod fault_tests {
         .unwrap();
         let frame_len = 4 + bytes.len() + 32;
         for cut in 0..=frame_len {
-            let mut journal = Journal {
-                file: Box::new(FaultSink {
+            let mut journal = Journal::writer(
+                Box::new(FaultSink {
                     remaining: cut,
                     fail_sync: cut == frame_len,
                 }),
-                next: 1,
-                hash: [0; 32],
-                max_record: 10000,
-                poisoned: false,
-                bytes_written: 8,
-                maximum_bytes: None,
-                soft_bytes: 0,
-                reserved_bytes: 0,
-            };
+                1,
+                [0; 32],
+                8,
+                10000,
+            );
             assert!(journal.append(&event).is_err(), "cut={cut}");
             assert!(journal.poisoned);
             assert_eq!(journal.next, 1);

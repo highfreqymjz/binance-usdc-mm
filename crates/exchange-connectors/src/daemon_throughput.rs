@@ -49,7 +49,11 @@ impl crate::ExecutionAdapter for Flood {
         let now = || options.base_ns + u64::try_from(options.origin.elapsed().as_nanos()).unwrap();
         self.first_ns.store(now(), Ordering::Relaxed);
         for i in 0..self.records {
-            let raw = if i == 0 { SNAPSHOT.to_owned() } else { delta(i) };
+            let raw = if i == 0 {
+                SNAPSHOT.to_owned()
+            } else {
+                delta(i)
+            };
             loop {
                 let record = Record {
                     venue: options.venue,
