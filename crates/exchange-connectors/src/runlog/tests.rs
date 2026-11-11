@@ -98,6 +98,13 @@ fn reason_and_category_codes_are_stable() {
         "latency_session_apply",
         "latency_driver_tick",
         "runlog_dropped",
+        "halt_compliance_halt",
+        "halt_wal_budget",
+        "halt_risk_budget_exceeded",
+        "gate_blocked_model_unavailable",
+        "ws_compliance_refused",
+        "ws_throttled",
+        "egress_refused",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);
@@ -170,6 +177,47 @@ fn worker_disconnect_and_halt_reasons_map_to_codes() {
         Reason::HaltShutdownRequested
     );
     assert_eq!(Reason::from_halt("operator says so"), Reason::HaltOther);
+}
+
+// Integration: the halts and refusals added by the egress, journal and
+// safe-exit branches have their own codes instead of `halt_other`, and the
+// typed ConnectError texts are not mistaken for a generic handshake failure.
+#[test]
+fn integrated_halts_and_egress_refusals_have_codes() {
+    use crate::network::ConnectError;
+    assert_eq!(
+        Reason::from_halt("compliance_halt"),
+        Reason::HaltComplianceHalt
+    );
+    assert_eq!(
+        Reason::from_halt(mm_core::engine::WAL_BUDGET_HALT),
+        Reason::HaltWalBudget
+    );
+    assert_eq!(
+        Reason::from_halt("risk_budget_exceeded"),
+        Reason::HaltRiskBudgetExceeded
+    );
+    for (status, code) in [
+        (451, Reason::WsComplianceRefused),
+        (403, Reason::WsComplianceRefused),
+        (429, Reason::WsThrottled),
+        (418, Reason::WsThrottled),
+        (500, Reason::WsHandshakeFailed),
+    ] {
+        let text = ConnectError::from_handshake_status(status, None).to_string();
+        assert_eq!(Reason::from_disconnect(&text), code, "{text}");
+    }
+    // Texts produced by network::reject_proxy_environment and halt_file_refusal.
+    for refusal in [
+        "environment proxy HTTPS_PROXY is set; refusing to start: exchange egress must be direct. Unset it and restart",
+        "compliance halt file x is present (sha256 y); refusing all network I/O.",
+    ] {
+        let code = Reason::from_disconnect(refusal);
+        assert!(
+            matches!(code, Reason::EgressRefused | Reason::WsComplianceRefused),
+            "{refusal}"
+        );
+    }
 }
 
 #[test]
@@ -505,4 +553,31 @@ fn daemon_reconnect_and_trip_produce_reason_coded_records() {
         triggers.iter().any(|t| t == "halt_private_connection_lost"),
         "{triggers:?}"
     );
+}
+
+// A recoverable model outage is not a halt; the gate and the incident
+// summary still name it, below a latched fault and a halt.
+#[test]
+fn model_outage_is_a_named_gate_and_in_the_summary() {
+    let raw: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../examples/kraken-service.json")).unwrap();
+    let mut state =
+        mm_core::engine::State::new(serde_json::from_value(raw["core"].clone()).unwrap()).unwrap();
+    // A fresh state is reconciliation-halted; look past that for this check.
+    state.halted.clear();
+    state.model_unavailable = Some("restart requires posterior rewarm".into());
+    state.model_outages = 2;
+    let (gate, why) = gate_of(&state, 0);
+    assert_eq!(gate, Reason::GateBlockedModelUnavailable);
+    assert_eq!(why, Some("restart requires posterior rewarm"));
+    let summary = Summary::of(&state);
+    assert_eq!(
+        summary.model_unavailable.as_deref(),
+        Some("restart requires posterior rewarm")
+    );
+    assert_eq!(summary.model_outages, 2);
+    state.model_fault = Some("latched".into());
+    assert_eq!(gate_of(&state, 0).0, Reason::GateBlockedModelFault);
+    state.halted.insert(mm_core::engine::WAL_BUDGET_HALT.into());
+    assert_eq!(gate_of(&state, 0).0, Reason::GateBlockedHalted);
 }

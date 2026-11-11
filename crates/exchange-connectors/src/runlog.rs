@@ -180,6 +180,15 @@ pub enum Reason {
     LatencySessionApply,
     LatencyDriverTick,
     RunlogDropped,
+    // Added after the first release of the table: integration of the
+    // egress, WAL-budget, safe-exit and model-liveness changes.
+    HaltComplianceHalt,
+    HaltWalBudget,
+    HaltRiskBudgetExceeded,
+    GateBlockedModelUnavailable,
+    WsComplianceRefused,
+    WsThrottled,
+    EgressRefused,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -192,7 +201,14 @@ impl Reason {
     pub fn from_disconnect(reason: &str) -> Self {
         let r = reason.to_ascii_lowercase();
         let has = |s: &str| r.contains(s);
-        if has("protocol recovery requested") {
+        // Typed egress outcomes first: their text also names the handshake.
+        if has("compliance halt") {
+            Self::WsComplianceRefused
+        } else if has("throttled") {
+            Self::WsThrottled
+        } else if has("proxy") || has("refusing all network") {
+            Self::EgressRefused
+        } else if has("protocol recovery requested") {
             Self::ProtocolResubscribe
         } else if has("heartbeat timeout") {
             Self::WsHeartbeatTimeout
@@ -230,6 +246,9 @@ impl Reason {
             "reconciliation_required" => Self::HaltReconciliationRequired,
             "model_observation_unsupported" => Self::HaltModelObservationUnsupported,
             "mark_loss_limit" => Self::HaltMarkLossLimit,
+            "compliance_halt" => Self::HaltComplianceHalt,
+            "risk_budget_exceeded" => Self::HaltRiskBudgetExceeded,
+            h if h == mm_core::engine::WAL_BUDGET_HALT => Self::HaltWalBudget,
             _ => Self::HaltOther,
         }
     }
@@ -327,6 +346,16 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::LatencySessionApply, "latency_session_apply"),
     (Reason::LatencyDriverTick, "latency_driver_tick"),
     (Reason::RunlogDropped, "runlog_dropped"),
+    (Reason::HaltComplianceHalt, "halt_compliance_halt"),
+    (Reason::HaltWalBudget, "halt_wal_budget"),
+    (Reason::HaltRiskBudgetExceeded, "halt_risk_budget_exceeded"),
+    (
+        Reason::GateBlockedModelUnavailable,
+        "gate_blocked_model_unavailable",
+    ),
+    (Reason::WsComplianceRefused, "ws_compliance_refused"),
+    (Reason::WsThrottled, "ws_throttled"),
+    (Reason::EgressRefused, "egress_refused"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;
@@ -515,6 +544,9 @@ pub struct Summary {
     pub book_invalid: Option<String>,
     pub account_health: bool,
     pub model_fault: Option<String>,
+    /// Recoverable model outage (no new risk, not a halt) and its count.
+    pub model_unavailable: Option<String>,
+    pub model_outages: u64,
     pub open_orders: u64,
     pub pending_commands: u64,
     pub unknown_commands: u64,
@@ -533,6 +565,8 @@ impl Summary {
             book_invalid: state.book.invalid.as_deref().map(redact),
             account_health: state.health.is_some(),
             model_fault: state.model_fault.as_deref().map(redact),
+            model_unavailable: state.model_unavailable.as_deref().map(redact),
+            model_outages: state.model_outages,
             open_orders: state.orders.values().filter(|o| !o.order.terminal).count() as u64,
             pending_commands: state
                 .commands
@@ -1184,6 +1218,9 @@ fn gate_of(state: &mm_core::engine::State, now_ns: u64) -> (Reason, Option<&str>
     }
     if let Some(f) = &state.model_fault {
         return (Reason::GateBlockedModelFault, Some(f));
+    }
+    if let Some(r) = &state.model_unavailable {
+        return (Reason::GateBlockedModelUnavailable, Some(r));
     }
     if let Some(r) = &state.book.invalid {
         return (Reason::GateBlockedBook, Some(r));
