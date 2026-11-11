@@ -118,6 +118,9 @@ fn reason_and_category_codes_are_stable() {
         "checkpoint_rejected",
         "archive_pruned",
         "archive_prune_failed",
+        "stop_exit_settled",
+        "stop_exit_timed_out",
+        "stop_exit_failed",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);

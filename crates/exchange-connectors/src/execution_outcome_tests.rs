@@ -886,3 +886,57 @@ fn reduce_refused_as_not_reducing_unconfirms_the_position() {
     poll(&mut engine, &b, http(200, body), true);
     assert_eq!(engine.state().reduce_refusals, 0);
 }
+
+/// What the fatal-stop exit (`daemon::exit_work_pending`) waits for, on
+/// real kernel state: a halted core with a resting order has an emergency
+/// cancel to plan and then to send; once its `Attempt` is durable nothing
+/// more is pending, and the deadman covers the rest.
+#[test]
+fn a_fatal_stop_waits_for_the_emergency_cancel_to_be_attempted() {
+    let b = binding(Venue::Kraken);
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = reconciled(&b, dir.path());
+    let mut order = Order::new(1, 1).unwrap();
+    order.pending = Pending::None;
+    state.orders.insert(
+        1,
+        ManagedOrder {
+            order,
+            generation: 1,
+            price: 495,
+            reduce_only: false,
+        },
+    );
+    let path = dir.path().join("wal");
+    let mut engine = Engine::from_state(&path, state, 1 << 20).unwrap();
+    // Not halted: a resting quote is the model's to manage.
+    assert!(!crate::daemon::exit_work_pending(engine.state(), 1).unwrap());
+    engine
+        .apply(Event::Trip {
+            reason: crate::daemon::PUBLIC_OVERLOAD_HALT.into(),
+        })
+        .unwrap();
+    assert!(crate::daemon::exit_work_pending(engine.state(), 1).unwrap());
+    let (exit, plan) = engine.state().exit_plan(1, 100).unwrap().unwrap();
+    assert!(matches!(
+        plan.commands[..],
+        [Command {
+            id: 100,
+            action: Action::Cancel { .. },
+            ..
+        }]
+    ));
+    engine
+        .apply(Event::SafeExit {
+            exit,
+            plan,
+            now_ns: 1,
+            expires_ns: 1_000_000,
+        })
+        .unwrap();
+    assert!(crate::daemon::exit_work_pending(engine.state(), 1).unwrap());
+    engine.take_command(100, 1, TIME).unwrap();
+    let rows = mm_core::journal::Journal::read(&path, 1 << 20).unwrap();
+    assert!(rows.last().unwrap().payload.get("Attempt").is_some());
+    assert!(!crate::daemon::exit_work_pending(engine.state(), 1).unwrap());
+}

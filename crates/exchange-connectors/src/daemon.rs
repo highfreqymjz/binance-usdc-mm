@@ -521,6 +521,90 @@ pub(crate) fn run_with(
     claimed: Option<u64>,
     registry: Arc<crate::registry::AdapterRegistry>,
 ) -> Result<Report> {
+    run_with_exit(config, resume, duration, claimed, registry, None)
+}
+/// Best-effort emergency exit before a fatal stop (private ingress overload,
+/// repeated public overload): the kernel's emergency plan for the latched
+/// halt, sent through the driver's durable, budgeted send path. Whatever it
+/// cannot send in time is left to the venue deadman.
+pub(crate) trait StopExit {
+    /// One bounded scheduler step that admits no new risk.
+    fn step(&mut self, engine: &mut Engine, session: &mut Session) -> Result<()>;
+    /// Nothing left to plan or send, and nothing in flight.
+    fn settled(&self, engine: &Engine, now_ns: u64) -> Result<bool>;
+}
+impl StopExit for crate::driver::Driver {
+    fn step(&mut self, engine: &mut Engine, session: &mut Session) -> Result<()> {
+        self.tick_with_ingress(engine, session, false).map(|_| ())
+    }
+    fn settled(&self, engine: &Engine, now_ns: u64) -> Result<bool> {
+        Ok(self.quiescent() && !exit_work_pending(engine.state(), now_ns)?)
+    }
+}
+/// Whether the kernel's emergency exit still has a cancel or reduce to plan
+/// or to send at `now_ns`.
+pub fn exit_work_pending(state: &mm_core::engine::State, now_ns: u64) -> Result<bool> {
+    if state
+        .commands
+        .keys()
+        .any(|id| state.safety_sendable(*id, now_ns))
+    {
+        return Ok(true);
+    }
+    let next = state
+        .commands
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or("command id overflow")?;
+    Ok(state
+        .exit_plan(now_ns, next)?
+        .is_some_and(|(_, plan)| !plan.commands.is_empty()))
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StopExitOutcome {
+    Settled { steps: u64 },
+    TimedOut { steps: u64 },
+    Failed { steps: u64, reason: String },
+}
+/// Runs `exit` until it settles, fails or `deadline` passes.
+pub(crate) fn exit_before_stop(
+    exit: &mut dyn StopExit,
+    engine: &mut Engine,
+    session: &mut Session,
+    deadline: Instant,
+    now_ns: impl Fn() -> Result<u64>,
+) -> StopExitOutcome {
+    let mut steps = 0u64;
+    loop {
+        let settled = now_ns().and_then(|now| exit.settled(engine, now));
+        match settled {
+            Ok(true) => return StopExitOutcome::Settled { steps },
+            Ok(false) => {}
+            Err(reason) => return StopExitOutcome::Failed { steps, reason },
+        }
+        if Instant::now() >= deadline {
+            return StopExitOutcome::TimedOut { steps };
+        }
+        steps = steps.saturating_add(1);
+        if let Err(reason) = exit.step(engine, session) {
+            return StopExitOutcome::Failed { steps, reason };
+        }
+        // The send runs on its own worker; poll it without spinning.
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+/// `run_with`, with a stand-in for the driver's fatal-stop exit (tests).
+pub(crate) fn run_with_exit(
+    config: ConfigFile,
+    resume: bool,
+    duration: Option<Duration>,
+    claimed: Option<u64>,
+    registry: Arc<crate::registry::AdapterRegistry>,
+    mut injected_exit: Option<Box<dyn StopExit>>,
+) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
     // Before WALs are created and before any worker can resolve or connect.
@@ -833,6 +917,46 @@ pub(crate) fn run_with(
         })
         .checked_mul(1_000_000)
         .ok_or("backlog bound overflow")?;
+    // A fatal stop first sends what the kernel's emergency plan allows,
+    // within one request timeout, then stops; the deadman covers the rest.
+    let exit_timeout = Duration::from_millis(config.timeout_ms);
+    let stop_exit = |engine: &mut Engine,
+                     session: &mut Session,
+                     driver: &mut Option<crate::driver::Driver>,
+                     injected: &mut Option<Box<dyn StopExit>>| {
+        let exit: &mut dyn StopExit = match (driver.as_mut(), injected.as_deref_mut()) {
+            (Some(driver), _) => driver,
+            (None, Some(exit)) => exit,
+            (None, None) => return,
+        };
+        let deadline = Instant::now() + exit_timeout;
+        let clock = || {
+            base_ns
+                .checked_add(
+                    u64::try_from(origin.elapsed().as_nanos())
+                        .map_err(|_| "stop exit clock overflow")?,
+                )
+                .ok_or_else(|| "stop exit clock overflow".to_string())
+        };
+        let outcome = exit_before_stop(exit, engine, session, deadline, clock);
+        let event = match &outcome {
+            StopExitOutcome::Settled { steps } => {
+                Log::new(Category::Emergency, Reason::StopExitSettled).value("steps", *steps)
+            }
+            StopExitOutcome::TimedOut { steps } => {
+                Log::new(Category::Emergency, Reason::StopExitTimedOut).value("steps", *steps)
+            }
+            StopExitOutcome::Failed { steps, reason } => {
+                Log::new(Category::Emergency, Reason::StopExitFailed)
+                    .value("steps", *steps)
+                    .detail(reason)
+            }
+        };
+        runlog.emit(event.wal_seq(engine.state().sequence));
+        if !matches!(outcome, StopExitOutcome::Settled { .. }) {
+            eprintln!("emergency exit before stop incomplete: {outcome:?}; venue deadman remains");
+        }
+    };
     let result = (|| -> Result<()> {
         loop {
             // Sticky: no cancel/flatten is attempted because every request
@@ -956,6 +1080,8 @@ pub(crate) fn run_with(
                         reason: "private ingress overload: evidence lost".into(),
                     })?;
                     failures += 1;
+                    commit(&journal, &mut engine)?;
+                    stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
                     return Err(
                         "private evidence queue overloaded; private evidence cannot be shed, \
                          service stopped and recovery-locked"
@@ -986,6 +1112,7 @@ pub(crate) fn run_with(
                         })?;
                         commit(&journal, &mut engine)?;
                         note_overload(&runlog, &mut overload_pending, overload_dropped);
+                        stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
                         return Err(format!(
                             "public ingress overloaded more than {} times within {} ms; \
                              service stopped",
@@ -2429,6 +2556,31 @@ mod overload_tests {
         Run { dir, report }
     }
 
+    /// `serve` whose fatal stops call `exit` in place of the driver.
+    fn serve_exit(
+        script: Script,
+        edit: impl FnOnce(&mut serde_json::Value),
+        exit: Box<dyn super::StopExit>,
+        dir: tempfile::TempDir,
+    ) -> Run {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = dir.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.path().join("stop").to_str().unwrap().into();
+        v["queue_capacity"] = 8.into();
+        v["wal_group_commit"] =
+            serde_json::json!({"enabled": false, "maximum_records": 1, "maximum_age_ms": 1});
+        v["runlog"] = serde_json::json!({ "directory": dir.path().join("runlog") });
+        edit(&mut v);
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Flooding(script)));
+        let report =
+            super::run_with_exit(config, false, None, None, Arc::new(registry), Some(exit));
+        Run { dir, report }
+    }
+
     #[test]
     fn public_overload_drops_the_backlog_and_subscribes_afresh() {
         let run = serve(
@@ -2653,6 +2805,198 @@ mod overload_tests {
         // the symbol and kind strings).
         let full = preallocated + super::DEFAULT_QUEUE_CAPACITY * (delta(1).len() + 64);
         assert!(full <= 32 << 20, "{full}");
+    }
+
+    /// Scripted stand-in for the driver's emergency exit: records what the
+    /// service had made durable when it asked for the exit, and settles
+    /// after `steps` steps (never, with None), or fails.
+    struct ScriptedExit {
+        core_wal: std::path::PathBuf,
+        steps: Option<u32>,
+        fail: bool,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        taken: u32,
+    }
+    impl super::StopExit for ScriptedExit {
+        fn step(
+            &mut self,
+            engine: &mut mm_core::engine::Engine,
+            _: &mut crate::session::Session,
+        ) -> crate::Result<()> {
+            if self.taken == 0 {
+                // The halt that selects the cancel plan is on disk first.
+                let durable: Vec<String> = mm_core::journal::Journal::read(&self.core_wal, 1 << 23)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|r| r.payload.get("Trip").map(|t| t["reason"].to_string()))
+                    .collect();
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(format!("durable {}", durable.join(",")));
+                seen.push(format!(
+                    "halted {}",
+                    engine
+                        .state()
+                        .halted
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+            self.taken += 1;
+            if self.fail {
+                return Err("cancel transport failed".into());
+            }
+            Ok(())
+        }
+        fn settled(&self, _: &mm_core::engine::Engine, _: u64) -> crate::Result<bool> {
+            Ok(self.steps.is_some_and(|n| self.taken >= n))
+        }
+    }
+
+    fn scripted_exit(
+        dir: &tempfile::TempDir,
+        steps: Option<u32>,
+        fail: bool,
+    ) -> (Box<ScriptedExit>, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Box::new(ScriptedExit {
+                core_wal: dir.path().join("core.wal"),
+                steps,
+                fail,
+                seen: seen.clone(),
+                taken: 0,
+            }),
+            seen,
+        )
+    }
+
+    fn stop_exit_log(run: &Run) -> Vec<serde_json::Value> {
+        let dir = run.dir.path().join("runlog");
+        let mut events = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("runlog-")
+            {
+                for line in std::fs::read_to_string(path).unwrap().lines() {
+                    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                    if v["category"] == "emergency"
+                        && v["reason"].as_str().unwrap().starts_with("stop_exit")
+                    {
+                        events.push(v);
+                    }
+                }
+            }
+        }
+        events
+    }
+
+    fn repeated_overload(options: &Options, emit: &mut Emit<'_>) -> crate::Result<()> {
+        flood(options, emit, 0)?;
+        shed(options, 0)?;
+        flood(options, emit, 1)?;
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    }
+    fn one_overload_allowed(v: &mut serde_json::Value) {
+        v["public_overload"] = serde_json::json!({"maximum": 1, "window_ms": 300_000});
+    }
+
+    /// Review 2 §2: a repeated public overload stopped the service with its
+    /// resting orders left to the venue deadman. The halt is now durable,
+    /// then the kernel's emergency cancels get one bounded attempt, then the
+    /// service stops with the overload error.
+    #[test]
+    fn repeated_public_overload_cancels_before_the_service_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, seen) = scripted_exit(&dir, Some(3), false);
+        let run = serve_exit(repeated_overload, one_overload_allowed, exit, dir);
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("overload"), "{error}");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].contains("public_ingress_overload"), "{seen:?}");
+        assert!(seen[1].contains("public_ingress_overload"), "{seen:?}");
+        let log = stop_exit_log(&run);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0]["reason"], "stop_exit_settled");
+        assert_eq!(log[0]["values"]["steps"], 3);
+    }
+
+    #[test]
+    fn private_overload_cancels_before_the_service_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, seen) = scripted_exit(&dir, Some(1), false);
+        let run = serve_exit(
+            |options, emit| {
+                if !options.private {
+                    std::thread::sleep(Duration::from_secs(2));
+                    return Ok(());
+                }
+                for _ in 0..1_000_000 {
+                    if emit(0, "private_heartbeat", None, now(options)).is_err() {
+                        let _ = emit(0, "private_disconnect", None, now(options));
+                        return Err("private evidence refused".into());
+                    }
+                }
+                Err("the service kept up with the flood".into())
+            },
+            |v| v["private"] = true.into(),
+            exit,
+            dir,
+        );
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("private"), "{error}");
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen[0].contains("private_connection_lost"), "{seen:?}");
+        assert_eq!(stop_exit_log(&run)[0]["reason"], "stop_exit_settled");
+    }
+
+    /// An exit that cannot finish is bounded by the request timeout; the
+    /// service still stops with its own error and the deadman stays the
+    /// fallback.
+    #[test]
+    fn an_exit_that_does_not_settle_is_bounded_by_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, _) = scripted_exit(&dir, None, false);
+        let started = Instant::now();
+        let run = serve_exit(
+            repeated_overload,
+            |v| {
+                one_overload_allowed(v);
+                v["timeout_ms"] = 300.into();
+            },
+            exit,
+            dir,
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("overload"), "{error}");
+        let log = stop_exit_log(&run);
+        assert_eq!(log[0]["reason"], "stop_exit_timed_out", "{log:?}");
+    }
+
+    #[test]
+    fn a_failed_exit_still_stops_with_the_original_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, _) = scripted_exit(&dir, None, true);
+        let run = serve_exit(repeated_overload, one_overload_allowed, exit, dir);
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("overload"), "{error}");
+        let log = stop_exit_log(&run);
+        assert_eq!(log[0]["reason"], "stop_exit_failed", "{log:?}");
+        assert!(
+            log[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cancel transport failed")
+        );
     }
 
     #[test]
