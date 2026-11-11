@@ -9,6 +9,10 @@ pub struct Status {
     pub model_version: Option<u64>,
     pub calibration_version: Option<String>,
     pub model_fault: Option<String>,
+    #[serde(default)]
+    pub model_unavailable: Option<String>,
+    #[serde(default)]
+    pub model_outages: u64,
     pub unknown_model_errors: Vec<String>,
     pub official_mark: Option<crate::facts::OfficialMark>,
     pub sequence: u64,
@@ -57,6 +61,8 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .as_ref()
             .map(|a| a.model.calibration_version.clone()),
         model_fault: state.model_fault.clone(),
+        model_unavailable: state.model_unavailable.clone(),
+        model_outages: state.model_outages,
         unknown_model_errors: state.continuous.as_ref().map_or_else(
             || vec!["model_missing".into()],
             |a| {

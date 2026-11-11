@@ -84,6 +84,7 @@ fn program() -> Program {
         binding: Binding {
             features: vec![],
             mode_signatures: vec!["a".repeat(64)],
+            observation: vec![],
         },
         expires_ns: 1_000_000_000,
         maximum_review_seconds: 0.01,

@@ -173,6 +173,13 @@ pub enum Event {
     ModelFault {
         reason: String,
     },
+    /// Recoverable loss of model support: drops the posterior and every unsent
+    /// risk-increasing intent. It does not halt; the session rewarms from the
+    /// release under its declared bound.
+    ModelUnavailable {
+        reason: String,
+        now_ns: u64,
+    },
     BookSnapshot(crate::facts::Snapshot),
     BookDelta(crate::facts::Delta),
     BookInvalid {
@@ -260,6 +267,15 @@ pub struct State {
     pub last_service_id: u64,
     #[serde(default)]
     pub model_fault: Option<String>,
+    /// Why the posterior is absent and must be rewarmed; never a halt.
+    #[serde(default)]
+    pub model_unavailable: Option<String>,
+    /// Durable count of available -> unavailable transitions in this WAL.
+    #[serde(default)]
+    pub model_outages: u64,
+    /// Clock of the prior the current posterior started from.
+    #[serde(default)]
+    pub continuous_since_ns: Option<u64>,
     #[serde(default)]
     pub services: BTreeMap<u64, crate::service::Record>,
     #[serde(default)]
@@ -311,6 +327,9 @@ impl State {
             official_mark: None,
             reference_price: None,
             model_fault: None,
+            model_unavailable: None,
+            model_outages: 0,
+            continuous_since_ns: None,
             last_service_id: 0,
             services: BTreeMap::new(),
             adapter_binding: None,
@@ -931,6 +950,8 @@ impl State {
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_since_ns = None;
+                self.model_unavailable = None;
                 self.recovery = None;
                 self.halted.insert("reconciliation_required".into());
             }
@@ -1016,6 +1037,52 @@ impl State {
                 self.model_fault = Some(reason.clone());
                 self.halted.insert("model_observation_unsupported".into());
                 self.safety.health = None;
+            }
+            Event::ModelUnavailable { reason, now_ns } => {
+                self.clock(*now_ns)?;
+                if self.continuous.is_none() || self.continuous_state.is_none() {
+                    return Err("model outage without an active posterior".into());
+                }
+                let unsent: Vec<_> = self
+                    .commands
+                    .iter()
+                    .filter(|(_, i)| {
+                        matches!(i.status, CommandStatus::Waiting | CommandStatus::Prepared)
+                            && matches!(
+                                i.command.action,
+                                Action::Post { .. } | Action::Amend { .. }
+                            )
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in unsent {
+                    let intent = self
+                        .commands
+                        .get(&id)
+                        .ok_or("missing unsent intent")?
+                        .clone();
+                    if intent.status == CommandStatus::Prepared {
+                        let target = Self::target(&intent.command)?;
+                        let order = self.orders.get_mut(&target).ok_or("missing unsent order")?;
+                        order.order.reject_command()?;
+                        if let Some(price) = intent.previous_price {
+                            order.price = price;
+                        }
+                    }
+                    let item = self.commands.get_mut(&id).ok_or("missing unsent command")?;
+                    item.status = CommandStatus::Abandoned;
+                    item.resolved_evidence = Some(reason.clone());
+                }
+                self.activate_ready(*now_ns)?;
+                self.continuous_state = None;
+                self.continuous_time = None;
+                self.continuous_since_ns = None;
+                self.last_continuous = None;
+                self.model_outages = self
+                    .model_outages
+                    .checked_add(1)
+                    .ok_or("model outage counter overflow")?;
+                self.model_unavailable = Some(reason.clone());
             }
             Event::EvidenceApplied { frame, applied_ns } => {
                 if *applied_ns < self.clock_ns
@@ -1314,7 +1381,9 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
+                self.model_unavailable = None;
                 self.halted.remove("model_observation_unsupported");
                 self.last_continuous = None;
             }
@@ -1358,7 +1427,9 @@ impl State {
                 }
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
+                self.model_unavailable = None;
                 self.halted.remove("model_observation_unsupported");
             }
             Event::InstallContinuous {
@@ -1387,6 +1458,8 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_since_ns = None;
+                self.model_unavailable = None;
             }
             Event::ContinuousEvidence {
                 flow_id,
@@ -1421,6 +1494,9 @@ impl State {
                     label.as_deref(),
                     options,
                 )?;
+                // Observation contract before support: the released value axes
+                // bound the received state, not the model's own prediction.
+                let next = artifact.condition(self, &next, received)?;
                 artifact.value.domain.weights(&next)?;
                 artifact.check_received(self, &next, received)?;
                 self.continuous_resources = artifact
@@ -1907,15 +1983,16 @@ impl State {
                 self.requests.budget.after_restart();
                 self.recovery = None;
                 self.safety.restart();
-                // Retain release identity and spent risk resources. A gap cannot
-                // reset session capital or reuse the original calibration prior.
-                if self.continuous.is_some() {
-                    self.model_fault = Some("restart requires causal posterior recovery".into());
-                    self.halted.insert("model_observation_unsupported".into());
+                // Retain release identity, spent risk resources and outage count.
+                // The posterior is not durable state: the session rewarms it from
+                // the release prior under that release's recovery contract.
+                if self.continuous.is_some() && self.model_fault.is_none() {
+                    self.model_unavailable = Some("restart requires posterior rewarm".into());
                 }
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_since_ns = None;
                 self.health = None;
                 self.halted.insert("reconciliation_required".into());
             }
