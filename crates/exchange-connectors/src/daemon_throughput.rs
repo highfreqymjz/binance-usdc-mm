@@ -188,5 +188,9 @@ fn throughput_public_book_stream() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(5_000);
     let m = run(records, |_| {});
-    print("public book stream", &m);
+    print("group commit (default)", &m);
+    let m = run(records.min(1_000), |v| {
+        v["wal_group_commit"] = serde_json::json!({"enabled": false});
+    });
+    print("one fsync per record", &m);
 }
