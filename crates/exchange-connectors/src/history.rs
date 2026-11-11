@@ -15,6 +15,40 @@ pub enum Kind {
     Cash,
     Orders,
 }
+/// Longest Binance time-range query (userTrades, allOrders).
+/// <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Account-Trade-List>
+pub const BINANCE_MAX_RANGE_MS: u64 = 7 * 86_400_000;
+/// Binance keeps userTrades and income three months and allOrders 90 days.
+/// Use 88 days so a calendar quarter of 89 days still has margin for skew.
+pub const BINANCE_RETENTION_MS: u64 = 88 * 86_400_000;
+
+/// Earliest time the venue still serves for every history kind used by
+/// recovery. Kraken documents no retention limit; the operator bound applies.
+pub fn retention_floor(venue: Venue, now_ms: u64) -> u64 {
+    match venue {
+        Venue::Binance => now_ms.saturating_sub(BINANCE_RETENTION_MS),
+        Venue::Kraken => 0,
+    }
+}
+
+/// Split [since, before) into contiguous ranges each accepted by `Pager::new`.
+pub fn windows(venue: Venue, since_ms: u64, before_ms: u64) -> Result<Vec<(u64, u64)>> {
+    if since_ms >= before_ms {
+        return Err("invalid bounded history interval".into());
+    }
+    let step = match venue {
+        Venue::Binance => BINANCE_MAX_RANGE_MS,
+        Venue::Kraken => return Ok(vec![(since_ms, before_ms)]),
+    };
+    let mut out = Vec::new();
+    let mut start = since_ms;
+    while start < before_ms {
+        let end = start.saturating_add(step).min(before_ms);
+        out.push((start, end));
+        start = end;
+    }
+    Ok(out)
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pager {
     pub binding: Binding,
@@ -45,7 +79,7 @@ impl Pager {
             return Err("invalid bounded history interval".into());
         }
         // Binance userTrades supports at most seven days per time-range query.
-        if binding.venue == Venue::Binance && before_ms - since_ms > 7 * 86400000 {
+        if binding.venue == Venue::Binance && before_ms - since_ms > BINANCE_MAX_RANGE_MS {
             return Err("split Binance history into intervals of at most seven days".into());
         }
         Ok(Self {
@@ -265,5 +299,29 @@ impl Pager {
         next.evidence_hashes.push(hash(&response.body));
         *self = next;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn binance_ranges_are_split_at_seven_days() {
+        let w = BINANCE_MAX_RANGE_MS;
+        assert_eq!(
+            windows(Venue::Binance, 10, 10 + w).unwrap(),
+            vec![(10, 10 + w)]
+        );
+        assert_eq!(
+            windows(Venue::Binance, 10, 11 + w).unwrap(),
+            vec![(10, 10 + w), (10 + w, 11 + w)]
+        );
+        assert_eq!(
+            windows(Venue::Kraken, 10, 10 + 5 * w).unwrap(),
+            vec![(10, 10 + 5 * w)]
+        );
+        assert!(windows(Venue::Binance, 10, 10).is_err());
+        assert_eq!(retention_floor(Venue::Kraken, 5), 0);
+        assert_eq!(retention_floor(Venue::Binance, 5), 0);
     }
 }
