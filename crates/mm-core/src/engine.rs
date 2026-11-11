@@ -33,6 +33,28 @@ pub struct Config {
     pub maximum_commands: usize,
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
+    /// Static fee gate on quote admission (#61).
+    #[serde(default)]
+    pub fee_gate: FeeGate,
+}
+/// A post or amend is admitted only while its expected spread capture, half
+/// the round-trip spread it quotes around the canonical mid, strictly exceeds
+/// the maker fee of an eligible fee schedule plus this margin. Withheld
+/// commands wait and lapse unsent; cancels and reduces are never gated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FeeGate {
+    pub enabled: bool,
+    /// Added to the maker fee rate, in 1/1000 bp (100 = 0.1 bp).
+    pub safety_margin_millibp: i64,
+}
+impl Default for FeeGate {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            safety_margin_millibp: 100,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountHealth {
@@ -702,7 +724,7 @@ impl State {
             if (matches!(
                 intent.command.action,
                 Action::Post { .. } | Action::Amend { .. }
-            ) && self.healthy(now).is_err())
+            ) && (self.healthy(now).is_err() || self.fee_gate(&intent.command.action).is_err()))
                 || (matches!(intent.command.action, Action::Reduce { .. })
                     && !self.position_confirmed)
             {
@@ -723,6 +745,79 @@ impl State {
                     item.resolved_evidence = Some(reason);
                 }
             }
+        }
+        Ok(())
+    }
+    /// The static fee gate (`FeeGate`) for a post or amend at its price.
+    pub fn fee_gate(&self, action: &Action) -> Result<()> {
+        let gate = &self.config.fee_gate;
+        if !gate.enabled {
+            return Ok(());
+        }
+        let (side, price) = match action {
+            Action::Post { side, price, .. } => (i128::from(*side), *price),
+            Action::Amend { key, price, .. } => (
+                i128::from(
+                    self.orders
+                        .get(&key.id)
+                        .ok_or("unknown amend order")?
+                        .order
+                        .side,
+                ),
+                *price,
+            ),
+            Action::Cancel { .. } | Action::Reduce { .. } => return Ok(()),
+        };
+        let schedule = self
+            .config
+            .contract
+            .fee_schedule
+            .as_ref()
+            .filter(|f| f.eligible)
+            .ok_or("no eligible fee schedule: new quotes withheld")?;
+        let tick = self.config.contract.units().tick;
+        let price = i128::from(price)
+            .checked_mul(i128::from(tick))
+            .ok_or("price overflow")?;
+        let bid = i128::from(
+            *self
+                .book
+                .bids
+                .last_key_value()
+                .ok_or("missing canonical bid")?
+                .0,
+        );
+        let ask = i128::from(
+            *self
+                .book
+                .asks
+                .first_key_value()
+                .ok_or("missing canonical ask")?
+                .0,
+        );
+        // Twice the distance from the mid, in whole ticks (rounded down).
+        let twice_edge = side * (bid + ask - 2 * price);
+        let spread_ticks = twice_edge / i128::from(tick);
+        if spread_ticks <= 0 {
+            return Err("quote at or through the mid earns no spread".into());
+        }
+        // The fee is charged on the lower leg of the implied round trip.
+        let lower = if side > 0 {
+            price
+        } else {
+            price - spread_ticks * i128::from(tick)
+        };
+        let fee = schedule
+            .maker_fee_millibp
+            .checked_add(gate.safety_margin_millibp)
+            .ok_or("fee gate margin overflow")?;
+        if !crate::contracts::half_spread_covers_maker_fee(
+            fee,
+            tick,
+            i64::try_from(lower).map_err(|_| "fee gate price overflow")?,
+            i64::try_from(spread_ticks).map_err(|_| "fee gate spread overflow")?,
+        )? {
+            return Err("expected spread capture below maker fee and margin".into());
         }
         Ok(())
     }
