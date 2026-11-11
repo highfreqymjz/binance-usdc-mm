@@ -184,6 +184,9 @@ fn redaction_masks_secrets_and_account_ids() {
         "account 6f1d1d0c-3b2a-4c8e-9a51-2b7a6c1e9f00 missing".into(),
         "account id: 123456789012 rejected".into(),
         "secret=hunter2".into(),
+        "Bearer abcdefghijklmnop".into(),
+        "account id: 1234567 rejected".into(),
+        "X-MBX-APIKEY: shortkey".into(),
     ];
     for text in &cases {
         let out = redact(text);
@@ -196,6 +199,7 @@ fn redaction_masks_secrets_and_account_ids() {
             "6f1d1d0c",
             "123456789012",
             "hunter2",
+            "1234567",
         ] {
             assert!(!out.contains(leak), "{text} -> {out}");
         }

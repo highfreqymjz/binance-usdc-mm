@@ -369,12 +369,15 @@ pub fn redact(text: &str) -> String {
             || (digits >= 9 && digits == token.len());
         if *armed || opaque {
             out.push_str(REDACTED);
-            // "Authorization: Bearer <token>" masks both words.
-            *armed = *armed && matches!(lower.as_str(), "bearer" | "basic");
         } else {
             out.push_str(token);
         }
-        *pending = KEYS.iter().any(|k| lower.contains(k));
+        // "Bearer <token>" masks the token even without a key before it;
+        // "Authorization: Basic <token>" masks both words.
+        *armed = lower == "bearer" || (*armed && lower == "basic");
+        // "account id: N" keeps the key armed across the "id" word.
+        *pending = KEYS.iter().any(|k| lower.contains(k))
+            || (*pending && matches!(lower.as_str(), "id" | "ids" | "no" | "number"));
         token.clear();
     };
     for c in text.chars() {

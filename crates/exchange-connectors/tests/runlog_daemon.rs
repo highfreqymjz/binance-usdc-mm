@@ -63,7 +63,7 @@ fn offline_stop_records_start_trip_exit_and_incident() {
         "no drops: {seqs:?}"
     );
 
-    let incidents: Vec<_> = std::fs::read_dir(&logs)
+    let mut incidents: Vec<_> = std::fs::read_dir(&logs)
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| {
@@ -72,10 +72,13 @@ fn offline_stop_records_start_trip_exit_and_incident() {
                 .is_some_and(|n| n.starts_with("incident-") && n.ends_with(".json"))
         })
         .collect();
-    assert!(!incidents.is_empty());
-    let incident: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&incidents[0]).unwrap()).unwrap();
-    assert_eq!(incident["trigger"], "halt_shutdown_requested");
+    // read_dir order is unspecified; names sort chronologically.
+    incidents.sort();
+    let incident: serde_json::Value = incidents
+        .iter()
+        .map(|p| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap())
+        .find(|v| v["trigger"] == "halt_shutdown_requested")
+        .expect("incident for the shutdown trip");
     assert!(
         incident["summary"]["halted"]
             .as_array()
