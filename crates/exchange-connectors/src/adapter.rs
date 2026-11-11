@@ -20,22 +20,27 @@ pub trait ExecutionAdapter: Send + Sync + fmt::Debug {
         callback: &mut dyn FnMut(Record) -> Result<()>,
     ) -> Result<()>;
     /// Pure encoding; does not grant socket, budget or risk authority.
-    fn prepare(&self, binding: &Binding, state: &State, command: &Command) -> Result<WireRequest>;
+    fn prepare(
+        &self,
+        binding: &ProtocolBinding,
+        state: &State,
+        command: &Command,
+    ) -> Result<WireRequest>;
     /// Pure query encoding. Caller must durably admit it before transport.
     fn query_request(
         &self,
-        binding: &Binding,
+        binding: &ProtocolBinding,
         client: &Client,
         query: Query,
         client_id: Option<&str>,
     ) -> Result<(WireRequest, bool)>;
-    fn capabilities(&self, binding: &Binding) -> Result<Capabilities>;
+    fn capabilities(&self, binding: &ProtocolBinding) -> Result<Capabilities>;
 }
 
 /// Shared binding guard, used before any protocol or network operation.
-pub(crate) fn validate_binding(key: &str, binding: &Binding) -> Result<()> {
+pub(crate) fn validate_binding(key: &str, binding: &ProtocolBinding) -> Result<()> {
     binding.validate()?;
-    if key != binding.venue.name() {
+    if key != binding.adapter_key {
         return Err("adapter registry key does not match binding venue".into());
     }
     Ok(())
@@ -43,13 +48,13 @@ pub(crate) fn validate_binding(key: &str, binding: &Binding) -> Result<()> {
 
 pub(crate) fn query_request(
     key: &str,
-    binding: &Binding,
+    binding: &ProtocolBinding,
     client: &Client,
     query: Query,
     client_id: Option<&str>,
 ) -> Result<(WireRequest, bool)> {
     validate_binding(key, binding)?;
-    if client.venue != binding.venue || client.environment != binding.environment {
+    if client.venue.name() != binding.adapter_key || client.environment != binding.environment {
         return Err("query transport environment mismatch".into());
     }
     client.query_wire(query, &binding.contract.identity.instrument, client_id)

@@ -139,14 +139,16 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         },
     };
     assert!(
-        adapter.prepare(&binding, &state, &command).is_err(),
+        adapter
+            .prepare(&(&binding).into(), &state, &command)
+            .is_err(),
         "undurable command must have no wire request"
     );
     assert!(
         registry
             .get("binance")
             .unwrap()
-            .capabilities(&binding)
+            .capabilities(&(&binding).into())
             .is_err()
     );
     state.commands.insert(
@@ -164,7 +166,9 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
             previous_price: None,
         },
     );
-    let wire = adapter.prepare(&binding, &state, &command).unwrap();
+    let wire = adapter
+        .prepare(&(&binding).into(), &state, &command)
+        .unwrap();
     assert_eq!(wire.parameters["size"], "0.003");
     assert_eq!(wire.parameters["limitPrice"], "5.0");
     assert_eq!(wire.parameters["symbol"], "PF_XBTUSD");
@@ -178,7 +182,11 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         price: 10,
         lots: 3,
     };
-    assert!(adapter.prepare(&binding, &state, &changed).is_err());
+    assert!(
+        adapter
+            .prepare(&(&binding).into(), &state, &changed)
+            .is_err()
+    );
     let client = Client::new(
         Venue::Kraken,
         Environment::Demo,
@@ -187,7 +195,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     )
     .unwrap();
     let (wire, private) = adapter
-        .query_request(&binding, &client, Query::Book, None)
+        .query_request(&(&binding).into(), &client, Query::Book, None)
         .unwrap();
     assert_eq!(wire.path, "/derivatives/api/v3/orderbook");
     assert_eq!(wire.parameters["symbol"], "PF_XBTUSD");
@@ -201,7 +209,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     .unwrap();
     assert!(
         adapter
-            .query_request(&binding, &client, Query::Account, None)
+            .query_request(&(&binding).into(), &client, Query::Account, None)
             .is_err()
     );
 }
@@ -293,7 +301,9 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
         },
     };
     assert!(
-        adapter.prepare(&binding, &state, &command).is_err(),
+        adapter
+            .prepare(&(&binding).into(), &state, &command)
+            .is_err(),
         "synthetic adapter must not prepare venue writes"
     );
 
@@ -307,13 +317,13 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
     .unwrap();
     assert!(
         adapter
-            .query_request(&binding, &client, Query::Book, None)
+            .query_request(&(&binding).into(), &client, Query::Book, None)
             .is_err(),
         "synthetic adapter must not prepare network queries"
     );
 
     // capabilities are all zero: no venue trading authority.
-    let caps = adapter.capabilities(&binding).unwrap();
+    let caps = adapter.capabilities(&(&binding).into()).unwrap();
     assert!(!caps.post_only);
     assert!(!caps.cancel);
     assert!(!caps.amend_loses_priority);

@@ -2,8 +2,8 @@
 //! adapters. It has no credentials, sockets, fabricated ACKs or trading authority.
 use crate::{
     Result,
-    adapter::ExecutionAdapter,
-    execution::{Binding, WireRequest},
+    adapter::{ExecutionAdapter, ProtocolBinding},
+    execution::WireRequest,
     rest::{Client, Query},
     stream::{Options, Record},
 };
@@ -57,7 +57,7 @@ impl ExecutionAdapter for SyntheticAdapter {
     }
     fn prepare(
         &self,
-        _binding: &Binding,
+        _binding: &ProtocolBinding,
         _state: &State,
         _command: &Command,
     ) -> Result<WireRequest> {
@@ -65,14 +65,14 @@ impl ExecutionAdapter for SyntheticAdapter {
     }
     fn query_request(
         &self,
-        _binding: &Binding,
+        _binding: &ProtocolBinding,
         _client: &Client,
         _query: Query,
         _client_id: Option<&str>,
     ) -> Result<(WireRequest, bool)> {
         Err("fixture stream has no network query capability".into())
     }
-    fn capabilities(&self, _binding: &Binding) -> Result<Capabilities> {
+    fn capabilities(&self, _binding: &ProtocolBinding) -> Result<Capabilities> {
         Ok(Capabilities {
             post_only: false,
             cancel: false,
