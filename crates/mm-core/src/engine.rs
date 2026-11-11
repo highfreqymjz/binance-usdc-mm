@@ -2639,13 +2639,112 @@ pub struct Resumed {
     pub repaired: Option<TornTail>,
     pub origin: ResumeOrigin,
 }
-/// Payload form of `event` in a journal of `format`.
-fn wire(_state: Option<&State>, _format: Format, event: &Event) -> Result<serde_json::Value> {
-    serde_json::to_value(event).map_err(|e| e.to_string())
+/// Payload form of `event` in a journal of `format`. V2 leaves out of an
+/// evidence frame what the state it is applied to or the frame itself
+/// already says: the identity (always the configured one, or the event is
+/// refused), absent options, and receive times equal to the frame's.
+/// `unwire` restores each from the same state, so replay sees the event.
+fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_json::Value> {
+    let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
+    if format == Format::V2
+        && let Some(frame) = frame_mut(&mut payload)
+    {
+        if let Some(state) = state
+            && frame.get("identity")
+                == Some(
+                    &serde_json::to_value(&state.config.contract.identity)
+                        .map_err(|e| e.to_string())?,
+                )
+        {
+            frame.remove("identity");
+        }
+        for key in ["continuous", "delivered", "exchange_time_ns"] {
+            if frame.get(key).is_some_and(serde_json::Value::is_null) {
+                frame.remove(key);
+            }
+        }
+        let receive = frame.get("receive_ns").cloned();
+        if receive.is_some() && frame.get("wall_time_ns") == receive.as_ref() {
+            frame.remove("wall_time_ns");
+        }
+        if let Some(facts) = frame.get_mut("facts").and_then(|f| f.as_array_mut()) {
+            for fact in facts {
+                if let Some(inner) = timed_fact(fact)
+                    && receive.is_some()
+                    && inner.get("receive_ns") == receive.as_ref()
+                {
+                    inner.remove("receive_ns");
+                }
+            }
+        }
+    }
+    Ok(payload)
 }
 /// Inverse of `wire`, given the state the event was applied to.
-fn unwire(_state: Option<&State>, _format: Format, payload: &serde_json::Value) -> Result<Event> {
+fn unwire(state: Option<&State>, format: Format, payload: &serde_json::Value) -> Result<Event> {
+    if format == Format::V2 && frame_ref(payload).is_some() {
+        let mut payload = payload.clone();
+        let frame = frame_mut(&mut payload).ok_or("evidence frame missing")?;
+        if !frame.contains_key("identity") {
+            let state = state.ok_or("core journal missing initialization")?;
+            frame.insert(
+                "identity".into(),
+                serde_json::to_value(&state.config.contract.identity).map_err(|e| e.to_string())?,
+            );
+        }
+        let receive = frame
+            .get("receive_ns")
+            .cloned()
+            .ok_or("evidence frame without receive time")?;
+        frame
+            .entry("wall_time_ns")
+            .or_insert_with(|| receive.clone());
+        if let Some(facts) = frame.get_mut("facts").and_then(|f| f.as_array_mut()) {
+            for fact in facts {
+                if let Some(inner) = timed_fact(fact) {
+                    inner.entry("receive_ns").or_insert_with(|| receive.clone());
+                }
+            }
+        }
+        return serde_json::from_value(payload).map_err(|e| e.to_string());
+    }
     serde_json::from_value(payload.clone()).map_err(|e| e.to_string())
+}
+type Object = serde_json::Map<String, serde_json::Value>;
+fn frame_ref(payload: &serde_json::Value) -> Option<&Object> {
+    let object = payload.as_object()?;
+    match object.iter().next()? {
+        (tag, body) if object.len() == 1 && tag == "EvidenceApplied" => {
+            body.get("frame")?.as_object()
+        }
+        (tag, body) if object.len() == 1 && tag == "EvidenceFrame" => body.as_object(),
+        _ => None,
+    }
+}
+fn frame_mut(payload: &mut serde_json::Value) -> Option<&mut Object> {
+    let object = payload.as_object_mut()?;
+    if object.len() != 1 {
+        return None;
+    }
+    match object.iter_mut().next()? {
+        (tag, body) if tag == "EvidenceApplied" => body.get_mut("frame")?.as_object_mut(),
+        (tag, body) if tag == "EvidenceFrame" => body.as_object_mut(),
+        _ => None,
+    }
+}
+/// The body of a fact whose type carries its own `receive_ns`.
+fn timed_fact(fact: &mut serde_json::Value) -> Option<&mut Object> {
+    let object = fact.as_object_mut()?;
+    if object.len() != 1 {
+        return None;
+    }
+    let (tag, body) = object.iter_mut().next()?;
+    matches!(
+        tag.as_str(),
+        "OfficialMark" | "ReferencePrice" | "PublicTrade" | "Ticker" | "BookSnapshot" | "BookDelta"
+    )
+    .then(|| body.as_object_mut())
+    .flatten()
 }
 /// Deterministic replay of journal records, from scratch or on top of a
 /// checkpoint. A refusal it records in `mismatch` means the checkpoint does
@@ -2843,12 +2942,13 @@ impl Engine {
         let retained = self.checkpoints.map_or(1, |p| p.retained);
         self.journal.commit()?;
         let (next, hash) = self.journal.head();
+        // A failed attempt waits one interval before the next.
+        self.since = (next, self.journal.appended_bytes());
         let sequence = next.checked_sub(1).ok_or("empty core journal")?;
         let bytes = checkpoint::encode(&self.state, sequence, hash)?;
         let path = checkpoint::write_with(&self.path, sequence, &bytes, step)?;
         self.verified.retain(|v| v.0 != sequence);
         self.verified.push((sequence, path.clone()));
-        self.since = (next, self.journal.appended_bytes());
         let keep = self.verified.len().saturating_sub(retained);
         self.verified.drain(..keep);
         let oldest = self.verified[0].0;
@@ -3573,5 +3673,163 @@ mod journal_class_tests {
         assert_eq!(engine.journal_class(&unknown), Class::Risk);
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use crate::{facts, input::Fact, input::Frame};
+
+    fn state() -> State {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        State::new(serde_json::from_value(fixture["core"].clone()).unwrap()).unwrap()
+    }
+    fn frame(state: &State, wall: u64, fact_ns: u64) -> Frame {
+        Frame {
+            run_id: "run".into(),
+            identity: state.config.contract.identity.clone(),
+            source: "public_book".into(),
+            sequence: 9,
+            receive_ns: 1_000,
+            wall_time_ns: wall,
+            exchange_time_ns: None,
+            evidence_hash: "a".repeat(64),
+            facts: vec![
+                Fact::BookDelta(facts::Delta {
+                    epoch: 1,
+                    parent_sequence: 4,
+                    sequence: 5,
+                    receive_ns: fact_ns,
+                    bids: vec![facts::Level {
+                        price: 10,
+                        quantity: 2,
+                    }],
+                    asks: vec![],
+                }),
+                Fact::PublicTrade(facts::PublicTrade {
+                    trade_id: 3,
+                    side: 1,
+                    price: 10,
+                    quantity: 1,
+                    receive_ns: 1_000,
+                }),
+                Fact::BookInvalid("gap".into()),
+            ],
+            delivered: None,
+            continuous: None,
+        }
+    }
+    fn applied(frame: Frame) -> Event {
+        Event::EvidenceApplied {
+            frame: Box::new(frame),
+            applied_ns: 2_000,
+            public_transport: true,
+        }
+    }
+    fn same(a: &Event, b: &Event) -> bool {
+        serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
+    }
+
+    #[test]
+    fn v2_frames_leave_out_what_the_state_or_frame_already_says() {
+        let state = state();
+        let event = applied(frame(&state, 1_000, 1_000));
+        let compact = wire(Some(&state), Format::V2, &event).unwrap();
+        let text = compact.to_string();
+        for absent in [
+            "identity",
+            "wall_time_ns",
+            "delivered",
+            "continuous",
+            "exchange_time_ns",
+        ] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
+        assert_eq!(text.matches("receive_ns").count(), 1, "{text}");
+        assert!(text.len() + 200 < serde_json::to_string(&event).unwrap().len());
+        let back = unwire(Some(&state), Format::V2, &compact).unwrap();
+        assert!(same(&back, &event));
+        // Values that differ are kept and come back as they were.
+        let mut other = frame(&state, 7, 6);
+        other.exchange_time_ns = Some(5);
+        other.identity.account = "someone-else".into();
+        let event = Event::EvidenceFrame(Box::new(other));
+        let compact = wire(Some(&state), Format::V2, &event).unwrap();
+        let text = compact.to_string();
+        assert!(text.contains("identity") && text.contains("wall_time_ns"));
+        assert_eq!(text.matches("receive_ns").count(), 2, "{text}");
+        assert!(same(
+            &unwire(Some(&state), Format::V2, &compact).unwrap(),
+            &event
+        ));
+        // V1 journals keep the full form.
+        let event = applied(frame(&state, 1_000, 1_000));
+        let full = wire(Some(&state), Format::V1, &event).unwrap();
+        assert_eq!(full, serde_json::to_value(&event).unwrap());
+        assert!(same(
+            &unwire(Some(&state), Format::V1, &full).unwrap(),
+            &event
+        ));
+        // A full (V1-shaped) frame is also read as itself under V2.
+        assert!(same(
+            &unwire(Some(&state), Format::V2, &full).unwrap(),
+            &event
+        ));
+        // Without a state there is no identity to restore.
+        assert!(
+            unwire(
+                None,
+                Format::V2,
+                &wire(Some(&state), Format::V2, &event).unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_v1_core_journal_resumes_checkpoints_and_stays_v1() {
+        let dir = std::env::temp_dir().join(format!("engine-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("core.wal");
+        let state = state();
+        let mut evidence = frame(&state, 1_000, 1_000);
+        evidence.facts.clear();
+        let events = [
+            Event::Initialize(Box::new(state.config.clone())),
+            Event::EvidenceFrame(Box::new(evidence)),
+            Event::Trip {
+                reason: "operator".into(),
+            },
+        ];
+        // As the V1 writer stored them: full frames, integer-array hashes.
+        let payloads: Vec<_> = events
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .collect();
+        crate::journal::format_tests::write_v1(&path, &payloads);
+        let resumed = Engine::resume_report(&path, 1 << 20, TailPolicy::Strict).unwrap();
+        assert_eq!(resumed.origin.replayed, 3);
+        let mut engine = resumed.engine;
+        assert_eq!(engine.journal.format(), Format::V1);
+        assert!(engine.state().source_sequences.contains_key("public_book"));
+        let report = engine.checkpoint().unwrap();
+        assert_eq!(report.sequence, 4);
+        drop(engine);
+        let rows = crate::journal::Journal::read(&path, 1 << 20).unwrap();
+        assert_eq!(rows.len(), 4);
+        let again = Engine::resume_report(&path, 1 << 20, TailPolicy::Strict).unwrap();
+        assert_eq!(again.origin.checkpoint, Some(4));
+        assert_eq!(again.origin.replayed, 0);
+        drop(again);
+        // Appended records are V1 too: an older binary can still read them.
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"BMMWAL01");
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("\"previous_hash\":[").count(), 5);
+        assert!(text.contains("\"identity\""));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

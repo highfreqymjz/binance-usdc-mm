@@ -281,6 +281,77 @@ struct Sealed {
     /// Sequence of its first record (or of the next one, when empty).
     first: u64,
 }
+/// Upper bounds on the archived segments of one journal in `archive/`.
+/// None: unbounded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ArchiveLimit {
+    pub maximum_bytes: Option<u64>,
+    pub maximum_segments: Option<usize>,
+}
+/// An archived segment deleted by `prune_archive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pruned {
+    pub index: u64,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+/// Delete the oldest archived segments of the journal at `path` until both
+/// bounds of `limit` hold, then make the deletion durable. Archived segments
+/// are outside the chain a resume reads (a checkpoint covers them), so this
+/// removes history only, never state.
+pub fn prune_archive(path: &Path, limit: ArchiveLimit) -> Result<Vec<Pruned>> {
+    if limit.maximum_bytes.is_none() && limit.maximum_segments.is_none() {
+        return Ok(Vec::new());
+    }
+    let archive = directory(path).join("archive");
+    let name = path
+        .file_name()
+        .ok_or("journal path has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    let prefix = format!("{name}.seg");
+    let entries = match std::fs::read_dir(&archive) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(err(error)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(err)?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some(digits) = file.strip_prefix(&prefix)
+            && digits.len() >= 6
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            let bytes = entry.metadata().map_err(err)?.len();
+            found.push(Pruned {
+                index: digits.parse().map_err(err)?,
+                path: entry.path(),
+                bytes,
+            });
+        }
+    }
+    found.sort_unstable_by_key(|p| p.index);
+    let mut total: u64 = found.iter().map(|p| p.bytes).sum();
+    let mut count = found.len();
+    let mut pruned = Vec::new();
+    for segment in found {
+        let over = limit.maximum_bytes.is_some_and(|m| total > m)
+            || limit.maximum_segments.is_some_and(|m| count > m);
+        if !over {
+            break;
+        }
+        std::fs::remove_file(&segment.path).map_err(err)?;
+        total -= segment.bytes;
+        count -= 1;
+        pruned.push(segment);
+    }
+    if !pruned.is_empty() {
+        sync_directory(&archive)?;
+    }
+    Ok(pruned)
+}
 /// Sequential validator over the retained segments, each with a length
 /// snapshot taken when it is opened.
 struct Scan {
@@ -1644,7 +1715,7 @@ pub mod fault_tests {
 }
 
 #[cfg(test)]
-mod format_tests {
+pub(crate) mod format_tests {
     use super::group_commit_tests::tempdir;
     use super::*;
 
@@ -1806,5 +1877,71 @@ mod format_tests {
         assert_eq!(kept[0], 1);
         assert!(kept.contains(&sealed[3].first));
         assert!(!kept.contains(&end_of_two));
+    }
+
+    #[test]
+    fn archive_pruning_deletes_the_oldest_beyond_either_bound() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, MAX).unwrap();
+        journal.set_segment_bytes(Some(400)).unwrap();
+        for i in 0..60u64 {
+            journal.append(&format!("record {i:04}")).unwrap();
+        }
+        let moved = journal.archive_sealed(0).unwrap();
+        assert!(moved.len() > 6, "{}", moved.len());
+        // An unrelated journal's archive is never touched.
+        std::fs::write(t.path().join("archive/other.wal.seg000001"), b"x").unwrap();
+        assert!(
+            prune_archive(&path, ArchiveLimit::default())
+                .unwrap()
+                .is_empty()
+        );
+        let pruned = prune_archive(
+            &path,
+            ArchiveLimit {
+                maximum_bytes: None,
+                maximum_segments: Some(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(pruned.len(), moved.len() - 5);
+        assert_eq!(pruned[0].index, 1, "oldest first");
+        assert!(pruned.windows(2).all(|w| w[0].index < w[1].index));
+        let left = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let names = left(&t.path().join("archive"));
+        assert_eq!(names.len(), 6);
+        assert!(names.contains(&"other.wal.seg000001".to_string()));
+        let pruned = prune_archive(
+            &path,
+            ArchiveLimit {
+                maximum_bytes: Some(900),
+                maximum_segments: Some(5),
+            },
+        )
+        .unwrap();
+        assert!(!pruned.is_empty());
+        let kept: u64 = left(&t.path().join("archive"))
+            .iter()
+            .filter(|n| n.starts_with("j.wal"))
+            .map(|n| {
+                std::fs::metadata(t.path().join("archive").join(n))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        assert!(kept <= 900, "{kept}");
+        // The retained chain still reads and resumes.
+        drop(journal);
+        let (mut journal, _) =
+            Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
+        journal.append(&"after pruning").unwrap();
     }
 }
