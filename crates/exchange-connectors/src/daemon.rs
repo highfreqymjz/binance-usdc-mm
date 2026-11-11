@@ -490,8 +490,18 @@ impl ConfigFile {
         }
         if let Some(alerts) = &self.alerts {
             alerts.validate()?;
-            if [&self.core_wal, &self.evidence_wal, &self.stop_file].contains(&&alerts.file) {
-                return Err("alert file must not be a WAL or the stop file".into());
+            if [&self.core_wal, &self.evidence_wal]
+                .iter()
+                .any(|wal| beside_wal(&alerts.file, wal))
+                || [&self.core_wal, &self.evidence_wal, &self.stop_file]
+                    .iter()
+                    .any(|other| same_file(&alerts.file, other))
+            {
+                return Err(
+                    "alert file must not be a WAL, a WAL segment, checkpoint or archive, \
+                     or the stop file"
+                        .into(),
+                );
             }
         }
         if let Some(runlog) = &self.runlog {
@@ -504,6 +514,49 @@ impl ConfigFile {
             }
         }
         Ok(())
+    }
+}
+/// `path` made absolute and lexically normalized: `.` dropped and `..`
+/// resolved without consulting the file system.
+fn lexical(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+/// Whether `file` names, lexically, `wal` itself or a file kept beside it
+/// or in its `archive/` (segments, checkpoints, temporaries).
+fn beside_wal(file: &Path, wal: &Path) -> bool {
+    let (file, wal) = (lexical(file), lexical(wal));
+    if file == wal {
+        return true;
+    }
+    let (Some(directory), Some(name)) = (wal.parent(), wal.file_name()) else {
+        return false;
+    };
+    let mut prefix = name.to_os_string();
+    prefix.push(".");
+    file.file_name()
+        .is_some_and(|f| f.as_encoded_bytes().starts_with(prefix.as_encoded_bytes()))
+        && file
+            .parent()
+            .is_some_and(|p| p == directory || p == directory.join("archive"))
+}
+/// Both paths exist and are the same file (symlinks followed, hard links
+/// included).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => lexical(a) == lexical(b),
     }
 }
 /// Finite duration is useful for smoke tests. None runs until stop_file appears.
@@ -2403,6 +2456,51 @@ mod public_restart_tests {
         v["core_wal_checkpoint"]["retained"] = 0.into();
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         assert!(config.validate().is_err());
+    }
+
+    /// Appending alert lines to a WAL file corrupts it under the running
+    /// writer, so no spelling of a WAL, its segments, checkpoints or archive
+    /// may be the alert file.
+    #[test]
+    fn the_alert_file_cannot_alias_a_wal_or_its_companions() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let base = serde_json::to_value(checkpointed(dir, |_| {})).unwrap();
+        let with = |file: std::path::PathBuf| {
+            let mut v = base.clone();
+            v["alerts"] = serde_json::json!({ "file": file });
+            serde_json::from_value::<super::ConfigFile>(v)
+                .unwrap()
+                .validate()
+        };
+        for alias in [
+            dir.join(".").join("core.wal"),
+            dir.join("runlog").join("..").join("raw.wal"),
+            dir.join("core.wal.seg000001"),
+            dir.join("core.wal.ckpt00000000000000000007"),
+            dir.join("archive").join("raw.wal.seg000003"),
+            dir.join("x").join("..").join("stop"),
+        ] {
+            let refused = with(alias.clone()).err();
+            assert!(
+                refused.as_deref().is_some_and(|r| r.contains("alert file")),
+                "{alias:?}: {refused:?}"
+            );
+        }
+        with(dir.join("alerts.jsonl")).unwrap();
+        with(dir.join("core.alerts.jsonl")).unwrap();
+        // An existing WAL reached through a symlink or a hard link.
+        std::fs::write(dir.join("core.wal"), b"BMMWAL02").unwrap();
+        std::os::unix::fs::symlink(dir.join("core.wal"), dir.join("linked.jsonl")).unwrap();
+        std::fs::hard_link(dir.join("core.wal"), dir.join("hard.jsonl")).unwrap();
+        for alias in ["linked.jsonl", "hard.jsonl"] {
+            let refused = with(dir.join(alias)).err();
+            assert!(
+                refused.as_deref().is_some_and(|r| r.contains("alert file")),
+                "{alias}: {refused:?}"
+            );
+        }
+        with(dir.join("alerts.jsonl")).unwrap();
     }
 
     #[test]
