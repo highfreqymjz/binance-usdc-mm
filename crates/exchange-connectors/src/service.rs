@@ -327,11 +327,13 @@ pub(crate) struct WriteAuthority {
     pub clock: crate::driver::Clock,
 }
 pub(crate) struct PendingRead {
+    abandoned: bool,
     kind: Kind,
     id: u64,
     request_hash: String,
     accounting_upper_ms: u64,
     receiver: std::sync::mpsc::Receiver<Result<Response>>,
+    permit: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 #[derive(Default)]
 pub(crate) struct AsyncReads {
@@ -340,6 +342,32 @@ pub(crate) struct AsyncReads {
 }
 pub(crate) const READ_PENDING: &str = "recovery read pending";
 impl AsyncReads {
+    pub fn needs_admission(&self) -> bool {
+        self.pending.is_none()
+    }
+    pub fn cancel_unsent(&self) {
+        if let Some(pending) = &self.pending {
+            let _ = pending.permit.compare_exchange(
+                0,
+                2,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    }
+    pub fn abandon(&mut self, engine: &mut Engine) -> Result<()> {
+        self.cancel_unsent();
+        if let Some(pending) = &mut self.pending
+            && !pending.abandoned
+        {
+            engine.apply(Event::ServiceResult {
+                id: pending.id,
+                evidence_hash: None,
+            })?;
+            pending.abandoned = true;
+        }
+        Ok(())
+    }
     pub fn completed_id(&self) -> Option<u64> {
         self.completed_id
     }
@@ -363,6 +391,15 @@ impl AsyncReads {
     ) -> Result<Response> {
         let request_hash = fingerprint(wire)?;
         if let Some(pending) = &self.pending {
+            if pending.abandoned {
+                match pending.receiver.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return Err(READ_PENDING.into()),
+                    _ => {
+                        self.pending = None;
+                        return Err(READ_PENDING.into());
+                    }
+                }
+            }
             if pending.request_hash != request_hash {
                 return Err("recovery read changed while in flight".into());
             }
@@ -489,6 +526,8 @@ impl AsyncReads {
                 ))
                 .ok_or("read deadline overflow")?;
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let permit = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let worker_permit = permit.clone();
             // Reads cannot mutate venue state. Do not hold the authority file
             // lock across slow network I/O and thereby prevent lease renewal.
             drop(guard);
@@ -513,6 +552,17 @@ impl AsyncReads {
                             } else {
                                 None
                             };
+                            if worker_permit
+                                .compare_exchange(
+                                    0,
+                                    1,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                )
+                                .is_err()
+                            {
+                                return Err("service permit revoked before write".into());
+                            }
                             client.request(
                                 &wire.method,
                                 &wire.path,
@@ -526,11 +576,13 @@ impl AsyncReads {
                 })
                 .map_err(|_| "unable to start recovery read worker")?;
             self.pending = Some(PendingRead {
+                abandoned: false,
                 kind,
                 id,
                 request_hash,
                 accounting_upper_ms: options.accounting_time.upper_ms,
                 receiver,
+                permit,
             });
             Err(READ_PENDING.into())
         }
@@ -576,11 +628,13 @@ mod async_tests {
         let mut reads = AsyncReads {
             completed_id: None,
             pending: Some(PendingRead {
+                abandoned: false,
                 kind: Kind::Query,
                 id: 1,
                 request_hash: fingerprint(&wire).unwrap(),
                 accounting_upper_ms: 1000,
                 receiver,
+                permit: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             }),
         };
         let sequence = engine.state().sequence;
@@ -617,5 +671,39 @@ mod async_tests {
         }
         assert_eq!(engine.state().sequence, sequence);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // A disconnected epoch keeps its single occupied slot until the old
+        // worker finishes; its result can never become evidence for a new run.
+        reads.pending.as_mut().unwrap().abandoned = true;
+        _sender.send(Err("old epoch response".into())).unwrap();
+        let options = DispatchOptions {
+            accounting_time: mm_core::request_budget::TimeRange {
+                lower_ms: 0,
+                upper_ms: 1000,
+            },
+            maximum_admission_ns: 1_000_000_000,
+            maximum_response_bytes: 4096,
+            authority: &authority,
+            owner: "test",
+            term: 1,
+            timestamp_ms: 0,
+        };
+        assert_eq!(
+            reads
+                .poll(
+                    &mut engine,
+                    &binding,
+                    &wire,
+                    true,
+                    &client,
+                    &credentials,
+                    options,
+                    &mut clock,
+                    None
+                )
+                .unwrap_err(),
+            READ_PENDING
+        );
+        assert!(reads.pending.is_none());
+        assert_eq!(engine.state().sequence, sequence);
     }
 }

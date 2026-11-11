@@ -53,7 +53,7 @@ enum Evidence {
     Initialize { binding_hash: String },
     Input(Record),
     Fault { private: bool, reason: String },
-    Stopped,
+    Stopped { clean: bool },
 }
 #[derive(Serialize)]
 pub struct Report {
@@ -238,16 +238,26 @@ pub(crate) fn run_claimed(
     let mut failures = 0u64;
     let mut shutdown_deadline = None;
     let mut clean_shutdown = false;
+    let mut shutdown_started_ns = None;
+    let mut buffered = None;
     let result = (|| -> Result<()> {
         loop {
             if shutdown_deadline.is_none()
                 && (config.stop_file.exists() || duration.is_some_and(|d| origin.elapsed() >= d))
             {
+                shutdown_started_ns = Some(
+                    base_ns
+                        .checked_add(
+                            u64::try_from(origin.elapsed().as_nanos())
+                                .map_err(|_| "shutdown clock overflow")?,
+                        )
+                        .ok_or("shutdown clock overflow")?,
+                );
                 engine.apply(Event::Trip {
                     reason: "shutdown_requested".into(),
                 })?;
                 if let Some(driver) = &mut driver {
-                    driver.begin_shutdown();
+                    driver.begin_shutdown(&mut engine)?;
                 }
                 shutdown_deadline = Some(
                     Instant::now()
@@ -261,12 +271,20 @@ pub(crate) fn run_claimed(
                 );
             }
             if let Some(deadline) = shutdown_deadline {
-                clean_shutdown = shutdown_is_flat(engine.state());
+                clean_shutdown = shutdown_is_clean(
+                    engine.state(),
+                    shutdown_started_ns.unwrap_or(u64::MAX),
+                    config.execution.is_some(),
+                    driver.as_ref().is_none_or(|d| d.quiescent()),
+                );
                 if clean_shutdown || Instant::now() >= deadline {
                     break;
                 }
             }
             for _ in 0..config.queue_capacity {
+                if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
+                    break;
+                }
                 let Ok(message) = budget_rx.try_recv() else {
                     break;
                 };
@@ -297,11 +315,11 @@ pub(crate) fn run_claimed(
                         .map_err(|_| "service clock overflow")?,
                 )
                 .ok_or("service clock overflow")?;
-            if let Some(control) = &control {
-                control.poll(&mut engine, &session, now)?;
-            }
-            if shutdown_deadline.is_none() {
-                session.tick_model(&mut engine, now)?;
+            if let Some(control) = &control
+                && control.poll(&mut engine, &session, now)?
+                && let Some(driver) = &mut driver
+            {
+                driver.invalidate_pending();
             }
             // Drain a bounded batch of ingress records per turn. The batch is
             // bounded by queue_capacity so a continuously full queue cannot starve
@@ -309,7 +327,7 @@ pub(crate) fn run_claimed(
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
             while drained < config.queue_capacity {
-                let received = match rx.try_recv() {
+                let received = match buffered.take().map_or_else(|| rx.try_recv(), Ok) {
                     Ok(record) => record,
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => break,
@@ -344,6 +362,9 @@ pub(crate) fn run_claimed(
                         {
                             let private = record.kind.starts_with("private");
                             session.disconnect(&mut engine, private)?;
+                            if let Some(driver) = &mut driver {
+                                driver.reset_recovery(&mut engine)?;
+                            }
                             if private {
                                 restart_private.store(true, Ordering::Relaxed);
                             } else {
@@ -355,6 +376,11 @@ pub(crate) fn run_claimed(
                             })?;
                             failures += 1;
                             continue;
+                        }
+                        if matches!(record.kind.as_str(), "disconnect" | "private_disconnect")
+                            && let Some(driver) = &mut driver
+                        {
+                            driver.reset_recovery(&mut engine)?;
                         }
                         let raw = record.raw.as_deref().map(str::as_bytes);
                         let applied = match record.kind.as_str() {
@@ -427,11 +453,24 @@ pub(crate) fn run_claimed(
                     }
                 }
             }
+            let now = base_ns
+                .checked_add(
+                    u64::try_from(origin.elapsed().as_nanos())
+                        .map_err(|_| "reactor clock overflow")?,
+                )
+                .ok_or("reactor clock overflow")?;
+            let no_backlog = drained < config.queue_capacity;
+            if no_backlog
+                && shutdown_deadline.is_none()
+                && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
+            {
+                session.tick_model(&mut engine, now)?;
+            }
             // Safety, leases, deadman, recovery and timeouts are served every
             // loop iteration under bounded ingress; they do not wait for a quiet
             // market or an empty ingress queue.
             if let Some(driver) = &mut driver
-                && let Err(reason) = driver.tick(&mut engine, &mut session)
+                && let Err(reason) = driver.tick_with_ingress(&mut engine, &mut session, no_backlog)
             {
                 engine.apply(Event::Trip {
                     reason: "driver_failure".into(),
@@ -445,6 +484,15 @@ pub(crate) fn run_claimed(
             }
             if driver.as_ref().is_some_and(|d| d.bootstrapped()) {
                 gate.store(true, Ordering::Relaxed);
+            }
+            if drained == 0 {
+                // A short bounded park avoids an unbounded idle spin while
+                // preserving deadline turns and waking immediately on evidence.
+                match rx.recv_timeout(Duration::from_micros(100)) {
+                    Ok(record) => buffered = Some(record),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
         Ok(())
@@ -466,7 +514,9 @@ pub(crate) fn run_claimed(
         })?;
     }
     result?;
-    journal.append(&Evidence::Stopped)?;
+    journal.append(&Evidence::Stopped {
+        clean: clean_shutdown,
+    })?;
     Ok(Report {
         clean_shutdown,
         records,
@@ -503,4 +553,51 @@ pub fn shutdown_is_flat(state: &mm_core::engine::State) -> bool {
                     | mm_core::engine::CommandStatus::Unknown
             )
         })
+}
+
+/// Cash/order evidence after the shutdown request is required for a funded
+/// clean stop. A flat local ledger alone cannot prove the venue has no orders.
+pub fn shutdown_is_clean(
+    state: &mm_core::engine::State,
+    started_ns: u64,
+    funded: bool,
+    workers_quiescent: bool,
+) -> bool {
+    shutdown_is_flat(state)
+        && state.ledger.missing_fees() == 0
+        && workers_quiescent
+        && (!funded
+            || state
+                .recovery
+                .as_ref()
+                .is_some_and(|r| r.issues.is_empty() && r.completed_ns >= started_ns))
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    #[test]
+    fn funded_shutdown_requires_fresh_complete_account_evidence_and_no_worker() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let config = serde_json::from_value(fixture["core"].clone()).unwrap();
+        let mut state = mm_core::engine::State::new(config).unwrap();
+        assert!(super::shutdown_is_flat(&state));
+        assert!(!super::shutdown_is_clean(&state, 10, true, true));
+        state.recovery = Some(mm_core::recovery::Report {
+            snapshot_hash: "a".repeat(64),
+            completed_ns: 9,
+            issues: vec![],
+        });
+        assert!(!super::shutdown_is_clean(&state, 10, true, true));
+        state.recovery.as_mut().unwrap().completed_ns = 10;
+        assert!(super::shutdown_is_clean(&state, 10, true, true));
+        assert!(!super::shutdown_is_clean(&state, 10, true, false));
+        state
+            .recovery
+            .as_mut()
+            .unwrap()
+            .issues
+            .push("missing_order".into());
+        assert!(!super::shutdown_is_clean(&state, 10, true, true));
+    }
 }

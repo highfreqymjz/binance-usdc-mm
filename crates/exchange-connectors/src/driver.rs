@@ -293,22 +293,48 @@ impl Driver {
         }
         Ok(())
     }
+    pub fn reset_recovery(&mut self, engine: &mut Engine) -> Result<()> {
+        self.reads.abandon(engine)?;
+        self.protection.abandon(engine)?;
+        self.recovery = None;
+        self.last_recovery_ns = 0;
+        self.invalidate_pending();
+        Ok(())
+    }
     pub fn invalidate_pending(&mut self) {
         if let Some(task) = &self.dispatch {
             task.cancel_unsent();
         }
     }
-    pub fn begin_shutdown(&mut self) {
+    pub fn begin_shutdown(&mut self, engine: &mut Engine) -> Result<()> {
         self.invalidate_pending();
+        self.reads.abandon(engine)?;
+        self.recovery = None;
+        self.last_recovery_ns = 0;
         self.config.emergency_only = true;
+        Ok(())
+    }
+    pub fn mutation_inflight(&self) -> bool {
+        self.dispatch.is_some() || self.protection.write_pending()
     }
     pub fn bootstrapped(&self) -> bool {
         self.bootstrapped
+    }
+    pub fn quiescent(&self) -> bool {
+        self.dispatch.is_none() && !self.protection.write_pending()
     }
     pub fn tick(
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
+    ) -> Result<crate::session::Step> {
+        self.tick_with_ingress(engine, session, true)
+    }
+    pub fn tick_with_ingress(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        allow_new_risk: bool,
     ) -> Result<crate::session::Step> {
         if self.dispatch.is_none()
             && !self.protection.write_pending()
@@ -525,12 +551,7 @@ impl Driver {
             .state()
             .source_sequences
             .contains_key("private/transport");
-        let book_usable = engine
-            .state()
-            .system_health
-            .as_ref()
-            .is_none_or(|h| h.book.is_usable(now))
-            || engine.state().book.invalid.is_none();
+        let book_usable = recovery_book_usable(engine.state(), now);
         if private_ready && book_usable {
             let interval = self
                 .config
@@ -692,6 +713,19 @@ impl Driver {
         )?;
         match work {
             mm_core::engine::Work::Submit { command_id } => {
+                if !allow_new_risk
+                    && engine.state().commands.get(&command_id).is_some_and(|i| {
+                        matches!(
+                            i.command.action,
+                            mm_core::joint::control::Action::Post { .. }
+                                | mm_core::joint::control::Action::Amend { .. }
+                        )
+                    })
+                {
+                    return Ok(crate::session::Step::NeedsEvidence(
+                        mm_core::engine::Work::WaitUntil { at_ns: now },
+                    ));
+                }
                 let options = DispatchOptions {
                     accounting_time: time,
                     maximum_admission_ns: self
@@ -801,11 +835,17 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         client_id: Option<&str>,
     ) -> Result<crate::rest::Response> {
         let options = self.options()?;
-        engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-            time: options.accounting_time,
-            exclusive_since_ms: self.exclusive_since_ms,
-            proof_hash: self.proof_hash.clone(),
-        })?;
+        if self
+            .reads
+            .as_ref()
+            .is_none_or(|reads| reads.needs_admission())
+        {
+            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
+                time: options.accounting_time,
+                exclusive_since_ms: self.exclusive_since_ms,
+                proof_hash: self.proof_hash.clone(),
+            })?;
+        }
         // Options borrow only immutable fields; the clock is an independent field.
         let options = DispatchOptions {
             accounting_time: options.accounting_time,
@@ -838,11 +878,17 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         pager: &mut crate::history::Pager,
     ) -> Result<Vec<serde_json::Value>> {
         let options = self.options()?;
-        engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-            time: options.accounting_time,
-            exclusive_since_ms: self.exclusive_since_ms,
-            proof_hash: self.proof_hash.clone(),
-        })?;
+        if self
+            .reads
+            .as_ref()
+            .is_none_or(|reads| reads.needs_admission())
+        {
+            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
+                time: options.accounting_time,
+                exclusive_since_ms: self.exclusive_since_ms,
+                proof_hash: self.proof_hash.clone(),
+            })?;
+        }
         let options = DispatchOptions {
             accounting_time: options.accounting_time,
             maximum_admission_ns: options.maximum_admission_ns,
@@ -868,5 +914,40 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         let rows = next.accept(&response)?;
         *pager = next;
         Ok(rows)
+    }
+}
+
+fn recovery_book_usable(state: &mm_core::engine::State, now: u64) -> bool {
+    state.book.invalid.is_none()
+        && state
+            .system_health
+            .as_ref()
+            .is_some_and(|h| h.book.is_usable(now))
+}
+#[cfg(test)]
+mod readiness_tests {
+    #[test]
+    fn explicit_missing_expired_or_invalid_feed_cannot_use_old_valid_book() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let config = serde_json::from_value(fixture["core"].clone()).unwrap();
+        let mut state = mm_core::engine::State::new(config).unwrap();
+        state.book.invalid = None;
+        assert!(!super::recovery_book_usable(&state, 10));
+        let mut health = mm_core::health::SystemHealth::default();
+        health.book = mm_core::health::FeedHealth::invalid("gap");
+        state.system_health = Some(health.clone());
+        assert!(!super::recovery_book_usable(&state, 10));
+        health.book = mm_core::health::FeedHealth {
+            status: mm_core::health::FeedStatus::Healthy,
+            reason: None,
+            last_receive_ns: Some(1),
+            valid_until_ns: Some(20),
+        };
+        state.system_health = Some(health);
+        assert!(super::recovery_book_usable(&state, 10));
+        assert!(!super::recovery_book_usable(&state, 20));
+        state.book.invalid = Some("canonical gap".into());
+        assert!(!super::recovery_book_usable(&state, 10));
     }
 }
