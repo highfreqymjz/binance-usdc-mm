@@ -30,6 +30,13 @@ pub struct Session {
     private_sequences: BTreeMap<String, u64>,
     #[serde(default)]
     model: Option<ModelIngress>,
+    /// Let the kernel refresh derived health from each public frame, so
+    /// `HealthSystem` is logged only when the derivation here differs.
+    #[serde(skip, default = "enabled")]
+    pub(crate) kernel_health: bool,
+}
+fn enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -74,6 +81,7 @@ impl Session {
             fills: FillRegistry::default(),
             private_sequences: BTreeMap::new(),
             model: None,
+            kernel_health: true,
         })
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
@@ -116,7 +124,7 @@ impl Session {
     /// Derive health only from committed facts and proven transport state.
     /// This method never manufactures account reconciliation or posterior state.
     pub fn refresh_health(&self, engine: &mut Engine, now_ns: u64) -> Result<()> {
-        use mm_core::health::{FeedHealth, FeedStatus, SystemHealth};
+        use mm_core::health::{FeedHealth, SystemHealth};
         let state = engine.state();
         let ttl = state
             .config
@@ -124,47 +132,8 @@ impl Session {
             .health_ttl_ms
             .checked_mul(1_000_000)
             .ok_or("health ttl overflow")?;
-        let received = |at: Option<u64>, deadline: Option<u64>| -> Result<FeedHealth> {
-            let Some(at) = at else {
-                return Ok(FeedHealth::missing());
-            };
-            if at > now_ns {
-                return Err("health evidence from future".into());
-            }
-            let until = deadline.unwrap_or(at.checked_add(ttl).ok_or("health deadline overflow")?);
-            Ok(FeedHealth {
-                status: if now_ns < until {
-                    FeedStatus::Healthy
-                } else {
-                    FeedStatus::Stale
-                },
-                reason: if now_ns < until {
-                    None
-                } else {
-                    Some("evidence freshness expired".into())
-                },
-                last_receive_ns: Some(at),
-                valid_until_ns: Some(until),
-            })
-        };
-        let book = if let Some(reason) = &state.book.invalid {
-            FeedHealth::invalid(reason.clone())
-        } else {
-            // A valid book stays current while the connection that carries
-            // it is proven alive: a quiet market is not a stale book.
-            received(
-                Some(state.book.receive_ns.max(self.last_public_transport_ns)),
-                None,
-            )?
-        };
-        let reference = received(
-            state
-                .reference_price
-                .as_ref()
-                .zip(state.official_mark.as_ref())
-                .map(|(r, m)| r.receive_ns.min(m.receive_ns)),
-            None,
-        )?;
+        let (book, trade, reference) =
+            mm_core::health::public(state, self.last_public_transport_ns, ttl, now_ns)?;
         let private_invalid = state.halted.iter().find(|r| {
             matches!(
                 r.as_str(),
@@ -177,29 +146,15 @@ impl Session {
         let private = if let Some(reason) = private_invalid {
             FeedHealth::invalid(reason.clone())
         } else if self.private_ready() {
-            received(Some(self.last_private_transport_ns), None)?
+            mm_core::health::received(Some(self.last_private_transport_ns), None, ttl, now_ns)?
         } else {
             FeedHealth::missing()
         };
-        let account = received(
-            state.health.as_ref().map(|h| h.observed_ns),
-            state.health.as_ref().map(|h| h.valid_until_ns),
-        )?;
-        let model = if let Some(reason) = state
-            .model_fault
-            .as_ref()
-            .or(state.model_unavailable.as_ref())
-        {
-            FeedHealth::invalid(reason.clone())
-        } else {
-            received(
-                state.continuous_time.map(|t| (t * 1e9).round() as u64),
-                state.continuous.as_ref().map(|a| a.expires_ns),
-            )?
-        };
+        let account = mm_core::health::account(state, ttl, now_ns)?;
+        let model = mm_core::health::model(state, ttl, now_ns)?;
         let health = SystemHealth {
             book,
-            trade: received(state.last_public_trade.as_ref().map(|t| t.receive_ns), None)?,
+            trade,
             reference,
             private,
             account,
@@ -239,18 +194,16 @@ impl Session {
         }
         // Bootstrap lacks a book/reference/mark by construction. This is not a
         // likelihood event and must not initialize a fictional posterior.
-        if let Some(h) = &engine.state().system_health {
-            if !h.book.is_healthy(now_ns)
-                || engine.state().reference_price.is_none()
-                || engine.state().official_mark.is_none()
-            {
-                return Ok(());
-            }
-        } else if engine.state().book.invalid.is_some()
-            || engine.state().reference_price.is_none()
-            || engine.state().official_mark.is_none()
-        {
-            return Ok(());
+        let inputs = engine.state().reference_price.is_some()
+            && engine.state().official_mark.is_some()
+            && match &engine.state().system_health {
+                Some(h) => h.book.is_healthy(now_ns),
+                None => engine.state().book.invalid.is_none(),
+            };
+        if !inputs {
+            // Without them the model cannot be confirmed usable: a resting
+            // quote is withdrawn whatever the model's own state.
+            return Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns);
         }
         let result = (|| -> Result<()> {
             // Admit the committed canonical state against the released support
@@ -355,9 +308,23 @@ impl Session {
         if let Some(policy) = &config.recovery
             && !Self::warm(engine, config, now_ns)
         {
-            Self::cancel_resting(engine, policy, now_ns)?;
+            Self::cancel_resting(engine, policy.cancel_ttl_ns, now_ns)?;
         }
         Ok(())
+    }
+    /// Lifetime of a withdrawal cancel: the released one, else the health TTL
+    /// (a legacy release has no recovery contract to state it).
+    fn cancel_ttl_ns(engine: &Engine, config: &ModelIngress) -> Result<u64> {
+        match &config.recovery {
+            Some(policy) => Ok(policy.cancel_ttl_ns),
+            None => engine
+                .state()
+                .config
+                .safety_policy
+                .health_ttl_ms
+                .checked_mul(1_000_000)
+                .ok_or_else(|| "health ttl overflow".into()),
+        }
     }
     /// The posterior exists and has filtered for the released warm-up time.
     fn warm(engine: &Engine, config: &ModelIngress, now_ns: u64) -> bool {
@@ -370,10 +337,14 @@ impl Session {
             .and_then(|t| t.checked_add(policy.warmup_ns))
             .is_some_and(|t| now_ns >= t)
     }
-    /// While the model cannot decide, resting quotes are withdrawn through the
-    /// cancel lane. Only when the scheduler would otherwise ask the model, so
-    /// reconciliation, deadman renewal and in-flight commands keep priority.
-    fn cancel_resting(engine: &mut Engine, policy: &ModelRecovery, now_ns: u64) -> Result<()> {
+    /// While the model cannot decide, or cannot be confirmed usable, resting
+    /// quotes are withdrawn through the cancel lane: cancels only, never a
+    /// reduce, and never while any command is unresolved, so one withdrawal is
+    /// outstanding at a time. Not when the scheduler has an emergency (it
+    /// cancels itself), unsent commands to expire or an UNKNOWN to reconcile.
+    /// A stale book, stale account health, an unarmed deadman or a pending
+    /// model review does not hold a cancel back.
+    fn cancel_resting(engine: &mut Engine, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
         use mm_core::engine::CommandStatus;
         let state = engine.state();
         if state.commands.values().any(|c| {
@@ -395,7 +366,11 @@ impl Session {
             .ok_or("command id overflow")?;
         if !matches!(
             engine.next_work(now_ns, id),
-            Ok(Work::DecideContinuous { .. })
+            Ok(Work::DecideContinuous { .. }
+                | Work::WaitUntil { .. }
+                | Work::RefreshPublicBook
+                | Work::RefreshHealth
+                | Work::RenewDeadman)
         ) {
             return Ok(());
         }
@@ -409,7 +384,7 @@ impl Session {
             return Ok(());
         }
         let expires_ns = now_ns
-            .checked_add(policy.cancel_ttl_ns)
+            .checked_add(cancel_ttl_ns)
             .ok_or("cancel deadline overflow")?;
         // A refused cancel leaves core state unchanged and is retried next turn.
         let _ = engine.apply(Event::Prepare {
@@ -421,6 +396,15 @@ impl Session {
     }
     /// All registered adapters, including synthetic sources, use this boundary.
     pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
+        self.apply_frame(engine, frame, apply_ns, false)
+    }
+    fn apply_frame(
+        &mut self,
+        engine: &mut Engine,
+        frame: Frame,
+        apply_ns: u64,
+        public_transport: bool,
+    ) -> Result<u64> {
         let repeated = engine
             .state()
             .source_sequences
@@ -430,6 +414,7 @@ impl Session {
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
+            public_transport,
         })?;
         if !repeated {
             self.refresh_health(engine, apply_ns)?;
@@ -467,7 +452,9 @@ impl Session {
             // core even when statistical observations are not supported. Do not
             // attach a placeholder ContinuousObservation without Delivered.
             // Commit adapter cursors only after the core accepts the frame.
-            self.canonical(engine, frame, apply_ns).map(Some)
+            let kernel_health = self.kernel_health;
+            self.apply_frame(engine, frame, apply_ns, kernel_health)
+                .map(Some)
         })();
         match committed {
             // A frame without facts leaves the book unchanged but may still
@@ -600,12 +587,18 @@ impl Session {
                 reason: "private_connection_lost".into(),
             })?;
         } else {
-            self.last_public_transport_ns = 0;
-            self.market.disconnect();
-            engine.apply(Event::BookInvalid {
-                reason: "public_connection_lost".into(),
-            })?;
+            self.disconnect_public(engine, "public_connection_lost")?;
         }
+        Ok(())
+    }
+    /// The public connection's evidence ends here: the book is invalid until
+    /// a fresh snapshot, for `reason`.
+    pub fn disconnect_public(&mut self, engine: &mut Engine, reason: &str) -> Result<()> {
+        self.last_public_transport_ns = 0;
+        self.market.disconnect();
+        engine.apply(Event::BookInvalid {
+            reason: reason.into(),
+        })?;
         Ok(())
     }
     pub fn transport_deadlines(&self, ttl_ns: u64) -> Option<(u64, u64)> {
@@ -655,6 +648,7 @@ impl Session {
                 continuous: None,
             }),
             applied_ns: apply_ns,
+            public_transport: false,
         })?;
         if private {
             self.last_private_transport_ns = now_ns;
@@ -852,4 +846,125 @@ pub enum Step {
     Progress,
     Sent(Outcome),
     NeedsEvidence(Work),
+}
+
+#[cfg(test)]
+mod health_replay_tests {
+    //! Derived feed health is not logged once per public frame. The kernel
+    //! refreshes it from each public frame (`public_transport`); the session
+    //! still logs `HealthSystem` whenever its own derivation differs. Live
+    //! and replayed states must equal those of the per-frame log.
+    use super::*;
+    use crate::daemon::ConfigFile;
+
+    const SNAPSHOT: &str = include_str!("../tests/fixtures/kraken/book_snapshot.json");
+    const TRADE: &str = include_str!("../tests/fixtures/kraken/trade.json");
+    const TICKER: &str = include_str!("../tests/fixtures/kraken/ticker.json");
+    const MS: u64 = 1_000_000;
+
+    fn delta(i: u64) -> String {
+        serde_json::json!({"feed":"book","product_id":"PF_XBTUSD","side":"buy",
+            "seq":326_072_249u64 + i,"price":34892.5,"qty":i,"timestamp":1612269825817u64})
+        .to_string()
+    }
+
+    enum Step {
+        Public(String, u64),
+        Heartbeat(u64),
+        Tick(u64),
+    }
+
+    fn script() -> Vec<Step> {
+        let mut steps = vec![Step::Tick(1), Step::Public(SNAPSHOT.into(), 2 * MS)];
+        let mut t = 3 * MS;
+        for i in 1..=40 {
+            steps.push(Step::Public(delta(i), t));
+            if i == 10 {
+                steps.push(Step::Public(TRADE.into(), t + 1));
+            }
+            if i == 20 {
+                steps.push(Step::Public(TICKER.into(), t + 1));
+                steps.push(Step::Heartbeat(t + 2));
+            }
+            if i.is_multiple_of(15) {
+                // Quiet market: every feed goes stale, then recovers.
+                t += 1_500 * MS;
+                steps.push(Step::Tick(t));
+            }
+            t += MS;
+        }
+        steps.push(Step::Tick(t + 5_000 * MS));
+        steps
+    }
+
+    fn comparable(state: &mm_core::engine::State) -> serde_json::Value {
+        let mut v = serde_json::to_value(state).unwrap();
+        v.as_object_mut().unwrap().remove("sequence");
+        v
+    }
+
+    fn health_records(path: &std::path::Path) -> usize {
+        mm_core::journal::Journal::read(path, 1 << 22)
+            .unwrap()
+            .iter()
+            .filter(|r| r.payload.get("HealthSystem").is_some())
+            .count()
+    }
+
+    #[test]
+    fn health_logged_on_change_replays_to_the_per_frame_state() {
+        let config: ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let run = |name: &str, kernel_health: bool| {
+            let path = dir.path().join(name);
+            let mut engine =
+                Engine::create(&path, config.core.clone(), config.maximum_record_bytes).unwrap();
+            config.binding.bind_engine(&mut engine).unwrap();
+            let mut session =
+                Session::new(config.binding.clone(), &engine, SupportDomain::default()).unwrap();
+            session.kernel_health = kernel_health;
+            let mut states = Vec::new();
+            for step in script() {
+                match step {
+                    Step::Public(raw, t) => {
+                        session
+                            .public_at(&mut engine, raw.as_bytes(), t, t + 100)
+                            .unwrap();
+                    }
+                    Step::Heartbeat(t) => {
+                        session
+                            .transport_at(&mut engine, false, t, t + 100)
+                            .unwrap();
+                    }
+                    Step::Tick(t) => session.tick_model(&mut engine, t).unwrap(),
+                }
+                states.push(comparable(engine.state()));
+            }
+            (path, engine, states)
+        };
+        let (per_frame_path, per_frame, per_frame_states) = run("per-frame.wal", false);
+        let (path, engine, states) = run("on-change.wal", true);
+        for (i, (a, b)) in states.iter().zip(&per_frame_states).enumerate() {
+            assert_eq!(a, b, "live state differs after step {i}");
+        }
+        let logged = health_records(&path);
+        let per_frame_logged = health_records(&per_frame_path);
+        assert!(
+            logged * 4 < per_frame_logged,
+            "health logged {logged} times, per frame {per_frame_logged}"
+        );
+        drop((engine, per_frame));
+        let replayed = Engine::resume(&path, config.maximum_record_bytes).unwrap();
+        let replayed_per_frame =
+            Engine::resume(&per_frame_path, config.maximum_record_bytes).unwrap();
+        assert_eq!(
+            comparable(replayed.state()),
+            comparable(replayed_per_frame.state())
+        );
+        assert_eq!(
+            replayed.state().system_health,
+            serde_json::from_value(states.last().unwrap()["system_health"].clone()).unwrap()
+        );
+    }
 }

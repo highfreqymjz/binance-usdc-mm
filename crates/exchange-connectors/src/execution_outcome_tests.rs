@@ -130,6 +130,7 @@ fn config(b: &Binding) -> Config {
             countdown_ms: 10000,
             delivery_budget_ms: 100,
         },
+        fee_gate: Default::default(),
     }
 }
 
@@ -710,4 +711,172 @@ fn amend_outcomes_follow_the_documented_edit_status() {
         );
         assert!(needs_recovery(&engine), "{venue:?}");
     }
+}
+
+/// The pre-send durability point. `Engine::take_command` (the `Attempt` the
+/// order worker waits for) returns only after the attempt and every record
+/// before it, group-committed observations included, are fsynced, and only
+/// after the barrier that makes the raw evidence WAL durable has run.
+#[test]
+fn take_command_makes_every_deferred_record_durable_before_the_send() {
+    use mm_core::journal::{GroupCommit, Journal};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let b = binding(Venue::Kraken);
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = reconciled(&b, dir.path());
+    post(&mut state);
+    let path = dir.path().join("wal");
+    let mut engine = Engine::from_state(&path, state, 1 << 20).unwrap();
+    engine
+        .set_group_commit(Some(GroupCommit {
+            maximum_records: usize::MAX,
+            maximum_bytes: usize::MAX,
+            maximum_age: std::time::Duration::from_secs(3600),
+        }))
+        .unwrap();
+    let barriers = Arc::new(AtomicUsize::new(0));
+    let seen = barriers.clone();
+    let watched = path.clone();
+    engine.set_journal_barrier(Box::new(move || {
+        // Runs before the core batch is written: nothing deferred yet on disk.
+        assert_eq!(Journal::read(&watched, 1 << 20).unwrap().len(), 1);
+        seen.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }));
+    let feed = mm_core::health::FeedHealth {
+        last_receive_ns: Some(0),
+        valid_until_ns: Some(1_000_000_000),
+        ..mm_core::health::FeedHealth::healthy()
+    };
+    let health = mm_core::health::SystemHealth {
+        book: feed.clone(),
+        trade: feed.clone(),
+        reference: feed.clone(),
+        private: feed.clone(),
+        account: feed.clone(),
+        model: feed,
+    };
+    for _ in 0..5 {
+        let event = Event::HealthSystem {
+            health: health.clone(),
+            receive_ns: 0,
+        };
+        assert!(engine.deferrable(&event));
+        engine.apply(event).unwrap();
+    }
+    assert_eq!(engine.pending_records(), 5);
+    assert_eq!(Journal::read(&path, 1 << 20).unwrap().len(), 1);
+    engine.take_command(POST, 1, TIME).unwrap();
+    // Everything the send depends on is on disk before the worker can start.
+    let rows = Journal::read(&path, 1 << 20).unwrap();
+    assert_eq!(rows.len(), 7);
+    assert!(rows[6].payload.get("Attempt").is_some());
+    assert_eq!(barriers.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.pending_records(), 0);
+}
+
+/// Only observations no external effect can follow without a later durable
+/// record are deferred; every send, halt and plan is durable at once.
+#[test]
+fn only_observation_records_are_deferred() {
+    let (_dir, engine, b) = attempted(Venue::Kraken, post);
+    let mut engine = engine;
+    engine.set_group_commit(Some(Default::default())).unwrap();
+    let public = mm_core::input::Frame {
+        run_id: "test".into(),
+        identity: b.contract.identity.clone(),
+        source: "public_book".into(),
+        sequence: 1,
+        receive_ns: 0,
+        wall_time_ns: 0,
+        exchange_time_ns: None,
+        evidence_hash: "e".repeat(64),
+        facts: vec![],
+        delivered: None,
+        continuous: None,
+    };
+    let mut private = public.clone();
+    private.source = "private/fills".into();
+    assert!(engine.deferrable(&Event::EvidenceApplied {
+        frame: Box::new(public.clone()),
+        applied_ns: 0,
+        public_transport: true,
+    }));
+    assert!(!engine.deferrable(&Event::EvidenceApplied {
+        frame: Box::new(private),
+        applied_ns: 0,
+        public_transport: false,
+    }));
+    for durable in [
+        Event::Attempt {
+            command_id: POST,
+            now_ns: 1,
+            accounting_time: TIME,
+        },
+        Event::Trip { reason: "x".into() },
+        Event::BookInvalid { reason: "x".into() },
+        Event::Timeout { command_id: POST },
+        Event::ModelUnavailable {
+            reason: "x".into(),
+            now_ns: 0,
+        },
+    ] {
+        assert!(!engine.deferrable(&durable), "{durable:?}");
+    }
+    engine.set_group_commit(None).unwrap();
+    assert!(!engine.deferrable(&Event::EvidenceApplied {
+        frame: Box::new(public),
+        applied_ns: 0,
+        public_transport: true,
+    }));
+}
+
+// Integration finding: Kraken `wouldNotReducePosition` was a plain refusal,
+// released at once, and the safe exit planned the same reduce next round.
+// The venue says its inventory is not ours: the position is unconfirmed and
+// must be reconciled before another reduce.
+#[test]
+fn reduce_refused_as_not_reducing_unconfirms_the_position() {
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, reduce);
+    engine
+        .apply(mm_core::engine::Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    let body = kraken_send(
+        "wouldNotReducePosition",
+        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+            "reason":"WOULD_NOT_REDUCE_POSITION","order":kraken_order(&b, "sell", true)}),
+    );
+    let outcome = poll(&mut engine, &b, http(200, body), true);
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Rejected);
+    assert_eq!(engine.state().reduce_refusals, 1);
+    assert!(!engine.state().position_confirmed);
+    assert!(needs_recovery(&engine));
+
+    // Binance: -2022 ReduceOnly rejected says the same.
+    let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
+    let outcome = poll(
+        &mut engine,
+        &b,
+        http(
+            400,
+            json!({"code":-2022,"msg":"ReduceOnly Order is rejected."}),
+        ),
+        true,
+    );
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Rejected);
+    assert_eq!(engine.state().reduce_refusals, 1);
+
+    // An IOC that found nothing at the touch is not about the position.
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, reduce);
+    let body = kraken_send(
+        "iocWouldNotExecute",
+        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+            "reason":"IOC_WOULD_NOT_EXECUTE","order":kraken_order(&b, "sell", true)}),
+    );
+    poll(&mut engine, &b, http(200, body), true);
+    assert_eq!(engine.state().reduce_refusals, 0);
 }

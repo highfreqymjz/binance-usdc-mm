@@ -161,7 +161,7 @@
     },
     "safety_policy": {
       "provenance": "synthetic-observation-only",
-      "health_ttl_ms": 1000,
+      "health_ttl_ms": 20000,
       "countdown_ms": 10000,
       "delivery_budget_ms": 100
     }
@@ -173,5 +173,17 @@
   "maximum_record_bytes": 4194304,
   "timeout_ms": 10000,
   "reconnects": 100,
-  "private": false
+  "private": false,
+  "ping_interval_ms": 15000,
+  "silence_timeout_ms": 45000,
+  "wal_group_commit": {
+    "enabled": true,
+    "maximum_records": 1024,
+    "maximum_age_ms": 5
+  },
+  "public_overload": {
+    "maximum": 3,
+    "window_ms": 300000,
+    "maximum_backlog_ms": 5000
+  }
 }

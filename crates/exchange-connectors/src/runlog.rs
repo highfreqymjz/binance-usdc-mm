@@ -189,6 +189,16 @@ pub enum Reason {
     WsComplianceRefused,
     WsThrottled,
     EgressRefused,
+    // Added with the ingress overload policy and the reduce-refusal backoff.
+    ReconnectIngressOverload,
+    PrivateIngressOverload,
+    HaltPublicIngressOverload,
+    HaltReduceRefusedRepeatedly,
+    // Added with the core WAL reserve stop of public observation.
+    PublicStoppedWalReserve,
+    // Added with ingress queue and WAL commit observability.
+    LatencyWalCommit,
+    IngressBatch,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -249,6 +259,8 @@ impl Reason {
             "compliance_halt" => Self::HaltComplianceHalt,
             "risk_budget_exceeded" => Self::HaltRiskBudgetExceeded,
             h if h == mm_core::engine::WAL_BUDGET_HALT => Self::HaltWalBudget,
+            h if h == crate::daemon::PUBLIC_OVERLOAD_HALT => Self::HaltPublicIngressOverload,
+            h if h == mm_core::engine::REDUCE_REFUSED_HALT => Self::HaltReduceRefusedRepeatedly,
             _ => Self::HaltOther,
         }
     }
@@ -356,6 +368,25 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::WsComplianceRefused, "ws_compliance_refused"),
     (Reason::WsThrottled, "ws_throttled"),
     (Reason::EgressRefused, "egress_refused"),
+    (
+        Reason::ReconnectIngressOverload,
+        "reconnect_ingress_overload",
+    ),
+    (Reason::PrivateIngressOverload, "private_ingress_overload"),
+    (
+        Reason::HaltPublicIngressOverload,
+        "halt_public_ingress_overload",
+    ),
+    (
+        Reason::HaltReduceRefusedRepeatedly,
+        "halt_reduce_refused_repeatedly",
+    ),
+    (
+        Reason::PublicStoppedWalReserve,
+        "public_stopped_wal_reserve",
+    ),
+    (Reason::LatencyWalCommit, "latency_wal_commit"),
+    (Reason::IngressBatch, "ingress_batch"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;
@@ -1140,20 +1171,33 @@ pub enum Stage {
     EvidenceAppend,
     SessionApply,
     DriverTick,
+    /// The end-of-turn group commit of both WALs (fsync included).
+    WalCommit,
 }
-const STAGES: [(Stage, Reason); 4] = [
+const STAGES: [(Stage, Reason); 5] = [
     (Stage::IngressLag, Reason::LatencyIngressLag),
     (Stage::EvidenceAppend, Reason::LatencyEvidenceAppend),
     (Stage::SessionApply, Reason::LatencySessionApply),
     (Stage::DriverTick, Reason::LatencyDriverTick),
+    (Stage::WalCommit, Reason::LatencyWalCommit),
 ];
+
+/// Ingress records drained per loop turn. The largest batch of a window is a
+/// lower bound of the queue depth reached in it (bounded by its capacity).
+#[derive(Default)]
+struct Batches {
+    batches: u64,
+    records: u64,
+    max: u64,
+}
 
 /// Caller-side stage timing. Allocation-free on record; one record per
 /// non-empty stage per window.
 pub struct Latency {
     window: Duration,
     started: Instant,
-    stages: [Histogram; 4],
+    stages: [Histogram; 5],
+    batches: Batches,
 }
 impl Latency {
     pub fn new(window_ms: u64) -> Self {
@@ -1161,7 +1205,20 @@ impl Latency {
             window: Duration::from_millis(window_ms.max(1)),
             started: Instant::now(),
             stages: Default::default(),
+            batches: Batches::default(),
         }
+    }
+    /// Records one loop turn that drained `records` ingress records; idle
+    /// turns (none drained) are not counted.
+    pub fn record_batch(&mut self, records: usize) {
+        if records == 0 {
+            return;
+        }
+        let records = records as u64;
+        let b = &mut self.batches;
+        b.batches = b.batches.saturating_add(1);
+        b.records = b.records.saturating_add(records);
+        b.max = b.max.max(records);
     }
     pub fn record(&mut self, stage: Stage, ns: u64) {
         let i = STAGES.iter().position(|(s, _)| *s == stage).unwrap_or(0);
@@ -1192,6 +1249,15 @@ impl Latency {
                     .value("p99_ns", h.quantile(990))
                     .value("p999_ns", h.quantile(999))
                     .value("sum_ns", i128::try_from(h.sum).unwrap_or(i128::MAX)),
+            );
+        }
+        let b = std::mem::take(&mut self.batches);
+        if b.batches > 0 {
+            log.emit(
+                Event::new(Category::Latency, Reason::IngressBatch)
+                    .value("batches", b.batches)
+                    .value("records", b.records)
+                    .value("max", b.max),
             );
         }
         self.started = Instant::now();

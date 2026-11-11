@@ -123,6 +123,21 @@ const BINANCE_NOT_AMENDED: &[i64] = &[
 /// only. Every other 5xx is unknown.
 const BINANCE_THROTTLED: i64 = -1008;
 
+/// Refusals of a reduce-only order that say it would not reduce the venue's
+/// position: the venue's inventory is not the ledger's. Kraken
+/// `wouldNotReducePosition`; Binance -2022 ReduceOnly rejected, -2024 position
+/// not sufficient, -4118 reduce-only margin check failed.
+const NOT_REDUCING: &[&str] = &[
+    "kraken:sendStatus:wouldNotReducePosition",
+    "binance:-2022",
+    "binance:-2024",
+    "binance:-4118",
+];
+/// Whether a `Verdict::NotExecuted` rule disputes the position.
+pub fn disputes_position(rule: &str) -> bool {
+    NOT_REDUCING.contains(&rule)
+}
+
 pub fn classify(binding: &Binding, operation: Operation, response: &Response) -> Verdict {
     if !response.complete {
         return Verdict::Unknown("incomplete response".into());

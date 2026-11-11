@@ -9,6 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use trading_types::Result;
 const MAGIC: &[u8; 8] = b"BMMWAL01";
@@ -146,18 +147,82 @@ enum Step {
     End,
     Torn,
 }
-/// Sequential validator over a length snapshot taken at open.
+/// Continuation segments: magic, first sequence, previous hash.
+const SEGMENT_MAGIC: &[u8; 8] = b"BMMWALS1";
+const SEGMENT_HEADER: u64 = 48;
+/// Segment `index` of the journal at `path`. Segment 0 is `path` itself.
+pub fn segment_path(path: &Path, index: u64) -> PathBuf {
+    if index == 0 {
+        return path.to_path_buf();
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".seg{index:06}"));
+    path.with_file_name(name)
+}
+/// Retained segments in chain order: segment 0 always, then a contiguous run
+/// of continuation segments. Archived segments leave a gap after segment 0.
+fn segments(path: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let name = path
+        .file_name()
+        .ok_or("journal path has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    let prefix = format!("{name}.seg");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory(path)).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some(digits) = file.strip_prefix(&prefix)
+            && digits.len() >= 6
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            let index: u64 = digits.parse().map_err(err)?;
+            if index > 0 {
+                found.push(index);
+            }
+        }
+    }
+    found.sort_unstable();
+    if found.windows(2).any(|w| w[1] != w[0] + 1) {
+        return Err("journal segment missing inside the retained chain".into());
+    }
+    let mut all = vec![(0, path.to_path_buf())];
+    all.extend(found.into_iter().map(|i| (i, segment_path(path, i))));
+    Ok(all)
+}
+/// Sequential validator over the retained segments, each with a length
+/// snapshot taken when it is opened.
 struct Scan {
+    segments: Vec<(u64, PathBuf)>,
+    /// Position in `segments` of the open file.
+    current: usize,
+    writable: bool,
     file: File,
     max_record: usize,
-    /// End of the last validated frame.
+    /// End of the last validated frame in the open segment.
     offset: u64,
     end: u64,
+    /// Validated sizes of the segments before the open one.
+    sealed: Vec<(u64, PathBuf, u64)>,
     next: u64,
     hash: [u8; 32],
+    /// Segment 0 handle holding the writer lock.
+    anchor: Option<File>,
 }
 impl Scan {
-    fn open(mut file: File, max_record: usize) -> Result<Self> {
+    fn open(path: &Path, max_record: usize, writable: bool) -> Result<Self> {
+        let segments = segments(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(writable);
+        let mut file = options.open(path).map_err(err)?;
+        let anchor = if writable {
+            // The writer fence is always taken on segment 0, which is never
+            // archived, before anything is read.
+            file.try_lock().map_err(err)?;
+            Some(file.try_clone().map_err(err)?)
+        } else {
+            None
+        };
         let end = file.metadata().map_err(err)?.len();
         let mut magic = [0; 8];
         file.read_exact(&mut magic).map_err(err)?;
@@ -165,15 +230,73 @@ impl Scan {
             return Err("journal schema mismatch".into());
         }
         Ok(Self {
+            segments,
+            current: 0,
+            writable,
             file,
             max_record,
             offset: 8,
             end,
+            sealed: Vec::new(),
             next: 1,
             hash: [0; 32],
+            anchor,
         })
     }
+    fn path(&self) -> &Path {
+        &self.segments[self.current].1
+    }
+    fn last(&self) -> bool {
+        self.current + 1 == self.segments.len()
+    }
+    /// Seal the open segment and open the next one, checking its header
+    /// against the chain. After a gap (archived segments) the header starts
+    /// the retained chain.
+    fn advance(&mut self) -> Result<()> {
+        let (index, path) = self.segments[self.current].clone();
+        let (next_index, next_path) = self.segments[self.current + 1].clone();
+        let mut options = OpenOptions::new();
+        options.read(true).write(self.writable);
+        let mut file = options.open(&next_path).map_err(err)?;
+        let end = file.metadata().map_err(err)?.len();
+        if end < SEGMENT_HEADER {
+            return Err("journal segment header missing".into());
+        }
+        let mut header = [0; SEGMENT_HEADER as usize];
+        file.read_exact(&mut header).map_err(err)?;
+        if &header[..8] != SEGMENT_MAGIC {
+            return Err("journal segment schema mismatch".into());
+        }
+        let start = u64::from_le_bytes(header[8..16].try_into().map_err(err)?);
+        let previous: [u8; 32] = header[16..48].try_into().map_err(err)?;
+        if next_index == index + 1 {
+            if start != self.next || previous != self.hash {
+                return Err("journal chain failure across segments".into());
+            }
+        } else if start <= self.next {
+            return Err("journal chain failure across archived segments".into());
+        }
+        self.sealed.push((index, path, self.end));
+        self.current += 1;
+        self.file = file;
+        self.offset = SEGMENT_HEADER;
+        self.end = end;
+        self.next = start;
+        self.hash = previous;
+        Ok(())
+    }
     fn step(&mut self) -> Result<Step> {
+        loop {
+            match self.step_segment()? {
+                Step::End if !self.last() => self.advance()?,
+                Step::Torn if !self.last() => {
+                    return Err("journal incomplete frame inside a sealed segment".into());
+                }
+                step => return Ok(step),
+            }
+        }
+    }
+    fn step_segment(&mut self) -> Result<Step> {
         let remaining = self.end - self.offset;
         if remaining == 0 {
             return Ok(Step::End);
@@ -213,9 +336,10 @@ impl Scan {
     }
     fn strict_refusal(&self) -> String {
         format!(
-            "journal torn tail: {} incomplete bytes at offset {}; strict tail policy refuses to resume",
+            "journal torn tail: {} incomplete bytes at offset {} of {}; strict tail policy refuses to resume",
             self.end - self.offset,
-            self.offset
+            self.offset,
+            self.path().display()
         )
     }
     /// The bytes after the last valid frame. Bounded by one maximum frame.
@@ -232,10 +356,11 @@ impl Scan {
         Ok((tail, bytes))
     }
     /// Copy the torn bytes to `quarantine/` and make that durable before the
-    /// journal is shortened. Safe to repeat after a crash at any step.
-    fn repair(&mut self, path: &Path) -> Result<TornTail> {
+    /// last segment is shortened. Safe to repeat after a crash at any step.
+    fn repair(&mut self) -> Result<TornTail> {
+        let path = self.path().to_path_buf();
         let (mut tail, bytes) = self.torn_tail()?;
-        let parent = directory(path);
+        let parent = directory(&path);
         let quarantine = parent.join("quarantine");
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -338,19 +463,113 @@ impl Iterator for RecordReader {
         }
     }
 }
+/// Group-commit bounds for deferred appends (see `Journal::append_deferred`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCommit {
+    /// Commit once this many records are pending.
+    pub maximum_records: usize,
+    /// Commit once this many frame bytes are pending (bounds memory).
+    pub maximum_bytes: usize,
+    /// Commit once the oldest pending record is this old.
+    pub maximum_age: Duration,
+}
+impl Default for GroupCommit {
+    fn default() -> Self {
+        Self {
+            maximum_records: 1024,
+            maximum_bytes: 4 << 20,
+            maximum_age: Duration::from_millis(5),
+        }
+    }
+}
+/// Runs before every fsync of the journal it is installed on; see
+/// `Journal::set_barrier`.
+pub type Barrier = Box<dyn FnMut() -> Result<()> + Send>;
 pub struct Journal {
     file: Box<dyn DurableWrite>,
+    /// Logical chain head, including pending (not yet durable) records.
     next: u64,
     hash: [u8; 32],
     max_record: usize,
     poisoned: bool,
+    /// Logical size, including pending frames; every budget check uses it.
     bytes_written: u64,
     maximum_bytes: Option<u64>,
     /// Distances below `maximum_bytes`; `reserved_bytes <= soft_bytes`.
     soft_bytes: u64,
     reserved_bytes: u64,
+    /// Complete frames accepted by `append_deferred` and not yet written.
+    pending: Vec<u8>,
+    pending_records: usize,
+    pending_since: Option<Instant>,
+    group: GroupCommit,
+    barrier: Option<Barrier>,
+    /// Chain head, total size and active segment size at the last fsync.
+    durable: (u64, [u8; 32], u64, u64),
+    /// Segment 0; empty for test sinks, which never rotate.
+    path: PathBuf,
+    /// Segment 0 handle holding the writer lock while later segments are active.
+    _anchor: Option<File>,
+    segment_bytes: Option<u64>,
+    active: u64,
+    /// Logical size of the active segment, including pending frames.
+    active_bytes: u64,
+    /// Retained segments before the active one: (index, path, bytes).
+    sealed: Vec<(u64, PathBuf, u64)>,
 }
 impl Journal {
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn writer(
+        file: Box<dyn DurableWrite>,
+        next: u64,
+        hash: [u8; 32],
+        bytes: u64,
+        max_record: usize,
+    ) -> Self {
+        Self::segmented_writer(
+            file,
+            (next, hash),
+            max_record,
+            PathBuf::new(),
+            None,
+            (0, bytes),
+            Vec::new(),
+        )
+    }
+    fn segmented_writer(
+        file: Box<dyn DurableWrite>,
+        (next, hash): (u64, [u8; 32]),
+        max_record: usize,
+        path: PathBuf,
+        anchor: Option<File>,
+        (active, active_bytes): (u64, u64),
+        sealed: Vec<(u64, PathBuf, u64)>,
+    ) -> Self {
+        let bytes = sealed.iter().map(|s| s.2).sum::<u64>() + active_bytes;
+        Self {
+            file,
+            next,
+            hash,
+            max_record,
+            poisoned: false,
+            bytes_written: bytes,
+            maximum_bytes: None,
+            soft_bytes: 0,
+            reserved_bytes: 0,
+            pending: Vec::new(),
+            pending_records: 0,
+            pending_since: None,
+            group: GroupCommit::default(),
+            barrier: None,
+            durable: (next, hash, bytes, active_bytes),
+            path,
+            _anchor: anchor,
+            segment_bytes: None,
+            active,
+            active_bytes,
+            sealed,
+        }
+    }
     pub fn create(path: &Path, max_record: usize) -> Result<Self> {
         check_capacity(max_record)?;
         let mut options = OpenOptions::new();
@@ -360,22 +579,143 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        if segments(path)?.len() > 1 {
+            return Err("journal segments already exist".into());
+        }
         let mut file = options.open(path).map_err(err)?;
         file.try_lock().map_err(err)?;
         file.write_all(MAGIC).map_err(err)?;
         file.sync_all().map_err(err)?;
         sync_directory(directory(path))?;
-        Ok(Self {
-            file: Box::new(file),
-            next: 1,
-            hash: [0; 32],
+        let anchor = file.try_clone().map_err(err)?;
+        Ok(Self::segmented_writer(
+            Box::new(file),
+            (1, [0; 32]),
             max_record,
-            poisoned: false,
-            bytes_written: 8,
-            maximum_bytes: None,
-            soft_bytes: 0,
-            reserved_bytes: 0,
-        })
+            path.to_path_buf(),
+            Some(anchor),
+            (0, 8),
+            Vec::new(),
+        ))
+    }
+    /// Rotate to a new segment file before a record would grow the active one
+    /// past `limit`. None (default) keeps one file. Each segment starts with a
+    /// header naming its first sequence and previous hash, so the chain is
+    /// verified across segments and from the first retained one.
+    pub fn set_segment_bytes(&mut self, limit: Option<u64>) -> Result<()> {
+        if let Some(limit) = limit {
+            if self.path.as_os_str().is_empty() {
+                return Err("journal without a path cannot rotate".into());
+            }
+            // A record larger than the limit gets a segment of its own.
+            if limit <= SEGMENT_HEADER + FRAMING {
+                return Err("journal segment size below one record".into());
+            }
+        }
+        self.segment_bytes = limit;
+        Ok(())
+    }
+    /// Sealed segments retained in the chain, segment 0 included.
+    pub fn sealed_segments(&self) -> usize {
+        self.sealed.len()
+    }
+    /// Retention: move sealed continuation segments, except the newest
+    /// `keep`, to `archive/` next to the journal. Segment 0 (the writer lock
+    /// and identity header) is never moved. Sealed segments were fsynced when
+    /// they were sealed. Archived bytes leave the byte budget; the archive is
+    /// the operator's to ship or delete. Resume and readers start the chain
+    /// again at the first retained continuation segment.
+    pub fn archive_sealed(&mut self, keep: usize) -> Result<Vec<PathBuf>> {
+        if self.poisoned {
+            return Err("journal writer poisoned".into());
+        }
+        let movable: Vec<_> = self
+            .sealed
+            .iter()
+            .filter(|s| s.0 > 0)
+            .map(|s| s.0)
+            .collect();
+        let count = movable.len().saturating_sub(keep);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let parent = directory(&self.path).to_path_buf();
+        let archive = parent.join("archive");
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&archive) {
+            Ok(()) => sync_directory(&parent)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(err(error)),
+        }
+        let mut moved = Vec::new();
+        // Oldest first, so a crash leaves a contiguous retained run.
+        for index in movable.into_iter().take(count) {
+            let position = self
+                .sealed
+                .iter()
+                .position(|s| s.0 == index)
+                .ok_or("sealed segment missing")?;
+            let (_, path, bytes) = self.sealed[position].clone();
+            let target = archive.join(path.file_name().ok_or("segment without a name")?);
+            if target.exists() {
+                return Err("archived journal segment already exists".into());
+            }
+            std::fs::rename(&path, &target).map_err(err)?;
+            sync_directory(&archive)?;
+            sync_directory(&parent)?;
+            self.sealed.remove(position);
+            self.bytes_written -= bytes;
+            self.durable.2 -= bytes;
+            moved.push(target);
+        }
+        Ok(moved)
+    }
+    /// Seal the active segment (all pending frames durable in it) and open
+    /// the next one. Its header is made durable under a temporary name and
+    /// renamed, so a retained segment always has a complete header.
+    fn rotate(&mut self) -> Result<()> {
+        self.commit()?;
+        self.poisoned = true;
+        let index = self.active.checked_add(1).ok_or("segment index overflow")?;
+        let path = segment_path(&self.path, index);
+        let mut temporary = path.clone().into_os_string();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
+        let mut header = Vec::with_capacity(SEGMENT_HEADER as usize);
+        header.extend_from_slice(SEGMENT_MAGIC);
+        header.extend_from_slice(&self.next.to_le_bytes());
+        header.extend_from_slice(&self.hash);
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(err)?;
+        file.write_all(&header).map_err(err)?;
+        file.sync_all().map_err(err)?;
+        std::fs::rename(&temporary, &path).map_err(err)?;
+        sync_directory(directory(&path))?;
+        let previous = segment_path(&self.path, self.active);
+        self.sealed.push((self.active, previous, self.active_bytes));
+        self.file = Box::new(file);
+        self.active = index;
+        self.active_bytes = SEGMENT_HEADER;
+        self.bytes_written += SEGMENT_HEADER;
+        self.durable = (self.next, self.hash, self.bytes_written, self.active_bytes);
+        self.poisoned = false;
+        Ok(())
+    }
+    fn rotation_due(&self, frame: u64) -> bool {
+        let header = if self.active == 0 { 8 } else { SEGMENT_HEADER };
+        self.segment_bytes
+            .is_some_and(|limit| self.active_bytes > header && self.active_bytes + frame > limit)
     }
     /// Bound the complete file, including header and record framing. Existing
     /// history is never truncated to meet a new limit.
@@ -419,15 +759,115 @@ impl Journal {
                     .bytes_written
                     .saturating_add(self.max_record as u64)
                     .saturating_add(FRAMING)
+                    .saturating_add(if self.segment_bytes.is_some() {
+                        SEGMENT_HEADER
+                    } else {
+                        0
+                    })
                     > limit - self.soft_bytes
         })
     }
+    /// True once a maximum-size Routine record could be refused by the
+    /// safety reserve. The owner should stop feeding routine (public market)
+    /// records before they start failing. False without reserves.
+    pub fn routine_headroom_exhausted(&self) -> bool {
+        self.maximum_bytes.is_some_and(|limit| {
+            self.reserved_bytes > 0
+                && self
+                    .bytes_written
+                    .saturating_add(self.max_record as u64)
+                    .saturating_add(FRAMING)
+                    .saturating_add(if self.segment_bytes.is_some() {
+                        SEGMENT_HEADER
+                    } else {
+                        0
+                    })
+                    > limit - self.reserved_bytes
+        })
+    }
+    /// Durable append: returns only after this record and every record
+    /// appended before it (deferred ones included) are written and fsynced,
+    /// with the barrier run first.
     pub fn append<T: Serialize>(&mut self, event: &T) -> Result<u64> {
         self.append_class(event, Class::Routine)
     }
     /// Budget refusals are decided before any byte is written and do not
     /// poison the writer.
     pub fn append_class<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+        let sequence = self.stage(event, class)?;
+        self.commit()?;
+        Ok(sequence)
+    }
+    /// Group commit: the record joins the chain now and becomes durable with
+    /// the next durable append or `commit`, or here once a `GroupCommit`
+    /// bound is reached. It must not be the last record before an external
+    /// effect: whoever sends after it commits first.
+    pub fn append_deferred<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+        let sequence = self.stage(event, class)?;
+        if self.commit_due() {
+            self.commit()?;
+        }
+        Ok(sequence)
+    }
+    pub fn set_group_commit(&mut self, group: GroupCommit) -> Result<()> {
+        if group.maximum_records == 0 || group.maximum_bytes == 0 {
+            return Err("invalid group commit bounds".into());
+        }
+        self.group = group;
+        Ok(())
+    }
+    /// Run `barrier` before every fsync of this journal. A barrier failure
+    /// poisons the writer and nothing pending is written. Used to make the
+    /// raw evidence WAL durable before core records derived from it.
+    pub fn set_barrier(&mut self, barrier: Barrier) {
+        self.barrier = Some(barrier);
+    }
+    /// Records accepted but not yet durable.
+    pub fn pending_records(&self) -> usize {
+        self.pending_records
+    }
+    /// A `GroupCommit` bound is reached.
+    pub fn commit_due(&self) -> bool {
+        self.pending_records > 0
+            && (self.pending_records >= self.group.maximum_records
+                || self.pending.len() >= self.group.maximum_bytes
+                || self
+                    .pending_since
+                    .is_some_and(|t| t.elapsed() >= self.group.maximum_age))
+    }
+    /// Write every pending frame with one `write_all` and one fsync, after the
+    /// barrier. A failure poisons the writer and leaves the durable chain head.
+    pub fn commit(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err("journal writer poisoned".into());
+        }
+        if self.pending_records == 0 {
+            return Ok(());
+        }
+        self.poisoned = true;
+        let result = (|| -> Result<()> {
+            if let Some(barrier) = &mut self.barrier {
+                barrier()?;
+            }
+            self.file.write_all(&self.pending).map_err(err)?;
+            self.file.durable_sync().map_err(err)
+        })();
+        if let Err(error) = result {
+            (self.next, self.hash, self.bytes_written, self.active_bytes) = self.durable;
+            self.pending.clear();
+            self.pending_records = 0;
+            self.pending_since = None;
+            return Err(error);
+        }
+        self.pending.clear();
+        self.pending_records = 0;
+        self.pending_since = None;
+        self.durable = (self.next, self.hash, self.bytes_written, self.active_bytes);
+        self.poisoned = false;
+        Ok(())
+    }
+    /// Validate, budget and frame one record onto the pending batch.
+    fn stage<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
@@ -445,10 +885,12 @@ impl Journal {
             .next
             .checked_add(1)
             .ok_or("journal sequence overflow")?;
+        let frame = bytes.len() as u64 + FRAMING;
+        let rotate = self.rotation_due(frame);
         let resulting_bytes = self
             .bytes_written
-            .checked_add(bytes.len() as u64)
-            .and_then(|n| n.checked_add(FRAMING))
+            .checked_add(frame)
+            .and_then(|n| n.checked_add(if rotate { SEGMENT_HEADER } else { 0 }))
             .ok_or("journal byte count overflow")?;
         if let Some(limit) = self.maximum_bytes {
             if resulting_bytes > limit {
@@ -466,19 +908,23 @@ impl Journal {
                 _ => {}
             }
         }
+        if rotate {
+            self.rotate()?;
+        }
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
-        // One write per frame: a crash leaves at most a prefix of this frame.
-        let mut frame = Vec::with_capacity(bytes.len() + FRAMING as usize);
-        frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&bytes);
-        frame.extend_from_slice(&hash);
-        self.poisoned = true;
-        self.file.write_all(&frame).map_err(err)?;
-        self.file.durable_sync().map_err(err)?;
+        // Each frame is contiguous in the batch, so a crash during the one
+        // write leaves complete frames and at most a prefix of one more.
+        self.pending.reserve(bytes.len() + FRAMING as usize);
+        self.pending
+            .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        self.pending.extend_from_slice(&bytes);
+        self.pending.extend_from_slice(&hash);
+        self.pending_records += 1;
+        self.pending_since.get_or_insert_with(Instant::now);
         self.hash = hash;
         self.bytes_written = resulting_bytes;
+        self.active_bytes += frame;
         self.next = next;
-        self.poisoned = false;
         Ok(record.sequence)
     }
     /// Acquire the execution fence before reading, and keep it for the entire
@@ -516,13 +962,7 @@ impl Journal {
         mut visit: impl FnMut(&Record) -> Result<()>,
     ) -> Result<(Self, Option<TornTail>)> {
         check_capacity(max_record)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(err)?;
-        file.try_lock().map_err(err)?;
-        let mut scan = Scan::open(file, max_record)?;
+        let mut scan = Scan::open(path, max_record, true)?;
         let torn = loop {
             match scan.step()? {
                 Step::Record(record) => visit(&record)?,
@@ -533,20 +973,19 @@ impl Journal {
         let repaired = match (torn, policy) {
             (false, _) => None,
             (true, TailPolicy::Strict) => return Err(scan.strict_refusal()),
-            (true, TailPolicy::RepairTorn) => Some(scan.repair(path)?),
+            (true, TailPolicy::RepairTorn) => Some(scan.repair()?),
         };
+        let active = scan.segments[scan.current].0;
         Ok((
-            Self {
-                file: Box::new(scan.file),
-                next: scan.next,
-                hash: scan.hash,
+            Self::segmented_writer(
+                Box::new(scan.file),
+                (scan.next, scan.hash),
                 max_record,
-                poisoned: false,
-                bytes_written: scan.offset,
-                maximum_bytes: None,
-                soft_bytes: 0,
-                reserved_bytes: 0,
-            },
+                path.to_path_buf(),
+                scan.anchor,
+                (active, scan.offset),
+                scan.sealed,
+            ),
             repaired,
         ))
     }
@@ -565,7 +1004,7 @@ impl Journal {
     ) -> Result<RecordReader> {
         check_capacity(max_record)?;
         Ok(RecordReader {
-            scan: Scan::open(File::open(path).map_err(err)?, max_record)?,
+            scan: Scan::open(path, max_record, false)?,
             policy,
             torn: None,
             done: false,
@@ -577,7 +1016,7 @@ impl Journal {
     /// Classify the tail without locking or modifying the file.
     pub fn inspect_tail(path: &Path, max_record: usize) -> Result<Tail> {
         check_capacity(max_record)?;
-        let mut scan = Scan::open(File::open(path).map_err(err)?, max_record)?;
+        let mut scan = Scan::open(path, max_record, false)?;
         loop {
             match scan.step() {
                 Ok(Step::Record(_)) => {}
@@ -596,6 +1035,330 @@ impl Journal {
                 }
             }
         }
+    }
+}
+/// Best effort: records already accepted reach the disk when the writer goes
+/// away without a final commit. Nothing external ever depended on them.
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if !self.poisoned && self.pending_records > 0 {
+            let _ = self.commit();
+        }
+    }
+}
+
+#[cfg(test)]
+mod group_commit_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Fresh directory under the system temp dir (mm-core has no tempfile).
+    pub(super) struct TempDir(PathBuf);
+    impl TempDir {
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    pub(super) fn tempdir() -> TempDir {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mm-core-journal-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn on_disk(path: &Path) -> Vec<u64> {
+        Journal::read(path, 1 << 20)
+            .unwrap()
+            .iter()
+            .map(|r| r.sequence)
+            .collect()
+    }
+
+    #[test]
+    fn deferred_records_reach_disk_with_the_next_durable_record_after_the_barrier() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal.append(&"head").unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let seen = order.clone();
+        let watched = path.clone();
+        journal.set_barrier(Box::new(move || {
+            // The barrier runs before the batch is written.
+            seen.lock().unwrap().push(on_disk(&watched).len());
+            Ok(())
+        }));
+        for i in 0..10 {
+            journal.append_deferred(&i, Class::Routine).unwrap();
+        }
+        assert_eq!(journal.pending_records(), 10);
+        assert_eq!(on_disk(&path), vec![1], "deferred records are not on disk");
+        assert!(order.lock().unwrap().is_empty(), "no fsync yet");
+        // A durable record cannot be durable before what precedes it.
+        assert_eq!(journal.append(&"send").unwrap(), 12);
+        assert_eq!(on_disk(&path), (1..=12).collect::<Vec<_>>());
+        assert_eq!(*order.lock().unwrap(), vec![1]);
+        assert_eq!(journal.pending_records(), 0);
+    }
+
+    #[test]
+    fn group_bounds_commit_without_a_durable_record() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal
+            .set_group_commit(GroupCommit {
+                maximum_records: 4,
+                maximum_bytes: 1 << 20,
+                maximum_age: Duration::from_secs(3600),
+            })
+            .unwrap();
+        for i in 0..3 {
+            journal.append_deferred(&i, Class::Routine).unwrap();
+        }
+        assert_eq!(on_disk(&path).len(), 0);
+        journal.append_deferred(&3, Class::Routine).unwrap();
+        assert_eq!(on_disk(&path).len(), 4, "record bound reached");
+        journal
+            .set_group_commit(GroupCommit {
+                maximum_records: 1000,
+                maximum_bytes: 1 << 20,
+                maximum_age: Duration::from_millis(1),
+            })
+            .unwrap();
+        journal.append_deferred(&4, Class::Routine).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(journal.commit_due(), "age bound reached");
+        journal.commit().unwrap();
+        assert_eq!(on_disk(&path).len(), 5);
+    }
+
+    #[test]
+    fn a_failed_barrier_poisons_and_writes_nothing() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal.append(&"head").unwrap();
+        journal.set_barrier(Box::new(|| Err("evidence fsync failed".into())));
+        journal.append_deferred(&1, Class::Routine).unwrap();
+        assert!(journal.append(&2).is_err());
+        assert!(journal.append(&3).unwrap_err().contains("poisoned"));
+        assert!(journal.commit().is_err());
+        drop(journal);
+        assert_eq!(on_disk(&path), vec![1]);
+    }
+
+    #[test]
+    fn budgets_count_pending_bytes() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal.set_maximum_bytes(400).unwrap();
+        let mut accepted = 0;
+        while journal
+            .append_deferred(&"0123456789", Class::Routine)
+            .is_ok()
+        {
+            accepted += 1;
+        }
+        assert!(accepted > 0);
+        journal.commit().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= 400);
+        assert_eq!(on_disk(&path).len(), accepted);
+    }
+
+    #[test]
+    fn a_dropped_writer_flushes_accepted_records() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, 1 << 20).unwrap();
+        journal.append_deferred(&1, Class::Routine).unwrap();
+        drop(journal);
+        assert_eq!(on_disk(&path), vec![1]);
+    }
+}
+
+#[cfg(test)]
+mod segment_tests {
+    use super::group_commit_tests::tempdir;
+    use super::*;
+
+    const MAX: usize = 1 << 16;
+
+    fn sequences(path: &Path) -> Vec<u64> {
+        Journal::read(path, MAX)
+            .unwrap()
+            .iter()
+            .map(|r| r.sequence)
+            .collect()
+    }
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("j.wal"))
+            .collect();
+        names.sort();
+        names
+    }
+    fn total(dir: &Path) -> u64 {
+        files(dir)
+            .iter()
+            .map(|n| std::fs::metadata(dir.join(n)).unwrap().len())
+            .sum()
+    }
+    fn segmented(path: &Path) -> Journal {
+        let mut journal = Journal::create(path, MAX).unwrap();
+        journal.set_segment_bytes(Some(400)).unwrap();
+        journal
+    }
+
+    #[test]
+    fn rotation_splits_one_chain_across_segment_files() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = segmented(&path);
+        for i in 0..40u64 {
+            journal.append(&format!("record {i:04}")).unwrap();
+        }
+        let names = files(t.path());
+        assert!(names.len() > 3, "{names:?}");
+        assert_eq!(names[0], "j.wal");
+        assert_eq!(names[1], "j.wal.seg000001");
+        for name in &names {
+            assert!(std::fs::metadata(t.path().join(name)).unwrap().len() <= 400);
+        }
+        assert_eq!(journal.bytes_written, total(t.path()));
+        drop(journal);
+        assert_eq!(sequences(&path), (1..=40).collect::<Vec<_>>());
+        let (mut journal, torn) =
+            Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
+        assert!(torn.is_none());
+        assert_eq!(journal.bytes_written, total(t.path()));
+        journal.set_segment_bytes(Some(400)).unwrap();
+        journal.append(&"after resume").unwrap();
+        drop(journal);
+        assert_eq!(sequences(&path), (1..=41).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn only_the_last_segment_may_have_a_torn_tail() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = segmented(&path);
+        for i in 0..40u64 {
+            journal.append(&format!("record {i:04}")).unwrap();
+        }
+        drop(journal);
+        let names = files(t.path());
+        let last = t.path().join(names.last().unwrap());
+        let length = std::fs::metadata(&last).unwrap().len();
+        let cut = |file: &Path, to: u64| {
+            OpenOptions::new()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_len(to)
+                .unwrap()
+        };
+        cut(&last, length - 3);
+        assert!(matches!(
+            Journal::inspect_tail(&path, MAX).unwrap(),
+            Tail::Torn { .. }
+        ));
+        let refused = Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(()))
+            .err()
+            .unwrap();
+        assert!(refused.contains("torn tail"), "{refused}");
+        let (journal, torn) =
+            Journal::resume_with_policy(&path, MAX, TailPolicy::RepairTorn, |_| Ok(())).unwrap();
+        let torn = torn.unwrap();
+        assert!(
+            torn.quarantine
+                .as_ref()
+                .unwrap()
+                .to_string_lossy()
+                .contains(names.last().unwrap())
+        );
+        drop(journal);
+        assert_eq!(sequences(&path), (1..=39).collect::<Vec<_>>());
+        // A short sealed segment is damage, not a torn tail.
+        let sealed = t.path().join(&names[1]);
+        let length = std::fs::metadata(&sealed).unwrap().len();
+        cut(&sealed, length - 3);
+        assert!(matches!(
+            Journal::inspect_tail(&path, MAX).unwrap(),
+            Tail::Corrupt { .. }
+        ));
+        assert!(
+            Journal::resume_with_policy(&path, MAX, TailPolicy::RepairTorn, |_| Ok(())).is_err()
+        );
+    }
+
+    #[test]
+    fn archived_segments_leave_the_budget_and_the_chain_resumes() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = segmented(&path);
+        journal.set_maximum_bytes(4000).unwrap();
+        journal.set_reserves(500, 0).unwrap();
+        let mut appended = 0u64;
+        while !journal.past_soft_watermark() {
+            journal.append(&format!("record {appended:04}")).unwrap();
+            appended += 1;
+        }
+        let before = journal.bytes_written;
+        let moved = journal.archive_sealed(1).unwrap();
+        assert!(!moved.is_empty());
+        assert!(
+            moved
+                .iter()
+                .all(|p| p.starts_with(t.path().join("archive")))
+        );
+        assert!(
+            files(t.path()).contains(&"j.wal".to_string()),
+            "head is kept"
+        );
+        assert_eq!(journal.bytes_written, total(t.path()));
+        assert!(journal.bytes_written < before);
+        assert!(!journal.past_soft_watermark());
+        journal.append(&"after archive").unwrap();
+        drop(journal);
+        let kept = sequences(&path);
+        assert_eq!(*kept.last().unwrap(), appended + 1);
+        assert!(
+            kept.len() < appended as usize,
+            "archived records are not read"
+        );
+        let (mut journal, _) =
+            Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
+        assert_eq!(journal.bytes_written, total(t.path()));
+        journal.append(&"after resume").unwrap();
+        drop(journal);
+        assert_eq!(*sequences(&path).last().unwrap(), appended + 2);
+    }
+
+    #[test]
+    fn segment_headers_count_against_the_budget() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = segmented(&path);
+        journal.set_maximum_bytes(2000).unwrap();
+        while journal.append(&"0123456789abcdef").is_ok() {}
+        drop(journal);
+        assert!(total(t.path()) <= 2000);
+        assert!(files(t.path()).len() > 2);
     }
 }
 
@@ -629,20 +1392,16 @@ pub mod fault_tests {
         }
     }
     pub fn sync_failure_writer() -> Journal {
-        Journal {
-            file: Box::new(FaultSink {
+        Journal::writer(
+            Box::new(FaultSink {
                 remaining: usize::MAX,
                 fail_sync: true,
             }),
-            next: 1,
-            hash: [0; 32],
-            max_record: 10000,
-            poisoned: false,
-            bytes_written: 8,
-            maximum_bytes: None,
-            soft_bytes: 0,
-            reserved_bytes: 0,
-        }
+            1,
+            [0; 32],
+            8,
+            10000,
+        )
     }
     #[test]
     fn every_partial_wal_write_and_sync_failure_poison_the_writer() {
@@ -655,20 +1414,16 @@ pub mod fault_tests {
         .unwrap();
         let frame_len = 4 + bytes.len() + 32;
         for cut in 0..=frame_len {
-            let mut journal = Journal {
-                file: Box::new(FaultSink {
+            let mut journal = Journal::writer(
+                Box::new(FaultSink {
                     remaining: cut,
                     fail_sync: cut == frame_len,
                 }),
-                next: 1,
-                hash: [0; 32],
-                max_record: 10000,
-                poisoned: false,
-                bytes_written: 8,
-                maximum_bytes: None,
-                soft_bytes: 0,
-                reserved_bytes: 0,
-            };
+                1,
+                [0; 32],
+                8,
+                10000,
+            );
             assert!(journal.append(&event).is_err(), "cut={cut}");
             assert!(journal.poisoned);
             assert_eq!(journal.next, 1);

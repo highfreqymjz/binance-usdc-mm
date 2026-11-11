@@ -122,6 +122,7 @@ fn config(b: &Binding) -> Config {
             countdown_ms: 10000,
             delivery_budget_ms: 100,
         },
+        fee_gate: Default::default(),
     }
 }
 fn state_command(b: &Binding, action: Action) -> (State, Command) {

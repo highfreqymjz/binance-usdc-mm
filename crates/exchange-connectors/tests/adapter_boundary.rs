@@ -33,6 +33,7 @@ fn options() -> Options {
         base_ns: 1,
         restart: Default::default(),
         stop: Arc::new(AtomicBool::new(false)),
+        tuning: Default::default(),
     }
 }
 fn record() -> Record {
@@ -373,6 +374,7 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
         base_ns: 1,
         restart: Default::default(),
         stop: Arc::new(AtomicBool::new(false)),
+        tuning: Default::default(),
     };
     let err = registry
         .run_stream("synthetic", options, &mut |_| Ok(()))

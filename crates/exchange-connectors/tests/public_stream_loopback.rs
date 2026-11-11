@@ -119,6 +119,7 @@ fn run(
         base_ns: BASE_NS,
         restart: Default::default(),
         stop: stop.clone(),
+        tuning: Default::default(),
     };
     let result = stream::run_with_transport(
         options,

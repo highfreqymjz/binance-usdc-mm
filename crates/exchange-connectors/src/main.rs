@@ -472,6 +472,7 @@ fn capture(cli: &Cli, path: &PathBuf, seconds: u64, reconnects: u32, private: bo
             base_ns: 0,
             restart: Default::default(),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tuning: Default::default(),
         },
         |record| write_json(&mut out, &record),
     )

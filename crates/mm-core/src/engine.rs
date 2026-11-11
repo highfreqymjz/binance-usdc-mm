@@ -33,6 +33,28 @@ pub struct Config {
     pub maximum_commands: usize,
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
+    /// Static fee gate on quote admission (#61).
+    #[serde(default)]
+    pub fee_gate: FeeGate,
+}
+/// A post or amend is admitted only while its expected spread capture, half
+/// the round-trip spread it quotes around the canonical mid, strictly exceeds
+/// the maker fee of an eligible fee schedule plus this margin. Withheld
+/// commands wait and lapse unsent; cancels and reduces are never gated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FeeGate {
+    pub enabled: bool,
+    /// Added to the maker fee rate, in 1/1000 bp (100 = 0.1 bp).
+    pub safety_margin_millibp: i64,
+}
+impl Default for FeeGate {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            safety_margin_millibp: 100,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountHealth {
@@ -204,6 +226,10 @@ pub enum Event {
     EvidenceApplied {
         frame: Box<crate::input::Frame>,
         applied_ns: u64,
+        /// The frame arrived on the public connection and proves it alive at
+        /// its receive time; the kernel then refreshes derived feed health.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        public_transport: bool,
     },
     ModelFault {
         reason: String,
@@ -279,6 +305,13 @@ pub enum Event {
         command_id: u64,
     },
     Receipt(Receipt),
+    /// The venue refused a reduce-only order because it would not reduce its
+    /// position (Kraken `wouldNotReducePosition`, Binance -2022/-2024/-4118):
+    /// venue and ledger disagree about inventory. Follows the refusal receipt.
+    ReduceRefused {
+        command_id: u64,
+        now_ns: u64,
+    },
     Fill {
         order_id: u64,
         trade: Trade,
@@ -362,7 +395,19 @@ pub struct State {
     /// Active halts declared with `TripReduce`.
     #[serde(default)]
     pub reduce_halts: BTreeSet<String>,
+    /// Consecutive `ReduceRefused` since the last accepted reduce.
+    #[serde(default)]
+    pub reduce_refusals: u32,
+    /// No reduce is planned before this instant after a refusal.
+    #[serde(default)]
+    pub reduce_retry_ns: u64,
 }
+/// Halt latched once `MAXIMUM_REDUCE_REFUSALS` reduces have been refused as
+/// not reducing: cancel-only from then on, inventory left to an operator.
+pub const REDUCE_REFUSED_HALT: &str = "reduce_refused_repeatedly";
+pub const MAXIMUM_REDUCE_REFUSALS: u32 = 3;
+/// Backoff after the first refusal, doubled for each further one.
+pub const REDUCE_REFUSAL_BACKOFF_NS: u64 = 1_000_000_000;
 impl State {
     pub fn new(config: Config) -> Result<Self> {
         config.contract.validate()?;
@@ -415,6 +460,8 @@ impl State {
             last_ticker: None,
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
+            reduce_refusals: 0,
+            reduce_retry_ns: 0,
         })
     }
     fn clock(&mut self, now: u64) -> Result<()> {
@@ -677,7 +724,7 @@ impl State {
             if (matches!(
                 intent.command.action,
                 Action::Post { .. } | Action::Amend { .. }
-            ) && self.healthy(now).is_err())
+            ) && (self.healthy(now).is_err() || self.fee_gate(&intent.command.action).is_err()))
                 || (matches!(intent.command.action, Action::Reduce { .. })
                     && !self.position_confirmed)
             {
@@ -698,6 +745,79 @@ impl State {
                     item.resolved_evidence = Some(reason);
                 }
             }
+        }
+        Ok(())
+    }
+    /// The static fee gate (`FeeGate`) for a post or amend at its price.
+    pub fn fee_gate(&self, action: &Action) -> Result<()> {
+        let gate = &self.config.fee_gate;
+        if !gate.enabled {
+            return Ok(());
+        }
+        let (side, price) = match action {
+            Action::Post { side, price, .. } => (i128::from(*side), *price),
+            Action::Amend { key, price, .. } => (
+                i128::from(
+                    self.orders
+                        .get(&key.id)
+                        .ok_or("unknown amend order")?
+                        .order
+                        .side,
+                ),
+                *price,
+            ),
+            Action::Cancel { .. } | Action::Reduce { .. } => return Ok(()),
+        };
+        let schedule = self
+            .config
+            .contract
+            .fee_schedule
+            .as_ref()
+            .filter(|f| f.eligible)
+            .ok_or("no eligible fee schedule: new quotes withheld")?;
+        let tick = self.config.contract.units().tick;
+        let price = i128::from(price)
+            .checked_mul(i128::from(tick))
+            .ok_or("price overflow")?;
+        let bid = i128::from(
+            *self
+                .book
+                .bids
+                .last_key_value()
+                .ok_or("missing canonical bid")?
+                .0,
+        );
+        let ask = i128::from(
+            *self
+                .book
+                .asks
+                .first_key_value()
+                .ok_or("missing canonical ask")?
+                .0,
+        );
+        // Twice the distance from the mid, in whole ticks (rounded down).
+        let twice_edge = side * (bid + ask - 2 * price);
+        let spread_ticks = twice_edge / i128::from(tick);
+        if spread_ticks <= 0 {
+            return Err("quote at or through the mid earns no spread".into());
+        }
+        // The fee is charged on the lower leg of the implied round trip.
+        let lower = if side > 0 {
+            price
+        } else {
+            price - spread_ticks * i128::from(tick)
+        };
+        let fee = schedule
+            .maker_fee_millibp
+            .checked_add(gate.safety_margin_millibp)
+            .ok_or("fee gate margin overflow")?;
+        if !crate::contracts::half_spread_covers_maker_fee(
+            fee,
+            tick,
+            i64::try_from(lower).map_err(|_| "fee gate price overflow")?,
+            i64::try_from(spread_ticks).map_err(|_| "fee gate spread overflow")?,
+        )? {
+            return Err("expected spread capture below maker fee and margin".into());
         }
         Ok(())
     }
@@ -920,6 +1040,12 @@ impl State {
     fn exit_reduce(&self, now: u64) -> std::result::Result<(Action, i64), &'static str> {
         if !self.position_confirmed {
             return Err("position_unconfirmed");
+        }
+        if self.reduce_refusals >= MAXIMUM_REDUCE_REFUSALS {
+            return Err("reduce_refused_repeatedly");
+        }
+        if now < self.reduce_retry_ns {
+            return Err("reduce_refusal_backoff");
         }
         if self.commands.values().any(|c| {
             matches!(c.command.action, Action::Reduce { .. })
@@ -1367,6 +1493,13 @@ impl State {
                 }
                 self.halted.remove(reason);
                 self.reduce_halts.remove(reason);
+                // The count can only otherwise reset on an accepted reduce,
+                // which it forbids: clearing the halt on a complete
+                // reconciliation is what lets the exit reduce again.
+                if reason == REDUCE_REFUSED_HALT {
+                    self.reduce_refusals = 0;
+                    self.reduce_retry_ns = 0;
+                }
                 if self.halted.is_empty() {
                     self.safety.emergency_reason = None;
                 }
@@ -1451,7 +1584,11 @@ impl State {
                     .ok_or("model outage counter overflow")?;
                 self.model_unavailable = Some(reason.clone());
             }
-            Event::EvidenceApplied { frame, applied_ns } => {
+            Event::EvidenceApplied {
+                frame,
+                applied_ns,
+                public_transport,
+            } => {
                 if *applied_ns < self.clock_ns
                     || frame.receive_ns > *applied_ns
                     || frame.continuous.is_some()
@@ -1469,9 +1606,22 @@ impl State {
                 {
                     return Err("backward source receive timestamp".into());
                 }
+                let repeated = self
+                    .source_sequences
+                    .get(&frame.source)
+                    .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
                 self.clock_ns = frame.receive_ns;
                 self.apply_inner(&Event::EvidenceFrame(frame.clone()))?;
                 self.clock_ns = *applied_ns;
+                // Replaces the per-frame HealthSystem record: a pure function
+                // of this event and the committed state, so replay derives it.
+                if *public_transport
+                    && !repeated
+                    && let Some(health) =
+                        crate::health::after_public_frame(self, frame.receive_ns, *applied_ns)
+                {
+                    self.system_health = Some(health);
+                }
             }
             Event::EvidenceFrame(frame) => {
                 frame.validate(self.config.maximum_frame_facts)?;
@@ -2293,6 +2443,10 @@ impl State {
                 } else {
                     CommandStatus::Rejected
                 };
+                if receipt.accepted && matches!(intent.command.action, Action::Reduce { .. }) {
+                    self.reduce_refusals = 0;
+                    self.reduce_retry_ns = 0;
+                }
                 item.resolved_evidence = Some(receipt.evidence.clone());
                 item.receipt = Some(receipt.clone());
                 self.requests.budget.resolve(
@@ -2303,6 +2457,32 @@ impl State {
                 )?;
                 self.health = None;
                 self.activate_ready(self.clock_ns)?;
+            }
+            Event::ReduceRefused { command_id, now_ns } => {
+                self.clock(*now_ns)?;
+                let intent = self
+                    .commands
+                    .get(command_id)
+                    .ok_or("unknown refused reduce")?;
+                if !matches!(intent.command.action, Action::Reduce { .. })
+                    || intent.status != CommandStatus::Rejected
+                {
+                    return Err("reduce refusal without a rejected reduce".into());
+                }
+                // The venue's inventory differs from the ledger's: reconcile
+                // before any further reduce, then back off; repeated refusals
+                // stop reducing altogether.
+                self.position_confirmed = false;
+                self.health = None;
+                self.reduce_refusals = self.reduce_refusals.saturating_add(1);
+                let backoff = REDUCE_REFUSAL_BACKOFF_NS
+                    .saturating_mul(1 << (self.reduce_refusals - 1).min(32));
+                self.reduce_retry_ns = now_ns.saturating_add(backoff);
+                if self.reduce_refusals >= MAXIMUM_REDUCE_REFUSALS {
+                    self.halted.insert(REDUCE_REFUSED_HALT.into());
+                    self.safety.health = None;
+                    self.safety.emergency_reason = Some(REDUCE_REFUSED_HALT.into());
+                }
             }
             Event::Fill { order_id, trade } => {
                 let order = self.orders.get_mut(order_id).ok_or("orphan execution")?;
@@ -2402,13 +2582,23 @@ impl State {
 pub struct Engine {
     state: State,
     journal: Journal,
+    /// Group commit for observation records (see `Engine::deferrable`).
+    group: bool,
 }
 impl Engine {
     pub fn create(path: &Path, config: Config, max_record: usize) -> Result<Self> {
         let state = State::new(config.clone())?;
         let mut journal = Journal::create(path, max_record)?;
         journal.append(&Event::Initialize(Box::new(config)))?;
-        Ok(Self { state, journal })
+        Ok(Self {
+            state,
+            journal,
+            group: false,
+        })
+    }
+    /// See `Journal::set_segment_bytes`.
+    pub fn set_journal_segment_bytes(&mut self, limit: Option<u64>) -> Result<()> {
+        self.journal.set_segment_bytes(limit)
     }
     pub fn set_journal_maximum_bytes(&mut self, limit: u64) -> Result<()> {
         self.journal.set_maximum_bytes(limit)
@@ -2421,6 +2611,61 @@ impl Engine {
     }
     pub fn state(&self) -> &State {
         &self.state
+    }
+    /// Enable (Some) or disable (None) group commit. While enabled, the
+    /// records `deferrable` admits are not fsynced one by one; they become
+    /// durable with the next durable record, `commit_pending`, or a bound in `group`.
+    /// Off by default: every record is durable when `apply` returns.
+    pub fn set_group_commit(&mut self, group: Option<crate::journal::GroupCommit>) -> Result<()> {
+        if let Some(group) = group {
+            self.journal.set_group_commit(group)?;
+        } else {
+            self.journal.commit()?;
+        }
+        self.group = group.is_some();
+        Ok(())
+    }
+    /// Runs before every core fsync; see `Journal::set_barrier`.
+    pub fn set_journal_barrier(&mut self, barrier: crate::journal::Barrier) {
+        self.journal.set_barrier(barrier);
+    }
+    /// Make every accepted record durable.
+    pub fn commit_pending(&mut self) -> Result<()> {
+        self.journal.commit()
+    }
+    pub fn commit_due(&self) -> bool {
+        self.journal.commit_due()
+    }
+    /// See `Journal::routine_headroom_exhausted`: public market records may
+    /// soon be refused by the core WAL's safety reserve.
+    pub fn routine_headroom_exhausted(&self) -> bool {
+        self.journal.routine_headroom_exhausted()
+    }
+    pub fn pending_records(&self) -> usize {
+        self.journal.pending_records()
+    }
+    /// Whether `event` may be group-committed. Only observations qualify:
+    /// public market evidence, derived feed health and posterior updates.
+    /// None of them is an external effect, and every external effect is
+    /// preceded by a durable record (`Attempt`, `ServiceAttempt`, ...) whose
+    /// fsync covers all records before it. Halts, plans, sends, responses,
+    /// account evidence and model faults stay durable at once.
+    pub fn deferrable(&self, event: &Event) -> bool {
+        self.group
+            && match event {
+                Event::EvidenceFrame(_) | Event::EvidenceApplied { .. } => {
+                    self.journal_class(event) == Class::Routine
+                }
+                Event::OfficialMark(_)
+                | Event::ReferencePrice(_)
+                | Event::PublicTrade(_)
+                | Event::Ticker(_)
+                | Event::BookSnapshot(_)
+                | Event::BookDelta(_)
+                | Event::HealthSystem { .. }
+                | Event::ContinuousEvidence { .. } => true,
+                _ => false,
+            }
     }
     /// Byte-budget class of an event. Only records that can add or re-enable
     /// exposure are Risk; public market data is Routine; everything an exit,
@@ -2484,9 +2729,12 @@ impl Engine {
     fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
-        let sequence = self
-            .journal
-            .append_class(&event, self.journal_class(&event))?;
+        let class = self.journal_class(&event);
+        let sequence = if self.deferrable(&event) {
+            self.journal.append_deferred(&event, class)?
+        } else {
+            self.journal.append_class(&event, class)?
+        };
         self.state = next;
         Ok(sequence)
     }
@@ -2588,6 +2836,7 @@ impl Engine {
         let mut engine = Self {
             state: state.ok_or("empty core journal")?,
             journal,
+            group: false,
         };
         engine.apply(Event::Restart)?;
         Ok((engine, repaired))
@@ -2838,6 +3087,7 @@ impl Engine {
         let mut engine = Self {
             state: state.ok_or("empty takeover source")?,
             journal,
+            group: false,
         };
         engine.apply(Event::Restart)?;
         engine.apply(Event::Trip {
@@ -2854,7 +3104,11 @@ impl Engine {
     pub fn from_state(path: &Path, state: State, max_record: usize) -> Result<Self> {
         let mut journal = Journal::create(path, max_record)?;
         journal.append(&Event::Initialize(Box::new(state.config.clone())))?;
-        Ok(Self { state, journal })
+        Ok(Self {
+            state,
+            journal,
+            group: false,
+        })
     }
 }
 

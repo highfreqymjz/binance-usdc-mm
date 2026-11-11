@@ -35,7 +35,19 @@ fn config(limit: bool, market: bool) -> Config {
     if market {
         config.contract.market_limits = Some(config.contract.limits.clone());
     }
+    config.contract.fee_schedule = Some(fees(0));
     config
+}
+
+/// Maker fee in 1/1000 bp for the fixture's account and product.
+fn fees(maker_fee_millibp: i64) -> mm_core::contracts::FeeSchedule {
+    serde_json::from_value(serde_json::json!({
+        "venue": "binance", "instrument": "BTCUSDC", "account": "synthetic",
+        "source": "synthetic-only", "version": 1, "effective_ms": 1, "expires_ms": null,
+        "maker_fee_millibp": maker_fee_millibp, "taker_fee_millibp": 5000,
+        "fee_currency": "USDC", "eligible": true, "rounding_scale": 8
+    }))
+    .unwrap()
 }
 
 /// Adds one path-risk axis to every affine map of the checked-in example.
@@ -118,8 +130,9 @@ impl Drop for Fixture {
 }
 
 /// Reconciled, healthy, deadman-armed engine whose controller has just
-/// prepared a one-lot post-only bid (command 1, order 1) at tick 99.
-fn posted(name: &str, config: Config) -> Fixture {
+/// decided a one-lot post-only bid (command 1, order 1) at tick 99, the touch
+/// of a 495/505 book (2 ticks wide).
+fn decided(name: &str, config: Config) -> Fixture {
     let directory = std::env::temp_dir().join(format!(
         "safe-exit-{name}-{}-{}",
         std::process::id(),
@@ -279,8 +292,16 @@ fn posted(name: &str, config: Config) -> Fixture {
         .unwrap();
     let proposal = engine.decide_continuous(delivered, 0).unwrap();
     assert_eq!(proposal.plan.commands.len(), 1);
-    assert_eq!(engine.state().commands[&1].status, CommandStatus::Prepared);
     Fixture { engine, directory }
+}
+/// As `posted`, with the bid admitted for sending.
+fn posted(name: &str, config: Config) -> Fixture {
+    let f = decided(name, config);
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Prepared
+    );
+    f
 }
 
 fn receipt(command_id: u64, total: i64, filled: i64, terminal: bool) -> Event {
@@ -823,4 +844,200 @@ fn model_outage_abandons_unsent_post_and_leaves_nothing_to_cancel() {
             .unwrap()
             .is_empty()
     );
+}
+
+fn refuse_reduce(f: &mut Fixture, id: u64, now: u64) {
+    f.engine
+        .apply(Event::Receipt(Receipt {
+            command_id: id,
+            accepted: false,
+            total: 0,
+            filled: 0,
+            terminal: false,
+            evidence: format!("refused-{id}"),
+        }))
+        .unwrap();
+    f.engine
+        .apply(Event::ReduceRefused {
+            command_id: id,
+            now_ns: now,
+        })
+        .unwrap();
+}
+
+// Integration finding: a reduce refused as "would not reduce position" was
+// released at once and planned again next turn, resent every round. The
+// refusal now casts doubt on the position: reconcile first, back off, and stop
+// reducing after a bounded number of refusals.
+#[test]
+fn reduce_refused_as_not_reducing_reconciles_backs_off_then_trips() {
+    use mm_core::engine::{
+        MAXIMUM_REDUCE_REFUSALS, REDUCE_REFUSAL_BACKOFF_NS, REDUCE_REFUSED_HALT,
+    };
+    let mut f = long_one("refused", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    let mut now = 2 * MS;
+    reconcile_filled(&mut f, now);
+    for refusal in 1..=MAXIMUM_REDUCE_REFUSALS {
+        now += MS;
+        let (plan, _) = emergency(&f.engine, now);
+        assert_reduce(&plan, None);
+        let id = send_first(&mut f, plan, now);
+        refuse_reduce(&mut f, id, now + 2);
+        assert_eq!(f.engine.state().reduce_refusals, refusal);
+        assert!(!f.engine.state().position_confirmed);
+        if refusal == MAXIMUM_REDUCE_REFUSALS {
+            break;
+        }
+        // Not resent before an account snapshot.
+        let work = f.engine.next_work(now + 3, next_id(&f.engine)).unwrap();
+        assert!(matches!(work, mm_core::engine::Work::Reconcile), "{work:?}");
+        reconcile_filled(&mut f, now + 3);
+        assert!(f.engine.state().position_confirmed);
+        // Nor inside the backoff after it.
+        let (_, plan) = f
+            .engine
+            .state()
+            .exit_plan(now + 4, next_id(&f.engine))
+            .unwrap()
+            .unwrap();
+        assert!(plan.commands.is_empty(), "{plan:?}");
+        let (plan, exit) = emergency(&f.engine, now + 4);
+        assert!(plan.commands.is_empty());
+        assert_eq!(exit["residual_reason"], "reduce_refusal_backoff");
+        now += 2 + (REDUCE_REFUSAL_BACKOFF_NS << (refusal - 1));
+    }
+    assert!(f.engine.state().halted.contains(REDUCE_REFUSED_HALT));
+    // Reconciled again, no reduce is ever planned: cancel-only from here.
+    now += 10 * REDUCE_REFUSAL_BACKOFF_NS;
+    reconcile_filled(&mut f, now);
+    let (plan, exit) = emergency(&f.engine, now + 1);
+    assert!(plan.commands.is_empty(), "{plan:?}");
+    assert_eq!(exit["residual_reason"], "reduce_refused_repeatedly");
+    assert_eq!(exit["residual_position"], 1);
+    // Review: the refusal count only reset on an accepted reduce, which can
+    // never be planned once the count is at its bound, so the exit stayed
+    // locked even after the operator cleared the halt on a complete
+    // reconciliation (and across restarts, since the count is replayed).
+    let hash = f
+        .engine
+        .state()
+        .recovery
+        .as_ref()
+        .unwrap()
+        .snapshot_hash
+        .clone();
+    f.engine
+        .apply(Event::ClearTrip {
+            reason: REDUCE_REFUSED_HALT.into(),
+            reconciliation_hash: hash,
+        })
+        .unwrap();
+    assert_eq!(f.engine.state().reduce_refusals, 0);
+    let (plan, _) = emergency(&f.engine, now + 2);
+    assert_reduce(&plan, None);
+}
+
+// The event only follows the refusal receipt of a reduce.
+#[test]
+fn reduce_refusal_event_requires_a_rejected_reduce() {
+    let mut f = long_one("refusal-guard", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    let id = send_first(&mut f, plan, 3 * MS);
+    // Still attempted: not a refusal.
+    assert!(
+        f.engine
+            .apply(Event::ReduceRefused {
+                command_id: id,
+                now_ns: 3 * MS + 2,
+            })
+            .is_err()
+    );
+    // The controller's filled bid is not a reduce.
+    assert!(
+        f.engine
+            .apply(Event::ReduceRefused {
+                command_id: 1,
+                now_ns: 3 * MS + 2,
+            })
+            .is_err()
+    );
+    assert_eq!(f.engine.state().reduce_refusals, 0);
+}
+
+/// The controller's bid was decided but is not admitted: it waits, is never
+/// sendable, books no order and lapses unsent.
+fn assert_quote_withheld(f: &mut Fixture) {
+    let intent = &f.engine.state().commands[&1];
+    assert_eq!(intent.status, CommandStatus::Waiting);
+    assert!(!f.engine.state().orders.contains_key(&1));
+    assert!(f.engine.take_command(1, MS, TIME).is_err());
+    let expires = f.engine.state().commands[&1].expires_ns;
+    f.engine
+        .apply(Event::ExpireUnsent { now_ns: expires })
+        .unwrap();
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Abandoned
+    );
+}
+
+// #61 static fee gate on quote admission: half of the 2-tick touch spread is
+// 5 atoms on a 495 bid, about 101 bp. A maker fee above that withholds it.
+#[test]
+fn quote_whose_half_spread_does_not_cover_the_maker_fee_is_withheld() {
+    let mut config = config(false, true);
+    config.contract.fee_schedule = Some(fees(110_000));
+    assert_quote_withheld(&mut decided("fee-gate", config));
+    // A smaller fee admits the same decision.
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(90_000));
+    posted("fee-gate-ok", config);
+}
+
+// The configured margin is added to the fee before the comparison.
+#[test]
+fn fee_gate_margin_is_configurable() {
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(50_000));
+    config.fee_gate.safety_margin_millibp = 60_000;
+    assert_quote_withheld(&mut decided("fee-margin", config));
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(50_000));
+    config.fee_gate.safety_margin_millibp = 40_000;
+    posted("fee-margin-ok", config);
+}
+
+// Default on: without an eligible schedule the fee cannot be checked, so no
+// quote is admitted. Disabled explicitly, the gate admits it.
+#[test]
+fn fee_gate_is_on_by_default_and_needs_an_eligible_schedule() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let default: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    assert!(default.fee_gate.enabled);
+    let mut config = quoting_config();
+    config.contract.fee_schedule = None;
+    assert_quote_withheld(&mut decided("fee-none", config));
+    let mut config = quoting_config();
+    config.contract.fee_schedule.as_mut().unwrap().eligible = false;
+    assert_quote_withheld(&mut decided("fee-ineligible", config));
+    let mut config = quoting_config();
+    config.contract.fee_schedule = None;
+    config.fee_gate.enabled = false;
+    posted("fee-off", config);
+}
+
+fn quoting_config() -> Config {
+    config(false, true)
 }

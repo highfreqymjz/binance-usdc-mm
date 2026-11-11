@@ -16,7 +16,9 @@ fn setup() -> (tempfile::TempDir, Engine, Session, ModelRelease) {
     let example: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
     let binding: Binding = serde_json::from_value(example["binding"].clone()).unwrap();
-    let config: Config = serde_json::from_value(example["core"].clone()).unwrap();
+    let mut config: Config = serde_json::from_value(example["core"].clone()).unwrap();
+    // Expiry below is judged two seconds on.
+    config.safety_policy.health_ttl_ms = 1000;
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::create(&dir.path().join("wal"), config, 1 << 20).unwrap();
     let session = Session::new(binding, &engine, Default::default()).unwrap();

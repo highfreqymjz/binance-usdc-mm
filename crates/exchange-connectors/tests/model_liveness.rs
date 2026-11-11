@@ -722,3 +722,150 @@ fn model_outage_withdraws_a_resting_quote_through_the_session() {
         "{prepared:?}"
     );
 }
+
+/// Warm released model with one confirmed resting bid (order 7) that the
+/// synthetic model cannot have produced; the venue can cancel.
+/// `health_ttl_ms` short enough for the book to go stale inside the released
+/// model horizon.
+fn resting_quote(dir: &std::path::Path, health_ttl_ms: u64) -> (Engine, Session) {
+    use mm_core::{
+        engine::ManagedOrder,
+        orders::{Order, Pending},
+    };
+    let (mut binding, mut config) = fixture();
+    binding.contract.capabilities.cancel = true;
+    config.contract.capabilities.cancel = true;
+    config.safety_policy.health_ttl_ms = health_ttl_ms;
+    let (mut engine, mut session) = engine_with(dir, (binding.clone(), config));
+    let signatures = vec![mode_signature(engine.state()).unwrap()];
+    let release = release(
+        program(&engine, 1, conditioned(), &signatures),
+        Some(recovery(3)),
+    );
+    start(&mut engine, &mut session, release.clone());
+    session.tick_model(&mut engine, 1_000_100).unwrap();
+    assert!(engine.state().last_continuous.is_some());
+    let mut state = engine.state().clone();
+    let mut order = Order::new(1, 1).unwrap();
+    order.pending = Pending::None;
+    state.orders.insert(
+        7,
+        ManagedOrder {
+            order,
+            generation: 1,
+            price: 990,
+            reduce_only: false,
+        },
+    );
+    drop(session);
+    drop(engine);
+    let mut engine = Engine::from_state(&dir.join("wal2"), state, 1 << 20).unwrap();
+    let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+    session.configure_model(&mut engine, release).unwrap();
+    assert!(engine.state().commands.is_empty());
+    (engine, session)
+}
+
+fn prepared(engine: &Engine) -> Vec<Action> {
+    engine
+        .state()
+        .commands
+        .values()
+        .filter(|i| i.status == mm_core::engine::CommandStatus::Prepared)
+        .map(|i| i.command.action.clone())
+        .collect()
+}
+
+fn assert_one_cancel_of_the_quote(engine: &Engine) {
+    use mm_core::joint::market::OrderKey;
+    let actions = prepared(engine);
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::Cancel {
+                key: OrderKey {
+                    id: 7,
+                    generation: 1
+                }
+            }]
+        ),
+        "{actions:?}"
+    );
+    // Only cancels, never a reduce, and no halt was latched for it.
+    assert!(
+        engine
+            .state()
+            .commands
+            .values()
+            .all(|i| matches!(i.command.action, Action::Cancel { .. }))
+    );
+    assert!(
+        engine.state().halted.is_empty(),
+        "{:?}",
+        engine.state().halted
+    );
+}
+
+// Review finding: `observe_model` returned before `cancel_resting` whenever
+// the book was unhealthy or the reference/mark absent, so a model outage that
+// met a stale book (the PF_XBTUSD backlog) left the quote resting unmanaged.
+#[test]
+fn model_outage_with_a_stale_book_still_withdraws_the_quote() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, mut session) = resting_quote(dir.path(), 5);
+    session
+        .public_at(&mut engine, &mark("130.0"), 1_100_000, 1_100_001)
+        .unwrap();
+    assert!(engine.state().model_unavailable.is_some());
+    // The outage's withdrawal lapses unsent (the 1 ms released lifetime).
+    assert_one_cancel_of_the_quote(&engine);
+    engine
+        .apply(Event::ExpireUnsent { now_ns: 2_100_001 })
+        .unwrap();
+    assert!(prepared(&engine).is_empty());
+    // 10 ms without a book frame: past the 5 ms health TTL, inside the horizon.
+    let late = 10_000_000;
+    session.tick_model(&mut engine, late).unwrap();
+    assert!(
+        !engine
+            .state()
+            .system_health
+            .as_ref()
+            .unwrap()
+            .book
+            .is_healthy(late)
+    );
+    assert!(engine.state().model_unavailable.is_some());
+    assert_one_cancel_of_the_quote(&engine);
+    let id = *engine.state().commands.keys().next_back().unwrap();
+    // Not triggered again while that cancel is outstanding.
+    session.tick_model(&mut engine, late + 1_000).unwrap();
+    assert_one_cancel_of_the_quote(&engine);
+    // The scheduler sends it ahead of any book or health refresh.
+    assert!(engine.state().safety_sendable(id, late + 2_000));
+    assert_eq!(engine.state().commands.len(), 2);
+}
+
+// A warm model whose book went stale cannot be confirmed usable either.
+#[test]
+fn stale_book_withdraws_the_quote_of_a_warm_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, mut session) = resting_quote(dir.path(), 5);
+    assert!(engine.state().model_unavailable.is_none());
+    assert!(engine.state().continuous_state.is_some());
+    let late = 10_000_000;
+    session.tick_model(&mut engine, late).unwrap();
+    assert!(engine.state().model_unavailable.is_none());
+    assert_one_cancel_of_the_quote(&engine);
+}
+
+// A lost public connection invalidates the book: same withdrawal.
+#[test]
+fn lost_public_connection_withdraws_the_quote() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, mut session) = resting_quote(dir.path(), 1000);
+    session.disconnect(&mut engine, false).unwrap();
+    assert!(engine.state().book.invalid.is_some());
+    session.tick_model(&mut engine, 1_200_000).unwrap();
+    assert_one_cancel_of_the_quote(&engine);
+}
