@@ -468,11 +468,7 @@ pub(crate) fn run_with(
         journal.set_group_commit(bounds)?;
     }
     let journal = EvidenceLog(Arc::new(Mutex::new(journal)));
-    // Raw evidence is durable before any core record derived from it, and so
-    // before every send that follows a durable core record.
-    let barrier = journal.clone();
-    engine.set_journal_barrier(Box::new(move || barrier.with(|j| j.commit())));
-    engine.set_group_commit(group)?;
+    bind_evidence(&mut engine, &journal, group)?;
     // The run report is only written at exit; a repair must be visible now.
     for tail in &repaired_tails {
         eprintln!(
@@ -1156,6 +1152,19 @@ pub(crate) fn run_with(
     );
     report
 }
+/// Raw evidence is durable before any core record derived from it, and so
+/// before every send that follows a durable core record: every core fsync,
+/// including one a group bound starts inside a core append, first commits the
+/// evidence WAL.
+fn bind_evidence(
+    engine: &mut Engine,
+    journal: &EvidenceLog,
+    group: Option<GroupCommit>,
+) -> Result<()> {
+    let barrier = journal.clone();
+    engine.set_journal_barrier(Box::new(move || barrier.with(|j| j.commit())));
+    engine.set_group_commit(group)
+}
 /// Evidence first: the core barrier would do it too, but the evidence WAL may
 /// hold records the core has not turned into its own yet.
 fn commit(journal: &EvidenceLog, engine: &mut Engine) -> Result<()> {
@@ -1288,6 +1297,56 @@ mod safe_exit_tests {
             contract.capabilities.reduce_only_limit = true;
         }
         config.validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod evidence_barrier_tests {
+    //! Review: no test failed with the core barrier unwired, although a core
+    //! fsync started by its own group bound (or by any durable core record in
+    //! mid-batch) would otherwise make core records durable ahead of the raw
+    //! evidence they reference.
+    use super::{EvidenceLog, bind_evidence};
+    use mm_core::{
+        engine::{Engine, Event},
+        journal::{Class, GroupCommit, Journal},
+    };
+    use std::sync::{Arc, Mutex};
+
+    fn on_disk(path: &std::path::Path) -> usize {
+        Journal::read(path, 1 << 22).unwrap().len()
+    }
+
+    #[test]
+    fn every_core_fsync_first_makes_pending_evidence_durable() {
+        let t = tempfile::tempdir().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let config: mm_core::engine::Config = serde_json::from_value(v["core"].clone()).unwrap();
+        let core = t.path().join("core.wal");
+        let raw = t.path().join("raw.wal");
+        let mut engine = Engine::create(&core, config, 1 << 22).unwrap();
+        let mut evidence = Journal::create(&raw, 1 << 22).unwrap();
+        let group = GroupCommit {
+            maximum_age: std::time::Duration::from_secs(3600),
+            ..GroupCommit::default()
+        };
+        evidence.set_group_commit(group).unwrap();
+        let evidence = EvidenceLog(Arc::new(Mutex::new(evidence)));
+        bind_evidence(&mut engine, &evidence, Some(group)).unwrap();
+        evidence
+            .with(|j| j.append_deferred(&"raw public frame", Class::Routine))
+            .unwrap();
+        assert_eq!(on_disk(&raw), 0, "the frame waits for a group commit");
+        let before = on_disk(&core);
+        // Any durable core record: its fsync covers the pending evidence.
+        engine
+            .apply(Event::Trip {
+                reason: "operator".into(),
+            })
+            .unwrap();
+        assert_eq!(on_disk(&core), before + 1);
+        assert_eq!(on_disk(&raw), 1, "core record durable ahead of evidence");
     }
 }
 
