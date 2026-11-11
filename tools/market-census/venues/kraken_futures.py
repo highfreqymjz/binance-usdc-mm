@@ -177,7 +177,8 @@ class KrakenFutures(Poller):
                 new = bf + new
                 self.stats["backfilled"] += len(bf)
             gaps.append(g)
-        for r in new:
+        # every returned trade is now either newly written or was written before (resume)
+        for r in new + recs:
             if r.get("uid"):
                 seen.add(r["uid"])
         if len(seen) > 20000:

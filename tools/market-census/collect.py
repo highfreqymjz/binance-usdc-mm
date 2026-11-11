@@ -24,8 +24,8 @@ sys.path.insert(0, HERE)
 from venues.common import HourlyWriter, State, Stopper, VenueBlocked, urllib_fetch  # noqa: E402
 from venues import binance_usdm, kraken_futures  # noqa: E402
 
-# Rough gzip bytes per record, measured on Kraken data (book ~ 45 B, trade ~ 40 B after gzip).
-GZ_BYTES_BOOK = 45.0
+# Rough gzip bytes per record, measured on Kraken data (book ~ 55 B, trade ~ 40 B after gzip; 2026-11-11 smoke).
+GZ_BYTES_BOOK = 55.0
 GZ_BYTES_TRADE = 40.0
 
 

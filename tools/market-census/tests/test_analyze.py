@@ -61,7 +61,7 @@ class HandData(unittest.TestCase):
         rows = [{"s": "X", "t": t, "lt": t, "p": p, "q": q, "side": s, "id": i} for t, p, q, s, i in tr]
         rows.append(dict(rows[-1]))  # an exact duplicate (re-written after a resume)
         rows.append({"s": "X", "t": 1800.0, "lt": 1800.0, "p": 100.0, "q": 1, "side": "buy", "id": 9,
-                     "k": "liquidation"})  # non-fill kinds are excluded (its id 9 is not counted either)
+                     "k": "liquidation"})  # non-fill kinds are excluded from fills; their id still counts
         write_gz(os.path.join(d, "trades-19700101-00.ndjson.gz"), rows)
         cls.ds = dsm.load_unified(cls.tmp)
         cls.R, cls.ev, cls.fl = an.analyze(cls.ds, fee=2.0, fees=(2.0, 0.0, -1.0), rules=False)
@@ -132,10 +132,11 @@ class HandData(unittest.TestCase):
 
     def test_gap_detection_and_dedupe(self):
         g = self.R["gaps"]["X"]
-        # ids received: 1,2,3,5,6 (dupe of 6 dropped; id 9 belongs to an excluded liquidation)
-        self.assertEqual((g["n_ids"], g["holes"], g["missing"], g["dupes"]), (5, 1, 1, 1))
+        # ids received: 1,2,3,5,6 and 9 (a liquidation: not a fill, but its id is not a hole)
+        self.assertEqual((g["n_ids"], g["holes"], g["missing"], g["dupes"]), (6, 2, 3, 1))
+        self.assertEqual(g["trades"], 5)
         md = an.report(self.R)
-        self.assertIn("成交 id 不连续：共缺 1 个 id", md)
+        self.assertIn("成交 id 不连续：共缺 3 个 id", md)
 
     def test_weighting_diagnostic(self):
         d = self.R["diag"]

@@ -593,6 +593,18 @@ def ts(t):
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(t)) + " UTC"
 
 
+def gap_table(G):
+    L = ["| 合约 | 成交 | 带 id | id 缺口数 | 缺失 id | 采集器缺口记录 | 回补成交（无 id） | 旧格式漏抓标记 | 去重 |",
+         "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for s, g in sorted(G.items(), key=lambda kv: (-(kv[1]["missing"] + kv[1]["legacy_flags"]), kv[0])):
+        if g["trades"] == 0 and not g["collector_gaps"]:
+            continue
+        L.append("| %s | %d | %d | %d | %d | %d | %d | %d | %d |" % (
+            s, g["trades"], g["n_ids"], g["holes"], g["missing"], g["collector_gaps"], g["backfilled"],
+            g["legacy_flags"], g["dupes"]))
+    return L
+
+
 def report(R, title=None):
     L = []
     P = L.append
@@ -603,7 +615,9 @@ def report(R, title=None):
     P("# %s" % (title or ("被动成交收益普查报告 — %s" % R["venue"])))
     P("")
     if R.get("error"):
-        P("**无法分析：%s**" % R["error"])
+        P("**无法分析：%s**（需要成交前有盘口快照、成交后 %d 秒内仍有快照；60 秒冒烟采集通常不够）" % (R["error"], R["horizons"][0]))
+        P("")
+        L.extend(gap_table(R["gaps"]))
         return "\n".join(L) + "\n"
     span_h = (R["t1"] - R["t0"]) / 3600
     G = R["gaps"]
@@ -635,13 +649,7 @@ def report(R, title=None):
     if not warn:
         P("- 未发现缺口；样本长度 ≥ 72 小时且覆盖全部 24 个 UTC 小时。")
     P("")
-    P("| 合约 | 成交 | 带 id | id 缺口数 | 缺失 id | 采集器缺口记录 | 回补成交 | 旧格式漏抓标记 | 去重 |")
-    P("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for s, g in sorted(G.items(), key=lambda kv: (-(kv[1]["missing"] + kv[1]["legacy_flags"]), kv[0])):
-        if g["trades"] == 0 and not g["collector_gaps"]:
-            continue
-        P("| %s | %d | %d | %d | %d | %d | %d | %d | %d |" % (s, g["trades"], g["n_ids"], g["holes"], g["missing"],
-                                                           g["collector_gaps"], g["backfilled"], g["legacy_flags"], g["dupes"]))
+    L.extend(gap_table(G))
     P("")
     T = R["touch"]
     Q = R["quote"]

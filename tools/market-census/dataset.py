@@ -112,18 +112,23 @@ def load_unified(path, until=None, symbols=None):
         bk = ds.books.setdefault(r["s"], Book())
         bk.add(r["t"], r["b"], r["a"], r.get("bq"), r.get("aq"), r.get("m"), r.get("i"), r.get("f"))
     raw = collections.defaultdict(list)
+    extra_ids = collections.defaultdict(set)
     for f in sorted(glob.glob(os.path.join(path, "trades-*.ndjson.gz"))):
         for r in iter_ndjson_gz(f):
             if until and r.get("lt", 0) > until:
                 continue
             if symbols and r["s"] not in symbols:
                 continue
-            if r.get("k"):  # liquidation / assignment / ... : not an ordinary taker fill
+            if r.get("k"):  # liquidation / assignment / ...: not an ordinary taker fill, but its
+                if r.get("id") is not None:  # id still counts for the continuity check
+                    extra_ids[r["s"]].add(r["id"])
                 continue
             if not r.get("p") or not r.get("q") or r.get("side") not in ("buy", "sell"):
                 continue
             raw[r["s"]].append((r["t"], r["p"], r["q"], r["side"], r.get("id"), r.get("uid"), r.get("to")))
     _finish_trades(ds, raw)
+    for s_, xs in extra_ids.items():
+        ds.ids[s_] = sorted(set(ds.ids.get(s_, [])) | xs)
     for f in sorted(glob.glob(os.path.join(path, "gaps-*.ndjson.gz"))):
         for r in iter_ndjson_gz(f):
             if until and r.get("lt", 0) > until:

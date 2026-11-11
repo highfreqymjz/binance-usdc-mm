@@ -385,6 +385,26 @@ class KrakenGap(TmpDir):
         self.assertEqual(sorted(int(u[1:]) for u in uids), list(range(21, 401)))
         self.assertTrue(all(r["id"] is None and r["src"] == "exec" for r in rows if 151 <= int(r["uid"][1:]) <= 300))
 
+    def test_resume_does_not_rewrite_old_trades(self):
+        """Regression: after a restart the 2nd poll must not re-write trades from before the stop."""
+        clock = FakeClock()
+        fake = FakeKraken()
+        w = HourlyWriter(self.tmp, "kraken")
+
+        def mk():
+            return kr.KrakenFutures(fake, w, State(os.path.join(w.dir, "state.json")), FakeStopper(clock),
+                                    clock=clock, log=lambda *_: None, book_interval=0, max_rps=100)
+        fake.n = 100
+        mk().poll_trades("PF_X")          # ids 1..100, then the process stops
+        ad = mk()                         # restart: empty uid cache, state says last_id=100
+        fake.n = 110
+        ad.poll_trades("PF_X")
+        fake.n = 120
+        ad.poll_trades("PF_X")
+        ids = [int(r["uid"][1:]) for r in self.read("kraken", "trades")]
+        self.assertEqual(sorted(ids), list(range(1, 121)))
+        self.assertEqual(self.read("kraken", "gaps"), [])
+
     def test_adaptive_interval(self):
         clock = FakeClock()
         ad = kr.KrakenFutures(None, HourlyWriter(self.tmp, "kraken"), State(os.path.join(self.tmp, "s.json")),
