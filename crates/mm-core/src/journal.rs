@@ -3,6 +3,13 @@
 //! Frame: `u32 LE length | JSON record | SHA-256(JSON record)`, written with one
 //! `write_all`. A crash can still leave a strict prefix of the final frame; the
 //! tail is then Torn. Anything else that fails validation is Corrupt.
+//!
+//! Two formats, chosen by the magic of segment 0 and kept for the life of
+//! the journal. `BMMWAL01` (V1): 8-byte header, chain starts at sequence 1,
+//! `previous_hash` is a JSON array of 32 integers. `BMMWAL02` (V2): 48-byte
+//! header naming the first sequence and previous hash (a chain may start
+//! after a checkpoint), `previous_hash` is 64 lowercase hex digits. V1
+//! journals are still read, resumed and appended to in V1.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,13 +20,87 @@ use std::{
 };
 use trading_types::Result;
 const MAGIC: &[u8; 8] = b"BMMWAL01";
+const MAGIC_V2: &[u8; 8] = b"BMMWAL02";
+/// On-disk record format of one journal (see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    V1,
+    V2,
+}
+impl Format {
+    /// Bytes before the first frame of segment 0.
+    fn head(self) -> u64 {
+        match self {
+            Format::V1 => 8,
+            Format::V2 => SEGMENT_HEADER,
+        }
+    }
+}
 /// Length prefix plus checksum.
 const FRAMING: u64 = 36;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
     pub sequence: u64,
+    /// Read from either format; serialized here in V1 form.
+    #[serde(deserialize_with = "either_hash")]
     pub previous_hash: [u8; 32],
     pub payload: serde_json::Value,
+}
+/// V1 integer array or V2 hex string.
+fn either_hash<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<[u8; 32], D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Bytes([u8; 32]),
+        Hex(String),
+    }
+    match Either::deserialize(deserializer)? {
+        Either::Bytes(bytes) => Ok(bytes),
+        Either::Hex(text) => {
+            parse_hex(&text).ok_or_else(|| serde::de::Error::custom("invalid hex hash"))
+        }
+    }
+}
+/// 64 lowercase hex digits.
+pub fn parse_hex(text: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0; 32];
+    for (i, pair) in bytes.chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+#[derive(Serialize)]
+struct WireV2<'a, T: Serialize> {
+    sequence: u64,
+    previous_hash: &'a str,
+    payload: &'a T,
+}
+/// The record bytes `format` writes.
+fn encode<T: Serialize>(
+    format: Format,
+    sequence: u64,
+    previous: [u8; 32],
+    payload: &T,
+) -> Result<Vec<u8>> {
+    match format {
+        Format::V1 => serde_json::to_vec(&Record {
+            sequence,
+            previous_hash: previous,
+            payload: serde_json::to_value(payload).map_err(err)?,
+        }),
+        Format::V2 => serde_json::to_vec(&WireV2 {
+            sequence,
+            previous_hash: &hex(&previous),
+            payload,
+        }),
+    }
+    .map_err(err)
 }
 /// What a resume may do with an incomplete final frame. Damage anywhere else
 /// is refused under every policy.
@@ -81,7 +162,7 @@ impl DurableWrite for File {
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn directory(path: &Path) -> &Path {
@@ -101,14 +182,15 @@ fn check_capacity(max_record: usize) -> Result<()> {
 }
 /// Decide whether a short final frame is a prefix of the record this chain
 /// would have written next. `partial` is everything after the length prefix.
-fn check_torn(partial: &[u8], length: usize, sequence: u64, previous: [u8; 32]) -> Result<()> {
-    // Field order is fixed by `Record`, so the head of the next frame is known.
-    let mut expected = serde_json::to_vec(&Record {
-        sequence,
-        previous_hash: previous,
-        payload: serde_json::Value::Null,
-    })
-    .map_err(err)?;
+fn check_torn(
+    format: Format,
+    partial: &[u8],
+    length: usize,
+    sequence: u64,
+    previous: [u8; 32],
+) -> Result<()> {
+    // Field order is fixed by the format, so the head of the next frame is known.
+    let mut expected = encode(format, sequence, previous, &serde_json::Value::Null)?;
     expected.truncate(expected.len() - b"null}".len());
     let body = &partial[..partial.len().min(length)];
     let shared = body.len().min(expected.len());
@@ -190,9 +272,21 @@ fn segments(path: &Path) -> Result<Vec<(u64, PathBuf)>> {
     all.extend(found.into_iter().map(|i| (i, segment_path(path, i))));
     Ok(all)
 }
+/// A retained segment before the active one.
+#[derive(Debug, Clone)]
+struct Sealed {
+    index: u64,
+    path: PathBuf,
+    bytes: u64,
+    /// Sequence of its first record (or of the next one, when empty).
+    first: u64,
+}
 /// Sequential validator over the retained segments, each with a length
 /// snapshot taken when it is opened.
 struct Scan {
+    format: Format,
+    /// First sequence of the open segment.
+    first: u64,
     segments: Vec<(u64, PathBuf)>,
     /// Position in `segments` of the open file.
     current: usize,
@@ -203,7 +297,7 @@ struct Scan {
     offset: u64,
     end: u64,
     /// Validated sizes of the segments before the open one.
-    sealed: Vec<(u64, PathBuf, u64)>,
+    sealed: Vec<Sealed>,
     next: u64,
     hash: [u8; 32],
     /// Segment 0 handle holding the writer lock.
@@ -226,20 +320,33 @@ impl Scan {
         let end = file.metadata().map_err(err)?.len();
         let mut magic = [0; 8];
         file.read_exact(&mut magic).map_err(err)?;
-        if &magic != MAGIC {
+        let (format, next, hash) = if &magic == MAGIC {
+            (Format::V1, 1, [0; 32])
+        } else if &magic == MAGIC_V2 {
+            if end < SEGMENT_HEADER {
+                return Err("journal header missing".into());
+            }
+            let mut header = [0; (SEGMENT_HEADER - 8) as usize];
+            file.read_exact(&mut header).map_err(err)?;
+            // A damaged start or hash fails the chain check of the first frame.
+            let start = u64::from_le_bytes(header[..8].try_into().map_err(err)?);
+            (Format::V2, start, header[8..].try_into().map_err(err)?)
+        } else {
             return Err("journal schema mismatch".into());
-        }
+        };
         Ok(Self {
+            format,
+            first: next,
             segments,
             current: 0,
             writable,
             file,
             max_record,
-            offset: 8,
+            offset: format.head(),
             end,
             sealed: Vec::new(),
-            next: 1,
-            hash: [0; 32],
+            next,
+            hash,
             anchor,
         })
     }
@@ -276,7 +383,13 @@ impl Scan {
         } else if start <= self.next {
             return Err("journal chain failure across archived segments".into());
         }
-        self.sealed.push((index, path, self.end));
+        self.sealed.push(Sealed {
+            index,
+            path,
+            bytes: self.end,
+            first: self.first,
+        });
+        self.first = start;
         self.current += 1;
         self.file = file;
         self.offset = SEGMENT_HEADER;
@@ -314,7 +427,7 @@ impl Scan {
         if remaining < frame {
             let mut partial = vec![0; (remaining - 4) as usize];
             self.file.read_exact(&mut partial).map_err(err)?;
-            check_torn(&partial, n, self.next, self.hash)?;
+            check_torn(self.format, &partial, n, self.next, self.hash)?;
             return Ok(Step::Torn);
         }
         let mut bytes = vec![0; n];
@@ -486,6 +599,7 @@ impl Default for GroupCommit {
 /// `Journal::set_barrier`.
 pub type Barrier = Box<dyn FnMut() -> Result<()> + Send>;
 pub struct Journal {
+    format: Format,
     file: Box<dyn DurableWrite>,
     /// Logical chain head, including pending (not yet durable) records.
     next: u64,
@@ -514,8 +628,16 @@ pub struct Journal {
     active: u64,
     /// Logical size of the active segment, including pending frames.
     active_bytes: u64,
-    /// Retained segments before the active one: (index, path, bytes).
-    sealed: Vec<(u64, PathBuf, u64)>,
+    /// First sequence of the active segment.
+    active_first: u64,
+    /// Retained segments before the active one.
+    sealed: Vec<Sealed>,
+}
+/// Where a new journal's chain starts.
+struct Start {
+    format: Format,
+    next: u64,
+    hash: [u8; 32],
 }
 impl Journal {
     #[cfg(any(test, feature = "fault-injection"))]
@@ -528,25 +650,30 @@ impl Journal {
     ) -> Self {
         Self::segmented_writer(
             file,
-            (next, hash),
+            Start {
+                format: Format::V2,
+                next,
+                hash,
+            },
             max_record,
             PathBuf::new(),
             None,
-            (0, bytes),
+            (0, bytes, next),
             Vec::new(),
         )
     }
     fn segmented_writer(
         file: Box<dyn DurableWrite>,
-        (next, hash): (u64, [u8; 32]),
+        Start { format, next, hash }: Start,
         max_record: usize,
         path: PathBuf,
         anchor: Option<File>,
-        (active, active_bytes): (u64, u64),
-        sealed: Vec<(u64, PathBuf, u64)>,
+        (active, active_bytes, active_first): (u64, u64, u64),
+        sealed: Vec<Sealed>,
     ) -> Self {
-        let bytes = sealed.iter().map(|s| s.2).sum::<u64>() + active_bytes;
+        let bytes = sealed.iter().map(|s| s.bytes).sum::<u64>() + active_bytes;
         Self {
+            format,
             file,
             next,
             hash,
@@ -567,11 +694,26 @@ impl Journal {
             segment_bytes: None,
             active,
             active_bytes,
+            active_first,
             sealed,
         }
     }
+    /// A new V2 journal whose chain starts at sequence 1.
     pub fn create(path: &Path, max_record: usize) -> Result<Self> {
+        Self::create_at(path, max_record, 1, [0; 32])
+    }
+    /// A new V2 journal whose first record will be `next`, chained to
+    /// `previous`: the continuation of a chain covered by a checkpoint.
+    pub fn create_at(
+        path: &Path,
+        max_record: usize,
+        next: u64,
+        previous: [u8; 32],
+    ) -> Result<Self> {
         check_capacity(max_record)?;
+        if next == 0 {
+            return Err("journal chain cannot start at sequence zero".into());
+        }
         let mut options = OpenOptions::new();
         options.write(true).read(true).create_new(true);
         #[cfg(unix)]
@@ -584,19 +726,40 @@ impl Journal {
         }
         let mut file = options.open(path).map_err(err)?;
         file.try_lock().map_err(err)?;
-        file.write_all(MAGIC).map_err(err)?;
+        let mut header = Vec::with_capacity(SEGMENT_HEADER as usize);
+        header.extend_from_slice(MAGIC_V2);
+        header.extend_from_slice(&next.to_le_bytes());
+        header.extend_from_slice(&previous);
+        file.write_all(&header).map_err(err)?;
         file.sync_all().map_err(err)?;
         sync_directory(directory(path))?;
         let anchor = file.try_clone().map_err(err)?;
         Ok(Self::segmented_writer(
             Box::new(file),
-            (1, [0; 32]),
+            Start {
+                format: Format::V2,
+                next,
+                hash: previous,
+            },
             max_record,
             path.to_path_buf(),
             Some(anchor),
-            (0, 8),
+            (0, SEGMENT_HEADER, next),
             Vec::new(),
         ))
+    }
+    /// Record format of this journal.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+    /// Logical chain head: the next sequence and the hash of the last record
+    /// accepted (pending ones included).
+    pub fn head(&self) -> (u64, [u8; 32]) {
+        (self.next, self.hash)
+    }
+    /// Bytes counted against the budget: retained segments plus pending frames.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
     }
     /// Rotate to a new segment file before a record would grow the active one
     /// past `limit`. None (default) keeps one file. Each segment starts with a
@@ -626,16 +789,42 @@ impl Journal {
     /// the operator's to ship or delete. Resume and readers start the chain
     /// again at the first retained continuation segment.
     pub fn archive_sealed(&mut self, keep: usize) -> Result<Vec<PathBuf>> {
+        let movable = self.sealed.iter().filter(|s| s.index > 0).count();
+        self.archive_oldest(movable.saturating_sub(keep))
+    }
+    /// Move to `archive/` every sealed continuation segment whose records all
+    /// have sequences up to `sequence`, oldest first: the part of the chain a
+    /// durable checkpoint at `sequence` covers. Segment 0 stays.
+    pub fn archive_through(&mut self, sequence: u64) -> Result<Vec<PathBuf>> {
+        let mut count = 0;
+        for (position, segment) in self.sealed.iter().enumerate() {
+            let next_first = self
+                .sealed
+                .get(position + 1)
+                .map_or(self.active_first, |s| s.first);
+            if segment.index == 0 {
+                continue;
+            }
+            // The segment ends just before the next one starts.
+            if next_first.saturating_sub(1) > sequence {
+                break;
+            }
+            count += 1;
+        }
+        self.archive_oldest(count)
+    }
+    /// Move the `count` oldest sealed continuation segments to `archive/`.
+    fn archive_oldest(&mut self, count: usize) -> Result<Vec<PathBuf>> {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
         let movable: Vec<_> = self
             .sealed
             .iter()
-            .filter(|s| s.0 > 0)
-            .map(|s| s.0)
+            .filter(|s| s.index > 0)
+            .map(|s| s.index)
             .collect();
-        let count = movable.len().saturating_sub(keep);
+        let count = count.min(movable.len());
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -658,9 +847,9 @@ impl Journal {
             let position = self
                 .sealed
                 .iter()
-                .position(|s| s.0 == index)
+                .position(|s| s.index == index)
                 .ok_or("sealed segment missing")?;
-            let (_, path, bytes) = self.sealed[position].clone();
+            let Sealed { path, bytes, .. } = self.sealed[position].clone();
             let target = archive.join(path.file_name().ok_or("segment without a name")?);
             if target.exists() {
                 return Err("archived journal segment already exists".into());
@@ -703,9 +892,15 @@ impl Journal {
         std::fs::rename(&temporary, &path).map_err(err)?;
         sync_directory(directory(&path))?;
         let previous = segment_path(&self.path, self.active);
-        self.sealed.push((self.active, previous, self.active_bytes));
+        self.sealed.push(Sealed {
+            index: self.active,
+            path: previous,
+            bytes: self.active_bytes,
+            first: self.active_first,
+        });
         self.file = Box::new(file);
         self.active = index;
+        self.active_first = self.next;
         self.active_bytes = SEGMENT_HEADER;
         self.bytes_written += SEGMENT_HEADER;
         self.durable = (self.next, self.hash, self.bytes_written, self.active_bytes);
@@ -713,7 +908,11 @@ impl Journal {
         Ok(())
     }
     fn rotation_due(&self, frame: u64) -> bool {
-        let header = if self.active == 0 { 8 } else { SEGMENT_HEADER };
+        let header = if self.active == 0 {
+            self.format.head()
+        } else {
+            SEGMENT_HEADER
+        };
         self.segment_bytes
             .is_some_and(|limit| self.active_bytes > header && self.active_bytes + frame > limit)
     }
@@ -872,12 +1071,8 @@ impl Journal {
             return Err("journal writer poisoned".into());
         }
         let payload = serde_json::to_value(event).map_err(err)?;
-        let record = Record {
-            sequence: self.next,
-            previous_hash: self.hash,
-            payload,
-        };
-        let bytes = serde_json::to_vec(&record).map_err(err)?;
+        let sequence = self.next;
+        let bytes = encode(self.format, sequence, self.hash, &payload)?;
         if bytes.len() > self.max_record {
             return Err("record capacity exceeded".into());
         }
@@ -925,7 +1120,7 @@ impl Journal {
         self.bytes_written = resulting_bytes;
         self.active_bytes += frame;
         self.next = next;
-        Ok(record.sequence)
+        Ok(sequence)
     }
     /// Acquire the execution fence before reading, and keep it for the entire
     /// writer lifetime. An incomplete or corrupt tail is never silently repaired.
@@ -979,11 +1174,15 @@ impl Journal {
         Ok((
             Self::segmented_writer(
                 Box::new(scan.file),
-                (scan.next, scan.hash),
+                Start {
+                    format: scan.format,
+                    next: scan.next,
+                    hash: scan.hash,
+                },
                 max_record,
                 path.to_path_buf(),
                 scan.anchor,
-                (active, scan.offset),
+                (active, scan.offset, scan.first),
                 scan.sealed,
             ),
             repaired,
@@ -1406,12 +1605,7 @@ pub mod fault_tests {
     #[test]
     fn every_partial_wal_write_and_sync_failure_poison_the_writer() {
         let event = serde_json::json!({"intent":"fixture"});
-        let bytes = serde_json::to_vec(&Record {
-            sequence: 1,
-            previous_hash: [0; 32],
-            payload: event.clone(),
-        })
-        .unwrap();
+        let bytes = encode(Format::V2, 1, [0; 32], &event).unwrap();
         let frame_len = 4 + bytes.len() + 32;
         for cut in 0..=frame_len {
             let mut journal = Journal::writer(
@@ -1430,5 +1624,171 @@ pub mod fault_tests {
             assert_eq!(journal.hash, [0; 32]);
             assert!(journal.append(&event).unwrap_err().contains("poisoned"));
         }
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::group_commit_tests::tempdir;
+    use super::*;
+
+    const MAX: usize = 1 << 16;
+
+    /// A journal as the V1 writer laid it out: 8-byte magic, integer-array
+    /// `previous_hash`.
+    pub(crate) fn write_v1(path: &Path, payloads: &[serde_json::Value]) {
+        let mut bytes = MAGIC.to_vec();
+        let mut previous = [0u8; 32];
+        for (i, payload) in payloads.iter().enumerate() {
+            let body = serde_json::to_vec(&Record {
+                sequence: i as u64 + 1,
+                previous_hash: previous,
+                payload: payload.clone(),
+            })
+            .unwrap();
+            assert!(body.starts_with(b"{\"sequence\":") && body.contains(&b'['));
+            bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&body);
+            previous = Sha256::digest(&body).into();
+            bytes.extend_from_slice(&previous);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+    fn bodies(path: &Path, head: usize) -> Vec<String> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut offset = head;
+        let mut out = Vec::new();
+        while offset < bytes.len() {
+            let n = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            out.push(String::from_utf8(bytes[offset + 4..offset + 4 + n].to_vec()).unwrap());
+            offset += n + 36;
+        }
+        out
+    }
+
+    #[test]
+    fn new_journals_store_the_previous_hash_as_hex() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, MAX).unwrap();
+        journal.append(&"a").unwrap();
+        journal.append(&"b").unwrap();
+        assert_eq!(journal.format(), Format::V2);
+        drop(journal);
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC_V2);
+        let rows = bodies(&path, 48);
+        assert!(
+            rows[0].starts_with(&format!(
+                "{{\"sequence\":1,\"previous_hash\":\"{}\"",
+                "0".repeat(64)
+            )),
+            "{}",
+            rows[0]
+        );
+        let first: [u8; 32] = Sha256::digest(rows[0].as_bytes()).into();
+        assert!(rows[1].contains(&format!("\"previous_hash\":\"{}\"", hex(&first))));
+        assert!(rows.iter().all(|r| !r.contains('[')), "{rows:?}");
+        let read = Journal::read(&path, MAX).unwrap();
+        assert_eq!(read[1].previous_hash, first);
+    }
+
+    #[test]
+    fn v1_journals_are_read_resumed_and_extended_in_v1() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        write_v1(
+            &path,
+            &[serde_json::json!("a"), serde_json::json!({"b": 2})],
+        );
+        assert_eq!(Journal::read(&path, MAX).unwrap().len(), 2);
+        let (mut journal, _) =
+            Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
+        assert_eq!(journal.format(), Format::V1);
+        assert_eq!(journal.head().0, 3);
+        journal.append(&"c").unwrap();
+        drop(journal);
+        let rows = bodies(&path, 8);
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows[2].starts_with("{\"sequence\":3,\"previous_hash\":["),
+            "{}",
+            rows[2]
+        );
+        let read = Journal::read(&path, MAX).unwrap();
+        assert_eq!(read[2].payload, serde_json::json!("c"));
+        // A torn V1 tail is still a torn tail, not corruption.
+        let length = std::fs::metadata(&path).unwrap().len();
+        for cut in [
+            1,
+            20,
+            40,
+            length - 8 - 2 * 36 - (rows[0].len() + rows[1].len()) as u64 - 1,
+        ] {
+            let copy = t.path().join(format!("cut{cut}.wal"));
+            std::fs::copy(&path, &copy).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&copy)
+                .unwrap()
+                .set_len(length - cut)
+                .unwrap();
+            assert!(
+                matches!(
+                    Journal::inspect_tail(&copy, MAX).unwrap(),
+                    Tail::Torn { .. }
+                ),
+                "cut={cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_journal_can_start_its_chain_after_a_checkpoint() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let previous = [7u8; 32];
+        let mut journal = Journal::create_at(&path, MAX, 101, previous).unwrap();
+        assert_eq!(journal.head(), (101, previous));
+        assert_eq!(journal.append(&"x").unwrap(), 101);
+        drop(journal);
+        let read = Journal::read(&path, MAX).unwrap();
+        assert_eq!((read[0].sequence, read[0].previous_hash), (101, previous));
+        let (mut journal, _) =
+            Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
+        assert_eq!(journal.append(&"y").unwrap(), 102);
+        assert!(Journal::create_at(&t.path().join("zero.wal"), MAX, 0, previous).is_err());
+    }
+
+    #[test]
+    fn archive_through_moves_only_segments_a_checkpoint_covers() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, MAX).unwrap();
+        journal.set_segment_bytes(Some(400)).unwrap();
+        for i in 0..40u64 {
+            journal.append(&format!("record {i:04}")).unwrap();
+        }
+        let sealed = journal.sealed.clone();
+        assert!(sealed.len() > 4);
+        // Segment 2 ends just before segment 3 starts.
+        let end_of_two = sealed[3].first - 1;
+        assert!(
+            journal.archive_through(end_of_two - 1).unwrap().len() == 1,
+            "segment 1 only"
+        );
+        let moved = journal.archive_through(end_of_two).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(moved[0].ends_with("archive/j.wal.seg000002"));
+        assert!(journal.archive_through(0).unwrap().is_empty());
+        drop(journal);
+        let kept: Vec<_> = Journal::read(&path, MAX)
+            .unwrap()
+            .iter()
+            .map(|r| r.sequence)
+            .collect();
+        // Segment 0 and everything from segment 3 on.
+        assert_eq!(kept[0], 1);
+        assert!(kept.contains(&sealed[3].first));
+        assert!(!kept.contains(&end_of_two));
     }
 }
