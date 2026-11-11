@@ -543,6 +543,14 @@ impl RecordReader {
     pub fn torn(&self) -> Option<&TornTail> {
         self.torn.as_ref()
     }
+    /// Chain head after the last validated record: its next sequence and
+    /// frame hash.
+    pub fn head(&self) -> (u64, [u8; 32]) {
+        (self.scan.next, self.scan.hash)
+    }
+    pub fn format(&self) -> Format {
+        self.scan.format
+    }
 }
 impl Iterator for RecordReader {
     type Item = Result<Record>;
@@ -608,6 +616,8 @@ pub struct Journal {
     poisoned: bool,
     /// Logical size, including pending frames; every budget check uses it.
     bytes_written: u64,
+    /// Bytes staged by this writer, never reduced by archiving.
+    appended: u64,
     maximum_bytes: Option<u64>,
     /// Distances below `maximum_bytes`; `reserved_bytes <= soft_bytes`.
     soft_bytes: u64,
@@ -680,6 +690,7 @@ impl Journal {
             max_record,
             poisoned: false,
             bytes_written: bytes,
+            appended: 0,
             maximum_bytes: None,
             soft_bytes: 0,
             reserved_bytes: 0,
@@ -756,6 +767,10 @@ impl Journal {
     /// accepted (pending ones included).
     pub fn head(&self) -> (u64, [u8; 32]) {
         (self.next, self.hash)
+    }
+    /// Bytes this writer has staged; archiving does not reduce it.
+    pub fn appended_bytes(&self) -> u64 {
+        self.appended
     }
     /// Bytes counted against the budget: retained segments plus pending frames.
     pub fn bytes_written(&self) -> u64 {
@@ -1117,6 +1132,7 @@ impl Journal {
         self.pending_records += 1;
         self.pending_since.get_or_insert_with(Instant::now);
         self.hash = hash;
+        self.appended += resulting_bytes - self.bytes_written;
         self.bytes_written = resulting_bytes;
         self.active_bytes += frame;
         self.next = next;

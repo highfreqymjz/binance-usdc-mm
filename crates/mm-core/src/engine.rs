@@ -5,7 +5,7 @@ use crate::{
     Result,
     contracts::Contract,
     joint::control::{Action, Command, Delivered, Plan},
-    journal::{Class, Journal, TailPolicy, TornTail},
+    journal::{Class, Format, Journal, TailPolicy, TornTail},
     ledger::{Ledger, Trade},
     orders::{Order, Pending},
     risk::RiskMandate,
@@ -13,7 +13,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Halt latched when the core journal passes its soft byte watermark.
@@ -2584,16 +2584,293 @@ pub struct Engine {
     journal: Journal,
     /// Group commit for observation records (see `Engine::deferrable`).
     group: bool,
+    /// Segment 0 of the core journal; checkpoints live next to it.
+    path: PathBuf,
+    checkpoints: Option<CheckpointPolicy>,
+    /// Checkpoints known to continue this chain, oldest first: the one resume
+    /// started from and every one written since.
+    verified: Vec<(u64, PathBuf)>,
+    /// Journal head sequence and appended bytes at the last checkpoint.
+    since: (u64, u64),
+}
+/// When the engine writes kernel checkpoints and how many it keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointPolicy {
+    /// Checkpoint once this many records follow the last one.
+    pub every_records: u64,
+    /// Checkpoint once this many journal bytes follow the last one.
+    pub every_bytes: u64,
+    /// Verified checkpoints kept; journal segments are archived only once
+    /// this many exist, and only those the oldest kept one covers.
+    pub retained: usize,
+}
+impl CheckpointPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if self.every_records == 0 || self.every_bytes == 0 || self.retained == 0 {
+            return Err("checkpoint interval and retention must be positive".into());
+        }
+        Ok(())
+    }
+}
+/// A durable checkpoint and what it let the engine retire.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckpointReport {
+    pub sequence: u64,
+    pub path: PathBuf,
+    pub bytes: u64,
+    /// Older checkpoints deleted.
+    pub removed: Vec<PathBuf>,
+    /// Core journal segments moved to `archive/`.
+    pub archived: Vec<PathBuf>,
+}
+/// How a resume rebuilt the kernel state.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ResumeOrigin {
+    /// Journal sequence of the checkpoint resumed from; None: full replay.
+    pub checkpoint: Option<u64>,
+    /// Checkpoints tried first and refused, with the reason.
+    pub rejected: Vec<String>,
+    /// Journal records applied on top of the checkpoint (or from scratch).
+    pub replayed: u64,
+}
+pub struct Resumed {
+    pub engine: Engine,
+    pub repaired: Option<TornTail>,
+    pub origin: ResumeOrigin,
+}
+/// Payload form of `event` in a journal of `format`.
+fn wire(_state: Option<&State>, _format: Format, event: &Event) -> Result<serde_json::Value> {
+    serde_json::to_value(event).map_err(|e| e.to_string())
+}
+/// Inverse of `wire`, given the state the event was applied to.
+fn unwire(_state: Option<&State>, _format: Format, payload: &serde_json::Value) -> Result<Event> {
+    serde_json::from_value(payload.clone()).map_err(|e| e.to_string())
+}
+/// Deterministic replay of journal records, from scratch or on top of a
+/// checkpoint. A refusal it records in `mismatch` means the checkpoint does
+/// not belong to this chain; any other error is the journal's.
+struct Replay {
+    format: Format,
+    /// Checkpoint sequence and chain hash.
+    base: Option<(u64, [u8; 32])>,
+    state: Option<State>,
+    expected: u64,
+    linked: bool,
+    replayed: u64,
+    mismatch: Option<String>,
+    /// Re-encode each applied event for a journal of this format.
+    target: Option<Format>,
+}
+impl Replay {
+    fn scratch(format: Format) -> Self {
+        Self {
+            format,
+            base: None,
+            state: None,
+            expected: 1,
+            linked: true,
+            replayed: 0,
+            mismatch: None,
+            target: None,
+        }
+    }
+    fn from(format: Format, checkpoint: crate::checkpoint::Checkpoint) -> Result<Self> {
+        let hash = checkpoint.chain_hash()?;
+        let sequence = checkpoint.header.sequence;
+        Ok(Self {
+            format,
+            base: Some((sequence, hash)),
+            state: Some(checkpoint.state),
+            expected: sequence
+                .checked_add(1)
+                .ok_or("checkpoint sequence overflow")?,
+            linked: false,
+            replayed: 0,
+            mismatch: None,
+            target: None,
+        })
+    }
+    fn refuse(&mut self, reason: String) -> String {
+        if self.base.is_some() {
+            self.mismatch = Some(reason.clone());
+        }
+        reason
+    }
+    /// Apply one validated record; None when the checkpoint covers it, else
+    /// its payload for `target` (the record's own payload without one).
+    fn visit(&mut self, record: &crate::journal::Record) -> Result<Option<serde_json::Value>> {
+        if let Some((sequence, hash)) = self.base {
+            if record.sequence <= sequence {
+                return Ok(None);
+            }
+            if !self.linked {
+                if record.previous_hash != hash {
+                    return Err(self.refuse(format!(
+                        "record {} does not continue the checkpoint chain hash",
+                        record.sequence
+                    )));
+                }
+                self.linked = true;
+            }
+        }
+        if record.sequence != self.expected {
+            return Err(self.refuse(format!(
+                "core journal record {} missing (archived without a covering checkpoint)",
+                self.expected
+            )));
+        }
+        let result = (|| {
+            let event = unwire(self.state.as_ref(), self.format, &record.payload)?;
+            let payload = match self.target {
+                Some(format) => wire(self.state.as_ref(), format, &event)?,
+                None => serde_json::Value::Null,
+            };
+            match (&mut self.state, &event) {
+                (None, Event::Initialize(config)) => {
+                    self.state = Some(State::new((**config).clone())?)
+                }
+                (Some(state), event) => state.apply_inner(event)?,
+                _ => return Err("core journal missing initialization".to_string()),
+            }
+            Ok(payload)
+        })();
+        let payload = result.map_err(|e| self.refuse(e))?;
+        self.expected += 1;
+        self.replayed += 1;
+        Ok(Some(payload))
+    }
+    /// The rebuilt state, given the journal head after the last record.
+    fn finish(&mut self, head: (u64, [u8; 32])) -> Result<(State, ResumeOrigin)> {
+        if let Some((sequence, hash)) = self.base
+            && !self.linked
+            && head != (sequence + 1, hash)
+        {
+            return Err(self.refuse("checkpoint is not at the journal chain head".into()));
+        }
+        let state = self.state.take().ok_or("empty core journal")?;
+        Ok((
+            state,
+            ResumeOrigin {
+                checkpoint: self.base.map(|b| b.0),
+                rejected: Vec::new(),
+                replayed: self.replayed,
+            },
+        ))
+    }
 }
 impl Engine {
+    fn assemble(state: State, journal: Journal, path: &Path) -> Self {
+        let since = (journal.head().0, journal.appended_bytes());
+        Self {
+            state,
+            journal,
+            group: false,
+            path: path.to_path_buf(),
+            checkpoints: None,
+            verified: Vec::new(),
+            since,
+        }
+    }
     pub fn create(path: &Path, config: Config, max_record: usize) -> Result<Self> {
         let state = State::new(config.clone())?;
         let mut journal = Journal::create(path, max_record)?;
         journal.append(&Event::Initialize(Box::new(config)))?;
-        Ok(Self {
-            state,
-            journal,
-            group: false,
+        Ok(Self::assemble(state, journal, path))
+    }
+    /// Offline: checkpoint the journal at `path` after record `through`, by
+    /// a read-only full replay. The journal is not modified and may be in
+    /// use; a resume verifies the checkpoint against the chain like any
+    /// other. Lets an existing (V1) journal be checkpointed and archived.
+    pub fn write_checkpoint_offline(
+        path: &Path,
+        max_record: usize,
+        through: u64,
+    ) -> Result<PathBuf> {
+        let mut reader = Journal::reader(path, max_record)?;
+        let mut replay = Replay::scratch(reader.format());
+        let mut hash = None;
+        for row in reader.by_ref() {
+            let row = row?;
+            if row.sequence > through {
+                hash = Some(row.previous_hash);
+                break;
+            }
+            replay.visit(&row)?;
+        }
+        let (next, head) = reader.head();
+        let hash = match hash {
+            Some(hash) => hash,
+            None if next == through + 1 => head,
+            None => return Err("checkpoint sequence beyond the journal".into()),
+        };
+        if replay.expected != through + 1 {
+            return Err("checkpoint sequence before the first record".into());
+        }
+        let (state, _) = replay.finish((through + 1, hash))?;
+        let bytes = crate::checkpoint::encode(&state, through, hash)?;
+        crate::checkpoint::write_with(path, through, &bytes, &mut |_| Ok(()))
+    }
+    /// Write kernel checkpoints under `policy` (None: never).
+    pub fn set_checkpoint_policy(&mut self, policy: Option<CheckpointPolicy>) -> Result<()> {
+        if let Some(policy) = &policy {
+            policy.validate()?;
+        }
+        self.checkpoints = policy;
+        Ok(())
+    }
+    /// A checkpoint interval has passed.
+    pub fn checkpoint_due(&self) -> bool {
+        self.checkpoints.is_some_and(|policy| {
+            let (next, _) = self.journal.head();
+            next.saturating_sub(self.since.0) >= policy.every_records
+                || self.journal.appended_bytes().saturating_sub(self.since.1) >= policy.every_bytes
+        })
+    }
+    /// Make every accepted record durable, write a checkpoint of the state at
+    /// the chain head, drop checkpoints beyond the retained ones and archive
+    /// the core journal segments the oldest retained checkpoint covers.
+    pub fn checkpoint(&mut self) -> Result<CheckpointReport> {
+        self.checkpoint_with(&mut |_| Ok(()))
+    }
+    /// As `checkpoint`; `step` runs after each step and an error from it
+    /// stops there, as a crash would (fault injection).
+    pub fn checkpoint_with(
+        &mut self,
+        step: &mut dyn FnMut(crate::checkpoint::Step) -> Result<()>,
+    ) -> Result<CheckpointReport> {
+        use crate::checkpoint::{self, Step};
+        let retained = self.checkpoints.map_or(1, |p| p.retained);
+        self.journal.commit()?;
+        let (next, hash) = self.journal.head();
+        let sequence = next.checked_sub(1).ok_or("empty core journal")?;
+        let bytes = checkpoint::encode(&self.state, sequence, hash)?;
+        let path = checkpoint::write_with(&self.path, sequence, &bytes, step)?;
+        self.verified.retain(|v| v.0 != sequence);
+        self.verified.push((sequence, path.clone()));
+        self.since = (next, self.journal.appended_bytes());
+        let keep = self.verified.len().saturating_sub(retained);
+        self.verified.drain(..keep);
+        let oldest = self.verified[0].0;
+        let removed: Vec<PathBuf> = checkpoint::list(&self.path)?
+            .into_iter()
+            .filter(|(s, _)| *s < oldest)
+            .map(|(_, p)| p)
+            .collect();
+        checkpoint::remove(&removed)?;
+        step(Step::Pruned)?;
+        let archived = if self.verified.len() >= retained {
+            self.journal.archive_through(oldest)?
+        } else {
+            Vec::new()
+        };
+        step(Step::Archived)?;
+        Ok(CheckpointReport {
+            sequence,
+            path,
+            bytes: bytes.len() as u64,
+            removed,
+            archived,
         })
     }
     /// See `Journal::set_segment_bytes`.
@@ -2730,10 +3007,11 @@ impl Engine {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
         let class = self.journal_class(&event);
+        let payload = wire(Some(&self.state), self.journal.format(), &event)?;
         let sequence = if self.deferrable(&event) {
-            self.journal.append_deferred(&event, class)?
+            self.journal.append_deferred(&payload, class)?
         } else {
-            self.journal.append_class(&event, class)?
+            self.journal.append_class(&payload, class)?
         };
         self.state = next;
         Ok(sequence)
@@ -2819,27 +3097,73 @@ impl Engine {
         max_record: usize,
         policy: TailPolicy,
     ) -> Result<(Self, Option<TornTail>)> {
+        Self::resume_report(path, max_record, policy).map(|r| (r.engine, r.repaired))
+    }
+    /// Resume from the newest checkpoint that verifies and continues this
+    /// chain, replaying only the records after it; a checkpoint that fails
+    /// any check is reported and the next older one tried, then a full
+    /// replay, which needs every record since the first. The state is never
+    /// taken from a checkpoint the journal does not confirm.
+    pub fn resume_report(path: &Path, max_record: usize, policy: TailPolicy) -> Result<Resumed> {
+        let mut rejected = Vec::new();
+        let mut repaired = None;
+        for (_, candidate) in crate::checkpoint::list(path)? {
+            let checkpoint = match crate::checkpoint::load(&candidate) {
+                Ok(checkpoint) => checkpoint,
+                Err(reason) => {
+                    rejected.push(format!("{}: {reason}", candidate.display()));
+                    continue;
+                }
+            };
+            let sequence = checkpoint.header.sequence;
+            // The format is the journal's own; a mismatch fails the replay.
+            let format = Journal::reader(path, max_record)?.format();
+            let mut replay = Replay::from(format, checkpoint)?;
+            let attempt = Journal::resume_with_policy(path, max_record, policy, |record| {
+                replay.visit(record).map(|_| ())
+            });
+            let outcome = attempt.map(|(journal, torn)| {
+                repaired = repaired.take().or(torn);
+                let head = journal.head();
+                (journal, head)
+            });
+            match outcome {
+                Ok((journal, head)) => match replay.finish(head) {
+                    Ok((state, mut origin)) => {
+                        origin.rejected = rejected;
+                        let mut engine = Self::assemble(state, journal, path);
+                        engine.verified.push((sequence, candidate));
+                        engine.apply(Event::Restart)?;
+                        return Ok(Resumed {
+                            engine,
+                            repaired,
+                            origin,
+                        });
+                    }
+                    Err(reason) => rejected.push(format!("{}: {reason}", candidate.display())),
+                },
+                Err(reason) if replay.mismatch.is_some() => {
+                    rejected.push(format!("{}: {reason}", candidate.display()))
+                }
+                Err(reason) => return Err(reason),
+            }
+        }
+        let format = Journal::reader(path, max_record)?.format();
+        let mut replay = Replay::scratch(format);
         // Replay inside the visitor: a repair happens only after every complete
         // record has been accepted by the state machine.
-        let mut state: Option<State> = None;
-        let (journal, repaired) =
-            Journal::resume_with_policy(path, max_record, policy, |record| {
-                let event: Event =
-                    serde_json::from_value(record.payload.clone()).map_err(|e| e.to_string())?;
-                match (&mut state, event) {
-                    (None, Event::Initialize(config)) => state = Some(State::new(*config)?),
-                    (Some(state), event) => state.apply_inner(&event)?,
-                    _ => return Err("core journal missing initialization".into()),
-                }
-                Ok(())
-            })?;
-        let mut engine = Self {
-            state: state.ok_or("empty core journal")?,
-            journal,
-            group: false,
-        };
+        let (journal, torn) = Journal::resume_with_policy(path, max_record, policy, |record| {
+            replay.visit(record).map(|_| ())
+        })?;
+        let (state, mut origin) = replay.finish(journal.head())?;
+        origin.rejected = rejected;
+        let mut engine = Self::assemble(state, journal, path);
         engine.apply(Event::Restart)?;
-        Ok((engine, repaired))
+        Ok(Resumed {
+            engine,
+            repaired: repaired.or(torn),
+            origin,
+        })
     }
 }
 
@@ -3067,33 +3391,78 @@ impl Engine {
         if source == destination || maximum_records == 0 {
             return Err("invalid emergency journal bounds".into());
         }
-        let mut reader = Journal::reader_with_policy(source, max_record, policy)?;
-        let mut journal = Journal::create(destination, max_record)?;
-        let mut state = None;
-        for (index, row) in reader.by_ref().enumerate() {
-            if index >= maximum_records {
-                return Err("source journal exceeds takeover record bound".into());
+        let format = Journal::reader_with_policy(source, max_record, policy)?.format();
+        // Every source row read counts against the takeover bound.
+        let mut pass = |replay: &mut Replay,
+                        sink: &mut Option<Journal>|
+         -> Result<(u64, [u8; 32], Option<TornTail>)> {
+            let mut reader = Journal::reader_with_policy(source, max_record, policy)?;
+            for (index, row) in reader.by_ref().enumerate() {
+                if index >= maximum_records {
+                    return Err("source journal exceeds takeover record bound".into());
+                }
+                progress()?;
+                if let Some(wire) = replay.visit(&row?)?
+                    && let Some(journal) = sink
+                {
+                    journal.append(&wire)?;
+                }
             }
-            progress()?;
-            let row = row?;
-            let event: Event = serde_json::from_value(row.payload).map_err(|e| e.to_string())?;
-            match (&mut state, &event) {
-                (None, Event::Initialize(config)) => state = Some(State::new((**config).clone())?),
-                (Some(state), event) => state.apply_inner(event)?,
-                _ => return Err("source journal initialization missing".into()),
-            }
-            journal.append(&event)?;
-        }
-        let mut engine = Self {
-            state: state.ok_or("empty takeover source")?,
-            journal,
-            group: false,
+            let (next, hash) = reader.head();
+            Ok((next, hash, reader.torn().cloned()))
         };
+        // Newest checkpoint that verifies and continues the source chain.
+        let mut chosen = None;
+        for (_, candidate) in crate::checkpoint::list(source)? {
+            let Ok(checkpoint) = crate::checkpoint::load(&candidate) else {
+                continue;
+            };
+            let mut replay = Replay::from(format, checkpoint.clone())?;
+            let verified = pass(&mut replay, &mut None)
+                .and_then(|(next, hash, _)| replay.finish((next, hash)).map(|_| ()));
+            match verified {
+                Ok(()) => {
+                    chosen = Some(checkpoint);
+                    break;
+                }
+                Err(_) if replay.mismatch.is_some() => {}
+                Err(reason) => return Err(reason),
+            }
+        }
+        let (mut replay, journal) = match chosen {
+            Some(checkpoint) => {
+                // The fork continues the chain where the checkpoint stands.
+                let sequence = checkpoint.header.sequence;
+                let hash = checkpoint.chain_hash()?;
+                let journal = Journal::create_at(destination, max_record, sequence + 1, hash)?;
+                let bytes = crate::checkpoint::encode(&checkpoint.state, sequence, hash)?;
+                crate::checkpoint::write_with(destination, sequence, &bytes, &mut |_| Ok(()))?;
+                (Replay::from(format, checkpoint)?, journal)
+            }
+            None => (
+                Replay::scratch(format),
+                Journal::create(destination, max_record)?,
+            ),
+        };
+        replay.target = Some(journal.format());
+        let mut sink = Some(journal);
+        let (next, hash, torn) = pass(&mut replay, &mut sink)?;
+        let base = replay.base;
+        let (state, _) = replay
+            .finish((next, hash))
+            .map_err(|e| format!("takeover source: {e}"))?;
+        let journal = sink.ok_or("takeover journal missing")?;
+        let mut engine = Self::assemble(state, journal, destination);
+        if let Some((sequence, _)) = base {
+            engine
+                .verified
+                .push((sequence, crate::checkpoint::path(destination, sequence)));
+        }
         engine.apply(Event::Restart)?;
         engine.apply(Event::Trip {
             reason: "watchdog_takeover".into(),
         })?;
-        Ok((engine, reader.torn().cloned()))
+        Ok((engine, torn))
     }
 }
 
@@ -3104,11 +3473,7 @@ impl Engine {
     pub fn from_state(path: &Path, state: State, max_record: usize) -> Result<Self> {
         let mut journal = Journal::create(path, max_record)?;
         journal.append(&Event::Initialize(Box::new(state.config.clone())))?;
-        Ok(Self {
-            state,
-            journal,
-            group: false,
-        })
+        Ok(Self::assemble(state, journal, path))
     }
 }
 
