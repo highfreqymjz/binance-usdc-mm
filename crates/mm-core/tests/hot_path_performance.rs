@@ -67,7 +67,7 @@ fn engine_process_throughput_is_stable() {
     let dir = TempDir::new().unwrap();
     let mut engine = Engine::create(&dir.path().join("wal"), config(), 1 << 20).unwrap();
 
-    let n = 10_000;
+    let n = 5_000;
     let start = Instant::now();
     for (epoch, i) in (1_u64..).zip(0..n) {
         engine

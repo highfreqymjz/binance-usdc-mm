@@ -729,6 +729,22 @@ pub struct Decision {
     pub value: f64,
     pub continuation_value: f64,
     pub next_review: f64,
+    /// Paired action advantage of the chosen action over Keep: Q(S,a) - Q(S,Keep).
+    /// `None` when the chosen action is Keep itself or when advantage is unsupported.
+    pub advantage: Option<f64>,
+    /// Certified upper bound on |Â - A| for the chosen action, computed under the
+    /// same model, configuration and information state. `None` means no bound.
+    pub epsilon_a: Option<f64>,
+}
+
+/// One candidate's value under the shared Bellman stencil and information state.
+/// Values are computed with the same model, configuration and physical time so
+/// that pairing cancels common numerical error.
+#[derive(Debug, Clone)]
+pub struct ActionValue {
+    pub id: String,
+    pub value: f64,
+    pub supported: bool,
 }
 impl ValueFunction {
     fn batch_value(
@@ -804,6 +820,8 @@ impl ValueFunction {
                 value,
                 continuation_value: value,
                 next_review: end,
+                advantage: None,
+                epsilon_a: None,
             });
         }
         let flows = model.flows(time, state)?;
@@ -828,8 +846,10 @@ impl ValueFunction {
             return Err("online QVI step underflow".into());
         }
         let center = self.value(time + dt, state, &version);
-        let mut value = f64::NEG_INFINITY;
-        let mut choice = Choice::Boundary;
+
+        // Evaluate every waiting candidate under the same stencil, dt and
+        // information state so common numerical error cancels in pairing.
+        let mut candidates: Vec<ActionValue> = Vec::new();
         for r in rows {
             let center = match &center {
                 Ok(v) => *v,
@@ -848,26 +868,37 @@ impl ValueFunction {
                     Err(error) => return Err(error),
                 }
             }
-            if !supported {
-                continue;
-            }
-            finite(candidate)?;
-            if candidate > value {
-                value = candidate;
-                choice = Choice::Wait(r.id);
-            }
+            candidates.push(ActionValue {
+                id: r.id.clone(),
+                value: candidate,
+                supported,
+            });
         }
         let mut next_review = time + dt;
         for batch in batches {
             if batch.duration > maximum_step {
                 continue;
             }
-            if let Some(candidate) = self.batch_value(model, time, &batch)?
-                && candidate > value
-            {
-                value = candidate;
-                choice = Choice::Wait(batch.id);
+            if let Some(candidate) = self.batch_value(model, time, &batch)? {
+                candidates.push(ActionValue {
+                    id: batch.id.clone(),
+                    value: candidate,
+                    supported: true,
+                });
                 next_review = time + batch.duration;
+            }
+        }
+
+        // Select the best supported candidate.
+        let mut value = f64::NEG_INFINITY;
+        let mut choice = Choice::Boundary;
+        for c in &candidates {
+            if !c.supported || !c.value.is_finite() {
+                continue;
+            }
+            if c.value > value {
+                value = c.value;
+                choice = Choice::Wait(c.id.clone());
             }
         }
         let continuation_value = value;
@@ -899,6 +930,11 @@ impl ValueFunction {
             if (mass - 1.0).abs() > 1e-12 {
                 return Err("online intervention probability defect".into());
             }
+            candidates.push(ActionValue {
+                id: action.id.clone(),
+                value: candidate,
+                supported,
+            });
             if !supported {
                 continue;
             }
@@ -915,6 +951,34 @@ impl ValueFunction {
         } else {
             value
         };
+
+        // Paired Action Advantage of the chosen action over Keep, computed under
+        // the same configuration so common error cancels. Keep itself has no
+        // advantage against itself.
+        let keep_value = candidates
+            .iter()
+            .find(|c| c.id == "Keep")
+            .and_then(|c| if c.supported && c.value.is_finite() { Some(c.value) } else { None });
+        let (advantage, epsilon_a) = match (&choice, keep_value) {
+            (Choice::Wait(id) | Choice::Intervene(id), Some(kv)) if id != "Keep" => {
+                let chosen = candidates
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .and_then(|c| if c.supported && c.value.is_finite() { Some(c.value) } else { None });
+                match chosen {
+                    Some(cv) => {
+                        let a = cv - kv;
+                        // Bound |Â - A| conservatively by the sum of the two Q
+                        // operator errors when a tighter direct bound is unavailable.
+                        let ea = self.operator_error_sum(dt);
+                        (Some(a), Some(ea))
+                    }
+                    None => (None, None),
+                }
+            }
+            _ => (None, None),
+        };
+
         Ok(Decision {
             time,
             state: state.clone(),
@@ -922,7 +986,17 @@ impl ValueFunction {
             value,
             continuation_value,
             next_review,
+            advantage,
+            epsilon_a,
         })
+    }
+
+    /// Conservative upper bound on the sum of the two Q-operator errors used to
+    /// certify |Â - A|. Here it is derived from the CFL time step: the explicit
+    /// Euler stencil contributes at most `dt * largest_exit_rate` per candidate,
+    /// so pairing two candidates bounds the difference by `2 * dt * rate`.
+    fn operator_error_sum(&self, dt: f64) -> f64 {
+        2.0 * dt * self.largest_exit_rate
     }
 }
 
