@@ -73,6 +73,65 @@ impl SupportDomain {
             tolerance: self.tolerance,
         }
     }
+    /// Reusable support-domain admission check. Applied to the committed canonical
+    /// state before any observation label is emitted; duplicate of inline checks
+    // in `delivered` is intentional so the check can be invoked independently.
+    pub fn check(&self, state: &mm_core::engine::State) -> Result<()> {
+        let units = state.config.contract.units();
+        let tick = units.tick;
+        let lot = units.lot;
+        let bid = state
+            .book
+            .bids
+            .last_key_value()
+            .ok_or("canonical bid missing")?
+            .0;
+        let ask = state
+            .book
+            .asks
+            .first_key_value()
+            .ok_or("canonical ask missing")?
+            .0;
+        let spread = (*ask)
+            .checked_sub(*bid)
+            .ok_or("spread arithmetic overflow")?
+            / tick;
+        if spread < self.minimum_spread_ticks || spread > self.maximum_spread_ticks {
+            return Err("spread outside released support".into());
+        }
+        let reference = state
+            .reference_price
+            .as_ref()
+            .ok_or("reference price evidence missing")?;
+        if reference.price_atoms < self.minimum_reference
+            || reference.price_atoms > self.maximum_reference
+        {
+            return Err("reference price outside released support".into());
+        }
+        let mark = state
+            .official_mark
+            .as_ref()
+            .ok_or("official mark evidence missing")?;
+        if mark.price_atoms < self.minimum_official_mark
+            || mark.price_atoms > self.maximum_official_mark
+        {
+            return Err("official mark outside released support".into());
+        }
+        if state.ledger.position % lot != 0
+            || (state.ledger.position / lot).abs() > self.maximum_inventory_lots
+        {
+            return Err("inventory outside released support".into());
+        }
+        for o in state.orders.values() {
+            if o.order.total % lot != 0
+                || o.order.filled % lot != 0
+                || o.order.total / lot > self.maximum_order_lots
+            {
+                return Err("order outside released quantity support".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A released batch signature names the complete received batch (including
@@ -92,6 +151,7 @@ pub fn batch_signature(facts: &[Fact]) -> String {
             Fact::Receipt(_) => "receipt",
             Fact::Cash { .. } => "cash",
             Fact::Health(_) => "health",
+            Fact::SystemHealth(_) => "system_health",
             Fact::RequestCounters { .. } => "request_counters",
             Fact::Deadman { .. } => "deadman",
         })

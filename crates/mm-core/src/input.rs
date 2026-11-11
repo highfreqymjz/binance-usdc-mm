@@ -28,6 +28,7 @@ pub enum Fact {
         delta: i128,
     },
     Health(AccountHealth),
+    SystemHealth(crate::health::SystemHealth),
     RequestCounters {
         time: request_budget::TimeRange,
         counters: Vec<request_budget::CounterSnapshot>,

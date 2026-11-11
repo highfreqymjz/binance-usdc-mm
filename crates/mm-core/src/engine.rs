@@ -200,6 +200,10 @@ pub enum Event {
         loss: i128,
     },
     Health(AccountHealth),
+    HealthSystem {
+        health: crate::health::SystemHealth,
+        receive_ns: u64,
+    },
     Prepare {
         plan: Plan,
         now_ns: u64,
@@ -261,6 +265,8 @@ pub struct State {
     pub orders: imbl::OrdMap<u64, ManagedOrder>,
     pub commands: imbl::OrdMap<u64, Intent>,
     pub health: Option<AccountHealth>,
+    #[serde(default)]
+    pub system_health: Option<crate::health::SystemHealth>,
     pub continuous: Option<crate::joint::qvi_runtime::Artifact>,
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
     pub continuous_resources: Vec<f64>,
@@ -309,6 +315,7 @@ impl State {
             orders: imbl::OrdMap::new(),
             commands: imbl::OrdMap::new(),
             health: None,
+            system_health: None,
             continuous: None,
             last_continuous: None,
             continuous_resources: Vec::new(),
@@ -350,8 +357,13 @@ impl State {
         Ok(health)
     }
     fn healthy(&self, now: u64) -> Result<&AccountHealth> {
-        if !self.halted.is_empty() || self.book.invalid.is_some() {
+        if !self.halted.is_empty() {
             return Err("core risk halt active".into());
+        }
+        if let Some(h) = &self.system_health {
+            if !h.risk_usable(now) {
+                return Err("risk feeds not usable".into());
+            }
         }
         self.reconciled(now)
     }
@@ -1080,6 +1092,10 @@ impl State {
                             }
                             Event::Health(h.clone())
                         }
+                        Fact::SystemHealth(h) => Event::HealthSystem {
+                            health: h.clone(),
+                            receive_ns: frame.receive_ns,
+                        },
                         Fact::RequestCounters { time, counters } => Event::RequestCounters {
                             time: *time,
                             counters: counters.clone(),
@@ -1205,6 +1221,11 @@ impl State {
                 if self.book.delta(delta).is_err() {
                     self.health = None;
                     self.safety.health = None;
+                    if let Some(h) = &mut self.system_health {
+                        h.book = crate::health::FeedHealth::invalid(
+                            "canonical depth discontinuity".to_string(),
+                        );
+                    }
                 }
             }
             Event::BookInvalid { reason } => {
@@ -1214,6 +1235,9 @@ impl State {
                 self.book.invalid = Some(reason.clone());
                 self.health = None;
                 self.safety.health = None;
+                if let Some(h) = &mut self.system_health {
+                    h.book = crate::health::FeedHealth::invalid(reason);
+                }
             }
             Event::ReplaceObservedModel {
                 artifact,
@@ -1555,6 +1579,10 @@ impl State {
                     return Err("health cannot bypass complete account reconciliation".into());
                 }
                 self.activate_ready(h.observed_ns)?;
+            }
+            Event::HealthSystem { health, receive_ns } => {
+                self.clock(*receive_ns)?;
+                self.system_health = Some(health.clone());
             }
             Event::Prepare {
                 plan,

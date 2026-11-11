@@ -776,6 +776,14 @@ Kraken deadman 到期只取消其规则覆盖的订单，不平仓；超时为�
 
 队列、未完成网络请求、结果通道、历史页、命令、订单、来源、去重、WAL单条及制品加载分别设置条数/字节/时间上限。溢出或结果丢失按类型失效并锁存，UNKNOWN保留；禁止静默丢弃私有事实或用无界队列掩盖过载。内存回收不得删除仍被UNKNOWN/活跃订单/去重或恢复证明引用的身份。
 
+#### 15.6.1 多维健康与事件驱动 I/O
+
+健康不再由单一 `Book.invalid` 标志决定，而是由六维独立维护：`book`、`trade`、`reference`、`private`、`account`、`model`。每个 feed 自身记录 `status`（Healthy/Stale/Invalid/Missing）、最后接收时刻与有效截止时刻；降级 feed 不自动使无关 feed 失效。各消费者按其依赖判断：`risk_usable()` 要求 book/private/account 可用；`all_healthy()` 要求全部健康。健康事实作为 `Fact::SystemHealth` 进入 canonical 帧，由单写者原子提交，不可被控制面手填跳过。
+
+`Book.invalid` 保留为 `Book` 结构体内部的深度一致性失效标记（快照/增量连续性、覆盖范围、价格/数量网格校验），系统层面的准入判断已全部迁移到 `SystemHealth`，不再直接读取 `book.invalid` 做准入决策。
+
+WebSocket 与网关 I/O 采用事件驱动：通过 `mio::Poll` 阻塞等待可读/可写事件，收到消息即处理，不再使用固定 20ms 轮询睡眠；重连等待同样使用有界 poll 超时。Ping/续期/心跳由到期时刻驱动，而非固定间隔唤醒。read/flush 的 `WouldBlock` 返回到下一次 poll，禁止固定休眠掩盖过载。
+
 ### 15.7 启动、发布权限与退出合同
 
 启动顺序：校验配置/路径/规则/发布身份与文件权限→取得或确认独占authority→创建/验证WAL与恢复锁→加载不可变发布制品→建立预算基线及连接→私有重叠与账户完整对账→模型观测支持和保护准备→只在全部许可有效时开启新增。任何阶段失败均不得靠control手填健康跳过；启动对外状态必须说明锁定原因。

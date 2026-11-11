@@ -87,6 +87,10 @@ pub fn dispatch(
                     && after < h.strategy_valid_until_ns
                     && after < h.transport_valid_until_ns
             }) && state.halted.is_empty()
+                && state
+                    .system_health
+                    .as_ref()
+                    .is_none_or(|h| h.book.is_usable(after))
                 && state.book.invalid.is_none()
                 && {
                     let mut safety = state.safety.clone();

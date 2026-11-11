@@ -525,7 +525,13 @@ impl Driver {
             .state()
             .source_sequences
             .contains_key("private/transport");
-        if private_ready && engine.state().book.invalid.is_none() {
+        let book_usable = engine
+            .state()
+            .system_health
+            .as_ref()
+            .is_none_or(|h| h.book.is_usable(now))
+            || engine.state().book.invalid.is_none();
+        if private_ready && book_usable {
             let interval = self
                 .config
                 .recovery

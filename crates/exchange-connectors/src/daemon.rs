@@ -395,8 +395,16 @@ pub(crate) fn run_claimed(
                             }
                             _ => Err("unknown stream record kind".into()),
                         };
-                        if record.kind == "public" && engine.state().book.invalid.is_some() {
-                            restart_public.store(true, Ordering::Relaxed);
+                        if record.kind == "public" {
+                            let book_invalid = engine
+                                .state()
+                                .system_health
+                                .as_ref()
+                                .is_none_or(|h| !h.book.is_usable(now))
+                                || engine.state().book.invalid.is_some();
+                            if book_invalid {
+                                restart_public.store(true, Ordering::Relaxed);
+                            }
                         }
                         if let Err(reason) = applied {
                             if record.kind == "private" {

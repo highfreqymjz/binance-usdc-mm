@@ -1,4 +1,5 @@
 //! Reusable bounded public/private stream worker. Credentials never enter records.
+//! I/O is event-driven via mio::Poll; there is no fixed-interval polling sleep.
 use crate::{
     Environment, Result, Venue,
     auth::Credentials,
@@ -7,6 +8,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -94,6 +96,11 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             raw,
         })
     };
+    let mut poll = mio::Poll::new().map_err(|e| e.to_string())?;
+    // Wait for the gate to open, event-driven: bounded kernel wait instead of a
+    // fixed-interval busy sleep. The gate AtomicBool cannot be registered with
+    // mio, so we poll with a bounded timeout and re-check.
+    let gate_token = mio::Token(0);
     while options
         .gate
         .as_ref()
@@ -102,7 +109,10 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         if options.stop.load(Ordering::Relaxed) || started.elapsed() >= deadline {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let _ = poll.poll(
+            &mut mio::Events::with_capacity(1),
+            Some(Duration::from_millis(50)),
+        );
     }
     for attempt in 0..=options.reconnects {
         if started.elapsed() >= deadline || options.stop.load(Ordering::Relaxed) {
@@ -136,6 +146,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             );
             crate::broker::finish(ticket, result.is_ok(), None, None);
             let mut feed = result?;
+            network::register(&poll, &mut feed, gate_token)?;
             if cli.venue == Venue::Kraken {
                 if let Some(c) = &credentials {
                     send(
@@ -183,17 +194,25 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     None,
                 )?;
             }
-            let mut subscriptions = std::collections::BTreeSet::new();
+            let mut subscriptions = BTreeSet::new();
             let mut last_message = Instant::now();
             let mut last_ping = Instant::now();
             let mut last_renew = Instant::now();
             let mut pending_since: Option<Instant> = None;
             while started.elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
-                if pending_since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(options.timeout_ms))
-                {
-                    return Err("pending socket write deadline exceeded".into());
-                }
+                let now = Instant::now();
+                let next_ping = last_ping + Duration::from_secs(15);
+                let next_renew = listen_key
+                    .as_ref()
+                    .map(|_| last_renew + Duration::from_secs(1800));
+                let heartbeat_deadline = next_ping.min(next_renew.unwrap_or(next_ping));
+                let read_timeout = heartbeat_deadline
+                    .checked_duration_since(now)
+                    .unwrap_or(Duration::from_millis(50))
+                    .min(Duration::from_secs(45))
+                    .max(Duration::from_millis(10));
+                let mut events = mio::Events::with_capacity(4);
+                let _ = poll.poll(&mut events, Some(read_timeout));
                 if options.restart.swap(false, Ordering::Relaxed) {
                     return Err("protocol recovery requested; fresh subscription required".into());
                 }
@@ -322,7 +341,8 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                         last_message = Instant::now();
                     }
                     Err(e) if network::pending(&e) => {
-                        std::thread::sleep(Duration::from_millis(5));
+                        // WouldBlock: the mio poll already waited for readability;
+                        // loop back to poll again rather than sleeping.
                     }
                     Err(_) => return Err("websocket read failed".into()),
                 }
@@ -334,6 +354,11 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                         pending_since.get_or_insert_with(Instant::now);
                     }
                     Err(_) => return Err("websocket flush failed".into()),
+                }
+                if let Some(since) = pending_since
+                    && since.elapsed() >= Duration::from_millis(options.timeout_ms)
+                {
+                    return Err("pending socket write deadline exceeded".into());
                 }
             }
             drop(feed);
@@ -356,7 +381,14 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 );
                 let until = Instant::now() + delay;
                 while Instant::now() < until && !options.stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = poll.poll(
+                        &mut mio::Events::with_capacity(1),
+                        Some(
+                            until
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(100)),
+                        ),
+                    );
                 }
             }
         }

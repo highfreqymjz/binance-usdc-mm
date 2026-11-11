@@ -127,13 +127,23 @@ impl Session {
         }
         // Bootstrap lacks a book/reference/mark by construction. This is not a
         // likelihood event and must not initialize a fictional posterior.
-        if engine.state().book.invalid.is_some()
+        if let Some(h) = &engine.state().system_health {
+            if !h.book.is_healthy(now_ns)
+                || engine.state().reference_price.is_none()
+                || engine.state().official_mark.is_none()
+            {
+                return Ok(());
+            }
+        } else if engine.state().book.invalid.is_some()
             || engine.state().reference_price.is_none()
             || engine.state().official_mark.is_none()
         {
             return Ok(());
         }
         let result = (|| -> Result<()> {
+            // Admit the committed canonical state against the released support
+            // domain before any observation label is emitted.
+            config.support.check(engine.state())?;
             let received = observation_bridge::delivered(
                 engine.state(),
                 now_ns,

@@ -2,6 +2,7 @@
 pub use trading_types::{Result, Units};
 pub mod contracts;
 pub mod engine;
+pub mod health;
 pub mod joint;
 pub mod journal;
 pub mod ledger;
