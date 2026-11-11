@@ -1332,6 +1332,55 @@ fn a_damaged_or_foreign_checkpoint_falls_back_and_never_starts_unverified() {
         let other = mm_core::checkpoint::path(&dir.join("state.wal"), second.sequence + 1);
         std::fs::rename(&path, &other).unwrap();
     });
+    damage("drifted", &|dir| {
+        // Hashes all agree, but the state does not reproduce its bytes (a
+        // field this build does not know): never trusted.
+        use sha2::{Digest, Sha256};
+        let path = newest(dir);
+        let bytes = std::fs::read(&path).unwrap();
+        let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&bytes[12..12 + length]).unwrap();
+        let body = &bytes[12 + length..bytes.len() - 32];
+        let mut drifted = body[..body.len() - 1].to_vec();
+        drifted.extend_from_slice(b",\"unknown_field\":1}");
+        let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        header["state_bytes"] = drifted.len().into();
+        header["state_sha256"] = hex(&Sha256::digest(&drifted)).into();
+        let head = serde_json::to_vec(&header).unwrap();
+        let mut out = b"BMMCKP01".to_vec();
+        out.extend_from_slice(&(head.len() as u32).to_le_bytes());
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&drifted);
+        let checksum = Sha256::digest(&out);
+        out.extend_from_slice(&checksum);
+        std::fs::write(&path, out).unwrap();
+    });
+    // A foreign chain hash with records after it: the first tail record
+    // does not continue it.
+    {
+        let dir = scratch(&f, "foreign-tail");
+        copy_dir(&base.0, &dir.0);
+        drop(resumed(&dir.0)); // appends a Restart after the newest checkpoint
+        let reference = scratch(&f, "foreign-tail-reference");
+        copy_dir(&dir.0, &reference.0);
+        let expected = digest(&resumed(&reference.0).engine);
+        let path = newest(&dir.0);
+        let checkpoint = mm_core::checkpoint::load(&path).unwrap();
+        let bytes =
+            mm_core::checkpoint::encode(&checkpoint.state, checkpoint.header.sequence, [9; 32])
+                .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let r = resumed(&dir.0);
+        assert_eq!(r.origin.checkpoint, Some(first.sequence));
+        assert_eq!(r.origin.rejected.len(), 1, "{:?}", r.origin.rejected);
+        assert!(
+            r.origin.rejected[0].contains("chain"),
+            "{:?}",
+            r.origin.rejected
+        );
+        assert_eq!(digest(&r.engine), expected);
+    }
     // Segments are archived: with every checkpoint damaged nothing can be
     // verified, and the engine refuses to start.
     let dir = scratch(&f, "all-damaged");
@@ -1407,4 +1456,22 @@ fn a_takeover_fork_of_an_archived_journal_starts_from_its_checkpoint() {
     .err()
     .unwrap();
     assert!(refused.contains("missing"), "{refused}");
+}
+
+#[test]
+fn core_segments_are_archived_only_once_the_retained_checkpoints_exist() {
+    let mut f = exercised("ckpt-retained");
+    checkpointing(&mut f);
+    more_history(&mut f);
+    let one = f.engine.checkpoint().unwrap();
+    assert!(
+        one.archived.is_empty(),
+        "one checkpoint of two retained archives nothing"
+    );
+    more_history(&mut f);
+    let two = f.engine.checkpoint().unwrap();
+    assert!(!two.archived.is_empty());
+    // Only what the older one covers, so either can still be resumed from.
+    let rows = mm_core::journal::Journal::read(&f.directory.join("state.wal"), RECORD).unwrap();
+    assert!(rows.iter().any(|r| r.sequence == one.sequence + 1));
 }
