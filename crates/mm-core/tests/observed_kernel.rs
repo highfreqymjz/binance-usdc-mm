@@ -16,6 +16,7 @@ fn constant(value: f64) -> Affine {
 fn program() -> Program {
     let zero = constant(0.);
     Program {
+        execution: None,
         contract: None,
         identity: Identity {
             venue: "synthetic".into(),

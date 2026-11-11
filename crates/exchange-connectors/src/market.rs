@@ -50,6 +50,22 @@ impl MarketAdapter {
         self.book.epoch = epoch;
         self.disconnect();
     }
+    /// The production decoder borrows the one committed book for protocol
+    /// validation. Only the candidate owns a temporary copy; no depth survives
+    /// inside the session parser after normalization.
+    pub fn decode_canonical(
+        &mut self,
+        raw: &[u8],
+        receive_ns: u64,
+        canonical: &Book,
+    ) -> Result<Option<Frame>> {
+        self.book = canonical.clone();
+        let result = self.decode(raw, receive_ns);
+        self.book.bids.clear();
+        self.book.asks.clear();
+        self.book.coverage = None;
+        result
+    }
     pub fn decode(&mut self, raw: &[u8], receive_ns: u64) -> Result<Option<Frame>> {
         let result = self.decode_fact(raw, receive_ns);
         let fact = match &result {

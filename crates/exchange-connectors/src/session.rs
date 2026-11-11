@@ -251,7 +251,7 @@ impl Session {
     ) -> Result<Option<u64>> {
         self.binding.bind_engine(engine)?;
         let mut next = self.market.clone();
-        if let Some(frame) = next.decode(raw, receive_ns)? {
+        if let Some(frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)? {
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when statistical observations are not supported. Do not
             // attach a placeholder ContinuousObservation without Delivered.

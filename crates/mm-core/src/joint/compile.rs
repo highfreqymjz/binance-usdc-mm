@@ -55,6 +55,8 @@ pub struct MemoryAttachment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<super::parametric::Execution>,
     pub identity: Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract: Option<crate::contracts::Contract>,
@@ -107,6 +109,11 @@ impl Program {
             }
         }
         let mut model = Model {
+            execution_hash: self
+                .execution
+                .as_ref()
+                .map(super::controller::fingerprint)
+                .transpose()?,
             identity: self.identity.clone(),
             feature_version: self.feature_version.clone(),
             observation_version: self.observation_version.clone(),
@@ -239,6 +246,9 @@ impl Program {
         Ok(model)
     }
     pub fn compile(&self) -> Result<Compiled> {
+        if let Some(execution) = &self.execution {
+            execution.validate(self)?;
+        }
         let model = self.model()?;
         if self.domain.axes.len() != self.dimension
             || self.domain.modes != model.modes.len()
@@ -259,6 +269,7 @@ impl Program {
         };
         let cache_capacity = value.domain.size().unwrap_or(1).clamp(100, 10_000);
         let artifact = qvi_runtime::Artifact {
+            execution: self.execution.clone(),
             contract_hash: self
                 .contract
                 .as_ref()

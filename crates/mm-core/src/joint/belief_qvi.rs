@@ -286,6 +286,8 @@ pub struct RiskBudget {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_hash: Option<String>,
     pub identity: Identity,
     pub feature_version: String,
     pub observation_version: String,

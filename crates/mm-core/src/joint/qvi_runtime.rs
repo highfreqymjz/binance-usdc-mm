@@ -14,6 +14,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Feature {
+    SlotPrice {
+        side: i8,
+        index: usize,
+    },
+    SlotUnfilledLots {
+        side: i8,
+        index: usize,
+    },
     Reference,
     MarkPrice,
     MarkReceiptAge,
@@ -52,6 +60,8 @@ pub struct Binding {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Artifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<super::parametric::Execution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_hash: Option<String>,
     pub model: Model,
@@ -122,6 +132,7 @@ impl Artifact {
             return Err("continuous value binding dimension mismatch".into());
         }
         Ok(Self {
+            execution: None,
             contract_hash: None,
             model: request.model.clone(),
             value,
@@ -159,11 +170,37 @@ impl Artifact {
         delivered: &Delivered,
     ) -> Result<()> {
         self.model.probabilities(information)?;
-        if self.binding.mode_signatures.get(information.mode) != Some(&mode_signature(state)?) {
+        let signature = if let Some(execution) = &self.execution {
+            execution.signature(state, &self.binding.features)?
+        } else {
+            mode_signature(state)?
+        };
+        if self.binding.mode_signatures.get(information.mode) != Some(&signature) {
             return Err("continuous mode differs from authoritative execution state".into());
         }
         for (i, feature) in self.binding.features.iter().enumerate() {
             let observed = match feature {
+                Feature::SlotPrice { side, index } => Some(
+                    super::parametric::Slot {
+                        side: *side,
+                        index: *index,
+                    }
+                    .order(state)
+                    .map_or(0., |(_, o)| {
+                        o.price as f64 / state.config.contract.units().tick as f64
+                    }),
+                ),
+                Feature::SlotUnfilledLots { side, index } => Some(
+                    super::parametric::Slot {
+                        side: *side,
+                        index: *index,
+                    }
+                    .order(state)
+                    .map_or(0., |(_, o)| {
+                        (o.order.total - o.order.filled) as f64
+                            / state.config.contract.units().lot as f64
+                    }),
+                ),
                 Feature::Reference => Some(delivered.reference),
                 Feature::MarkPrice => Some(
                     state
@@ -327,9 +364,12 @@ impl Artifact {
         // D1 修复：缓存命中/未命中必须走同一最终风控门，命中不得提前绕过
         // increases_risk、mark/health 同步与 contract_hash 检查。
         let plan = match &decision.choice {
-            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => {
-                self.model.plan(information.mode, id)?
-            }
+            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => match &self.execution {
+                Some(execution) => execution
+                    .instantiate(information.mode, id, &information, state)?
+                    .unwrap_or(self.model.plan(information.mode, id)?),
+                None => self.model.plan(information.mode, id)?,
+            },
             qvi::Choice::Boundary | qvi::Choice::Terminal => {
                 return Err("resolved boundary requires session exit lifecycle".into());
             }
@@ -396,6 +436,15 @@ impl Artifact {
     }
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        if self.model.execution_hash
+            != self
+                .execution
+                .as_ref()
+                .map(controller::fingerprint)
+                .transpose()?
+        {
+            return Err("execution template and continuation kernel identities differ".into());
+        }
         if self
             .contract_hash
             .as_ref()
