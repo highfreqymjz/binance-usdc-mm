@@ -2976,6 +2976,7 @@ impl Engine {
     /// Make every accepted record durable, write a checkpoint of the state at
     /// the chain head, drop checkpoints beyond the retained ones and archive
     /// the core journal segments the oldest retained checkpoint covers.
+    /// Without a checkpoint policy only the checkpoint is written.
     pub fn checkpoint(&mut self) -> Result<CheckpointReport> {
         self.checkpoint_with(&mut |_| Ok(()))
     }
@@ -2986,7 +2987,7 @@ impl Engine {
         step: &mut dyn FnMut(crate::checkpoint::Step) -> Result<()>,
     ) -> Result<CheckpointReport> {
         use crate::checkpoint::{self, Step};
-        let retained = self.checkpoints.map_or(1, |p| p.retained);
+        let retained = self.checkpoints.map(|p| p.retained);
         self.journal.commit()?;
         let (next, hash) = self.journal.head();
         // A failed attempt waits one interval before the next.
@@ -2996,6 +2997,19 @@ impl Engine {
         let path = checkpoint::write_with(&self.path, sequence, &bytes, step)?;
         self.verified.retain(|v| v.0 != sequence);
         self.verified.push((sequence, path.clone()));
+        // Without a policy (a manual call) nothing is retired: only a
+        // configured retention may end the full-replay path.
+        let Some(retained) = retained else {
+            step(Step::Pruned)?;
+            step(Step::Archived)?;
+            return Ok(CheckpointReport {
+                sequence,
+                path,
+                bytes: bytes.len() as u64,
+                removed: Vec::new(),
+                archived: Vec::new(),
+            });
+        };
         let keep = self.verified.len().saturating_sub(retained);
         self.verified.drain(..keep);
         let oldest = self.verified[0].0;

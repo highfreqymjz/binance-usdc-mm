@@ -1551,3 +1551,33 @@ fn core_segments_are_archived_only_once_the_retained_checkpoints_exist() {
     let rows = mm_core::journal::Journal::read(&f.directory.join("state.wal"), RECORD).unwrap();
     assert!(rows.iter().any(|r| r.sequence == one.sequence + 1));
 }
+
+/// A checkpoint taken without a policy (an operator's manual call) keeps
+/// every earlier checkpoint and archives nothing: only a configured
+/// retention may make a full replay impossible.
+#[test]
+fn a_checkpoint_without_a_policy_removes_and_archives_nothing() {
+    let mut f = exercised("ckpt-no-policy");
+    f.engine.set_journal_segment_bytes(Some(4096)).unwrap();
+    let mut reports = Vec::new();
+    for _ in 0..3 {
+        more_history(&mut f);
+        reports.push(f.engine.checkpoint().unwrap());
+    }
+    for report in &reports {
+        assert!(report.archived.is_empty(), "{report:?}");
+        assert!(report.removed.is_empty(), "{report:?}");
+    }
+    let wal = f.directory.join("state.wal");
+    assert_eq!(mm_core::checkpoint::list(&wal).unwrap().len(), 3);
+    assert!(
+        std::fs::read_dir(f.directory.join("archive"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+            == 0
+    );
+    // Every record is still in place: a full replay needs no checkpoint.
+    let expected = full_replay(&f, &f.directory);
+    let copy = crash_copy(&f, "no-policy");
+    assert_eq!(digest(&resumed(&copy.0).engine), expected);
+}
