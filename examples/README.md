@@ -76,6 +76,28 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 | `core.fee_gate.enabled` / `safety_margin_millibp` | 开 / 100 | 半价差必须盖住 maker 费加安全边际，单位是 1/1000 bp。激活报价时检查，发送前再查一次。发送前不满足就撤回，不发送。 |
 | `core.safety_policy.health_ttl_ms` | 示例 20000 | 只表示 feed 活性：连接在最近这段时间内证明过自己活着。它不代表行情新鲜。 |
 
+## 升级与离线 WAL 工具
+
+检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 1；版本 1 不写该字段，旧二进制仍能读）。
+
+- 新二进制的 `STATE_VERSION` 与检查点不同时，该检查点被判为“不兼容”：不读取、不隔离（回退到旧二进制时仍可用），runlog 记 `checkpoint_rejected`。
+- 所有检查点都不可用时只能全量重放，这需要从 `seg000001` 起的每个段都在原位。缺段时拒绝启动，错误信息列出需要的段、`archive/` 里有哪些、哪些只有压缩/改名形式、哪些已经不存在。
+- 因此升级（`STATE_VERSION` 变化）前：
+  1. 用旧二进制停服务（干净停机）；
+  2. 确认 `archive/` 里从 `seg000001` 起的段齐全（`archive_retention` 删过的段无法恢复：那样只能继续用旧二进制，或接受从新 WAL 开始）；
+  3. 把这些段移回 WAL 旁边（压缩过的先解压成原名）；
+  4. 用新二进制离线补写检查点（一次全量重放），再校验：
+
+```sh
+BIN=target/release/exchange-connectors
+$BIN --venue kraken --environment live --symbol PF_XBTUSD wal-checkpoint --wal /tmp/kraken-shadow/core.wal
+$BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/kraken-shadow/core.wal
+```
+
+  5. `serve --resume` 启动；之后新检查点写成新版本，已覆盖的段照常归档。
+- `wal-verify`：只读。逐个检查点校验并重放到链头，报告 `verified` / `incompatible` / `invalid` / `not_in_chain`、缺段、隔离文件和遗留临时文件；`--full-replay` 再从第 1 条全量重放，逐个比较检查点所在序号和链头的状态摘要（需要所有段在原位，长 WAL 很慢）。无法恢复或摘要不一致时退出码非零。
+- `wal-checkpoint`：在 `--through`（默认最后一条记录）处写检查点，从不晚于它的最新可用检查点重放，没有就从第 1 条重放。不修改 WAL；服务运行中也可以执行（临时文件加锁，服务不会删它）。命令行的 `--symbol` 必须与 WAL 一致。
+
 ## 配了 execution 才有的约束
 
 这三个示例都没有 `execution`。配了 `execution` 时，启动前必须满足：

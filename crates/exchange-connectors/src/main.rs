@@ -132,6 +132,26 @@ enum Mode {
         #[arg(long, default_value = ".")]
         state_dir: PathBuf,
     },
+    /// Offline and read-only: verify a core WAL's hash chain and every
+    /// checkpoint beside it, and print a JSON report. Exits non-zero when the
+    /// state cannot be rebuilt or two rebuilds disagree.
+    WalVerify {
+        #[arg(long)]
+        wal: PathBuf,
+        /// Also replay from record 1 and compare with every checkpoint
+        /// (needs every segment in place; slow on long WALs).
+        #[arg(long)]
+        full_replay: bool,
+    },
+    /// Offline: write a checkpoint of a core WAL after record --through
+    /// (default: its last record), replaying from the newest usable
+    /// checkpoint or from record 1. The WAL itself is not modified.
+    WalCheckpoint {
+        #[arg(long)]
+        wal: PathBuf,
+        #[arg(long)]
+        through: Option<u64>,
+    },
     /// Normalize archived public book evidence. Optional WAL receives canonical facts only.
     Replay {
         #[arg(long)]
@@ -358,6 +378,34 @@ fn run() -> Result<()> {
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({"cleared":true,"archived_to":archive}),
             )
+        }
+        Mode::WalVerify { wal, full_replay } => {
+            let report =
+                mm_core::engine::Engine::verify_offline(wal, cli.maximum_bytes, *full_replay)?;
+            if report.instrument.as_ref().is_some_and(|i| *i != cli.symbol) {
+                return Err("WAL identity mismatch".into());
+            }
+            write_json(&mut std::io::stdout().lock(), &report)?;
+            if !report.resumable {
+                return Err(
+                    "core WAL cannot be resumed: no verified checkpoint and segments missing"
+                        .into(),
+                );
+            }
+            if !report.consistent {
+                return Err(
+                    "core WAL checkpoints disagree with each other or with a full replay".into(),
+                );
+            }
+            Ok(())
+        }
+        Mode::WalCheckpoint { wal, through } => {
+            let written = mm_core::engine::Engine::write_checkpoint_offline_report(
+                wal,
+                cli.maximum_bytes,
+                *through,
+            )?;
+            write_json(&mut std::io::stdout().lock(), &written)
         }
         Mode::Replay {
             input,

@@ -272,6 +272,83 @@ fn segments(path: &Path) -> Result<Vec<(u64, PathBuf)>> {
     all.extend(found.into_iter().map(|i| (i, segment_path(path, i))));
     Ok(all)
 }
+/// Continuation segments not in place before the first retained one: the
+/// records a full replay would need from `archive/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Gap {
+    /// Segment indices 1.. up to the first retained continuation segment.
+    pub needed: Vec<u64>,
+    /// Of those, the ones in `archive/` under their own name.
+    pub archived: Vec<u64>,
+    /// Of those, the ones in `archive/` only in another form (a compressed
+    /// or suffixed file whose name starts with the segment's).
+    pub transformed: Vec<u64>,
+}
+impl Gap {
+    pub fn missing(&self) -> Vec<u64> {
+        self.needed
+            .iter()
+            .copied()
+            .filter(|i| !self.archived.contains(i) && !self.transformed.contains(i))
+            .collect()
+    }
+    /// One line naming the segments a full replay needs and where they are.
+    pub fn describe(&self, path: &Path) -> String {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let range = |set: &[u64]| match (set.first(), set.last()) {
+            (Some(a), Some(b)) if a == b => format!("{name}.seg{a:06}"),
+            (Some(a), Some(b)) => format!("{name}.seg{a:06}..seg{b:06} ({} segments)", set.len()),
+            _ => "none".into(),
+        };
+        format!(
+            "a full replay needs {} back in place next to the journal; in archive/: {}; \
+             in archive/ only compressed or renamed (restore first): {}; missing: {}",
+            range(&self.needed),
+            range(&self.archived),
+            range(&self.transformed),
+            range(&self.missing()),
+        )
+    }
+}
+/// The continuation segments of the journal at `path` that are not in
+/// place before its first retained one; None when the chain is complete
+/// from record 1.
+pub fn gap(path: &Path) -> Result<Option<Gap>> {
+    let retained = segments(path)?;
+    let first = match retained.get(1) {
+        Some((index, _)) if *index > 1 => *index,
+        _ => return Ok(None),
+    };
+    let name = path
+        .file_name()
+        .ok_or("journal path has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    let archive = directory(path).join("archive");
+    let mut gap = Gap {
+        needed: (1..first).collect(),
+        archived: Vec::new(),
+        transformed: Vec::new(),
+    };
+    let entries: Vec<String> = match std::fs::read_dir(&archive) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(err(error)),
+    };
+    for index in 1..first {
+        let exact = format!("{name}.seg{index:06}");
+        let dotted = format!("{exact}.");
+        if entries.contains(&exact) {
+            gap.archived.push(index);
+        } else if entries.iter().any(|e| e.starts_with(&dotted)) {
+            gap.transformed.push(index);
+        }
+    }
+    Ok(Some(gap))
+}
 /// A retained segment before the active one.
 #[derive(Debug, Clone)]
 struct Sealed {

@@ -19,6 +19,8 @@ for venue in kraken binance; do
 done
 "$BIN" --venue kraken --symbol PF_XBTUSD model --input examples/fit-observed-local.json --output "$SMOKE_DIR/model.json"
 "$BIN" --venue kraken --symbol PF_XBTUSD serve --help >/dev/null
+"$BIN" --venue kraken --symbol PF_XBTUSD wal-verify --help >/dev/null
+"$BIN" --venue kraken --symbol PF_XBTUSD wal-checkpoint --help >/dev/null
 ECON_BIN="$(dirname "$BIN")/account-economics"
 "$ECON_BIN" --input examples/account-economics-synthetic.json --output "$SMOKE_DIR/economics.json"
 # (1001-1000)/100 = 100 bp before the 0.2 operating cost, 80 bp after.

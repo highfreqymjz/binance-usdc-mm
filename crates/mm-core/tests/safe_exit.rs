@@ -1710,3 +1710,223 @@ fn checkpoint_files_count_against_the_journal_budget() {
     let refused = f.engine.checkpoint().unwrap_err();
     assert!(refused.contains("exceeds its bound"), "{refused}");
 }
+
+// ---- State structure version -----------------------------------------------
+
+/// Rebuild the checkpoint `bytes` with header field `key` set to `value`,
+/// checksums and all: intact, but claiming something else.
+fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let mut header: serde_json::Value = serde_json::from_slice(&bytes[12..12 + length]).unwrap();
+    header[key] = value;
+    let body = &bytes[12 + length..bytes.len() - 32];
+    let head = serde_json::to_vec(&header).unwrap();
+    let mut out = b"BMMCKP01".to_vec();
+    out.extend_from_slice(&(head.len() as u32).to_le_bytes());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(body);
+    let checksum = Sha256::digest(&out);
+    out.extend_from_slice(&checksum);
+    out
+}
+
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v1.ckpt");
+
+/// Writes the pinned checkpoint of the exercised fixture. Run it only when
+/// `STATE_VERSION` is bumped, as `state-v<N>.ckpt` for the new version.
+#[test]
+#[ignore]
+fn write_state_fixture() {
+    let mut f = exercised("ckpt-fixture");
+    let report = f.engine.checkpoint().unwrap();
+    std::fs::copy(&report.path, STATE_FIXTURE).unwrap();
+}
+
+/// A checkpoint of the exercised fixture (orders, commands, ledger,
+/// posterior, request accounting) written by a `STATE_VERSION` 1 binary.
+/// It must decode as long as `STATE_VERSION` is 1: a change to what
+/// `State` serializes makes the round-trip check fail here, and then
+/// `STATE_VERSION` must be bumped (old checkpoints are then refused as
+/// incompatible, with a clear error, instead of as damaged).
+#[test]
+fn the_pinned_state_checkpoint_decodes_or_the_state_version_was_bumped() {
+    let bytes = std::fs::read(STATE_FIXTURE).unwrap();
+    match mm_core::checkpoint::decode_checked(&bytes) {
+        Ok((header, _)) => {
+            assert_eq!(header.state_version, 1);
+            assert_eq!(mm_core::engine::STATE_VERSION, 1);
+        }
+        Err(mm_core::checkpoint::Refusal::Incompatible {
+            found, expected, ..
+        }) => {
+            assert_eq!(found, 1);
+            assert!(expected > 1);
+        }
+        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => panic!(
+            "State no longer reads its version 1 checkpoints ({reason}): bump \
+             engine::STATE_VERSION and pin a new fixture"
+        ),
+    }
+    // Version 1 leaves the field out, so binaries older than it read it.
+    let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[12..12 + length]).unwrap();
+    assert!(header.get("state_version").is_none(), "{header}");
+}
+
+/// A checkpoint of another state structure version is refused as
+/// incompatible, never quarantined; with archived segments the refusal says
+/// that a full replay is needed and which segments it lacks; with them put
+/// back the full replay runs.
+#[test]
+fn an_incompatible_checkpoint_names_the_full_replay_and_its_segments() {
+    let mut f = exercised("ckpt-version");
+    checkpointing(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let last = f.engine.checkpoint().unwrap();
+    assert!(!last.archived.is_empty());
+    let expected = full_replay_with_archive(&f);
+    let dir = crash_copy(&f, "version");
+    let wal = dir.0.join("state.wal");
+    for (_, path) in mm_core::checkpoint::list(&wal).unwrap() {
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, with_header(&bytes, "state_version", 2.into())).unwrap();
+    }
+    let refused = Engine::resume(&wal, RECORD).err().unwrap();
+    assert!(refused.contains("state version 2"), "{refused}");
+    assert!(
+        refused.contains("this binary reads state version 1"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("full replay needs state.wal.seg000001"),
+        "{refused}"
+    );
+    assert!(refused.contains("missing: none"), "{refused}");
+    assert_eq!(
+        mm_core::checkpoint::list(&wal).unwrap().len(),
+        2,
+        "not quarantined"
+    );
+    // Segments back in place: the full replay rebuilds the state.
+    for entry in std::fs::read_dir(dir.0.join("archive")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::rename(entry.path(), dir.0.join(entry.file_name())).unwrap();
+    }
+    let r = resumed(&dir.0);
+    assert_eq!(r.origin.checkpoint, None);
+    assert_eq!(r.origin.rejected.len(), 2);
+    assert!(r.origin.quarantined.is_empty());
+    assert!(
+        r.origin.rejected[0].contains("incompatible")
+            || r.origin.rejected[0].contains("state version 2")
+    );
+    assert_eq!(digest(&r.engine), expected);
+}
+
+/// The state a full replay of every record (archive put back) rebuilds.
+fn full_replay_with_archive(f: &Fixture) -> String {
+    let copy = scratch(f, "full-archive");
+    copy_dir(&f.directory, &copy.0);
+    for stale in files(&copy.0, ".ckpt") {
+        std::fs::remove_file(stale).unwrap();
+    }
+    if let Ok(archive) = std::fs::read_dir(copy.0.join("archive")) {
+        for entry in archive {
+            let entry = entry.unwrap();
+            std::fs::rename(entry.path(), copy.0.join(entry.file_name())).unwrap();
+        }
+    }
+    let r = resumed(&copy.0);
+    assert_eq!(r.origin.checkpoint, None);
+    digest(&r.engine)
+}
+
+/// Offline verification reports each checkpoint, replays each to the chain
+/// head and, with every segment in place, compares them with a full replay.
+#[test]
+fn offline_verification_reports_every_checkpoint_against_the_chain() {
+    use mm_core::engine::CheckStatus;
+    let mut f = exercised("ckpt-verify");
+    checkpointing(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let dir = crash_copy(&f, "verify");
+    let wal = dir.0.join("state.wal");
+    let report = Engine::verify_offline(&wal, RECORD, true).unwrap();
+    assert!(report.gap.is_none());
+    assert!(report.consistent && report.resumable, "{report:?}");
+    assert_eq!(report.checkpoints.len(), 2);
+    for check in &report.checkpoints {
+        assert_eq!(check.status, CheckStatus::Verified, "{check:?}");
+        assert_eq!(check.full_replay_digest, check.digest);
+        assert_eq!(check.head_digest, report.full_replay);
+    }
+    // Damage one; the other still verifies, and nothing was changed.
+    let newest = report.checkpoints[0].path.clone();
+    let mut bytes = std::fs::read(&newest).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(&newest, &bytes).unwrap();
+    let report = Engine::verify_offline(&wal, RECORD, false).unwrap();
+    assert_eq!(report.checkpoints[0].status, CheckStatus::Invalid);
+    assert_eq!(report.checkpoints[1].status, CheckStatus::Verified);
+    assert!(report.resumable && report.consistent);
+    assert!(newest.exists(), "read-only");
+    // A checkpoint of a foreign chain does not verify.
+    let checkpoint = mm_core::checkpoint::load(&report.checkpoints[1].path).unwrap();
+    std::fs::write(
+        &report.checkpoints[1].path,
+        mm_core::checkpoint::encode(&checkpoint.state, checkpoint.header.sequence, [9; 32])
+            .unwrap(),
+    )
+    .unwrap();
+    let report = Engine::verify_offline(&wal, RECORD, false).unwrap();
+    assert_eq!(report.checkpoints[1].status, CheckStatus::NotInChain);
+    assert!(report.resumable, "every segment is in place");
+}
+
+/// An offline checkpoint of an archived journal starts from the newest
+/// checkpoint that continues the chain, and resumes like any other.
+#[test]
+fn an_offline_checkpoint_of_an_archived_journal_starts_from_a_checkpoint() {
+    let mut f = exercised("ckpt-offline-base");
+    checkpointing(&mut f);
+    for _ in 0..3 {
+        more_history(&mut f);
+        f.engine.checkpoint().unwrap();
+    }
+    more_history(&mut f);
+    let dir = crash_copy(&f, "offline-base");
+    let wal = dir.0.join("state.wal");
+    assert!(mm_core::journal::gap(&wal).unwrap().is_some());
+    let newest = mm_core::checkpoint::list(&wal).unwrap()[0].0;
+    let written = Engine::write_checkpoint_offline_report(&wal, RECORD, None).unwrap();
+    assert_eq!(written.base, Some(newest));
+    assert!(written.sequence > newest && written.replayed > 0);
+    let expected = {
+        let probe = scratch(&f, "offline-probe");
+        copy_dir(&dir.0, &probe.0);
+        std::fs::remove_file(probe.0.join(written.path.file_name().unwrap())).unwrap();
+        digest(&resumed(&probe.0).engine)
+    };
+    let r = resumed(&dir.0);
+    assert_eq!(r.origin.checkpoint, Some(written.sequence));
+    assert_eq!(r.origin.replayed, 0);
+    assert_eq!(digest(&r.engine), expected);
+    drop(r);
+    // Without any usable checkpoint the archived journal cannot be.
+    let bare = scratch(&f, "offline-bare");
+    copy_dir(&f.directory, &bare.0);
+    for (_, path) in mm_core::checkpoint::list(&bare.0.join("state.wal")).unwrap() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let refused = Engine::write_checkpoint_offline_report(&bare.0.join("state.wal"), RECORD, None)
+        .unwrap_err();
+    assert!(refused.contains("full replay needs"), "{refused}");
+}
