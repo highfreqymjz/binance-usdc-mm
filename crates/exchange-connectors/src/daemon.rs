@@ -242,6 +242,8 @@ pub struct Report {
     pub clean_shutdown: bool,
     pub records: u64,
     pub failures: u64,
+    /// Queued public records of overloaded connections dropped unjournaled.
+    pub shed_records: u64,
     pub core_sequence: u64,
     pub position: i64,
     pub halted: Vec<String>,
@@ -1097,6 +1099,7 @@ pub(crate) fn run_with(
             clean_shutdown,
             records,
             failures,
+            shed_records: dropped,
             core_sequence: engine.state().sequence,
             position: engine.state().ledger.position,
             halted: engine.state().halted.iter().cloned().collect(),
@@ -1797,6 +1800,7 @@ mod overload_tests {
         );
         let report = run.report.as_ref().unwrap();
         assert!(report.failures >= 1);
+        assert!(report.shed_records > 0);
         assert!(
             !report
                 .halted
