@@ -6,6 +6,7 @@
 //! venue protocol, auth or endpoint code.
 pub mod adapter;
 pub mod adapters;
+pub mod alerts;
 pub mod auth;
 pub mod capability;
 pub mod execution;

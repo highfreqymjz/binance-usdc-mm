@@ -75,6 +75,11 @@ pub struct ConfigFile {
     /// Discardable diagnostics log; never read back, never part of recovery.
     #[serde(default)]
     pub runlog: Option<crate::runlog::Config>,
+    /// Local alert sink (`alerts::Config`): one JSON line per halt, fault,
+    /// overload, WAL budget event, failed reconciliation or fatal stop, and
+    /// an optional local command. None (default): off.
+    #[serde(default)]
+    pub alerts: Option<crate::alerts::Config>,
     pub binding: Binding,
     pub core: Config,
     pub core_wal: PathBuf,
@@ -483,6 +488,12 @@ impl ConfigFile {
         {
             return Err("invalid service identity/resources/paths".into());
         }
+        if let Some(alerts) = &self.alerts {
+            alerts.validate()?;
+            if [&self.core_wal, &self.evidence_wal, &self.stop_file].contains(&&alerts.file) {
+                return Err("alert file must not be a WAL or the stop file".into());
+            }
+        }
         if let Some(runlog) = &self.runlog {
             runlog.validate()?;
             if [&self.core_wal, &self.evidence_wal, &self.stop_file]
@@ -612,6 +623,18 @@ pub(crate) fn run_with_exit(
     if config.stop_file.exists() {
         return Err("remove existing stop file before starting service".into());
     }
+    let (alerts, alerts_guard) = match &config.alerts {
+        Some(sink) => {
+            let (alerts, guard) = crate::alerts::start(
+                sink,
+                config.binding.venue.name(),
+                &config.binding.contract.identity.instrument,
+            )?;
+            (alerts, Some(guard))
+        }
+        None => (crate::alerts::Alerts::disabled(), None),
+    };
+    let mut alert_watch = crate::alerts::Watch::default();
     let mut repaired_tails = Vec::new();
     let mut resumed_from = None;
     let mut engine = if resume {
@@ -726,6 +749,7 @@ pub(crate) fn run_with_exit(
             .map_or(u64::MAX, |r| r.latency_window_ms),
     );
     watch.observe(&runlog, engine.state(), base_ns);
+    alert_watch.observe(&alerts, engine.state());
     if let Some(origin) = &resumed_from {
         for reason in &origin.rejected {
             runlog.emit(Log::new(Category::Wal, Reason::CheckpointRejected).detail(reason));
@@ -954,6 +978,11 @@ pub(crate) fn run_with_exit(
         };
         runlog.emit(event.wal_seq(engine.state().sequence));
         if !matches!(outcome, StopExitOutcome::Settled { .. }) {
+            alerts.emit(
+                crate::alerts::Kind::StopExit,
+                &format!("{outcome:?}; venue deadman remains"),
+                Some(engine.state().sequence),
+            );
             eprintln!("emergency exit before stop incomplete: {outcome:?}; venue deadman remains");
         }
     };
@@ -966,10 +995,14 @@ pub(crate) fn run_with_exit(
                 engine.apply(Event::Trip {
                     reason: "compliance_halt".into(),
                 })?;
-                journal.append(&Evidence::Fault {
-                    private: config.private,
-                    reason: notice,
-                })?;
+                append_fault(
+                    &journal,
+                    &alerts,
+                    Evidence::Fault {
+                        private: config.private,
+                        reason: notice,
+                    },
+                )?;
                 failures += 1;
                 return Err(
                     "compliance halt; service stopped and restart is refused until the halt file is cleared"
@@ -1075,10 +1108,14 @@ pub(crate) fn run_with_exit(
                         Log::new(Category::Connection, Reason::PrivateIngressOverload).stream(true),
                     );
                     session.disconnect(&mut engine, true)?;
-                    journal.append(&Evidence::Fault {
-                        private: true,
-                        reason: "private ingress overload: evidence lost".into(),
-                    })?;
+                    append_fault(
+                        &journal,
+                        &alerts,
+                        Evidence::Fault {
+                            private: true,
+                            reason: "private ingress overload: evidence lost".into(),
+                        },
+                    )?;
                     failures += 1;
                     commit(&journal, &mut engine)?;
                     stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
@@ -1099,12 +1136,16 @@ pub(crate) fn run_with_exit(
                         driver.reset_recovery(&mut engine)?;
                     }
                     restart_public.request(connection);
-                    journal.append(&Evidence::Fault {
-                        private: false,
-                        reason: format!(
-                            "public ingress overload: backlog of connection {connection} dropped"
-                        ),
-                    })?;
+                    append_fault(
+                        &journal,
+                        &alerts,
+                        Evidence::Fault {
+                            private: false,
+                            reason: format!(
+                                "public ingress overload: backlog of connection {connection} dropped"
+                            ),
+                        },
+                    )?;
                     failures += 1;
                     if overloads.exceeded(Instant::now()) {
                         engine.apply(Event::Trip {
@@ -1157,12 +1198,16 @@ pub(crate) fn run_with_exit(
                         public_stopped = true;
                         commit(&journal, &mut engine)?;
                         session.disconnect_public(&mut engine, PUBLIC_WAL_RESERVE)?;
-                        journal.append(&Evidence::Fault {
-                            private: false,
-                            reason: format!(
-                                "{PUBLIC_WAL_RESERVE}: public observation stopped for this run"
-                            ),
-                        })?;
+                        append_fault(
+                            &journal,
+                            &alerts,
+                            Evidence::Fault {
+                                private: false,
+                                reason: format!(
+                                    "{PUBLIC_WAL_RESERVE}: public observation stopped for this run"
+                                ),
+                            },
+                        )?;
                         runlog.emit(
                             Log::new(Category::Connection, Reason::PublicStoppedWalReserve)
                                 .stream(false)
@@ -1235,10 +1280,14 @@ pub(crate) fn run_with_exit(
                                 driver.reset_recovery(&mut engine)?;
                             }
                             restart_private.request(record.connection);
-                            journal.append(&Evidence::Fault {
-                                private: true,
-                                reason: "input delivery deadline exceeded".into(),
-                            })?;
+                            append_fault(
+                                &journal,
+                                &alerts,
+                                Evidence::Fault {
+                                    private: true,
+                                    reason: "input delivery deadline exceeded".into(),
+                                },
+                            )?;
                             runlog.emit(
                                 Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
                                     .stream(true)
@@ -1335,10 +1384,14 @@ pub(crate) fn run_with_exit(
                                 );
                             }
                             failures += 1;
-                            journal.append(&Evidence::Fault {
-                                private: record.kind.starts_with("private"),
-                                reason,
-                            })?;
+                            append_fault(
+                                &journal,
+                                &alerts,
+                                Evidence::Fault {
+                                    private: record.kind.starts_with("private"),
+                                    reason,
+                                },
+                            )?;
                         }
                     }
                     Err((private, reason)) => {
@@ -1349,7 +1402,7 @@ pub(crate) fn run_with_exit(
                                 .detail(&reason),
                         );
                         session.disconnect(&mut engine, private)?;
-                        journal.append(&Evidence::Fault { private, reason })?;
+                        append_fault(&journal, &alerts, Evidence::Fault { private, reason })?;
                         failures += 1;
                         return Err(
                             "stream worker exhausted; service remains recovery-locked".into()
@@ -1440,10 +1493,14 @@ pub(crate) fn run_with_exit(
                 engine.apply(Event::Trip {
                     reason: "driver_failure".into(),
                 })?;
-                journal.append(&Evidence::Fault {
-                    private: true,
-                    reason,
-                })?;
+                append_fault(
+                    &journal,
+                    &alerts,
+                    Evidence::Fault {
+                        private: true,
+                        reason,
+                    },
+                )?;
                 failures += 1;
                 return Err("scheduler driver lost authority or failed; service stopped".into());
             }
@@ -1451,6 +1508,7 @@ pub(crate) fn run_with_exit(
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
+            alert_watch.observe(&alerts, engine.state());
             latency.flush_if_due(&runlog);
             if drained == 0 {
                 // A short bounded park avoids an unbounded idle spin while
@@ -1483,6 +1541,7 @@ pub(crate) fn run_with_exit(
             })?;
         }
         watch.observe(&runlog, engine.state(), engine.state().clock_ns);
+        alert_watch.observe(&alerts, engine.state());
         let committed = commit(&journal, &mut engine);
         result?;
         committed?;
@@ -1502,6 +1561,26 @@ pub(crate) fn run_with_exit(
     })();
     latency.flush(&runlog);
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);
+    alert_watch.observe(&alerts, engine.state());
+    if let Err(reason) = &report {
+        alerts.emit(
+            crate::alerts::Kind::ServiceError,
+            reason,
+            Some(engine.state().sequence),
+        );
+    }
+    if let (Some(guard), Some(sink)) = (alerts_guard, &config.alerts) {
+        // Bounded: a stuck command cannot hold the process past its timeout.
+        if guard
+            .finish(Duration::from_millis(sink.command_timeout_ms + 1_000))
+            .is_none()
+        {
+            eprintln!(
+                "alert sink did not finish; {} alerts dropped",
+                alerts.dropped()
+            );
+        }
+    }
     crate::runlog::exit(
         &runlog,
         runlog_guard,
@@ -1525,6 +1604,18 @@ fn bind_evidence(
     let barrier = journal.clone();
     engine.set_journal_barrier(Box::new(move || barrier.with(|j| j.commit())));
     engine.set_group_commit(group)
+}
+/// An evidence fault, journaled, then sent to the alert sink.
+fn append_fault(
+    journal: &EvidenceLog,
+    alerts: &crate::alerts::Alerts,
+    fault: Evidence,
+) -> Result<u64> {
+    let appended = journal.append(&fault);
+    if let Evidence::Fault { reason, .. } = &fault {
+        alerts.fault(reason);
+    }
+    appended
 }
 /// Evidence first: the core barrier would do it too, but the evidence WAL may
 /// hold records the core has not turned into its own yet.
@@ -2997,6 +3088,46 @@ mod overload_tests {
                 .unwrap()
                 .contains("cancel transport failed")
         );
+    }
+
+    /// The configured alert file gets one line per overload fault, the
+    /// overload halt and the service error, from the production loop.
+    #[test]
+    fn overloads_halts_and_the_stop_reach_the_alert_file() {
+        let run = serve(repeated_overload, |v| {
+            one_overload_allowed(v);
+            let file = std::path::Path::new(v["core_wal"].as_str().unwrap())
+                .parent()
+                .unwrap()
+                .join("alerts.jsonl");
+            v["alerts"] = serde_json::json!({ "file": file });
+        });
+        assert!(run.report.is_err());
+        let alerts: Vec<crate::alerts::Alert> =
+            std::fs::read_to_string(run.dir.path().join("alerts.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        use crate::alerts::Kind;
+        let count = |kind: Kind, needle: &str| {
+            alerts
+                .iter()
+                .filter(|a| a.kind == kind && a.reason.contains(needle))
+                .count()
+        };
+        assert_eq!(
+            count(Kind::Overload, "backlog of connection"),
+            2,
+            "{alerts:?}"
+        );
+        assert_eq!(
+            count(Kind::Overload, "public_ingress_overload"),
+            1,
+            "{alerts:?}"
+        );
+        assert_eq!(count(Kind::ServiceError, "overloaded"), 1, "{alerts:?}");
+        assert_eq!(alerts.last().unwrap().kind, Kind::ServiceError);
     }
 
     #[test]
