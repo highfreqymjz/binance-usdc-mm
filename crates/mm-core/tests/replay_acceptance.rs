@@ -5,6 +5,14 @@
 //! the live state. This is the Facts layer of decision-equivalent replay:
 //! same initial state, same messages, same durable water-mark, same payload
 //! identity must reproduce the same canonical Book/ledger/orders/commands.
+//!
+//! Companion tests cover the Belief layer (Hawkes memory determinism) and the
+//! Execution layer (Engine scheduling determinism). The Decision layer's
+//! determinism (QVI `decide` producing identical `advantage`/`epsilon_a` for
+//! identical model + information state) requires a full `InformationModel`
+//! fixture and is deferred to a follow-up once a shared model fixture exists.
+use mm_core::joint::hawkes::{Channel, EventKind, Mark, MarkBin, MarkLaw, Memory, Parameters};
+use mm_core::joint::numeric::Random;
 use mm_core::{
     engine::{Config, Engine},
     input::{Fact, Frame},
@@ -46,8 +54,14 @@ fn book_snapshot_frame(seq: u64, epoch: u64, receive_ns: u64, bid: i64, ask: i64
                 epoch,
                 sequence: seq,
                 receive_ns,
-                bids: vec![mm_core::facts::Level { price: bid, quantity: 100 }],
-                asks: vec![mm_core::facts::Level { price: ask, quantity: 100 }],
+                bids: vec![mm_core::facts::Level {
+                    price: bid,
+                    quantity: 100,
+                }],
+                asks: vec![mm_core::facts::Level {
+                    price: ask,
+                    quantity: 100,
+                }],
                 coverage: mm_core::facts::Coverage {
                     bid_floor: bid,
                     ask_ceiling: ask,
@@ -80,7 +94,8 @@ fn wal_replay_reproduces_identical_canonical_state() {
         let mut seq: u64 = 1;
         for i in 0..50u64 {
             let i = i as i64;
-            let frame = book_snapshot_frame(seq, epoch, receive_ns, 100_000 + i * 5, 100_010 + i * 5);
+            let frame =
+                book_snapshot_frame(seq, epoch, receive_ns, 100_000 + i * 5, 100_010 + i * 5);
             engine.process(frame, seq).unwrap();
             epoch += 1;
             receive_ns += 500_000_000;
@@ -151,7 +166,10 @@ fn corrupted_wal_tail_is_rejected_not_repaired() {
     {
         let mut engine = Engine::create(&path, config(), 1 << 20).unwrap();
         engine
-            .process(book_snapshot_frame(1, 1, 1_000_000_000, 100_000, 100_010), 1)
+            .process(
+                book_snapshot_frame(1, 1, 1_000_000_000, 100_000, 100_010),
+                1,
+            )
             .unwrap();
     }
 
@@ -185,7 +203,10 @@ fn receive_time_is_preserved_across_replay() {
     {
         let mut engine = Engine::create(&path2, config(), 1 << 20).unwrap();
         engine
-            .process(book_snapshot_frame(1, 1, 1_000_000_000, 100_000, 100_010), 1)
+            .process(
+                book_snapshot_frame(1, 1, 1_000_000_000, 100_000, 100_010),
+                1,
+            )
             .unwrap();
         assert_eq!(engine.state().clock_ns, 1_000_000_000);
     }
@@ -195,5 +216,195 @@ fn receive_time_is_preserved_across_replay() {
     assert_eq!(
         resumed.state().source_sequences.get("public_book"),
         Some(&(1, expected_hash))
+    );
+}
+
+/// Belief layer: Hawkes memory is deterministic. Same parameters, same marks,
+/// same event sequence must reproduce bit-identical memory (rates + time),
+/// which is what the joint Bayesian filter conditions on.
+#[test]
+fn hawkes_memory_is_deterministic_across_rebuilds() {
+    let p = Parameters {
+        beta: vec![2.0],
+        excitation: vec![vec![vec![0.2]]],
+        channels: vec![Channel {
+            kind: EventKind::AddBid,
+            cap: 1.0,
+            weights: vec![0.0],
+            mark_scale: 10.0,
+            marks: MarkLaw {
+                bins: vec![MarkBin {
+                    lower: 1,
+                    upper: 9,
+                    offset: 0,
+                    probability: 0.99,
+                }],
+                tail_start: 10,
+                tail_probability: 0.01,
+                tail_success: 0.5,
+                tail_offset: 0,
+            },
+        }],
+    };
+    p.validate(0.0, 10000).unwrap();
+
+    fn build_memory(p: &Parameters) -> Memory {
+        let mut m = Memory::empty(p, 0.0).unwrap();
+        // Two arrivals: a small mark at t=1.0, a larger mark at t=2.0.
+        m.advance(p, 1.0).unwrap();
+        m.excite(
+            p,
+            0,
+            &Mark {
+                quantity: 3,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        m.advance(p, 2.0).unwrap();
+        m.excite(
+            p,
+            0,
+            &Mark {
+                quantity: 7,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        m
+    }
+
+    let a = build_memory(&p);
+    let b = build_memory(&p);
+
+    // Time must be identical.
+    assert_eq!(a.time, b.time);
+    // Rates must be bit-identical.
+    assert_eq!(a.rates(&p, &[1.0]).unwrap(), b.rates(&p, &[1.0]).unwrap());
+    // Integrated rate over a fixed interval must be identical.
+    assert_eq!(
+        a.integrated_rate(&p, &[1.0], 10.0).unwrap(),
+        b.integrated_rate(&p, &[1.0], 10.0).unwrap()
+    );
+    // The stochastic stream must be reproducible for a fixed seed: two draws
+    // from the same seed produce identical inter-arrival times.
+    let mut rng1 = Random::new(42);
+    let mut rng2 = Random::new(42);
+    let e1 = rng1.exponential(1.0).unwrap();
+    let e2 = rng2.exponential(1.0).unwrap();
+    assert_eq!(e1, e2);
+}
+
+/// Execution layer: Engine scheduling determinism. Processing the same frames
+/// in the same order must produce identical `next_work` decisions.
+#[test]
+fn engine_next_work_is_deterministic_on_replay() {
+    fn run_engine(
+        dir: &std::path::Path,
+        frames: Vec<mm_core::input::Frame>,
+    ) -> mm_core::engine::Work {
+        let path = dir.join("wal");
+        let mut engine = Engine::create(&path, config(), 1 << 20).unwrap();
+        let mut seq = 1u64;
+        for f in frames {
+            engine.process(f, seq).unwrap();
+            seq += 1;
+        }
+        engine.next_work(seq * 1_000_000_000, seq).unwrap()
+    }
+
+    fn same_work(a: &mm_core::engine::Work, b: &mm_core::engine::Work) -> bool {
+        use mm_core::engine::Work;
+        match (a, b) {
+            (Work::Reconcile, Work::Reconcile)
+            | (Work::RefreshPublicBook, Work::RefreshPublicBook)
+            | (Work::RefreshHealth, Work::RefreshHealth)
+            | (Work::RenewDeadman, Work::RenewDeadman)
+            | (Work::FinishSession, Work::FinishSession) => true,
+            (Work::ExpireUnsent { at_ns: x }, Work::ExpireUnsent { at_ns: y }) => x == y,
+            (Work::DecideContinuous { at_ns: x }, Work::DecideContinuous { at_ns: y }) => x == y,
+            (Work::Submit { command_id: x }, Work::Submit { command_id: y }) => x == y,
+            (Work::WaitUntil { at_ns: x }, Work::WaitUntil { at_ns: y }) => x == y,
+            (Work::Emergency { plan: px }, Work::Emergency { plan: py }) => {
+                px.commands.len() == py.commands.len()
+                    && px.commands.iter().zip(py.commands.iter()).all(|(cx, cy)| {
+                        cx.id == cy.id
+                            && cx.after_ack == cy.after_ack
+                            && match (&cx.action, &cy.action) {
+                                (
+                                    mm_core::joint::control::Action::Post {
+                                        key: k1,
+                                        side: s1,
+                                        price: p1,
+                                        lots: l1,
+                                    },
+                                    mm_core::joint::control::Action::Post {
+                                        key: k2,
+                                        side: s2,
+                                        price: p2,
+                                        lots: l2,
+                                    },
+                                ) => k1 == k2 && s1 == s2 && p1 == p2 && l1 == l2,
+                                (
+                                    mm_core::joint::control::Action::Cancel { key: k1 },
+                                    mm_core::joint::control::Action::Cancel { key: k2 },
+                                ) => k1 == k2,
+                                (
+                                    mm_core::joint::control::Action::Amend {
+                                        key: k1,
+                                        new_generation: g1,
+                                        price: p1,
+                                        total_lots: t1,
+                                    },
+                                    mm_core::joint::control::Action::Amend {
+                                        key: k2,
+                                        new_generation: g2,
+                                        price: p2,
+                                        total_lots: t2,
+                                    },
+                                ) => k1 == k2 && g1 == g2 && p1 == p2 && t1 == t2,
+                                (
+                                    mm_core::joint::control::Action::Reduce {
+                                        side: s1,
+                                        lots: l1,
+                                        limit: lim1,
+                                    },
+                                    mm_core::joint::control::Action::Reduce {
+                                        side: s2,
+                                        lots: l2,
+                                        limit: lim2,
+                                    },
+                                ) => s1 == s2 && l1 == l2 && lim1 == lim2,
+                                _ => false,
+                            }
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    let dir1 = TempDir::new().unwrap();
+    let dir2 = TempDir::new().unwrap();
+
+    let frames: Vec<mm_core::input::Frame> = (0..5u64)
+        .map(|i| {
+            book_snapshot_frame(
+                i + 1,
+                i + 1,
+                1_000_000_000 + i * 100_000_000,
+                100_000,
+                100_010,
+            )
+        })
+        .collect();
+
+    let w1 = run_engine(dir1.path(), frames.clone());
+    let w2 = run_engine(dir2.path(), frames);
+
+    assert!(
+        same_work(&w1, &w2),
+        "work decisions differ: {:?} vs {:?}",
+        w1,
+        w2
     );
 }
