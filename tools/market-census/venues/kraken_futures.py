@@ -172,7 +172,7 @@ class KrakenFutures(Poller):
             g = {"s": sym, "lt": lt, "from_id": last + 1, "to_id": ids[0], "missing": ids[0] - last - 1,
                  "t0": lo, "t1": hi, "why": "sequence_id jump between /history polls"}
             if self.do_backfill:
-                bf = self.backfill(sym, lo, hi, seen)
+                bf = self.backfill(sym, lo, hi, seen | set(r["uid"] for r in new))
                 g["backfilled"] = len(bf)
                 new = bf + new
                 self.stats["backfilled"] += len(bf)
