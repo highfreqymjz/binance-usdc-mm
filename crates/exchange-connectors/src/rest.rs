@@ -4,7 +4,7 @@ use crate::{
     auth::{Credentials, form, kraken_signature},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     #[serde(default)]
@@ -33,6 +33,7 @@ pub struct Client {
     timeout: Duration,
     maximum_body: usize,
     agent: ureq::Agent,
+    egress: Arc<crate::network::Egress>,
 }
 impl Client {
     pub fn new(
@@ -44,24 +45,17 @@ impl Client {
         if timeout.is_zero() || maximum_body == 0 {
             return Err("invalid HTTP bounds".into());
         }
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .unversioned_rustls_crypto_provider(std::sync::Arc::new(
-                        rustls::crypto::aws_lc_rs::default_provider(),
-                    ))
-                    .build(),
-            )
-            .build();
+        // Proxy variables and a standing compliance halt refuse here, before
+        // any request can resolve or connect.
+        let egress = crate::network::process_egress();
+        egress.preflight()?;
         Ok(Self {
             venue,
             environment,
             timeout,
             maximum_body,
-            agent: ureq::Agent::new_with_config(config),
+            agent: ureq::Agent::new_with_config(crate::network::agent_config(timeout)),
+            egress,
         })
     }
     /// Session management only; never submits, changes or cancels orders.
@@ -69,10 +63,9 @@ impl Client {
         if self.venue != Venue::Binance {
             return Err("wrong listen-key venue".into());
         }
-        let url = format!(
-            "https://{}/fapi/v1/listenKey",
-            self.venue.rest_host(self.environment)
-        );
+        self.egress.check()?;
+        let host = self.venue.rest_host(self.environment);
+        let url = format!("https://{host}/fapi/v1/listenKey");
         let response = if existing.is_some() {
             self.agent
                 .put(&url)
@@ -85,6 +78,12 @@ impl Client {
                 .send_empty()
         };
         let mut response = response.map_err(|_| "listen-key transport failed")?;
+        self.egress.observe(
+            "rest",
+            host,
+            "/fapi/v1/listenKey",
+            response.status().as_u16(),
+        )?;
         if response.status().as_u16() != 200 {
             return Err(format!("listen-key HTTP {}", response.status().as_u16()));
         }
@@ -213,6 +212,8 @@ impl Client {
         credentials: Option<&Credentials>,
         timestamp_ms: u64,
     ) -> Result<Response> {
+        // After a compliance signal nothing leaves this process, cancels included.
+        self.egress.check()?;
         let mut params = params.clone();
         let encoded = if credentials.is_some() && self.venue == Venue::Binance {
             params.insert("timestamp".into(), timestamp_ms.to_string());
@@ -224,9 +225,10 @@ impl Client {
         } else {
             form(&params)
         };
+        let host = self.venue.rest_host(self.environment);
         let url = format!(
             "https://{}{}{}{}",
-            self.venue.rest_host(self.environment),
+            host,
             path,
             if encoded.is_empty() { "" } else { "?" },
             encoded
@@ -283,6 +285,8 @@ impl Client {
         let mut response =
             response.map_err(|_| "REST transport failed; mutation outcome unknown")?;
         let status = response.status().as_u16();
+        // 451/403 becomes an error, so a mutation stays UNKNOWN, not rejected.
+        self.egress.observe("rest", host, path, status)?;
         let continuation_token = response
             .headers()
             .get("next-continuation-token")
@@ -306,5 +310,248 @@ impl Client {
             body: body.unwrap_or_default(),
             retry_after_seconds,
         })
+    }
+}
+
+#[cfg(test)]
+mod egress_tests {
+    //! Loopback HTTPS standing in for a venue edge. The fixed production host
+    //! name is kept; only resolution and the trust root are local.
+    use super::*;
+    use crate::network::{Egress, HALT_FILE, HaltSignal};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs8KeyDer};
+    use std::{
+        io::{Read, Write},
+        net::{SocketAddr, TcpListener},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Debug)]
+    struct Loopback(SocketAddr);
+    impl ureq::unversioned::resolver::Resolver for Loopback {
+        fn resolve(
+            &self,
+            _: &ureq::http::Uri,
+            _: &ureq::config::Config,
+            _: ureq::unversioned::transport::NextTimeout,
+        ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error>
+        {
+            let mut addresses = self.empty();
+            addresses.push(self.0);
+            Ok(addresses)
+        }
+    }
+
+    struct Edge {
+        client: Client,
+        egress: Arc<Egress>,
+        requests: Arc<AtomicUsize>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        state: tempfile::TempDir,
+    }
+    /// Every request is answered with `status`; request heads are recorded.
+    fn edge(venue: Venue, status: u16, extra_header: &'static str) -> Edge {
+        let host = venue.rest_host(Environment::Demo);
+        let keys = rcgen::generate_simple_self_signed(vec![host.into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = Arc::new(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![keys.cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(keys.signing_key.serialize_der()).into(),
+                )
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (count, heads) = (requests.clone(), seen.clone());
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { break };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut stream =
+                    StreamOwned::new(ServerConnection::new(server.clone()).unwrap(), socket);
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                if head.is_empty() {
+                    continue;
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                heads
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status} Edge\r\n{extra_header}content-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.flush();
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+            }
+        });
+        let timeout = Duration::from_secs(5);
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .proxy(None)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .unversioned_rustls_crypto_provider(provider)
+                    .root_certs(ureq::tls::RootCerts::from([
+                        ureq::tls::Certificate::from_der(keys.cert.der()).to_owned(),
+                    ]))
+                    .build(),
+            )
+            .build();
+        let state = tempfile::tempdir().unwrap();
+        let egress = Arc::new(Egress::new());
+        egress.arm(state.path()).unwrap();
+        Edge {
+            client: Client {
+                venue,
+                environment: Environment::Demo,
+                timeout,
+                maximum_body: 4096,
+                agent: ureq::Agent::with_parts(
+                    config,
+                    ureq::unversioned::transport::DefaultConnector::default(),
+                    Loopback(address),
+                ),
+                egress: egress.clone(),
+            },
+            egress,
+            requests,
+            seen,
+            state,
+        }
+    }
+    fn credentials() -> Credentials {
+        Credentials::new("test-key".into(), b"test-secret".to_vec()).unwrap()
+    }
+
+    #[test]
+    fn rest_451_and_403_halt_persist_and_stop_all_further_requests() {
+        for status in [451u16, 403] {
+            let edge = edge(Venue::Kraken, status, "");
+            let error = edge
+                .client
+                .query(Query::Instruments, "PF_XBTUSD", None, 0, None)
+                .unwrap_err();
+            assert!(
+                error.starts_with(&format!(
+                    "compliance halt: HTTP {status} from demo-futures.kraken.com"
+                )),
+                "{error}"
+            );
+            assert_eq!(edge.requests.load(Ordering::SeqCst), 1);
+            let signal: HaltSignal =
+                serde_json::from_slice(&std::fs::read(edge.state.path().join(HALT_FILE)).unwrap())
+                    .unwrap();
+            assert_eq!(signal.status, status);
+            assert_eq!(signal.transport, "rest");
+            assert_eq!(signal.host, "demo-futures.kraken.com");
+            assert_eq!(signal.path, "/derivatives/api/v3/instruments");
+
+            // Sticky: reads, signed reads and mutations are refused locally,
+            // on this client and on its clones. Nothing more reaches the edge.
+            let credentials = credentials();
+            let again = [
+                edge.client
+                    .query(Query::Book, "PF_XBTUSD", None, 0, None)
+                    .unwrap_err(),
+                edge.client
+                    .clone()
+                    .query(Query::Account, "PF_XBTUSD", Some(&credentials), 0, None)
+                    .unwrap_err(),
+                edge.client
+                    .request(
+                        "POST",
+                        "/derivatives/api/v3/cancelallorders",
+                        &BTreeMap::new(),
+                        Some(&credentials),
+                        0,
+                    )
+                    .unwrap_err(),
+            ];
+            assert!(again.iter().all(|e| *e == error));
+            assert_eq!(edge.requests.load(Ordering::SeqCst), 1);
+            assert!(edge.egress.arm(edge.state.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_request_denied_by_the_edge_records_no_key_or_signature() {
+        let edge = edge(Venue::Binance, 451, "");
+        let error = edge
+            .client
+            .query(Query::Account, "BTCUSDC", Some(&credentials()), 1, None)
+            .unwrap_err();
+        let head = edge.seen.lock().unwrap()[0].clone();
+        assert!(head.starts_with("GET /fapi/v3/account?") && head.contains("signature="));
+        let file = std::fs::read_to_string(edge.state.path().join(HALT_FILE)).unwrap();
+        for text in [&error, &file] {
+            assert!(!text.contains("signature") && !text.contains("test-key"));
+            assert!(!text.contains("timestamp") && !text.contains('?'));
+        }
+        let signal: HaltSignal = serde_json::from_str(&file).unwrap();
+        assert_eq!(signal.host, "demo-fapi.binance.com");
+        assert_eq!(signal.path, "/fapi/v3/account");
+    }
+
+    #[test]
+    fn listen_key_denied_by_the_edge_halts() {
+        let edge = edge(Venue::Binance, 403, "");
+        let error = edge
+            .client
+            .binance_listen_key(&credentials(), None)
+            .unwrap_err();
+        assert!(error.starts_with("compliance halt: HTTP 403 from demo-fapi.binance.com"));
+        assert!(
+            edge.client
+                .binance_listen_key(&credentials(), Some("key"))
+                .is_err()
+        );
+        assert_eq!(edge.requests.load(Ordering::SeqCst), 1);
+        assert!(edge.state.path().join(HALT_FILE).exists());
+    }
+
+    #[test]
+    fn rate_limit_and_ordinary_errors_are_returned_without_halting() {
+        for (status, header, retry) in [
+            (429u16, "retry-after: 7\r\n", Some(7)),
+            (418, "", None),
+            (400, "", None),
+            (503, "", None),
+        ] {
+            let edge = edge(Venue::Kraken, status, header);
+            for expected in 1..=2 {
+                let response = edge
+                    .client
+                    .query(Query::Instruments, "PF_XBTUSD", None, 0, None)
+                    .unwrap();
+                assert_eq!(response.status, status);
+                assert_eq!(response.retry_after_seconds, retry);
+                assert_eq!(edge.requests.load(Ordering::SeqCst), expected);
+            }
+            assert!(edge.egress.check().is_ok());
+            assert!(!edge.state.path().join(HALT_FILE).exists());
+        }
     }
 }
