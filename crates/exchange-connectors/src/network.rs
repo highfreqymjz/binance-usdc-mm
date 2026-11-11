@@ -104,8 +104,32 @@ pub fn connect(
         .recv_timeout(left)
         .map_err(|_| ConnectError::Transport("DNS deadline expired".into()))?
         .map_err(ConnectError::Transport)?;
+    connect_addresses(
+        &egress,
+        host,
+        path,
+        addresses,
+        config,
+        (started, timeout),
+        max_message,
+    )
+}
+/// Tries resolved addresses in order under one deadline. Split from `connect`
+/// so the halt path can be exercised against loopback.
+fn connect_addresses(
+    egress: &Egress,
+    host: &str,
+    path: &str,
+    addresses: Vec<SocketAddr>,
+    config: Arc<ClientConfig>,
+    (started, timeout): (Instant, Duration),
+    max_message: usize,
+) -> std::result::Result<Feed, ConnectError> {
+    let expired = || ConnectError::Transport("connection deadline expired".into());
     let mut last = ConnectError::Transport("no DNS addresses".into());
     for addr in addresses {
+        // A halt tripped elsewhere in the process stops the address walk too.
+        egress.check().map_err(ConnectError::Refused)?;
         let left = timeout
             .checked_sub(started.elapsed())
             .filter(|t| !t.is_zero())
@@ -562,4 +586,136 @@ pub fn clear_halt(state_dir: &Path, sha256: &str) -> Result<PathBuf> {
     std::fs::rename(&path, &archive).map_err(|e| format!("halt file archive: {e}"))?;
     sync_directory(state_dir)?;
     Ok(archive)
+}
+
+#[cfg(test)]
+mod connect_tests {
+    //! The production address walk against a loopback TLS edge that refuses
+    //! every WebSocket upgrade with a fixed status.
+    use super::*;
+    use rustls::{RootCertStore, ServerConfig, ServerConnection, pki_types::PrivatePkcs8KeyDer};
+    use std::{
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    fn edge(status: u16) -> (SocketAddr, Arc<ClientConfig>, Arc<AtomicUsize>) {
+        let keys = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(keys.cert.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let client = Arc::new(
+            ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![keys.cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(keys.signing_key.serialize_der()).into(),
+                )
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { break };
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                let stream =
+                    StreamOwned::new(ServerConnection::new(server.clone()).unwrap(), socket);
+                #[allow(clippy::result_large_err)]
+                let _ = tungstenite::accept_hdr(
+                    stream,
+                    move |_: &tungstenite::handshake::server::Request,
+                          _: tungstenite::handshake::server::Response| {
+                        Err(tungstenite::http::Response::builder()
+                            .status(status)
+                            .body(None)
+                            .unwrap())
+                    },
+                );
+            }
+        });
+        (address, client, accepted)
+    }
+    fn walk(
+        egress: &Egress,
+        status: u16,
+        path: &str,
+    ) -> (std::result::Result<Feed, ConnectError>, usize) {
+        let (address, config, accepted) = edge(status);
+        let result = connect_addresses(
+            egress,
+            "localhost",
+            path,
+            vec![address, address],
+            config,
+            (Instant::now(), Duration::from_secs(5)),
+            65536,
+        );
+        (result, accepted.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn websocket_451_403_trip_the_halt_and_stop_the_address_walk() {
+        for status in [451u16, 403] {
+            let state = tempfile::tempdir().unwrap();
+            let egress = Egress::new();
+            egress.arm(state.path()).unwrap();
+            let (result, accepted) = walk(&egress, status, "/private/ws/listen-key?x=1");
+            assert_eq!(result.err(), Some(ConnectError::Compliance { status }));
+            assert_eq!(accepted, 1, "{status}: a second address was tried");
+            let notice = egress.halt_notice().unwrap().to_owned();
+            assert!(notice.contains(&format!("HTTP {status} from localhost")));
+            let signal: HaltSignal =
+                serde_json::from_slice(&std::fs::read(state.path().join(HALT_FILE)).unwrap())
+                    .unwrap();
+            assert_eq!(
+                (
+                    signal.status,
+                    signal.transport.as_str(),
+                    signal.path.as_str()
+                ),
+                (status, "websocket", "/private/ws/<redacted>")
+            );
+            // Sticky in process: the next walk is refused before any connect.
+            let (result, accepted) = walk(&egress, 101, "/ws/v1");
+            assert_eq!(result.err(), Some(ConnectError::Refused(notice)));
+            assert_eq!(accepted, 0);
+            assert!(egress.preflight().is_err());
+        }
+    }
+
+    #[test]
+    fn websocket_throttle_stops_the_walk_without_halting() {
+        for status in [418u16, 429] {
+            let state = tempfile::tempdir().unwrap();
+            let egress = Egress::new();
+            egress.arm(state.path()).unwrap();
+            let (result, accepted) = walk(&egress, status, "/ws/v1");
+            assert!(matches!(
+                result.err(),
+                Some(ConnectError::Throttled { status: s, .. }) if s == status
+            ));
+            assert_eq!(accepted, 1, "{status}: a second address was tried");
+            assert!(egress.halt_notice().is_none());
+            assert!(!state.path().join(HALT_FILE).exists());
+        }
+        // An ordinary refusal still falls through to the next address.
+        let egress = Egress::new();
+        let (result, accepted) = walk(&egress, 500, "/ws/v1");
+        assert!(matches!(result.err(), Some(ConnectError::Transport(t)) if t.contains("500")));
+        assert_eq!(accepted, 2);
+        assert!(egress.halt_notice().is_none());
+    }
 }
