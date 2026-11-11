@@ -147,7 +147,12 @@ impl Session {
         let book = if let Some(reason) = &state.book.invalid {
             FeedHealth::invalid(reason.clone())
         } else {
-            received(Some(state.book.receive_ns), None)?
+            // A valid book stays current while the connection that carries
+            // it is proven alive: a quiet market is not a stale book.
+            received(
+                Some(state.book.receive_ns.max(self.last_public_transport_ns)),
+                None,
+            )?
         };
         let reference = received(
             state
@@ -346,17 +351,31 @@ impl Session {
     ) -> Result<Option<u64>> {
         self.binding.bind_engine(engine)?;
         let mut next = self.market.clone();
-        if let Some(frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)? {
+        // Any frame on the public connection proves it alive at `receive_ns`;
+        // health derived while committing this frame must already see that.
+        let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
+        let committed = (|| {
+            let Some(frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)? else {
+                self.refresh_health(engine, apply_ns)?;
+                return Ok(None);
+            };
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when statistical observations are not supported. Do not
             // attach a placeholder ContinuousObservation without Delivered.
             // Commit adapter cursors only after the core accepts the frame.
-            let seq = self.canonical(engine, frame, apply_ns)?;
-            self.market = next;
-            self.last_public_transport_ns = receive_ns;
-            Ok(Some(seq))
-        } else {
-            Ok(None)
+            self.canonical(engine, frame, apply_ns).map(Some)
+        })();
+        match committed {
+            // A frame without facts leaves the book unchanged but may still
+            // advance adapter cursors (the Binance snapshot bridge).
+            Ok(sequence) => {
+                self.market = next;
+                Ok(sequence)
+            }
+            Err(reason) => {
+                self.last_public_transport_ns = previous;
+                Err(reason)
+            }
         }
     }
     pub fn private(&mut self, engine: &mut Engine, raw: &[u8], receive_ns: u64) -> Result<u64> {
