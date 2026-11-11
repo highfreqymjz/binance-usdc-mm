@@ -1493,6 +1493,13 @@ impl State {
                 }
                 self.halted.remove(reason);
                 self.reduce_halts.remove(reason);
+                // The count can only otherwise reset on an accepted reduce,
+                // which it forbids: clearing the halt on a complete
+                // reconciliation is what lets the exit reduce again.
+                if reason == REDUCE_REFUSED_HALT {
+                    self.reduce_refusals = 0;
+                    self.reduce_retry_ns = 0;
+                }
                 if self.halted.is_empty() {
                     self.safety.emergency_reason = None;
                 }

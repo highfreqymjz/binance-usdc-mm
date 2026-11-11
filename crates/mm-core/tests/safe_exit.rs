@@ -919,6 +919,27 @@ fn reduce_refused_as_not_reducing_reconciles_backs_off_then_trips() {
     assert!(plan.commands.is_empty(), "{plan:?}");
     assert_eq!(exit["residual_reason"], "reduce_refused_repeatedly");
     assert_eq!(exit["residual_position"], 1);
+    // Review: the refusal count only reset on an accepted reduce, which can
+    // never be planned once the count is at its bound, so the exit stayed
+    // locked even after the operator cleared the halt on a complete
+    // reconciliation (and across restarts, since the count is replayed).
+    let hash = f
+        .engine
+        .state()
+        .recovery
+        .as_ref()
+        .unwrap()
+        .snapshot_hash
+        .clone();
+    f.engine
+        .apply(Event::ClearTrip {
+            reason: REDUCE_REFUSED_HALT.into(),
+            reconciliation_hash: hash,
+        })
+        .unwrap();
+    assert_eq!(f.engine.state().reduce_refusals, 0);
+    let (plan, _) = emergency(&f.engine, now + 2);
+    assert_reduce(&plan, None);
 }
 
 // The event only follows the refusal receipt of a reduce.
