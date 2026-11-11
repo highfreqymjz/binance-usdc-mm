@@ -308,8 +308,8 @@ pub(crate) fn run_with(
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel(config.queue_capacity);
     let mut workers = Vec::new();
-    let restart_public = Arc::new(AtomicBool::new(false));
-    let restart_private = Arc::new(AtomicBool::new(false));
+    let restart_public = stream::Restart::default();
+    let restart_private = stream::Restart::default();
     for private in [false, true] {
         if private && !config.private {
             continue;
@@ -513,9 +513,9 @@ pub(crate) fn run_with(
                                 driver.reset_recovery(&mut engine)?;
                             }
                             if private {
-                                restart_private.store(true, Ordering::Relaxed);
+                                restart_private.request(record.connection);
                             } else {
-                                restart_public.store(true, Ordering::Relaxed);
+                                restart_public.request(record.connection);
                             }
                             journal.append(&Evidence::Fault {
                                 private,
@@ -576,28 +576,23 @@ pub(crate) fn run_with(
                             _ => Err("unknown stream record kind".into()),
                         };
                         latency.record_since(Stage::SessionApply, applying);
-                        if record.kind == "public" {
-                            let book_invalid = engine
-                                .state()
-                                .system_health
-                                .as_ref()
-                                .is_none_or(|h| !h.book.is_usable(now))
-                                || engine.state().book.invalid.is_some();
-                            if book_invalid && !restart_public.swap(true, Ordering::Relaxed) {
-                                runlog.emit(
-                                    Log::new(Category::Connection, Reason::ReconnectBookInvalid)
-                                        .stream(false)
-                                        .epoch(record.connection.into())
-                                        .detail(
-                                            engine
-                                                .state()
-                                                .book
-                                                .invalid
-                                                .as_deref()
-                                                .unwrap_or("book feed not usable"),
-                                        ),
-                                );
-                            }
+                        if record.kind == "public"
+                            && public_resubscribe_required(engine.state(), record.receive_ns)
+                            && restart_public.request(record.connection)
+                        {
+                            runlog.emit(
+                                Log::new(Category::Connection, Reason::ReconnectBookInvalid)
+                                    .stream(false)
+                                    .epoch(record.connection.into())
+                                    .detail(
+                                        engine
+                                            .state()
+                                            .book
+                                            .invalid
+                                            .as_deref()
+                                            .unwrap_or("book feed not usable"),
+                                    ),
+                            );
                         }
                         if let Err(reason) = applied {
                             let private = record.kind.starts_with("private");
@@ -608,7 +603,7 @@ pub(crate) fn run_with(
                                     .detail(&reason),
                             );
                             if record.kind == "private" {
-                                restart_private.store(true, Ordering::Relaxed);
+                                restart_private.request(record.connection);
                                 runlog.emit(
                                     Log::new(
                                         Category::Connection,
@@ -744,6 +739,22 @@ pub(crate) fn run_with(
     );
     report
 }
+/// Whether the book left by a committed `public` record needs a fresh
+/// subscription: it is invalid, or not usable even at the instant the record
+/// was read from the socket.
+///
+/// Judged at the record's receive time, not at apply time. A record applied
+/// late is a processing backlog: the connection carried it in time and a new
+/// subscription cannot make the service faster. The book is still stale at
+/// apply time, so the gate admits no risk on it; the backlog itself is bounded
+/// by the execution delivery deadline and the bounded ingress queue.
+pub fn public_resubscribe_required(state: &mm_core::engine::State, receive_ns: u64) -> bool {
+    state.book.invalid.is_some()
+        || state
+            .system_health
+            .as_ref()
+            .is_none_or(|h| !h.book.is_usable(receive_ns))
+}
 /// Directory holding `compliance_halt.json`: next to the core WAL.
 pub fn state_dir(config: &ConfigFile) -> PathBuf {
     match config.core_wal.parent() {
@@ -854,5 +865,163 @@ mod safe_exit_tests {
             contract.capabilities.reduce_only_limit = true;
         }
         config.validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod public_restart_tests {
+    //! Live soak, PF_LINKUSD: ingress lag above the health TTL was taken for a
+    //! failed book and reconnected, and a backlog of an already replaced
+    //! connection kept tearing down its successor (PF_XBTUSD: seven
+    //! connections in 24 s). Same daemon path as live adapters.
+    use crate::stream::{Options, Record};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    const SNAPSHOT: &str = include_str!("../tests/fixtures/kraken/book_snapshot.json");
+    /// A later sequence than the snapshot: applied on it, a gap.
+    const GAP: &str = include_str!("../tests/fixtures/kraken/book.json");
+
+    fn delta(i: u64) -> String {
+        serde_json::json!({"feed":"book","product_id":"PF_XBTUSD","side":"buy",
+            "seq":326_072_249u64 + i,"price":34892.5,"qty":i,"timestamp":1612269825817u64})
+        .to_string()
+    }
+
+    type Script = fn(&Options, &mut dyn FnMut(u32, &str, Option<String>, u64)) -> crate::Result<()>;
+
+    #[derive(Debug)]
+    struct Scripted(Script);
+    impl crate::ExecutionAdapter for Scripted {
+        fn key(&self) -> &str {
+            "kraken"
+        }
+        fn run_stream(
+            &self,
+            options: Options,
+            callback: &mut dyn FnMut(Record) -> crate::Result<()>,
+        ) -> crate::Result<()> {
+            let mut emit = |connection: u32, kind: &str, raw: Option<String>, receive_ns: u64| {
+                callback(Record {
+                    venue: options.venue,
+                    environment: options.environment,
+                    symbol: options.symbol.clone(),
+                    connection,
+                    receive_ns,
+                    kind: kind.into(),
+                    payload: serde_json::json!({}),
+                    raw,
+                })
+                .unwrap()
+            };
+            let result = (self.0)(&options, &mut emit);
+            if let Err(reason) = &result {
+                eprintln!("scripted stream: {reason}");
+            }
+            result
+        }
+        fn prepare(
+            &self,
+            _: &crate::ProtocolBinding,
+            _: &mm_core::engine::State,
+            _: &mm_core::joint::control::Command,
+        ) -> crate::Result<crate::execution::WireRequest> {
+            Err("fixture".into())
+        }
+        fn query_request(
+            &self,
+            _: &crate::ProtocolBinding,
+            _: &crate::rest::Client,
+            _: crate::rest::Query,
+            _: Option<&str>,
+        ) -> crate::Result<(crate::execution::WireRequest, bool)> {
+            Err("fixture".into())
+        }
+        fn capabilities(
+            &self,
+            _: &crate::ProtocolBinding,
+        ) -> crate::Result<mm_core::contracts::Capabilities> {
+            Err("fixture".into())
+        }
+    }
+
+    /// Public-only service (no private, no execution) on the scripted stream.
+    fn serve(script: Script) -> crate::Result<super::Report> {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let t = tempfile::tempdir().unwrap();
+        v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Scripted(script)));
+        super::run_with(config, false, None, None, Arc::new(registry))
+    }
+
+    fn now(options: &Options) -> u64 {
+        options.base_ns + u64::try_from(options.origin.elapsed().as_nanos()).unwrap()
+    }
+
+    fn restart_requested(options: &Options, connection: u32) -> bool {
+        options.restart.requested(connection)
+    }
+
+    /// Polls until `options` shows a restart of `connection` or `wait` passes.
+    fn wait_for_restart(options: &Options, connection: u32, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if restart_requested(options, connection) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        restart_requested(options, connection)
+    }
+
+    #[test]
+    fn ingress_lag_alone_does_not_restart_the_public_connection() {
+        let report = serve(|options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), options.base_ns + 1);
+            // The service reads these well after the 1 s health TTL: a
+            // processing backlog, while the connection itself is fine.
+            std::thread::sleep(Duration::from_millis(1300));
+            for i in 1..=5 {
+                emit(0, "public", Some(delta(i)), options.base_ns + 1 + i);
+            }
+            if wait_for_restart(options, 0, Duration::from_secs(1)) {
+                return Err("lagging records restarted a healthy connection".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((report.records, report.failures), (6, 0));
+    }
+
+    #[test]
+    fn backlog_of_a_replaced_connection_cannot_restart_its_successor() {
+        let report = serve(|options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            emit(0, "public", Some(GAP.into()), now(options));
+            if !wait_for_restart(options, 0, Duration::from_secs(5)) {
+                return Err("an invalid book did not restart its connection".into());
+            }
+            // The worker has honoured the request and connected again; the
+            // replaced connection's backlog is still queued in front of the
+            // new connection's first record.
+            for i in 1..=5 {
+                emit(0, "public", Some(delta(i)), now(options));
+            }
+            emit(0, "disconnect", None, now(options));
+            emit(1, "public", Some(SNAPSHOT.into()), now(options));
+            if wait_for_restart(options, 1, Duration::from_secs(1)) {
+                return Err("the replaced connection's backlog restarted its successor".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(report.records, 9);
     }
 }

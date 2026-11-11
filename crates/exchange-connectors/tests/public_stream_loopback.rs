@@ -99,7 +99,6 @@ fn run(
     address: SocketAddr,
     client: Arc<ClientConfig>,
     tuning: Tuning,
-    restart: bool,
     done: impl Fn(&[(Record, Instant)]) -> bool,
 ) -> Run {
     let stop = Arc::new(AtomicBool::new(false));
@@ -118,7 +117,7 @@ fn run(
         private: false,
         origin,
         base_ns: BASE_NS,
-        restart: Arc::new(AtomicBool::new(restart)),
+        restart: Default::default(),
         stop: stop.clone(),
     };
     let result = stream::run_with_transport(
@@ -208,8 +207,8 @@ fn burst_is_drained_in_bounded_time_and_startup_frames_do_not_restart() {
         // Stay silent and connected, like a feed with nothing more to say.
         let _ = done_rx.recv_timeout(Duration::from_secs(10));
     });
-    // A restart request left over from before this connection must not kill it.
-    let run = run(address, client, Tuning::default(), true, |records| {
+    // Restart requests name a connection (stream::Restart); none names this one.
+    let run = run(address, client, Tuning::default(), |records| {
         count(records, "public") == PUBLIC
     });
     let burst = burst_rx.recv().unwrap();
@@ -304,7 +303,7 @@ fn heartbeats_keep_a_quiet_connection_and_real_silence_ends_it() {
         silence_timeout: SILENCE,
         ..Tuning::default()
     };
-    let run = run(address, client, tuning, false, |_| false);
+    let run = run(address, client, tuning, |_| false);
     let quiet = quiet_rx.recv().unwrap();
     done_tx.send(()).unwrap();
     server.join().unwrap();
@@ -349,7 +348,7 @@ fn acknowledged_but_missing_snapshot_ends_the_connection() {
         ..Tuning::default()
     };
     let started = Instant::now();
-    let run = run(address, client, tuning, false, |_| false);
+    let run = run(address, client, tuning, |_| false);
     let elapsed = started.elapsed();
     done_tx.send(()).unwrap();
     server.join().unwrap();

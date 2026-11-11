@@ -45,14 +45,9 @@ fn session(venue: Venue) -> (tempfile::TempDir, Engine, Session) {
 }
 
 /// The condition under which the daemon tears the public connection down
-/// after a `public` record (daemon.rs, "book_invalid").
+/// after a `public` record read at `now`.
 fn daemon_would_restart(engine: &Engine, now: u64) -> bool {
-    engine
-        .state()
-        .system_health
-        .as_ref()
-        .is_none_or(|h| !h.book.is_usable(now))
-        || engine.state().book.invalid.is_some()
+    exchange_connectors::daemon::public_resubscribe_required(engine.state(), now)
 }
 
 const SECOND: u64 = 1_000_000_000;

@@ -12,10 +12,31 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+/// Asks a stream worker to drop one named connection (`Record::connection`)
+/// and subscribe afresh.
+///
+/// The service judges records from a queue, possibly long after the worker
+/// read them. A request therefore names the connection whose record was
+/// judged: one decided on the backlog of a connection that has already been
+/// replaced cannot tear down its successor.
+#[derive(Clone, Debug, Default)]
+pub struct Restart(Arc<AtomicU64>);
+impl Restart {
+    /// Requests a restart of `connection`; true only for the first request.
+    pub fn request(&self, connection: u32) -> bool {
+        let wanted = u64::from(connection) + 1;
+        self.0.fetch_max(wanted, Ordering::Relaxed) < wanted
+    }
+    /// Whether a restart of `connection` has been requested. Requests for
+    /// earlier connections never match a later one.
+    pub fn requested(&self, connection: u32) -> bool {
+        self.0.load(Ordering::Relaxed) > u64::from(connection)
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Record {
     pub venue: Venue,
@@ -41,7 +62,7 @@ pub struct Options {
     pub private: bool,
     pub origin: Instant,
     pub base_ns: u64,
-    pub restart: Arc<AtomicBool>,
+    pub restart: Restart,
     pub stop: Arc<AtomicBool>,
 }
 /// Liveness and read-loop bounds of one stream worker.
@@ -228,8 +249,6 @@ pub fn run_with_transport(
                 }
             };
             network::register(&poll, &mut feed, gate_token)?;
-            // A restart request refers to the connection it replaced.
-            options.restart.store(false, Ordering::Relaxed);
             if cli.venue == Venue::Kraken {
                 if let Some(c) = &credentials {
                     send(
@@ -317,7 +336,7 @@ pub fn run_with_transport(
                 };
                 let mut events = mio::Events::with_capacity(4);
                 let _ = poll.poll(&mut events, Some(read_timeout));
-                if options.restart.swap(false, Ordering::Relaxed) {
+                if options.restart.requested(attempt) {
                     return Err("protocol recovery requested; fresh subscription required".into());
                 }
                 if let Some(key) = &listen_key
@@ -562,4 +581,24 @@ fn send(
     let result = feed.send(message);
     crate::broker::finish(ticket, result.is_ok(), None, None);
     result.map_err(|_| "websocket write incomplete; reconnect without replaying mutation".into())
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::Restart;
+    #[test]
+    fn a_request_names_one_connection_and_never_reaches_a_later_one() {
+        let restart = Restart::default();
+        assert!(!restart.requested(0));
+        assert!(restart.request(0));
+        assert!(!restart.request(0), "repeated request is not new");
+        assert!(restart.requested(0));
+        // Its successor, connected before the backlog was judged, survives.
+        assert!(!restart.requested(1));
+        assert!(restart.request(1));
+        assert!(restart.requested(1));
+        // A late request for the old connection cannot revive or move it.
+        assert!(!restart.request(0));
+        assert!(!restart.requested(2));
+    }
 }
