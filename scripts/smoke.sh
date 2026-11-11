@@ -41,7 +41,9 @@ w = dict(r["windows"][0], id="after-gap", start_ns=86400 * 10**9, end_ns=86401 *
 r["windows"].append(w)
 json.dump(r, open(sys.argv[2], "w"))
 PY
-if "$ECON_BIN" --input "$SMOKE_DIR/economics-gap.json" --output "$SMOKE_DIR/economics-gap-out.json" 2>/dev/null; then
+if "$ECON_BIN" --input "$SMOKE_DIR/economics-gap.json" --output "$SMOKE_DIR/economics-gap-out.json" 2>"$SMOKE_DIR/economics-gap.err"; then
   echo 'smoke: undeclared window gap was accepted' >&2; exit 1
 fi
+# Rejected for the gap itself, not for some unrelated input error.
+grep -q 'undeclared gap' "$SMOKE_DIR/economics-gap.err"
 printf 'Unified entry smoke passed\n'

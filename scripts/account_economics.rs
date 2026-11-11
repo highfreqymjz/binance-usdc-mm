@@ -168,7 +168,7 @@ pub struct EconomicReport {
     pub aggregate_e_all_after_operating_cost_bp: Option<f64>,
     pub break_even_volume_usdc: Option<f64>,
     pub break_even_e_all_bp: Option<f64>,
-    /// 10,000 × 实际费用 / V_all；有缺口时只覆盖已观测窗口的费用。
+    /// 10,000 × 实际费用 / 已观测窗口的 V_all；缺口内费用未知，其成交额不入分母。
     pub effective_fee_bp: Option<f64>,
     pub total_fees: f64,
     pub total_funding: f64,
@@ -328,6 +328,7 @@ pub fn aggregate_report(
     let mut total_funding = 0.0;
     let mut total_operating_cost = 0.0;
     let mut total_notional = 0.0;
+    let mut observed_notional = 0.0;
     let mut total_inflow = 0.0;
     let mut gap_trading = 0.0;
     let mut gap_seconds = 0.0;
@@ -386,6 +387,7 @@ pub fn aggregate_report(
         total_funding += w.realized_funding;
         total_operating_cost += w.operating_cost;
         total_notional += w.all_execution_notional;
+        observed_notional += w.all_execution_notional;
         total_inflow += w.external_net_inflow;
     }
     if !gaps_by_start.is_empty() {
@@ -412,7 +414,7 @@ pub fn aggregate_report(
         break_even_volume_usdc: break_even_volume(total_operating_cost, aggregate_e_all_bp),
         break_even_e_all_bp: (total_notional > 0.0)
             .then(|| BP * total_operating_cost / total_notional),
-        effective_fee_bp: (total_notional > 0.0).then(|| BP * total_fees / total_notional),
+        effective_fee_bp: (observed_notional > 0.0).then(|| BP * total_fees / observed_notional),
         total_fees,
         total_funding,
         total_operating_cost,
@@ -433,12 +435,18 @@ pub fn aggregate_report(
         report.trading_wealth_change,
         report.net_wealth_change,
         report.usdc_per_second,
+        report.net_wealth_change_per_hour,
         report.net_wealth_change_per_day,
         report.total_fees,
         report.total_funding,
         report.total_operating_cost,
         report.total_notional,
+        report.total_external_net_inflow,
+        report.gap_trading_wealth_change,
         report.aggregate_e_all_bp.unwrap_or(0.0),
+        report
+            .aggregate_e_all_after_operating_cost_bp
+            .unwrap_or(0.0),
         report.break_even_volume_usdc.unwrap_or(0.0),
         report.break_even_e_all_bp.unwrap_or(0.0),
         report.effective_fee_bp.unwrap_or(0.0),
@@ -604,7 +612,12 @@ mod tests {
         let mut gap = hole(100_000.0);
         gap.external_net_inflow = -100.0; // withdrawal explains most of the drop
         gap.operating_cost = 2.0;
-        let report = aggregate_report("p", &windows_with_hole(), &[gap]).unwrap();
+        let mut windows = windows_with_hole();
+        windows[0].realized_fees = 20.0;
+        let report = aggregate_report("p", &windows, &[gap]).unwrap();
+        // Gap fees are unknown, so gap notional must not dilute the fee rate:
+        // 20 / 400000, not 20 / 500000.
+        assert!(close(report.effective_fee_bp.unwrap(), 0.5));
         assert!(close(report.trading_wealth_change, 10.0));
         assert!(close(report.net_wealth_change, 2.0));
         assert!(close(report.gap_trading_wealth_change, -10.0));

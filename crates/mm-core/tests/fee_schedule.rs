@@ -68,6 +68,11 @@ fn legacy_whole_basis_point_json_still_reads_exactly() {
         serde_json::from_value::<FeeSchedule>(written).unwrap(),
         legacy
     );
+    // An absent expiry still means "no fixed expiry", as before the wire type.
+    let mut open_ended = serde_json::to_value(&legacy).unwrap();
+    open_ended.as_object_mut().unwrap().remove("expires_ms");
+    let open_ended: FeeSchedule = serde_json::from_value(open_ended).unwrap();
+    assert_eq!(open_ended.expires_ms, None);
 }
 
 #[test]
