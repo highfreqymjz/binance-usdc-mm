@@ -72,6 +72,18 @@ impl Contract {
         }
         self.notional_multiplier()?;
         crate::risk::maintenance(0, &self.maintenance)?;
+        if let Some(fees) = &self.fee_schedule {
+            fees.validate()?;
+            // Fees are booked in settlement currency; a schedule charged in
+            // another asset cannot be netted against this contract's wealth.
+            if fees.venue != self.identity.venue
+                || fees.instrument != self.identity.instrument
+                || fees.account != self.identity.account
+                || fees.fee_currency != self.identity.settlement_currency
+            {
+                return Err("fee schedule identity does not match contract".into());
+            }
+        }
         Ok(())
     }
     pub fn units(&self) -> &Units {
@@ -150,10 +162,16 @@ pub fn ratio_ceil(value: i128, numerator: i128, denominator: i128) -> Result<i12
         .ok_or_else(|| "rate rounding overflow".into())
 }
 
+/// Fee rates are exact integers in units of 1/1000 bp: rate = value / 10^7.
+/// 1.75 bp is 1750, -0.3 bp is -300.
+pub const FEE_RATE_DENOMINATOR: i128 = 10_000_000;
+const MILLIBP_PER_BP: i64 = 1_000;
+const MAXIMUM_FEE_MILLIBP: i64 = 10_000 * MILLIBP_PER_BP;
+
 /// 版本化交易所费率表，绑定产品/账户、来源、有效期与费用舍入。
 /// 到期/规则冲突时禁止据此新增风险，取消与安全退出继续可用。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "FeeScheduleWire")]
 pub struct FeeSchedule {
     /// 交易所标识。
     pub venue: String,
@@ -169,16 +187,65 @@ pub struct FeeSchedule {
     pub effective_ms: u64,
     /// 过期时间戳（ms），None 表示无固定过期，到期后禁止据此新增风险。
     pub expires_ms: Option<u64>,
-    /// Maker 费率（bp，基点）。
-    pub maker_fee_bp: i64,
-    /// Taker 费率（bp，基点）。
-    pub taker_fee_bp: i64,
+    /// Maker 费率（1/1000 bp），负值为返佣。
+    pub maker_fee_millibp: i64,
+    /// Taker 费率（1/1000 bp）。
+    pub taker_fee_millibp: i64,
     /// 计费币种。
     pub fee_currency: String,
     /// 该费率表是否可用于新增风险。
     pub eligible: bool,
     /// 费用舍入精度（小数位数）。
     pub rounding_scale: u8,
+}
+
+/// Wire form. Each rate is given exactly once: `*_fee_millibp`, or the legacy
+/// whole-basis-point `*_fee_bp` written before fractional tiers were supported.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeeScheduleWire {
+    venue: String,
+    instrument: String,
+    account: String,
+    source: String,
+    version: u64,
+    effective_ms: u64,
+    expires_ms: Option<u64>,
+    maker_fee_millibp: Option<i64>,
+    taker_fee_millibp: Option<i64>,
+    maker_fee_bp: Option<i64>,
+    taker_fee_bp: Option<i64>,
+    fee_currency: String,
+    eligible: bool,
+    rounding_scale: u8,
+}
+fn wire_rate(millibp: Option<i64>, legacy_bp: Option<i64>) -> Result<i64> {
+    match (millibp, legacy_bp) {
+        (Some(rate), None) => Ok(rate),
+        (None, Some(bp)) => bp
+            .checked_mul(MILLIBP_PER_BP)
+            .ok_or_else(|| "legacy basis-point fee rate overflow".into()),
+        _ => Err("fee rate must be given exactly once, in millibp or legacy bp".into()),
+    }
+}
+impl TryFrom<FeeScheduleWire> for FeeSchedule {
+    type Error = String;
+    fn try_from(wire: FeeScheduleWire) -> Result<Self> {
+        Ok(Self {
+            maker_fee_millibp: wire_rate(wire.maker_fee_millibp, wire.maker_fee_bp)?,
+            taker_fee_millibp: wire_rate(wire.taker_fee_millibp, wire.taker_fee_bp)?,
+            venue: wire.venue,
+            instrument: wire.instrument,
+            account: wire.account,
+            source: wire.source,
+            version: wire.version,
+            effective_ms: wire.effective_ms,
+            expires_ms: wire.expires_ms,
+            fee_currency: wire.fee_currency,
+            eligible: wire.eligible,
+            rounding_scale: wire.rounding_scale,
+        })
+    }
 }
 impl FeeSchedule {
     pub fn validate(&self) -> Result<()> {
@@ -200,8 +267,8 @@ impl FeeSchedule {
         }
         // Maker fees are signed: negative maker fee is a rebate paid to the
         // venue's counterparty; taker fees are non-negative charges.
-        if !(-10_000..=10_000).contains(&self.maker_fee_bp)
-            || !(0..=10_000).contains(&self.taker_fee_bp)
+        if !(-MAXIMUM_FEE_MILLIBP..=MAXIMUM_FEE_MILLIBP).contains(&self.maker_fee_millibp)
+            || !(0..=MAXIMUM_FEE_MILLIBP).contains(&self.taker_fee_millibp)
         {
             return Err("fee rate outside supported basis-point domain".into());
         }
@@ -211,6 +278,56 @@ impl FeeSchedule {
     pub fn usable_at(&self, now_ms: u64) -> bool {
         self.eligible && now_ms >= self.effective_ms && self.expires_ms.is_none_or(|e| now_ms < e)
     }
+}
+
+/// `spread_ticks * tick * (D - f) > 2 * f * bid_price`, both sides exact.
+fn passive_round_trip_sides(
+    maker_fee_millibp: i64,
+    tick: i64,
+    bid_price: i64,
+) -> Result<(i128, i128)> {
+    if tick <= 0
+        || bid_price <= 0
+        || !(-MAXIMUM_FEE_MILLIBP + 1..MAXIMUM_FEE_MILLIBP).contains(&maker_fee_millibp)
+    {
+        return Err("invalid passive spread gate operands".into());
+    }
+    let fee = i128::from(maker_fee_millibp);
+    let per_tick = i128::from(tick) * (FEE_RATE_DENOMINATOR - fee);
+    let fees = 2 * fee * i128::from(bid_price);
+    Ok((per_tick, fees))
+}
+/// Smallest touch spread, in ticks, at which a passive buy at `bid_price` and
+/// a passive sell one spread higher is strictly profitable after the maker fee
+/// on both legs. Linear contracts only: fee = rate * price * quantity, with
+/// `tick` and `bid_price` in the same integer price units. Per-fill fee
+/// rounding, funding and adverse selection are not covered.
+pub fn minimum_profitable_passive_spread_ticks(
+    maker_fee_millibp: i64,
+    tick: i64,
+    bid_price: i64,
+) -> Result<i64> {
+    let (per_tick, fees) = passive_round_trip_sides(maker_fee_millibp, tick, bid_price)?;
+    // A spread is at least one tick; zero or negative fees are covered by it.
+    let ticks = if fees <= 0 { 1 } else { fees / per_tick + 1 };
+    i64::try_from(ticks).map_err(|_| "passive spread gate overflow".into())
+}
+/// Whether half of a `spread_ticks` touch spread strictly exceeds the average
+/// maker fee per leg, i.e. the round trip above earns more than it pays.
+pub fn half_spread_covers_maker_fee(
+    maker_fee_millibp: i64,
+    tick: i64,
+    bid_price: i64,
+    spread_ticks: i64,
+) -> Result<bool> {
+    if spread_ticks <= 0 {
+        return Err("spread must be at least one tick".into());
+    }
+    let (per_tick, fees) = passive_round_trip_sides(maker_fee_millibp, tick, bid_price)?;
+    let earned = i128::from(spread_ticks)
+        .checked_mul(per_tick)
+        .ok_or("passive spread gate overflow")?;
+    Ok(earned > fees)
 }
 
 /// 可观测域：应用到已提交 canonical 状态前的准入检查，与计算边界。
