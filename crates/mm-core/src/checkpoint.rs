@@ -104,12 +104,7 @@ fn sync_directory(path: &Path) -> Result<()> {
 /// Checkpoints of `journal` by name, newest first. Temporary files are not
 /// checkpoints.
 pub fn list(journal: &Path) -> Result<Vec<(u64, PathBuf)>> {
-    let name = journal
-        .file_name()
-        .ok_or("journal path has no file name")?
-        .to_string_lossy()
-        .into_owned();
-    let prefix = format!("{name}.ckpt");
+    let prefix = prefix(journal)?;
     let mut found = Vec::new();
     for entry in std::fs::read_dir(directory(journal)).map_err(err)? {
         let file = entry
@@ -117,11 +112,7 @@ pub fn list(journal: &Path) -> Result<Vec<(u64, PathBuf)>> {
             .file_name()
             .to_string_lossy()
             .into_owned();
-        if let Some(digits) = file.strip_prefix(&prefix)
-            && digits.len() == 20
-            && digits.bytes().all(|b| b.is_ascii_digit())
-        {
-            let sequence: u64 = digits.parse().map_err(err)?;
+        if let Some(sequence) = named_sequence(&file, &prefix, "") {
             found.push((sequence, path(journal, sequence)));
         }
     }
@@ -236,9 +227,17 @@ pub enum Step {
     Archived,
 }
 
+fn temporary(target: &Path) -> PathBuf {
+    let mut temporary = target.to_path_buf().into_os_string();
+    temporary.push(".tmp");
+    PathBuf::from(temporary)
+}
+
 /// Write `bytes` as the checkpoint of `journal` at `sequence`. `step` runs
 /// after each step; an error from it stops the write there, as a crash
-/// would. A stale temporary file from an earlier attempt is replaced.
+/// would. A stale temporary file from an earlier attempt is replaced. The
+/// temporary file is locked while it is written, so a concurrent offline
+/// writer and `remove_stale_temporaries` never take each other's file.
 pub fn write_with(
     journal: &Path,
     sequence: u64,
@@ -246,17 +245,20 @@ pub fn write_with(
     step: &mut dyn FnMut(Step) -> Result<()>,
 ) -> Result<PathBuf> {
     let target = path(journal, sequence);
-    let mut temporary = target.clone().into_os_string();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
+    let temporary = temporary(&target);
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // Truncated only once the lock is held: the file may be another
+    // writer's, in progress.
+    options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(&temporary).map_err(err)?;
+    file.try_lock()
+        .map_err(|e| format!("checkpoint temporary file held by another writer: {e}"))?;
+    file.set_len(0).map_err(err)?;
     step(Step::Created)?;
     let half = bytes.len() / 2;
     file.write_all(&bytes[..half]).map_err(err)?;
@@ -270,6 +272,116 @@ pub fn write_with(
     sync_directory(directory(&target))?;
     step(Step::DirectorySynced)?;
     Ok(target)
+}
+
+/// The sequence of a checkpoint file name of `journal` followed by `suffix`
+/// (`""`: a checkpoint, `".tmp"`: its temporary file).
+fn named_sequence(file: &str, prefix: &str, suffix: &str) -> Option<u64> {
+    let digits = file.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    (digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+fn prefix(journal: &Path) -> Result<String> {
+    Ok(format!(
+        "{}.ckpt",
+        journal
+            .file_name()
+            .ok_or("journal path has no file name")?
+            .to_string_lossy()
+    ))
+}
+
+/// Delete the temporary files a checkpoint write of `journal` left behind
+/// when it was interrupted. Only this journal's own temporaries
+/// (`<journal>.ckpt<20 digits>.tmp`) are considered, and one whose lock is
+/// held (a write in progress, such as an offline writer's) is left alone.
+/// The caller holds the journal's writer lock, so no service checkpoint of
+/// this journal is in progress either.
+pub fn remove_stale_temporaries(journal: &Path) -> Result<Vec<PathBuf>> {
+    let prefix = prefix(journal)?;
+    let mut removed = Vec::new();
+    for entry in std::fs::read_dir(directory(journal)).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if named_sequence(&file, &prefix, ".tmp").is_none()
+            || !entry.file_type().map_err(err)?.is_file()
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(handle) = OpenOptions::new().write(true).open(&path) else {
+            continue;
+        };
+        match handle.try_lock() {
+            Ok(()) => {
+                std::fs::remove_file(&path).map_err(err)?;
+                removed.push(path);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(err(e)),
+        }
+    }
+    if !removed.is_empty() {
+        sync_directory(directory(journal))?;
+    }
+    Ok(removed)
+}
+
+/// Quarantine a checkpoint resume refused: rename it to `<name>.rejected`
+/// (`.rejected.<n>` when that exists), so later resumes do not try it again
+/// and an operator can still inspect it. Returns the new name.
+pub fn quarantine(checkpoint: &Path) -> Result<PathBuf> {
+    let mut base = checkpoint.to_path_buf().into_os_string();
+    base.push(".rejected");
+    let mut target = PathBuf::from(&base);
+    let mut n = 0u32;
+    while target.symlink_metadata().is_ok() {
+        n = n.checked_add(1).ok_or("too many quarantined checkpoints")?;
+        let mut name = base.clone();
+        name.push(format!(".{n}"));
+        target = PathBuf::from(name);
+    }
+    std::fs::rename(checkpoint, &target).map_err(err)?;
+    sync_directory(directory(checkpoint))?;
+    Ok(target)
+}
+
+/// Quarantined checkpoints of `journal` and their sizes.
+pub fn quarantined(journal: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    let prefix = prefix(journal)?;
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory(journal)).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some((checkpoint, _)) = file.split_once(".rejected") else {
+            continue;
+        };
+        if named_sequence(checkpoint, &prefix, "").is_some() {
+            found.push((entry.path(), entry.metadata().map_err(err)?.len()));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Bytes the checkpoints of `journal` hold on disk beside it: every
+/// checkpoint and quarantined checkpoint, plus the newest one's size again
+/// for the temporary file of the next write. Counted against the journal's
+/// byte budget (`Journal::set_companion_bytes`).
+pub fn companion_bytes(journal: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    let mut newest = None;
+    for (_, path) in list(journal)? {
+        let bytes = std::fs::metadata(&path).map_err(err)?.len();
+        newest.get_or_insert(bytes);
+        total = total.saturating_add(bytes);
+    }
+    for (_, bytes) in quarantined(journal)? {
+        total = total.saturating_add(bytes);
+    }
+    Ok(total.saturating_add(newest.unwrap_or(0)))
 }
 
 /// Remove checkpoint files, then make the removal durable.

@@ -713,6 +713,80 @@ pub struct Journal {
     active_first: u64,
     /// Retained segments before the active one.
     sealed: Vec<Sealed>,
+    /// Bytes kept beside the journal on its behalf (checkpoints), counted
+    /// against the byte budget with the segments.
+    companion_bytes: u64,
+    /// Archive outcomes other than a plain move, until taken.
+    archive_notes: Vec<ArchiveNote>,
+}
+/// A sealed segment whose name was already taken in `archive/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArchiveNote {
+    pub index: u64,
+    /// The file already in `archive/` under the segment's name.
+    pub existing: PathBuf,
+    /// Where the segment went: None when it was byte-identical to `existing`
+    /// (already archived; the in-place copy was deleted), else the suffixed
+    /// name it was archived under.
+    pub stored: Option<PathBuf>,
+}
+/// Whether two files have the same bytes.
+fn same_content(a: &Path, b: &Path) -> Result<bool> {
+    let (mut a, mut b) = (File::open(a).map_err(err)?, File::open(b).map_err(err)?);
+    if a.metadata().map_err(err)?.len() != b.metadata().map_err(err)?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = read_full(&mut a, &mut x)?;
+        let m = read_full(&mut b, &mut y)?;
+        if n != m || x[..n] != y[..m] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+fn read_full(file: &mut File, buffer: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]).map_err(err)? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+/// Remove the temporary segment headers an interrupted rotation of the
+/// journal at `path` left behind. Only its writer rotates, and the caller
+/// holds the writer lock.
+fn remove_stale_segment_temporaries(path: &Path) -> Result<()> {
+    let name = path
+        .file_name()
+        .ok_or("journal path has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    let prefix = format!("{name}.seg");
+    let mut removed = false;
+    for entry in std::fs::read_dir(directory(path)).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some(digits) = file
+            .strip_prefix(&prefix)
+            .and_then(|f| f.strip_suffix(".tmp"))
+            && digits.len() >= 6
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && entry.file_type().map_err(err)?.is_file()
+        {
+            std::fs::remove_file(entry.path()).map_err(err)?;
+            removed = true;
+        }
+    }
+    if removed {
+        sync_directory(directory(path))?;
+    }
+    Ok(())
 }
 /// Where a new journal's chain starts.
 struct Start {
@@ -778,6 +852,8 @@ impl Journal {
             active_bytes,
             active_first,
             sealed,
+            companion_bytes: 0,
+            archive_notes: Vec::new(),
         }
     }
     /// A new V2 journal whose chain starts at sequence 1.
@@ -846,6 +922,22 @@ impl Journal {
     /// Bytes counted against the budget: retained segments plus pending frames.
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+    /// Bytes kept beside the journal on its behalf (checkpoint files), also
+    /// counted against the byte budget. Set by the owner after each change.
+    pub fn set_companion_bytes(&mut self, bytes: u64) {
+        self.companion_bytes = bytes;
+    }
+    pub fn companion_bytes(&self) -> u64 {
+        self.companion_bytes
+    }
+    /// Everything the byte budget counts.
+    fn used(&self) -> u64 {
+        self.bytes_written.saturating_add(self.companion_bytes)
+    }
+    /// Archive outcomes other than a plain move since the last call.
+    pub fn take_archive_notes(&mut self) -> Vec<ArchiveNote> {
+        std::mem::take(&mut self.archive_notes)
     }
     /// Rotate to a new segment file before a record would grow the active one
     /// past `limit`. None (default) keeps one file. Each segment starts with a
@@ -936,11 +1028,41 @@ impl Journal {
                 .position(|s| s.index == index)
                 .ok_or("sealed segment missing")?;
             let Sealed { path, bytes, .. } = self.sealed[position].clone();
-            let target = archive.join(path.file_name().ok_or("segment without a name")?);
-            if target.exists() {
-                return Err("archived journal segment already exists".into());
-            }
-            std::fs::rename(&path, &target).map_err(err)?;
+            let name = archive.join(path.file_name().ok_or("segment without a name")?);
+            let target = if name.symlink_metadata().is_err() {
+                std::fs::rename(&path, &name).map_err(err)?;
+                name
+            } else if same_content(&path, &name)? {
+                // Already archived (an interrupted earlier move, or an
+                // operator's copy): the in-place copy is redundant.
+                std::fs::remove_file(&path).map_err(err)?;
+                self.archive_notes.push(ArchiveNote {
+                    index,
+                    existing: name.clone(),
+                    stored: None,
+                });
+                name
+            } else {
+                // Another chain's segment (a WAL rebuilt beside an old
+                // archive): keep both, never overwrite.
+                let mut n = 0u32;
+                let stored = loop {
+                    n = n.checked_add(1).ok_or("too many archive name conflicts")?;
+                    let mut candidate = name.clone().into_os_string();
+                    candidate.push(format!(".conflict{n}"));
+                    let candidate = PathBuf::from(candidate);
+                    if candidate.symlink_metadata().is_err() {
+                        break candidate;
+                    }
+                };
+                std::fs::rename(&path, &stored).map_err(err)?;
+                self.archive_notes.push(ArchiveNote {
+                    index,
+                    existing: name,
+                    stored: Some(stored.clone()),
+                });
+                stored
+            };
             sync_directory(&archive)?;
             sync_directory(&parent)?;
             self.sealed.remove(position);
@@ -1005,7 +1127,7 @@ impl Journal {
     /// Bound the complete file, including header and record framing. Existing
     /// history is never truncated to meet a new limit.
     pub fn set_maximum_bytes(&mut self, limit: u64) -> Result<()> {
-        if limit < self.bytes_written {
+        if limit < self.used() {
             return Err("journal already exceeds byte budget".into());
         }
         if limit < self.soft_bytes {
@@ -1032,7 +1154,7 @@ impl Journal {
     /// stop adding risk and start its exit while the reserve lasts.
     pub fn past_soft_watermark(&self) -> bool {
         self.maximum_bytes
-            .is_some_and(|limit| self.bytes_written > limit - self.soft_bytes)
+            .is_some_and(|limit| self.used() > limit - self.soft_bytes)
     }
     /// True once a maximum-size Risk record could be refused by the soft
     /// watermark. Latching a halt here means no Risk record is ever refused
@@ -1041,7 +1163,7 @@ impl Journal {
         self.maximum_bytes.is_some_and(|limit| {
             self.soft_bytes > 0
                 && self
-                    .bytes_written
+                    .used()
                     .saturating_add(self.max_record as u64)
                     .saturating_add(FRAMING)
                     .saturating_add(if self.segment_bytes.is_some() {
@@ -1059,7 +1181,7 @@ impl Journal {
         self.maximum_bytes.is_some_and(|limit| {
             self.reserved_bytes > 0
                 && self
-                    .bytes_written
+                    .used()
                     .saturating_add(self.max_record as u64)
                     .saturating_add(FRAMING)
                     .saturating_add(if self.segment_bytes.is_some() {
@@ -1174,6 +1296,7 @@ impl Journal {
             .and_then(|n| n.checked_add(if rotate { SEGMENT_HEADER } else { 0 }))
             .ok_or("journal byte count overflow")?;
         if let Some(limit) = self.maximum_bytes {
+            let resulting_bytes = resulting_bytes.saturating_add(self.companion_bytes);
             if resulting_bytes > limit {
                 return Err("journal total byte budget exceeded".into());
             }
@@ -1245,6 +1368,8 @@ impl Journal {
     ) -> Result<(Self, Option<TornTail>)> {
         check_capacity(max_record)?;
         let mut scan = Scan::open(path, max_record, true)?;
+        // Under the writer lock now.
+        remove_stale_segment_temporaries(path)?;
         let torn = loop {
             match scan.step()? {
                 Step::Record(record) => visit(&record)?,
@@ -1590,6 +1715,90 @@ mod segment_tests {
         assert!(
             Journal::resume_with_policy(&path, MAX, TailPolicy::RepairTorn, |_| Ok(())).is_err()
         );
+    }
+
+    /// A segment whose name is already taken in `archive/` does not stop
+    /// archiving: the same bytes mean it is already archived, other bytes
+    /// are kept under a suffixed name. Nothing is overwritten.
+    #[test]
+    fn archiving_onto_a_taken_name_recognizes_a_copy_and_keeps_a_conflict() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = segmented(&path);
+        for i in 0..40 {
+            journal.append(&format!("record {i:04}")).unwrap();
+        }
+        assert!(journal.sealed_segments() >= 3);
+        let archive = t.path().join("archive");
+        std::fs::create_dir(&archive).unwrap();
+        // Segment 1 is already archived (a copy); segment 2's name holds
+        // another chain's segment.
+        std::fs::copy(segment_path(&path, 1), archive.join("j.wal.seg000001")).unwrap();
+        std::fs::write(archive.join("j.wal.seg000002"), b"another chain").unwrap();
+        let moved = journal.archive_through(u64::MAX).unwrap();
+        assert!(moved.len() >= 2, "{moved:?}");
+        let notes = journal.take_archive_notes();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(notes[0].index, 1);
+        assert_eq!(notes[0].stored, None);
+        assert_eq!(notes[1].index, 2);
+        let conflict = archive.join("j.wal.seg000002.conflict1");
+        assert_eq!(notes[1].stored.as_deref(), Some(conflict.as_path()));
+        assert_eq!(
+            std::fs::read(archive.join("j.wal.seg000002")).unwrap(),
+            b"another chain"
+        );
+        assert!(conflict.exists());
+        assert!(!segment_path(&path, 1).exists() && !segment_path(&path, 2).exists());
+        assert_eq!(journal.bytes_written, total(t.path()));
+        journal.append(&"after archive").unwrap();
+        drop(journal);
+        let (mut journal, _) =
+            Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
+        journal.append(&"after resume").unwrap();
+    }
+
+    /// Bytes kept beside the journal on its behalf count with its segments.
+    #[test]
+    fn companion_bytes_count_against_the_budget() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = Journal::create(&path, MAX).unwrap();
+        journal.append(&"one").unwrap();
+        let used = journal.bytes_written;
+        journal.set_companion_bytes(1000);
+        assert!(journal.set_maximum_bytes(used + 999).is_err());
+        journal.set_maximum_bytes(used + 1000 + 300).unwrap();
+        journal.set_reserves(200, 0).unwrap();
+        assert!(!journal.past_soft_watermark());
+        journal.set_companion_bytes(1101);
+        assert!(journal.past_soft_watermark());
+        journal.set_companion_bytes(1300);
+        assert!(journal.append(&"two").is_err(), "the budget is spent");
+        journal.set_companion_bytes(0);
+        journal.append(&"two").unwrap();
+    }
+
+    /// A rotation interrupted before its rename leaves `<wal>.segNNNNNN.tmp`;
+    /// the next writer deletes it.
+    #[test]
+    fn a_stale_segment_header_is_removed_on_resume() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let mut journal = segmented(&path);
+        journal.append(&"one").unwrap();
+        drop(journal);
+        let stale = t.path().join("j.wal.seg000009.tmp");
+        std::fs::write(&stale, b"BMMWALS1").unwrap();
+        let other = t.path().join("k.wal.seg000009.tmp");
+        std::fs::write(&other, b"BMMWALS1").unwrap();
+        let _ = Journal::read(&path, MAX).unwrap();
+        assert!(stale.exists(), "a reader changes nothing");
+        let (journal, _) =
+            Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
+        assert!(!stale.exists());
+        assert!(other.exists());
+        drop(journal);
     }
 
     #[test]

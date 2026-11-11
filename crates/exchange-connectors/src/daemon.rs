@@ -175,6 +175,9 @@ pub struct CheckpointConfig {
     /// exist, and only those the oldest kept one covers, so every kept
     /// checkpoint can still be resumed from.
     pub retained: usize,
+    /// Largest checkpoint file; a larger state is not checkpointed. The
+    /// checkpoint files count against `maximum_core_wal_bytes`.
+    pub maximum_bytes: u64,
 }
 impl Default for CheckpointConfig {
     fn default() -> Self {
@@ -183,6 +186,7 @@ impl Default for CheckpointConfig {
             every_records: 200_000,
             every_bytes: 64 << 20,
             retained: 2,
+            maximum_bytes: mm_core::engine::DEFAULT_CHECKPOINT_BYTES,
         }
     }
 }
@@ -192,6 +196,7 @@ impl CheckpointConfig {
             every_records: self.every_records,
             every_bytes: self.every_bytes,
             retained: self.retained,
+            maximum_bytes: self.maximum_bytes,
         })
     }
 }
@@ -445,12 +450,14 @@ impl ConfigFile {
         if let Some(policy) = self.core_wal_checkpoint.policy() {
             policy.validate()?;
             // Steady state with archiving: segment 0, the segments since the
-            // oldest kept checkpoint and the active one stay in place. They
-            // must fit below the soft watermark, or the budget still halts.
+            // oldest kept checkpoint and the active one stay in place, with
+            // the checkpoint files. They must fit below the soft watermark,
+            // or the budget still halts.
             if let Some(segment) = self.core_wal_segment_bytes {
                 let resident = (policy.retained as u64)
                     .saturating_mul(policy.every_bytes)
-                    .saturating_add(segment.saturating_mul(3));
+                    .saturating_add(segment.saturating_mul(3))
+                    .saturating_add(policy.resident_bytes());
                 if resident > self.maximum_core_wal_bytes - soft {
                     return Err(format!(
                         "core WAL checkpoints keep up to {resident} bytes in place, above the \
@@ -808,6 +815,13 @@ pub(crate) fn run_with_exit(
             runlog.emit(Log::new(Category::Wal, Reason::CheckpointRejected).detail(reason));
             eprintln!("core checkpoint rejected: {reason}");
         }
+        for path in &origin.quarantined {
+            runlog.emit(
+                Log::new(Category::Wal, Reason::CheckpointQuarantined)
+                    .detail(&path.file_name().unwrap_or_default().to_string_lossy()),
+            );
+        }
+        log_removed_temporaries(&runlog, &origin.removed_temporaries);
         let mut event = Log::new(Category::Wal, Reason::ResumeCheckpoint)
             .wal_seq(engine.state().sequence)
             .value("replayed", origin.replayed)
@@ -1470,12 +1484,15 @@ pub(crate) fn run_with_exit(
             commit(&journal, &mut engine)?;
             latency.record_since(Stage::WalCommit, committing);
             if let Some(keep) = config.evidence_wal_retained_segments {
-                let archived = journal.with(|j| {
+                let (archived, notes) = journal.with(|j| {
                     if j.sealed_segments() > keep + 1 {
-                        return j.archive_sealed(keep);
+                        let archived = j.archive_sealed(keep);
+                        return Ok((archived, j.take_archive_notes()));
                     }
-                    Ok(Vec::new())
+                    Ok((Ok(Vec::new()), Vec::new()))
                 })?;
+                log_archive_notes(&runlog, &notes);
+                let archived = archived?;
                 if !archived.is_empty() {
                     retire(&runlog, &config.evidence_wal);
                 }
@@ -1497,6 +1514,8 @@ pub(crate) fn run_with_exit(
                                         .unwrap_or(u64::MAX),
                                 ),
                         );
+                        log_removed_temporaries(&runlog, &report.removed_temporaries);
+                        log_archive_notes(&runlog, &report.archive_notes);
                         if !report.archived.is_empty() {
                             retire(&runlog, &config.core_wal);
                         }
@@ -1644,6 +1663,37 @@ pub(crate) fn run_with_exit(
         engine.state(),
     );
     report
+}
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+fn log_removed_temporaries(runlog: &crate::runlog::RunLog, removed: &[PathBuf]) {
+    use crate::runlog::{Category, Event as Log, Reason};
+    for path in removed {
+        runlog.emit(
+            Log::new(Category::Wal, Reason::CheckpointTemporaryRemoved).detail(&file_name(path)),
+        );
+    }
+}
+/// A segment whose archive name was taken: already archived, or kept
+/// beside another chain's segment under a suffixed name.
+fn log_archive_notes(runlog: &crate::runlog::RunLog, notes: &[mm_core::journal::ArchiveNote]) {
+    use crate::runlog::{Category, Event as Log, Reason};
+    for note in notes {
+        let event = match &note.stored {
+            None => Log::new(Category::Wal, Reason::ArchiveAlreadyArchived)
+                .detail(&file_name(&note.existing)),
+            Some(stored) => Log::new(Category::Wal, Reason::ArchiveNameConflict).detail(&format!(
+                "{} kept as {}",
+                file_name(&note.existing),
+                file_name(stored)
+            )),
+        };
+        runlog.emit(event.value("segment", note.index));
+    }
 }
 /// Raw evidence is durable before any core record derived from it, and so
 /// before every send that follows a durable core record: every core fsync,
@@ -2385,6 +2435,41 @@ mod public_restart_tests {
             serde_json::to_value(resumed.engine.state()).unwrap(),
             serde_json::to_value(replay.engine.state()).unwrap()
         );
+    }
+
+    /// An `archive/` that already holds a segment's name (a WAL rebuilt
+    /// beside an old archive) does not stall archiving: the segment is kept
+    /// under a suffixed name, logged, and later segments still move.
+    #[test]
+    fn a_taken_archive_name_is_logged_and_archiving_continues() {
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["evidence_wal_segment_bytes"] = (16u64 << 10).into();
+            v["evidence_wal_retained_segments"] = 1.into();
+        });
+        let archive = t.path().join("archive");
+        std::fs::create_dir(&archive).unwrap();
+        std::fs::write(archive.join("core.wal.seg000001"), b"old chain").unwrap();
+        std::fs::write(archive.join("raw.wal.seg000001"), b"old chain").unwrap();
+        let report = run_on(&config, false, flood);
+        assert_eq!((report.records, report.failures), (451, 0));
+        let log = runlog(t.path());
+        let conflicts: Vec<_> = log
+            .iter()
+            .filter(|r| r["reason"] == "archive_name_conflict")
+            .collect();
+        assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+        assert!(
+            log.iter().all(|r| r["reason"] != "core_checkpoint_failed"),
+            "no checkpoint failed"
+        );
+        assert_eq!(
+            std::fs::read(archive.join("core.wal.seg000001")).unwrap(),
+            b"old chain"
+        );
+        assert!(archive.join("core.wal.seg000001.conflict1").exists());
+        assert!(names(&archive, "core.wal.seg000002").len() == 1);
+        assert!(archive.join("raw.wal.seg000001.conflict1").exists());
     }
 
     /// Archive retention deletes the oldest archived segments, logs each,

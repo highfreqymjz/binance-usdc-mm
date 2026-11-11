@@ -47,9 +47,16 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 | `core_wal_checkpoint.enabled` | 开 | 写内核状态检查点。恢复时从最新一个验证通过的检查点开始，只重放它之后的记录。 |
 | `core_wal_checkpoint.every_records` / `every_bytes` | 200000 / 64 MiB | 达到任一条件就写一个检查点。 |
 | `core_wal_checkpoint.retained` | 2 | 保留的检查点数。只有最旧的保留检查点已覆盖的封存段才会移入 `archive/`。 |
+| `core_wal_checkpoint.maximum_bytes` | 16 MiB | 单个检查点文件的上限，超过就不写（记 `core_checkpoint_failed`，WAL 继续增长直到预算，失败安全）。检查点文件计入 `maximum_core_wal_bytes`：保留的、被隔离的，再加一个写入中的临时文件。配置校验按 `(retained + 2) × maximum_bytes` 估算。 |
 | `evidence_wal_retained_segments` | 全部保留 | 除段 0 和当前段之外，原位保留的封存 evidence 段数。更旧的移入 `archive/`。 |
 | `archive_retention.maximum_bytes` / `maximum_segments` | 不限 | 每个 WAL 的归档上限，超过后删除最旧的段，每次删除都写入 runlog。 |
 | `maximum_core_wal_bytes` / `maximum_evidence_wal_bytes` | 1 GiB | 原位 WAL 的字节预算。core 到软水位时锁存 `wal_budget`，不再增加风险；到保留区时停止公开观测。 |
+
+### 检查点与归档的自动清理
+
+- 写到一半被 kill 留下的 `<wal>.ckpt<序号>.tmp`：持有 WAL 写锁的服务在 resume 和每次写检查点前删除。只删本 WAL 的；正被别的写入者（如离线 `wal-checkpoint`）加锁的临时文件不删。删除写 runlog `checkpoint_temporary_removed`。
+- resume 时校验失败的检查点改名为 `*.rejected`（已存在则 `.rejected.<n>`），以后不再尝试，写 runlog `checkpoint_quarantined`。状态结构版本不同的检查点不隔离（见下文“升级”）。
+- 归档时 `archive/` 已有同名段：内容相同视为已归档，删除原位副本（`archive_already_archived`）；内容不同则以 `.conflict<n>` 后缀另存，两份都保留（`archive_name_conflict`）。不再因此反复失败。
 
 ### 诊断和告警
 

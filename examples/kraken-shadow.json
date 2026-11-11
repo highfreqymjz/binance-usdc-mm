@@ -196,7 +196,8 @@
     "enabled": true,
     "every_records": 200000,
     "every_bytes": 67108864,
-    "retained": 2
+    "retained": 2,
+    "maximum_bytes": 16777216
   },
   "evidence_wal_segment_bytes": 67108864,
   "evidence_wal_retained_segments": 1,

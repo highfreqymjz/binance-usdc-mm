@@ -2651,13 +2651,34 @@ pub struct CheckpointPolicy {
     /// Verified checkpoints kept; journal segments are archived only once
     /// this many exist, and only those the oldest kept one covers.
     pub retained: usize,
+    /// Largest checkpoint file written; a larger state is not checkpointed
+    /// (the journal then grows toward its budget, fail-safe). Checkpoint
+    /// files count against the journal byte budget.
+    #[serde(default = "default_checkpoint_bytes")]
+    pub maximum_bytes: u64,
+}
+/// Default bound of one checkpoint file. Live PF_XBTUSD checkpoints are
+/// about 42 KB.
+pub const DEFAULT_CHECKPOINT_BYTES: u64 = 16 << 20;
+fn default_checkpoint_bytes() -> u64 {
+    DEFAULT_CHECKPOINT_BYTES
 }
 impl CheckpointPolicy {
     pub fn validate(&self) -> Result<()> {
         if self.every_records == 0 || self.every_bytes == 0 || self.retained == 0 {
             return Err("checkpoint interval and retention must be positive".into());
         }
+        if self.maximum_bytes == 0 || self.maximum_bytes > crate::checkpoint::MAXIMUM_BYTES {
+            return Err("checkpoint size bound must be positive and at most 1 GiB".into());
+        }
         Ok(())
+    }
+    /// Checkpoint bytes beside the journal at most: the retained ones, one
+    /// more until the oldest is removed, and the temporary file of a write.
+    pub fn resident_bytes(&self) -> u64 {
+        (self.retained as u64)
+            .saturating_add(2)
+            .saturating_mul(self.maximum_bytes)
     }
 }
 /// A durable checkpoint and what it let the engine retire.
@@ -2670,6 +2691,10 @@ pub struct CheckpointReport {
     pub removed: Vec<PathBuf>,
     /// Core journal segments moved to `archive/`.
     pub archived: Vec<PathBuf>,
+    /// Segments whose name was already taken in `archive/`.
+    pub archive_notes: Vec<crate::journal::ArchiveNote>,
+    /// Temporary files of interrupted checkpoint writes deleted first.
+    pub removed_temporaries: Vec<PathBuf>,
 }
 /// How a resume rebuilt the kernel state.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -2678,6 +2703,10 @@ pub struct ResumeOrigin {
     pub checkpoint: Option<u64>,
     /// Checkpoints tried first and refused, with the reason.
     pub rejected: Vec<String>,
+    /// Refused checkpoints renamed `*.rejected`, so they are not tried again.
+    pub quarantined: Vec<PathBuf>,
+    /// Temporary files of interrupted checkpoint writes deleted.
+    pub removed_temporaries: Vec<PathBuf>,
     /// Journal records applied on top of the checkpoint (or from scratch).
     pub replayed: u64,
 }
@@ -2899,8 +2928,8 @@ impl Replay {
             state,
             ResumeOrigin {
                 checkpoint: self.base.map(|b| b.0),
-                rejected: Vec::new(),
                 replayed: self.replayed,
+                ..ResumeOrigin::default()
             },
         ))
     }
@@ -2994,7 +3023,21 @@ impl Engine {
         self.since = (next, self.journal.appended_bytes());
         let sequence = next.checked_sub(1).ok_or("empty core journal")?;
         let bytes = checkpoint::encode(&self.state, sequence, hash)?;
-        let path = checkpoint::write_with(&self.path, sequence, &bytes, step)?;
+        if let Some(policy) = self.checkpoints
+            && bytes.len() as u64 > policy.maximum_bytes
+        {
+            return Err(format!(
+                "checkpoint of {} bytes exceeds its bound of {} bytes",
+                bytes.len(),
+                policy.maximum_bytes
+            ));
+        }
+        // This engine holds the writer lock: no checkpoint of its own is in
+        // progress, and an offline writer's temporary file is locked.
+        let removed_temporaries = checkpoint::remove_stale_temporaries(&self.path)?;
+        let written = checkpoint::write_with(&self.path, sequence, &bytes, step);
+        self.update_companion_bytes()?;
+        let path = written?;
         self.verified.retain(|v| v.0 != sequence);
         self.verified.push((sequence, path.clone()));
         // Without a policy (a manual call) nothing is retired: only a
@@ -3008,6 +3051,8 @@ impl Engine {
                 bytes: bytes.len() as u64,
                 removed: Vec::new(),
                 archived: Vec::new(),
+                archive_notes: Vec::new(),
+                removed_temporaries,
             });
         };
         let keep = self.verified.len().saturating_sub(retained);
@@ -3019,12 +3064,15 @@ impl Engine {
             .map(|(_, p)| p)
             .collect();
         checkpoint::remove(&removed)?;
+        self.update_companion_bytes()?;
         step(Step::Pruned)?;
         let archived = if self.verified.len() >= retained {
-            self.journal.archive_through(oldest)?
+            self.journal.archive_through(oldest)
         } else {
-            Vec::new()
+            Ok(Vec::new())
         };
+        let archive_notes = self.journal.take_archive_notes();
+        let archived = archived?;
         step(Step::Archived)?;
         Ok(CheckpointReport {
             sequence,
@@ -3032,7 +3080,19 @@ impl Engine {
             bytes: bytes.len() as u64,
             removed,
             archived,
+            archive_notes,
+            removed_temporaries,
         })
+    }
+    /// Count this journal's checkpoint files against its byte budget.
+    fn update_companion_bytes(&mut self) -> Result<()> {
+        let bytes = crate::checkpoint::companion_bytes(&self.path)?;
+        self.journal.set_companion_bytes(bytes);
+        Ok(())
+    }
+    /// (Journal bytes, checkpoint bytes) the core byte budget counts.
+    pub fn journal_budget_bytes(&self) -> (u64, u64) {
+        (self.journal.bytes_written(), self.journal.companion_bytes())
     }
     /// See `Journal::set_segment_bytes`.
     pub fn set_journal_segment_bytes(&mut self, limit: Option<u64>) -> Result<()> {
@@ -3267,12 +3327,16 @@ impl Engine {
     /// taken from a checkpoint the journal does not confirm.
     pub fn resume_report(path: &Path, max_record: usize, policy: TailPolicy) -> Result<Resumed> {
         let mut rejected = Vec::new();
+        // Refused for good (damaged, foreign, not this chain): quarantined
+        // once the resume holds the writer lock and has succeeded.
+        let mut refused = Vec::new();
         let mut repaired = None;
         for (_, candidate) in crate::checkpoint::list(path)? {
             let checkpoint = match crate::checkpoint::load(&candidate) {
                 Ok(checkpoint) => checkpoint,
                 Err(reason) => {
                     rejected.push(format!("{}: {reason}", candidate.display()));
+                    refused.push(candidate);
                     continue;
                 }
             };
@@ -3294,6 +3358,7 @@ impl Engine {
                         origin.rejected = rejected;
                         let mut engine = Self::assemble(state, journal, path);
                         engine.verified.push((sequence, candidate));
+                        engine.hygiene(&refused, &mut origin)?;
                         engine.apply(Event::Restart)?;
                         return Ok(Resumed {
                             engine,
@@ -3301,10 +3366,14 @@ impl Engine {
                             origin,
                         });
                     }
-                    Err(reason) => rejected.push(format!("{}: {reason}", candidate.display())),
+                    Err(reason) => {
+                        rejected.push(format!("{}: {reason}", candidate.display()));
+                        refused.push(candidate);
+                    }
                 },
                 Err(reason) if replay.mismatch.is_some() => {
-                    rejected.push(format!("{}: {reason}", candidate.display()))
+                    rejected.push(format!("{}: {reason}", candidate.display()));
+                    refused.push(candidate);
                 }
                 Err(reason) => return Err(reason),
             }
@@ -3319,12 +3388,25 @@ impl Engine {
         let (state, mut origin) = replay.finish(journal.head())?;
         origin.rejected = rejected;
         let mut engine = Self::assemble(state, journal, path);
+        engine.hygiene(&refused, &mut origin)?;
         engine.apply(Event::Restart)?;
         Ok(Resumed {
             engine,
             repaired: repaired.or(torn),
             origin,
         })
+    }
+    /// After a successful resume, under the writer lock: quarantine the
+    /// checkpoints it refused, delete stale temporary files, and count the
+    /// checkpoint files against the byte budget.
+    fn hygiene(&mut self, refused: &[PathBuf], origin: &mut ResumeOrigin) -> Result<()> {
+        for path in refused {
+            origin
+                .quarantined
+                .push(crate::checkpoint::quarantine(path)?);
+        }
+        origin.removed_temporaries = crate::checkpoint::remove_stale_temporaries(&self.path)?;
+        self.update_companion_bytes()
     }
 }
 

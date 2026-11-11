@@ -1211,6 +1211,7 @@ fn checkpointing(f: &mut Fixture) {
             every_records: 1,
             every_bytes: 1,
             retained: 2,
+            maximum_bytes: mm_core::engine::DEFAULT_CHECKPOINT_BYTES,
         }))
         .unwrap();
 }
@@ -1329,6 +1330,7 @@ fn a_crash_at_any_checkpoint_step_resumes_to_the_same_state() {
                 every_records: 1,
                 every_bytes: 1,
                 retained: 2,
+                maximum_bytes: mm_core::engine::DEFAULT_CHECKPOINT_BYTES,
             }))
             .unwrap();
         engine.checkpoint().unwrap();
@@ -1580,4 +1582,131 @@ fn a_checkpoint_without_a_policy_removes_and_archives_nothing() {
     let expected = full_replay(&f, &f.directory);
     let copy = crash_copy(&f, "no-policy");
     assert_eq!(digest(&resumed(&copy.0).engine), expected);
+}
+
+// ---- Checkpoint hygiene -----------------------------------------------------
+
+fn stale(path: &std::path::Path) {
+    std::fs::write(path, b"BMMCKP01 interrupted").unwrap();
+}
+
+/// A write interrupted by a crash leaves `<wal>.ckpt<seq>.tmp`. A resume or
+/// the next checkpoint deletes it, but never a temporary file another
+/// writer holds (an offline checkpoint in progress) and never another
+/// journal's.
+#[test]
+fn stale_checkpoint_temporaries_are_removed_unless_another_writer_holds_them() {
+    let mut f = exercised("ckpt-tmp");
+    checkpointing(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let dir = crash_copy(&f, "tmp");
+    let wal = dir.0.join("state.wal");
+    let mut ours = mm_core::checkpoint::path(&wal, 5).into_os_string();
+    ours.push(".tmp");
+    let ours = std::path::PathBuf::from(ours);
+    stale(&ours);
+    let held = dir.0.join("state.wal.ckpt00000000000000000006.tmp");
+    stale(&held);
+    let lock = std::fs::OpenOptions::new().write(true).open(&held).unwrap();
+    lock.try_lock().unwrap();
+    let foreign = dir.0.join("other.wal.ckpt00000000000000000005.tmp");
+    stale(&foreign);
+    let odd = dir.0.join("state.wal.ckpt5.tmp");
+    stale(&odd);
+    let r = resumed(&dir.0);
+    assert_eq!(r.origin.removed_temporaries, vec![ours.clone()]);
+    assert!(!ours.exists());
+    assert!(held.exists(), "another writer's file is left alone");
+    assert!(foreign.exists() && odd.exists());
+    // Once released, the next checkpoint takes it.
+    drop(lock);
+    let mut engine = r.engine;
+    checkpointing_engine(&mut engine);
+    let report = engine.checkpoint().unwrap();
+    assert_eq!(report.removed_temporaries, vec![held.clone()]);
+    assert!(!held.exists());
+}
+
+fn checkpointing_engine(engine: &mut Engine) {
+    engine
+        .set_checkpoint_policy(Some(mm_core::engine::CheckpointPolicy {
+            every_records: 1,
+            every_bytes: 1,
+            retained: 2,
+            maximum_bytes: mm_core::engine::DEFAULT_CHECKPOINT_BYTES,
+        }))
+        .unwrap();
+}
+
+/// A checkpoint a resume refused is renamed `*.rejected`: kept for the
+/// operator, never tried again.
+#[test]
+fn a_refused_checkpoint_is_quarantined_and_not_tried_again() {
+    let mut f = exercised("ckpt-quarantine");
+    checkpointing(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let first = f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let second = f.engine.checkpoint().unwrap();
+    let dir = crash_copy(&f, "quarantine");
+    let mut bytes = std::fs::read(&second.path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    let damaged = dir.0.join(second.path.file_name().unwrap());
+    std::fs::write(&damaged, bytes).unwrap();
+    let r = resumed(&dir.0);
+    assert_eq!(r.origin.checkpoint, Some(first.sequence));
+    assert_eq!(r.origin.rejected.len(), 1, "{:?}", r.origin.rejected);
+    let mut moved = damaged.clone().into_os_string();
+    moved.push(".rejected");
+    assert_eq!(
+        r.origin.quarantined,
+        vec![std::path::PathBuf::from(moved.clone())]
+    );
+    assert!(!damaged.exists() && std::path::Path::new(&moved).exists());
+    drop(r);
+    let again = resumed(&dir.0);
+    assert!(
+        again.origin.rejected.is_empty(),
+        "{:?}",
+        again.origin.rejected
+    );
+    assert!(again.origin.quarantined.is_empty());
+    assert_eq!(again.origin.checkpoint, Some(first.sequence));
+}
+
+/// Checkpoint files count against the core journal's byte budget: the
+/// kept ones, quarantined ones, and room for the next temporary file.
+#[test]
+fn checkpoint_files_count_against_the_journal_budget() {
+    let mut f = exercised("ckpt-budget");
+    checkpointing(&mut f);
+    let one = f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let two = f.engine.checkpoint().unwrap();
+    let (_, companion) = f.engine.journal_budget_bytes();
+    assert_eq!(companion, one.bytes + 2 * two.bytes);
+    let (wal, _) = f.engine.journal_budget_bytes();
+    // A budget the journal fits but not with its checkpoints is refused.
+    assert!(
+        f.engine
+            .set_journal_maximum_bytes(wal + companion - 1)
+            .is_err()
+    );
+    f.engine
+        .set_journal_maximum_bytes(wal + companion + 1_000_000)
+        .unwrap();
+    // A state above the checkpoint bound is not checkpointed.
+    f.engine
+        .set_checkpoint_policy(Some(mm_core::engine::CheckpointPolicy {
+            every_records: 1,
+            every_bytes: 1,
+            retained: 2,
+            maximum_bytes: two.bytes / 2,
+        }))
+        .unwrap();
+    let refused = f.engine.checkpoint().unwrap_err();
+    assert!(refused.contains("exceeds its bound"), "{refused}");
 }
