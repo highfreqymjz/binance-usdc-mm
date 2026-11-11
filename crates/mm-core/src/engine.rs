@@ -2437,6 +2437,10 @@ impl Engine {
             group: false,
         })
     }
+    /// See `Journal::set_segment_bytes`.
+    pub fn set_journal_segment_bytes(&mut self, limit: Option<u64>) -> Result<()> {
+        self.journal.set_segment_bytes(limit)
+    }
     pub fn set_journal_maximum_bytes(&mut self, limit: u64) -> Result<()> {
         self.journal.set_maximum_bytes(limit)
     }

@@ -45,6 +45,22 @@ pub struct ConfigFile {
     /// Group commit of public observation records in both WALs.
     #[serde(default)]
     pub wal_group_commit: GroupCommitConfig,
+    /// Rotate the core WAL into segment files of about this size. Every
+    /// segment stays in the chain and in the byte budget: the core resumes by
+    /// replaying from its first record and has no checkpoint to cover older
+    /// segments yet. None (default): one file.
+    #[serde(default)]
+    pub core_wal_segment_bytes: Option<u64>,
+    /// Rotate the evidence WAL into segment files of about this size.
+    #[serde(default)]
+    pub evidence_wal_segment_bytes: Option<u64>,
+    /// Sealed evidence segments kept in place besides segment 0 (the identity
+    /// header) and the active one; older ones move to `archive/` and leave
+    /// the evidence byte budget. Evidence is never replayed into the core, so
+    /// a sealed segment is covered once it is durable. None (default): keep
+    /// every segment in place.
+    #[serde(default)]
+    pub evidence_wal_retained_segments: Option<usize>,
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
     #[serde(default)]
@@ -168,8 +184,21 @@ impl ConfigFile {
         }
         // The wal_budget halt latches one maximum record before the watermark;
         // without that room the service would start halted.
+        if [self.core_wal_segment_bytes, self.evidence_wal_segment_bytes]
+            .into_iter()
+            .flatten()
+            .any(|bytes| bytes <= 84)
+        {
+            return Err("WAL segment size below one record".into());
+        }
+        // A rotation adds one 48-byte segment header before the record.
+        let rotation = if self.core_wal_segment_bytes.is_some() {
+            48
+        } else {
+            0
+        };
         if soft > 0
-            && (self.maximum_record_bytes as u64).saturating_add(36)
+            && (self.maximum_record_bytes as u64).saturating_add(36 + rotation)
                 > self.maximum_core_wal_bytes - soft
         {
             return Err("core WAL soft watermark leaves no room for one record".into());
@@ -253,6 +282,7 @@ pub(crate) fn run_with(
             config.maximum_record_bytes,
         )?
     };
+    engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
     engine.set_journal_maximum_bytes(config.maximum_core_wal_bytes)?;
     let (soft, reserved) = config.core_wal_reserves();
     engine.set_journal_reserves(soft, reserved)?;
@@ -294,6 +324,7 @@ pub(crate) fn run_with(
     // Evidence records are logged before the core applies them, so none can be
     // refused early. Its watermark only halts the core while room remains.
     journal.set_reserves(config.maximum_evidence_wal_bytes / 8, 0)?;
+    journal.set_segment_bytes(config.evidence_wal_segment_bytes)?;
     let group = config.wal_group_commit.bounds();
     if let Some(bounds) = group {
         journal.set_group_commit(bounds)?;
@@ -722,6 +753,14 @@ pub(crate) fn run_with(
             // The batch is durable before the model, the driver, the control
             // socket or the next turn can act on it.
             commit(&journal, &mut engine)?;
+            if let Some(keep) = config.evidence_wal_retained_segments {
+                journal.with(|j| {
+                    if j.sealed_segments() > keep + 1 {
+                        j.archive_sealed(keep)?;
+                    }
+                    Ok(())
+                })?;
+            }
             let now = base_ns
                 .checked_add(
                     u64::try_from(origin.elapsed().as_nanos())
@@ -1132,6 +1171,67 @@ mod public_restart_tests {
             .map(|a| a["frame"]["sequence"].as_u64().unwrap())
             .collect();
         assert_eq!(applied, (1..=201).collect::<Vec<_>>());
+    }
+
+    /// Size-segmented WALs: the core keeps every segment (no checkpoint yet),
+    /// sealed evidence segments beyond the retained count go to `archive/`,
+    /// and the service resumes on both chains.
+    #[test]
+    fn segmented_wals_rotate_archive_evidence_and_resume() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
+        v["core_wal_segment_bytes"] = (64u64 << 10).into();
+        v["evidence_wal_segment_bytes"] = (16u64 << 10).into();
+        v["evidence_wal_retained_segments"] = 1.into();
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        config.validate().unwrap();
+        let run = |config: &super::ConfigFile, resume: bool, script: Script| {
+            let mut registry = crate::registry::AdapterRegistry::new();
+            registry.register("kraken".into(), Box::new(Scripted(script)));
+            let config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+            super::run_with(config, resume, None, None, Arc::new(registry))
+        };
+        let report = run(&config, false, |options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            for i in 1..=600 {
+                emit(0, "public", Some(delta(i)), now(options));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((report.records, report.failures), (601, 0));
+        let names = |dir: &std::path::Path, prefix: &str| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .map(|d| {
+                    d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.starts_with(prefix))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(names(t.path(), "core.wal.seg").len() >= 2);
+        assert!(names(&t.path().join("archive"), "core.wal").is_empty());
+        let archived = names(&t.path().join("archive"), "raw.wal.seg");
+        assert!(!archived.is_empty());
+        // Head plus at most the retained sealed segment and the active one.
+        assert!(names(t.path(), "raw.wal.seg").len() <= 2);
+        let applied = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22)
+            .unwrap()
+            .iter()
+            .filter(|r| r.payload.get("EvidenceApplied").is_some())
+            .count();
+        assert_eq!(applied, 601);
+        let resumed = run(&config, true, |options, emit| {
+            emit(1, "public", Some(SNAPSHOT.into()), now(options));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(resumed.records, 1);
+        assert!(resumed.core_sequence > report.core_sequence);
     }
 
     #[test]

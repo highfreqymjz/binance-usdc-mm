@@ -860,7 +860,7 @@ mod health_replay_tests {
                 steps.push(Step::Public(TICKER.into(), t + 1));
                 steps.push(Step::Heartbeat(t + 2));
             }
-            if i % 15 == 0 {
+            if i.is_multiple_of(15) {
                 // Quiet market: every feed goes stale, then recovers.
                 t += 1_500 * MS;
                 steps.push(Step::Tick(t));
@@ -890,7 +890,7 @@ mod health_replay_tests {
         let config: ConfigFile =
             serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let mut run = |name: &str, kernel_health: bool| {
+        let run = |name: &str, kernel_health: bool| {
             let path = dir.path().join(name);
             let mut engine =
                 Engine::create(&path, config.core.clone(), config.maximum_record_bytes).unwrap();

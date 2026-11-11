@@ -21,8 +21,8 @@ const SNAPSHOT: &str = include_str!("../tests/fixtures/kraken/book_snapshot.json
 
 fn delta(i: u64) -> String {
     // Alternating levels on both sides, as live deltas do.
-    let side = if i % 2 == 0 { "buy" } else { "sell" };
-    let price = if i % 2 == 0 {
+    let side = if i.is_multiple_of(2) { "buy" } else { "sell" };
+    let price = if i.is_multiple_of(2) {
         34_892.5 - (i % 8) as f64
     } else {
         34_911.5 + (i % 8) as f64
