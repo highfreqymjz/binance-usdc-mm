@@ -8,6 +8,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     sync::{
         Arc,
@@ -43,6 +44,26 @@ pub struct Options {
     pub restart: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
 }
+/// Liveness and read-loop bounds of one stream worker.
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    /// Interval between client WebSocket pings.
+    pub ping_interval: Duration,
+    /// A connection is dead only after this long without any inbound frame
+    /// (data, venue heartbeat, ping or pong). A quiet market is not silence.
+    pub silence_timeout: Duration,
+    /// Frames read per wake-up before timers and the stop flag are re-checked.
+    pub read_batch: usize,
+}
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            ping_interval: Duration::from_secs(15),
+            silence_timeout: Duration::from_secs(45),
+            read_batch: 256,
+        }
+    }
+}
 fn now_ms() -> Result<u64> {
     u64::try_from(
         SystemTime::now()
@@ -52,7 +73,26 @@ fn now_ms() -> Result<u64> {
     )
     .map_err(|_| "UTC clock overflow".into())
 }
-pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
+pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
+    run_with_transport(options, Tuning::default(), network::connect, callback)
+}
+/// `run` with explicit liveness bounds and an injectable WebSocket dialer, so
+/// the read loop can be driven against a loopback server.
+///
+/// `Record::receive_ns` of a frame is taken when the frame is read from the
+/// socket, before parsing or delivery, and is strictly increasing per worker.
+/// Every wake-up drains the socket to `WouldBlock`, so a frame waits in
+/// user-space buffers no longer than the frames read before it take to process.
+pub fn run_with_transport(
+    options: Options,
+    tuning: Tuning,
+    mut dial: impl FnMut(&str, &str, Duration, usize) -> Result<network::Feed>,
+    mut callback: impl FnMut(Record) -> Result<()>,
+) -> Result<()> {
+    if tuning.ping_interval.is_zero() || tuning.silence_timeout.is_zero() || tuning.read_batch == 0
+    {
+        return Err("invalid stream tuning".into());
+    }
     let cli = &options;
     let private = options.private;
     let client = Client::new(
@@ -69,23 +109,36 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
     let deadline = options.duration.unwrap_or(Duration::MAX);
     let started = options.origin;
     let cli = &options;
+    let last_ns = Cell::new(0u64);
+    // Strictly increasing so same-instant frames keep their wire order.
+    let clock = || -> Result<u64> {
+        let now = cli
+            .base_ns
+            .checked_add(
+                u64::try_from(started.elapsed().as_nanos()).map_err(|_| "stream clock overflow")?,
+            )
+            .ok_or("stream clock overflow")?;
+        let ns = now.max(
+            last_ns
+                .get()
+                .checked_add(1)
+                .ok_or("stream clock overflow")?,
+        );
+        last_ns.set(ns);
+        Ok(ns)
+    };
     let mut emit = |connection: u32,
                     kind: &str,
                     payload: serde_json::Value,
-                    raw: Option<String>|
+                    raw: Option<String>,
+                    receive_ns: u64|
      -> Result<()> {
         callback(Record {
             venue: cli.venue,
             environment: cli.environment,
             symbol: cli.symbol.clone(),
             connection,
-            receive_ns: cli
-                .base_ns
-                .checked_add(
-                    u64::try_from(started.elapsed().as_nanos())
-                        .map_err(|_| "stream clock overflow")?,
-                )
-                .ok_or("stream clock overflow")?,
+            receive_ns,
             kind: if kind == "disconnect" && private {
                 "private_disconnect"
             } else {
@@ -138,7 +191,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 listen_key = Some(key);
             }
             let ticket = crate::broker::permit(&options.broker, mm_core::service::Kind::WsConnect)?;
-            let result = network::connect(
+            let result = dial(
                 host,
                 &path,
                 Duration::from_millis(cli.timeout_ms),
@@ -147,6 +200,8 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             crate::broker::finish(ticket, result.is_ok(), None, None);
             let mut feed = result?;
             network::register(&poll, &mut feed, gate_token)?;
+            // A restart request refers to the connection it replaced.
+            options.restart.store(false, Ordering::Relaxed);
             if cli.venue == Venue::Kraken {
                 if let Some(c) = &credentials {
                     send(
@@ -155,14 +210,14 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                         &options.broker,
                     )?;
                 } else {
-                    for name in ["book", "trade", "ticker"] {
-                        let request = serde_json::json!({"event":"subscribe","feed":name,"product_ids":[cli.symbol]});
-                        send(
-                            &mut feed,
-                            tungstenite::Message::Text(request.to_string().into()),
-                            &options.broker,
-                        )?;
-                    }
+                    // Book first: trade and ticker are requested only once the
+                    // book snapshot arrived, so no market frame precedes it.
+                    let request = serde_json::json!({"event":"subscribe","feed":"book","product_ids":[cli.symbol]});
+                    send(
+                        &mut feed,
+                        tungstenite::Message::Text(request.to_string().into()),
+                        &options.broker,
+                    )?;
                 }
             } else if !private {
                 // Socket established before REST snapshot: subsequent reads include buffered updates.
@@ -184,6 +239,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     "public",
                     serde_json::from_slice(&snapshot.body).map_err(|_| "invalid snapshot")?,
                     Some(String::from_utf8(snapshot.body).map_err(|_| "invalid snapshot UTF-8")?),
+                    clock()?,
                 )?;
             }
             if private && cli.venue == Venue::Binance {
@@ -192,43 +248,38 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     "private_ready",
                     serde_json::json!({"authenticated":true}),
                     None,
+                    clock()?,
                 )?;
             }
             let mut subscriptions = BTreeSet::new();
+            let mut book_ready = false;
             let mut last_message = Instant::now();
             let mut last_ping = Instant::now();
             let mut last_renew = Instant::now();
             let mut pending_since: Option<Instant> = None;
+            // The handshake may already have buffered frames that no readiness
+            // event will announce: the first pass must not wait.
+            let mut backlog = true;
             while started.elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
-                let next_ping = last_ping + Duration::from_secs(15);
+                let next_ping = last_ping + tuning.ping_interval;
                 let next_renew = listen_key
                     .as_ref()
                     .map(|_| last_renew + Duration::from_secs(1800));
-                let heartbeat_deadline = next_ping.min(next_renew.unwrap_or(next_ping));
-                let read_timeout = heartbeat_deadline
-                    .checked_duration_since(now)
-                    .unwrap_or(Duration::from_millis(50))
-                    .min(Duration::from_secs(45))
-                    .max(Duration::from_millis(10));
+                let wake = next_ping
+                    .min(next_renew.unwrap_or(next_ping))
+                    .min(last_message + tuning.silence_timeout);
+                let read_timeout = if backlog {
+                    Duration::ZERO
+                } else {
+                    wake.checked_duration_since(now)
+                        .unwrap_or(Duration::from_millis(50))
+                        .max(Duration::from_millis(10))
+                };
                 let mut events = mio::Events::with_capacity(4);
                 let _ = poll.poll(&mut events, Some(read_timeout));
                 if options.restart.swap(false, Ordering::Relaxed) {
                     return Err("protocol recovery requested; fresh subscription required".into());
-                }
-                if last_message.elapsed() > Duration::from_secs(45) {
-                    return Err("websocket heartbeat timeout".into());
-                }
-                if last_ping.elapsed() > Duration::from_secs(15) {
-                    match send(
-                        &mut feed,
-                        tungstenite::Message::Ping(Vec::new().into()),
-                        &options.broker,
-                    ) {
-                        Ok(()) => {}
-                        Err(_) => return Err("websocket ping failed".into()),
-                    }
-                    last_ping = Instant::now();
                 }
                 if let Some(key) = &listen_key
                     && last_renew.elapsed() > Duration::from_secs(1800)
@@ -249,102 +300,159 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     result?;
                     last_renew = Instant::now();
                 }
-                match feed.read() {
-                    Ok(tungstenite::Message::Text(raw)) => {
-                        last_message = Instant::now();
-                        let v: serde_json::Value = serde_json::from_str(raw.as_str())
-                            .map_err(|_| "invalid websocket JSON")?;
-                        if private && cli.venue == Venue::Kraken {
-                            if v["event"] == "challenge" {
-                                let challenge = v["message"].as_str().ok_or("missing challenge")?;
-                                for name in ["fills", "open_orders", "open_positions", "balances"] {
-                                    let request = credentials
-                                        .as_ref()
-                                        .ok_or("missing credentials")?
-                                        .kraken_subscription(name, challenge)?;
-                                    send(
-                                        &mut feed,
-                                        tungstenite::Message::Text(request.to_string().into()),
-                                        &options.broker,
-                                    )?;
-                                }
-                                continue;
-                            }
-                            // Auth acknowledgements can echo keys and signatures: never archive them.
-                            if v.get("event").is_some() {
-                                if v["event"] == "subscribed" {
-                                    if let Some(name) = v["feed"].as_str() {
-                                        subscriptions.insert(name.to_owned());
-                                    }
-                                    if ["fills", "open_orders", "open_positions", "balances"]
-                                        .iter()
-                                        .all(|name| subscriptions.contains(*name))
+                // The socket is edge-triggered: read until WouldBlock, or the
+                // rest of a burst waits for an unrelated later event.
+                backlog = false;
+                let mut read = 0usize;
+                loop {
+                    if read == tuning.read_batch {
+                        backlog = true;
+                        break;
+                    }
+                    let message = match feed.read() {
+                        Ok(message) => message,
+                        Err(e) if network::pending(&e) => break,
+                        Err(_) => return Err("websocket read failed".into()),
+                    };
+                    let receive_ns = clock()?;
+                    read += 1;
+                    last_message = Instant::now();
+                    match message {
+                        tungstenite::Message::Text(raw) => {
+                            let v: serde_json::Value = serde_json::from_str(raw.as_str())
+                                .map_err(|_| "invalid websocket JSON")?;
+                            if private && cli.venue == Venue::Kraken {
+                                if v["event"] == "challenge" {
+                                    let challenge =
+                                        v["message"].as_str().ok_or("missing challenge")?;
+                                    for name in
+                                        ["fills", "open_orders", "open_positions", "balances"]
                                     {
-                                        emit(
-                                            attempt,
-                                            "private_ready",
-                                            serde_json::json!({"authenticated":true}),
-                                            None,
+                                        let request = credentials
+                                            .as_ref()
+                                            .ok_or("missing credentials")?
+                                            .kraken_subscription(name, challenge)?;
+                                        send(
+                                            &mut feed,
+                                            tungstenite::Message::Text(request.to_string().into()),
+                                            &options.broker,
+                                        )?;
+                                    }
+                                    continue;
+                                }
+                                // Auth acknowledgements can echo keys and signatures: never archive them.
+                                if v.get("event").is_some() {
+                                    if v["event"] == "subscribed" {
+                                        if let Some(name) = v["feed"].as_str() {
+                                            subscriptions.insert(name.to_owned());
+                                        }
+                                        if ["fills", "open_orders", "open_positions", "balances"]
+                                            .iter()
+                                            .all(|name| subscriptions.contains(*name))
+                                        {
+                                            emit(
+                                                attempt,
+                                                "private_ready",
+                                                serde_json::json!({"authenticated":true}),
+                                                None,
+                                                receive_ns,
+                                            )?;
+                                        }
+                                    }
+                                    if matches!(
+                                        v["event"].as_str(),
+                                        Some("error" | "subscribed_failed")
+                                    ) {
+                                        return Err("private subscription rejected".into());
+                                    }
+                                    continue;
+                                }
+                            }
+                            if v["e"] == "listenKeyExpired"
+                                || matches!(
+                                    v["event"].as_str(),
+                                    Some("error" | "subscribed_failed")
+                                )
+                            {
+                                return Err("subscription expired or rejected".into());
+                            }
+                            if !private && cli.venue == Venue::Kraken {
+                                if matches!(
+                                    v["event"].as_str(),
+                                    Some("unsubscribed" | "unsubscribed_failed")
+                                ) {
+                                    return Err("public subscription withdrawn".into());
+                                }
+                                // Acknowledgements, notices and the heartbeat feed
+                                // prove the connection alive and say nothing about
+                                // the book: they are transport evidence only.
+                                if v.get("event").is_some() || v["feed"] == "heartbeat" {
+                                    emit(attempt, "public_heartbeat", v, None, receive_ns)?;
+                                    continue;
+                                }
+                                if !book_ready && v["feed"] == "book_snapshot" {
+                                    book_ready = true;
+                                    for name in ["trade", "ticker"] {
+                                        let request = serde_json::json!({"event":"subscribe","feed":name,"product_ids":[cli.symbol]});
+                                        send(
+                                            &mut feed,
+                                            tungstenite::Message::Text(request.to_string().into()),
+                                            &options.broker,
                                         )?;
                                     }
                                 }
-                                if matches!(
-                                    v["event"].as_str(),
-                                    Some("error" | "subscribed_failed")
-                                ) {
-                                    return Err("private subscription rejected".into());
-                                }
-                                continue;
+                            }
+                            emit(
+                                attempt,
+                                if private { "private" } else { "public" },
+                                v,
+                                Some(raw.to_string()),
+                                receive_ns,
+                            )?;
+                        }
+                        tungstenite::Message::Close(_) => return Err("websocket closed".into()),
+                        tungstenite::Message::Ping(_) => {
+                            let ticket = crate::broker::permit(
+                                &options.broker,
+                                mm_core::service::Kind::WsMessage,
+                            )?;
+                            let result = feed.flush();
+                            crate::broker::finish(ticket, result.is_ok(), None, None);
+                            if let Err(e) = result
+                                && !network::pending(&e)
+                            {
+                                return Err("pong write failed".into());
                             }
                         }
-                        if v["e"] == "listenKeyExpired"
-                            || matches!(v["event"].as_str(), Some("error" | "subscribed_failed"))
-                        {
-                            return Err("subscription expired or rejected".into());
+                        tungstenite::Message::Pong(_) => {
+                            emit(
+                                attempt,
+                                if private {
+                                    "private_heartbeat"
+                                } else {
+                                    "public_heartbeat"
+                                },
+                                serde_json::json!({"alive":true}),
+                                None,
+                                receive_ns,
+                            )?;
                         }
-                        emit(
-                            attempt,
-                            if private { "private" } else { "public" },
-                            v,
-                            Some(raw.to_string()),
-                        )?;
+                        _ => {}
                     }
-                    Ok(tungstenite::Message::Close(_)) => return Err("websocket closed".into()),
-                    Ok(tungstenite::Message::Ping(_)) => {
-                        let ticket = crate::broker::permit(
-                            &options.broker,
-                            mm_core::service::Kind::WsMessage,
-                        )?;
-                        let result = feed.flush();
-                        crate::broker::finish(ticket, result.is_ok(), None, None);
-                        if let Err(e) = result
-                            && !network::pending(&e)
-                        {
-                            return Err("pong write failed".into());
-                        }
-                        last_message = Instant::now();
+                }
+                if last_message.elapsed() > tuning.silence_timeout {
+                    return Err("websocket heartbeat timeout".into());
+                }
+                if last_ping.elapsed() > tuning.ping_interval {
+                    match send(
+                        &mut feed,
+                        tungstenite::Message::Ping(Vec::new().into()),
+                        &options.broker,
+                    ) {
+                        Ok(()) => {}
+                        Err(_) => return Err("websocket ping failed".into()),
                     }
-                    Ok(tungstenite::Message::Pong(_)) => {
-                        last_message = Instant::now();
-                        emit(
-                            attempt,
-                            if private {
-                                "private_heartbeat"
-                            } else {
-                                "public_heartbeat"
-                            },
-                            serde_json::json!({"alive":true}),
-                            None,
-                        )?;
-                    }
-                    Ok(_) => {
-                        last_message = Instant::now();
-                    }
-                    Err(e) if network::pending(&e) => {
-                        // WouldBlock: the mio poll already waited for readability;
-                        // loop back to poll again rather than sleeping.
-                    }
-                    Err(_) => return Err("websocket read failed".into()),
+                    last_ping = Instant::now();
                 }
                 match feed.flush() {
                     Ok(()) => {
@@ -372,6 +480,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     "disconnect",
                     serde_json::json!({"reason":reason}),
                     None,
+                    clock()?,
                 )?;
                 if attempt == options.reconnects {
                     return Err(reason);
