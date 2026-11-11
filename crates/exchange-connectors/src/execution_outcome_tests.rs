@@ -305,6 +305,32 @@ fn cancel(state: &mut State) {
         }),
     );
 }
+/// A confirmed resting buy at 495 with a prepared amend to 500.
+fn amend(state: &mut State) {
+    let mut order = Order::new(1, 1).unwrap();
+    order.pending = Pending::Amend { new_total: 1 };
+    state.orders.insert(
+        1,
+        ManagedOrder {
+            order,
+            generation: 1,
+            // Prepare reserves the higher of the old and new price.
+            price: 500,
+            reduce_only: false,
+        },
+    );
+    let mut intent = intent(Action::Amend {
+        key: OrderKey {
+            id: 1,
+            generation: 1,
+        },
+        new_generation: 2,
+        price: 100,
+        total_lots: 1,
+    });
+    intent.previous_price = Some(495);
+    state.commands.insert(POST, intent);
+}
 /// A long position of one lot with a prepared reduce-only IOC sell.
 fn reduce(state: &mut State) {
     state.ledger.position = 1;
@@ -603,4 +629,85 @@ fn reduce_refusal_releases_but_acknowledgement_waits_for_executions() {
     assert!(outcome.uncertainty.is_some());
     assert_eq!(status(&engine), CommandStatus::Unknown);
     assert!(needs_recovery(&engine));
+}
+
+#[test]
+fn amend_outcomes_follow_the_documented_edit_status() {
+    let edit_order = |b: &Binding, price: f64| {
+        let mut o = kraken_order(b, "buy", false);
+        o["cliOrdId"] = json!(b.client_id(1).unwrap());
+        o["limitPrice"] = json!(price);
+        o
+    };
+    let edit = |state: &str, events: Value| {
+        json!({"result":"success","editStatus":{"status":state,"orderId":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+            "receivedTime":"2019-09-05T16:33:50.734Z","orderEvents":events},
+            "serverTime":"2019-09-05T16:33:50.734Z"})
+    };
+
+    // Accepted: the new price and generation are booked, no recovery.
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, amend);
+    let body = edit(
+        "edited",
+        json!([{"type":"EDIT","old":edit_order(&b, 49.5),"new":edit_order(&b, 50.0),"reducedQuantity":null}]),
+    );
+    let outcome = poll(&mut engine, &b, http(200, body), true);
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Confirmed);
+    let managed = &engine.state().orders[&1];
+    assert_eq!(
+        (managed.generation, managed.price, managed.order.pending),
+        (2, 500, Pending::None)
+    );
+    assert!(!needs_recovery(&engine));
+
+    // Refused edit: the order stays live at its old price.
+    for (venue, code, body) in [
+        (Venue::Kraken, 200, edit("editAlreadyHeld", json!([]))),
+        (
+            Venue::Binance,
+            400,
+            json!({"code":-4014,"msg":"Price not increased by tick size."}),
+        ),
+    ] {
+        let (_dir, mut engine, b) = attempted(venue, amend);
+        let outcome = poll(&mut engine, &b, http(code, body), true);
+        assert_eq!(outcome.uncertainty, None, "{venue:?}");
+        assert_eq!(status(&engine), CommandStatus::Rejected, "{venue:?}");
+        let managed = &engine.state().orders[&1];
+        assert_eq!(
+            (
+                managed.generation,
+                managed.price,
+                managed.order.pending,
+                managed.order.remaining_bound()
+            ),
+            (1, 495, Pending::None, 1),
+            "{venue:?}"
+        );
+        assert!(!needs_recovery(&engine), "{venue:?}");
+    }
+
+    // Documented to cancel or shrink the order: never "unchanged".
+    for (venue, code, body) in [
+        (Venue::Kraken, 200, edit("postWouldExecute", json!([]))),
+        (Venue::Kraken, 200, edit("iocWouldNotExecute", json!([]))),
+        (Venue::Kraken, 200, edit("orderForEditNotFound", json!([]))),
+        (
+            Venue::Binance,
+            400,
+            json!({"code":-5022,"msg":"Due to the order could not be executed as maker, the Post Only order will be rejected."}),
+        ),
+    ] {
+        let (_dir, mut engine, b) = attempted(venue, amend);
+        let outcome = poll(&mut engine, &b, http(code, body), true);
+        assert!(outcome.uncertainty.is_some(), "{venue:?}");
+        assert_eq!(status(&engine), CommandStatus::Unknown, "{venue:?}");
+        assert_eq!(
+            engine.state().orders[&1].order.pending,
+            Pending::UnknownAmend { new_total: 1 },
+            "{venue:?}"
+        );
+        assert!(needs_recovery(&engine), "{venue:?}");
+    }
 }
