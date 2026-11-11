@@ -5,7 +5,7 @@ use crate::{
     auth::Credentials,
     execution::{Binding, DispatchOptions},
     market::MarketAdapter,
-    observation_bridge::{self, ModelRelease, SupportDomain},
+    observation_bridge::{self, ModelRecovery, ModelRelease, SupportDomain},
     private::{self, FillRegistry},
     rest::Client,
 };
@@ -40,6 +40,8 @@ struct ModelIngress {
     batch_labels: BTreeMap<String, Option<String>>,
     initial_flow: String,
     maximum_market_age_ns: u64,
+    #[serde(default)]
+    recovery: Option<ModelRecovery>,
 }
 
 impl Session {
@@ -98,6 +100,7 @@ impl Session {
             batch_labels: release.batch_labels,
             initial_flow: release.initial_flow,
             maximum_market_age_ns: release.maximum_market_age_ns,
+            recovery: release.recovery,
         });
         Ok(())
     }
@@ -177,7 +180,11 @@ impl Session {
             state.health.as_ref().map(|h| h.observed_ns),
             state.health.as_ref().map(|h| h.valid_until_ns),
         )?;
-        let model = if let Some(reason) = &state.model_fault {
+        let model = if let Some(reason) = state
+            .model_fault
+            .as_ref()
+            .or(state.model_unavailable.as_ref())
+        {
             FeedHealth::invalid(reason.clone())
         } else {
             received(
@@ -218,6 +225,13 @@ impl Session {
         if engine.state().model_fault.is_some() {
             return Ok(());
         }
+        if config.recovery.is_none()
+            && let Some(reason) = engine.state().model_unavailable.clone()
+        {
+            // No released recovery contract: an outage stays latched.
+            engine.apply(Event::ModelFault { reason })?;
+            return Ok(());
+        }
         // Bootstrap lacks a book/reference/mark by construction. This is not a
         // likelihood event and must not initialize a fictional posterior.
         if let Some(h) = &engine.state().system_health {
@@ -249,8 +263,13 @@ impl Session {
                 .as_ref()
                 .ok_or("fixed model absent")?;
             if engine.state().continuous_state.is_none() {
+                let initial = if config.recovery.is_some() {
+                    artifact.rewarm(engine.state(), &config.initial, &received)?
+                } else {
+                    artifact.condition(engine.state(), &config.initial, &received)?
+                };
                 engine.apply(Event::ObservedPrior {
-                    initial: Box::new(config.initial.clone()),
+                    initial: Box::new(initial),
                     model_hash: mm_core::joint::controller::fingerprint(&artifact.model)?,
                     evidence_hash: config.prior_evidence_hash.clone(),
                     received: Box::new(received.clone()),
@@ -300,14 +319,95 @@ impl Session {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or("command id overflow")?;
-            if matches!(engine.next_work(now_ns, id)?, Work::DecideContinuous { .. }) {
+            if matches!(engine.next_work(now_ns, id)?, Work::DecideContinuous { .. })
+                && Self::warm(engine, config, now_ns)
+            {
                 engine.decide_continuous(received, now_ns)?;
             }
             Ok(())
         })();
         if let Err(reason) = result {
-            engine.apply(Event::ModelFault { reason })?;
+            match &config.recovery {
+                None => {
+                    engine.apply(Event::ModelFault { reason })?;
+                }
+                // Already unavailable: retried on later evidence, nothing to record.
+                Some(_) if engine.state().continuous_state.is_none() => {}
+                Some(policy) if engine.state().model_outages >= policy.maximum_rewarms => {
+                    engine.apply(Event::ModelFault {
+                        reason: format!("model outage bound exhausted: {reason}"),
+                    })?;
+                }
+                Some(_) => {
+                    engine.apply(Event::ModelUnavailable { reason, now_ns })?;
+                }
+            }
         }
+        if let Some(policy) = &config.recovery
+            && !Self::warm(engine, config, now_ns)
+        {
+            Self::cancel_resting(engine, policy, now_ns)?;
+        }
+        Ok(())
+    }
+    /// The posterior exists and has filtered for the released warm-up time.
+    fn warm(engine: &Engine, config: &ModelIngress, now_ns: u64) -> bool {
+        let Some(policy) = &config.recovery else {
+            return true;
+        };
+        engine
+            .state()
+            .continuous_since_ns
+            .and_then(|t| t.checked_add(policy.warmup_ns))
+            .is_some_and(|t| now_ns >= t)
+    }
+    /// While the model cannot decide, resting quotes are withdrawn through the
+    /// cancel lane. Only when the scheduler would otherwise ask the model, so
+    /// reconciliation, deadman renewal and in-flight commands keep priority.
+    fn cancel_resting(engine: &mut Engine, policy: &ModelRecovery, now_ns: u64) -> Result<()> {
+        use mm_core::engine::CommandStatus;
+        let state = engine.state();
+        if state.commands.values().any(|c| {
+            !matches!(
+                c.status,
+                CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
+            )
+        }) || state.orders.values().all(|o| o.order.terminal)
+        {
+            return Ok(());
+        }
+        let id = state
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command id overflow")?;
+        if !matches!(engine.next_work(now_ns, id)?, Work::DecideContinuous { .. }) {
+            return Ok(());
+        }
+        // Pending order state must be reconciled first; emergency planning owns that.
+        let Ok(plan) = engine.emergency_plan(id) else {
+            return Ok(());
+        };
+        let commands: Vec<_> = plan
+            .commands
+            .into_iter()
+            .filter(|c| matches!(c.action, mm_core::joint::control::Action::Cancel { .. }))
+            .collect();
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let expires_ns = now_ns
+            .checked_add(policy.cancel_ttl_ns)
+            .ok_or("cancel deadline overflow")?;
+        // A refused cancel leaves core state unchanged and is retried next turn.
+        let _ = engine.apply(Event::Prepare {
+            plan: mm_core::joint::control::Plan { commands },
+            now_ns,
+            expires_ns,
+        });
         Ok(())
     }
     /// All registered adapters, including synthetic sources, use this boundary.

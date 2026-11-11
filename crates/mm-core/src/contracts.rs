@@ -381,6 +381,21 @@ pub struct ModelRelease {
     pub initial_flow: String,
     /// Bounds age of both index/reference and executable canonical depth.
     pub maximum_market_age_ns: u64,
+    /// Absent: any outage, including restart, latches ModelFault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<ModelRecovery>,
+}
+/// Released rewarm contract. Every prior (start, outage, restart) is followed by
+/// `warmup_ns` of filtering without decisions; resting orders are cancelled
+/// while the model cannot decide.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRecovery {
+    pub warmup_ns: u64,
+    /// Outages allowed per WAL; the next one latches ModelFault.
+    pub maximum_rewarms: u64,
+    /// Lifetime of cancel intents prepared while the model cannot decide.
+    pub cancel_ttl_ns: u64,
 }
 impl ModelRelease {
     pub fn validate(&self) -> Result<()> {
@@ -397,6 +412,10 @@ impl ModelRelease {
                 .all(|b| b.is_ascii_hexdigit())
             || self.batch_labels.is_empty()
             || self.initial_flow.is_empty()
+            || self
+                .recovery
+                .as_ref()
+                .is_some_and(|r| r.warmup_ns == 0 || r.maximum_rewarms == 0 || r.cancel_ttl_ns == 0)
         {
             return Err("incomplete or incompatible fixed model release".into());
         }
@@ -463,6 +482,8 @@ pub struct ReleaseBuild {
     pub batch_labels: BTreeMap<String, Option<String>>,
     pub initial_flow: String,
     pub maximum_market_age_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<ModelRecovery>,
 }
 impl ReleaseBuild {
     pub fn build(self) -> Result<ModelRelease> {
@@ -481,6 +502,7 @@ impl ReleaseBuild {
             batch_labels: self.batch_labels,
             initial_flow: self.initial_flow,
             maximum_market_age_ns: self.maximum_market_age_ns,
+            recovery: self.recovery,
         };
         release.validate()?;
         Ok(release)
