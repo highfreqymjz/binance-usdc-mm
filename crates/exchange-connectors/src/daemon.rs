@@ -130,6 +130,8 @@ pub(crate) fn run_claimed(
     claimed: Option<u64>,
 ) -> Result<Report> {
     config.validate()?;
+    // Before WALs are created and before any worker can resolve or connect.
+    crate::network::arm(&state_dir(&config))?;
     if config.stop_file.exists() {
         return Err("remove existing stop file before starting service".into());
     }
@@ -302,6 +304,23 @@ pub(crate) fn run_claimed(
     let mut buffered = None;
     let result = (|| -> Result<()> {
         loop {
+            // Sticky: no cancel/flatten is attempted because every request
+            // would be refused locally. Resting orders fall to the venue
+            // dead-man timer; the notice records the residual exposure.
+            if let Some(notice) = crate::network::halt_notice() {
+                engine.apply(Event::Trip {
+                    reason: "compliance_halt".into(),
+                })?;
+                journal.append(&Evidence::Fault {
+                    private: config.private,
+                    reason: notice,
+                })?;
+                failures += 1;
+                return Err(
+                    "compliance halt; service stopped and restart is refused until the halt file is cleared"
+                        .into(),
+                );
+            }
             if shutdown_deadline.is_none()
                 && (config.stop_file.exists() || duration.is_some_and(|d| origin.elapsed() >= d))
             {
@@ -593,6 +612,13 @@ pub(crate) fn run_claimed(
         position: engine.state().ledger.position,
         halted: engine.state().halted.iter().cloned().collect(),
     })
+}
+/// Directory holding `compliance_halt.json`: next to the core WAL.
+pub fn state_dir(config: &ConfigFile) -> PathBuf {
+    match config.core_wal.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
 }
 pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
     use std::io::Read;

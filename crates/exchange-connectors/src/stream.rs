@@ -118,6 +118,8 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         if started.elapsed() >= deadline || options.stop.load(Ordering::Relaxed) {
             break;
         }
+        // Typed cause of this attempt's failure, when it decides the retry policy.
+        let mut failure: Option<network::ConnectError> = None;
         let session = (|| -> Result<()> {
             let (host, mut path) = cli.venue.websocket(cli.environment, &cli.symbol)?;
             let mut listen_key = None;
@@ -133,6 +135,12 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     .and_then(|e| e.split_whitespace().next())
                     .and_then(|e| e.parse::<u16>().ok());
                 crate::broker::finish(ticket, result.is_ok(), status, None);
+                if let Some(status @ (418 | 429)) = status {
+                    failure = Some(network::ConnectError::Throttled {
+                        status,
+                        retry_after_seconds: None,
+                    });
+                }
                 let key = result?;
                 path = format!("/private/ws/{key}");
                 listen_key = Some(key);
@@ -144,8 +152,21 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 Duration::from_millis(cli.timeout_ms),
                 cli.maximum_bytes,
             );
-            crate::broker::finish(ticket, result.is_ok(), None, None);
-            let mut feed = result?;
+            let throttle = result.as_ref().err().and_then(|e| e.throttle());
+            crate::broker::finish(
+                ticket,
+                result.is_ok(),
+                throttle.map(|t| t.0),
+                throttle.and_then(|t| t.1),
+            );
+            let mut feed = match result {
+                Ok(feed) => feed,
+                Err(e) => {
+                    let reason = e.to_string();
+                    failure = Some(e);
+                    return Err(reason);
+                }
+            };
             network::register(&poll, &mut feed, gate_token)?;
             if cli.venue == Venue::Kraken {
                 if let Some(c) = &credentials {
@@ -176,6 +197,12 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     result.as_ref().ok().and_then(|r| r.retry_after_seconds),
                 );
                 let snapshot = result?;
+                if matches!(snapshot.status, 418 | 429) {
+                    failure = Some(network::ConnectError::Throttled {
+                        status: snapshot.status,
+                        retry_after_seconds: snapshot.retry_after_seconds,
+                    });
+                }
                 if snapshot.status != 200 || !snapshot.complete {
                     return Err("Binance snapshot unavailable".into());
                 }
@@ -373,14 +400,18 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     serde_json::json!({"reason":reason}),
                     None,
                 )?;
-                if attempt == options.reconnects {
+                // A compliance halt (WebSocket or REST) ends the worker at once;
+                // 418 stops it and 429 waits out the venue's cool-down.
+                let delay = network::reconnect_delay(failure.as_ref(), attempt)
+                    .filter(|_| network::halt_notice().is_none());
+                let Some(delay) = delay.filter(|_| attempt != options.reconnects) else {
                     return Err(reason);
-                }
-                let delay = Duration::from_millis(
-                    (250u64.saturating_mul(1u64 << attempt.min(6))).min(10000),
-                );
+                };
                 let until = Instant::now() + delay;
-                while Instant::now() < until && !options.stop.load(Ordering::Relaxed) {
+                while Instant::now() < until
+                    && started.elapsed() < deadline
+                    && !options.stop.load(Ordering::Relaxed)
+                {
                     let _ = poll.poll(
                         &mut mio::Events::with_capacity(1),
                         Some(

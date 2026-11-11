@@ -106,6 +106,17 @@ enum Mode {
         query: Query,
         #[arg(long)]
         client_id: Option<String>,
+        /// Directory checked for, and receiving, compliance_halt.json.
+        #[arg(long, default_value = ".")]
+        state_dir: PathBuf,
+    },
+    /// Archive a reviewed compliance_halt.json so the next start is allowed.
+    /// Offline; the SHA-256 must match the file being released.
+    ClearComplianceHalt {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        sha256: String,
     },
     /// Collect bounded public or private WebSocket evidence, with bounded reconnects.
     Capture {
@@ -117,6 +128,9 @@ enum Mode {
         reconnects: u32,
         #[arg(long)]
         private: bool,
+        /// Directory checked for, and receiving, compliance_halt.json.
+        #[arg(long, default_value = ".")]
+        state_dir: PathBuf,
     },
     /// Normalize archived public book evidence. Optional WAL receives canonical facts only.
     Replay {
@@ -172,18 +186,15 @@ fn read_bounded(path: &PathBuf, maximum: usize) -> Result<Vec<u8>> {
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
+        if let Some(notice) = exchange_connectors::network::halt_notice().filter(|n| *n != e) {
+            eprintln!("{notice}");
+        }
         std::process::exit(1)
     }
 }
 fn run() -> Result<()> {
     let cli = Cli::parse();
     exchange_connectors::validate_symbol(&cli.symbol)?;
-    let client = Client::new(
-        cli.venue,
-        cli.environment,
-        Duration::from_millis(cli.timeout_ms),
-        cli.maximum_bytes,
-    )?;
     match &cli.command {
         Mode::BuildRelease { input, output } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
@@ -219,6 +230,9 @@ fn run() -> Result<()> {
             {
                 return Err("watchdog CLI/config identity mismatch".into());
             }
+            // The watchdog later runs on emergency WALs elsewhere; the halt
+            // file belongs to the primary state directory.
+            exchange_connectors::network::arm(&exchange_connectors::daemon::state_dir(&config))?;
             let result = exchange_connectors::watchdog::run(
                 config,
                 emergency_wal.clone(),
@@ -290,7 +304,18 @@ fn run() -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::Query { query, client_id } => {
+        Mode::Query {
+            query,
+            client_id,
+            state_dir,
+        } => {
+            exchange_connectors::network::arm(state_dir)?;
+            let client = Client::new(
+                cli.venue,
+                cli.environment,
+                Duration::from_millis(cli.timeout_ms),
+                cli.maximum_bytes,
+            )?;
             let credentials = if matches!(query, Query::Instruments | Query::Book) {
                 None
             } else {
@@ -322,7 +347,18 @@ fn run() -> Result<()> {
             seconds,
             reconnects,
             private,
-        } => capture(&cli, &client, output, *seconds, *reconnects, *private),
+            state_dir,
+        } => {
+            exchange_connectors::network::arm(state_dir)?;
+            capture(&cli, output, *seconds, *reconnects, *private)
+        }
+        Mode::ClearComplianceHalt { state_dir, sha256 } => {
+            let archive = exchange_connectors::network::clear_halt(state_dir, sha256)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({"cleared":true,"archived_to":archive}),
+            )
+        }
         Mode::Replay {
             input,
             binding,
@@ -415,14 +451,7 @@ fn run() -> Result<()> {
         }
     }
 }
-fn capture(
-    cli: &Cli,
-    _client: &Client,
-    path: &PathBuf,
-    seconds: u64,
-    reconnects: u32,
-    private: bool,
-) -> Result<()> {
+fn capture(cli: &Cli, path: &PathBuf, seconds: u64, reconnects: u32, private: bool) -> Result<()> {
     if seconds == 0 {
         return Err("capture duration must be positive".into());
     }
