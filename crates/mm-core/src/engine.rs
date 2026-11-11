@@ -204,6 +204,10 @@ pub enum Event {
     EvidenceApplied {
         frame: Box<crate::input::Frame>,
         applied_ns: u64,
+        /// The frame arrived on the public connection and proves it alive at
+        /// its receive time; the kernel then refreshes derived feed health.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        public_transport: bool,
     },
     ModelFault {
         reason: String,
@@ -1451,7 +1455,9 @@ impl State {
                     .ok_or("model outage counter overflow")?;
                 self.model_unavailable = Some(reason.clone());
             }
-            Event::EvidenceApplied { frame, applied_ns } => {
+            Event::EvidenceApplied {
+                frame, applied_ns, ..
+            } => {
                 if *applied_ns < self.clock_ns
                     || frame.receive_ns > *applied_ns
                     || frame.continuous.is_some()
@@ -2402,13 +2408,19 @@ impl State {
 pub struct Engine {
     state: State,
     journal: Journal,
+    /// Group commit for observation records (see `Engine::deferrable`).
+    group: bool,
 }
 impl Engine {
     pub fn create(path: &Path, config: Config, max_record: usize) -> Result<Self> {
         let state = State::new(config.clone())?;
         let mut journal = Journal::create(path, max_record)?;
         journal.append(&Event::Initialize(Box::new(config)))?;
-        Ok(Self { state, journal })
+        Ok(Self {
+            state,
+            journal,
+            group: false,
+        })
     }
     pub fn set_journal_maximum_bytes(&mut self, limit: u64) -> Result<()> {
         self.journal.set_maximum_bytes(limit)
@@ -2421,6 +2433,56 @@ impl Engine {
     }
     pub fn state(&self) -> &State {
         &self.state
+    }
+    /// Enable (Some) or disable (None) group commit. While enabled, the
+    /// records `deferrable` admits are not fsynced one by one; they become
+    /// durable with the next durable record, `commit_pending`, or a bound in `group`.
+    /// Off by default: every record is durable when `apply` returns.
+    pub fn set_group_commit(&mut self, group: Option<crate::journal::GroupCommit>) -> Result<()> {
+        if let Some(group) = group {
+            self.journal.set_group_commit(group)?;
+        } else {
+            self.journal.commit()?;
+        }
+        self.group = group.is_some();
+        Ok(())
+    }
+    /// Runs before every core fsync; see `Journal::set_barrier`.
+    pub fn set_journal_barrier(&mut self, barrier: crate::journal::Barrier) {
+        self.journal.set_barrier(barrier);
+    }
+    /// Make every accepted record durable.
+    pub fn commit_pending(&mut self) -> Result<()> {
+        self.journal.commit()
+    }
+    pub fn commit_due(&self) -> bool {
+        self.journal.commit_due()
+    }
+    pub fn pending_records(&self) -> usize {
+        self.journal.pending_records()
+    }
+    /// Whether `event` may be group-committed. Only observations qualify:
+    /// public market evidence, derived feed health and posterior updates.
+    /// None of them is an external effect, and every external effect is
+    /// preceded by a durable record (`Attempt`, `ServiceAttempt`, ...) whose
+    /// fsync covers all records before it. Halts, plans, sends, responses,
+    /// account evidence and model faults stay durable at once.
+    pub fn deferrable(&self, event: &Event) -> bool {
+        self.group
+            && match event {
+                Event::EvidenceFrame(_) | Event::EvidenceApplied { .. } => {
+                    self.journal_class(event) == Class::Routine
+                }
+                Event::OfficialMark(_)
+                | Event::ReferencePrice(_)
+                | Event::PublicTrade(_)
+                | Event::Ticker(_)
+                | Event::BookSnapshot(_)
+                | Event::BookDelta(_)
+                | Event::HealthSystem { .. }
+                | Event::ContinuousEvidence { .. } => true,
+                _ => false,
+            }
     }
     /// Byte-budget class of an event. Only records that can add or re-enable
     /// exposure are Risk; public market data is Routine; everything an exit,
@@ -2484,9 +2546,12 @@ impl Engine {
     fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
-        let sequence = self
-            .journal
-            .append_class(&event, self.journal_class(&event))?;
+        let class = self.journal_class(&event);
+        let sequence = if self.deferrable(&event) {
+            self.journal.append_deferred(&event, class)?
+        } else {
+            self.journal.append_class(&event, class)?
+        };
         self.state = next;
         Ok(sequence)
     }
@@ -2588,6 +2653,7 @@ impl Engine {
         let mut engine = Self {
             state: state.ok_or("empty core journal")?,
             journal,
+            group: false,
         };
         engine.apply(Event::Restart)?;
         Ok((engine, repaired))
@@ -2838,6 +2904,7 @@ impl Engine {
         let mut engine = Self {
             state: state.ok_or("empty takeover source")?,
             journal,
+            group: false,
         };
         engine.apply(Event::Restart)?;
         engine.apply(Event::Trip {
@@ -2854,7 +2921,11 @@ impl Engine {
     pub fn from_state(path: &Path, state: State, max_record: usize) -> Result<Self> {
         let mut journal = Journal::create(path, max_record)?;
         journal.append(&Event::Initialize(Box::new(state.config.clone())))?;
-        Ok(Self { state, journal })
+        Ok(Self {
+            state,
+            journal,
+            group: false,
+        })
     }
 }
 

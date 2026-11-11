@@ -9,13 +9,13 @@ use crate::{
 };
 use mm_core::{
     engine::{Config, Engine, Event, WAL_BUDGET_HALT},
-    journal::{Journal, TailPolicy, TornTail},
+    journal::{Class, GroupCommit, Journal, TailPolicy, TornTail},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self},
     },
@@ -42,6 +42,9 @@ pub struct ConfigFile {
     /// `repair_torn` quarantines and drops that one record on resume.
     #[serde(default)]
     pub wal_tail_policy: TailPolicy,
+    /// Group commit of public observation records in both WALs.
+    #[serde(default)]
+    pub wal_group_commit: GroupCommitConfig,
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
     #[serde(default)]
@@ -62,6 +65,71 @@ pub struct ConfigFile {
 }
 fn default_wal_bytes() -> u64 {
     1 << 30
+}
+/// Pure public observations are fsynced in batches bounded by a record count
+/// and an age. Every order, cancel or service request is still preceded by a
+/// durable record whose fsync covers the evidence WAL and every earlier core
+/// record (`Engine::deferrable`, `Journal::set_barrier`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GroupCommitConfig {
+    /// false: every record is fsynced on its own, as before.
+    pub enabled: bool,
+    pub maximum_records: usize,
+    pub maximum_age_ms: u64,
+}
+impl Default for GroupCommitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            maximum_records: 1024,
+            maximum_age_ms: 5,
+        }
+    }
+}
+impl GroupCommitConfig {
+    fn bounds(&self) -> Option<GroupCommit> {
+        self.enabled.then(|| GroupCommit {
+            maximum_records: self.maximum_records,
+            maximum_age: Duration::from_millis(self.maximum_age_ms),
+            ..GroupCommit::default()
+        })
+    }
+}
+/// The evidence WAL, shared with the core journal's fsync barrier.
+#[derive(Clone)]
+struct EvidenceLog(Arc<Mutex<Journal>>);
+impl EvidenceLog {
+    fn with<R>(&self, f: impl FnOnce(&mut Journal) -> Result<R>) -> Result<R> {
+        f(&mut *self
+            .0
+            .lock()
+            .map_err(|_| "evidence journal lock poisoned")?)
+    }
+    fn append(&self, evidence: &Evidence) -> Result<u64> {
+        self.with(|j| j.append(evidence))
+    }
+    /// A raw stream record. Public observations are group-committed; the
+    /// parsed payload is dropped when the raw frame is kept, since it is
+    /// `serde_json::from_str(raw)` by construction.
+    fn input(&self, record: &Record, deferred: bool) -> Result<u64> {
+        let compact = matches!(record.kind.as_str(), "public" | "private") && record.raw.is_some();
+        let stored = Evidence::Input(Record {
+            payload: if compact {
+                serde_json::Value::Null
+            } else {
+                record.payload.clone()
+            },
+            ..record.clone()
+        });
+        self.with(|j| {
+            if deferred {
+                j.append_deferred(&stored, Class::Routine)
+            } else {
+                j.append(&stored)
+            }
+        })
+    }
 }
 #[derive(Serialize, Deserialize)]
 enum Evidence {
@@ -226,6 +294,16 @@ pub(crate) fn run_with(
     // Evidence records are logged before the core applies them, so none can be
     // refused early. Its watermark only halts the core while room remains.
     journal.set_reserves(config.maximum_evidence_wal_bytes / 8, 0)?;
+    let group = config.wal_group_commit.bounds();
+    if let Some(bounds) = group {
+        journal.set_group_commit(bounds)?;
+    }
+    let journal = EvidenceLog(Arc::new(Mutex::new(journal)));
+    // Raw evidence is durable before any core record derived from it, and so
+    // before every send that follows a durable core record.
+    let barrier = journal.clone();
+    engine.set_journal_barrier(Box::new(move || barrier.with(|j| j.commit())));
+    engine.set_group_commit(group)?;
     // The run report is only written at exit; a repair must be visible now.
     for tail in &repaired_tails {
         eprintln!(
@@ -481,10 +559,12 @@ pub(crate) fn run_with(
                             return Err("foreign stream record identity".into());
                         }
                         let appended = Instant::now();
-                        journal.append(&Evidence::Input(record.clone()))?;
+                        // Only public observations wait for the group commit;
+                        // private and control records stay durable at once.
+                        journal.input(&record, group.is_some() && record.kind == "public")?;
                         latency.record_since(Stage::EvidenceAppend, appended);
                         connections.record(&runlog, &record);
-                        if journal.past_soft_watermark()
+                        if journal.with(|j| Ok(j.past_soft_watermark()))?
                             && !engine.state().halted.contains(WAL_BUDGET_HALT)
                         {
                             engine.apply(Event::Trip {
@@ -594,6 +674,9 @@ pub(crate) fn run_with(
                                     ),
                             );
                         }
+                        if engine.commit_due() || journal.with(|j| Ok(j.commit_due()))? {
+                            commit(&journal, &mut engine)?;
+                        }
                         if let Err(reason) = applied {
                             let private = record.kind.starts_with("private");
                             runlog.emit(
@@ -621,6 +704,7 @@ pub(crate) fn run_with(
                         }
                     }
                     Err((private, reason)) => {
+                        commit(&journal, &mut engine)?;
                         runlog.emit(
                             Log::new(Category::Connection, Reason::StreamWorkerExhausted)
                                 .stream(private)
@@ -635,6 +719,9 @@ pub(crate) fn run_with(
                     }
                 }
             }
+            // The batch is durable before the model, the driver, the control
+            // socket or the next turn can act on it.
+            commit(&journal, &mut engine)?;
             let now = base_ns
                 .checked_add(
                     u64::try_from(origin.elapsed().as_nanos())
@@ -712,7 +799,9 @@ pub(crate) fn run_with(
             })?;
         }
         watch.observe(&runlog, engine.state(), engine.state().clock_ns);
+        let committed = commit(&journal, &mut engine);
         result?;
+        committed?;
         journal.append(&Evidence::Stopped {
             clean: clean_shutdown,
         })?;
@@ -738,6 +827,12 @@ pub(crate) fn run_with(
         engine.state(),
     );
     report
+}
+/// Evidence first: the core barrier would do it too, but the evidence WAL may
+/// hold records the core has not turned into its own yet.
+fn commit(journal: &EvidenceLog, engine: &mut Engine) -> Result<()> {
+    journal.with(|j| j.commit())?;
+    engine.commit_pending()
 }
 /// Whether the book left by a committed `public` record needs a fresh
 /// subscription: it is invalid, or not usable even at the instant the record
@@ -979,6 +1074,64 @@ mod public_restart_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         restart_requested(options, connection)
+    }
+
+    /// Public-only service whose WALs are kept for inspection.
+    fn serve_in(dir: &std::path::Path, script: Script) -> crate::Result<super::Report> {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.join("stop").to_str().unwrap().into();
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Scripted(script)));
+        super::run_with(config, false, None, None, Arc::new(registry))
+    }
+
+    fn payloads(path: &std::path::Path) -> Vec<serde_json::Value> {
+        mm_core::journal::Journal::read(path, 1 << 22)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.payload)
+            .collect()
+    }
+
+    /// Group-committed records are all durable once the service stops, in
+    /// order, and the raw frame is kept once (not also as parsed JSON).
+    #[test]
+    fn a_group_committed_stream_is_complete_on_disk_and_stores_raw_once() {
+        let t = tempfile::tempdir().unwrap();
+        let report = serve_in(t.path(), |options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            for i in 1..=200 {
+                emit(0, "public", Some(delta(i)), now(options));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((report.records, report.failures), (201, 0));
+        let evidence = payloads(&t.path().join("raw.wal"));
+        let inputs: Vec<_> = evidence.iter().filter_map(|p| p.get("Input")).collect();
+        assert_eq!(inputs.len(), 201);
+        for (i, input) in inputs.iter().enumerate() {
+            let raw = input["raw"].as_str().unwrap();
+            let expected = if i == 0 {
+                SNAPSHOT.to_owned()
+            } else {
+                delta(i as u64)
+            };
+            assert_eq!(raw, expected);
+            assert!(input["payload"].is_null(), "parsed copy of raw stored");
+        }
+        assert!(evidence.last().unwrap().get("Stopped").is_some());
+        let core = payloads(&t.path().join("core.wal"));
+        let applied: Vec<_> = core
+            .iter()
+            .filter_map(|p| p.get("EvidenceApplied"))
+            .map(|a| a["frame"]["sequence"].as_u64().unwrap())
+            .collect();
+        assert_eq!(applied, (1..=201).collect::<Vec<_>>());
     }
 
     #[test]

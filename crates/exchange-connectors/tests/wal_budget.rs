@@ -152,6 +152,7 @@ fn engine_classifies_market_data_risk_and_halts() {
             Event::EvidenceApplied {
                 frame: Box::new(frame("public_book", public.clone())),
                 applied_ns: 1,
+                public_transport: false,
             },
             Class::Routine,
         ),
@@ -160,6 +161,7 @@ fn engine_classifies_market_data_risk_and_halts() {
             Event::EvidenceApplied {
                 frame: Box::new(frame("private/orders", public)),
                 applied_ns: 1,
+                public_transport: false,
             },
             Class::Safety,
         ),

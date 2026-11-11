@@ -430,6 +430,7 @@ impl Session {
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
+            public_transport: false,
         })?;
         if !repeated {
             self.refresh_health(engine, apply_ns)?;
@@ -655,6 +656,7 @@ impl Session {
                 continuous: None,
             }),
             applied_ns: apply_ns,
+            public_transport: false,
         })?;
         if private {
             self.last_private_transport_ns = now_ns;
