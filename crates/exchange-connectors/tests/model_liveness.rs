@@ -29,7 +29,10 @@ fn fixture() -> (Binding, Config) {
 }
 
 fn engine_at(dir: &std::path::Path) -> (Engine, Session) {
-    let (binding, config) = fixture();
+    engine_with(dir, fixture())
+}
+
+fn engine_with(dir: &std::path::Path, (binding, config): (Binding, Config)) -> (Engine, Session) {
     let mut engine = Engine::create(&dir.join("wal"), config, 1 << 20).unwrap();
     let session = Session::new(binding, &engine, Default::default()).unwrap();
     engine
@@ -619,4 +622,103 @@ fn identical_input_sequence_replays_to_identical_state() {
     let (b, wal_b) = run();
     assert_eq!(a, b);
     assert_eq!(wal_a, wal_b);
+}
+
+// Integration of model liveness with safe-exit gating: a model outage is not a
+// halt, so the latched emergency plan is empty. The session must still
+// withdraw a resting quote through the cancel lane, and only cancel.
+#[test]
+fn model_outage_withdraws_a_resting_quote_through_the_session() {
+    use mm_core::{
+        engine::{CommandStatus, ManagedOrder},
+        joint::market::OrderKey,
+        orders::{Order, Pending},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // The example contract declares no cancel capability; this venue can cancel.
+    let (mut binding, mut config) = fixture();
+    binding.contract.capabilities.cancel = true;
+    config.contract.capabilities.cancel = true;
+    let (mut engine, mut session) = engine_with(dir.path(), (binding.clone(), config));
+    let signatures = vec![mode_signature(engine.state()).unwrap()];
+    let release = release(
+        program(&engine, 1, conditioned(), &signatures),
+        Some(recovery(3)),
+    );
+    start(&mut engine, &mut session, release.clone());
+    session.tick_model(&mut engine, 1_000_100).unwrap();
+    assert!(engine.state().last_continuous.is_some());
+    // A confirmed resting bid the synthetic model cannot have produced.
+    let mut state = engine.state().clone();
+    let mut order = Order::new(1, 1).unwrap();
+    order.pending = Pending::None;
+    state.orders.insert(
+        7,
+        ManagedOrder {
+            order,
+            generation: 1,
+            price: 990,
+            reduce_only: false,
+        },
+    );
+    drop(session);
+    drop(engine);
+    let mut engine = Engine::from_state(&dir.path().join("wal2"), state, 1 << 20).unwrap();
+    let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+    session.configure_model(&mut engine, release).unwrap();
+    assert!(engine.state().commands.is_empty());
+    // 130.0 is outside the released value axis: a recoverable outage.
+    session
+        .public_at(&mut engine, &mark("130.0"), 1_100_000, 1_100_001)
+        .unwrap();
+    assert_live(&engine);
+    assert!(engine.state().model_unavailable.is_some());
+    assert!(
+        engine.state().halted.is_empty(),
+        "{:?}",
+        engine.state().halted
+    );
+    let facts_version = engine
+        .state()
+        .health
+        .as_ref()
+        .map_or(0, |h| h.facts_version)
+        + 1;
+    engine
+        .apply(Event::Health(AccountHealth {
+            observed_ns: 1_100_002,
+            valid_until_ns: 100_000_000,
+            mark_price: 1005,
+            equity: 10_000_000,
+            free_margin: 10_000_000,
+            reconciled_position: 0,
+            facts_version,
+            public_valid_until_ns: 100_000_000,
+            private_valid_until_ns: 100_000_000,
+            strategy_valid_until_ns: 100_000_000,
+            transport_valid_until_ns: 100_000_000,
+            book_epoch: engine.state().book.epoch,
+            book_sequence: engine.state().book.sequence,
+        }))
+        .unwrap();
+    session.tick_model(&mut engine, 1_200_000).unwrap();
+    let prepared: Vec<_> = engine
+        .state()
+        .commands
+        .values()
+        .filter(|i| i.status == CommandStatus::Prepared)
+        .map(|i| i.command.action.clone())
+        .collect();
+    assert!(
+        matches!(
+            prepared.as_slice(),
+            [Action::Cancel {
+                key: OrderKey {
+                    id: 7,
+                    generation: 1
+                }
+            }]
+        ),
+        "{prepared:?}"
+    );
 }
