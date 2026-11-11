@@ -103,8 +103,13 @@ impl crate::ExecutionAdapter for Flood {
 pub(crate) struct Measured {
     pub records: u64,
     pub seconds: f64,
+    /// Every core byte written: retained and archived segments.
     pub core_bytes: u64,
     pub evidence_bytes: u64,
+    /// Core WAL left in place at the end (not archived, no checkpoints):
+    /// what the byte budget counts.
+    pub core_active_bytes: u64,
+    pub checkpoint_bytes: u64,
 }
 impl Measured {
     pub fn per_second(&self) -> f64 {
@@ -115,13 +120,20 @@ impl Measured {
     }
 }
 
-fn wal_bytes(dir: &Path, name: &str) -> u64 {
+fn in_place(dir: &Path, name: &str, checkpoints: bool) -> u64 {
     std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(name))
+        .filter(|e| {
+            let file = e.file_name().to_string_lossy().into_owned();
+            file.starts_with(name) && file.contains(".ckpt") == checkpoints
+        })
         .map(|e| e.metadata().unwrap().len())
         .sum::<u64>()
+}
+
+fn wal_bytes(dir: &Path, name: &str) -> u64 {
+    in_place(dir, name, false)
         + std::fs::read_dir(dir.join("archive"))
             .map(|d| {
                 d.filter_map(|e| e.ok())
@@ -168,6 +180,8 @@ pub(crate) fn run(records: u64, edit: impl FnOnce(&mut serde_json::Value)) -> Me
         seconds,
         core_bytes: wal_bytes(t.path(), "core.wal"),
         evidence_bytes: wal_bytes(t.path(), "raw.wal"),
+        core_active_bytes: in_place(t.path(), "core.wal", false),
+        checkpoint_bytes: in_place(t.path(), "core.wal", true),
     }
 }
 
@@ -188,6 +202,12 @@ fn print(label: &str, m: &Measured) {
         m.bytes_per_record(),
         per_minute_at_xbt
     );
+    eprintln!(
+        "{label}: core WAL in place at the end {:.1} MiB of {:.1} MiB written; checkpoints {:.1} KiB",
+        m.core_active_bytes as f64 / 1048576.0,
+        m.core_bytes as f64 / 1048576.0,
+        m.checkpoint_bytes as f64 / 1024.0
+    );
 }
 
 /// Benchmark: report only, numbers depend on the disk.
@@ -204,4 +224,14 @@ fn throughput_public_book_stream() {
         v["wal_group_commit"] = serde_json::json!({"enabled": false});
     });
     print("one fsync per record", &m);
+    // Checkpoints at a small scale, so retirement shows within the run:
+    // the core WAL in place stays near retained * interval + 3 segments.
+    let m = run(records.max(100_000), |v| {
+        v["core_wal_segment_bytes"] = (4u64 << 20).into();
+        v["core_wal_checkpoint"] = serde_json::json!({
+            "enabled": true, "every_records": 1_000_000_000u64,
+            "every_bytes": 8u64 << 20, "retained": 2});
+    });
+    print("checkpoint every 8 MiB, 4 MiB segments", &m);
+    assert!(m.core_active_bytes < 2 * (8 << 20) + 3 * (4 << 20) + (1 << 20));
 }

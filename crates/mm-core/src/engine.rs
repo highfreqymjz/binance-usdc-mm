@@ -2646,16 +2646,16 @@ pub struct Resumed {
 /// `unwire` restores each from the same state, so replay sees the event.
 fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_json::Value> {
     let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
+    let configured = match (state, event) {
+        (Some(state), Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) => {
+            frame.identity == state.config.contract.identity
+        }
+        _ => false,
+    };
     if format == Format::V2
         && let Some(frame) = frame_mut(&mut payload)
     {
-        if let Some(state) = state
-            && frame.get("identity")
-                == Some(
-                    &serde_json::to_value(&state.config.contract.identity)
-                        .map_err(|e| e.to_string())?,
-                )
-        {
+        if configured {
             frame.remove("identity");
         }
         for key in ["continuous", "delivered", "exchange_time_ns"] {
