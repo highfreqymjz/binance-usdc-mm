@@ -141,6 +141,12 @@ pub(crate) fn run(records: u64, edit: impl FnOnce(&mut serde_json::Value)) -> Me
     v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
     v["maximum_core_wal_bytes"] = (8u64 << 30).into();
     v["maximum_evidence_wal_bytes"] = (8u64 << 30).into();
+    // The flood pushes faster than any live feed. A full queue would count as
+    // a public overload and shed the connection, so the queue holds it all.
+    // Likewise a backlog older than the shedding bound: one fsync per record
+    // is slower than the flood for a long time.
+    v["queue_capacity"] = (records + 16).into();
+    v["public_overload"] = serde_json::json!({"maximum_backlog_ms": 3_600_000u64});
     edit(&mut v);
     let config: super::ConfigFile = serde_json::from_value(v).unwrap();
     let first_ns = Arc::new(AtomicU64::new(0));
@@ -165,10 +171,15 @@ pub(crate) fn run(records: u64, edit: impl FnOnce(&mut serde_json::Value)) -> Me
     }
 }
 
+/// Sustained PF_XBTUSD rate seen live (soak2: 1 190-1 880 records/s).
+const XBT_RECORDS_PER_SECOND: f64 = 1200.0;
+
 fn print(label: &str, m: &Measured) {
-    let per_minute_at_xbt = m.bytes_per_record() * 600.0 * 60.0 / 1e6;
+    let per_minute_at_xbt = m.bytes_per_record() * XBT_RECORDS_PER_SECOND * 60.0 / 1e6;
+    let core_per_minute =
+        m.core_bytes as f64 / m.records as f64 * XBT_RECORDS_PER_SECOND * 60.0 / 1e6;
     eprintln!(
-        "{label}: {} records in {:.2} s = {:.0} records/s; core {:.0} B/rec, evidence {:.0} B/rec, total {:.0} B/rec; at 600 rec/s {:.1} MB/min",
+        "{label}: {} records in {:.2} s = {:.0} records/s; core {:.0} B/rec, evidence {:.0} B/rec, total {:.0} B/rec; at {XBT_RECORDS_PER_SECOND} rec/s core {core_per_minute:.1} MB/min, total {:.1} MB/min",
         m.records,
         m.seconds,
         m.per_second(),
