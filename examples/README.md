@@ -50,7 +50,8 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 | `core_wal_checkpoint.retained` | 2 | 保留的检查点数。只有最旧的保留检查点已覆盖的封存段才会移入 `archive/`。 |
 | `core_wal_checkpoint.maximum_bytes` | 16 MiB | 单个检查点文件的上限，超过就不写（记 `core_checkpoint_failed`，WAL 继续增长直到预算，失败安全）。检查点文件计入 `maximum_core_wal_bytes`：保留的、被隔离的，再加一个写入中的临时文件。配置校验按 `(retained + 2) × maximum_bytes` 估算。 |
 | `evidence_wal_retained_segments` | 全部保留 | 除段 0 和当前段之外，原位保留的封存 evidence 段数。更旧的移入 `archive/`。 |
-| `archive_retention.maximum_bytes` / `maximum_segments` | 不限 | 每个 WAL 的归档上限，超过后删除最旧的段，每次删除都写入 runlog。 |
+| `archive_retention.maximum_bytes` / `maximum_segments` | 不限 | 每个 WAL 的归档上限，超过后删除最旧的段，每次删除都写入 runlog。同一段的所有文件（原段、压缩后的 `.seg000003.gz` 之类、`.conflict<n>` 副本）一起计数、一起删除。core 段删除前，内核核对至少 `retained` 个已对本链验证过、覆盖全部已归档记录的检查点仍在磁盘上且能通过校验；不满足就不删（runlog `archive_prune_withheld`）。 |
+| `archive_compression` | 关（`null`） | 可选：每个新归档的段交给本地命令离线压缩，例如 `{"command": ["/usr/bin/gzip", "-f"], "timeout_ms": 120000}`。argv 直接执行，不经 shell，程序必须是绝对路径，环境变量只保留 `PATH`，段路径追加为最后一个参数；单独线程逐个执行，超时 kill（上限 600000 ms）。结果写 runlog `archive_compressed` / `archive_compress_failed`；失败时段保持原样。停机时只等正在执行的那一个，排队的跳过。全量重放前压缩过的段要先解压回原名。 |
 | `maximum_core_wal_bytes` / `maximum_evidence_wal_bytes` | 1 GiB | 原位 WAL 的字节预算。core 到软水位时锁存 `wal_budget`，不再增加风险；到保留区时停止公开观测。 |
 
 ### 检查点与归档的自动清理

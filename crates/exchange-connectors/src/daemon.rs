@@ -112,6 +112,128 @@ pub struct ConfigFile {
     /// When the monotonic clock is taken to have missed time (`ClockJumpConfig`).
     #[serde(default)]
     pub clock_jump: ClockJumpConfig,
+    /// Optional local command run on each newly archived segment
+    /// (`ArchiveCompression`). None (default): off.
+    #[serde(default)]
+    pub archive_compression: Option<ArchiveCompression>,
+}
+/// Offline compression of archived WAL segments by a local command, run as
+/// argv (absolute program path first, no shell, only `PATH` in its
+/// environment) with the archived segment's path appended, one segment at
+/// a time on a worker thread, killed after `timeout_ms`. The command owns
+/// the result: it may write `<segment>.<ext>` and remove the original.
+/// Archive retention counts every `<segment>[.<suffix>]` file of a segment
+/// together. A failure is logged and leaves the segment as it was; the
+/// running service never reads archived segments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveCompression {
+    pub command: Vec<String>,
+    #[serde(default = "default_compression_timeout_ms")]
+    pub timeout_ms: u64,
+}
+fn default_compression_timeout_ms() -> u64 {
+    120_000
+}
+pub const MAXIMUM_COMPRESSION_TIMEOUT_MS: u64 = 600_000;
+impl ArchiveCompression {
+    fn validate(&self) -> Result<()> {
+        let Some(program) = self.command.first() else {
+            return Err("archive_compression.command needs a program".into());
+        };
+        if !Path::new(program).is_absolute() {
+            return Err("archive_compression program must be an absolute path".into());
+        }
+        if self
+            .command
+            .iter()
+            .any(|a| a.is_empty() || a.contains('\0'))
+        {
+            return Err("archive_compression arguments must be non-empty, without NUL".into());
+        }
+        if self.timeout_ms == 0 || self.timeout_ms > MAXIMUM_COMPRESSION_TIMEOUT_MS {
+            return Err(format!(
+                "archive_compression.timeout_ms must be within 1..={MAXIMUM_COMPRESSION_TIMEOUT_MS}"
+            ));
+        }
+        Ok(())
+    }
+}
+/// The worker running `ArchiveCompression` jobs.
+struct Compressor {
+    jobs: Option<mpsc::SyncSender<PathBuf>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    timeout: Duration,
+}
+impl Compressor {
+    fn start(config: Option<&ArchiveCompression>, runlog: &crate::runlog::RunLog) -> Self {
+        let Some(config) = config.cloned() else {
+            return Self {
+                jobs: None,
+                stop: Arc::new(AtomicBool::new(true)),
+                worker: None,
+                timeout: Duration::ZERO,
+            };
+        };
+        let (tx, rx) = mpsc::sync_channel::<PathBuf>(1024);
+        let stop = Arc::new(AtomicBool::new(false));
+        let timeout = Duration::from_millis(config.timeout_ms);
+        let (flag, runlog) = (stop.clone(), runlog.clone());
+        let worker = std::thread::spawn(move || {
+            use crate::runlog::{Category, Event as Log, Reason};
+            while let Ok(segment) = rx.recv() {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut argv = config.command.clone();
+                argv.push(segment.to_string_lossy().into_owned());
+                let started = Instant::now();
+                let event = match crate::alerts::run_command(&argv, b"", timeout) {
+                    Ok(()) => Log::new(Category::Wal, Reason::ArchiveCompressed)
+                        .detail(&file_name(&segment)),
+                    Err(reason) => Log::new(Category::Wal, Reason::ArchiveCompressFailed)
+                        .detail(&format!("{}: {reason}", file_name(&segment))),
+                };
+                runlog.emit(event.value("elapsed_ms", started.elapsed().as_millis() as u64));
+            }
+        });
+        Self {
+            jobs: Some(tx),
+            stop,
+            worker: Some(worker),
+            timeout,
+        }
+    }
+    fn submit(&self, runlog: &crate::runlog::RunLog, segments: &[PathBuf]) {
+        use crate::runlog::{Category, Event as Log, Reason};
+        let Some(jobs) = &self.jobs else {
+            return;
+        };
+        for segment in segments {
+            if jobs.try_send(segment.clone()).is_err() {
+                runlog.emit(
+                    Log::new(Category::Wal, Reason::ArchiveCompressFailed)
+                        .detail(&format!("{}: compression queue full", file_name(segment))),
+                );
+            }
+        }
+    }
+    /// Lets the job in progress finish (bounded by its timeout), skips the
+    /// rest: they stay uncompressed, as archived.
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        drop(self.jobs.take());
+        if let Some(worker) = self.worker.take() {
+            let deadline = Instant::now() + self.timeout + Duration::from_secs(1);
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
+    }
 }
 /// The service clock is monotonic and, on macOS and Linux, stops while the
 /// host sleeps: a backlog read after waking would look fresh. Each loop turn
@@ -576,6 +698,9 @@ impl ConfigFile {
         {
             return Err("invalid service identity/resources/paths".into());
         }
+        if let Some(compression) = &self.archive_compression {
+            compression.validate()?;
+        }
         if let Some(alerts) = &self.alerts {
             alerts.validate()?;
             if [&self.core_wal, &self.evidence_wal]
@@ -953,11 +1078,20 @@ pub(crate) fn run_with_clock(
         runlog.emit(event);
     }
     // Deletions beyond the archive bounds, each one logged.
-    let retire = |runlog: &crate::runlog::RunLog, wal: &Path| match mm_core::journal::prune_archive(
-        wal,
-        config.archive_retention,
-    ) {
-        Ok(pruned) => {
+    let compressor = Compressor::start(config.archive_compression.as_ref(), &runlog);
+    // Deletions beyond the archive bounds, each one logged. The core's go
+    // through the engine, which keeps its archive while fewer than the
+    // retained checkpoints covering it are valid on disk.
+    let retire = |runlog: &crate::runlog::RunLog, wal: &Path, core: Option<&Engine>| match core
+        .map_or_else(
+            || mm_core::journal::prune_archive(wal, config.archive_retention).map(Ok),
+            |engine| engine.prune_archive(config.archive_retention),
+        ) {
+        Ok(Err(withheld)) => runlog.emit(
+            Log::new(Category::Wal, Reason::ArchivePruneWithheld)
+                .detail(&format!("{}: {withheld}", file_name(wal))),
+        ),
+        Ok(Ok(pruned)) => {
             for segment in pruned {
                 runlog.emit(
                     Log::new(Category::Wal, Reason::ArchivePruned)
@@ -1680,8 +1814,9 @@ pub(crate) fn run_with_clock(
                 })?;
                 log_archive_notes(&runlog, &notes);
                 let archived = archived?;
+                compressor.submit(&runlog, &archived);
                 if !archived.is_empty() {
-                    retire(&runlog, &config.evidence_wal);
+                    retire(&runlog, &config.evidence_wal, None);
                 }
             }
             if engine.checkpoint_due() {
@@ -1703,8 +1838,9 @@ pub(crate) fn run_with_clock(
                         );
                         log_removed_temporaries(&runlog, &report.removed_temporaries);
                         log_archive_notes(&runlog, &report.archive_notes);
+                        compressor.submit(&runlog, &report.archived);
                         if !report.archived.is_empty() {
-                            retire(&runlog, &config.core_wal);
+                            retire(&runlog, &config.core_wal, Some(&engine));
                         }
                     }
                     // A missing checkpoint only leaves the WAL to grow toward
@@ -1819,6 +1955,7 @@ pub(crate) fn run_with_clock(
             halted: engine.state().halted.iter().cloned().collect(),
         })
     })();
+    compressor.finish();
     latency.flush(&runlog);
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);
     alert_watch.observe(&alerts, engine.state());
@@ -2260,6 +2397,7 @@ mod stream_config_tests {
                 "evidence_wal_segment_bytes",
                 "evidence_wal_retained_segments",
                 "archive_retention",
+                "archive_compression",
                 "runlog",
                 "alerts",
             ] {
@@ -2976,6 +3114,66 @@ mod public_restart_tests {
             1
         );
         assert!(alerts.iter().all(|a| a["kind"] != "overload"));
+    }
+
+    /// The optional compression hook runs its local command on every newly
+    /// archived segment, logs the outcome, and retention counts the
+    /// compressed files; a failing command leaves the segment as archived.
+    #[test]
+    fn archived_segments_go_through_the_compression_hook() {
+        let gzip = "/usr/bin/gzip";
+        if !std::path::Path::new(gzip).exists() {
+            eprintln!("skipped: {gzip} not present");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["evidence_wal_segment_bytes"] = (16u64 << 10).into();
+            v["evidence_wal_retained_segments"] = 1.into();
+            v["archive_compression"] =
+                serde_json::json!({"command": [gzip, "-f"], "timeout_ms": 10_000});
+        });
+        let report = run_on(&config, false, flood);
+        assert_eq!((report.records, report.failures), (451, 0));
+        let archive = t.path().join("archive");
+        let log = runlog(t.path());
+        let compressed = log
+            .iter()
+            .filter(|r| r["reason"] == "archive_compressed")
+            .count();
+        assert!(compressed >= 3, "{compressed}");
+        assert!(log.iter().all(|r| r["reason"] != "archive_compress_failed"));
+        // Jobs still queued at the stop are skipped and stay uncompressed.
+        let gz = names(&archive, "")
+            .iter()
+            .filter(|n| n.ends_with(".gz"))
+            .count();
+        assert_eq!(gz, compressed);
+        // A segment needed for a full replay is reported as compressed.
+        let gap = mm_core::journal::gap(&t.path().join("core.wal"))
+            .unwrap()
+            .unwrap();
+        assert!(!gap.transformed.is_empty(), "{gap:?}");
+        assert!(gap.missing().is_empty());
+        // A failing command: logged, the segment stays as archived.
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["archive_compression"] = serde_json::json!({"command": ["/usr/bin/false"]});
+        });
+        run_on(&config, false, flood);
+        let log = runlog(t.path());
+        assert!(log.iter().any(|r| r["reason"] == "archive_compress_failed"));
+        assert!(!names(&t.path().join("archive"), "core.wal.seg").is_empty());
+        assert!(
+            names(&t.path().join("archive"), "core.wal.seg")
+                .iter()
+                .all(|n| !n.ends_with(".gz"))
+        );
+        // A relative program is refused at startup.
+        let mut v = serde_json::to_value(&config).unwrap();
+        v["archive_compression"] = serde_json::json!({"command": ["gzip"]});
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        assert!(config.validate().unwrap_err().contains("absolute"));
     }
 
     /// Archive retention deletes the oldest archived segments, logs each,

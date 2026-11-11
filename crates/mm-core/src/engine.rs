@@ -3441,6 +3441,39 @@ impl Engine {
             removed_temporaries,
         })
     }
+    /// Delete the oldest archived core segments beyond `limit`, but only
+    /// while at least the retained number of checkpoints this engine has
+    /// verified against its chain, each covering every archived record,
+    /// are on disk and still load. Deleting archived segments ends the
+    /// full-replay path, so recovery then rests on those checkpoints alone.
+    /// Ok(Err(reason)): nothing deleted, and why.
+    pub fn prune_archive(
+        &self,
+        limit: crate::journal::ArchiveLimit,
+    ) -> Result<std::result::Result<Vec<crate::journal::Pruned>, String>> {
+        let Some(policy) = self.checkpoints else {
+            return Ok(Err(
+                "no checkpoint policy: archived segments are kept".into()
+            ));
+        };
+        let covered = self.journal.first_retained_sequence().saturating_sub(1);
+        let valid = self
+            .verified
+            .iter()
+            .filter(|(sequence, path)| {
+                *sequence >= covered
+                    && crate::checkpoint::load(path).is_ok_and(|c| c.header.sequence == *sequence)
+            })
+            .count();
+        if valid < policy.retained {
+            return Ok(Err(format!(
+                "{valid} of {} retained checkpoints covering record {covered} are on disk and \
+                 valid: archived segments are kept",
+                policy.retained
+            )));
+        }
+        crate::journal::prune_archive(&self.path, limit).map(Ok)
+    }
     /// Count this journal's checkpoint files against its byte budget.
     fn update_companion_bytes(&mut self) -> Result<()> {
         let bytes = crate::checkpoint::companion_bytes(&self.path)?;

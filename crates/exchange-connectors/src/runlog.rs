@@ -222,6 +222,10 @@ pub enum Reason {
     ResumeAfterUncleanStop,
     // Added with clock jump detection.
     ClockJump,
+    // Added with the archive retention guard and compression hook.
+    ArchivePruneWithheld,
+    ArchiveCompressed,
+    ArchiveCompressFailed,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -429,6 +433,9 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ResumeAfterCleanStop, "resume_after_clean_stop"),
     (Reason::ResumeAfterUncleanStop, "resume_after_unclean_stop"),
     (Reason::ClockJump, "clock_jump"),
+    (Reason::ArchivePruneWithheld, "archive_prune_withheld"),
+    (Reason::ArchiveCompressed, "archive_compressed"),
+    (Reason::ArchiveCompressFailed, "archive_compress_failed"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

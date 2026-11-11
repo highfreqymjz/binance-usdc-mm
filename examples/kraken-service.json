@@ -205,6 +205,7 @@
   },
   "evidence_wal_segment_bytes": 67108864,
   "evidence_wal_retained_segments": 1,
+  "archive_compression": null,
   "archive_retention": {
     "maximum_bytes": 34359738368
   },

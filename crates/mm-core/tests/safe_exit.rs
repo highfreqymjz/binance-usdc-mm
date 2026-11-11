@@ -2007,3 +2007,52 @@ fn a_clock_discontinuity_drops_health_and_the_confirmed_deadman() {
         mm_core::engine::Work::Submit { .. } | mm_core::engine::Work::DecideContinuous { .. }
     ));
 }
+
+/// Archive retention deletes archived core segments only while the
+/// retained number of checkpoints, verified against this chain and each
+/// covering every archived record, are on disk and valid: once the
+/// segments are gone, recovery rests on them alone.
+#[test]
+fn archived_segments_are_pruned_only_while_the_retained_checkpoints_are_valid() {
+    let limit = mm_core::journal::ArchiveLimit {
+        maximum_bytes: None,
+        maximum_segments: Some(0),
+    };
+    let archive = |f: &Fixture| {
+        std::fs::read_dir(f.directory.join("archive"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    let mut f = exercised("ckpt-prune-guard");
+    // No policy: nothing is pruned.
+    assert!(f.engine.prune_archive(limit).unwrap().is_err());
+    checkpointing(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let last = f.engine.checkpoint().unwrap();
+    assert!(!last.archived.is_empty());
+    let archived = archive(&f);
+    // One of the two retained checkpoints damaged: archive kept.
+    let kept = mm_core::checkpoint::list(&f.directory.join("state.wal")).unwrap();
+    assert_eq!(kept.len(), 2);
+    let original = std::fs::read(&kept[1].1).unwrap();
+    std::fs::write(&kept[1].1, b"BMMCKP01 damaged").unwrap();
+    let withheld = f.engine.prune_archive(limit).unwrap().unwrap_err();
+    assert!(withheld.contains("1 of 2"), "{withheld}");
+    assert_eq!(archive(&f), archived);
+    // Missing altogether: still kept.
+    std::fs::remove_file(&kept[1].1).unwrap();
+    assert!(f.engine.prune_archive(limit).unwrap().is_err());
+    assert_eq!(archive(&f), archived);
+    // Both valid again: pruned, and the chain still resumes from them.
+    std::fs::write(&kept[1].1, original).unwrap();
+    let pruned = f.engine.prune_archive(limit).unwrap().unwrap();
+    assert_eq!(pruned.len(), archived);
+    assert_eq!(archive(&f), 0);
+    f.engine.commit_pending().unwrap();
+    let copy = crash_copy(&f, "pruned");
+    let r = resumed(&copy.0);
+    assert_eq!(r.origin.checkpoint, Some(last.sequence));
+}

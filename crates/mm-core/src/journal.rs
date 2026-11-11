@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -393,36 +394,44 @@ pub fn prune_archive(path: &Path, limit: ArchiveLimit) -> Result<Vec<Pruned>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(err(error)),
     };
-    let mut found = Vec::new();
+    // Every file of one segment counts together: the segment itself, its
+    // compressed form (`.seg000003.zst`, from the compression hook) and a
+    // copy kept beside another chain's (`.seg000003.conflict1`).
+    let mut found: BTreeMap<u64, Vec<(PathBuf, u64)>> = BTreeMap::new();
     for entry in entries {
         let entry = entry.map_err(err)?;
         let file = entry.file_name().to_string_lossy().into_owned();
-        if let Some(digits) = file.strip_prefix(&prefix)
-            && digits.len() >= 6
+        let Some(rest) = file.strip_prefix(&prefix) else {
+            continue;
+        };
+        let digits = rest.split_once('.').map_or(rest, |(d, _)| d);
+        if digits.len() >= 6
             && digits.bytes().all(|b| b.is_ascii_digit())
+            && !rest.ends_with(".tmp")
+            && entry.file_type().map_err(err)?.is_file()
         {
             let bytes = entry.metadata().map_err(err)?.len();
-            found.push(Pruned {
-                index: digits.parse().map_err(err)?,
-                path: entry.path(),
-                bytes,
-            });
+            found
+                .entry(digits.parse().map_err(err)?)
+                .or_default()
+                .push((entry.path(), bytes));
         }
     }
-    found.sort_unstable_by_key(|p| p.index);
-    let mut total: u64 = found.iter().map(|p| p.bytes).sum();
+    let mut total: u64 = found.values().flatten().map(|f| f.1).sum();
     let mut count = found.len();
     let mut pruned = Vec::new();
-    for segment in found {
+    for (index, files) in found {
         let over = limit.maximum_bytes.is_some_and(|m| total > m)
             || limit.maximum_segments.is_some_and(|m| count > m);
         if !over {
             break;
         }
-        std::fs::remove_file(&segment.path).map_err(err)?;
-        total -= segment.bytes;
+        for (path, bytes) in files {
+            std::fs::remove_file(&path).map_err(err)?;
+            total -= bytes;
+            pruned.push(Pruned { index, path, bytes });
+        }
         count -= 1;
-        pruned.push(segment);
     }
     if !pruned.is_empty() {
         sync_directory(&archive)?;
@@ -1032,6 +1041,14 @@ impl Journal {
         }
         self.segment_bytes = limit;
         Ok(())
+    }
+    /// First sequence of the first continuation segment still in place:
+    /// every archived record comes before it.
+    pub fn first_retained_sequence(&self) -> u64 {
+        self.sealed
+            .iter()
+            .find(|s| s.index > 0)
+            .map_or(self.active_first, |s| s.first)
     }
     /// Sealed segments retained in the chain, segment 0 included.
     pub fn sealed_segments(&self) -> usize {
@@ -1833,6 +1850,46 @@ mod segment_tests {
         let (mut journal, _) =
             Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
         journal.append(&"after resume").unwrap();
+    }
+
+    /// A segment's compressed form and conflict copies count, and go,
+    /// together with it.
+    #[test]
+    fn archive_pruning_counts_every_file_of_a_segment_together() {
+        let t = tempdir();
+        let path = t.path().join("j.wal");
+        let archive = t.path().join("archive");
+        std::fs::create_dir(&archive).unwrap();
+        for (name, bytes) in [
+            ("j.wal.seg000001.zst", 10),
+            ("j.wal.seg000002", 100),
+            ("j.wal.seg000002.conflict1", 100),
+            ("j.wal.seg000003.gz", 10),
+            ("j.wal.seg000003.gz.tmp", 10),
+            ("j.wal.segment", 10),
+        ] {
+            std::fs::write(archive.join(name), vec![0u8; bytes]).unwrap();
+        }
+        let pruned = prune_archive(
+            &path,
+            ArchiveLimit {
+                maximum_bytes: None,
+                maximum_segments: Some(1),
+            },
+        )
+        .unwrap();
+        let gone: Vec<_> = pruned.iter().map(|p| (p.index, p.bytes)).collect();
+        assert_eq!(gone, vec![(1, 10), (2, 100), (2, 100)]);
+        let mut left = files(&archive);
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                "j.wal.seg000003.gz",
+                "j.wal.seg000003.gz.tmp",
+                "j.wal.segment"
+            ]
+        );
     }
 
     /// Bytes kept beside the journal on its behalf count with its segments.
