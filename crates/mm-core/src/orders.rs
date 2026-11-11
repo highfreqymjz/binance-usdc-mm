@@ -54,6 +54,15 @@ impl Order {
         self.filled = n;
         Ok(qty * self.side)
     }
+    /// Nothing can execute beyond the largest reachable total, so executions
+    /// that reach it close the order themselves; no receipt follows a resting
+    /// order that is simply filled. A pending command still needs its own
+    /// evidence and keeps `pending` until then.
+    pub fn close_if_filled(&mut self) {
+        if self.filled == self.possible_total() {
+            self.terminal = true;
+        }
+    }
     fn possible_total(&self) -> i64 {
         match self.pending {
             Pending::Amend { new_total } | Pending::UnknownAmend { new_total } => {

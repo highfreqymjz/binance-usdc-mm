@@ -67,6 +67,11 @@ pub struct Report {
 impl ConfigFile {
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
+        // A service that can hold orders must be able to leave; refuse to
+        // start rather than discover the missing capability in an emergency.
+        if self.execution.is_some() {
+            self.core.contract.validate_safe_exit()?;
+        }
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
             || self.queue_capacity == 0
@@ -599,5 +604,35 @@ mod shutdown_tests {
             .issues
             .push("missing_order".into());
         assert!(!super::shutdown_is_clean(&state, 10, true, true));
+    }
+}
+
+#[cfg(test)]
+mod safe_exit_tests {
+    // g3-28: an execution service without a usable reduce-only exit is
+    // refused at startup, not discovered in an emergency.
+    #[test]
+    fn execution_requires_a_verified_reduce_capability() {
+        let mut config: super::ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        config.validate().unwrap();
+        config.execution = Some(
+            serde_json::from_value(serde_json::json!({
+                "bootstrap": {"exclusive_scopes": ["account"], "transport_drain_ms": 1},
+                "recovery": {
+                    "inception_ms": 0, "retained_since_ms": 0, "maximum_pages": 1,
+                    "refresh_ms": 1, "health_ttl_ms": 2, "maximum_cycle_ms": 1
+                },
+                "authority": "authority", "owner": "test", "clock_epoch": "test",
+                "lease_ms": 1000, "maximum_admission_ms": 10, "server_uncertainty_ms": 1
+            }))
+            .unwrap(),
+        );
+        assert!(config.validate().is_err());
+        for contract in [&mut config.core.contract, &mut config.binding.contract] {
+            contract.capabilities.cancel = true;
+            contract.capabilities.reduce_only_limit = true;
+        }
+        config.validate().unwrap();
     }
 }

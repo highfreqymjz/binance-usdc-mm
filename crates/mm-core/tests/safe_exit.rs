@@ -1,0 +1,632 @@
+//! Safe-exit channel regressions driven through the production engine path:
+//! every order below is created by the QVI controller decision, admitted with
+//! `take_command`, and resolved by receipt/fill events.
+use mm_core::{
+    engine::{AccountHealth, CommandStatus, Config, Engine, Event, Receipt},
+    joint::{
+        belief_qvi::{Affine, InterventionSpec, Reset, RiskBudget},
+        compile::Program,
+        control::{Action, Command, Delivered, Plan},
+        controller::fingerprint,
+        market::OrderKey,
+        qvi::State,
+        qvi_runtime::{Feature, mode_signature},
+    },
+    ledger::Trade,
+    request_budget::{CounterSnapshot, TimeRange},
+};
+use std::collections::BTreeMap;
+
+const MS: u64 = 1_000_000;
+const TIME: TimeRange = TimeRange {
+    lower_ms: 0,
+    upper_ms: 0,
+};
+
+fn config(limit: bool, market: bool) -> Config {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let mut config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    let caps = &mut config.contract.capabilities;
+    caps.post_only = true;
+    caps.cancel = true;
+    caps.reduce_only_limit = limit;
+    caps.reduce_only_market = market;
+    if market {
+        config.contract.market_limits = Some(config.contract.limits.clone());
+    }
+    config
+}
+
+/// Adds one path-risk axis to every affine map of the checked-in example.
+fn widen(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                match k.as_str() {
+                    "coefficients" => x.as_array_mut().unwrap().push(serde_json::json!(0.0)),
+                    "scale" => x.as_array_mut().unwrap().push(serde_json::json!(1.0)),
+                    "shift" => x.as_array_mut().unwrap().push(serde_json::json!(0.0)),
+                    _ => widen(x),
+                }
+            }
+            for k in ["drift", "variance"] {
+                if let Some(a) = m.get_mut(k).and_then(|a| a.as_array_mut()) {
+                    a.push(
+                        serde_json::json!({"intercept":0,"coefficients":[0.0,0.0],"nonlinear":[]}),
+                    );
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(widen),
+        _ => {}
+    }
+}
+
+fn zero() -> Affine {
+    Affine {
+        intercept: 0.,
+        coefficients: vec![0., 0.],
+        nonlinear: vec![],
+    }
+}
+
+fn health(engine: &Engine, now: u64) -> AccountHealth {
+    let until = now + 900 * MS;
+    AccountHealth {
+        observed_ns: now,
+        valid_until_ns: until,
+        mark_price: 500,
+        equity: 10_000_000,
+        free_margin: 10_000_000,
+        reconciled_position: engine.state().ledger.position,
+        facts_version: engine.state().sequence + 1,
+        public_valid_until_ns: until,
+        private_valid_until_ns: until,
+        strategy_valid_until_ns: until,
+        transport_valid_until_ns: until,
+        book_epoch: engine.state().book.epoch,
+        book_sequence: engine.state().book.sequence,
+    }
+}
+
+fn snapshot(engine: &Engine, now: u64, orders: Vec<mm_core::recovery::OrderFact>) -> Event {
+    Event::Reconciliation(Box::new(mm_core::recovery::Snapshot {
+        identity: engine.state().config.contract.identity.clone(),
+        started_ns: now,
+        completed_ns: now,
+        private_watermarks: BTreeMap::from([("private/test".into(), 1)]),
+        complete_orders: true,
+        complete_fills: true,
+        complete_cash: true,
+        position: engine.state().ledger.position,
+        equivalent_cash: engine.state().ledger.cash_product_atoms,
+        money_decimals: engine.state().config.contract.money_decimals,
+        orders,
+        evidence_hash: "f".repeat(64),
+    }))
+}
+
+struct Fixture {
+    engine: Engine,
+    directory: std::path::PathBuf,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// Reconciled, healthy, deadman-armed engine whose controller has just
+/// prepared a one-lot post-only bid (command 1, order 1) at tick 99.
+fn posted(name: &str, config: Config) -> Fixture {
+    let directory = std::env::temp_dir().join(format!(
+        "safe-exit-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let mut engine = Engine::create(&directory.join("state.wal"), config, 1_000_000).unwrap();
+    engine
+        .apply(Event::BookSnapshot(mm_core::facts::Snapshot {
+            epoch: 1,
+            sequence: 1,
+            receive_ns: 0,
+            bids: vec![mm_core::facts::Level {
+                price: 495,
+                quantity: 1,
+            }],
+            asks: vec![mm_core::facts::Level {
+                price: 505,
+                quantity: 1,
+            }],
+            coverage: mm_core::facts::Coverage {
+                bid_floor: 495,
+                ask_ceiling: 505,
+            },
+        }))
+        .unwrap();
+    engine
+        .apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+            run_id: "test".into(),
+            identity: engine.state().config.contract.identity.clone(),
+            source: "private/test".into(),
+            sequence: 1,
+            receive_ns: 0,
+            wall_time_ns: 0,
+            exchange_time_ns: None,
+            evidence_hash: "e".repeat(64),
+            facts: vec![],
+            delivered: None,
+            continuous: None,
+        })))
+        .unwrap();
+    engine
+        .apply(Event::RequestCounters {
+            time: TIME,
+            counters: vec![CounterSnapshot {
+                dimension: "account".into(),
+                window_start_ms: 0,
+                used: 0,
+            }],
+        })
+        .unwrap();
+    engine.apply(snapshot(&engine, 0, vec![])).unwrap();
+    engine.apply(Event::Health(health(&engine, 0))).unwrap();
+    engine.apply(Event::DeadmanRequested { now_ns: 0 }).unwrap();
+    engine
+        .apply(Event::DeadmanConfirmed {
+            now_ns: 0,
+            generation: 1,
+            countdown_ms: 10_000,
+        })
+        .unwrap();
+
+    let mut json: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/observed-local-model.json")).unwrap();
+    widen(&mut json);
+    json["dimension"] = serde_json::json!(2);
+    json["domain"]["axes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!([0.0, 1.0]));
+    json["domain"]["maximum_nodes"] = serde_json::json!(100);
+    let mut program: Program = serde_json::from_value(json).unwrap();
+    program.identity = engine.state().config.contract.identity.clone();
+    program.contract = Some(engine.state().config.contract.clone());
+    program.binding.mode_signatures = vec![mode_signature(engine.state()).unwrap()];
+    program.binding.features = vec![Feature::RiskBudget { index: 0 }];
+    let mut submitted = program.modes[0].clone();
+    submitted.resource_rank = 0;
+    program.modes.push(submitted);
+    program.domain.modes = 2;
+    program.binding.mode_signatures.push("c".repeat(64));
+    program.risk_budgets = vec![RiskBudget {
+        axis: 1,
+        terminal_loss: vec![vec![zero(), zero()], vec![zero(), zero()]],
+        minimum: 0.,
+        maximum: 1.,
+    }];
+    program.modes[0].interventions.push(InterventionSpec {
+        id: "post".into(),
+        plan: Plan {
+            commands: vec![Command {
+                id: 1,
+                after_ack: vec![],
+                action: Action::Post {
+                    key: OrderKey {
+                        id: 1,
+                        generation: 1,
+                    },
+                    side: 1,
+                    price: 99,
+                    lots: 1,
+                },
+            }],
+        },
+        reset: Reset {
+            mode: 1,
+            scale: vec![1., 1.],
+            shift: vec![0., 0.],
+            couplings: vec![],
+        },
+        // Synthetic reward so the controller selects the post; not a calibrated model.
+        wealth: Affine {
+            intercept: 100.,
+            coefficients: vec![0., 0.],
+            nonlinear: vec![],
+        },
+    });
+    let mut artifact = program.compile().unwrap().artifact;
+    let e = &mut artifact.value.error;
+    e.interpolation = Some(0.);
+    e.time_discretization = Some(0.);
+    e.state_truncation = Some(0.);
+    e.action_restriction = Some(0.);
+    e.belief_compression = Some(0.);
+    e.statistical = Some(0.);
+    e.structural = Some(0.);
+    let model_hash = fingerprint(&artifact.model).unwrap();
+    engine.install_continuous(artifact, vec![1.]).unwrap();
+    let delivered = Delivered {
+        time: 0.,
+        bids: BTreeMap::new(),
+        asks: BTreeMap::new(),
+        reference: 100.,
+        inventory: 0,
+        cash: 1000.,
+        remaining: BTreeMap::new(),
+        acknowledged: Default::default(),
+        cumulative_fills: BTreeMap::new(),
+        order_generations: BTreeMap::new(),
+        terminal_orders: Default::default(),
+        market_source_time: 0.,
+    };
+    engine
+        .apply(Event::ObservedPrior {
+            initial: Box::new(State {
+                mode: 0,
+                coordinates: vec![0.5, 1.],
+            }),
+            received: Box::new(delivered.clone()),
+            model_hash,
+            evidence_hash: "b".repeat(64),
+            now_ns: 0,
+        })
+        .unwrap();
+    let proposal = engine.decide_continuous(delivered, 0).unwrap();
+    assert_eq!(proposal.plan.commands.len(), 1);
+    assert_eq!(engine.state().commands[&1].status, CommandStatus::Prepared);
+    Fixture { engine, directory }
+}
+
+fn receipt(command_id: u64, total: i64, filled: i64, terminal: bool) -> Event {
+    Event::Receipt(Receipt {
+        command_id,
+        accepted: true,
+        total,
+        filled,
+        terminal,
+        evidence: format!("order-{command_id}"),
+    })
+}
+
+fn fill(order_id: u64, id: u64, side: i64, quantity: i64, fee: Option<i128>) -> Event {
+    Event::Fill {
+        order_id,
+        trade: Trade {
+            symbol: "BTCUSDC".into(),
+            id,
+            side,
+            quantity,
+            price: 495,
+            fee,
+        },
+    }
+}
+
+/// Long one lot through the controller's bid: admitted, acknowledged as
+/// resting, then fully executed by one private fill.
+fn long_one(name: &str, config: Config, fee: Option<i128>) -> Fixture {
+    let mut f = posted(name, config);
+    f.engine.take_command(1, MS, TIME).unwrap();
+    f.engine.apply(receipt(1, 1, 0, false)).unwrap();
+    f.engine.apply(fill(1, 7, 1, 1, fee)).unwrap();
+    assert_eq!(f.engine.state().ledger.position, 1);
+    f
+}
+
+#[test]
+fn controller_bid_reaches_a_filled_long_position() {
+    let f = long_one("smoke", config(true, false), Some(0));
+    assert_eq!(f.engine.state().orders[&1].order.filled, 1);
+}
+
+fn filled_fact(engine: &Engine) -> mm_core::recovery::OrderFact {
+    let order = &engine.state().orders[&1];
+    mm_core::recovery::OrderFact {
+        id: 1,
+        generation: order.generation,
+        side: 1,
+        total: 1,
+        filled: 1,
+        terminal: true,
+    }
+}
+
+/// Venue snapshot after the bid was completely filled (Binance FILLED).
+fn reconcile_filled(f: &mut Fixture, now: u64) {
+    let event = snapshot(&f.engine, now, vec![filled_fact(&f.engine)]);
+    f.engine.apply(event).unwrap();
+}
+
+fn next_id(engine: &Engine) -> u64 {
+    engine
+        .state()
+        .commands
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        + 1
+}
+
+/// The scheduler's emergency step and, as JSON, the exit it reports.
+fn emergency(engine: &Engine, now: u64) -> (Plan, serde_json::Value) {
+    let work = engine.next_work(now, next_id(engine)).unwrap();
+    let json = serde_json::to_value(&work).unwrap();
+    match work {
+        mm_core::engine::Work::Emergency { plan, .. } => (plan, json["Emergency"]["exit"].clone()),
+        other => panic!("expected an emergency step, got {other:?}"),
+    }
+}
+
+/// Journals the emergency plan and admits its first command for sending.
+fn send_first(f: &mut Fixture, plan: Plan, now: u64) -> u64 {
+    let id = plan.commands[0].id;
+    f.engine
+        .apply(Event::Prepare {
+            plan,
+            now_ns: now,
+            expires_ns: now + 1_000 * MS,
+        })
+        .unwrap();
+    f.engine.take_command(id, now + 1, TIME).unwrap();
+    assert_eq!(
+        f.engine.state().commands[&id].status,
+        CommandStatus::Attempted
+    );
+    id
+}
+
+fn assert_reduce(plan: &Plan, limit: Option<i64>) {
+    assert_eq!(plan.commands.len(), 1, "{plan:?}");
+    assert!(
+        matches!(plan.commands[0].action, Action::Reduce { side: -1, lots: 1, limit: l } if l == limit),
+        "{plan:?}"
+    );
+}
+
+// g3-27: the controller's bid rests, then one private fill completes it. The
+// order must close in that event, and the venue's FILLED record must agree.
+#[test]
+fn completely_filled_resting_order_is_terminal_and_reconciles() {
+    let mut f = long_one("filled", config(false, true), Some(0));
+    assert!(f.engine.state().orders[&1].order.terminal);
+    reconcile_filled(&mut f, 2 * MS);
+    let report = f.engine.state().recovery.as_ref().unwrap();
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    assert!(f.engine.state().halted.is_empty());
+}
+
+// g2-05: an unresolved fee blocks new risk, not the reduce-only exit.
+#[test]
+fn missing_fee_does_not_block_loss_limit_reduce() {
+    let mut f = long_one("fee", config(false, true), None);
+    assert_eq!(f.engine.state().ledger.missing_fees(), 1);
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    assert!(
+        f.engine
+            .state()
+            .recovery
+            .as_ref()
+            .unwrap()
+            .issues
+            .contains(&"unresolved_fees".into())
+    );
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    assert_reduce(&plan, None);
+    send_first(&mut f, plan, 3 * MS);
+}
+
+// g3-04: account facts showing an exhausted margin/loss budget are accepted
+// as evidence, latch a reduce-tier halt, and the reduce can still be sent
+// without any remaining budget.
+#[test]
+fn exhausted_budget_health_is_accepted_and_reduce_still_sends() {
+    let mut f = long_one("budget", config(false, true), Some(0));
+    reconcile_filled(&mut f, 2 * MS);
+    let mut h = health(&f.engine, 2 * MS);
+    h.equity = 0;
+    f.engine.apply(Event::Health(h)).unwrap();
+    assert!(f.engine.state().halted.contains("risk_budget_exceeded"));
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    assert_reduce(&plan, None);
+    send_first(&mut f, plan, 3 * MS);
+}
+
+// g3-04: any trip clears safety.health; the emergency cancel of a resting
+// order must still pass admission instead of stopping the driver.
+#[test]
+fn emergency_cancel_needs_no_safety_health() {
+    let mut f = posted("cancel", config(false, false));
+    f.engine.take_command(1, MS, TIME).unwrap();
+    f.engine.apply(receipt(1, 1, 0, false)).unwrap();
+    f.engine
+        .apply(Event::Trip {
+            reason: "private_connection_lost".into(),
+        })
+        .unwrap();
+    assert!(f.engine.state().safety.health.is_none());
+    let (plan, _) = emergency(&f.engine, 2 * MS);
+    assert!(matches!(
+        plan.commands.as_slice(),
+        [Command {
+            action: Action::Cancel {
+                key: OrderKey { id: 1, .. }
+            },
+            ..
+        }]
+    ));
+    send_first(&mut f, plan, 2 * MS);
+}
+
+// g6-23: a model fault (as after a restart or an unsupported observation)
+// stops new risk and cancels; it never sends a market order on inventory.
+#[test]
+fn model_fault_cancels_only_and_reports_residual() {
+    let mut f = long_one("model", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "model_observation_unsupported".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, exit) = emergency(&f.engine, 3 * MS);
+    assert!(plan.commands.is_empty(), "{plan:?}");
+    assert_eq!(exit["tier"], "CancelOnly");
+    assert_eq!(exit["residual_position"], 1);
+    assert_eq!(exit["residual_reason"], "cancel_only_tier");
+}
+
+// g3-28: with only the reduce-only limit capability the exit is a limit at
+// the observed touch (bid 495 atoms = tick 99), not an unsupported market.
+#[test]
+fn limit_only_contract_exits_with_touch_limit() {
+    let mut f = long_one("limit", config(true, false), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    assert_reduce(&plan, Some(99));
+    send_first(&mut f, plan, 3 * MS);
+}
+
+// g3-28: without any reduce capability the emergency keeps the cancelled
+// state and reports the residual; scheduling it is not an error.
+#[test]
+fn missing_reduce_capability_reports_residual_without_error() {
+    let mut f = long_one("nocap", config(false, false), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, exit) = emergency(&f.engine, 3 * MS);
+    assert!(plan.commands.is_empty(), "{plan:?}");
+    assert_eq!(exit["tier"], "Reduce");
+    assert_eq!(exit["residual_position"], 1);
+    assert_eq!(exit["residual_reason"], "no_reduce_capability");
+}
+
+#[test]
+fn startup_requires_cancel_and_one_reduce_form() {
+    assert!(config(false, false).contract.validate_safe_exit().is_err());
+    assert!(config(true, false).contract.validate_safe_exit().is_ok());
+    assert!(config(false, true).contract.validate_safe_exit().is_ok());
+    let mut market_without_rules = config(false, true);
+    market_without_rules.contract.market_limits = None;
+    assert!(market_without_rules.contract.validate_safe_exit().is_err());
+}
+
+// Operator flattening is explicit; shutdown and unknown reasons only cancel.
+#[test]
+fn only_declared_risk_triggers_reduce() {
+    for (event, tier) in [
+        (
+            Event::Trip {
+                reason: "shutdown_requested".into(),
+            },
+            "CancelOnly",
+        ),
+        (
+            Event::Trip {
+                reason: "operator".into(),
+            },
+            "CancelOnly",
+        ),
+        (
+            Event::TripReduce {
+                reason: "operator".into(),
+            },
+            "Reduce",
+        ),
+        (
+            Event::Trip {
+                reason: "watchdog_takeover".into(),
+            },
+            "Reduce",
+        ),
+    ] {
+        let mut f = long_one("tier", config(false, true), Some(0));
+        f.engine.apply(event).unwrap();
+        reconcile_filled(&mut f, 2 * MS);
+        let (plan, exit) = emergency(&f.engine, 3 * MS);
+        assert_eq!(exit["tier"], tier);
+        assert_eq!(plan.commands.is_empty(), tier == "CancelOnly");
+    }
+}
+
+// The kernel journals the emergency with its tier and reasons, and refuses a
+// plan or exit it did not derive itself.
+#[test]
+fn safe_exit_event_must_match_kernel_derivation() {
+    let mut f = long_one("event", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (exit, plan) = f
+        .engine
+        .state()
+        .exit_plan(3 * MS, next_id(&f.engine))
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.reasons, vec!["mark_loss_limit".to_string()]);
+    let mut forged = exit.clone();
+    forged.tier = mm_core::engine::ExitTier::CancelOnly;
+    let apply = |f: &mut Fixture, exit| {
+        f.engine.apply(Event::SafeExit {
+            exit,
+            plan: plan.clone(),
+            now_ns: 3 * MS,
+            expires_ns: 1_000 * MS,
+        })
+    };
+    assert!(apply(&mut f, forged).is_err());
+    apply(&mut f, exit).unwrap();
+}
+
+// A trip after the reduce was prepared makes the position unconfirmed; the
+// prepared reduce is no longer sendable, so a driver waits instead of failing.
+#[test]
+fn prepared_reduce_is_held_after_a_new_trip() {
+    let mut f = long_one("held", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    let id = plan.commands[0].id;
+    f.engine
+        .apply(Event::Prepare {
+            plan,
+            now_ns: 3 * MS,
+            expires_ns: 1_000 * MS,
+        })
+        .unwrap();
+    assert!(f.engine.state().safety_sendable(id, 3 * MS));
+    f.engine
+        .apply(Event::Trip {
+            reason: "private_connection_lost".into(),
+        })
+        .unwrap();
+    assert!(!f.engine.state().safety_sendable(id, 3 * MS));
+    assert!(f.engine.take_command(id, 3 * MS, TIME).is_err());
+}
