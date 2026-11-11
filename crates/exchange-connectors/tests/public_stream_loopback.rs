@@ -317,3 +317,41 @@ fn heartbeats_keep_a_quiet_connection_and_real_silence_ends_it() {
     assert!(after_last_beat >= SILENCE - Duration::from_millis(100));
     assert!(after_last_beat < SILENCE + Duration::from_secs(5));
 }
+
+#[test]
+fn acknowledged_but_missing_snapshot_ends_the_connection() {
+    const SILENCE: Duration = Duration::from_millis(500);
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let (address, client, server) = serve(move |ws| {
+        request(ws);
+        text(ws, r#"{"event":"info","version":1}"#);
+        text(ws, fixture!("book_subscribed"));
+        ws.flush().unwrap();
+        // Alive, but the snapshot never comes.
+        for _ in 0..15 {
+            thread::sleep(Duration::from_millis(100));
+            if ws
+                .write(Message::Text(fixture!("heartbeat").into()))
+                .is_err()
+                || ws.flush().is_err()
+            {
+                break;
+            }
+        }
+        let _ = done_rx.recv_timeout(Duration::from_secs(10));
+    });
+    let tuning = Tuning {
+        ping_interval: Duration::from_secs(10),
+        silence_timeout: SILENCE,
+        ..Tuning::default()
+    };
+    let started = Instant::now();
+    let run = run(address, client, tuning, false, |_| false);
+    let elapsed = started.elapsed();
+    done_tx.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(run.result.unwrap_err(), "Kraken book snapshot timeout");
+    assert_eq!(count(&run.records, "public"), 0);
+    assert_eq!(count(&run.records, "disconnect"), 1);
+    assert!(elapsed >= SILENCE && elapsed < SILENCE + Duration::from_secs(3));
+}

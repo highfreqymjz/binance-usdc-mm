@@ -51,6 +51,8 @@ pub struct Tuning {
     pub ping_interval: Duration,
     /// A connection is dead only after this long without any inbound frame
     /// (data, venue heartbeat, ping or pong). A quiet market is not silence.
+    /// It also bounds how long a Kraken public connection may wait for its
+    /// first book snapshot.
     pub silence_timeout: Duration,
     /// Frames read per wake-up before timers and the stop flag are re-checked.
     pub read_batch: usize,
@@ -252,7 +254,9 @@ pub fn run_with_transport(
                 )?;
             }
             let mut subscriptions = BTreeSet::new();
-            let mut book_ready = false;
+            // Only a Kraken public connection waits for an in-band snapshot.
+            let mut book_ready = private || cli.venue != Venue::Kraken;
+            let connected = Instant::now();
             let mut last_message = Instant::now();
             let mut last_ping = Instant::now();
             let mut last_renew = Instant::now();
@@ -266,9 +270,12 @@ pub fn run_with_transport(
                 let next_renew = listen_key
                     .as_ref()
                     .map(|_| last_renew + Duration::from_secs(1800));
-                let wake = next_ping
+                let mut wake = next_ping
                     .min(next_renew.unwrap_or(next_ping))
                     .min(last_message + tuning.silence_timeout);
+                if !book_ready {
+                    wake = wake.min(connected + tuning.silence_timeout);
+                }
                 let read_timeout = if backlog {
                     Duration::ZERO
                 } else {
@@ -442,6 +449,11 @@ pub fn run_with_transport(
                 }
                 if last_message.elapsed() > tuning.silence_timeout {
                     return Err("websocket heartbeat timeout".into());
+                }
+                // Acknowledgements and heartbeats do not restart the connection,
+                // so a snapshot that never comes must.
+                if !book_ready && connected.elapsed() > tuning.silence_timeout {
+                    return Err("Kraken book snapshot timeout".into());
                 }
                 if last_ping.elapsed() > tuning.ping_interval {
                     match send(
