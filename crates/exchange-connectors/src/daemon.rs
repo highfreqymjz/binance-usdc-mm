@@ -80,7 +80,15 @@ pub struct ConfigFile {
     pub core_wal: PathBuf,
     pub evidence_wal: PathBuf,
     pub stop_file: PathBuf,
+    /// Ingress records the stream workers may queue ahead of the service.
+    /// Sized for venue bursts (Kraken: 3 600+ book messages within a few
+    /// hundred milliseconds); every slot is allocated up front.
+    #[serde(default = "default_queue_capacity")]
     pub queue_capacity: usize,
+    /// Ingress records the service applies per loop turn before it serves
+    /// the model, the driver and the control socket again.
+    #[serde(default = "default_batch_records")]
+    pub maximum_batch_records: usize,
     pub maximum_record_bytes: usize,
     pub timeout_ms: u64,
     pub reconnects: u32,
@@ -188,6 +196,18 @@ pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
 fn default_wal_bytes() -> u64 {
     1 << 30
+}
+/// About 16x the largest burst measured on PF_XBTUSD (one turn drained 3 619
+/// records). Memory: 65 536 preallocated slots of `INGRESS_SLOT_BYTES` (about
+/// 9 MiB), plus each queued record's raw frame, about 25 MiB when full.
+pub const DEFAULT_QUEUE_CAPACITY: usize = 65_536;
+/// Upper bound of one preallocated ingress queue slot (pinned by a test).
+pub const INGRESS_SLOT_BYTES: usize = 144;
+fn default_queue_capacity() -> usize {
+    DEFAULT_QUEUE_CAPACITY
+}
+fn default_batch_records() -> usize {
+    4096
 }
 fn default_ping_interval_ms() -> u64 {
     ConfigFile::default_stream_tuning()
@@ -407,6 +427,7 @@ impl ConfigFile {
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
             || self.queue_capacity == 0
+            || self.maximum_batch_records == 0
             || self.maximum_record_bytes == 0
             || self.timeout_ms == 0
             || self.maximum_core_wal_bytes < self.maximum_record_bytes as u64
@@ -634,7 +655,7 @@ pub(crate) fn run_with(
         driver.set_runlog(runlog.clone());
     }
     let gate = Arc::new(AtomicBool::new(config.execution.is_none()));
-    let (budget_tx, budget_rx) = mpsc::sync_channel(config.queue_capacity);
+    let (budget_tx, budget_rx) = mpsc::sync_channel(config.maximum_batch_records);
     let broker = if config.execution.is_some() {
         Some(crate::broker::Broker::new(
             budget_tx,
@@ -689,7 +710,14 @@ pub(crate) fn run_with(
                 .get(options.venue.name())
                 .ok_or("venue adapter not registered".into())
                 .and_then(|adapter| {
-                    adapter.run_stream(options, &mut |r| {
+                    adapter.run_stream(options, &mut |mut r| {
+                        // The service reads public and private frames from
+                        // `raw` and journals them without the parsed copy:
+                        // drop it here, off the service thread, so a queued
+                        // record holds only its raw frame.
+                        if matches!(r.kind.as_str(), "public" | "private") && r.raw.is_some() {
+                            r.payload = serde_json::Value::Null;
+                        }
                         let connection = r.connection;
                         let disconnect = r.kind.ends_with("disconnect");
                         match tx.try_send(Ok(r)) {
@@ -801,7 +829,7 @@ pub(crate) fn run_with(
                     break;
                 }
             }
-            for _ in 0..config.queue_capacity {
+            for _ in 0..config.maximum_batch_records {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
                     break;
                 }
@@ -842,14 +870,14 @@ pub(crate) fn run_with(
                 driver.invalidate_pending();
             }
             // Drain a bounded batch of ingress records per turn. The batch is
-            // bounded by queue_capacity so a continuously full queue cannot starve
+            // bounded by maximum_batch_records so a continuously full queue cannot starve
             // the safety/lease driver tick: the driver runs every loop iteration,
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
             // A due checkpoint ends the batch early, so checkpoints follow
             // the record count however the ingress is batched.
             let mut checkpoint_cut = false;
-            while drained < config.queue_capacity {
+            while drained < config.maximum_batch_records {
                 if engine.checkpoint_due() {
                     checkpoint_cut = true;
                     break;
@@ -1187,7 +1215,7 @@ pub(crate) fn run_with(
                         .map_err(|_| "reactor clock overflow")?,
                 )
                 .ok_or("reactor clock overflow")?;
-            let no_backlog = drained < config.queue_capacity && !checkpoint_cut;
+            let no_backlog = drained < config.maximum_batch_records && !checkpoint_cut;
             if no_backlog
                 && shutdown_deadline.is_none()
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
@@ -2389,6 +2417,60 @@ mod overload_tests {
         let report = run.report.as_ref().unwrap();
         assert!(report.failures >= 1);
         assert!(run.core_has("BookInvalid", "public_ingress_overload"));
+    }
+
+    /// Live soak 2, PF_XBTUSD: Kraken delivers bursts of 3 600+ book messages
+    /// within a few hundred milliseconds, and the 4096-record queue of the
+    /// example overflowed twice in 20 minutes. The example configuration must
+    /// absorb an 8000-record burst, emitted as fast as the worker can queue
+    /// it, without an overload.
+    #[test]
+    fn an_8000_record_burst_fits_the_example_ingress_queue() {
+        let run = serve(
+            |options, emit| {
+                let deltas: Vec<String> = (1..=8000).map(delta).collect();
+                emit(0, "public", Some(SNAPSHOT.into()), now(options))?;
+                for delta in deltas {
+                    emit(0, "public", Some(delta), now(options))
+                        .map_err(|e| format!("burst refused: {e}"))?;
+                }
+                Ok(())
+            },
+            |v| {
+                let example: serde_json::Value =
+                    serde_json::from_str(include_str!("../../../examples/kraken-service.json"))
+                        .unwrap();
+                // The example's queue and group commit, not the flood setup.
+                v["queue_capacity"] = example["queue_capacity"].clone();
+                v["wal_group_commit"] = example["wal_group_commit"].clone();
+                // Queue capacity is under test, not the backlog age bound of
+                // a slow debug build.
+                v["public_overload"]["maximum_backlog_ms"] = 600_000.into();
+            },
+        );
+        let report = run.report.as_ref().unwrap();
+        assert_eq!(
+            (report.records, report.failures, report.shed_records),
+            (8001, 0, 0),
+            "{:?}",
+            run.faults()
+        );
+        assert!(!run.core_has("BookInvalid", "public_ingress_overload"));
+    }
+
+    /// The memory cost stated at `DEFAULT_QUEUE_CAPACITY`: each slot holds a
+    /// queued `Result<Record, _>` and its stamp; the parsed payload of a
+    /// public frame is dropped before it is queued.
+    #[test]
+    fn the_default_ingress_queue_costs_tens_of_mebibytes() {
+        let slot = std::mem::size_of::<crate::Result<Record>>() + 8;
+        assert!(slot <= super::INGRESS_SLOT_BYTES, "{slot}");
+        let preallocated = super::DEFAULT_QUEUE_CAPACITY * super::INGRESS_SLOT_BYTES;
+        assert!(preallocated <= 10 << 20, "{preallocated}");
+        // A full queue of typical book deltas (~150-byte raw frames, plus
+        // the symbol and kind strings).
+        let full = preallocated + super::DEFAULT_QUEUE_CAPACITY * (delta(1).len() + 64);
+        assert!(full <= 32 << 20, "{full}");
     }
 
     #[test]
