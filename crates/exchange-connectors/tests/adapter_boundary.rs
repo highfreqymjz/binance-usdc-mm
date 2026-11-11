@@ -255,3 +255,117 @@ fn protocol_binding_reads_old_json_and_preserves_namespaces_without_venue_enum()
     );
     assert_ne!(third.client_id(42).unwrap(), legacy.client_id(42).unwrap());
 }
+
+#[test]
+fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
+    use exchange_connectors::adapters::synthetic::{SyntheticAdapter, SyntheticConfig};
+    use exchange_connectors::registry::AdapterRegistry;
+    use exchange_connectors::rest::Query;
+    use mm_core::joint::control::{Action, Command};
+    use mm_core::joint::market::OrderKey;
+
+    let mut registry = AdapterRegistry::new();
+    registry.register(
+        "synthetic".into(),
+        Box::new(SyntheticAdapter::new(SyntheticConfig {
+            records: vec![],
+            failure: None,
+        })),
+    );
+    let registry = &registry;
+    let (mut binding, mut state) = binding();
+    binding.contract.capabilities.post_only = true;
+    state.config.contract = binding.contract.clone();
+    let adapter = registry.get("synthetic").unwrap();
+
+    // prepare (order write) must always be rejected by the fixture adapter.
+    let command = Command {
+        id: 1,
+        after_ack: vec![],
+        action: Action::Post {
+            key: OrderKey {
+                id: 1,
+                generation: 0,
+            },
+            side: 1,
+            price: 10,
+            lots: 3,
+        },
+    };
+    assert!(
+        adapter.prepare(&binding, &state, &command).is_err(),
+        "synthetic adapter must not prepare venue writes"
+    );
+
+    // query_request must always be rejected by the fixture adapter.
+    let client = Client::new(
+        Venue::Kraken,
+        Environment::Demo,
+        Duration::from_millis(10),
+        4096,
+    )
+    .unwrap();
+    assert!(
+        adapter
+            .query_request(&binding, &client, Query::Book, None)
+            .is_err(),
+        "synthetic adapter must not prepare network queries"
+    );
+
+    // capabilities are all zero: no venue trading authority.
+    let caps = adapter.capabilities(&binding).unwrap();
+    assert!(!caps.post_only);
+    assert!(!caps.cancel);
+    assert!(!caps.amend_loses_priority);
+    assert!(!caps.reduce_only_limit);
+    assert!(!caps.reduce_only_market);
+}
+
+#[test]
+fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
+    use exchange_connectors::adapters::synthetic::{SyntheticAdapter, SyntheticConfig};
+    use exchange_connectors::registry::AdapterRegistry;
+    use exchange_connectors::stream::{Options, Record};
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::Instant;
+
+    let record = Record {
+        venue: Venue::Kraken,
+        environment: Environment::Demo,
+        symbol: "PF_XBTUSD".into(),
+        connection: 1,
+        receive_ns: 1,
+        kind: "public".into(),
+        payload: serde_json::json!({"feed":"heartbeat"}),
+        raw: Some("{}".into()),
+    };
+
+    let mut registry = AdapterRegistry::new();
+    registry.register(
+        "synthetic".into(),
+        Box::new(SyntheticAdapter::new(SyntheticConfig {
+            records: vec![record.clone()],
+            failure: Some("simulated source fault".into()),
+        })),
+    );
+    let options = Options {
+        broker: None,
+        gate: None,
+        venue: Venue::Kraken,
+        environment: Environment::Demo,
+        symbol: "PF_XBTUSD".into(),
+        timeout_ms: 10,
+        maximum_bytes: 4096,
+        duration: None,
+        reconnects: 0,
+        private: false,
+        origin: Instant::now(),
+        base_ns: 1,
+        restart: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(AtomicBool::new(false)),
+    };
+    let err = registry
+        .run_stream("synthetic", options, &mut |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(err, "simulated source fault");
+}
