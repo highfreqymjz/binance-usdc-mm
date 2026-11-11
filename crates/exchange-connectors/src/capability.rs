@@ -28,8 +28,6 @@ pub struct CapabilityManifest {
     pub parameters_interclude: Vec<String>,
     /// Documented response/error shapes.
     pub response_errors: Vec<String>,
-    /// Rate-limit weight for this endpoint.
-    pub weight: u32,
     /// Idempotency key scope, if any.
     pub idempotent_scope: Option<String>,
     /// History retention period, if any.
@@ -41,7 +39,47 @@ pub struct CapabilityManifest {
     pub fixture: String,
 }
 
+/// One explicitly identified pool. Binance IP/ORDERS dimensions must be
+/// supplied separately; no single synthetic weight substitutes for both.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestCost {
+    pub scope: String,
+    pub cost: u32,
+    pub source: String,
+}
+
 impl CapabilityManifest {
+    /// Official Kraken request-pool cost, including request-dependent fills.
+    /// Unknown or multi-dimensional budgets cannot be represented as weight=1.
+    /// This evidence describes request cost, not account/product permission.
+    pub fn request_cost(
+        &self,
+        parameters: &std::collections::BTreeMap<String, String>,
+    ) -> Option<RequestCost> {
+        let cost = match self.path.as_str() {
+            "/derivatives/api/v3/sendorder"
+            | "/derivatives/api/v3/editorder"
+            | "/derivatives/api/v3/cancelorder" => 10,
+            "/derivatives/api/v3/accounts"
+            | "/derivatives/api/v3/openpositions"
+            | "/derivatives/api/v3/openorders" => 2,
+            "/derivatives/api/v3/fills" => {
+                if parameters.contains_key("lastFillTime") {
+                    25
+                } else {
+                    2
+                }
+            }
+            "/derivatives/api/v3/orders/status" => 1,
+            "/derivatives/api/v3/cancelallordersafter" => 25,
+            "/derivatives/api/v3/instruments"
+            | "/derivatives/api/v3/orderbook"
+            | "/derivatives/api/v3/tickers" => 0,
+            _ => return None,
+        };
+        Some(RequestCost { scope: "kraken_derivatives".into(), cost, source: "https://support.kraken.com/articles/360022635612-request-limits-rest-api-derivatives".into() })
+    }
+
     /// Look up a manifest by method, path, and environment.
     pub fn lookup<'a>(
         manifests: &'a [CapabilityManifest],
@@ -74,7 +112,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
                 "size".into(),
             ],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
             verified_at: None,
@@ -93,7 +130,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
                 "size".into(),
             ],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
             verified_at: None,
@@ -107,7 +143,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["cliOrdId".into()],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
             verified_at: None,
@@ -121,7 +156,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["cliOrdId".into()],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
             verified_at: None,
@@ -135,7 +169,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["cliOrdId".into(), "size".into(), "limitPrice".into()],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
             verified_at: None,
@@ -149,7 +182,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["cliOrdId".into(), "size".into(), "limitPrice".into()],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 10,
             idempotent_scope: Some("cliOrdId".into()),
             history_retention: None,
             verified_at: None,
@@ -163,7 +195,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -177,7 +208,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -191,7 +221,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into()],
             response_errors: vec!["result=error".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -205,7 +234,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into()],
             response_errors: vec!["result=error".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -219,7 +247,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "money_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -233,7 +260,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "money_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -247,7 +273,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -261,7 +286,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -275,7 +299,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals,money_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -289,7 +312,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals,money_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -303,7 +325,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["cliOrdIds".into()],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -317,7 +338,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["cliOrdIds".into()],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -331,7 +351,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals,money_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -345,7 +364,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals,quantity_decimals,money_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into(), "errorMessage".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -359,7 +377,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -373,7 +390,6 @@ pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|
             units: "price_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["result=error".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -402,7 +418,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
                 "newClientOrderId".into(),
             ],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: Some("newClientOrderId".into()),
             history_retention: None,
             verified_at: None,
@@ -422,7 +437,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
                 "newClientOrderId".into(),
             ],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: Some("newClientOrderId".into()),
             history_retention: None,
             verified_at: None,
@@ -436,7 +450,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into(), "origClientOrderId".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: Some("origClientOrderId".into()),
             history_retention: None,
             verified_at: None,
@@ -450,7 +463,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into(), "origClientOrderId".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: Some("origClientOrderId".into()),
             history_retention: None,
             verified_at: None,
@@ -469,7 +481,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
                 "price".into(),
             ],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: Some("origClientOrderId".into()),
             history_retention: None,
             verified_at: None,
@@ -488,7 +499,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
                 "price".into(),
             ],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: Some("origClientOrderId".into()),
             history_retention: None,
             verified_at: None,
@@ -502,7 +512,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -516,7 +525,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -530,7 +538,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into(), "limit".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -544,7 +551,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into(), "limit".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -558,7 +564,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "money_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -572,7 +577,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "money_decimals".into(),
             parameters_interclude: vec![],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -586,7 +590,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals,money_decimals".into(),
             parameters_interclude: vec!["symbol".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -600,7 +603,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals,money_decimals".into(),
             parameters_interclude: vec!["symbol".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -614,7 +616,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -628,7 +629,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -642,7 +642,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals,money_decimals".into(),
             parameters_interclude: vec!["symbol".into(), "limit".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -656,7 +655,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals,money_decimals".into(),
             parameters_interclude: vec!["symbol".into(), "limit".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -670,7 +668,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into(), "origClientOrderId".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -684,7 +681,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals,quantity_decimals".into(),
             parameters_interclude: vec!["symbol".into(), "origClientOrderId".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -698,7 +694,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals".into(),
             parameters_interclude: vec!["symbol".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -712,7 +707,6 @@ pub static BINANCE_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(
             units: "price_decimals".into(),
             parameters_interclude: vec!["symbol".into()],
             response_errors: vec!["code".into(), "msg".into()],
-            weight: 1,
             idempotent_scope: None,
             history_retention: None,
             verified_at: None,
@@ -735,7 +729,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.signature, "HMAC-SHA512");
-        assert_eq!(m.weight, 10);
+        assert_eq!(
+            m.request_cost(&std::collections::BTreeMap::new())
+                .unwrap()
+                .cost,
+            10
+        );
         assert!(m.idempotent_scope.is_some());
         assert!(m.fixture.starts_with("synthetic://"));
     }
@@ -750,7 +749,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.signature, "HMAC-SHA256");
-        assert_eq!(m.weight, 1);
+        assert!(m.request_cost(&std::collections::BTreeMap::new()).is_none());
         assert!(m.fixture.starts_with("synthetic://"));
     }
 
@@ -803,5 +802,41 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         let back: CapabilityManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, m);
+    }
+}
+
+#[cfg(test)]
+mod budget_cost_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    #[test]
+    fn fills_cost_depends_on_cursor_and_public_does_not_spend_private_pool() {
+        let fills = CapabilityManifest::lookup(
+            &KRAKEN_MANIFESTS,
+            "GET",
+            "/derivatives/api/v3/fills",
+            Environment::Live,
+        )
+        .unwrap();
+        assert_eq!(fills.request_cost(&BTreeMap::new()).unwrap().cost, 2);
+        assert_eq!(
+            fills
+                .request_cost(&BTreeMap::from([("lastFillTime".into(), "1".into())]))
+                .unwrap()
+                .cost,
+            25
+        );
+        let instruments = CapabilityManifest::lookup(
+            &KRAKEN_MANIFESTS,
+            "GET",
+            "/derivatives/api/v3/instruments",
+            Environment::Live,
+        )
+        .unwrap();
+        assert_eq!(instruments.request_cost(&BTreeMap::new()).unwrap().cost, 0);
+        assert!(
+            fills.verified_at.is_none(),
+            "budget documentation is not full response conformance"
+        );
     }
 }
