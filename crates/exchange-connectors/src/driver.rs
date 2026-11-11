@@ -866,6 +866,15 @@ impl Driver {
                 engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: at_ns })?;
                 Ok(crate::session::Step::Progress)
             }
+            // A prepared quote the fee gate no longer admits is withdrawn,
+            // never sent.
+            mm_core::engine::Work::Withdraw { command_id } => {
+                engine.apply(mm_core::engine::Event::WithdrawUnsent {
+                    command_id,
+                    now_ns: now,
+                })?;
+                Ok(crate::session::Step::Progress)
+            }
             mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {
                 self.plan_exit(engine, now)?;
                 Ok(crate::session::Step::Progress)

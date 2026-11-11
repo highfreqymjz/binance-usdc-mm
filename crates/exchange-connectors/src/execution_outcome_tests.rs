@@ -130,7 +130,13 @@ fn config(b: &Binding) -> Config {
             countdown_ms: 10000,
             delivery_budget_ms: 100,
         },
-        fee_gate: Default::default(),
+        // The contract has no fee schedule and the posts below are placed in
+        // the state directly; the fee gate (also checked at the send) has
+        // its own tests in mm-core `safe_exit`.
+        fee_gate: mm_core::engine::FeeGate {
+            enabled: false,
+            ..Default::default()
+        },
     }
 }
 

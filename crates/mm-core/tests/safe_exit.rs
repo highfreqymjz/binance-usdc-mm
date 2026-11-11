@@ -1038,6 +1038,82 @@ fn fee_gate_is_on_by_default_and_needs_an_eligible_schedule() {
     posted("fee-off", config);
 }
 
+/// The bid of `posted` with the touch narrowed after its admission: an ask
+/// at 500 joins the 495/505 book, so the half spread is half a tick (about
+/// 50 bp on 495). Health and the book stay valid.
+fn narrowed(name: &str, maker_fee_millibp: i64) -> Fixture {
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(maker_fee_millibp));
+    let mut f = posted(name, config);
+    let now = f.engine.state().clock_ns;
+    f.engine
+        .apply(Event::BookDelta(mm_core::facts::Delta {
+            epoch: 1,
+            parent_sequence: 1,
+            sequence: 2,
+            receive_ns: now,
+            bids: vec![],
+            asks: vec![mm_core::facts::Level {
+                price: 500,
+                quantity: 1,
+            }],
+        }))
+        .unwrap();
+    assert!(f.engine.state().book.invalid.is_none());
+    assert!(f.engine.state().health.is_some());
+    f
+}
+
+// Review 2 §7: the fee gate only ran at activation, so a quote prepared on a
+// wide book was still sent after the touch narrowed. It is checked again at
+// the send: the attempt is refused, and the scheduler withdraws the quote.
+#[test]
+fn a_prepared_quote_is_withdrawn_once_the_spread_no_longer_covers_the_fee() {
+    let mut f = narrowed("fee-recheck", 90_000);
+    let refused = f.engine.take_command(1, MS, TIME).unwrap_err();
+    assert!(refused.contains("maker fee"), "{refused}");
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Prepared
+    );
+    let work = f.engine.next_work(MS, 2).unwrap();
+    assert!(
+        matches!(work, mm_core::engine::Work::Withdraw { command_id: 1 }),
+        "{work:?}"
+    );
+    f.engine
+        .apply(Event::WithdrawUnsent {
+            command_id: 1,
+            now_ns: MS,
+        })
+        .unwrap();
+    let intent = &f.engine.state().commands[&1];
+    assert_eq!(intent.status, CommandStatus::Abandoned);
+    assert!(f.engine.state().orders[&1].order.terminal);
+    // Nothing is left to send.
+    assert!(f.engine.take_command(1, MS, TIME).is_err());
+}
+
+// The withdrawal is a replayed fact: it is refused while the quote still
+// covers its fee, so the WAL cannot withdraw an admissible quote.
+#[test]
+fn a_quote_that_still_covers_its_fee_cannot_be_withdrawn() {
+    let mut f = narrowed("fee-recheck-ok", 40_000);
+    assert!(
+        f.engine
+            .apply(Event::WithdrawUnsent {
+                command_id: 1,
+                now_ns: MS,
+            })
+            .is_err()
+    );
+    assert!(matches!(
+        f.engine.next_work(MS, 2).unwrap(),
+        mm_core::engine::Work::Submit { command_id: 1 }
+    ));
+    f.engine.take_command(1, MS, TIME).unwrap();
+}
+
 fn quoting_config() -> Config {
     config(false, true)
 }

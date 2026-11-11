@@ -301,6 +301,13 @@ pub enum Event {
     ExpireUnsent {
         now_ns: u64,
     },
+    /// A prepared post or amend whose half spread no longer covers the maker
+    /// fee and margin (`State::fee_gate`, checked again at the send) is
+    /// withdrawn unsent. Refused while the quote still passes the gate.
+    WithdrawUnsent {
+        command_id: u64,
+        now_ns: u64,
+    },
     Timeout {
         command_id: u64,
     },
@@ -2262,6 +2269,41 @@ impl State {
                 }
                 self.activate_ready(*now_ns)?;
             }
+            Event::WithdrawUnsent { command_id, now_ns } => {
+                self.clock(*now_ns)?;
+                let intent = self
+                    .commands
+                    .get(command_id)
+                    .ok_or("unknown withdrawn command")?
+                    .clone();
+                if intent.status != CommandStatus::Prepared
+                    || !matches!(
+                        intent.command.action,
+                        Action::Post { .. } | Action::Amend { .. }
+                    )
+                {
+                    return Err("only a prepared quote can be withdrawn".into());
+                }
+                let Err(reason) = self.fee_gate(&intent.command.action) else {
+                    return Err("quote still covers its fee; not withdrawn".into());
+                };
+                let order_id = Self::target(&intent.command)?;
+                let order = self
+                    .orders
+                    .get_mut(&order_id)
+                    .ok_or("withdrawn order missing")?;
+                order.order.reject_command()?;
+                if let Some(price) = intent.previous_price {
+                    order.price = price;
+                }
+                let item = self
+                    .commands
+                    .get_mut(command_id)
+                    .ok_or("withdrawn command missing")?;
+                item.status = CommandStatus::Abandoned;
+                item.resolved_evidence = Some(reason);
+                self.activate_ready(*now_ns)?;
+            }
             Event::CompleteSession => {
                 if self.ledger.position != 0
                     || self.orders.values().any(|o| !o.order.terminal)
@@ -2305,7 +2347,12 @@ impl State {
                             .ok_or("reduce quantity overflow")?;
                         self.check_reduce(*command_id, *side, quantity)?;
                     }
-                    _ => self.check_risk(*now_ns)?,
+                    action => {
+                        self.check_risk(*now_ns)?;
+                        // Admission checked the fee at the book of its time;
+                        // the send needs it at the book of now.
+                        self.fee_gate(action)?;
+                    }
                 }
                 self.safety.tick(*now_ns / 1_000_000)?;
                 if matches!(
@@ -3285,6 +3332,10 @@ pub enum Work {
     ExpireUnsent {
         at_ns: u64,
     },
+    /// `Event::WithdrawUnsent` for this prepared quote.
+    Withdraw {
+        command_id: u64,
+    },
     RefreshPublicBook,
     RefreshHealth,
     RenewDeadman,
@@ -3386,6 +3437,9 @@ impl Engine {
                     command.command.action,
                     Action::Post { .. } | Action::Amend { .. }
                 ) {
+                    if self.state.fee_gate(&command.command.action).is_err() {
+                        return Ok(Work::Withdraw { command_id: *id });
+                    }
                     let mut safety = self.state.safety.clone();
                     safety.tick(now_ns / 1_000_000)?;
                     if !safety.armed() {
