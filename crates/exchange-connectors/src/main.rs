@@ -28,6 +28,22 @@ struct Cli {
     #[command(subcommand)]
     command: Mode,
 }
+/// Mirrors `mm_core::journal::TailPolicy`; overrides `wal_tail_policy` in the config.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum TailPolicy {
+    /// Refuse a WAL whose final record is incomplete.
+    Strict,
+    /// Quarantine and drop one incomplete final record, then continue.
+    RepairTorn,
+}
+impl From<TailPolicy> for mm_core::journal::TailPolicy {
+    fn from(policy: TailPolicy) -> Self {
+        match policy {
+            TailPolicy::Strict => Self::Strict,
+            TailPolicy::RepairTorn => Self::RepairTorn,
+        }
+    }
+}
 #[derive(Subcommand)]
 enum Mode {
     /// Offline compile and pack a fixed model release; never authenticates or sends.
@@ -52,6 +68,9 @@ enum Mode {
         emergency_evidence: PathBuf,
         #[arg(long, default_value_t = 1000000)]
         maximum_source_records: usize,
+        /// Incomplete final record of the primary core WAL: refuse, or fork without it.
+        #[arg(long, value_enum)]
+        tail_policy: Option<TailPolicy>,
         #[arg(long)]
         seconds: Option<u64>,
     },
@@ -75,6 +94,9 @@ enum Mode {
         config: PathBuf,
         #[arg(long)]
         resume: bool,
+        /// Incomplete final WAL record on --resume: refuse, or quarantine and drop it.
+        #[arg(long, value_enum, requires = "resume")]
+        tail_policy: Option<TailPolicy>,
         #[arg(long)]
         seconds: Option<u64>,
     },
@@ -84,6 +106,17 @@ enum Mode {
         query: Query,
         #[arg(long)]
         client_id: Option<String>,
+        /// Directory checked for, and receiving, compliance_halt.json.
+        #[arg(long, default_value = ".")]
+        state_dir: PathBuf,
+    },
+    /// Archive a reviewed compliance_halt.json so the next start is allowed.
+    /// Offline; the SHA-256 must match the file being released.
+    ClearComplianceHalt {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        sha256: String,
     },
     /// Collect bounded public or private WebSocket evidence, with bounded reconnects.
     Capture {
@@ -95,6 +128,9 @@ enum Mode {
         reconnects: u32,
         #[arg(long)]
         private: bool,
+        /// Directory checked for, and receiving, compliance_halt.json.
+        #[arg(long, default_value = ".")]
+        state_dir: PathBuf,
     },
     /// Normalize archived public book evidence. Optional WAL receives canonical facts only.
     Replay {
@@ -150,18 +186,15 @@ fn read_bounded(path: &PathBuf, maximum: usize) -> Result<Vec<u8>> {
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
+        if let Some(notice) = exchange_connectors::network::halt_notice().filter(|n| *n != e) {
+            eprintln!("{notice}");
+        }
         std::process::exit(1)
     }
 }
 fn run() -> Result<()> {
     let cli = Cli::parse();
     exchange_connectors::validate_symbol(&cli.symbol)?;
-    let client = Client::new(
-        cli.venue,
-        cli.environment,
-        Duration::from_millis(cli.timeout_ms),
-        cli.maximum_bytes,
-    )?;
     match &cli.command {
         Mode::BuildRelease { input, output } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
@@ -184,15 +217,22 @@ fn run() -> Result<()> {
             emergency_wal,
             emergency_evidence,
             maximum_source_records,
+            tail_policy,
             seconds,
         } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            let mut config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if let Some(policy) = tail_policy {
+                config.wal_tail_policy = (*policy).into();
+            }
             if config.binding.venue != cli.venue
                 || config.binding.environment != cli.environment
                 || config.binding.contract.identity.instrument != cli.symbol
             {
                 return Err("watchdog CLI/config identity mismatch".into());
             }
+            // The watchdog later runs on emergency WALs elsewhere; the halt
+            // file belongs to the primary state directory.
+            exchange_connectors::network::arm(&exchange_connectors::daemon::state_dir(&config))?;
             let result = exchange_connectors::watchdog::run(
                 config,
                 emergency_wal.clone(),
@@ -244,9 +284,13 @@ fn run() -> Result<()> {
         Mode::Serve {
             config,
             resume,
+            tail_policy,
             seconds,
         } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            let mut config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if let Some(policy) = tail_policy {
+                config.wal_tail_policy = (*policy).into();
+            }
             if config.binding.venue != cli.venue
                 || config.binding.environment != cli.environment
                 || config.binding.contract.identity.instrument != cli.symbol
@@ -260,7 +304,18 @@ fn run() -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::Query { query, client_id } => {
+        Mode::Query {
+            query,
+            client_id,
+            state_dir,
+        } => {
+            exchange_connectors::network::arm(state_dir)?;
+            let client = Client::new(
+                cli.venue,
+                cli.environment,
+                Duration::from_millis(cli.timeout_ms),
+                cli.maximum_bytes,
+            )?;
             let credentials = if matches!(query, Query::Instruments | Query::Book) {
                 None
             } else {
@@ -292,7 +347,18 @@ fn run() -> Result<()> {
             seconds,
             reconnects,
             private,
-        } => capture(&cli, &client, output, *seconds, *reconnects, *private),
+            state_dir,
+        } => {
+            exchange_connectors::network::arm(state_dir)?;
+            capture(&cli, output, *seconds, *reconnects, *private)
+        }
+        Mode::ClearComplianceHalt { state_dir, sha256 } => {
+            let archive = exchange_connectors::network::clear_halt(state_dir, sha256)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({"cleared":true,"archived_to":archive}),
+            )
+        }
         Mode::Replay {
             input,
             binding,
@@ -385,14 +451,7 @@ fn run() -> Result<()> {
         }
     }
 }
-fn capture(
-    cli: &Cli,
-    _client: &Client,
-    path: &PathBuf,
-    seconds: u64,
-    reconnects: u32,
-    private: bool,
-) -> Result<()> {
+fn capture(cli: &Cli, path: &PathBuf, seconds: u64, reconnects: u32, private: bool) -> Result<()> {
     if seconds == 0 {
         return Err("capture duration must be positive".into());
     }
@@ -411,7 +470,7 @@ fn capture(
             private,
             origin: Instant::now(),
             base_ns: 0,
-            restart: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            restart: Default::default(),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
         |record| write_json(&mut out, &record),

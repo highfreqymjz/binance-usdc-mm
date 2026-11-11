@@ -5,7 +5,7 @@ use crate::{
     Result,
     contracts::Contract,
     joint::control::{Action, Command, Delivered, Plan},
-    journal::Journal,
+    journal::{Class, Journal, TailPolicy, TornTail},
     ledger::{Ledger, Trade},
     orders::{Order, Pending},
     risk::RiskMandate,
@@ -15,6 +15,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
+/// Halt latched when the core journal passes its soft byte watermark.
+pub const WAL_BUDGET_HALT: &str = "wal_budget";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -88,6 +91,41 @@ pub struct Receipt {
     pub filled: i64,
     pub terminal: bool,
     pub evidence: String,
+}
+/// How far a latched emergency may go. Cancelling and refusing new risk is
+/// always allowed; sending a reduce-only order needs an explicit risk trigger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ExitTier {
+    #[default]
+    CancelOnly,
+    Reduce,
+}
+impl ExitTier {
+    /// Built-in reasons that require inventory to be reduced: loss/margin
+    /// limits, the end of the model session and a watchdog takeover. Every
+    /// other reason (model faults, stale inputs, private-stream or driver
+    /// faults, shutdown, unknown operator reasons) only cancels and stops new
+    /// risk; an operator flattens with `TripReduce`.
+    pub fn of(reason: &str) -> Self {
+        match reason {
+            "mark_loss_limit"
+            | "risk_budget_exceeded"
+            | "session_expired"
+            | "watchdog_takeover" => Self::Reduce,
+            _ => Self::CancelOnly,
+        }
+    }
+}
+/// The emergency the kernel derived, with the reasons that selected its tier
+/// and whatever inventory the accompanying plan leaves in place.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafeExit {
+    pub tier: ExitTier,
+    pub reasons: Vec<String>,
+    /// Signed ledger inventory not covered by the plan's reduce command.
+    pub residual_position: i64,
+    /// Why the residual is not being reduced now; None when it is zero.
+    pub residual_reason: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
@@ -170,6 +208,13 @@ pub enum Event {
     ModelFault {
         reason: String,
     },
+    /// Recoverable loss of model support: drops the posterior and every unsent
+    /// risk-increasing intent. It does not halt; the session rewarms from the
+    /// release under its declared bound.
+    ModelUnavailable {
+        reason: String,
+        now_ns: u64,
+    },
     BookSnapshot(crate::facts::Snapshot),
     BookDelta(crate::facts::Delta),
     BookInvalid {
@@ -245,6 +290,20 @@ pub enum Event {
     Trip {
         reason: String,
     },
+    /// A halt whose declared disposition is to reduce inventory, e.g. an
+    /// operator request to flatten. `Trip` alone never escalates an unknown
+    /// reason beyond cancelling.
+    TripReduce {
+        reason: String,
+    },
+    /// Kernel-derived emergency plan together with its tier and reasons. The
+    /// event is rejected unless it equals what this state derives itself.
+    SafeExit {
+        exit: SafeExit,
+        plan: Plan,
+        now_ns: u64,
+        expires_ns: u64,
+    },
     Restart,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +316,15 @@ pub struct State {
     pub last_service_id: u64,
     #[serde(default)]
     pub model_fault: Option<String>,
+    /// Why the posterior is absent and must be rewarmed; never a halt.
+    #[serde(default)]
+    pub model_unavailable: Option<String>,
+    /// Durable count of available -> unavailable transitions in this WAL.
+    #[serde(default)]
+    pub model_outages: u64,
+    /// Clock of the prior the current posterior started from.
+    #[serde(default)]
+    pub continuous_since_ns: Option<u64>,
     #[serde(default)]
     pub services: BTreeMap<u64, crate::service::Record>,
     #[serde(default)]
@@ -286,6 +354,14 @@ pub struct State {
     pub requests: crate::request_budget::ManagedRequests,
     pub last_public_trade: Option<crate::facts::PublicTrade>,
     pub last_ticker: Option<crate::facts::Ticker>,
+    /// The ledger position agreed with a complete account snapshot and no
+    /// trip, timeout, restart or rule change has cast doubt on it since.
+    /// Own fills keep it true: they move ledger and account together.
+    #[serde(default)]
+    pub position_confirmed: bool,
+    /// Active halts declared with `TripReduce`.
+    #[serde(default)]
+    pub reduce_halts: BTreeSet<String>,
 }
 impl State {
     pub fn new(config: Config) -> Result<Self> {
@@ -308,6 +384,9 @@ impl State {
             official_mark: None,
             reference_price: None,
             model_fault: None,
+            model_unavailable: None,
+            model_outages: 0,
+            continuous_since_ns: None,
             last_service_id: 0,
             services: BTreeMap::new(),
             adapter_binding: None,
@@ -334,6 +413,8 @@ impl State {
             requests,
             last_public_trade: None,
             last_ticker: None,
+            position_confirmed: false,
+            reduce_halts: BTreeSet::new(),
         })
     }
     fn clock(&mut self, now: u64) -> Result<()> {
@@ -528,7 +609,12 @@ impl State {
             let version = if cancel {
                 self.health.as_ref().map_or(0, |h| h.facts_version)
             } else if matches!(command.action, Action::Reduce { .. }) {
-                self.reconciled(now)?.facts_version
+                // Reducing needs a confirmed position, not fresh health, fees
+                // or a clean order reconciliation: those only gate new risk.
+                if !self.position_confirmed {
+                    return Err("reduce requires a reconciled position".into());
+                }
+                self.health.as_ref().map_or(0, |h| h.facts_version)
             } else {
                 self.healthy(now)?.facts_version
             };
@@ -593,7 +679,7 @@ impl State {
                 Action::Post { .. } | Action::Amend { .. }
             ) && self.healthy(now).is_err())
                 || (matches!(intent.command.action, Action::Reduce { .. })
-                    && self.reconciled(now).is_err())
+                    && !self.position_confirmed)
             {
                 continue;
             }
@@ -699,29 +785,20 @@ impl State {
                 self.check_risk(now)?;
             }
             Action::Reduce { side, lots, limit } => {
-                if self.orders.values().filter(|o| !o.order.terminal).count()
-                    >= self.config.maximum_orders
-                    || self.orders.contains_key(&intent.command.id)
-                    || self.orders.values().any(|o| !o.order.terminal)
-                    || i64::from(*side) != -self.ledger.position.signum()
-                {
-                    return Err(
-                        "reduce identity reused, outstanding orders or wrong direction".into(),
-                    );
+                if self.orders.contains_key(&intent.command.id) {
+                    return Err("reduce identity reused".into());
                 }
-                let mark = self.reconciled(now)?.mark_price;
                 let quantity = lots
                     .checked_mul(self.config.contract.units().lot)
                     .ok_or("reduce quantity overflow")?;
-                if quantity
-                    > self
-                        .ledger
-                        .position
-                        .checked_abs()
-                        .ok_or("position overflow")?
-                {
-                    return Err("reduce exceeds confirmed inventory".into());
-                }
+                self.check_reduce(intent.command.id, *side, quantity)?;
+                // Bookkeeping price of a market order; never sent to the venue.
+                let mark = self
+                    .health
+                    .as_ref()
+                    .map(|h| h.mark_price)
+                    .or(self.official_mark.as_ref().map(|m| m.price_atoms))
+                    .unwrap_or(0);
                 let price = if let Some(limit) = limit {
                     if !caps.reduce_only_limit {
                         return Err("reduce-only limit unsupported".into());
@@ -761,6 +838,289 @@ impl State {
             }
         }
         Ok(())
+    }
+    /// A reduce-only order may only shrink confirmed inventory. It opposes
+    /// the position, and together with every other own order on its side it
+    /// cannot cross zero whichever of them fill. An own order on the other
+    /// side blocks it: the two could match each other and no venue
+    /// self-trade prevention is assumed.
+    fn check_reduce(&self, own_order: u64, side: i8, quantity: i64) -> Result<()> {
+        if !self.position_confirmed {
+            return Err("reduce requires a reconciled position".into());
+        }
+        let side = i64::from(side);
+        if quantity <= 0 || side != -self.ledger.position.signum() {
+            return Err("reduce does not oppose confirmed inventory".into());
+        }
+        let mut reserved = quantity;
+        for (id, managed) in &self.orders {
+            if *id == own_order || managed.order.terminal {
+                continue;
+            }
+            if managed.order.side != side {
+                return Err("reduce could match an own resting order".into());
+            }
+            reserved = reserved
+                .checked_add(managed.order.remaining_bound())
+                .ok_or("reduce exposure overflow")?;
+        }
+        if reserved
+            > self
+                .ledger
+                .position
+                .checked_abs()
+                .ok_or("position overflow")?
+        {
+            return Err("reduce exceeds confirmed inventory".into());
+        }
+        Ok(())
+    }
+    /// A prepared cancel, or a prepared reduce that the current position
+    /// still admits. A reduce that a later trip or fill made unsafe waits for
+    /// expiry instead of failing its send.
+    pub fn safety_sendable(&self, command_id: u64, now: u64) -> bool {
+        let Some(intent) = self.commands.get(&command_id) else {
+            return false;
+        };
+        if intent.status != CommandStatus::Prepared || now >= intent.expires_ns {
+            return false;
+        }
+        match &intent.command.action {
+            Action::Cancel { .. } => true,
+            Action::Reduce { side, lots, .. } => lots
+                .checked_mul(self.config.contract.units().lot)
+                .is_some_and(|quantity| self.check_reduce(command_id, *side, quantity).is_ok()),
+            _ => false,
+        }
+    }
+    fn session_expired(&self, now: u64) -> Result<bool> {
+        let Some(artifact) = &self.continuous else {
+            return Ok(false);
+        };
+        let end = artifact
+            .value
+            .slices
+            .first()
+            .ok_or("missing QVI terminal horizon")?
+            .time;
+        Ok(now >= artifact.expires_ns || now >= seconds_ns(end)?)
+    }
+    fn session_settled(&self) -> bool {
+        self.ledger.position == 0
+            && self.orders.values().all(|o| o.order.terminal)
+            && self.commands.values().all(|c| {
+                matches!(
+                    c.status,
+                    CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
+                )
+            })
+    }
+    /// The one reduce-only order the verified capabilities allow right now,
+    /// with its quantity in atoms, or the reason none can be sent.
+    fn exit_reduce(&self, now: u64) -> std::result::Result<(Action, i64), &'static str> {
+        if !self.position_confirmed {
+            return Err("position_unconfirmed");
+        }
+        if self.commands.values().any(|c| {
+            matches!(c.command.action, Action::Reduce { .. })
+                && matches!(
+                    c.status,
+                    CommandStatus::Waiting
+                        | CommandStatus::Prepared
+                        | CommandStatus::Attempted
+                        | CommandStatus::Unknown
+                )
+        }) {
+            return Err("reduce_in_flight");
+        }
+        let position = self.ledger.position;
+        let side = -position.signum();
+        let mut available = position.checked_abs().ok_or("position_overflow")?;
+        for managed in self.orders.values().filter(|o| !o.order.terminal) {
+            if managed.order.side != side {
+                return Err("own_order_on_opposite_side");
+            }
+            available = available.saturating_sub(managed.order.remaining_bound());
+        }
+        let contract = &self.config.contract;
+        let caps = &contract.capabilities;
+        let lot = contract.units().lot;
+        let whole = |quantity: i64| quantity / lot * lot;
+        if whole(available) <= 0 {
+            return Err("below_one_lot_or_covered_by_own_orders");
+        }
+        let side = side as i8;
+        // Preferred: an IOC limit at the observed touch. It is executable now
+        // and can never fill worse than that price; a market order cannot
+        // bound slippage, so it is used only when no limit exit is possible.
+        let mut refused = "no_reduce_capability";
+        if caps.reduce_only_limit {
+            match self.limit_exit(now, side, available) {
+                Ok(exit) => return Ok(exit),
+                Err(reason) => refused = reason,
+            }
+        }
+        if caps.reduce_only_market {
+            let Some(rules) = &contract.market_limits else {
+                return Err("missing_market_order_rules");
+            };
+            let quantity = whole(available.min(rules.max_quantity));
+            if quantity >= rules.min_quantity && quantity % rules.units.lot == 0 {
+                return Ok((
+                    Action::Reduce {
+                        side,
+                        lots: quantity / lot,
+                        limit: None,
+                    },
+                    quantity,
+                ));
+            }
+            refused = "outside_market_order_rules";
+        }
+        Err(refused)
+    }
+    fn limit_exit(
+        &self,
+        now: u64,
+        side: i8,
+        available: i64,
+    ) -> std::result::Result<(Action, i64), &'static str> {
+        let contract = &self.config.contract;
+        let lot = contract.units().lot;
+        if self.book.invalid.is_some()
+            || self
+                .system_health
+                .as_ref()
+                .is_some_and(|h| !h.book.is_usable(now))
+        {
+            return Err("no_usable_book_for_limit_exit");
+        }
+        let touch = if side < 0 {
+            self.book.bids.last_key_value()
+        } else {
+            self.book.asks.first_key_value()
+        };
+        let price = *touch.ok_or("no_touch_price_for_limit_exit")?.0;
+        let quantity = available.min(contract.limits.max_quantity) / lot * lot;
+        if quantity <= 0 || contract.limits.check(price, quantity, true).is_err() {
+            return Err("outside_limit_order_rules");
+        }
+        Ok((
+            Action::Reduce {
+                side,
+                lots: quantity / lot,
+                limit: Some(price / contract.units().tick),
+            },
+            quantity,
+        ))
+    }
+    /// One cancel per live own order whose state is settled, numbered from
+    /// `first_command_id`. Orders with a pending/UNKNOWN command are skipped
+    /// until that command is reconciled. Used by the latched emergency and by
+    /// the model-outage path, which cancels without any halt being latched.
+    pub fn resting_cancels(&self, first_command_id: u64) -> Result<Vec<Command>> {
+        let mut commands = Vec::new();
+        if !self.config.contract.capabilities.cancel {
+            return Ok(commands);
+        }
+        let mut id = first_command_id;
+        for (order_id, managed) in &self.orders {
+            if managed.order.terminal || managed.order.pending != Pending::None {
+                continue;
+            }
+            commands.push(Command {
+                id,
+                after_ack: Vec::new(),
+                action: Action::Cancel {
+                    key: crate::joint::market::OrderKey {
+                        id: *order_id,
+                        generation: managed.generation,
+                    },
+                },
+            });
+            id = id.checked_add(1).ok_or("emergency identity overflow")?;
+        }
+        Ok(commands)
+    }
+    /// Emergency derived from durable facts alone: the latched tier, its
+    /// reasons, the next bounded step and the inventory that step leaves.
+    /// Cancels go first and never wait for reconciliation. An order with a
+    /// pending/UNKNOWN command is skipped until that command is reconciled;
+    /// a cancel request never proves the inventory disappeared.
+    pub fn exit_plan(
+        &self,
+        now_ns: u64,
+        first_command_id: u64,
+    ) -> Result<Option<(SafeExit, Plan)>> {
+        let mut reasons: Vec<String> = self
+            .halted
+            .iter()
+            .filter(|r| r.as_str() != "reconciliation_required")
+            .cloned()
+            .collect();
+        if self.session_expired(now_ns)? {
+            if !self.session_settled() {
+                reasons.push("session_expired".into());
+            }
+        } else if self.health.as_ref().is_some_and(|h| {
+            now_ns < h.valid_until_ns
+                && now_ns < h.public_valid_until_ns
+                && now_ns < h.private_valid_until_ns
+                && now_ns >= h.strategy_valid_until_ns
+        }) {
+            reasons.push("strategy_permit_expired".into());
+        }
+        if reasons.is_empty() {
+            return Ok(None);
+        }
+        reasons.sort();
+        reasons.dedup();
+        let tier = reasons
+            .iter()
+            .map(|r| {
+                if self.reduce_halts.contains(r) {
+                    ExitTier::Reduce
+                } else {
+                    ExitTier::of(r)
+                }
+            })
+            .max()
+            .unwrap_or_default();
+        let mut commands = self.resting_cancels(first_command_id)?;
+        let id = first_command_id
+            .checked_add(commands.len() as u64)
+            .ok_or("emergency identity overflow")?;
+        let position = self.ledger.position;
+        let mut exit = SafeExit {
+            tier,
+            reasons,
+            residual_position: position,
+            residual_reason: None,
+        };
+        if position == 0 {
+            return Ok(Some((exit, Plan { commands })));
+        }
+        if tier == ExitTier::CancelOnly {
+            exit.residual_reason = Some("cancel_only_tier".into());
+        } else if !commands.is_empty() {
+            exit.residual_reason = Some("cancelling_own_orders_first".into());
+        } else {
+            match self.exit_reduce(now_ns) {
+                Ok((action, quantity)) => {
+                    commands.push(Command {
+                        id,
+                        after_ack: Vec::new(),
+                        action,
+                    });
+                    exit.residual_position = position - position.signum() * quantity;
+                    if exit.residual_position != 0 {
+                        exit.residual_reason = Some("beyond_one_reduce_order".into());
+                    }
+                }
+                Err(reason) => exit.residual_reason = Some(reason.into()),
+            }
+        }
+        Ok(Some((exit, Plan { commands })))
     }
     fn target(command: &Command) -> Result<u64> {
         match &command.action {
@@ -928,7 +1288,10 @@ impl State {
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_since_ns = None;
+                self.model_unavailable = None;
                 self.recovery = None;
+                self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
             Event::RequestPolicyChanged {
@@ -956,9 +1319,36 @@ impl State {
                 } else {
                     self.halted.insert("reconciliation_required".into());
                 }
+                // Fees, cash, order or command differences keep new risk
+                // locked but say nothing against the position itself.
+                // An unknown or unlisted venue order could match a reduce.
+                self.position_confirmed = !report.issues.iter().any(|issue| {
+                    matches!(
+                        issue.as_str(),
+                        "position_difference"
+                            | "fills_not_complete"
+                            | "orders_not_complete"
+                            | "missing_private_overlap"
+                    ) || issue.starts_with("private_overlap:")
+                        || issue.starts_with("external_order:")
+                }) && snapshot.orders.iter().all(|fact| {
+                    // Venue quantity still live on an own order beyond what the
+                    // kernel tracks (wrong side, larger, or one it closed)
+                    // could cross or self-match a reduce.
+                    let live = if fact.terminal {
+                        0
+                    } else {
+                        fact.total - fact.filled
+                    };
+                    live == 0
+                        || self.orders.get(&fact.id).is_some_and(|o| {
+                            o.order.side == fact.side && o.order.remaining_bound() >= live
+                        })
+                });
                 self.recovery = Some(report);
                 self.health = None;
                 self.safety.health = None;
+                self.activate_ready(snapshot.completed_ns)?;
             }
             Event::ClearTrip {
                 reason,
@@ -976,6 +1366,7 @@ impl State {
                     return Err("trip clear lacks current complete recovery evidence".into());
                 }
                 self.halted.remove(reason);
+                self.reduce_halts.remove(reason);
                 if self.halted.is_empty() {
                     self.safety.emergency_reason = None;
                 }
@@ -1013,6 +1404,52 @@ impl State {
                 self.model_fault = Some(reason.clone());
                 self.halted.insert("model_observation_unsupported".into());
                 self.safety.health = None;
+            }
+            Event::ModelUnavailable { reason, now_ns } => {
+                self.clock(*now_ns)?;
+                if self.continuous.is_none() || self.continuous_state.is_none() {
+                    return Err("model outage without an active posterior".into());
+                }
+                let unsent: Vec<_> = self
+                    .commands
+                    .iter()
+                    .filter(|(_, i)| {
+                        matches!(i.status, CommandStatus::Waiting | CommandStatus::Prepared)
+                            && matches!(
+                                i.command.action,
+                                Action::Post { .. } | Action::Amend { .. }
+                            )
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in unsent {
+                    let intent = self
+                        .commands
+                        .get(&id)
+                        .ok_or("missing unsent intent")?
+                        .clone();
+                    if intent.status == CommandStatus::Prepared {
+                        let target = Self::target(&intent.command)?;
+                        let order = self.orders.get_mut(&target).ok_or("missing unsent order")?;
+                        order.order.reject_command()?;
+                        if let Some(price) = intent.previous_price {
+                            order.price = price;
+                        }
+                    }
+                    let item = self.commands.get_mut(&id).ok_or("missing unsent command")?;
+                    item.status = CommandStatus::Abandoned;
+                    item.resolved_evidence = Some(reason.clone());
+                }
+                self.activate_ready(*now_ns)?;
+                self.continuous_state = None;
+                self.continuous_time = None;
+                self.continuous_since_ns = None;
+                self.last_continuous = None;
+                self.model_outages = self
+                    .model_outages
+                    .checked_add(1)
+                    .ok_or("model outage counter overflow")?;
+                self.model_unavailable = Some(reason.clone());
             }
             Event::EvidenceApplied { frame, applied_ns } => {
                 if *applied_ns < self.clock_ns
@@ -1311,7 +1748,9 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
+                self.model_unavailable = None;
                 self.halted.remove("model_observation_unsupported");
                 self.last_continuous = None;
             }
@@ -1355,7 +1794,9 @@ impl State {
                 }
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
+                self.model_unavailable = None;
                 self.halted.remove("model_observation_unsupported");
             }
             Event::InstallContinuous {
@@ -1384,6 +1825,8 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_since_ns = None;
+                self.model_unavailable = None;
             }
             Event::ContinuousEvidence {
                 flow_id,
@@ -1418,6 +1861,9 @@ impl State {
                     label.as_deref(),
                     options,
                 )?;
+                // Observation contract before support: the released value axes
+                // bound the received state, not the model's own prediction.
+                let next = artifact.condition(self, &next, received)?;
                 artifact.value.domain.weights(&next)?;
                 artifact.check_received(self, &next, received)?;
                 self.continuous_resources = artifact
@@ -1569,7 +2015,12 @@ impl State {
                     maintenance_and_exit: self.config.contract.required_margin(notional)?,
                     free_margin: h.free_margin,
                 });
-                self.safety.check_budget(&self.config.mandate)?;
+                // Account facts are evidence. An exhausted loss or margin
+                // budget latches a reduce-tier halt; rejecting the facts
+                // would stop the service with the position still open.
+                if self.safety.check_budget(&self.config.mandate).is_err() {
+                    self.halted.insert("risk_budget_exceeded".into());
+                }
                 if self.official_mark.is_none() {
                     self.official_mark = Some(crate::facts::OfficialMark {
                         price_atoms: h.mark_price,
@@ -1598,6 +2049,24 @@ impl State {
                     .any(|c| !matches!(c.action, Action::Cancel { .. } | Action::Reduce { .. }))
                 {
                     return Err("risk-increasing plans require the unified controller".into());
+                }
+                self.prepare(plan, *now_ns, *expires_ns)?;
+            }
+            Event::SafeExit {
+                exit,
+                plan,
+                now_ns,
+                expires_ns,
+            } => {
+                let first = plan.commands.first().ok_or("empty safe-exit plan")?.id;
+                let (expected, derived) = self
+                    .exit_plan(*now_ns, first)?
+                    .ok_or("no emergency is latched")?;
+                if expected != *exit
+                    || crate::joint::controller::fingerprint(&derived)?
+                        != crate::joint::controller::fingerprint(plan)?
+                {
+                    return Err("safe-exit plan differs from the kernel derivation".into());
                 }
                 self.prepare(plan, *now_ns, *expires_ns)?;
             }
@@ -1681,22 +2150,10 @@ impl State {
                 match &intent.command.action {
                     Action::Cancel { .. } => {}
                     Action::Reduce { side, lots, .. } => {
-                        self.reconciled(*now_ns)?;
                         let quantity = lots
                             .checked_mul(self.config.contract.units().lot)
                             .ok_or("reduce quantity overflow")?;
-                        if i64::from(*side) != -self.ledger.position.signum()
-                            || quantity
-                                > self
-                                    .ledger
-                                    .position
-                                    .checked_abs()
-                                    .ok_or("position overflow")?
-                        {
-                            return Err(
-                                "reduce intent no longer matches confirmed inventory".into()
-                            );
-                        }
+                        self.check_reduce(*command_id, *side, quantity)?;
                     }
                     _ => self.check_risk(*now_ns)?,
                 }
@@ -1711,7 +2168,14 @@ impl State {
                 {
                     return Err("independent health/deadman gate is not armed".into());
                 }
-                self.safety.check_budget(&self.config.mandate)?;
+                // Cancels and reduce-only orders only lower risk: they need
+                // neither a health permit nor remaining loss/margin budget.
+                if matches!(
+                    intent.command.action,
+                    Action::Post { .. } | Action::Amend { .. }
+                ) {
+                    self.safety.check_budget(&self.config.mandate)?;
+                }
                 let (kind, purpose) = match &intent.command.action {
                     Action::Post { .. } => ("place", crate::request_budget::Purpose::IncreaseRisk),
                     Action::Amend { .. } => ("amend", crate::request_budget::Purpose::IncreaseRisk),
@@ -1763,6 +2227,7 @@ impl State {
                     .order
                     .timeout();
                 self.health = None;
+                self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
             Event::Receipt(receipt) => {
@@ -1845,6 +2310,7 @@ impl State {
                     return Err("execution side mismatch".into());
                 }
                 let position_delta = order.order.fill(trade.id, trade.quantity)?;
+                order.order.close_if_filled();
                 if self.ledger.trade(trade.clone())? != position_delta {
                     return Err("ledger and order fill identity disagree".into());
                 }
@@ -1856,14 +2322,20 @@ impl State {
                 self.health = None;
                 self.safety.health = None;
             }
-            Event::Trip { reason } => {
+            Event::Trip { reason } | Event::TripReduce { reason } => {
                 if reason.trim().is_empty() {
                     return Err("empty core halt reason".into());
                 }
                 self.halted.insert(reason.clone());
+                if matches!(event, Event::TripReduce { .. }) {
+                    self.reduce_halts.insert(reason.clone());
+                }
                 self.health = None;
                 self.safety.health = None;
                 self.safety.emergency_reason = Some(reason.clone());
+                // An external fault may have hidden fills: cancel at once,
+                // but reduce only after the position is reconciled again.
+                self.position_confirmed = false;
             }
             Event::Restart => {
                 let command_ids: Vec<_> = self.commands.keys().copied().collect();
@@ -1904,16 +2376,18 @@ impl State {
                 self.requests.budget.after_restart();
                 self.recovery = None;
                 self.safety.restart();
-                // Retain release identity and spent risk resources. A gap cannot
-                // reset session capital or reuse the original calibration prior.
-                if self.continuous.is_some() {
-                    self.model_fault = Some("restart requires causal posterior recovery".into());
-                    self.halted.insert("model_observation_unsupported".into());
+                // Retain release identity, spent risk resources and outage count.
+                // The posterior is not durable state: the session rewarms it from
+                // the release prior under that release's recovery contract.
+                if self.continuous.is_some() && self.model_fault.is_none() {
+                    self.model_unavailable = Some("restart requires posterior rewarm".into());
                 }
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_since_ns = None;
                 self.health = None;
+                self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
         }
@@ -1939,13 +2413,80 @@ impl Engine {
     pub fn set_journal_maximum_bytes(&mut self, limit: u64) -> Result<()> {
         self.journal.set_maximum_bytes(limit)
     }
+    /// See `Journal::set_reserves`. Near the soft watermark the engine latches
+    /// `WAL_BUDGET_HALT`, so the scheduler turns to cancel/reduce work while the
+    /// remaining bytes can still record it.
+    pub fn set_journal_reserves(&mut self, soft: u64, reserved: u64) -> Result<()> {
+        self.journal.set_reserves(soft, reserved)
+    }
     pub fn state(&self) -> &State {
         &self.state
     }
+    /// Byte-budget class of an event. Only records that can add or re-enable
+    /// exposure are Risk; public market data is Routine; everything an exit,
+    /// reconciliation or halt needs is Safety.
+    pub fn journal_class(&self, event: &Event) -> Class {
+        let public = |frame: &crate::input::Frame| {
+            use crate::input::Fact;
+            !frame.source.starts_with("private")
+                && frame.facts.iter().all(|fact| {
+                    matches!(
+                        fact,
+                        Fact::OfficialMark(_)
+                            | Fact::ReferencePrice(_)
+                            | Fact::PublicTrade(_)
+                            | Fact::Ticker(_)
+                            | Fact::BookSnapshot(_)
+                            | Fact::BookDelta(_)
+                    )
+                })
+        };
+        match event {
+            Event::Attempt { command_id, .. } => {
+                match self
+                    .state
+                    .commands
+                    .get(command_id)
+                    .map(|i| &i.command.action)
+                {
+                    Some(Action::Cancel { .. } | Action::Reduce { .. }) => Class::Safety,
+                    _ => Class::Risk,
+                }
+            }
+            Event::ContinuousDecision { .. }
+            | Event::InstallContinuous { .. }
+            | Event::ReplaceObservedModel { .. }
+            | Event::ObservedPrior { .. } => Class::Risk,
+            Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
+            Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
+                Class::Routine
+            }
+            Event::OfficialMark(_)
+            | Event::ReferencePrice(_)
+            | Event::PublicTrade(_)
+            | Event::Ticker(_)
+            | Event::BookSnapshot(_)
+            | Event::BookDelta(_)
+            | Event::ContinuousEvidence { .. } => Class::Routine,
+            _ => Class::Safety,
+        }
+    }
     pub fn apply(&mut self, event: Event) -> Result<u64> {
+        // One maximum frame early, so the halt is durable before any Risk
+        // record can be refused for budget.
+        if self.journal.risk_headroom_exhausted() && !self.state.halted.contains(WAL_BUDGET_HALT) {
+            self.commit(Event::Trip {
+                reason: WAL_BUDGET_HALT.into(),
+            })?;
+        }
+        self.commit(event)
+    }
+    fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
-        let sequence = self.journal.append(&event)?;
+        let sequence = self
+            .journal
+            .append_class(&event, self.journal_class(&event))?;
         self.state = next;
         Ok(sequence)
     }
@@ -2007,71 +2548,49 @@ impl Engine {
         })?;
         Ok(proposal)
     }
-    /// End-of-session and emergency cancellation do not depend on forecasts.
-    /// A pending/UNKNOWN command must be reconciled before another command on
-    /// that order; a cancel request never proves the inventory disappeared.
+    /// The command part of [`State::exit_plan`] at the kernel clock; empty
+    /// when no emergency is latched or nothing can be sent yet.
     pub fn emergency_plan(&self, first_command_id: u64) -> Result<Plan> {
-        let mut commands = Vec::new();
-        let mut id = first_command_id;
-        for (order_id, managed) in &self.state.orders {
-            if managed.order.terminal {
-                continue;
-            }
-            if managed.order.pending != Pending::None {
-                return Err("reconcile pending order before emergency continuation".into());
-            }
-            commands.push(Command {
-                id,
-                after_ack: Vec::new(),
-                action: Action::Cancel {
-                    key: crate::joint::market::OrderKey {
-                        id: *order_id,
-                        generation: managed.generation,
-                    },
+        Ok(self
+            .state
+            .exit_plan(self.state.clock_ns, first_command_id)?
+            .map_or_else(
+                || Plan {
+                    commands: Vec::new(),
                 },
-            });
-            id = id.checked_add(1).ok_or("emergency identity overflow")?;
-        }
-        if commands.is_empty() && self.state.ledger.position != 0 {
-            let lot = self.state.config.contract.units().lot;
-            let quantity = self
-                .state
-                .ledger
-                .position
-                .checked_abs()
-                .ok_or("position overflow")?;
-            if quantity % lot != 0 {
-                return Err("residual inventory cannot be represented in model lots".into());
-            }
-            commands.push(Command {
-                id,
-                after_ack: Vec::new(),
-                action: Action::Reduce {
-                    side: -self.state.ledger.position.signum() as i8,
-                    lots: quantity / lot,
-                    limit: None,
-                },
-            });
-        }
-        Ok(Plan { commands })
+                |(_, plan)| plan,
+            ))
     }
     pub fn resume(path: &Path, max_record: usize) -> Result<Self> {
-        let (journal, records) = Journal::resume(path, max_record)?;
+        Self::resume_with_policy(path, max_record, TailPolicy::Strict).map(|(engine, _)| engine)
+    }
+    /// As `resume`; under `TailPolicy::RepairTorn` an incomplete final record
+    /// is quarantined and dropped before replay, and reported to the caller.
+    pub fn resume_with_policy(
+        path: &Path,
+        max_record: usize,
+        policy: TailPolicy,
+    ) -> Result<(Self, Option<TornTail>)> {
+        // Replay inside the visitor: a repair happens only after every complete
+        // record has been accepted by the state machine.
         let mut state: Option<State> = None;
-        for record in records {
-            let event: Event = serde_json::from_value(record.payload).map_err(|e| e.to_string())?;
-            match (&mut state, event) {
-                (None, Event::Initialize(config)) => state = Some(State::new(*config)?),
-                (Some(state), event) => state.apply_inner(&event)?,
-                _ => return Err("core journal missing initialization".into()),
-            }
-        }
+        let (journal, repaired) =
+            Journal::resume_with_policy(path, max_record, policy, |record| {
+                let event: Event =
+                    serde_json::from_value(record.payload.clone()).map_err(|e| e.to_string())?;
+                match (&mut state, event) {
+                    (None, Event::Initialize(config)) => state = Some(State::new(*config)?),
+                    (Some(state), event) => state.apply_inner(&event)?,
+                    _ => return Err("core journal missing initialization".into()),
+                }
+                Ok(())
+            })?;
         let mut engine = Self {
             state: state.ok_or("empty core journal")?,
             journal,
         };
         engine.apply(Event::Restart)?;
-        Ok(engine)
+        Ok((engine, repaired))
     }
 }
 
@@ -2090,15 +2609,27 @@ fn seconds_ns(seconds: f64) -> Result<u64> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Work {
     Reconcile,
-    ExpireUnsent { at_ns: u64 },
+    ExpireUnsent {
+        at_ns: u64,
+    },
     RefreshPublicBook,
     RefreshHealth,
     RenewDeadman,
-    DecideContinuous { at_ns: u64 },
-    Submit { command_id: u64 },
-    Emergency { plan: Plan },
+    DecideContinuous {
+        at_ns: u64,
+    },
+    Submit {
+        command_id: u64,
+    },
+    Emergency {
+        plan: Plan,
+        #[serde(default)]
+        exit: SafeExit,
+    },
     FinishSession,
-    WaitUntil { at_ns: u64 },
+    WaitUntil {
+        at_ns: u64,
+    },
 }
 impl Engine {
     /// Scheduler is deliberately independent of network I/O. It emits work
@@ -2114,6 +2645,25 @@ impl Engine {
         }) {
             return Ok(Work::ExpireUnsent { at_ns: now_ns });
         }
+        // Safe exit first: cancels and reduce-only orders wait for neither
+        // reconciliation, a public book refresh nor fresh health.
+        let exit = self.state.exit_plan(now_ns, next_command_id)?;
+        if let Some((exit, plan)) = &exit
+            && !plan.commands.is_empty()
+        {
+            return Ok(Work::Emergency {
+                plan: plan.clone(),
+                exit: exit.clone(),
+            });
+        }
+        let exit = exit.map(|(exit, _)| exit);
+        // Latched emergency with nothing to send now: report the residual.
+        let idle = |exit: Option<SafeExit>| Work::Emergency {
+            plan: Plan {
+                commands: Vec::new(),
+            },
+            exit: exit.unwrap_or_default(),
+        };
         if self
             .state
             .commands
@@ -2125,13 +2675,15 @@ impl Engine {
         if self.state.book.invalid.is_some() {
             return Ok(Work::RefreshPublicBook);
         }
+        if self.state.halted.contains("reconciliation_required")
+            || exit
+                .as_ref()
+                .is_some_and(|e| e.residual_reason.as_deref() == Some("position_unconfirmed"))
+        {
+            return Ok(Work::Reconcile);
+        }
         if !self.state.halted.is_empty() {
-            if self.state.halted.contains("reconciliation_required") {
-                return Ok(Work::Reconcile);
-            }
-            return Ok(Work::Emergency {
-                plan: self.emergency_plan(next_command_id)?,
-            });
+            return Ok(idle(exit));
         }
         let health = match &self.state.health {
             Some(h)
@@ -2144,35 +2696,14 @@ impl Engine {
             _ => return Ok(Work::RefreshHealth),
         };
         if now_ns >= health.strategy_valid_until_ns {
-            return Ok(Work::Emergency {
-                plan: self.emergency_plan(next_command_id)?,
-            });
+            return Ok(idle(exit));
         }
-        if let Some(artifact) = &self.state.continuous {
-            let end = artifact
-                .value
-                .slices
-                .first()
-                .ok_or("missing QVI terminal horizon")?
-                .time;
-            if now_ns >= artifact.expires_ns || now_ns >= seconds_ns(end)? {
-                if self.state.ledger.position == 0
-                    && self.state.orders.values().all(|o| o.order.terminal)
-                    && self.state.commands.values().all(|c| {
-                        matches!(
-                            c.status,
-                            CommandStatus::Confirmed
-                                | CommandStatus::Rejected
-                                | CommandStatus::Abandoned
-                        )
-                    })
-                {
-                    return Ok(Work::FinishSession);
-                }
-                return Ok(Work::Emergency {
-                    plan: self.emergency_plan(next_command_id)?,
-                });
-            }
+        if self.state.session_expired(now_ns)? {
+            return Ok(if self.state.session_settled() {
+                Work::FinishSession
+            } else {
+                idle(exit)
+            });
         }
         // No send is automatically replayed. Attempted commands need a response
         // or an explicit timeout event, even when a scheduler is called twice.
@@ -2261,15 +2792,36 @@ impl Engine {
         destination: &Path,
         max_record: usize,
         maximum_records: usize,
-        mut progress: impl FnMut() -> Result<()>,
+        progress: impl FnMut() -> Result<()>,
     ) -> Result<Self> {
+        Self::fork_recovery_with_policy(
+            source,
+            destination,
+            max_record,
+            maximum_records,
+            TailPolicy::Strict,
+            progress,
+        )
+        .map(|(engine, _)| engine)
+    }
+    /// As `fork_recovery`; under `TailPolicy::RepairTorn` an incomplete final
+    /// source record is left out of the fork and reported. The source file is
+    /// read-only here and is never truncated.
+    pub fn fork_recovery_with_policy(
+        source: &Path,
+        destination: &Path,
+        max_record: usize,
+        maximum_records: usize,
+        policy: TailPolicy,
+        mut progress: impl FnMut() -> Result<()>,
+    ) -> Result<(Self, Option<TornTail>)> {
         if source == destination || maximum_records == 0 {
             return Err("invalid emergency journal bounds".into());
         }
-        let reader = Journal::reader(source, max_record)?;
+        let mut reader = Journal::reader_with_policy(source, max_record, policy)?;
         let mut journal = Journal::create(destination, max_record)?;
         let mut state = None;
-        for (index, row) in reader.enumerate() {
+        for (index, row) in reader.by_ref().enumerate() {
             if index >= maximum_records {
                 return Err("source journal exceeds takeover record bound".into());
             }
@@ -2291,6 +2843,116 @@ impl Engine {
         engine.apply(Event::Trip {
             reason: "watchdog_takeover".into(),
         })?;
-        Ok(engine)
+        Ok((engine, reader.torn().cloned()))
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+impl Engine {
+    /// Test seam: a journal that begins at an arbitrary state, so adapter tests
+    /// can hold orders a synthetic model cannot produce. Not replayable.
+    pub fn from_state(path: &Path, state: State, max_record: usize) -> Result<Self> {
+        let mut journal = Journal::create(path, max_record)?;
+        journal.append(&Event::Initialize(Box::new(state.config.clone())))?;
+        Ok(Self { state, journal })
+    }
+}
+
+#[cfg(test)]
+mod journal_class_tests {
+    use super::*;
+    use crate::joint::market::OrderKey;
+
+    fn intent(id: u64, action: Action) -> Intent {
+        Intent {
+            command: Command {
+                id,
+                after_ack: vec![],
+                action,
+            },
+            status: CommandStatus::Prepared,
+            created_ns: 0,
+            expires_ns: 1,
+            rule_version: 0,
+            account_version: 0,
+            resolved_evidence: None,
+            receipt: None,
+            request_serial: None,
+            previous_price: None,
+        }
+    }
+
+    #[test]
+    fn only_exit_attempts_may_use_the_safety_reserve() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "journal-class-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut engine = Engine::create(&dir.join("core.wal"), config, 1 << 20).unwrap();
+        let key = OrderKey {
+            id: 1,
+            generation: 1,
+        };
+        let actions = [
+            (
+                Action::Post {
+                    key: key.clone(),
+                    side: 1,
+                    price: 99,
+                    lots: 1,
+                },
+                Class::Risk,
+            ),
+            (
+                Action::Amend {
+                    key: key.clone(),
+                    new_generation: 2,
+                    price: 98,
+                    total_lots: 1,
+                },
+                Class::Risk,
+            ),
+            (Action::Cancel { key }, Class::Safety),
+            (
+                Action::Reduce {
+                    side: -1,
+                    lots: 1,
+                    limit: None,
+                },
+                Class::Safety,
+            ),
+        ];
+        for (id, (action, class)) in (1..).zip(actions) {
+            engine.state.commands.insert(id, intent(id, action));
+            let attempt = Event::Attempt {
+                command_id: id,
+                now_ns: 0,
+                accounting_time: crate::request_budget::TimeRange {
+                    lower_ms: 0,
+                    upper_ms: 1,
+                },
+            };
+            assert_eq!(engine.journal_class(&attempt), class, "command {id}");
+        }
+        // An attempt the state cannot resolve is treated as risk.
+        let unknown = Event::Attempt {
+            command_id: 99,
+            now_ns: 0,
+            accounting_time: crate::request_budget::TimeRange {
+                lower_ms: 0,
+                upper_ms: 1,
+            },
+        };
+        assert_eq!(engine.journal_class(&unknown), Class::Risk);
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

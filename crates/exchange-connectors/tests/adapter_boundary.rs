@@ -31,7 +31,7 @@ fn options() -> Options {
         private: false,
         origin: Instant::now(),
         base_ns: 1,
-        restart: Arc::new(AtomicBool::new(false)),
+        restart: Default::default(),
         stop: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -371,7 +371,7 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
         private: false,
         origin: Instant::now(),
         base_ns: 1,
-        restart: Arc::new(AtomicBool::new(false)),
+        restart: Default::default(),
         stop: Arc::new(AtomicBool::new(false)),
     };
     let err = registry

@@ -5,7 +5,7 @@ use crate::{
     auth::Credentials,
     execution::{Binding, DispatchOptions},
     market::MarketAdapter,
-    observation_bridge::{self, ModelRelease, SupportDomain},
+    observation_bridge::{self, ModelRecovery, ModelRelease, SupportDomain},
     private::{self, FillRegistry},
     rest::Client,
 };
@@ -40,6 +40,8 @@ struct ModelIngress {
     batch_labels: BTreeMap<String, Option<String>>,
     initial_flow: String,
     maximum_market_age_ns: u64,
+    #[serde(default)]
+    recovery: Option<ModelRecovery>,
 }
 
 impl Session {
@@ -98,6 +100,7 @@ impl Session {
             batch_labels: release.batch_labels,
             initial_flow: release.initial_flow,
             maximum_market_age_ns: release.maximum_market_age_ns,
+            recovery: release.recovery,
         });
         Ok(())
     }
@@ -147,7 +150,12 @@ impl Session {
         let book = if let Some(reason) = &state.book.invalid {
             FeedHealth::invalid(reason.clone())
         } else {
-            received(Some(state.book.receive_ns), None)?
+            // A valid book stays current while the connection that carries
+            // it is proven alive: a quiet market is not a stale book.
+            received(
+                Some(state.book.receive_ns.max(self.last_public_transport_ns)),
+                None,
+            )?
         };
         let reference = received(
             state
@@ -177,7 +185,11 @@ impl Session {
             state.health.as_ref().map(|h| h.observed_ns),
             state.health.as_ref().map(|h| h.valid_until_ns),
         )?;
-        let model = if let Some(reason) = &state.model_fault {
+        let model = if let Some(reason) = state
+            .model_fault
+            .as_ref()
+            .or(state.model_unavailable.as_ref())
+        {
             FeedHealth::invalid(reason.clone())
         } else {
             received(
@@ -218,6 +230,13 @@ impl Session {
         if engine.state().model_fault.is_some() {
             return Ok(());
         }
+        if config.recovery.is_none()
+            && let Some(reason) = engine.state().model_unavailable.clone()
+        {
+            // No released recovery contract: an outage stays latched.
+            engine.apply(Event::ModelFault { reason })?;
+            return Ok(());
+        }
         // Bootstrap lacks a book/reference/mark by construction. This is not a
         // likelihood event and must not initialize a fictional posterior.
         if let Some(h) = &engine.state().system_health {
@@ -249,8 +268,13 @@ impl Session {
                 .as_ref()
                 .ok_or("fixed model absent")?;
             if engine.state().continuous_state.is_none() {
+                let initial = if config.recovery.is_some() {
+                    artifact.rewarm(engine.state(), &config.initial, &received)?
+                } else {
+                    artifact.condition(engine.state(), &config.initial, &received)?
+                };
                 engine.apply(Event::ObservedPrior {
-                    initial: Box::new(config.initial.clone()),
+                    initial: Box::new(initial),
                     model_hash: mm_core::joint::controller::fingerprint(&artifact.model)?,
                     evidence_hash: config.prior_evidence_hash.clone(),
                     received: Box::new(received.clone()),
@@ -300,14 +324,99 @@ impl Session {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or("command id overflow")?;
-            if matches!(engine.next_work(now_ns, id)?, Work::DecideContinuous { .. }) {
+            // A scheduler that cannot plan (e.g. halted with a pending order) is
+            // not model evidence; the driver surfaces it on its own call.
+            if matches!(
+                engine.next_work(now_ns, id),
+                Ok(Work::DecideContinuous { .. })
+            ) && Self::warm(engine, config, now_ns)
+            {
                 engine.decide_continuous(received, now_ns)?;
             }
             Ok(())
         })();
         if let Err(reason) = result {
-            engine.apply(Event::ModelFault { reason })?;
+            match &config.recovery {
+                None => {
+                    engine.apply(Event::ModelFault { reason })?;
+                }
+                // Already unavailable: retried on later evidence, nothing to record.
+                Some(_) if engine.state().continuous_state.is_none() => {}
+                Some(policy) if engine.state().model_outages >= policy.maximum_rewarms => {
+                    engine.apply(Event::ModelFault {
+                        reason: format!("model outage bound exhausted: {reason}"),
+                    })?;
+                }
+                Some(_) => {
+                    engine.apply(Event::ModelUnavailable { reason, now_ns })?;
+                }
+            }
         }
+        if let Some(policy) = &config.recovery
+            && !Self::warm(engine, config, now_ns)
+        {
+            Self::cancel_resting(engine, policy, now_ns)?;
+        }
+        Ok(())
+    }
+    /// The posterior exists and has filtered for the released warm-up time.
+    fn warm(engine: &Engine, config: &ModelIngress, now_ns: u64) -> bool {
+        let Some(policy) = &config.recovery else {
+            return true;
+        };
+        engine
+            .state()
+            .continuous_since_ns
+            .and_then(|t| t.checked_add(policy.warmup_ns))
+            .is_some_and(|t| now_ns >= t)
+    }
+    /// While the model cannot decide, resting quotes are withdrawn through the
+    /// cancel lane. Only when the scheduler would otherwise ask the model, so
+    /// reconciliation, deadman renewal and in-flight commands keep priority.
+    fn cancel_resting(engine: &mut Engine, policy: &ModelRecovery, now_ns: u64) -> Result<()> {
+        use mm_core::engine::CommandStatus;
+        let state = engine.state();
+        if state.commands.values().any(|c| {
+            !matches!(
+                c.status,
+                CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
+            )
+        }) || state.orders.values().all(|o| o.order.terminal)
+        {
+            return Ok(());
+        }
+        let id = state
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command id overflow")?;
+        if !matches!(
+            engine.next_work(now_ns, id),
+            Ok(Work::DecideContinuous { .. })
+        ) {
+            return Ok(());
+        }
+        // The outage is not a halt, so the latched emergency plan is empty
+        // here; ask the kernel for the cancels directly. Orders with pending
+        // commands are skipped (and excluded above) until reconciled.
+        let Ok(commands) = state.resting_cancels(id) else {
+            return Ok(());
+        };
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let expires_ns = now_ns
+            .checked_add(policy.cancel_ttl_ns)
+            .ok_or("cancel deadline overflow")?;
+        // A refused cancel leaves core state unchanged and is retried next turn.
+        let _ = engine.apply(Event::Prepare {
+            plan: mm_core::joint::control::Plan { commands },
+            now_ns,
+            expires_ns,
+        });
         Ok(())
     }
     /// All registered adapters, including synthetic sources, use this boundary.
@@ -346,17 +455,31 @@ impl Session {
     ) -> Result<Option<u64>> {
         self.binding.bind_engine(engine)?;
         let mut next = self.market.clone();
-        if let Some(frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)? {
+        // Any frame on the public connection proves it alive at `receive_ns`;
+        // health derived while committing this frame must already see that.
+        let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
+        let committed = (|| {
+            let Some(frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)? else {
+                self.refresh_health(engine, apply_ns)?;
+                return Ok(None);
+            };
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when statistical observations are not supported. Do not
             // attach a placeholder ContinuousObservation without Delivered.
             // Commit adapter cursors only after the core accepts the frame.
-            let seq = self.canonical(engine, frame, apply_ns)?;
-            self.market = next;
-            self.last_public_transport_ns = receive_ns;
-            Ok(Some(seq))
-        } else {
-            Ok(None)
+            self.canonical(engine, frame, apply_ns).map(Some)
+        })();
+        match committed {
+            // A frame without facts leaves the book unchanged but may still
+            // advance adapter cursors (the Binance snapshot bridge).
+            Ok(sequence) => {
+                self.market = next;
+                Ok(sequence)
+            }
+            Err(reason) => {
+                self.last_public_transport_ns = previous;
+                Err(reason)
+            }
         }
     }
     pub fn private(&mut self, engine: &mut Engine, raw: &[u8], receive_ns: u64) -> Result<u64> {
@@ -658,17 +781,9 @@ impl Session {
         let safety_command = engine
             .state()
             .commands
-            .iter()
-            .find(|(_, i)| {
-                i.status == mm_core::engine::CommandStatus::Prepared
-                    && now < i.expires_ns
-                    && matches!(
-                        i.command.action,
-                        mm_core::joint::control::Action::Cancel { .. }
-                            | mm_core::joint::control::Action::Reduce { .. }
-                    )
-            })
-            .map(|(id, _)| *id);
+            .keys()
+            .copied()
+            .find(|id| engine.state().safety_sendable(*id, now));
         let work = if let Some(command_id) = safety_command {
             Work::Submit { command_id }
         } else {
@@ -709,12 +824,13 @@ impl Session {
                 engine.apply(Event::ExpireUnsent { now_ns: at_ns })?;
                 Ok(Step::Progress)
             }
-            Work::Emergency { ref plan } if !plan.commands.is_empty() => {
+            Work::Emergency { ref plan, ref exit } if !plan.commands.is_empty() => {
                 let lifetime = options
                     .maximum_admission_ns
                     .checked_mul(3)
                     .ok_or("emergency lifetime overflow")?;
-                engine.apply(Event::Prepare {
+                engine.apply(Event::SafeExit {
+                    exit: exit.clone(),
                     plan: plan.clone(),
                     now_ns: now,
                     expires_ns: now

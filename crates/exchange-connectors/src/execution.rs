@@ -8,7 +8,7 @@ use crate::{
 };
 use mm_core::{
     contracts::Contract,
-    engine::{Engine, Event, State},
+    engine::{CommandStatus, Engine, Event, Receipt, State},
     fencing::Authority,
     handoff::{self, MonotonicClock},
     joint::{
@@ -308,13 +308,10 @@ impl handoff::Sender for Sender<'_> {
             self.timestamp_ms,
         )?;
         let payload = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-        let successful = response.complete
-            && (200..300).contains(&response.status)
-            && serde_json::from_slice::<serde_json::Value>(&response.body)
-                .is_ok_and(|v| v["result"] != "error" && v.get("error").is_none());
+        let complete = response.complete;
         self.response = Some(response);
-        if !successful {
-            return Err("HTTP result requires reconciliation; no retry".into());
+        if !complete {
+            return Err("incomplete HTTP response requires reconciliation; no retry".into());
         }
         Ok(handoff::Response {
             evidence_hash: hash(&payload),
@@ -388,7 +385,7 @@ pub fn dispatch(
         response: None,
     };
     let upper = options.accounting_time.upper_ms;
-    let outcome = handoff::dispatch(
+    let mut outcome = handoff::dispatch(
         engine,
         id,
         options.accounting_time,
@@ -418,14 +415,72 @@ pub fn dispatch(
                     .unwrap_or(u64::MAX),
             })?;
         }
+        if let Some(evidence) = &outcome.response
+            && awaiting_response(engine, id)
+        {
+            outcome.uncertainty = settle(engine, binding, id, &response, &evidence.evidence_hash);
+            if outcome.uncertainty.is_some() {
+                engine.apply(Event::Timeout { command_id: id })?;
+            }
+        }
     }
     Ok(outcome)
 }
+fn awaiting_response(engine: &Engine, id: u64) -> bool {
+    engine
+        .state()
+        .commands
+        .get(&id)
+        .is_some_and(|i| i.status == CommandStatus::Attempted)
+}
+/// Books what the exchange said about a delivered write (see `outcome`).
+/// A stated refusal releases the command in this step; a stated acceptance
+/// confirms it. Returns the reason when neither is proven: the caller must
+/// then mark the command unknown, which keeps its risk and forbids resending.
+fn settle(
+    engine: &mut Engine,
+    binding: &Binding,
+    id: u64,
+    response: &Response,
+    evidence_hash: &str,
+) -> Option<String> {
+    use crate::outcome::{Operation, Verdict, classify};
+    let state = engine.state();
+    let action = &state.commands.get(&id)?.command.action;
+    let receipt = match classify(binding, Operation::of(action), response) {
+        Verdict::NotExecuted(_) => Ok(refusal(id, evidence_hash.into())),
+        // An immediate order is only complete with its executions and final
+        // state; the acknowledgement alone would leave it looking live.
+        Verdict::Accepted(_) if matches!(action, Action::Reduce { .. }) => {
+            Err("reduce acknowledgement awaits execution evidence".into())
+        }
+        Verdict::Accepted(order) => {
+            crate::reconcile::receipt(binding, state, id, &order, state.clock_ns).map(|mut r| {
+                r.evidence = evidence_hash.into();
+                r
+            })
+        }
+        Verdict::Unknown(reason) => Err(reason),
+    };
+    receipt.and_then(|r| engine.apply(Event::Receipt(r))).err()
+}
+fn refusal(command_id: u64, evidence: String) -> Receipt {
+    Receipt {
+        command_id,
+        accepted: false,
+        total: 0,
+        filled: 0,
+        terminal: false,
+        evidence,
+    }
+}
 
 /// At most one bounded order write, with no Engine or WAL in the I/O worker.
-/// Dropping/cancelling this handle never releases the admitted UNKNOWN risk.
+/// Dropping/cancelling this handle never releases the admitted risk; only
+/// `poll` does, on a stated refusal or when the worker never reached the socket.
 pub struct AsyncDispatch {
     id: u64,
+    binding: Binding,
     upper_server_ms: u64,
     maximum_response_bytes: usize,
     permit: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -559,6 +614,7 @@ impl AsyncDispatch {
         }
         Ok(Self {
             id,
+            binding: binding.clone(),
             upper_server_ms: options.accounting_time.upper_ms,
             maximum_response_bytes,
             permit,
@@ -609,22 +665,45 @@ impl AsyncDispatch {
                         command_id: self.id,
                         evidence_hash: evidence_hash.clone(),
                     })?;
+                    let uncertainty = if awaiting_response(engine, self.id) {
+                        settle(engine, &self.binding, self.id, &raw, &evidence_hash)
+                    } else {
+                        Some("order write requires private/query reconciliation".into())
+                    };
                     response = Some(handoff::Response {
                         evidence_hash,
                         payload,
                     });
+                    uncertainty
+                } else {
+                    Some("order response outside bounded evidence contract".into())
                 }
-                // A transport ACK never confirms an order or frees its risk.
-                Some("order write requires private/query reconciliation".into())
+            }
+            // The worker stopped before the socket handoff: nothing was sent,
+            // so nothing can exist at the exchange.
+            Err(reason)
+                if !self.started.load(std::sync::atomic::Ordering::Acquire)
+                    && awaiting_response(engine, self.id) =>
+            {
+                engine
+                    .apply(Event::Receipt(refusal(
+                        self.id,
+                        format!("not-sent:{reason}"),
+                    )))
+                    .err()
+                    .map(|e| format!("{reason}; {e}"))
             }
             Err(reason) => Some(reason),
         };
-        if engine.state().commands.get(&self.id).is_some_and(|i| {
-            matches!(
-                i.status,
-                mm_core::engine::CommandStatus::Attempted | mm_core::engine::CommandStatus::Unknown
-            )
-        }) {
+        if uncertainty.is_some()
+            && engine.state().commands.get(&self.id).is_some_and(|i| {
+                matches!(
+                    i.status,
+                    mm_core::engine::CommandStatus::Attempted
+                        | mm_core::engine::CommandStatus::Unknown
+                )
+            })
+        {
             engine.apply(Event::Timeout {
                 command_id: self.id,
             })?;
@@ -676,3 +755,7 @@ mod asynchronous_write_tests {
         assert!(send_if_permitted::<()>(&permit, &started, || panic!("write repeated")).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "execution_outcome_tests.rs"]
+pub(crate) mod outcome_tests;

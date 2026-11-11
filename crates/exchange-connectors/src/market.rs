@@ -7,6 +7,41 @@ use mm_core::{
 };
 use serde_json::Value;
 use trading_types::Units;
+/// Why a public frame was refused. Only `Book` invalidates the order book;
+/// `Frame` is a malformed non-book message that is reported and dropped.
+enum Reject {
+    Book(String),
+    Frame(String),
+}
+impl From<String> for Reject {
+    fn from(e: String) -> Self {
+        Self::Book(e)
+    }
+}
+impl From<&str> for Reject {
+    fn from(e: &str) -> Self {
+        Self::Book(e.into())
+    }
+}
+fn frame<T>(result: Result<T>) -> std::result::Result<T, Reject> {
+    result.map_err(Reject::Frame)
+}
+/// Mark and index prices are published with more digits than the price grid.
+/// Round half-up to the nearest price atom; they are never order prices.
+fn nearest_price(v: &Value, scale: u8) -> Result<i64> {
+    let text = match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return Err("missing reference decimal".into()),
+    };
+    let wide = trading_types::wide_atoms(&text, 18)?;
+    let unit = 10i128.pow(u32::from(18 - scale.min(18)));
+    if wide <= 0 {
+        return Err("non-positive reference price".into());
+    }
+    let atoms = wide.checked_add(unit / 2).ok_or("reference overflow")? / unit;
+    i64::try_from(atoms).map_err(|_| "reference overflow".into())
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct MarketAdapter {
     venue: Venue,
@@ -66,46 +101,22 @@ impl MarketAdapter {
         self.book.coverage = None;
         result
     }
+    /// `Ok(None)`: nothing to commit. `Err`: a malformed non-book frame; the
+    /// book is untouched. Book protocol violations become `BookInvalid` facts.
     pub fn decode(&mut self, raw: &[u8], receive_ns: u64) -> Result<Option<Frame>> {
-        let result = self.decode_fact(raw, receive_ns);
-        let fact = match &result {
-            Ok(None) => return Ok(None),
-            Ok(Some(_)) => true,
-            Err(_) => false,
-        };
-        let decoded_ok = fact;
-        let fact = match result {
-            Ok(None) => unreachable!(),
-            Ok(Some(f)) => f,
-            Err(e) => {
+        let facts = match self.decode_facts(raw, receive_ns) {
+            Ok(facts) if facts.is_empty() => return Ok(None),
+            Ok(facts) => facts,
+            Err(Reject::Frame(e)) => return Err(e),
+            Err(Reject::Book(e)) => {
                 self.book.invalid = Some(e.clone());
-                Fact::BookInvalid(e)
+                vec![Fact::BookInvalid(e)]
             }
         };
         self.frame_sequence = self
             .frame_sequence
             .checked_add(1)
             .ok_or("frame sequence overflow")?;
-        let mut facts = vec![fact];
-        // Preserve independent index/reference evidence carried by mark/ticker
-        // messages. A missing index stays missing; mark is never its fallback,
-        // and reference/index is extracted independently of an OfficialMark.
-        // Only attempt extraction when the raw frame decoded successfully;
-        // an invalid frame yields BookInvalid and has no index to read.
-        if decoded_ok && let Ok(v) = serde_json::from_slice::<Value>(raw) {
-            let v = v.get("data").unwrap_or(&v);
-            let index = if self.venue == Venue::Binance {
-                &v["i"]
-            } else {
-                &v["index"]
-            };
-            if !index.is_null() {
-                facts.push(Fact::ReferencePrice(mm_core::facts::OfficialMark {
-                    price_atoms: decimal(index, self.book.units.price_decimals)?,
-                    receive_ns,
-                }));
-            }
-        }
         Ok(Some(Frame {
             run_id: self.identity.instrument.clone(),
             identity: self.identity.clone(),
@@ -119,6 +130,70 @@ impl MarketAdapter {
             delivered: None,
             continuous: None,
         }))
+    }
+    /// Mark plus the independent index. A missing index stays missing; mark is
+    /// never its fallback.
+    fn reference(&self, mark: &Value, index: &Value, receive_ns: u64) -> Result<Vec<Fact>> {
+        let scale = self.book.units.price_decimals;
+        let mut facts = vec![Fact::OfficialMark(mm_core::facts::OfficialMark {
+            price_atoms: nearest_price(mark, scale)?,
+            receive_ns,
+        })];
+        if !index.is_null() {
+            facts.push(Fact::ReferencePrice(mm_core::facts::OfficialMark {
+                price_atoms: nearest_price(index, scale)?,
+                receive_ns,
+            }));
+        }
+        Ok(facts)
+    }
+    /// Kraken futures feeds other than the book: `ticker`, `trade`,
+    /// `trade_snapshot`. None of them carries book sequence state.
+    fn kraken_auxiliary(
+        &self,
+        v: &Value,
+        receive_ns: u64,
+    ) -> std::result::Result<Vec<Fact>, Reject> {
+        let feed = v["feed"].as_str().unwrap_or_default();
+        if !matches!(feed, "ticker" | "trade" | "trade_snapshot") {
+            // Feeds this adapter never subscribed to carry no evidence it uses.
+            return Ok(vec![]);
+        }
+        if v["product_id"].as_str() != Some(&self.identity.instrument) {
+            return Err("foreign Kraken product".into());
+        }
+        match feed {
+            "ticker" => frame(self.reference(&v["markPrice"], &v["index"], receive_ns)),
+            // Only ordinary matches are prints of the visible book; liquidation,
+            // termination and block trades are not, and the snapshot is history.
+            "trade" if v["type"] == "fill" => {
+                let side = match v["side"].as_str() {
+                    Some("buy") => 1,
+                    Some("sell") => -1,
+                    _ => return Err(Reject::Frame("invalid Kraken trade side".into())),
+                };
+                // `seq` numbers the messages of one subscription and may restart
+                // lower on a new connection, while trade ids must rise for the
+                // life of the engine. Order by venue time, then by `seq` within
+                // one millisecond.
+                let seq = v["seq"]
+                    .as_u64()
+                    .ok_or_else(|| Reject::Frame("missing Kraken trade sequence".into()))?;
+                let trade_id = v["time"]
+                    .as_u64()
+                    .and_then(|ms| ms.checked_mul(1 << 20))
+                    .and_then(|id| id.checked_add(seq & 0xF_FFFF))
+                    .ok_or_else(|| Reject::Frame("invalid Kraken trade time".into()))?;
+                Ok(vec![Fact::PublicTrade(PublicTrade {
+                    trade_id,
+                    side,
+                    price: frame(decimal(&v["price"], self.book.units.price_decimals))?,
+                    quantity: frame(decimal(&v["qty"], self.book.units.quantity_decimals))?,
+                    receive_ns,
+                })])
+            }
+            _ => Ok(vec![]),
+        }
     }
     fn levels(&self, v: &Value, objects: bool) -> Result<Vec<Level>> {
         v.as_array()
@@ -160,7 +235,11 @@ impl MarketAdapter {
         self.book.snapshot(&s)?;
         Ok(Fact::BookSnapshot(s))
     }
-    fn decode_fact(&mut self, raw: &[u8], receive_ns: u64) -> Result<Option<Fact>> {
+    fn decode_facts(
+        &mut self,
+        raw: &[u8],
+        receive_ns: u64,
+    ) -> std::result::Result<Vec<Fact>, Reject> {
         let wrapper: Value = serde_json::from_slice(raw).map_err(|_| "invalid public JSON")?;
         let v = wrapper.get("data").unwrap_or(&wrapper);
         if self.venue == Venue::Kraken {
@@ -168,10 +247,13 @@ impl MarketAdapter {
                 if matches!(v["event"].as_str(), Some("error" | "subscribed_failed")) {
                     return Err("Kraken subscription rejected".into());
                 }
-                return Ok(None);
+                return Ok(vec![]);
             }
             if v["feed"] == "heartbeat" {
-                return Ok(None);
+                return Ok(vec![]);
+            }
+            if !matches!(v["feed"].as_str(), Some("book" | "book_snapshot")) {
+                return self.kraken_auxiliary(v, receive_ns);
             }
             if v["product_id"].as_str() != Some(&self.identity.instrument) {
                 return Err("foreign Kraken product".into());
@@ -180,10 +262,7 @@ impl MarketAdapter {
             if v["feed"] == "book_snapshot" {
                 let bids = self.levels(&v["bids"], true)?;
                 let asks = self.levels(&v["asks"], true)?;
-                return self.snapshot(seq, receive_ns, bids, asks).map(Some);
-            }
-            if v["feed"] != "book" {
-                return Err("unexpected Kraken public feed".into());
+                return Ok(vec![self.snapshot(seq, receive_ns, bids, asks)?]);
             }
             if self.book.invalid.is_some() || self.book.sequence.checked_add(1) != Some(seq) {
                 return Err("Kraken book sequence gap; resubscribe".into());
@@ -206,7 +285,7 @@ impl MarketAdapter {
                 asks,
             };
             self.book.delta(&d)?;
-            Ok(Some(Fact::BookDelta(d)))
+            Ok(vec![Fact::BookDelta(d)])
         } else {
             // Binance USDC perpetual public streams.
             // Depth snapshot (REST) carries lastUpdateId/bids/asks.
@@ -215,7 +294,7 @@ impl MarketAdapter {
                 let asks = self.levels(&v["asks"], false)?;
                 let fact = self.snapshot(seq, receive_ns, bids, asks)?;
                 self.first_binance = true;
-                return Ok(Some(fact));
+                return Ok(vec![fact]);
             }
             // Depth update delta carries e=depthUpdate and U/u.
             if v.get("e").and_then(|v| v.as_str()) == Some("depthUpdate") {
@@ -227,7 +306,7 @@ impl MarketAdapter {
                     return Err("Binance snapshot required".into());
                 }
                 if d.u < self.book.sequence || (!self.first_binance && d.u == self.book.sequence) {
-                    return Ok(None);
+                    return Ok(vec![]);
                 }
                 if self.first_binance {
                     if d.first > self.book.sequence || d.u < self.book.sequence {
@@ -235,7 +314,7 @@ impl MarketAdapter {
                     }
                     self.first_binance = false;
                     if d.u == self.book.sequence {
-                        return Ok(None);
+                        return Ok(vec![]);
                     }
                 } else if d.pu != self.book.sequence {
                     return Err("Binance depth parent gap".into());
@@ -249,53 +328,52 @@ impl MarketAdapter {
                     asks: self.levels(&v["a"], false)?,
                 };
                 self.book.delta(&delta)?;
-                return Ok(Some(Fact::BookDelta(delta)));
+                return Ok(vec![Fact::BookDelta(delta)]);
             }
+            // Everything below is a non-book stream: a malformed frame is
+            // reported without invalidating the book. A foreign symbol still
+            // invalidates it, because the connection itself is then suspect.
             // Aggregated trade: e=aggTrade. Not latent order counts; one observed print.
             let event = v.get("e").and_then(|v| v.as_str());
             if event == Some("aggTrade") {
-                let trade = binance_protocol::AggTrade::parse(raw)?;
+                let trade = frame(binance_protocol::AggTrade::parse(raw))?;
                 if trade.symbol != self.identity.instrument {
                     return Err("foreign Binance aggregate trade".into());
                 }
                 let t = PublicTrade {
                     trade_id: trade.id,
                     side: if trade.buyer_is_maker { -1 } else { 1 },
-                    price: trade.price_atoms(self.book.units.price_decimals)?,
-                    quantity: trade.quantity_atoms(self.book.units.quantity_decimals)?,
+                    price: frame(trade.price_atoms(self.book.units.price_decimals))?,
+                    quantity: frame(trade.quantity_atoms(self.book.units.quantity_decimals))?,
                     receive_ns,
                 };
-                return Ok(Some(Fact::PublicTrade(t)));
+                return Ok(vec![Fact::PublicTrade(t)]);
             }
             // Mark price update: e=markPriceUpdate. T is next funding time, not a trade clock.
             if event == Some("markPriceUpdate") {
-                let mark = binance_protocol::Mark::parse(raw)?;
+                let mark = frame(binance_protocol::Mark::parse(raw))?;
                 if mark.symbol != self.identity.instrument {
                     return Err("foreign Binance mark price".into());
                 }
-                return Ok(Some(Fact::OfficialMark(mm_core::facts::OfficialMark {
-                    price_atoms: mark.price_atoms(self.book.units.price_decimals)?,
-                    receive_ns,
-                })));
+                return frame(self.reference(&v["p"], &v["i"], receive_ns));
             }
             // Book ticker: u, s, b, B, a, A. Best bid/ask touch.
             let is_book_ticker = v.get("u").is_some_and(|v| v.is_u64())
                 && v.get("s").is_some_and(|v| v.as_str().is_some());
             if is_book_ticker {
-                let symbol = v["s"].as_str().ok_or("missing book ticker symbol")?;
-                if symbol != self.identity.instrument {
+                if v["s"].as_str() != Some(&self.identity.instrument) {
                     return Err("foreign Binance book ticker".into());
                 }
                 let ticker = Ticker {
-                    bid: decimal(&v["b"], self.book.units.price_decimals)?,
-                    bid_quantity: decimal(&v["B"], self.book.units.quantity_decimals)?,
-                    ask: decimal(&v["a"], self.book.units.price_decimals)?,
-                    ask_quantity: decimal(&v["A"], self.book.units.quantity_decimals)?,
+                    bid: frame(decimal(&v["b"], self.book.units.price_decimals))?,
+                    bid_quantity: frame(decimal(&v["B"], self.book.units.quantity_decimals))?,
+                    ask: frame(decimal(&v["a"], self.book.units.price_decimals))?,
+                    ask_quantity: frame(decimal(&v["A"], self.book.units.quantity_decimals))?,
                     receive_ns,
                 };
-                return Ok(Some(Fact::Ticker(ticker)));
+                return Ok(vec![Fact::Ticker(ticker)]);
             }
-            Err("unsupported Binance public event".into())
+            Err(Reject::Frame("unsupported Binance public event".into()))
         }
     }
 }

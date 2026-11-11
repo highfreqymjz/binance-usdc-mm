@@ -40,6 +40,7 @@ fn setup() -> (tempfile::TempDir, Engine, Session, ModelRelease) {
         ]),
         initial_flow: "keep".into(),
         maximum_market_age_ns: 100_000_000,
+        recovery: None,
     }
     .build()
     .unwrap();
@@ -165,13 +166,16 @@ fn released_model_consumes_real_session_batches_and_no_message_survival() {
     let restored = Engine::resume(&dir.path().join("wal"), 1 << 20).unwrap();
     assert_eq!(fingerprint(&restored.state().continuous).unwrap(), artifact);
     assert!(restored.state().continuous_state.is_none());
+    // The posterior is not durable; restart marks it for rewarm. This release
+    // has no recovery contract, so the session latches it (model_liveness.rs).
+    assert!(restored.state().model_fault.is_none());
     assert!(
         restored
             .state()
-            .model_fault
+            .model_unavailable
             .as_ref()
             .unwrap()
-            .contains("posterior recovery")
+            .contains("rewarm")
     );
 }
 #[test]

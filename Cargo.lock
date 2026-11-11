@@ -419,6 +419,7 @@ dependencies = [
  "libc",
  "mio",
  "mm-core",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",
