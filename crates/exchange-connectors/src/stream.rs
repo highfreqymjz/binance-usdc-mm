@@ -64,6 +64,8 @@ pub struct Options {
     pub base_ns: u64,
     pub restart: Restart,
     pub stop: Arc<AtomicBool>,
+    /// Liveness bounds used by `run`.
+    pub tuning: Tuning,
 }
 /// Liveness and read-loop bounds of one stream worker.
 #[derive(Clone, Copy, Debug)]
@@ -97,7 +99,8 @@ fn now_ms() -> Result<u64> {
     .map_err(|_| "UTC clock overflow".into())
 }
 pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
-    run_with_transport(options, Tuning::default(), network::connect, callback)
+    let tuning = options.tuning;
+    run_with_transport(options, tuning, network::connect, callback)
 }
 /// `run` with explicit liveness bounds and an injectable WebSocket dialer, so
 /// the read loop can be driven against a loopback server.

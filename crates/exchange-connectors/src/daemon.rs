@@ -78,10 +78,35 @@ pub struct ConfigFile {
     pub timeout_ms: u64,
     pub reconnects: u32,
     pub private: bool,
+    /// Interval between client WebSocket pings; on a quiet market the pong is
+    /// the only evidence that the connection is alive, so the feed health TTL
+    /// (`core.safety_policy.health_ttl_ms`) must exceed it.
+    #[serde(default = "default_ping_interval_ms")]
+    pub ping_interval_ms: u64,
+    /// A connection without any inbound frame for this long is dead.
+    #[serde(default = "default_silence_timeout_ms")]
+    pub silence_timeout_ms: u64,
 }
 fn default_wal_bytes() -> u64 {
     1 << 30
 }
+fn default_ping_interval_ms() -> u64 {
+    ConfigFile::default_stream_tuning()
+        .ping_interval
+        .as_millis() as u64
+}
+fn default_silence_timeout_ms() -> u64 {
+    ConfigFile::default_stream_tuning()
+        .silence_timeout
+        .as_millis() as u64
+}
+/// Longest normal interval between reference/mark pushes: Kraken `ticker`
+/// and Binance `markPrice@1s` both publish about once a second.
+const REFERENCE_PERIOD_MS: u64 = 1_000;
+/// Feed TTL in reference periods, so one late or lost push is not an outage.
+const REFERENCE_PERIODS_PER_TTL: u64 = 3;
+/// Kraken closes a connection that sends no ping for a minute.
+const KRAKEN_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
 /// Pure public observations are fsynced in batches bounded by a record count
 /// and an age. Every order, cancel or service request is still preceded by a
 /// durable record whose fsync covers the evidence WAL and every earlier core
@@ -176,8 +201,55 @@ impl ConfigFile {
             .unwrap_or((self.maximum_core_wal_bytes / 16).min(soft));
         (soft, reserved)
     }
+    pub fn default_stream_tuning() -> stream::Tuning {
+        stream::Tuning::default()
+    }
+    /// The stream worker's liveness bounds from this configuration.
+    pub fn stream_tuning(&self) -> stream::Tuning {
+        stream::Tuning {
+            ping_interval: Duration::from_millis(self.ping_interval_ms),
+            silence_timeout: Duration::from_millis(self.silence_timeout_ms),
+            ..Self::default_stream_tuning()
+        }
+    }
+    /// Feed health TTL against the longest normal gap between public frames.
+    fn validate_liveness(&self) -> Result<()> {
+        let ping = self.ping_interval_ms;
+        let silence = self.silence_timeout_ms;
+        let ttl = self.core.safety_policy.health_ttl_ms;
+        if ping == 0 {
+            return Err("ping_interval_ms must be positive".into());
+        }
+        if silence <= ping {
+            return Err(format!(
+                "silence_timeout_ms ({silence}) must exceed ping_interval_ms ({ping}): \
+                 a pong must be able to arrive before the connection is declared dead"
+            ));
+        }
+        if self.binding.venue == crate::Venue::Kraken && ping > KRAKEN_MAXIMUM_PING_INTERVAL_MS {
+            return Err(format!(
+                "ping_interval_ms ({ping}) exceeds the Kraken limit of \
+                 {KRAKEN_MAXIMUM_PING_INTERVAL_MS} ms between pings"
+            ));
+        }
+        if ttl <= ping {
+            return Err(format!(
+                "core.safety_policy.health_ttl_ms ({ttl}) must exceed ping_interval_ms \
+                 ({ping}): on a quiet market the pong is the only proof the book is live"
+            ));
+        }
+        let reference = REFERENCE_PERIOD_MS * REFERENCE_PERIODS_PER_TTL;
+        if ttl < reference {
+            return Err(format!(
+                "core.safety_policy.health_ttl_ms ({ttl}) is below {REFERENCE_PERIODS_PER_TTL} \
+                 reference/ticker periods ({reference} ms)"
+            ));
+        }
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
+        self.validate_liveness()?;
         let (soft, reserved) = self.core_wal_reserves();
         if reserved > soft || soft > self.maximum_core_wal_bytes {
             return Err("invalid core WAL reserves".into());
@@ -444,6 +516,7 @@ pub(crate) fn run_with(
                 restart_public.clone()
             },
             stop: stop.clone(),
+            tuning: config.stream_tuning(),
         };
         workers.push(std::thread::spawn(move || {
             let result = registry
@@ -1003,6 +1076,84 @@ mod safe_exit_tests {
 }
 
 #[cfg(test)]
+mod stream_config_tests {
+    //! Soak report: the example health TTL (1 s) was shorter than the
+    //! ticker period and far shorter than the ping interval, so reference,
+    //! trade and book health flapped on a quiet but live connection.
+    fn example() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap()
+    }
+    fn config(v: serde_json::Value) -> super::ConfigFile {
+        serde_json::from_value(v).unwrap()
+    }
+    fn refused(v: serde_json::Value, needle: &str) {
+        let error = config(v).validate().unwrap_err();
+        assert!(error.contains(needle), "{error}");
+    }
+
+    #[test]
+    fn examples_carry_a_health_ttl_longer_than_the_ping_interval() {
+        for text in [
+            include_str!("../../../examples/kraken-service.json"),
+            include_str!("../../../examples/binance-service.json"),
+        ] {
+            let config: super::ConfigFile = serde_json::from_str(text).unwrap();
+            config.validate().unwrap();
+            assert!(config.core.safety_policy.health_ttl_ms > config.ping_interval_ms);
+        }
+    }
+
+    #[test]
+    fn ping_and_silence_are_service_settings() {
+        let mut v = example();
+        v["ping_interval_ms"] = 5_000.into();
+        v["silence_timeout_ms"] = 12_000.into();
+        let config = config(v);
+        config.validate().unwrap();
+        let tuning = config.stream_tuning();
+        assert_eq!(tuning.ping_interval, std::time::Duration::from_secs(5));
+        assert_eq!(tuning.silence_timeout, std::time::Duration::from_secs(12));
+        // Defaults are the worker's own.
+        let default = super::ConfigFile::default_stream_tuning();
+        let tuning = self::config(example()).stream_tuning();
+        assert_eq!(tuning.ping_interval, default.ping_interval);
+        assert_eq!(tuning.silence_timeout, default.silence_timeout);
+    }
+
+    #[test]
+    fn health_ttl_must_exceed_the_longest_normal_feed_gap() {
+        let mut v = example();
+        v["core"]["safety_policy"]["health_ttl_ms"] = 1_000.into();
+        refused(v, "ping_interval_ms");
+        let mut v = example();
+        v["core"]["safety_policy"]["health_ttl_ms"] = 15_000.into();
+        refused(v, "ping_interval_ms");
+        // A fast ping does not excuse a TTL shorter than three ticker periods.
+        let mut v = example();
+        v["ping_interval_ms"] = 500.into();
+        v["silence_timeout_ms"] = 2_000.into();
+        v["core"]["safety_policy"]["health_ttl_ms"] = 2_000.into();
+        refused(v, "reference");
+    }
+
+    #[test]
+    fn liveness_bounds_are_checked() {
+        let mut v = example();
+        v["silence_timeout_ms"] = 15_000.into();
+        refused(v, "silence_timeout_ms");
+        let mut v = example();
+        v["ping_interval_ms"] = 0.into();
+        refused(v, "ping_interval_ms");
+        // Kraken drops a connection without a ping for a minute.
+        let mut v = example();
+        v["ping_interval_ms"] = 61_000.into();
+        v["silence_timeout_ms"] = 180_000.into();
+        v["core"]["safety_policy"]["health_ttl_ms"] = 90_000.into();
+        refused(v, "Kraken");
+    }
+}
+
+#[cfg(test)]
 mod public_restart_tests {
     //! Live soak, PF_LINKUSD: ingress lag above the health TTL was taken for a
     //! failed book and reconnected, and a backlog of an already replaced
@@ -1083,8 +1234,15 @@ mod public_restart_tests {
 
     /// Public-only service (no private, no execution) on the scripted stream.
     fn serve(script: Script) -> crate::Result<super::Report> {
+        serve_with(script, |_| {})
+    }
+    fn serve_with(
+        script: Script,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> crate::Result<super::Report> {
         let mut v: serde_json::Value =
             serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        edit(&mut v);
         let t = tempfile::tempdir().unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
@@ -1236,19 +1394,34 @@ mod public_restart_tests {
 
     #[test]
     fn ingress_lag_alone_does_not_restart_the_public_connection() {
-        let report = serve(|options, emit| {
-            emit(0, "public", Some(SNAPSHOT.into()), options.base_ns + 1);
-            // The service reads these well after the 1 s health TTL: a
-            // processing backlog, while the connection itself is fine.
-            std::thread::sleep(Duration::from_millis(1300));
-            for i in 1..=5 {
-                emit(0, "public", Some(delta(i)), options.base_ns + 1 + i);
-            }
-            if wait_for_restart(options, 0, Duration::from_secs(1)) {
-                return Err("lagging records restarted a healthy connection".into());
-            }
-            Ok(())
-        })
+        let report = serve_with(
+            |options, emit| {
+                // The configured liveness bounds reach the worker.
+                if options.tuning.ping_interval != Duration::from_secs(1)
+                    || options.tuning.silence_timeout != Duration::from_secs(3)
+                {
+                    return Err("service stream tuning not passed to the worker".into());
+                }
+                emit(0, "public", Some(SNAPSHOT.into()), options.base_ns + 1);
+                // The service reads these well after the 3 s health TTL: a
+                // processing backlog, while the connection itself is fine.
+                std::thread::sleep(Duration::from_millis(3300));
+                for i in 1..=5 {
+                    emit(0, "public", Some(delta(i)), options.base_ns + 1 + i);
+                }
+                if wait_for_restart(options, 0, Duration::from_secs(1)) {
+                    return Err("lagging records restarted a healthy connection".into());
+                }
+                Ok(())
+            },
+            |v| {
+                // The shortest TTL validation allows, and a public backlog
+                // bound beyond the lag.
+                v["core"]["safety_policy"]["health_ttl_ms"] = 3000.into();
+                v["ping_interval_ms"] = 1000.into();
+                v["silence_timeout_ms"] = 3000.into();
+            },
+        )
         .unwrap();
         assert_eq!((report.records, report.failures), (6, 0));
     }

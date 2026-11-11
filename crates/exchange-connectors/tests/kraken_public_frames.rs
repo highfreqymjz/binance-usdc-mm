@@ -226,7 +226,8 @@ fn quiet_book_with_live_connection_is_not_restarted() {
             .is_healthy(later)
     );
     // Without any frame the book does go stale after the health TTL.
-    let silent = later + 2 * SECOND;
+    let ttl = engine.state().config.safety_policy.health_ttl_ms * 1_000_000;
+    let silent = later + ttl + SECOND;
     session.tick_model(&mut engine, silent).unwrap();
     assert!(
         !engine

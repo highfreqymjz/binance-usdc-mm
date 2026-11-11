@@ -16,7 +16,10 @@ const RECORD: usize = 8 * 1024;
 fn config() -> Config {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
-    serde_json::from_value(fixture["core"].clone()).unwrap()
+    let mut config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    // The byte arithmetic below was laid out on this record size.
+    config.safety_policy.health_ttl_ms = 1000;
+    config
 }
 
 fn health() -> AccountHealth {
