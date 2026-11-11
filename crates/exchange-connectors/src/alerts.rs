@@ -88,6 +88,8 @@ pub enum Kind {
     StopExit,
     /// The service stopped with an error.
     ServiceError,
+    /// A resume found that the previous run did not stop cleanly.
+    UncleanRestart,
 }
 
 /// One alert line.
@@ -347,8 +349,15 @@ pub struct Watch {
     sequence: u64,
     halted: std::collections::BTreeSet<String>,
     recovery: Option<(u64, usize)>,
+    /// Halts left by a clean stop: not alerted when found at startup.
+    expected: std::collections::BTreeSet<String>,
 }
 impl Watch {
+    /// `halt`, latched at startup, is the expected remainder of a clean stop
+    /// (cleared later by reconciliation): no initial alert for it.
+    pub fn expect_initial(&mut self, halt: &str) {
+        self.expected.insert(halt.to_owned());
+    }
     pub fn observe(&mut self, alerts: &Alerts, state: &mm_core::engine::State) {
         if !alerts.enabled() || (self.started && state.sequence == self.sequence) {
             return;
@@ -357,6 +366,9 @@ impl Watch {
         self.started = true;
         self.sequence = state.sequence;
         for halt in state.halted.difference(&self.halted) {
+            if initial && self.expected.contains(halt) {
+                continue;
+            }
             let kind = if halt == mm_core::engine::WAL_BUDGET_HALT {
                 Kind::WalBudget
             } else if halt == crate::daemon::PUBLIC_OVERLOAD_HALT {

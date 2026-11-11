@@ -1930,3 +1930,55 @@ fn an_offline_checkpoint_of_an_archived_journal_starts_from_a_checkpoint() {
         .unwrap_err();
     assert!(refused.contains("full replay needs"), "{refused}");
 }
+
+// ---- Clean shutdown -----------------------------------------------------------
+
+/// The clean-stop clear of a service without account access: refused while
+/// the kernel holds any exposure or no shutdown halt is latched.
+#[test]
+fn a_clean_shutdown_clear_needs_the_halt_and_no_exposure() {
+    let clear = Event::ClearCleanShutdown {
+        evidence_sequence: 7,
+    };
+    let mut f = exercised("clean-shutdown-exposed");
+    assert_ne!(f.engine.state().ledger.position, 0);
+    f.engine
+        .apply(Event::Trip {
+            reason: "shutdown_requested".into(),
+        })
+        .unwrap();
+    f.engine.apply(Event::Restart).unwrap();
+    assert!(f.engine.apply(clear.clone()).is_err(), "a position is held");
+    assert!(f.engine.state().halted.contains("shutdown_requested"));
+    let directory = std::env::temp_dir().join(format!("safe-exit-clean-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut flat = Engine::create(&directory.join("flat.wal"), quoting_config(), RECORD).unwrap();
+    assert!(flat.apply(clear.clone()).is_err(), "no halt latched");
+    flat.apply(Event::Trip {
+        reason: "shutdown_requested".into(),
+    })
+    .unwrap();
+    flat.apply(Event::Restart).unwrap();
+    flat.apply(clear).unwrap();
+    assert!(!flat.state().halted.contains("shutdown_requested"));
+    assert!(flat.state().halted.contains("reconciliation_required"));
+    // Replays like any other record.
+    let digest_before = digest(&flat);
+    drop(flat);
+    let replayed = Engine::resume_report(
+        &directory.join("flat.wal"),
+        RECORD,
+        mm_core::journal::TailPolicy::Strict,
+    )
+    .unwrap();
+    assert!(
+        !replayed
+            .engine
+            .state()
+            .halted
+            .contains("shutdown_requested")
+    );
+    let _ = digest_before;
+    let _ = std::fs::remove_dir_all(&directory);
+}

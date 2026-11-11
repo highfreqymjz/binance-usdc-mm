@@ -351,7 +351,19 @@ pub enum Event {
         expires_ns: u64,
     },
     Restart,
+    /// After a `Restart`: the previous run of a service without account
+    /// access stopped cleanly (its evidence WAL ends with a clean stop
+    /// record, `evidence_sequence`), so its `shutdown_requested` halt is not
+    /// an incident. Refused unless that halt is latched and the kernel holds
+    /// no exposure at all: flat, every order terminal, no command waiting,
+    /// prepared, attempted or unknown. A service with account access clears
+    /// it only through a complete reconciliation (`ClearTrip`).
+    ClearCleanShutdown {
+        evidence_sequence: u64,
+    },
 }
+/// Halt latched when the service is asked to stop.
+pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -2569,6 +2581,30 @@ impl State {
                 // An external fault may have hidden fills: cancel at once,
                 // but reduce only after the position is reconciled again.
                 self.position_confirmed = false;
+            }
+            Event::ClearCleanShutdown { .. } => {
+                let exposed = self.ledger.position != 0
+                    || self.orders.values().any(|o| !o.order.terminal)
+                    || self.commands.values().any(|c| {
+                        matches!(
+                            c.status,
+                            CommandStatus::Waiting
+                                | CommandStatus::Prepared
+                                | CommandStatus::Attempted
+                                | CommandStatus::Unknown
+                        )
+                    });
+                if !self.halted.contains(SHUTDOWN_HALT) || exposed {
+                    return Err(
+                        "clean-shutdown clear requires a latched shutdown halt and no exposure"
+                            .into(),
+                    );
+                }
+                self.halted.remove(SHUTDOWN_HALT);
+                self.reduce_halts.remove(SHUTDOWN_HALT);
+                if self.halted.is_empty() {
+                    self.safety.emergency_reason = None;
+                }
             }
             Event::Restart => {
                 let command_ids: Vec<_> = self.commands.keys().copied().collect();

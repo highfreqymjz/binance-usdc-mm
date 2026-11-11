@@ -217,6 +217,9 @@ pub enum Reason {
     CheckpointTemporaryRemoved,
     ArchiveAlreadyArchived,
     ArchiveNameConflict,
+    // Added with the clean-stop handling of a resume.
+    ResumeAfterCleanStop,
+    ResumeAfterUncleanStop,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -421,6 +424,8 @@ const REASON_CODES: &[(Reason, &str)] = &[
     ),
     (Reason::ArchiveAlreadyArchived, "archive_already_archived"),
     (Reason::ArchiveNameConflict, "archive_name_conflict"),
+    (Reason::ResumeAfterCleanStop, "resume_after_clean_stop"),
+    (Reason::ResumeAfterUncleanStop, "resume_after_unclean_stop"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

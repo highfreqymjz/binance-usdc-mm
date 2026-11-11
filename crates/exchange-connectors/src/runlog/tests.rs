@@ -125,6 +125,8 @@ fn reason_and_category_codes_are_stable() {
         "checkpoint_temporary_removed",
         "archive_already_archived",
         "archive_name_conflict",
+        "resume_after_clean_stop",
+        "resume_after_unclean_stop",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);

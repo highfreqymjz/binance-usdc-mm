@@ -64,7 +64,7 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 |---|---|---|
 | `runlog` | 关（`null`） | 诊断日志目录及其上限。 |
 | `alerts` | 关（`null`） | 本地告警出口，见下文。 |
-| `alerts.file` | — | 告警文件，每行一个 JSON，字段有 `kind`、`reason`、`wal_seq`、`venue`、`symbol`、`initial`。`kind` 取 `halt`、`fault`、`overload`、`wal_budget`、`reconciliation`、`stop_exit`、`service_error`。启动时打不开这个文件就拒绝启动。 |
+| `alerts.file` | — | 告警文件，每行一个 JSON，字段有 `kind`、`reason`、`wal_seq`、`venue`、`symbol`、`initial`。`kind` 取 `halt`、`fault`、`overload`、`wal_budget`、`reconciliation`、`stop_exit`、`service_error`、`unclean_restart`。启动时打不开这个文件就拒绝启动。 |
 | `alerts.command` | 不执行 | 可选的本地命令，写成 argv 数组，第一个元素必须是绝对路径。不经过 shell，环境变量只保留 `PATH`，每条告警写到它的 stdin。命令失败不影响主流程。 |
 | `alerts.command_timeout_ms` | 5000 | 命令超时，超时后 kill。上限 60000。 |
 | `alerts.queue_capacity` | 1024 | 待写告警数，满了就丢弃并计数。 |
@@ -75,6 +75,18 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 |---|---|---|
 | `core.fee_gate.enabled` / `safety_margin_millibp` | 开 / 100 | 半价差必须盖住 maker 费加安全边际，单位是 1/1000 bp。激活报价时检查，发送前再查一次。发送前不满足就撤回，不发送。 |
 | `core.safety_policy.health_ttl_ms` | 示例 20000 | 只表示 feed 活性：连接在最近这段时间内证明过自己活着。它不代表行情新鲜。 |
+
+## 停机后重启（`--resume`）
+
+停机时内核锁存 `shutdown_requested`。重启时按 evidence WAL 的最后一条记录区分上次怎么结束：
+
+- **上次干净停机**（最后一条是 `Stopped{clean:true}`）：
+  - 纯公开模式（`private=false` 且没有 `execution`）：启动时立即清除该 halt（内核事件 `ClearCleanShutdown`，内核再核对一次无仓位、无未终结订单、无未决命令，否则拒绝），不告警。
+  - 其它模式：启动时不告警该 halt，等第一次完整对账（无 issue）后与其它私有 halt 一起清除；对账不通过则保持锁存。
+  - runlog 记 `resume_after_clean_stop`（`cleared` = 1/0）。
+- **其它情况**（没有停机记录：崩溃、`kill -9`、出错退出；或 `Stopped{clean:false}`：到期仍未平）：halt 保持锁存，照常告警，另发一条 `unclean_restart` 告警，runlog 记 `resume_after_unclean_stop`。
+
+注意：`ClearCleanShutdown` 是新的 core WAL 事件，本版本之前的二进制不认识它。回退到旧二进制时，只有在含该事件的记录已被检查点覆盖的情况下才能 resume。
 
 ## 升级与离线 WAL 工具
 

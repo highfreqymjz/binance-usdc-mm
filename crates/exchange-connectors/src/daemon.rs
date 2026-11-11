@@ -720,6 +720,9 @@ pub(crate) fn run_with_exit(
     engine.set_journal_reserves(soft, reserved)?;
     config.binding.bind_engine(&mut engine)?;
     let hash = mm_core::joint::controller::fingerprint(&config.binding)?;
+    // The final evidence record of the previous run: its stop record, when
+    // it got as far as writing one.
+    let mut last_stop: Option<(u64, bool)> = None;
     let mut journal = if resume {
         let mut first = true;
         let (journal, repaired) = Journal::resume_with_policy(
@@ -739,6 +742,12 @@ pub(crate) fn run_with_exit(
                     }
                     first = false;
                 }
+                last_stop = row
+                    .payload
+                    .get("Stopped")
+                    .and_then(|s| s.get("clean"))
+                    .and_then(serde_json::Value::as_bool)
+                    .map(|clean| (row.sequence, clean));
                 Ok(())
             },
         )?;
@@ -800,6 +809,17 @@ pub(crate) fn run_with_exit(
             ("execution", i128::from(config.execution.is_some())),
         ],
     );
+    if resume {
+        resume_after_stop(
+            &config,
+            last_stop,
+            &mut engine,
+            &mut session,
+            &runlog,
+            &alerts,
+            &mut alert_watch,
+        )?;
+    }
     let mut watch = crate::runlog::Watch::default();
     let mut connections = crate::runlog::Connections::default();
     let mut latency = crate::runlog::Latency::new(
@@ -1087,8 +1107,10 @@ pub(crate) fn run_with_exit(
                         )
                         .ok_or("shutdown clock overflow")?,
                 );
+                // Only a halt the previous run left may be cleared that way.
+                session.set_clear_shutdown_on_reconcile(false);
                 engine.apply(Event::Trip {
-                    reason: "shutdown_requested".into(),
+                    reason: mm_core::engine::SHUTDOWN_HALT.into(),
                 })?;
                 if let Some(driver) = &mut driver {
                     driver.begin_shutdown(&mut engine)?;
@@ -1663,6 +1685,67 @@ pub(crate) fn run_with_exit(
         engine.state(),
     );
     report
+}
+/// How the previous run ended, from the final record of the evidence WAL.
+/// After a clean stop its `shutdown_requested` halt is expected, not an
+/// incident: a service without account access (no `private`, no
+/// `execution`) clears it at once, since the kernel holds no exposure; any
+/// other service keeps it until its first complete reconciliation. After
+/// any other ending the halt stays latched and an alert says so.
+fn resume_after_stop(
+    config: &ConfigFile,
+    last_stop: Option<(u64, bool)>,
+    engine: &mut Engine,
+    session: &mut Session,
+    runlog: &crate::runlog::RunLog,
+    alerts: &crate::alerts::Alerts,
+    alert_watch: &mut crate::alerts::Watch,
+) -> Result<()> {
+    use crate::runlog::{Category, Event as Log, Reason};
+    use mm_core::engine::SHUTDOWN_HALT;
+    let latched = engine.state().halted.contains(SHUTDOWN_HALT);
+    let sequence = engine.state().sequence;
+    match last_stop {
+        Some((evidence_sequence, true)) => {
+            let public_only = !config.private && config.execution.is_none();
+            let mut event = Log::new(Category::Process, Reason::ResumeAfterCleanStop)
+                .wal_seq(sequence)
+                .value("evidence_seq", evidence_sequence);
+            if latched && public_only {
+                match engine.apply(Event::ClearCleanShutdown { evidence_sequence }) {
+                    Ok(_) => event = event.value("cleared", 1),
+                    Err(reason) => event = event.value("cleared", 0).detail(&reason),
+                }
+            } else if latched {
+                session.set_clear_shutdown_on_reconcile(true);
+                alert_watch.expect_initial(SHUTDOWN_HALT);
+                event = event
+                    .value("cleared", 0)
+                    .detail("cleared by the first complete reconciliation");
+            }
+            runlog.emit(event);
+        }
+        ending => {
+            let reason = match ending {
+                Some((evidence_sequence, _)) => format!(
+                    "previous run stopped without settling (evidence record {evidence_sequence})"
+                ),
+                None => "previous run ended without a stop record (crash, kill or error)".into(),
+            };
+            let reason = if latched {
+                format!("{reason}; {SHUTDOWN_HALT} stays latched")
+            } else {
+                reason
+            };
+            runlog.emit(
+                Log::new(Category::Process, Reason::ResumeAfterUncleanStop)
+                    .wal_seq(sequence)
+                    .detail(&reason),
+            );
+            alerts.emit(crate::alerts::Kind::UncleanRestart, &reason, Some(sequence));
+        }
+    }
+    Ok(())
 }
 fn file_name(path: &Path) -> String {
     path.file_name()
@@ -2470,6 +2553,154 @@ mod public_restart_tests {
         assert!(archive.join("core.wal.seg000001.conflict1").exists());
         assert!(names(&archive, "core.wal.seg000002").len() == 1);
         assert!(archive.join("raw.wal.seg000001.conflict1").exists());
+    }
+
+    fn alert_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(dir.join("alerts.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+    fn core_has(dir: &std::path::Path, tag: &str) -> bool {
+        mm_core::journal::Journal::read(&dir.join("core.wal"), 1 << 22)
+            .unwrap()
+            .iter()
+            .any(|r| r.payload.get(tag).is_some())
+    }
+
+    /// A restart after a clean stop of a public-only service clears the
+    /// stop's `shutdown_requested` halt at once and does not alert it; a
+    /// restart after a run that ended without its stop record keeps the
+    /// halt and alerts the unclean ending.
+    #[test]
+    fn a_clean_stop_is_not_an_incident_on_restart_and_an_unclean_one_is() {
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["alerts"] = serde_json::json!({"file": t.path().join("alerts.jsonl")});
+        });
+        // One snapshot, then a live connection until the service stops it
+        // at the end of its duration: a stop, not a lost stream.
+        let one = |options: &Options, emit: &mut Emit<'_>| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            let until = Instant::now() + Duration::from_secs(10);
+            while !options.stop.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        let run_on = |config: &super::ConfigFile, resume: bool, script: Script| {
+            let mut registry = crate::registry::AdapterRegistry::new();
+            registry.register("kraken".into(), Box::new(Scripted(script)));
+            let config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+            super::run_with(
+                config,
+                resume,
+                Some(Duration::from_millis(200)),
+                None,
+                Arc::new(registry),
+            )
+            .unwrap()
+        };
+        let first = run_on(&config, false, one);
+        assert!(first.clean_shutdown);
+        assert!(first.halted.iter().any(|h| h == "shutdown_requested"));
+        let initial_shutdown_alerts = |alerts: &[serde_json::Value]| {
+            alerts
+                .iter()
+                .filter(|a| a["reason"] == "shutdown_requested" && a["initial"] == true)
+                .count()
+        };
+        let before = alert_lines(t.path()).len();
+        run_on(&config, true, one);
+        let alerts = alert_lines(t.path());
+        assert_eq!(initial_shutdown_alerts(&alerts[before..]), 0, "{alerts:?}");
+        assert!(
+            alerts[before..]
+                .iter()
+                .all(|a| a["kind"] != "unclean_restart")
+        );
+        assert!(core_has(t.path(), "ClearCleanShutdown"));
+        let resumed = runlog(t.path())
+            .into_iter()
+            .find(|r| r["reason"] == "resume_after_clean_stop")
+            .expect("clean stop logged");
+        assert_eq!(resumed["values"]["cleared"], 1);
+        // A run that ends without its stop record: the evidence WAL's last
+        // record is not a clean stop.
+        {
+            let (mut journal, _) = mm_core::journal::Journal::resume_with_policy(
+                &t.path().join("raw.wal"),
+                config.maximum_record_bytes,
+                mm_core::journal::TailPolicy::Strict,
+                |_| Ok(()),
+            )
+            .unwrap();
+            journal
+                .append(&super::Evidence::Fault {
+                    private: false,
+                    reason: "killed".into(),
+                })
+                .unwrap();
+        }
+        let before = alert_lines(t.path()).len();
+        let clears = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22)
+            .unwrap()
+            .iter()
+            .filter(|r| r.payload.get("ClearCleanShutdown").is_some())
+            .count();
+        run_on(&config, true, one);
+        let alerts = alert_lines(t.path());
+        assert_eq!(initial_shutdown_alerts(&alerts[before..]), 1, "{alerts:?}");
+        assert!(
+            alerts[before..]
+                .iter()
+                .any(|a| a["kind"] == "unclean_restart"
+                    && a["reason"].as_str().unwrap().contains("stays latched")),
+            "{alerts:?}"
+        );
+        let after = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22)
+            .unwrap()
+            .iter()
+            .filter(|r| r.payload.get("ClearCleanShutdown").is_some())
+            .count();
+        assert_eq!(after, clears, "an unclean ending clears nothing");
+        assert!(
+            runlog(t.path())
+                .iter()
+                .any(|r| r["reason"] == "resume_after_unclean_stop")
+        );
+        // A stop that could not settle in time is not a clean one either.
+        {
+            let (mut journal, _) = mm_core::journal::Journal::resume_with_policy(
+                &t.path().join("raw.wal"),
+                config.maximum_record_bytes,
+                mm_core::journal::TailPolicy::Strict,
+                |_| Ok(()),
+            )
+            .unwrap();
+            journal
+                .append(&super::Evidence::Stopped { clean: false })
+                .unwrap();
+        }
+        let before = alert_lines(t.path()).len();
+        run_on(&config, true, one);
+        let alerts = alert_lines(t.path());
+        assert_eq!(initial_shutdown_alerts(&alerts[before..]), 1, "{alerts:?}");
+        assert!(
+            alerts[before..]
+                .iter()
+                .any(|a| a["kind"] == "unclean_restart"
+                    && a["reason"].as_str().unwrap().contains("without settling")),
+            "{alerts:?}"
+        );
+        let last = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22)
+            .unwrap()
+            .iter()
+            .filter(|r| r.payload.get("ClearCleanShutdown").is_some())
+            .count();
+        assert_eq!(last, clears);
     }
 
     /// Archive retention deletes the oldest archived segments, logs each,
