@@ -1,0 +1,606 @@
+//! Order-write responses through the production `AsyncDispatch::poll` path.
+//! The worker result is injected; no socket, account or credential is used.
+//! Bodies follow the official examples with our instrument, client id, price
+//! and quantity substituted:
+//! <https://docs.kraken.com/api-reference/order-management/send-order>,
+//! <https://docs.kraken.com/api-reference/order-management/cancel-order>,
+//! <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order>,
+//! <https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code>.
+use super::*;
+use crate::Environment;
+use mm_core::{
+    contracts::{Capabilities, Contract},
+    engine::{AccountHealth, CommandStatus, Config, Intent, ManagedOrder},
+    joint::{controller::Identity, market::OrderKey},
+    orders::{Order, Pending},
+    request_budget::CounterSnapshot,
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, atomic::AtomicBool};
+
+pub(crate) const POST: u64 = 7;
+const TIME: TimeRange = TimeRange {
+    lower_ms: 1,
+    upper_ms: 2,
+};
+
+pub(crate) fn binding(venue: Venue) -> Binding {
+    let symbol = if venue == Venue::Kraken {
+        "PF_XBTUSD"
+    } else {
+        "BTCUSDC"
+    };
+    Binding {
+        venue,
+        environment: Environment::Demo,
+        deployment: "offline-test-only".into(),
+        contract: Contract {
+            identity: Identity {
+                venue: venue.name().into(),
+                account: "synthetic".into(),
+                instrument: symbol.into(),
+                settlement_currency: if venue == Venue::Kraken {
+                    "USD"
+                } else {
+                    "USDC"
+                }
+                .into(),
+                rules_version: 1,
+                model_version: 1,
+                mandate_version: 1,
+            },
+            limits: trading_types::rules::LimitRules {
+                symbol: symbol.into(),
+                version: 1,
+                units: trading_types::Units {
+                    price_decimals: 1,
+                    quantity_decimals: 3,
+                    tick: 5,
+                    lot: 1,
+                },
+                min_price: 5,
+                max_price: 0,
+                min_quantity: 1,
+                max_quantity: 100000,
+                min_notional_product_atoms: 0,
+            },
+            market_limits: None,
+            multiplier_numerator: 1,
+            multiplier_denominator: 1,
+            money_decimals: 4,
+            capabilities: Capabilities {
+                post_only: true,
+                cancel: true,
+                amend_loses_priority: true,
+                reduce_only_limit: true,
+                reduce_only_market: false,
+            },
+            initial_margin_numerator: 1,
+            initial_margin_denominator: 10,
+            maintenance: vec![mm_core::risk::Bracket {
+                floor: 0,
+                cap: i128::MAX,
+                rate_numerator: 1,
+                rate_denominator: 100,
+                cumulative: 0,
+            }],
+            exit_reserve_numerator: 1,
+            exit_reserve_denominator: 100,
+            fee_schedule: None,
+        },
+    }
+}
+fn config(b: &Binding) -> Config {
+    Config {
+        contract: b.contract.clone(),
+        mandate: mm_core::risk::RiskMandate {
+            capital_product_atoms: 10000000,
+            protected_product_atoms: 0,
+            maximum_loss_product_atoms: 100000,
+            max_absolute_quantity_atoms: 100000,
+            experiment_loss_product_atoms: 0,
+            provenance: "synthetic".into(),
+        },
+        initial_cash: 10000000,
+        maximum_orders: 100,
+        maximum_book_levels: 100,
+        maximum_frame_facts: 100,
+        maximum_sources: 10,
+        maximum_commands: 100,
+        requests: mm_core::request_budget::ManagedRequests::new(
+            1,
+            BTreeMap::from([(
+                "account".into(),
+                mm_core::request_budget::Limit {
+                    window_ms: 60000,
+                    capacity: 100,
+                },
+            )]),
+            ["place", "cancel", "amend", "reduce"]
+                .into_iter()
+                .map(|s| (s.into(), BTreeMap::from([("account".into(), 1)])))
+                .collect(),
+            100,
+            100,
+        )
+        .unwrap(),
+        safety_policy: mm_core::safety::Policy {
+            provenance: "synthetic".into(),
+            health_ttl_ms: 1000,
+            countdown_ms: 10000,
+            delivery_budget_ms: 100,
+        },
+    }
+}
+
+/// A reconciled, healthy, armed core, built with real events.
+fn reconciled(b: &Binding, dir: &std::path::Path) -> State {
+    let mut engine = Engine::create(&dir.join("base.wal"), config(b), 1 << 20).unwrap();
+    engine
+        .apply(Event::BookSnapshot(mm_core::facts::Snapshot {
+            epoch: 1,
+            sequence: 1,
+            receive_ns: 0,
+            bids: vec![mm_core::facts::Level {
+                price: 495,
+                quantity: 1,
+            }],
+            asks: vec![mm_core::facts::Level {
+                price: 505,
+                quantity: 1,
+            }],
+            coverage: mm_core::facts::Coverage {
+                bid_floor: 495,
+                ask_ceiling: 505,
+            },
+        }))
+        .unwrap();
+    engine
+        .apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+            run_id: "test".into(),
+            identity: b.contract.identity.clone(),
+            source: "private/test".into(),
+            sequence: 1,
+            receive_ns: 0,
+            wall_time_ns: 0,
+            exchange_time_ns: None,
+            evidence_hash: "e".repeat(64),
+            facts: vec![],
+            delivered: None,
+            continuous: None,
+        })))
+        .unwrap();
+    engine
+        .apply(Event::Reconciliation(Box::new(
+            mm_core::recovery::Snapshot {
+                identity: b.contract.identity.clone(),
+                started_ns: 0,
+                completed_ns: 0,
+                private_watermarks: BTreeMap::from([("private/test".into(), 1)]),
+                complete_orders: true,
+                complete_fills: true,
+                complete_cash: true,
+                position: 0,
+                equivalent_cash: engine.state().ledger.cash_product_atoms,
+                money_decimals: b.contract.money_decimals,
+                orders: vec![],
+                evidence_hash: "f".repeat(64),
+            },
+        )))
+        .unwrap();
+    engine
+        .apply(Event::RequestCounters {
+            time: TIME,
+            counters: vec![CounterSnapshot {
+                dimension: "account".into(),
+                window_start_ms: 0,
+                used: 0,
+            }],
+        })
+        .unwrap();
+    engine
+        .apply(Event::Health(AccountHealth {
+            observed_ns: 0,
+            valid_until_ns: 1_000_000_000,
+            mark_price: 500,
+            equity: 10_000_000,
+            free_margin: 10_000_000,
+            reconciled_position: 0,
+            facts_version: 1,
+            public_valid_until_ns: 1_000_000_000,
+            private_valid_until_ns: 1_000_000_000,
+            strategy_valid_until_ns: 1_000_000_000,
+            transport_valid_until_ns: 1_000_000_000,
+            book_epoch: 1,
+            book_sequence: 1,
+        }))
+        .unwrap();
+    engine.apply(Event::DeadmanRequested { now_ns: 0 }).unwrap();
+    engine
+        .apply(Event::DeadmanConfirmed {
+            now_ns: 0,
+            generation: 1,
+            countdown_ms: 10000,
+        })
+        .unwrap();
+    assert!(engine.state().halted.is_empty());
+    engine.state().clone()
+}
+fn intent(action: Action) -> Intent {
+    Intent {
+        command: Command {
+            id: POST,
+            after_ack: vec![],
+            action,
+        },
+        status: CommandStatus::Prepared,
+        created_ns: 0,
+        expires_ns: 1_000_000_000,
+        rule_version: 1,
+        account_version: 1,
+        resolved_evidence: None,
+        receipt: None,
+        request_serial: None,
+        previous_price: None,
+    }
+}
+/// The synthetic model cannot emit a post, so the prepared order is placed in
+/// the state directly; the send attempt itself is the real `Attempt` event.
+pub(crate) fn attempted(
+    venue: Venue,
+    shape: impl FnOnce(&mut State),
+) -> (tempfile::TempDir, Engine, Binding) {
+    let b = binding(venue);
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = reconciled(&b, dir.path());
+    shape(&mut state);
+    let mut engine = Engine::from_state(&dir.path().join("wal"), state, 1 << 20).unwrap();
+    engine.take_command(POST, 1, TIME).unwrap();
+    assert_eq!(status(&engine), CommandStatus::Attempted);
+    (dir, engine, b)
+}
+pub(crate) fn post(state: &mut State) {
+    state.orders.insert(
+        POST,
+        ManagedOrder {
+            order: Order::new(1, 1).unwrap(),
+            generation: 1,
+            price: 495,
+            reduce_only: false,
+        },
+    );
+    state.commands.insert(
+        POST,
+        intent(Action::Post {
+            key: OrderKey {
+                id: POST,
+                generation: 1,
+            },
+            side: 1,
+            price: 99,
+            lots: 1,
+        }),
+    );
+}
+/// A confirmed resting buy with a prepared cancel.
+fn cancel(state: &mut State) {
+    let mut order = Order::new(1, 1).unwrap();
+    order.pending = Pending::Cancel;
+    state.orders.insert(
+        1,
+        ManagedOrder {
+            order,
+            generation: 1,
+            price: 495,
+            reduce_only: false,
+        },
+    );
+    state.commands.insert(
+        POST,
+        intent(Action::Cancel {
+            key: OrderKey {
+                id: 1,
+                generation: 1,
+            },
+        }),
+    );
+}
+/// A long position of one lot with a prepared reduce-only IOC sell.
+fn reduce(state: &mut State) {
+    state.ledger.position = 1;
+    state.health.as_mut().unwrap().reconciled_position = 1;
+    state.orders.insert(
+        POST,
+        ManagedOrder {
+            order: Order::new(-1, 1).unwrap(),
+            generation: 1,
+            price: 495,
+            reduce_only: true,
+        },
+    );
+    state.commands.insert(
+        POST,
+        intent(Action::Reduce {
+            side: -1,
+            lots: 1,
+            limit: Some(99),
+        }),
+    );
+}
+fn http(status: u16, body: Value) -> Result<Response> {
+    Ok(Response {
+        continuation_token: None,
+        complete: true,
+        status,
+        body: serde_json::to_vec(&body).unwrap(),
+        retry_after_seconds: None,
+    })
+}
+pub(crate) fn poll(
+    engine: &mut Engine,
+    b: &Binding,
+    result: Result<Response>,
+    started: bool,
+) -> handoff::Outcome {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    sender.send(result).unwrap();
+    let mut task = AsyncDispatch {
+        id: POST,
+        binding: b.clone(),
+        upper_server_ms: TIME.upper_ms,
+        maximum_response_bytes: 1 << 16,
+        permit: Arc::new(AtomicBool::new(false)),
+        receiver,
+        started: Arc::new(AtomicBool::new(started)),
+        finished: false,
+    };
+    task.poll(engine).unwrap().unwrap()
+}
+pub(crate) fn status(engine: &Engine) -> CommandStatus {
+    engine.state().commands[&POST].status
+}
+pub(crate) fn needs_recovery(engine: &Engine) -> bool {
+    engine.state().halted.contains("reconciliation_required")
+        || matches!(
+            engine.next_work(engine.state().clock_ns, 100),
+            Ok(mm_core::engine::Work::Reconcile)
+        )
+}
+fn kraken_order(b: &Binding, side: &str, reduce_only: bool) -> Value {
+    json!({"orderId":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0","cliOrdId":b.client_id(POST).unwrap(),
+        "type":"post","symbol":"PF_XBTUSD","side":side,"quantity":0.001,"filled":0,"limitPrice":49.5,
+        "reduceOnly":reduce_only,"timestamp":"2019-09-05T16:33:50.734Z",
+        "lastUpdateTimestamp":"2019-09-05T16:33:50.734Z"})
+}
+fn kraken_send(state: &str, event: Value) -> Value {
+    json!({"result":"success","sendStatus":{"order_id":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+        "status":state,"receivedTime":"2019-09-05T16:33:50.734Z","orderEvents":[event]},
+        "serverTime":"2019-09-05T16:33:50.734Z"})
+}
+fn binance_order(b: &Binding, id: u64, state: &str, side: &str) -> Value {
+    json!({"clientOrderId":b.client_id(id).unwrap(),"cumQty":"0","cumQuote":"0","executedQty":"0",
+        "orderId":22542179,"avgPrice":"0.00000","origQty":"0.001","price":"49.5","reduceOnly":false,
+        "side":side,"positionSide":"BOTH","status":state,"stopPrice":"0","closePosition":false,
+        "symbol":"BTCUSDC","timeInForce":"GTX","type":"LIMIT","origType":"LIMIT","updateTime":1566818724722u64})
+}
+
+#[test]
+fn kraken_placed_response_confirms_the_post_without_recovery() {
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
+    let body = kraken_send(
+        "placed",
+        json!({"type":"PLACE","order":kraken_order(&b, "buy", false),"reducedQuantity":null}),
+    );
+    let outcome = poll(&mut engine, &b, http(200, body), true);
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Confirmed);
+    let order = &engine.state().orders[&POST].order;
+    assert_eq!(
+        (order.pending, order.terminal, order.remaining_bound()),
+        (Pending::None, false, 1)
+    );
+    assert!(!needs_recovery(&engine));
+}
+
+#[test]
+fn kraken_post_would_execute_releases_the_reservation_in_the_same_step() {
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
+    let body = kraken_send(
+        "postWouldExecute",
+        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+            "reason":"POST_WOULD_EXECUTE","order":kraken_order(&b, "buy", false)}),
+    );
+    let outcome = poll(&mut engine, &b, http(200, body), true);
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Rejected);
+    let order = &engine.state().orders[&POST].order;
+    assert_eq!(
+        (order.pending, order.terminal, order.remaining_bound()),
+        (Pending::None, true, 0)
+    );
+    assert!(!needs_recovery(&engine));
+}
+
+#[test]
+fn binance_new_order_response_confirms_and_gtx_reject_releases() {
+    let (_dir, mut engine, b) = attempted(Venue::Binance, post);
+    let outcome = poll(
+        &mut engine,
+        &b,
+        http(200, binance_order(&b, POST, "NEW", "BUY")),
+        true,
+    );
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Confirmed);
+    assert!(!needs_recovery(&engine));
+
+    let (_dir, mut engine, b) = attempted(Venue::Binance, post);
+    let body = json!({"code":-5022,"msg":"Due to the order could not be executed as maker, the Post Only order will be rejected."});
+    let outcome = poll(&mut engine, &b, http(400, body), true);
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Rejected);
+    assert_eq!(engine.state().orders[&POST].order.remaining_bound(), 0);
+    assert!(!needs_recovery(&engine));
+}
+
+#[test]
+fn unproven_results_stay_unknown_and_keep_the_reservation() {
+    let b = binding(Venue::Kraken);
+    let foreign = {
+        let mut order = kraken_order(&b, "buy", false);
+        order["cliOrdId"] = json!("someone-else");
+        kraken_send(
+            "placed",
+            json!({"type":"PLACE","order":order,"reducedQuantity":null}),
+        )
+    };
+    let cases: Vec<(&str, Result<Response>)> = vec![
+        ("timeout", Err("timed out".into())),
+        (
+            "http 500",
+            http(500, json!({"result":"error","error":"Server Error"})),
+        ),
+        (
+            "unlisted status",
+            http(200, kraken_send("tooManyOrders", json!({"type":"REJECT"}))),
+        ),
+        (
+            "duplicate client id",
+            http(
+                200,
+                kraken_send("clientOrderIdAlreadyExist", json!({"type":"REJECT"})),
+            ),
+        ),
+        (
+            "authentication",
+            http(200, json!({"result":"error","error":"authenticationError"})),
+        ),
+        (
+            "not JSON",
+            Ok(Response {
+                continuation_token: None,
+                complete: true,
+                status: 200,
+                body: b"<html>".to_vec(),
+                retry_after_seconds: None,
+            }),
+        ),
+        (
+            "truncated",
+            Ok(Response {
+                continuation_token: None,
+                complete: false,
+                status: 200,
+                body: vec![],
+                retry_after_seconds: None,
+            }),
+        ),
+        ("acceptance of another order", http(200, foreign)),
+    ];
+    for (name, result) in cases {
+        let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
+        let outcome = poll(&mut engine, &b, result, true);
+        assert!(outcome.uncertainty.is_some(), "{name}");
+        assert_eq!(status(&engine), CommandStatus::Unknown, "{name}");
+        let order = &engine.state().orders[&POST].order;
+        assert_eq!(
+            (order.pending, order.remaining_bound()),
+            (Pending::UnknownPlace, 1),
+            "{name}"
+        );
+        assert!(needs_recovery(&engine), "{name}");
+    }
+}
+
+#[test]
+fn write_that_never_reached_the_socket_is_released() {
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
+    let outcome = poll(
+        &mut engine,
+        &b,
+        Err("asynchronous write permit revoked before send".into()),
+        false,
+    );
+    assert!(!outcome.sent);
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Rejected);
+    assert_eq!(engine.state().orders[&POST].order.remaining_bound(), 0);
+    assert!(!needs_recovery(&engine));
+}
+
+#[test]
+fn cancel_confirms_only_on_a_cancelled_order_and_never_infers_absence() {
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, cancel);
+    let mut order = kraken_order(&b, "buy", false);
+    order["cliOrdId"] = json!(b.client_id(1).unwrap());
+    let body = json!({"result":"success","cancelStatus":{"status":"cancelled",
+        "order_id":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0","receivedTime":"2020-07-22T13:26:20.806Z",
+        "orderEvents":[{"type":"CANCEL","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0","order":order}]},
+        "serverTime":"2020-07-22T13:26:20.806Z"});
+    let outcome = poll(&mut engine, &b, http(200, body), true);
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Confirmed);
+    assert!(engine.state().orders[&1].order.terminal);
+
+    for (venue, code, body) in [
+        (
+            Venue::Kraken,
+            200,
+            json!({"result":"success","cancelStatus":{"status":"notFound",
+            "receivedTime":"2020-07-22T13:26:20.806Z"},"serverTime":"2020-07-22T13:26:20.806Z"}),
+        ),
+        (
+            Venue::Kraken,
+            200,
+            json!({"result":"success","cancelStatus":{"status":"filled",
+            "receivedTime":"2020-07-22T13:26:20.806Z"},"serverTime":"2020-07-22T13:26:20.806Z"}),
+        ),
+        (
+            Venue::Binance,
+            400,
+            json!({"code":-2011,"msg":"Unknown order sent."}),
+        ),
+        (
+            Venue::Binance,
+            400,
+            json!({"code":-2013,"msg":"Order does not exist."}),
+        ),
+    ] {
+        let (_dir, mut engine, b) = attempted(venue, cancel);
+        let outcome = poll(&mut engine, &b, http(code, body), true);
+        assert!(outcome.uncertainty.is_some());
+        assert_eq!(status(&engine), CommandStatus::Unknown);
+        let order = &engine.state().orders[&1].order;
+        assert_eq!(
+            (order.pending, order.terminal, order.remaining_bound()),
+            (Pending::UnknownCancel, false, 1)
+        );
+        assert!(needs_recovery(&engine));
+    }
+}
+
+#[test]
+fn reduce_refusal_releases_but_acknowledgement_waits_for_executions() {
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, reduce);
+    let body = kraken_send(
+        "iocWouldNotExecute",
+        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+            "reason":"IOC_WOULD_NOT_EXECUTE","order":kraken_order(&b, "sell", true)}),
+    );
+    let outcome = poll(&mut engine, &b, http(200, body), true);
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Rejected);
+    assert!(engine.state().orders[&POST].order.terminal);
+    assert!(!needs_recovery(&engine));
+
+    let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
+    let outcome = poll(
+        &mut engine,
+        &b,
+        http(200, binance_order(&b, POST, "NEW", "SELL")),
+        true,
+    );
+    assert!(outcome.uncertainty.is_some());
+    assert_eq!(status(&engine), CommandStatus::Unknown);
+    assert!(needs_recovery(&engine));
+}
