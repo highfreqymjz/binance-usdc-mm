@@ -122,3 +122,154 @@ impl SystemHealth {
         None
     }
 }
+
+/// Freshness of evidence received at `at`: healthy until `deadline`, or
+/// `ttl_ns` after receipt, then stale. The one derivation shared by the
+/// session's health refresh and the kernel's per-frame refresh.
+pub fn received(
+    at: Option<u64>,
+    deadline: Option<u64>,
+    ttl_ns: u64,
+    now_ns: u64,
+) -> trading_types::Result<FeedHealth> {
+    let Some(at) = at else {
+        return Ok(FeedHealth::missing());
+    };
+    if at > now_ns {
+        return Err("health evidence from future".into());
+    }
+    let until = deadline.unwrap_or(at.checked_add(ttl_ns).ok_or("health deadline overflow")?);
+    let fresh = now_ns < until;
+    Ok(FeedHealth {
+        status: if fresh {
+            FeedStatus::Healthy
+        } else {
+            FeedStatus::Stale
+        },
+        reason: (!fresh).then(|| "evidence freshness expired".into()),
+        last_receive_ns: Some(at),
+        valid_until_ns: Some(until),
+    })
+}
+
+impl FeedHealth {
+    /// The same evidence judged at `now_ns`: only Healthy/Stale move.
+    pub fn at(&self, now_ns: u64) -> FeedHealth {
+        match (self.status, self.last_receive_ns, self.valid_until_ns) {
+            (FeedStatus::Healthy | FeedStatus::Stale, Some(at), Some(until)) if at <= now_ns => {
+                let fresh = now_ns < until;
+                FeedHealth {
+                    status: if fresh {
+                        FeedStatus::Healthy
+                    } else {
+                        FeedStatus::Stale
+                    },
+                    reason: (!fresh).then(|| "evidence freshness expired".into()),
+                    last_receive_ns: Some(at),
+                    valid_until_ns: Some(until),
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+}
+
+/// Book, trade and reference feeds from committed public facts, with the
+/// public connection proven alive at `transport_ns`.
+pub fn public(
+    state: &crate::engine::State,
+    transport_ns: u64,
+    ttl_ns: u64,
+    now_ns: u64,
+) -> trading_types::Result<(FeedHealth, FeedHealth, FeedHealth)> {
+    let book = if let Some(reason) = &state.book.invalid {
+        FeedHealth::invalid(reason.clone())
+    } else {
+        // A valid book stays current while the connection that carries it is
+        // proven alive: a quiet market is not a stale book.
+        received(
+            Some(state.book.receive_ns.max(transport_ns)),
+            None,
+            ttl_ns,
+            now_ns,
+        )?
+    };
+    let trade = received(
+        state.last_public_trade.as_ref().map(|t| t.receive_ns),
+        None,
+        ttl_ns,
+        now_ns,
+    )?;
+    let reference = received(
+        state
+            .reference_price
+            .as_ref()
+            .zip(state.official_mark.as_ref())
+            .map(|(r, m)| r.receive_ns.min(m.receive_ns)),
+        None,
+        ttl_ns,
+        now_ns,
+    )?;
+    Ok((book, trade, reference))
+}
+
+pub fn account(
+    state: &crate::engine::State,
+    ttl_ns: u64,
+    now_ns: u64,
+) -> trading_types::Result<FeedHealth> {
+    received(
+        state.health.as_ref().map(|h| h.observed_ns),
+        state.health.as_ref().map(|h| h.valid_until_ns),
+        ttl_ns,
+        now_ns,
+    )
+}
+
+pub fn model(
+    state: &crate::engine::State,
+    ttl_ns: u64,
+    now_ns: u64,
+) -> trading_types::Result<FeedHealth> {
+    if let Some(reason) = state
+        .model_fault
+        .as_ref()
+        .or(state.model_unavailable.as_ref())
+    {
+        return Ok(FeedHealth::invalid(reason.clone()));
+    }
+    received(
+        state.continuous_time.map(|t| (t * 1e9).round() as u64),
+        state.continuous.as_ref().map(|a| a.expires_ns),
+        ttl_ns,
+        now_ns,
+    )
+}
+
+/// The kernel's refresh after a frame from the public connection received at
+/// `transport_ns`: public feeds, account and model are derived from committed
+/// facts exactly as the session derives them; the private feed, which rests
+/// on session transport state, keeps its evidence and is re-judged at
+/// `now_ns`. None leaves health as it is (none yet, or a derivation error);
+/// the session logs `HealthSystem` whenever its own derivation differs.
+pub fn after_public_frame(
+    state: &crate::engine::State,
+    transport_ns: u64,
+    now_ns: u64,
+) -> Option<SystemHealth> {
+    let previous = state.system_health.as_ref()?;
+    let ttl = state
+        .config
+        .safety_policy
+        .health_ttl_ms
+        .checked_mul(1_000_000)?;
+    let (book, trade, reference) = public(state, transport_ns, ttl, now_ns).ok()?;
+    Some(SystemHealth {
+        book,
+        trade,
+        reference,
+        private: previous.private.at(now_ns),
+        account: account(state, ttl, now_ns).ok()?,
+        model: model(state, ttl, now_ns).ok()?,
+    })
+}

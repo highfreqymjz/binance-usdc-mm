@@ -1456,7 +1456,9 @@ impl State {
                 self.model_unavailable = Some(reason.clone());
             }
             Event::EvidenceApplied {
-                frame, applied_ns, ..
+                frame,
+                applied_ns,
+                public_transport,
             } => {
                 if *applied_ns < self.clock_ns
                     || frame.receive_ns > *applied_ns
@@ -1475,9 +1477,22 @@ impl State {
                 {
                     return Err("backward source receive timestamp".into());
                 }
+                let repeated = self
+                    .source_sequences
+                    .get(&frame.source)
+                    .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
                 self.clock_ns = frame.receive_ns;
                 self.apply_inner(&Event::EvidenceFrame(frame.clone()))?;
                 self.clock_ns = *applied_ns;
+                // Replaces the per-frame HealthSystem record: a pure function
+                // of this event and the committed state, so replay derives it.
+                if *public_transport
+                    && !repeated
+                    && let Some(health) =
+                        crate::health::after_public_frame(self, frame.receive_ns, *applied_ns)
+                {
+                    self.system_health = Some(health);
+                }
             }
             Event::EvidenceFrame(frame) => {
                 frame.validate(self.config.maximum_frame_facts)?;
