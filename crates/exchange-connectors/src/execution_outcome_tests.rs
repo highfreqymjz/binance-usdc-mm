@@ -829,3 +829,53 @@ fn only_observation_records_are_deferred() {
         public_transport: true,
     }));
 }
+
+// Integration finding: Kraken `wouldNotReducePosition` was a plain refusal,
+// released at once, and the safe exit planned the same reduce next round.
+// The venue says its inventory is not ours: the position is unconfirmed and
+// must be reconciled before another reduce.
+#[test]
+fn reduce_refused_as_not_reducing_unconfirms_the_position() {
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, reduce);
+    engine
+        .apply(mm_core::engine::Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    let body = kraken_send(
+        "wouldNotReducePosition",
+        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+            "reason":"WOULD_NOT_REDUCE_POSITION","order":kraken_order(&b, "sell", true)}),
+    );
+    let outcome = poll(&mut engine, &b, http(200, body), true);
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Rejected);
+    assert_eq!(engine.state().reduce_refusals, 1);
+    assert!(!engine.state().position_confirmed);
+    assert!(needs_recovery(&engine));
+
+    // Binance: -2022 ReduceOnly rejected says the same.
+    let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
+    let outcome = poll(
+        &mut engine,
+        &b,
+        http(
+            400,
+            json!({"code":-2022,"msg":"ReduceOnly Order is rejected."}),
+        ),
+        true,
+    );
+    assert_eq!(outcome.uncertainty, None);
+    assert_eq!(status(&engine), CommandStatus::Rejected);
+    assert_eq!(engine.state().reduce_refusals, 1);
+
+    // An IOC that found nothing at the touch is not about the position.
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, reduce);
+    let body = kraken_send(
+        "iocWouldNotExecute",
+        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+            "reason":"IOC_WOULD_NOT_EXECUTE","order":kraken_order(&b, "sell", true)}),
+    );
+    poll(&mut engine, &b, http(200, body), true);
+    assert_eq!(engine.state().reduce_refusals, 0);
+}

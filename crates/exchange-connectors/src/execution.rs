@@ -444,11 +444,15 @@ fn settle(
     response: &Response,
     evidence_hash: &str,
 ) -> Option<String> {
-    use crate::outcome::{Operation, Verdict, classify};
+    use crate::outcome::{Operation, Verdict, classify, disputes_position};
     let state = engine.state();
     let action = &state.commands.get(&id)?.command.action;
+    let mut disputed = false;
     let receipt = match classify(binding, Operation::of(action), response) {
-        Verdict::NotExecuted(_) => Ok(refusal(id, evidence_hash.into())),
+        Verdict::NotExecuted(rule) => {
+            disputed = matches!(action, Action::Reduce { .. }) && disputes_position(&rule);
+            Ok(refusal(id, evidence_hash.into()))
+        }
         // An immediate order is only complete with its executions and final
         // state; the acknowledgement alone would leave it looking live.
         Verdict::Accepted(_) if matches!(action, Action::Reduce { .. }) => {
@@ -462,7 +466,20 @@ fn settle(
         }
         Verdict::Unknown(reason) => Err(reason),
     };
-    receipt.and_then(|r| engine.apply(Event::Receipt(r))).err()
+    receipt
+        .and_then(|r| engine.apply(Event::Receipt(r)))
+        .and_then(|_| {
+            // Released, but the position is reconciled before the next reduce.
+            if disputed {
+                let now_ns = engine.state().clock_ns;
+                engine.apply(Event::ReduceRefused {
+                    command_id: id,
+                    now_ns,
+                })?;
+            }
+            Ok(())
+        })
+        .err()
 }
 fn refusal(command_id: u64, evidence: String) -> Receipt {
     Receipt {

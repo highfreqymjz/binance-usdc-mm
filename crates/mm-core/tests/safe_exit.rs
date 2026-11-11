@@ -824,3 +824,111 @@ fn model_outage_abandons_unsent_post_and_leaves_nothing_to_cancel() {
             .is_empty()
     );
 }
+
+fn refuse_reduce(f: &mut Fixture, id: u64, now: u64) {
+    f.engine
+        .apply(Event::Receipt(Receipt {
+            command_id: id,
+            accepted: false,
+            total: 0,
+            filled: 0,
+            terminal: false,
+            evidence: format!("refused-{id}"),
+        }))
+        .unwrap();
+    f.engine
+        .apply(Event::ReduceRefused {
+            command_id: id,
+            now_ns: now,
+        })
+        .unwrap();
+}
+
+// Integration finding: a reduce refused as "would not reduce position" was
+// released at once and planned again next turn, resent every round. The
+// refusal now casts doubt on the position: reconcile first, back off, and stop
+// reducing after a bounded number of refusals.
+#[test]
+fn reduce_refused_as_not_reducing_reconciles_backs_off_then_trips() {
+    use mm_core::engine::{
+        MAXIMUM_REDUCE_REFUSALS, REDUCE_REFUSAL_BACKOFF_NS, REDUCE_REFUSED_HALT,
+    };
+    let mut f = long_one("refused", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    let mut now = 2 * MS;
+    reconcile_filled(&mut f, now);
+    for refusal in 1..=MAXIMUM_REDUCE_REFUSALS {
+        now += MS;
+        let (plan, _) = emergency(&f.engine, now);
+        assert_reduce(&plan, None);
+        let id = send_first(&mut f, plan, now);
+        refuse_reduce(&mut f, id, now + 2);
+        assert_eq!(f.engine.state().reduce_refusals, refusal);
+        assert!(!f.engine.state().position_confirmed);
+        if refusal == MAXIMUM_REDUCE_REFUSALS {
+            break;
+        }
+        // Not resent before an account snapshot.
+        let work = f.engine.next_work(now + 3, next_id(&f.engine)).unwrap();
+        assert!(matches!(work, mm_core::engine::Work::Reconcile), "{work:?}");
+        reconcile_filled(&mut f, now + 3);
+        assert!(f.engine.state().position_confirmed);
+        // Nor inside the backoff after it.
+        let (_, plan) = f
+            .engine
+            .state()
+            .exit_plan(now + 4, next_id(&f.engine))
+            .unwrap()
+            .unwrap();
+        assert!(plan.commands.is_empty(), "{plan:?}");
+        let (plan, exit) = emergency(&f.engine, now + 4);
+        assert!(plan.commands.is_empty());
+        assert_eq!(exit["residual_reason"], "reduce_refusal_backoff");
+        now += 2 + (REDUCE_REFUSAL_BACKOFF_NS << (refusal - 1));
+    }
+    assert!(f.engine.state().halted.contains(REDUCE_REFUSED_HALT));
+    // Reconciled again, no reduce is ever planned: cancel-only from here.
+    now += 10 * REDUCE_REFUSAL_BACKOFF_NS;
+    reconcile_filled(&mut f, now);
+    let (plan, exit) = emergency(&f.engine, now + 1);
+    assert!(plan.commands.is_empty(), "{plan:?}");
+    assert_eq!(exit["residual_reason"], "reduce_refused_repeatedly");
+    assert_eq!(exit["residual_position"], 1);
+}
+
+// The event only follows the refusal receipt of a reduce.
+#[test]
+fn reduce_refusal_event_requires_a_rejected_reduce() {
+    let mut f = long_one("refusal-guard", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    let id = send_first(&mut f, plan, 3 * MS);
+    // Still attempted: not a refusal.
+    assert!(
+        f.engine
+            .apply(Event::ReduceRefused {
+                command_id: id,
+                now_ns: 3 * MS + 2,
+            })
+            .is_err()
+    );
+    // The controller's filled bid is not a reduce.
+    assert!(
+        f.engine
+            .apply(Event::ReduceRefused {
+                command_id: 1,
+                now_ns: 3 * MS + 2,
+            })
+            .is_err()
+    );
+    assert_eq!(f.engine.state().reduce_refusals, 0);
+}

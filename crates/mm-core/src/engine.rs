@@ -283,6 +283,13 @@ pub enum Event {
         command_id: u64,
     },
     Receipt(Receipt),
+    /// The venue refused a reduce-only order because it would not reduce its
+    /// position (Kraken `wouldNotReducePosition`, Binance -2022/-2024/-4118):
+    /// venue and ledger disagree about inventory. Follows the refusal receipt.
+    ReduceRefused {
+        command_id: u64,
+        now_ns: u64,
+    },
     Fill {
         order_id: u64,
         trade: Trade,
@@ -366,7 +373,19 @@ pub struct State {
     /// Active halts declared with `TripReduce`.
     #[serde(default)]
     pub reduce_halts: BTreeSet<String>,
+    /// Consecutive `ReduceRefused` since the last accepted reduce.
+    #[serde(default)]
+    pub reduce_refusals: u32,
+    /// No reduce is planned before this instant after a refusal.
+    #[serde(default)]
+    pub reduce_retry_ns: u64,
 }
+/// Halt latched once `MAXIMUM_REDUCE_REFUSALS` reduces have been refused as
+/// not reducing: cancel-only from then on, inventory left to an operator.
+pub const REDUCE_REFUSED_HALT: &str = "reduce_refused_repeatedly";
+pub const MAXIMUM_REDUCE_REFUSALS: u32 = 3;
+/// Backoff after the first refusal, doubled for each further one.
+pub const REDUCE_REFUSAL_BACKOFF_NS: u64 = 1_000_000_000;
 impl State {
     pub fn new(config: Config) -> Result<Self> {
         config.contract.validate()?;
@@ -419,6 +438,8 @@ impl State {
             last_ticker: None,
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
+            reduce_refusals: 0,
+            reduce_retry_ns: 0,
         })
     }
     fn clock(&mut self, now: u64) -> Result<()> {
@@ -924,6 +945,12 @@ impl State {
     fn exit_reduce(&self, now: u64) -> std::result::Result<(Action, i64), &'static str> {
         if !self.position_confirmed {
             return Err("position_unconfirmed");
+        }
+        if self.reduce_refusals >= MAXIMUM_REDUCE_REFUSALS {
+            return Err("reduce_refused_repeatedly");
+        }
+        if now < self.reduce_retry_ns {
+            return Err("reduce_refusal_backoff");
         }
         if self.commands.values().any(|c| {
             matches!(c.command.action, Action::Reduce { .. })
@@ -2314,6 +2341,10 @@ impl State {
                 } else {
                     CommandStatus::Rejected
                 };
+                if receipt.accepted && matches!(intent.command.action, Action::Reduce { .. }) {
+                    self.reduce_refusals = 0;
+                    self.reduce_retry_ns = 0;
+                }
                 item.resolved_evidence = Some(receipt.evidence.clone());
                 item.receipt = Some(receipt.clone());
                 self.requests.budget.resolve(
@@ -2324,6 +2355,32 @@ impl State {
                 )?;
                 self.health = None;
                 self.activate_ready(self.clock_ns)?;
+            }
+            Event::ReduceRefused { command_id, now_ns } => {
+                self.clock(*now_ns)?;
+                let intent = self
+                    .commands
+                    .get(command_id)
+                    .ok_or("unknown refused reduce")?;
+                if !matches!(intent.command.action, Action::Reduce { .. })
+                    || intent.status != CommandStatus::Rejected
+                {
+                    return Err("reduce refusal without a rejected reduce".into());
+                }
+                // The venue's inventory differs from the ledger's: reconcile
+                // before any further reduce, then back off; repeated refusals
+                // stop reducing altogether.
+                self.position_confirmed = false;
+                self.health = None;
+                self.reduce_refusals = self.reduce_refusals.saturating_add(1);
+                let backoff = REDUCE_REFUSAL_BACKOFF_NS
+                    .saturating_mul(1 << (self.reduce_refusals - 1).min(32));
+                self.reduce_retry_ns = now_ns.saturating_add(backoff);
+                if self.reduce_refusals >= MAXIMUM_REDUCE_REFUSALS {
+                    self.halted.insert(REDUCE_REFUSED_HALT.into());
+                    self.safety.health = None;
+                    self.safety.emergency_reason = Some(REDUCE_REFUSED_HALT.into());
+                }
             }
             Event::Fill { order_id, trade } => {
                 let order = self.orders.get_mut(order_id).ok_or("orphan execution")?;
