@@ -757,6 +757,23 @@ pub(crate) fn run_with(
     // Latest public connection whose backlog is being dropped.
     let mut shed_public: Option<u32> = None;
     let mut dropped = 0u64;
+    // Records dropped from overloaded backlogs, and the overload event whose
+    // backlog is still being dropped: (connection, total before it). Logged
+    // once its backlog is gone, so it carries what that overload dropped.
+    let mut overload_dropped = 0u64;
+    let mut overload_pending: Option<(u32, u64)> = None;
+    let note_overload =
+        |runlog: &crate::runlog::RunLog, pending: &mut Option<(u32, u64)>, total: u64| {
+            if let Some((connection, before)) = pending.take() {
+                runlog.emit(
+                    Log::new(Category::Connection, Reason::ReconnectIngressOverload)
+                        .stream(false)
+                        .epoch(connection.into())
+                        .value("dropped", total.saturating_sub(before))
+                        .value("dropped_total", total),
+                );
+            }
+        };
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
     let mut overloads = OverloadWindow::new(
@@ -904,6 +921,8 @@ pub(crate) fn run_with(
                     && shed_public.is_none_or(|shed| connection > shed)
                 {
                     shed_public = Some(connection);
+                    note_overload(&runlog, &mut overload_pending, overload_dropped);
+                    overload_pending = Some((connection, overload_dropped));
                     session.disconnect_public(&mut engine, PUBLIC_OVERLOAD_HALT)?;
                     if let Some(driver) = &mut driver {
                         driver.reset_recovery(&mut engine)?;
@@ -915,18 +934,13 @@ pub(crate) fn run_with(
                             "public ingress overload: backlog of connection {connection} dropped"
                         ),
                     })?;
-                    runlog.emit(
-                        Log::new(Category::Connection, Reason::ReconnectIngressOverload)
-                            .stream(false)
-                            .epoch(connection.into())
-                            .value("dropped", dropped),
-                    );
                     failures += 1;
                     if overloads.exceeded(Instant::now()) {
                         engine.apply(Event::Trip {
                             reason: PUBLIC_OVERLOAD_HALT.into(),
                         })?;
                         commit(&journal, &mut engine)?;
+                        note_overload(&runlog, &mut overload_pending, overload_dropped);
                         return Err(format!(
                             "public ingress overloaded more than {} times within {} ms; \
                              service stopped",
@@ -936,8 +950,11 @@ pub(crate) fn run_with(
                 }
                 let received = match buffered.take().map_or_else(|| rx.try_recv(), Ok) {
                     Ok(record) => record,
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
+                        // Nothing of the shed backlog is left queued.
+                        note_overload(&runlog, &mut overload_pending, overload_dropped);
+                        break;
+                    }
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
                 // The shed connection's queued records are dropped unjournaled:
@@ -947,7 +964,14 @@ pub(crate) fn run_with(
                     && shed_public.is_some_and(|shed| record.connection <= shed)
                 {
                     dropped = dropped.saturating_add(1);
+                    overload_dropped = overload_dropped.saturating_add(1);
                     continue;
+                }
+                // A successor's record: the shed backlog is behind it.
+                if let Ok(record) = &received
+                    && !record.kind.starts_with("private")
+                {
+                    note_overload(&runlog, &mut overload_pending, overload_dropped);
                 }
                 // A core WAL at its safety reserve can no longer record public
                 // observations: stop them for this run, before one is refused.
@@ -1268,6 +1292,7 @@ pub(crate) fn run_with(
         }
         Ok(())
     })();
+    note_overload(&runlog, &mut overload_pending, overload_dropped);
     stop.store(true, Ordering::Relaxed);
     drop(budget_rx);
     drop(rx);
@@ -2349,6 +2374,64 @@ mod overload_tests {
                 .count(),
             4
         );
+    }
+
+    /// Soak 2: `reconnect_ingress_overload.dropped` was the count dropped
+    /// before the event (0 at the first overload, 4096 at the second). Each
+    /// event now carries the backlog it dropped and the running total.
+    #[test]
+    fn each_overload_event_reports_its_own_dropped_backlog_and_the_total() {
+        let run = serve(
+            |options, emit| {
+                flood(options, emit, 0)?;
+                shed(options, 0)?;
+                flood(options, emit, 1)?;
+                shed(options, 1)?;
+                emit(2, "public", Some(SNAPSHOT.into()), now(options))?;
+                Ok(())
+            },
+            |v| {
+                let dir = std::path::Path::new(v["core_wal"].as_str().unwrap())
+                    .parent()
+                    .unwrap()
+                    .join("runlog");
+                v["runlog"] = serde_json::json!({ "directory": dir });
+            },
+        );
+        let report = run.report.as_ref().unwrap();
+        let dir = run.dir.path().join("runlog");
+        let mut events = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("runlog-")
+            {
+                for line in std::fs::read_to_string(path).unwrap().lines() {
+                    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                    if v["reason"] == "reconnect_ingress_overload" {
+                        events.push(v);
+                    }
+                }
+            }
+        }
+        events.sort_by_key(|e| e["seq"].as_u64());
+        assert_eq!(events.len(), 2, "{events:?}");
+        let value = |e: &serde_json::Value, k: &str| e["values"][k].as_u64().unwrap();
+        assert!(value(&events[0], "dropped") > 0, "{events:?}");
+        assert!(value(&events[1], "dropped") > 0, "{events:?}");
+        assert_eq!(
+            value(&events[0], "dropped_total"),
+            value(&events[0], "dropped")
+        );
+        assert_eq!(
+            value(&events[1], "dropped_total"),
+            value(&events[0], "dropped") + value(&events[1], "dropped")
+        );
+        assert_eq!(value(&events[1], "dropped_total"), report.shed_records);
     }
 
     #[test]
