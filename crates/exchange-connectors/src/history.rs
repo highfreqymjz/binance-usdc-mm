@@ -239,7 +239,14 @@ impl Pager {
                     reached_end = true;
                     continue;
                 }
-                if t < self.since_ms {
+                // allOrders documents a time range but not whether it filters
+                // on `time` (creation) or `updateTime`. An order created before
+                // a watermark window but updated inside it is valid evidence.
+                let latest = match self.kind {
+                    Kind::Orders => row["updateTime"].as_u64().map_or(t, |u| u.max(t)),
+                    _ => t,
+                };
+                if latest < self.since_ms {
                     return Err("history outside lower time bound".into());
                 }
             }
@@ -323,5 +330,52 @@ mod tests {
         assert!(windows(Venue::Binance, 10, 10).is_err());
         assert_eq!(retention_floor(Venue::Kraken, 5), 0);
         assert_eq!(retention_floor(Venue::Binance, 5), 0);
+    }
+
+    fn binance_binding() -> Binding {
+        let v: Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        serde_json::from_value(v["binding"].clone()).unwrap()
+    }
+
+    fn page(rows: Value) -> Response {
+        Response {
+            continuation_token: None,
+            complete: true,
+            status: 200,
+            body: serde_json::to_vec(&rows).unwrap(),
+            retry_after_seconds: None,
+        }
+    }
+
+    #[test]
+    fn pre_window_order_updated_inside_window_is_accepted() {
+        let b = binance_binding();
+        let symbol = b.contract.identity.instrument.clone();
+        let since = 1_000_000;
+        let order = |id: u64, time: u64, update: u64| json_order(&symbol, id, time, update);
+        let mut pager = Pager::new(b.clone(), Kind::Orders, since, since + 1000, 1).unwrap();
+        let rows = pager
+            .accept(&page(Value::Array(vec![order(1, since - 500, since + 10)])))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        // Neither creation nor update inside the window: not this range's data.
+        let mut pager = Pager::new(b.clone(), Kind::Orders, since, since + 1000, 1).unwrap();
+        assert!(
+            pager
+                .accept(&page(Value::Array(vec![order(2, since - 500, since - 1)])))
+                .is_err()
+        );
+        // Trades keep the strict event-time bound.
+        let mut pager = Pager::new(b, Kind::Fills, since, since + 1000, 1).unwrap();
+        assert!(
+            pager
+                .accept(&page(serde_json::json!([{"id": 1, "time": since - 1}])))
+                .is_err()
+        );
+    }
+
+    fn json_order(symbol: &str, id: u64, time: u64, update: u64) -> Value {
+        serde_json::json!({"symbol": symbol, "orderId": id, "time": time, "updateTime": update})
     }
 }
