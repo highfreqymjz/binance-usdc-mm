@@ -35,6 +35,10 @@ impl Order {
             trades: BTreeMap::new(),
         })
     }
+    /// Whether this order already recorded the given execution identity.
+    pub fn has_trade(&self, id: u64) -> bool {
+        self.trades.contains_key(&id)
+    }
     pub fn fill(&mut self, id: u64, qty: i64) -> Result<i64> {
         if let Some(old) = self.trades.get(&id) {
             return if *old == qty {
