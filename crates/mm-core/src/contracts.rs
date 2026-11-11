@@ -183,7 +183,9 @@ impl FeeSchedule {
         {
             return Err("incomplete fee schedule".into());
         }
-        if let Some(expires) = self.expires_ms && expires <= self.effective_ms {
+        if let Some(expires) = self.expires_ms
+            && expires <= self.effective_ms
+        {
             return Err("fee schedule expiry precedes effective time".into());
         }
         if self.maker_fee_bp < 0 || self.taker_fee_bp < 0 {

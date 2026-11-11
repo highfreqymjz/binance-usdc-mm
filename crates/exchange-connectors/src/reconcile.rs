@@ -239,7 +239,7 @@ pub fn snapshot(
 }
 
 /// Current active-order snapshot, distinct from retained order history.
-/// Kraken schema: https://docs.kraken.com/api-reference/order-management/get-open-orders
+/// Kraken schema: <https://docs.kraken.com/api-reference/order-management/get-open-orders>
 /// `unfilledSize` is remaining, so total = remaining + filledSize. Never
 /// interpret an empty history page as proof of no currently active orders.
 pub fn open_orders(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
