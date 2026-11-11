@@ -103,6 +103,8 @@ fn reconcile(engine: &mut Engine, now: u64) {
             book_sequence: 10,
         }))
         .unwrap();
+}
+fn arm(engine: &mut Engine, now: u64) {
     engine
         .apply(Event::DeadmanRequested { now_ns: now })
         .unwrap();
@@ -131,6 +133,9 @@ fn released_model_consumes_real_session_batches_and_no_message_survival() {
         0.5
     );
     reconcile(&mut engine, 20);
+    session.transport_at(&mut engine, true, 20, 20).unwrap();
+    session.refresh_health(&mut engine, 20).unwrap();
+    arm(&mut engine, 20);
     session.tick_model(&mut engine, 1_000_000).unwrap();
     assert!(
         engine.state().model_fault.is_none(),
@@ -206,4 +211,35 @@ fn corrupt_or_incompatible_release_is_rejected_before_install() {
     release.artifact_hash = "0".repeat(64);
     assert!(session.configure_model(&mut engine, release).is_err());
     assert!(engine.state().continuous.is_none());
+}
+
+#[test]
+fn production_health_is_derived_from_received_facts_and_expires_independently() {
+    use mm_core::health::FeedStatus;
+    let (_dir, mut engine, mut session, _release) = setup();
+    session.public_at(&mut engine, snapshot(), 1, 10).unwrap();
+    let h = engine.state().system_health.as_ref().unwrap();
+    assert_eq!(h.book.status, FeedStatus::Healthy);
+    assert_eq!(h.book.last_receive_ns, Some(1));
+    assert_eq!(h.reference.status, FeedStatus::Missing);
+    assert_eq!(h.account.status, FeedStatus::Missing);
+    assert_eq!(h.private.status, FeedStatus::Missing);
+    assert_eq!(h.model.status, FeedStatus::Missing);
+    session.public_at(&mut engine, mark(), 2, 20).unwrap();
+    assert_eq!(
+        engine
+            .state()
+            .system_health
+            .as_ref()
+            .unwrap()
+            .reference
+            .status,
+        FeedStatus::Healthy
+    );
+    session.refresh_health(&mut engine, 2_000_000_000).unwrap();
+    let h = engine.state().system_health.as_ref().unwrap();
+    assert_eq!(h.book.status, FeedStatus::Stale);
+    assert_eq!(h.reference.status, FeedStatus::Stale);
+    assert_eq!(h.account.status, FeedStatus::Missing);
+    assert!(!h.risk_usable(2_000_000_000));
 }

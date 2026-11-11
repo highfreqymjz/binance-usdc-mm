@@ -110,8 +110,101 @@ impl Session {
             self.last_private_transport_ns != 0
         }
     }
+    /// Derive health only from committed facts and proven transport state.
+    /// This method never manufactures account reconciliation or posterior state.
+    pub fn refresh_health(&self, engine: &mut Engine, now_ns: u64) -> Result<()> {
+        use mm_core::health::{FeedHealth, FeedStatus, SystemHealth};
+        let state = engine.state();
+        let ttl = state
+            .config
+            .safety_policy
+            .health_ttl_ms
+            .checked_mul(1_000_000)
+            .ok_or("health ttl overflow")?;
+        let received = |at: Option<u64>, deadline: Option<u64>| -> Result<FeedHealth> {
+            let Some(at) = at else {
+                return Ok(FeedHealth::missing());
+            };
+            if at > now_ns {
+                return Err("health evidence from future".into());
+            }
+            let until = deadline.unwrap_or(at.checked_add(ttl).ok_or("health deadline overflow")?);
+            Ok(FeedHealth {
+                status: if now_ns < until {
+                    FeedStatus::Healthy
+                } else {
+                    FeedStatus::Stale
+                },
+                reason: if now_ns < until {
+                    None
+                } else {
+                    Some("evidence freshness expired".into())
+                },
+                last_receive_ns: Some(at),
+                valid_until_ns: Some(until),
+            })
+        };
+        let book = if let Some(reason) = &state.book.invalid {
+            FeedHealth::invalid(reason.clone())
+        } else {
+            received(Some(state.book.receive_ns), None)?
+        };
+        let reference = received(
+            state
+                .reference_price
+                .as_ref()
+                .zip(state.official_mark.as_ref())
+                .map(|(r, m)| r.receive_ns.min(m.receive_ns)),
+            None,
+        )?;
+        let private_invalid = state.halted.iter().find(|r| {
+            matches!(
+                r.as_str(),
+                "private_evidence_invalid"
+                    | "private_stream_gap"
+                    | "private_sequence_unanchored"
+                    | "private_connection_lost"
+            )
+        });
+        let private = if let Some(reason) = private_invalid {
+            FeedHealth::invalid(reason.clone())
+        } else if self.private_ready() {
+            received(Some(self.last_private_transport_ns), None)?
+        } else {
+            FeedHealth::missing()
+        };
+        let account = received(
+            state.health.as_ref().map(|h| h.observed_ns),
+            state.health.as_ref().map(|h| h.valid_until_ns),
+        )?;
+        let model = if let Some(reason) = &state.model_fault {
+            FeedHealth::invalid(reason.clone())
+        } else {
+            received(
+                state.continuous_time.map(|t| (t * 1e9).round() as u64),
+                state.continuous.as_ref().map(|a| a.expires_ns),
+            )?
+        };
+        let health = SystemHealth {
+            book,
+            trade: received(state.last_public_trade.as_ref().map(|t| t.receive_ns), None)?,
+            reference,
+            private,
+            account,
+            model,
+        };
+        if state.system_health.as_ref() != Some(&health) {
+            engine.apply(Event::HealthSystem {
+                health,
+                receive_ns: now_ns,
+            })?;
+        }
+        Ok(())
+    }
     pub fn tick_model(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
-        self.observe_model(engine, None, now_ns)
+        self.refresh_health(engine, now_ns)?;
+        self.observe_model(engine, None, now_ns)?;
+        self.refresh_health(engine, now_ns)
     }
     fn observe_model(
         &self,
@@ -230,7 +323,9 @@ impl Session {
             applied_ns: apply_ns,
         })?;
         if !repeated {
+            self.refresh_health(engine, apply_ns)?;
             self.observe_model(engine, Some(&signature), apply_ns)?;
+            self.refresh_health(engine, apply_ns)?;
         }
         Ok(sequence)
     }
