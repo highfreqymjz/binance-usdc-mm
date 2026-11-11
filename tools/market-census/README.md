@@ -109,3 +109,12 @@ python3 analyze.py --legacy-kraken ~/Projects/kraken-census/data --until 1794412
 ```
 
 `--until 1794412800`（2026-11-11 16:00 UTC）对应研究当时冻结数据的时间点。结果对比写在 `docs/KRAKEN_PASSIVE_EDGE_STUDY_20261111.md` 的“复算”一节。
+
+## 已执行的验证（2026-11-11）
+
+- 离线单元测试：`python3 -m unittest discover -s tests -v`，在 Python 3.9.6 上 34 个测试全部通过。覆盖内容：两个适配器的解析、aggTrades 翻页不漏不重与续跑、id 缺口记录、418/429/451/403/5xx 退避、权重预算，以及 analyze 在手工小数据集上的每个数（可以手算核对）。
+- Kraken 实网冒烟（只访问 futures.kraken.com 公开接口）：
+  - 60 秒、10 个合约：56 次请求，0 错误，1185 笔成交，id 无缺口。
+  - 4.5 分钟、6 个合约：99 次请求，0 错误，1489 笔成交。期间 PF_XBTUSD 出现 1 个 5 笔的 sequence 缺口，已从 executions 接口回补 5 笔；`analyze.py` 在新格式数据上出了报告。
+  - Ctrl-C 退出后续跑：状态保存正确，续跑后 id 连续。这次测试发现了“续跑后第二次轮询会重复写入”的问题，已修复并加了回归测试。
+- Binance：**没有发出任何请求，未经实网验证。**

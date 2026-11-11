@@ -638,8 +638,11 @@ def report(R, title=None):
     if len(R["hours"]) < 24:
         warn.append("未覆盖的 UTC 小时：%s。" % ", ".join("%02d" % h for h in range(24) if h not in R["hours"]))
     if tot_missing:
-        warn.append("成交 id 不连续：共缺 %d 个 id（%d 个合约有缺口）。缺口内的成交没有进入统计。" % (
-            tot_missing, sum(1 for g in G.values() if g["missing"])))
+        tot_bf = sum(g["backfilled"] for g in G.values())
+        warn.append("成交 id 不连续：共缺 %d 个 id（%d 个合约有缺口）。%s" % (
+            tot_missing, sum(1 for g in G.values() if g["missing"]),
+            ("采集器已从其他接口回补 %d 笔（无 id，已计入统计），回补数与缺失数相等时可视为已补齐。" % tot_bf) if tot_bf
+            else "缺口内的成交没有进入统计。"))
     if tot_flags:
         warn.append("旧格式数据没有成交 id，无法做 id 连续性检查；旧采集器标记了 %d 次“一次请求 100 笔全是新成交”（说明漏抓）。" % tot_flags)
     if tot_ids == 0 and not tot_flags:

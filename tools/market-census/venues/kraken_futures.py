@@ -202,6 +202,9 @@ class KrakenFutures(Poller):
         if prev is not None and lt > prev:
             inst = len(new) / (lt - prev)
             self.rate[sym] = 0.7 * self.rate.get(sym, inst) + 0.3 * inst
+        elif len(recs) >= 2:  # first poll: the 100-trade window itself gives a rate estimate
+            span = max(r["t"] for r in recs) - min(r["t"] for r in recs)
+            self.rate[sym] = (len(recs) - 1) / max(span, 1e-3)
         return len(new), bool(gaps)
 
     def backfill(self, sym, t0, t1, seen, max_pages=20):
