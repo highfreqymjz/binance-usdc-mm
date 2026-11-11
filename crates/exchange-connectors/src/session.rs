@@ -194,18 +194,16 @@ impl Session {
         }
         // Bootstrap lacks a book/reference/mark by construction. This is not a
         // likelihood event and must not initialize a fictional posterior.
-        if let Some(h) = &engine.state().system_health {
-            if !h.book.is_healthy(now_ns)
-                || engine.state().reference_price.is_none()
-                || engine.state().official_mark.is_none()
-            {
-                return Ok(());
-            }
-        } else if engine.state().book.invalid.is_some()
-            || engine.state().reference_price.is_none()
-            || engine.state().official_mark.is_none()
-        {
-            return Ok(());
+        let inputs = engine.state().reference_price.is_some()
+            && engine.state().official_mark.is_some()
+            && match &engine.state().system_health {
+                Some(h) => h.book.is_healthy(now_ns),
+                None => engine.state().book.invalid.is_none(),
+            };
+        if !inputs {
+            // Without them the model cannot be confirmed usable: a resting
+            // quote is withdrawn whatever the model's own state.
+            return Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns);
         }
         let result = (|| -> Result<()> {
             // Admit the committed canonical state against the released support
@@ -310,9 +308,23 @@ impl Session {
         if let Some(policy) = &config.recovery
             && !Self::warm(engine, config, now_ns)
         {
-            Self::cancel_resting(engine, policy, now_ns)?;
+            Self::cancel_resting(engine, policy.cancel_ttl_ns, now_ns)?;
         }
         Ok(())
+    }
+    /// Lifetime of a withdrawal cancel: the released one, else the health TTL
+    /// (a legacy release has no recovery contract to state it).
+    fn cancel_ttl_ns(engine: &Engine, config: &ModelIngress) -> Result<u64> {
+        match &config.recovery {
+            Some(policy) => Ok(policy.cancel_ttl_ns),
+            None => engine
+                .state()
+                .config
+                .safety_policy
+                .health_ttl_ms
+                .checked_mul(1_000_000)
+                .ok_or_else(|| "health ttl overflow".into()),
+        }
     }
     /// The posterior exists and has filtered for the released warm-up time.
     fn warm(engine: &Engine, config: &ModelIngress, now_ns: u64) -> bool {
@@ -325,10 +337,14 @@ impl Session {
             .and_then(|t| t.checked_add(policy.warmup_ns))
             .is_some_and(|t| now_ns >= t)
     }
-    /// While the model cannot decide, resting quotes are withdrawn through the
-    /// cancel lane. Only when the scheduler would otherwise ask the model, so
-    /// reconciliation, deadman renewal and in-flight commands keep priority.
-    fn cancel_resting(engine: &mut Engine, policy: &ModelRecovery, now_ns: u64) -> Result<()> {
+    /// While the model cannot decide, or cannot be confirmed usable, resting
+    /// quotes are withdrawn through the cancel lane: cancels only, never a
+    /// reduce, and never while any command is unresolved, so one withdrawal is
+    /// outstanding at a time. Not when the scheduler has an emergency (it
+    /// cancels itself), unsent commands to expire or an UNKNOWN to reconcile.
+    /// A stale book, stale account health, an unarmed deadman or a pending
+    /// model review does not hold a cancel back.
+    fn cancel_resting(engine: &mut Engine, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
         use mm_core::engine::CommandStatus;
         let state = engine.state();
         if state.commands.values().any(|c| {
@@ -350,7 +366,11 @@ impl Session {
             .ok_or("command id overflow")?;
         if !matches!(
             engine.next_work(now_ns, id),
-            Ok(Work::DecideContinuous { .. })
+            Ok(Work::DecideContinuous { .. }
+                | Work::WaitUntil { .. }
+                | Work::RefreshPublicBook
+                | Work::RefreshHealth
+                | Work::RenewDeadman)
         ) {
             return Ok(());
         }
@@ -364,7 +384,7 @@ impl Session {
             return Ok(());
         }
         let expires_ns = now_ns
-            .checked_add(policy.cancel_ttl_ns)
+            .checked_add(cancel_ttl_ns)
             .ok_or("cancel deadline overflow")?;
         // A refused cancel leaves core state unchanged and is retried next turn.
         let _ = engine.apply(Event::Prepare {
