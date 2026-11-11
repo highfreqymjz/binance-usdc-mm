@@ -198,8 +198,12 @@ impl FeeSchedule {
         {
             return Err("fee schedule expiry precedes effective time".into());
         }
-        if self.maker_fee_bp < 0 || self.taker_fee_bp < 0 {
-            return Err("negative fee rate".into());
+        // Maker fees are signed: negative maker fee is a rebate paid to the
+        // venue's counterparty; taker fees are non-negative charges.
+        if !(-10_000..=10_000).contains(&self.maker_fee_bp)
+            || !(0..=10_000).contains(&self.taker_fee_bp)
+        {
+            return Err("fee rate outside supported basis-point domain".into());
         }
         Ok(())
     }
