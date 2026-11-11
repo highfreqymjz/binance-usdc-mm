@@ -109,6 +109,8 @@ impl Order {
             Pending::None => return Err("no pending command to reject".into()),
         }
         self.pending = Pending::None;
+        // Executions may have reached the surviving total while it was pending.
+        self.close_if_filled();
         Ok(())
     }
     pub fn timeout(&mut self) {

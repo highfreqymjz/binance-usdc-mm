@@ -1295,6 +1295,19 @@ impl State {
                             | "missing_private_overlap"
                     ) || issue.starts_with("private_overlap:")
                         || issue.starts_with("external_order:")
+                }) && snapshot.orders.iter().all(|fact| {
+                    // Venue quantity still live on an own order beyond what the
+                    // kernel tracks (wrong side, larger, or one it closed)
+                    // could cross or self-match a reduce.
+                    let live = if fact.terminal {
+                        0
+                    } else {
+                        fact.total - fact.filled
+                    };
+                    live == 0
+                        || self.orders.get(&fact.id).is_some_and(|o| {
+                            o.order.side == fact.side && o.order.remaining_bound() >= live
+                        })
                 });
                 self.recovery = Some(report);
                 self.health = None;

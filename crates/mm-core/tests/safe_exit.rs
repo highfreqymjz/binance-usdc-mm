@@ -630,3 +630,122 @@ fn prepared_reduce_is_held_after_a_new_trip() {
     assert!(!f.engine.state().safety_sendable(id, 3 * MS));
     assert!(f.engine.take_command(id, 3 * MS, TIME).is_err());
 }
+
+// Reduce-only admission never grows absolute inventory: an oversize or
+// same-direction reduce is refused even though the halt itself allows exits,
+// and new risk stays refused.
+#[test]
+fn reduce_cannot_cross_zero_or_add_risk() {
+    let mut f = long_one("bounds", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let id = next_id(&f.engine);
+    let prepare = |f: &mut Fixture, action| {
+        f.engine.apply(Event::Prepare {
+            plan: Plan {
+                commands: vec![Command {
+                    id,
+                    after_ack: vec![],
+                    action,
+                }],
+            },
+            now_ns: 3 * MS,
+            expires_ns: 1_000 * MS,
+        })
+    };
+    for action in [
+        Action::Reduce {
+            side: -1,
+            lots: 2,
+            limit: None,
+        },
+        Action::Reduce {
+            side: 1,
+            lots: 1,
+            limit: None,
+        },
+        Action::Post {
+            key: OrderKey {
+                id: 9,
+                generation: 1,
+            },
+            side: -1,
+            price: 101,
+            lots: 1,
+        },
+    ] {
+        assert!(prepare(&mut f, action.clone()).is_err(), "{action:?}");
+    }
+    prepare(
+        &mut f,
+        Action::Reduce {
+            side: -1,
+            lots: 1,
+            limit: None,
+        },
+    )
+    .unwrap();
+}
+
+// A trip may hide fills: without a fresh complete snapshot the exit only
+// cancels and asks for reconciliation; it never reduces a guessed position.
+#[test]
+fn unreconciled_trip_waits_for_snapshot_before_reducing() {
+    let mut f = long_one("unconfirmed", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    assert!(!f.engine.state().position_confirmed);
+    let work = f.engine.next_work(3 * MS, next_id(&f.engine)).unwrap();
+    assert!(matches!(work, mm_core::engine::Work::Reconcile), "{work:?}");
+    let (_, plan) = f
+        .engine
+        .state()
+        .exit_plan(3 * MS, next_id(&f.engine))
+        .unwrap()
+        .unwrap();
+    assert!(plan.commands.is_empty(), "{plan:?}");
+}
+
+// The venue still shows quantity live on an own order the kernel closed: a
+// reduce could self-match it, so the position is not treated as confirmed.
+#[test]
+fn venue_live_quantity_unknown_to_kernel_blocks_reduce() {
+    let mut f = long_one("hidden", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    let mut fact = filled_fact(&f.engine);
+    fact.total = 2;
+    fact.terminal = false;
+    let event = snapshot(&f.engine, 2 * MS, vec![fact]);
+    f.engine.apply(event).unwrap();
+    assert!(!f.engine.state().position_confirmed);
+    let work = f.engine.next_work(3 * MS, next_id(&f.engine)).unwrap();
+    assert!(matches!(work, mm_core::engine::Work::Reconcile), "{work:?}");
+}
+
+// A rejected upsizing amend leaves the old total; if executions already
+// reached it the order is closed rather than left live with nothing left.
+#[test]
+fn rejected_amend_closes_an_order_filled_to_its_old_total() {
+    let mut order = mm_core::orders::Order::new(1, 2).unwrap();
+    order.reconcile(2, 0, false).unwrap();
+    order
+        .begin(mm_core::orders::Pending::Amend { new_total: 3 })
+        .unwrap();
+    order.fill(1, 2).unwrap();
+    order.close_if_filled();
+    assert!(!order.terminal);
+    order.reject_command().unwrap();
+    assert!(order.terminal);
+    assert_eq!(order.remaining_bound(), 0);
+}
