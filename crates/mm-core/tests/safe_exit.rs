@@ -749,3 +749,78 @@ fn rejected_amend_closes_an_order_filled_to_its_old_total() {
     assert!(order.terminal);
     assert_eq!(order.remaining_bound(), 0);
 }
+
+// Integration of model liveness with the safe-exit tiers: a model outage is
+// not a halt, so the latched emergency stays empty and never reduces, yet the
+// resting quote must still be cancellable through the kernel's cancel set.
+#[test]
+fn model_outage_cancels_resting_order_without_latching_an_emergency() {
+    let mut f = posted("outage", config(true, true));
+    f.engine.take_command(1, MS, TIME).unwrap();
+    f.engine.apply(receipt(1, 1, 0, false)).unwrap();
+    f.engine
+        .apply(Event::ModelUnavailable {
+            reason: "continuous state outside value support".into(),
+            now_ns: 2 * MS,
+        })
+        .unwrap();
+    let state = f.engine.state();
+    assert!(state.halted.is_empty(), "{:?}", state.halted);
+    assert!(state.model_unavailable.is_some());
+    assert!(
+        state
+            .exit_plan(2 * MS, next_id(&f.engine))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.engine
+            .emergency_plan(next_id(&f.engine))
+            .unwrap()
+            .commands
+            .is_empty()
+    );
+    let cancels = state.resting_cancels(next_id(&f.engine)).unwrap();
+    assert!(
+        matches!(
+            cancels.as_slice(),
+            [Command {
+                action: Action::Cancel {
+                    key: OrderKey { id: 1, .. }
+                },
+                ..
+            }]
+        ),
+        "{cancels:?}"
+    );
+    send_first(&mut f, Plan { commands: cancels }, 2 * MS);
+    // The cancel is now pending: nothing further is offered until reconciled.
+    assert!(
+        f.engine
+            .state()
+            .resting_cancels(next_id(&f.engine))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// An unsent post abandoned by the outage leaves no live order to cancel.
+#[test]
+fn model_outage_abandons_unsent_post_and_leaves_nothing_to_cancel() {
+    let mut f = posted("outage-unsent", config(true, true));
+    f.engine
+        .apply(Event::ModelUnavailable {
+            reason: "unregistered batch".into(),
+            now_ns: MS,
+        })
+        .unwrap();
+    let state = f.engine.state();
+    assert_eq!(state.commands[&1].status, CommandStatus::Abandoned);
+    assert!(state.orders[&1].order.terminal);
+    assert!(
+        state
+            .resting_cancels(next_id(&f.engine))
+            .unwrap()
+            .is_empty()
+    );
+}

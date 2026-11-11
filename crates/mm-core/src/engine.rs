@@ -1014,6 +1014,34 @@ impl State {
             quantity,
         ))
     }
+    /// One cancel per live own order whose state is settled, numbered from
+    /// `first_command_id`. Orders with a pending/UNKNOWN command are skipped
+    /// until that command is reconciled. Used by the latched emergency and by
+    /// the model-outage path, which cancels without any halt being latched.
+    pub fn resting_cancels(&self, first_command_id: u64) -> Result<Vec<Command>> {
+        let mut commands = Vec::new();
+        if !self.config.contract.capabilities.cancel {
+            return Ok(commands);
+        }
+        let mut id = first_command_id;
+        for (order_id, managed) in &self.orders {
+            if managed.order.terminal || managed.order.pending != Pending::None {
+                continue;
+            }
+            commands.push(Command {
+                id,
+                after_ack: Vec::new(),
+                action: Action::Cancel {
+                    key: crate::joint::market::OrderKey {
+                        id: *order_id,
+                        generation: managed.generation,
+                    },
+                },
+            });
+            id = id.checked_add(1).ok_or("emergency identity overflow")?;
+        }
+        Ok(commands)
+    }
     /// Emergency derived from durable facts alone: the latched tier, its
     /// reasons, the next bounded step and the inventory that step leaves.
     /// Cancels go first and never wait for reconciliation. An order with a
@@ -1058,26 +1086,10 @@ impl State {
             })
             .max()
             .unwrap_or_default();
-        let mut commands = Vec::new();
-        let mut id = first_command_id;
-        if self.config.contract.capabilities.cancel {
-            for (order_id, managed) in &self.orders {
-                if managed.order.terminal || managed.order.pending != Pending::None {
-                    continue;
-                }
-                commands.push(Command {
-                    id,
-                    after_ack: Vec::new(),
-                    action: Action::Cancel {
-                        key: crate::joint::market::OrderKey {
-                            id: *order_id,
-                            generation: managed.generation,
-                        },
-                    },
-                });
-                id = id.checked_add(1).ok_or("emergency identity overflow")?;
-            }
-        }
+        let mut commands = self.resting_cancels(first_command_id)?;
+        let id = first_command_id
+            .checked_add(commands.len() as u64)
+            .ok_or("emergency identity overflow")?;
         let position = self.ledger.position;
         let mut exit = SafeExit {
             tier,

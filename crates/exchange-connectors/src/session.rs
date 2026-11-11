@@ -399,15 +399,12 @@ impl Session {
         ) {
             return Ok(());
         }
-        // Pending order state must be reconciled first; emergency planning owns that.
-        let Ok(plan) = engine.emergency_plan(id) else {
+        // The outage is not a halt, so the latched emergency plan is empty
+        // here; ask the kernel for the cancels directly. Orders with pending
+        // commands are skipped (and excluded above) until reconciled.
+        let Ok(commands) = state.resting_cancels(id) else {
             return Ok(());
         };
-        let commands: Vec<_> = plan
-            .commands
-            .into_iter()
-            .filter(|c| matches!(c.action, mm_core::joint::control::Action::Cancel { .. }))
-            .collect();
         if commands.is_empty() {
             return Ok(());
         }
