@@ -54,6 +54,8 @@ pub enum CommandStatus {
     Attempted,
     Unknown,
     Confirmed,
+    DefinitivelyRejected,
+    Reconciled,
     Rejected,
     Abandoned,
 }
@@ -360,10 +362,10 @@ impl State {
         if !self.halted.is_empty() {
             return Err("core risk halt active".into());
         }
-        if let Some(h) = &self.system_health {
-            if !h.risk_usable(now) {
-                return Err("risk feeds not usable".into());
-            }
+        if let Some(h) = &self.system_health
+            && !h.risk_usable(now)
+        {
+            return Err("risk feeds not usable".into());
         }
         self.reconciled(now)
     }

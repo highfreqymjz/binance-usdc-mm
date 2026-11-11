@@ -28,6 +28,8 @@ pub struct Contract {
     /// Conservative account/rule supplied exit + fee reserve per notional.
     pub exit_reserve_numerator: i128,
     pub exit_reserve_denominator: i128,
+    /// 版本化费率表，绑定产品/账户、来源、有效期与费用舍入。
+    pub fee_schedule: Option<FeeSchedule>,
 }
 impl Contract {
     pub fn validate(&self) -> Result<()> {
@@ -136,4 +138,63 @@ pub fn ratio_ceil(value: i128, numerator: i128, denominator: i128) -> Result<i12
     (product / denominator)
         .checked_add(i128::from(product % denominator != 0))
         .ok_or_else(|| "rate rounding overflow".into())
+}
+
+/// 版本化交易所费率表，绑定产品/账户、来源、有效期与费用舍入。
+/// 到期/规则冲突时禁止据此新增风险，取消与安全退出继续可用。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeSchedule {
+    /// 交易所标识。
+    pub venue: String,
+    /// 产品标识，与合约 instrument 一致。
+    pub instrument: String,
+    /// 账户标识，与合约 account 一致。
+    pub account: String,
+    /// 费率来源：交易所公开表、私有查询或内部核对。
+    pub source: String,
+    /// 版本号，随交易所费率变更递增。
+    pub version: u64,
+    /// 生效时间戳（ms，单调时钟/服务器时间）。
+    pub effective_ms: u64,
+    /// 过期时间戳（ms），None 表示无固定过期，到期后禁止据此新增风险。
+    pub expires_ms: Option<u64>,
+    /// Maker 费率（bp，基点）。
+    pub maker_fee_bp: i64,
+    /// Taker 费率（bp，基点）。
+    pub taker_fee_bp: i64,
+    /// 计费币种。
+    pub fee_currency: String,
+    /// 该费率表是否可用于新增风险。
+    pub eligible: bool,
+    /// 费用舍入精度（小数位数）。
+    pub rounding_scale: u8,
+}
+impl FeeSchedule {
+    pub fn validate(&self) -> Result<()> {
+        if self.venue.is_empty()
+            || self.instrument.is_empty()
+            || self.account.is_empty()
+            || self.source.is_empty()
+            || self.version == 0
+            || self.effective_ms == 0
+            || self.fee_currency.is_empty()
+            || self.rounding_scale > 18
+        {
+            return Err("incomplete fee schedule".into());
+        }
+        if let Some(expires) = self.expires_ms {
+            if expires <= self.effective_ms {
+                return Err("fee schedule expiry precedes effective time".into());
+            }
+        }
+        if self.maker_fee_bp < 0 || self.taker_fee_bp < 0 {
+            return Err("negative fee rate".into());
+        }
+        Ok(())
+    }
+    /// 判断在给定时间是否仍然生效且可用于新增风险。
+    pub fn usable_at(&self, now_ms: u64) -> bool {
+        self.eligible && now_ms >= self.effective_ms && self.expires_ms.is_none_or(|e| now_ms < e)
+    }
 }

@@ -252,7 +252,11 @@ pub fn delivered(
     maximum_market_age_ns: u64,
 ) -> Result<Delivered> {
     let units = state.config.contract.units();
-    if state.book.invalid.is_some() || state.book.coverage.is_none() || now_ns < state.clock_ns {
+    let book_invalid = match &state.system_health {
+        Some(h) => !h.book.is_usable(state.clock_ns),
+        None => state.book.invalid.is_some(),
+    } || state.book.invalid.is_some();
+    if book_invalid || state.book.coverage.is_none() || now_ns < state.clock_ns {
         return Err("canonical market state unavailable".into());
     }
     let reference = state

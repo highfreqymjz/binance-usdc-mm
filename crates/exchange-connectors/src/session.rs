@@ -348,10 +348,13 @@ impl Session {
                 s.0.checked_add(1).ok_or("private source sequence overflow")
             })?;
         let frame = Frame {
+            run_id: self.binding.deployment.clone(),
             identity: self.binding.contract.identity.clone(),
             source,
             sequence,
             receive_ns,
+            wall_time_ns: receive_ns,
+            exchange_time_ns: None,
             evidence_hash: evidence.evidence_hash,
             facts,
             delivered: None,
@@ -421,10 +424,13 @@ impl Session {
         let evidence_hash = crate::hash(format!("{source}:{sequence}:{now_ns}").as_bytes());
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(Frame {
+                run_id: self.binding.deployment.clone(),
                 identity: self.binding.contract.identity.clone(),
                 source: source.into(),
                 sequence,
                 receive_ns: now_ns,
+                wall_time_ns: now_ns,
+                exchange_time_ns: None,
                 evidence_hash,
                 facts: vec![],
                 delivered: None,
@@ -458,10 +464,13 @@ impl Session {
                 s.0.checked_add(1).ok_or("history sequence overflow")
             })?;
         let sequence = engine.apply(Event::EvidenceFrame(Box::new(Frame {
+            run_id: self.binding.deployment.clone(),
             identity: self.binding.contract.identity.clone(),
             source: source.into(),
             sequence,
             receive_ns: now_ns,
+            wall_time_ns: now_ns,
+            exchange_time_ns: None,
             evidence_hash: evidence.evidence_hash.clone(),
             facts,
             delivered: None,

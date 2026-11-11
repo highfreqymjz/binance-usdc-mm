@@ -9,6 +9,7 @@ use crate::{
     request_budget,
 };
 use serde::{Deserialize, Serialize};
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Fact {
     OfficialMark(facts::OfficialMark),
@@ -46,10 +47,17 @@ pub struct ContinuousObservation {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Frame {
+    /// 本地唯一运行 ID，与采集该帧的 session/工具实例绑定，防止跨实例混淆。
+    pub run_id: String,
     pub identity: Identity,
     pub source: String,
     pub sequence: u64,
+    /// 本地单调接收时间（ns），不得被出队后的 now 覆盖。
     pub receive_ns: u64,
+    /// 本地墙钟时间（ns），用于延迟审计。
+    pub wall_time_ns: u64,
+    /// 交易所报告时间（ns，Option；mark 消息中的 T 若为 nextFundingTime 不应被当作成交时刻）。
+    pub exchange_time_ns: Option<u64>,
     pub evidence_hash: String,
     pub facts: Vec<Fact>,
     pub delivered: Option<Delivered>,
@@ -58,7 +66,8 @@ pub struct Frame {
 impl Frame {
     pub fn validate(&self, maximum_facts: usize) -> Result<()> {
         self.identity.validate()?;
-        if self.source.is_empty()
+        if self.run_id.is_empty()
+            || self.source.is_empty()
             || self.sequence == 0
             || self.evidence_hash.len() != 64
             || !self.evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())

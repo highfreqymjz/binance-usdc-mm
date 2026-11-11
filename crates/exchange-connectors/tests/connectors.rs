@@ -78,6 +78,7 @@ fn binding(venue: Venue) -> Binding {
             }],
             exit_reserve_numerator: 1,
             exit_reserve_denominator: 100,
+            fee_schedule: None,
         },
     }
 }

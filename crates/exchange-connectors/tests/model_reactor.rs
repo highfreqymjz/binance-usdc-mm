@@ -46,10 +46,13 @@ fn setup() -> (tempfile::TempDir, Engine, Session, ModelRelease) {
     // An explicit synthetic private overlap, not a production connectivity claim.
     engine
         .apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+            run_id: "test".into(),
             identity: engine.state().config.contract.identity.clone(),
             source: "private/test".into(),
             sequence: 1,
             receive_ns: 0,
+            wall_time_ns: 0,
+            exchange_time_ns: None,
             evidence_hash: "b".repeat(64),
             facts: vec![],
             delivered: None,

@@ -91,10 +91,13 @@ impl MarketAdapter {
             }
         }
         Ok(Some(Frame {
+            run_id: self.identity.instrument.clone(),
             identity: self.identity.clone(),
             source: "public_book".into(),
             sequence: self.frame_sequence,
             receive_ns,
+            wall_time_ns: receive_ns,
+            exchange_time_ns: None,
             evidence_hash: hash(raw),
             facts,
             delivered: None,
@@ -125,8 +128,8 @@ impl MarketAdapter {
         bids: Vec<Level>,
         asks: Vec<Level>,
     ) -> Result<Fact> {
-        let bid_floor = bids.iter().map(|l| l.price).min().ok_or("empty bids")?;
-        let ask_ceiling = asks.iter().map(|l| l.price).max().ok_or("empty asks")?;
+        let bid_floor = bids.iter().map(|l| l.price).max().ok_or("empty bids")?;
+        let ask_ceiling = asks.iter().map(|l| l.price).min().ok_or("empty asks")?;
         let s = Snapshot {
             epoch: self.book.epoch.checked_add(1).ok_or("epoch overflow")?,
             sequence,

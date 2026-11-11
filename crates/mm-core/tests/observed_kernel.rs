@@ -516,10 +516,13 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
     factual.market_source_time = 0.02;
     factual.cash = 100.1;
     let frame = mm_core::input::Frame {
+        run_id: "test".into(),
         identity: engine.state().config.contract.identity.clone(),
         source: "canonical-test".into(),
         sequence: 1,
         receive_ns: 20_000_000,
+        wall_time_ns: 20_000_000,
+        exchange_time_ns: None,
         evidence_hash: "d".repeat(64),
         facts: vec![mm_core::input::Fact::Cash {
             id: "actual-deposit".into(),

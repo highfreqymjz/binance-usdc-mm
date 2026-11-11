@@ -252,10 +252,13 @@ fn continuous_engine_decision_and_wal_replay_ignore_ephemeral_cache() {
         .unwrap();
     engine
         .apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+            run_id: "test".into(),
             identity: engine.state().config.contract.identity.clone(),
             source: "private:test".into(),
             sequence: 1,
             receive_ns: 0,
+            wall_time_ns: 0,
+            exchange_time_ns: None,
             evidence_hash: "e".repeat(64),
             facts: vec![],
             delivered: None,

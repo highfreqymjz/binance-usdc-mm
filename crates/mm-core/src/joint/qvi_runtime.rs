@@ -183,7 +183,11 @@ impl Artifact {
                             / 1e9,
                 ),
                 Feature::BestBid | Feature::BestAsk => {
-                    if state.book.invalid.is_some() {
+                    if let Some(h) = &state.system_health {
+                        if !h.book.is_usable(state.clock_ns) {
+                            return Err("canonical book invalid for observed feature".into());
+                        }
+                    } else if state.book.invalid.is_some() {
                         return Err("canonical book invalid for observed feature".into());
                     }
                     let value = if matches!(feature, Feature::BestBid) {
@@ -400,20 +404,22 @@ impl Artifact {
             return Err("invalid artifact money-contract identity".into());
         }
         let e = &self.value.error;
-        if [
-            e.interpolation,
-            e.time_discretization,
-            e.state_truncation,
-            e.action_restriction,
-            e.belief_compression,
-            e.statistical,
-            e.structural,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|v| !v.is_finite() || v < 0.0)
-        {
-            return Err("invalid continuation error bound".into());
+        // D7：离线 artifact 可标记未知（None），但已给出的项必须有效。
+        for (name, value) in [
+            ("interpolation", e.interpolation),
+            ("time_discretization", e.time_discretization),
+            ("state_truncation", e.state_truncation),
+            ("action_restriction", e.action_restriction),
+            ("belief_compression", e.belief_compression),
+            ("statistical", e.statistical),
+            ("structural", e.structural),
+        ] {
+            if let Some(v) = value {
+                let invalid = !v.is_finite() || v < 0.0;
+                if invalid {
+                    return Err(format!("invalid error certificate: {name}"));
+                }
+            }
         }
         if self.value.model_version != self.model.version()?
             || self.binding.mode_signatures.len() != self.model.modes.len()
