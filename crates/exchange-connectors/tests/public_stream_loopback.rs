@@ -272,7 +272,10 @@ fn burst_is_drained_in_bounded_time_and_startup_frames_do_not_restart() {
     let state = engine.state();
     assert_eq!(state.book.sequence, 326_072_249 + DELTAS);
     assert!(state.official_mark.is_some() && state.reference_price.is_some());
-    assert_eq!(state.last_public_trade.as_ref().unwrap().trade_id, 653_355);
+    assert_eq!(
+        state.last_public_trade.as_ref().unwrap().trade_id,
+        (1_612_266_317_519 << 20) + 653_355
+    );
 }
 
 #[test]

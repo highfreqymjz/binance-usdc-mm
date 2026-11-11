@@ -366,11 +366,12 @@ impl Session {
             self.canonical(engine, frame, apply_ns).map(Some)
         })();
         match committed {
-            Ok(Some(sequence)) => {
+            // A frame without facts leaves the book unchanged but may still
+            // advance adapter cursors (the Binance snapshot bridge).
+            Ok(sequence) => {
                 self.market = next;
-                Ok(Some(sequence))
+                Ok(sequence)
             }
-            Ok(None) => Ok(None),
             Err(reason) => {
                 self.last_public_transport_ns = previous;
                 Err(reason)

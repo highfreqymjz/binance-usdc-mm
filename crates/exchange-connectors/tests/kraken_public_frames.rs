@@ -116,7 +116,7 @@ fn documented_trade_yields_one_taker_print() {
     assert!(a.book().invalid.is_none());
     match frame.facts.as_slice() {
         [Fact::PublicTrade(trade)] => {
-            assert_eq!(trade.trade_id, 653_355);
+            assert_eq!(trade.trade_id, (1_612_266_317_519 << 20) + 653_355);
             assert_eq!(trade.side, -1);
             assert_eq!((trade.price, trade.quantity), (349_695, 15_000_000));
         }
@@ -190,7 +190,10 @@ fn ticker_and_trade_after_snapshot_keep_the_public_connection() {
     let state = engine.state();
     assert_eq!(state.official_mark.as_ref().unwrap().price_atoms, 219_797);
     assert_eq!(state.reference_price.as_ref().unwrap().price_atoms, 219_845);
-    assert_eq!(state.last_public_trade.as_ref().unwrap().trade_id, 653_355);
+    assert_eq!(
+        state.last_public_trade.as_ref().unwrap().trade_id,
+        (1_612_266_317_519 << 20) + 653_355
+    );
     let health = state.system_health.as_ref().unwrap();
     assert!(health.reference.is_healthy(SECOND + 5));
     assert!(health.trade.is_healthy(SECOND + 5));
@@ -282,4 +285,63 @@ fn disconnect_still_invalidates_until_a_fresh_snapshot() {
         .public(&mut engine, fixture!("book_snapshot"), SECOND + 2)
         .unwrap();
     assert!(!daemon_would_restart(&engine, SECOND + 2));
+}
+
+#[test]
+fn kraken_trades_after_a_reconnect_are_not_identifier_regressions() {
+    // `seq` numbers the messages of one subscription; a new connection may
+    // start it lower than the last trade seen on the old one.
+    let (_dir, mut engine, mut session) = session(Venue::Kraken);
+    session
+        .public(&mut engine, fixture!("book_snapshot"), SECOND)
+        .unwrap();
+    session
+        .public(&mut engine, fixture!("trade"), SECOND + 1)
+        .unwrap();
+    let first = engine.state().last_public_trade.clone().unwrap();
+    session.disconnect(&mut engine, false).unwrap();
+    session
+        .public(&mut engine, fixture!("book_snapshot"), 2 * SECOND)
+        .unwrap();
+    let mut later: Value = serde_json::from_slice(fixture!("trade")).unwrap();
+    later["seq"] = 7u64.into();
+    later["time"] = 1_612_266_318_000u64.into();
+    session
+        .public(
+            &mut engine,
+            &serde_json::to_vec(&later).unwrap(),
+            2 * SECOND + 1,
+        )
+        .unwrap();
+    let second = engine.state().last_public_trade.clone().unwrap();
+    assert!(second.trade_id > first.trade_id);
+    assert_eq!(second.receive_ns, 2 * SECOND + 1);
+}
+
+#[test]
+fn binance_first_delta_ending_at_the_snapshot_keeps_the_bridge() {
+    // Futures rule: the first applied event has U <= lastUpdateId <= u. An
+    // event with u == lastUpdateId is fully inside the snapshot; the next one
+    // continues from it with pu == lastUpdateId.
+    let (_dir, mut engine, mut session) = session(Venue::Binance);
+    session
+        .public(
+            &mut engine,
+            br#"{"lastUpdateId":10,"bids":[["100.0","1.000"]],"asks":[["101.0","1.000"]]}"#,
+            SECOND,
+        )
+        .unwrap();
+    for (offset, (first, last, parent)) in
+        [(5u64, 10u64, 4u64), (11, 12, 10)].into_iter().enumerate()
+    {
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "e":"depthUpdate","s":"BTCUSDC","U":first,"u":last,"pu":parent,
+            "E":1,"T":1,"b":[["100.0","2.000"]],"a":[]
+        }))
+        .unwrap();
+        let now = SECOND + 1 + offset as u64;
+        session.public(&mut engine, &raw, now).unwrap();
+        assert!(!daemon_would_restart(&engine, now), "delta {last}");
+    }
+    assert_eq!(engine.state().book.sequence, 12);
 }

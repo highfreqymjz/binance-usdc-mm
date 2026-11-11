@@ -172,10 +172,20 @@ impl MarketAdapter {
                     Some("sell") => -1,
                     _ => return Err(Reject::Frame("invalid Kraken trade side".into())),
                 };
+                // `seq` numbers the messages of one subscription and may restart
+                // lower on a new connection, while trade ids must rise for the
+                // life of the engine. Order by venue time, then by `seq` within
+                // one millisecond.
+                let seq = v["seq"]
+                    .as_u64()
+                    .ok_or_else(|| Reject::Frame("missing Kraken trade sequence".into()))?;
+                let trade_id = v["time"]
+                    .as_u64()
+                    .and_then(|ms| ms.checked_mul(1 << 20))
+                    .and_then(|id| id.checked_add(seq & 0xF_FFFF))
+                    .ok_or_else(|| Reject::Frame("invalid Kraken trade time".into()))?;
                 Ok(vec![Fact::PublicTrade(PublicTrade {
-                    trade_id: v["seq"]
-                        .as_u64()
-                        .ok_or_else(|| Reject::Frame("missing Kraken trade sequence".into()))?,
+                    trade_id,
                     side,
                     price: frame(decimal(&v["price"], self.book.units.price_decimals))?,
                     quantity: frame(decimal(&v["qty"], self.book.units.quantity_decimals))?,
