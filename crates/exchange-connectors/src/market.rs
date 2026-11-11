@@ -219,8 +219,12 @@ impl MarketAdapter {
         bids: Vec<Level>,
         asks: Vec<Level>,
     ) -> Result<Fact> {
-        let bid_floor = bids.iter().map(|l| l.price).max().ok_or("empty bids")?;
-        let ask_ceiling = asks.iter().map(|l| l.price).min().ok_or("empty asks")?;
+        // The snapshot is known depth down to its deepest bid and up to its
+        // deepest ask, as the book recomputes after every delta. Its best
+        // prices are not the bound: a first delta that removes the best bid
+        // or ask must not invalidate the book.
+        let bid_floor = bids.iter().map(|l| l.price).min().ok_or("empty bids")?;
+        let ask_ceiling = asks.iter().map(|l| l.price).max().ok_or("empty asks")?;
         let s = Snapshot {
             epoch: self.book.epoch.checked_add(1).ok_or("epoch overflow")?,
             sequence,

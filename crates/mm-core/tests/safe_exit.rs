@@ -1038,6 +1038,546 @@ fn fee_gate_is_on_by_default_and_needs_an_eligible_schedule() {
     posted("fee-off", config);
 }
 
+/// The bid of `posted` with the touch narrowed after its admission: an ask
+/// at 500 joins the 495/505 book, so the half spread is half a tick (about
+/// 50 bp on 495). Health and the book stay valid.
+fn narrowed(name: &str, maker_fee_millibp: i64) -> Fixture {
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(maker_fee_millibp));
+    let mut f = posted(name, config);
+    let now = f.engine.state().clock_ns;
+    f.engine
+        .apply(Event::BookDelta(mm_core::facts::Delta {
+            epoch: 1,
+            parent_sequence: 1,
+            sequence: 2,
+            receive_ns: now,
+            bids: vec![],
+            asks: vec![mm_core::facts::Level {
+                price: 500,
+                quantity: 1,
+            }],
+        }))
+        .unwrap();
+    assert!(f.engine.state().book.invalid.is_none());
+    assert!(f.engine.state().health.is_some());
+    f
+}
+
+// Review 2 §7: the fee gate only ran at activation, so a quote prepared on a
+// wide book was still sent after the touch narrowed. It is checked again at
+// the send: the attempt is refused, and the scheduler withdraws the quote.
+#[test]
+fn a_prepared_quote_is_withdrawn_once_the_spread_no_longer_covers_the_fee() {
+    let mut f = narrowed("fee-recheck", 90_000);
+    let refused = f.engine.take_command(1, MS, TIME).unwrap_err();
+    assert!(refused.contains("maker fee"), "{refused}");
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Prepared
+    );
+    let work = f.engine.next_work(MS, 2).unwrap();
+    assert!(
+        matches!(work, mm_core::engine::Work::Withdraw { command_id: 1 }),
+        "{work:?}"
+    );
+    f.engine
+        .apply(Event::WithdrawUnsent {
+            command_id: 1,
+            now_ns: MS,
+        })
+        .unwrap();
+    let intent = &f.engine.state().commands[&1];
+    assert_eq!(intent.status, CommandStatus::Abandoned);
+    assert!(f.engine.state().orders[&1].order.terminal);
+    // Nothing is left to send.
+    assert!(f.engine.take_command(1, MS, TIME).is_err());
+}
+
+// The withdrawal is a replayed fact: it is refused while the quote still
+// covers its fee, so the WAL cannot withdraw an admissible quote.
+#[test]
+fn a_quote_that_still_covers_its_fee_cannot_be_withdrawn() {
+    let mut f = narrowed("fee-recheck-ok", 40_000);
+    assert!(
+        f.engine
+            .apply(Event::WithdrawUnsent {
+                command_id: 1,
+                now_ns: MS,
+            })
+            .is_err()
+    );
+    assert!(matches!(
+        f.engine.next_work(MS, 2).unwrap(),
+        mm_core::engine::Work::Submit { command_id: 1 }
+    ));
+    f.engine.take_command(1, MS, TIME).unwrap();
+}
+
 fn quoting_config() -> Config {
     config(false, true)
+}
+
+// ---- Kernel checkpoints ------------------------------------------------------
+// The script below covers a model release, a decided and filled post, a trip,
+// reconciliations, refused reduces with backoff and request accounting, so
+// the checkpointed state carries orders, commands, ledger, posterior and
+// request readiness.
+
+const RECORD: usize = 1_000_000;
+
+fn exercised(name: &str) -> Fixture {
+    let mut f = long_one(name, config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    let mut now = 2 * MS;
+    reconcile_filled(&mut f, now);
+    for refusal in 1..=2u32 {
+        now += MS;
+        let (plan, _) = emergency(&f.engine, now);
+        let id = send_first(&mut f, plan, now);
+        refuse_reduce(&mut f, id, now + 2);
+        reconcile_filled(&mut f, now + 3);
+        now += 2 + (mm_core::engine::REDUCE_REFUSAL_BACKOFF_NS << (refusal - 1));
+    }
+    f
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A fresh directory beside the fixture's; removed on drop.
+struct Scratch(std::path::PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn scratch(f: &Fixture, name: &str) -> Scratch {
+    let mut dir = f.directory.clone().into_os_string();
+    dir.push(format!("-{name}"));
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    Scratch(dir)
+}
+/// What a power loss would leave: every file as it is now. Nothing is
+/// pending, so the copy is the durable state.
+fn crash_copy(f: &Fixture, name: &str) -> Scratch {
+    let dir = scratch(f, name);
+    copy_dir(&f.directory, &dir.0);
+    dir
+}
+
+fn files(dir: &std::path::Path, part: &str) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().contains(part))
+        .collect();
+    found.sort();
+    found
+}
+
+fn resumed(dir: &std::path::Path) -> mm_core::engine::Resumed {
+    Engine::resume_report(
+        &dir.join("state.wal"),
+        RECORD,
+        mm_core::journal::TailPolicy::Strict,
+    )
+    .unwrap()
+}
+
+fn digest(engine: &Engine) -> String {
+    mm_core::checkpoint::digest(engine.state()).unwrap()
+}
+
+fn checkpointing(f: &mut Fixture) {
+    f.engine.set_journal_segment_bytes(Some(4096)).unwrap();
+    f.engine
+        .set_checkpoint_policy(Some(mm_core::engine::CheckpointPolicy {
+            every_records: 1,
+            every_bytes: 1,
+            retained: 2,
+        }))
+        .unwrap();
+}
+
+/// More history after the fixture, spread over several segments.
+fn more_history(f: &mut Fixture) {
+    let mut now = f.engine.state().clock_ns + mm_core::engine::REDUCE_REFUSAL_BACKOFF_NS;
+    for _ in 0..12 {
+        now += MS;
+        reconcile_filled(f, now);
+    }
+    f.engine.commit_pending().unwrap();
+}
+
+/// Kernel state a full replay of `dir` rebuilds, checkpoints ignored.
+fn full_replay(f: &Fixture, dir: &std::path::Path) -> String {
+    let copy = scratch(f, "full-replay");
+    copy_dir(dir, &copy.0);
+    for stale in files(&copy.0, ".ckpt") {
+        std::fs::remove_file(stale).unwrap();
+    }
+    let r = resumed(&copy.0);
+    assert_eq!(r.origin.checkpoint, None);
+    digest(&r.engine)
+}
+
+#[test]
+fn checkpoint_plus_tail_replay_equals_full_replay_at_every_record() {
+    let f = exercised("ckpt-equal");
+    f.engine.state();
+    let wal = f.directory.join("state.wal");
+    let records = mm_core::journal::Journal::read(&wal, RECORD).unwrap().len() as u64;
+    assert!(records > 20, "{records}");
+    let full = crash_copy(&f, "full");
+    let reference = resumed(&full.0);
+    assert_eq!(reference.origin.checkpoint, None);
+    let expected = digest(&reference.engine);
+    let expected_json = serde_json::to_value(reference.engine.state()).unwrap();
+    drop(reference);
+    for through in 1..=records {
+        let dir = scratch(&f, &format!("at-{through}"));
+        std::fs::create_dir(&dir.0).unwrap();
+        std::fs::copy(&wal, dir.0.join("state.wal")).unwrap();
+        Engine::write_checkpoint_offline(&dir.0.join("state.wal"), RECORD, through).unwrap();
+        let r = resumed(&dir.0);
+        assert_eq!(r.origin.checkpoint, Some(through), "through={through}");
+        assert_eq!(r.origin.replayed, records - through, "through={through}");
+        assert!(r.origin.rejected.is_empty(), "{:?}", r.origin.rejected);
+        assert_eq!(digest(&r.engine), expected, "through={through}");
+        assert_eq!(
+            serde_json::to_value(r.engine.state()).unwrap(),
+            expected_json,
+            "through={through}"
+        );
+    }
+}
+
+#[test]
+fn a_crash_at_any_checkpoint_step_resumes_to_the_same_state() {
+    use mm_core::checkpoint::Step;
+    let steps = [
+        Step::Created,
+        Step::Partial,
+        Step::Written,
+        Step::Synced,
+        Step::Renamed,
+        Step::DirectorySynced,
+        Step::Pruned,
+        Step::Archived,
+    ];
+    for (index, crash) in steps.into_iter().enumerate() {
+        let mut f = exercised(&format!("ckpt-crash-{index}"));
+        checkpointing(&mut f);
+        let oldest = f.engine.checkpoint().unwrap();
+        assert!(
+            oldest.archived.is_empty(),
+            "two checkpoints before archiving"
+        );
+        more_history(&mut f);
+        let first = f.engine.checkpoint().unwrap();
+        assert!(first.archived.is_empty(), "nothing before the oldest yet");
+        more_history(&mut f);
+        let expected = full_replay(&f, &f.directory);
+        let outcome = f.engine.checkpoint_with(&mut |step| {
+            if step == crash {
+                Err(format!("injected crash after {step:?}"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(outcome.unwrap_err().contains("injected crash"));
+        let crashed = crash_copy(&f, "crashed");
+        if crash == Step::Archived {
+            assert!(
+                std::fs::read_dir(crashed.0.join("archive"))
+                    .unwrap()
+                    .count()
+                    > 0,
+                "the second checkpoint archived segments"
+            );
+        }
+        let r = resumed(&crashed.0);
+        assert_eq!(digest(&r.engine), expected, "crash after {crash:?}");
+        // From Renamed on, the new checkpoint has its name and is used.
+        let newest = if index >= 4 {
+            r.origin.checkpoint > Some(first.sequence)
+        } else {
+            r.origin.checkpoint == Some(first.sequence)
+        };
+        assert!(newest, "crash after {crash:?}: {:?}", r.origin);
+        assert!(r.origin.rejected.is_empty(), "{:?}", r.origin.rejected);
+        // The next checkpoint replaces a stale temporary file.
+        let mut engine = r.engine;
+        engine
+            .set_checkpoint_policy(Some(mm_core::engine::CheckpointPolicy {
+                every_records: 1,
+                every_bytes: 1,
+                retained: 2,
+            }))
+            .unwrap();
+        engine.checkpoint().unwrap();
+        drop(engine);
+        let r = resumed(&crashed.0);
+        assert!(r.origin.rejected.is_empty(), "{:?}", r.origin.rejected);
+    }
+}
+
+#[test]
+fn a_damaged_or_foreign_checkpoint_falls_back_and_never_starts_unverified() {
+    let mut f = exercised("ckpt-damage");
+    checkpointing(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let first = f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let second = f.engine.checkpoint().unwrap();
+    assert!(!second.archived.is_empty(), "segments archived");
+    let base = crash_copy(&f, "base");
+    let expected = {
+        // A resume appends a Restart: never resume `base` itself.
+        let probe = scratch(&f, "probe");
+        copy_dir(&base.0, &probe.0);
+        let r = resumed(&probe.0);
+        assert_eq!(r.origin.checkpoint, Some(second.sequence));
+        assert_eq!(r.origin.replayed, 0);
+        digest(&r.engine)
+    };
+    let newest = |dir: &std::path::Path| {
+        mm_core::checkpoint::list(&dir.join("state.wal")).unwrap()[0]
+            .1
+            .clone()
+    };
+    let damage = |label: &str, edit: &dyn Fn(&std::path::Path)| {
+        let dir = scratch(&f, label);
+        copy_dir(&base.0, &dir.0);
+        edit(&dir.0);
+        let r = resumed(&dir.0);
+        assert_eq!(r.origin.checkpoint, Some(first.sequence), "{label}");
+        assert_eq!(
+            r.origin.rejected.len(),
+            1,
+            "{label}: {:?}",
+            r.origin.rejected
+        );
+        assert_eq!(digest(&r.engine), expected, "{label}");
+    };
+    damage("truncated", &|dir| {
+        let path = newest(dir);
+        let length = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(length / 2)
+            .unwrap();
+    });
+    damage("flipped", &|dir| {
+        let path = newest(dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+    });
+    damage("foreign-chain", &|dir| {
+        // Well-formed and self-consistent, but not this chain's hash.
+        let path = newest(dir);
+        let checkpoint = mm_core::checkpoint::load(&path).unwrap();
+        let bytes =
+            mm_core::checkpoint::encode(&checkpoint.state, checkpoint.header.sequence, [9; 32])
+                .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    });
+    damage("renamed", &|dir| {
+        let path = newest(dir);
+        let other = mm_core::checkpoint::path(&dir.join("state.wal"), second.sequence + 1);
+        std::fs::rename(&path, &other).unwrap();
+    });
+    damage("drifted", &|dir| {
+        // Hashes all agree, but the state does not reproduce its bytes (a
+        // field this build does not know): never trusted.
+        use sha2::{Digest, Sha256};
+        let path = newest(dir);
+        let bytes = std::fs::read(&path).unwrap();
+        let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&bytes[12..12 + length]).unwrap();
+        let body = &bytes[12 + length..bytes.len() - 32];
+        let mut drifted = body[..body.len() - 1].to_vec();
+        drifted.extend_from_slice(b",\"unknown_field\":1}");
+        let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        header["state_bytes"] = drifted.len().into();
+        header["state_sha256"] = hex(&Sha256::digest(&drifted)).into();
+        let head = serde_json::to_vec(&header).unwrap();
+        let mut out = b"BMMCKP01".to_vec();
+        out.extend_from_slice(&(head.len() as u32).to_le_bytes());
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&drifted);
+        let checksum = Sha256::digest(&out);
+        out.extend_from_slice(&checksum);
+        std::fs::write(&path, out).unwrap();
+    });
+    // A foreign chain hash with records after it: the first tail record
+    // does not continue it.
+    {
+        let dir = scratch(&f, "foreign-tail");
+        copy_dir(&base.0, &dir.0);
+        drop(resumed(&dir.0)); // appends a Restart after the newest checkpoint
+        let reference = scratch(&f, "foreign-tail-reference");
+        copy_dir(&dir.0, &reference.0);
+        let expected = digest(&resumed(&reference.0).engine);
+        let path = newest(&dir.0);
+        let checkpoint = mm_core::checkpoint::load(&path).unwrap();
+        let bytes =
+            mm_core::checkpoint::encode(&checkpoint.state, checkpoint.header.sequence, [9; 32])
+                .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let r = resumed(&dir.0);
+        assert_eq!(r.origin.checkpoint, Some(first.sequence));
+        assert_eq!(r.origin.rejected.len(), 1, "{:?}", r.origin.rejected);
+        assert!(
+            r.origin.rejected[0].contains("chain"),
+            "{:?}",
+            r.origin.rejected
+        );
+        assert_eq!(digest(&r.engine), expected);
+    }
+    // Segments are archived: with every checkpoint damaged nothing can be
+    // verified, and the engine refuses to start.
+    let dir = scratch(&f, "all-damaged");
+    copy_dir(&base.0, &dir.0);
+    for (_, path) in mm_core::checkpoint::list(&dir.0.join("state.wal")).unwrap() {
+        std::fs::write(path, b"BMMCKP01 damaged").unwrap();
+    }
+    let refused = Engine::resume(&dir.0.join("state.wal"), RECORD)
+        .err()
+        .unwrap();
+    assert!(refused.contains("missing"), "{refused}");
+}
+
+#[test]
+fn a_takeover_fork_of_an_archived_journal_starts_from_its_checkpoint() {
+    let mut f = exercised("ckpt-fork");
+    checkpointing(&mut f);
+    for _ in 0..3 {
+        more_history(&mut f);
+        f.engine.checkpoint().unwrap();
+    }
+    more_history(&mut f);
+    let source = crash_copy(&f, "source");
+    assert!(std::fs::read_dir(source.0.join("archive")).unwrap().count() > 0);
+    let expected = {
+        let probe = scratch(&f, "probe");
+        copy_dir(&source.0, &probe.0);
+        let mut engine = resumed(&probe.0).engine;
+        engine
+            .apply(Event::Trip {
+                reason: "watchdog_takeover".into(),
+            })
+            .unwrap();
+        digest(&engine)
+    };
+    let target = scratch(&f, "target");
+    std::fs::create_dir(&target.0).unwrap();
+    let fork = Engine::fork_recovery(
+        &source.0.join("state.wal"),
+        &target.0.join("state.wal"),
+        RECORD,
+        10_000,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(digest(&fork), expected);
+    let forked = serde_json::to_value(fork.state()).unwrap();
+    drop(fork);
+    // The fork resumes on its own: its chain starts after the checkpoint.
+    let again = resumed(&target.0);
+    assert!(again.origin.checkpoint.is_some(), "{:?}", again.origin);
+    assert!(again.origin.rejected.is_empty());
+    assert_eq!(
+        again.engine.state().sequence,
+        forked["sequence"].as_u64().unwrap() + 1
+    );
+    drop(again);
+    // Without a checkpoint to verify, an archived source cannot be forked.
+    let damaged = scratch(&f, "damaged");
+    copy_dir(&source.0, &damaged.0);
+    for (_, path) in mm_core::checkpoint::list(&damaged.0.join("state.wal")).unwrap() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let elsewhere = scratch(&f, "elsewhere");
+    std::fs::create_dir(&elsewhere.0).unwrap();
+    let refused = Engine::fork_recovery(
+        &damaged.0.join("state.wal"),
+        &elsewhere.0.join("state.wal"),
+        RECORD,
+        10_000,
+        || Ok(()),
+    )
+    .err()
+    .unwrap();
+    assert!(refused.contains("missing"), "{refused}");
+}
+
+#[test]
+fn core_segments_are_archived_only_once_the_retained_checkpoints_exist() {
+    let mut f = exercised("ckpt-retained");
+    checkpointing(&mut f);
+    more_history(&mut f);
+    let one = f.engine.checkpoint().unwrap();
+    assert!(
+        one.archived.is_empty(),
+        "one checkpoint of two retained archives nothing"
+    );
+    more_history(&mut f);
+    let two = f.engine.checkpoint().unwrap();
+    assert!(!two.archived.is_empty());
+    // Only what the older one covers, so either can still be resumed from.
+    let rows = mm_core::journal::Journal::read(&f.directory.join("state.wal"), RECORD).unwrap();
+    assert!(rows.iter().any(|r| r.sequence == one.sequence + 1));
+}
+
+/// A checkpoint taken without a policy (an operator's manual call) keeps
+/// every earlier checkpoint and archives nothing: only a configured
+/// retention may make a full replay impossible.
+#[test]
+fn a_checkpoint_without_a_policy_removes_and_archives_nothing() {
+    let mut f = exercised("ckpt-no-policy");
+    f.engine.set_journal_segment_bytes(Some(4096)).unwrap();
+    let mut reports = Vec::new();
+    for _ in 0..3 {
+        more_history(&mut f);
+        reports.push(f.engine.checkpoint().unwrap());
+    }
+    for report in &reports {
+        assert!(report.archived.is_empty(), "{report:?}");
+        assert!(report.removed.is_empty(), "{report:?}");
+    }
+    let wal = f.directory.join("state.wal");
+    assert_eq!(mm_core::checkpoint::list(&wal).unwrap().len(), 3);
+    assert!(
+        std::fs::read_dir(f.directory.join("archive"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+            == 0
+    );
+    // Every record is still in place: a full replay needs no checkpoint.
+    let expected = full_replay(&f, &f.directory);
+    let copy = crash_copy(&f, "no-policy");
+    assert_eq!(digest(&resumed(&copy.0).engine), expected);
 }

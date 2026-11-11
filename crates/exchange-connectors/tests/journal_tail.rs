@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const MAX: usize = 4096;
+/// V2 segment 0 header: magic, first sequence, previous hash.
+const HEAD: usize = 48;
 
 fn payloads() -> Vec<Value> {
     vec![
@@ -24,7 +26,7 @@ fn payloads() -> Vec<Value> {
 fn fixture(dir: &Path) -> (PathBuf, Vec<u8>, Vec<usize>) {
     let path = dir.join("source.wal");
     let mut writer = Journal::create(&path, MAX).unwrap();
-    let mut ends = vec![8];
+    let mut ends = vec![HEAD];
     for payload in payloads() {
         writer.append(&payload).unwrap();
         ends.push(std::fs::metadata(&path).unwrap().len() as usize);
@@ -52,7 +54,7 @@ fn every_truncation_offset_recovers_exactly_the_complete_prefix() {
     let source = tempfile::tempdir().unwrap();
     let (_, bytes, ends) = fixture(source.path());
     let expected = payloads();
-    for cut in 8..=bytes.len() {
+    for cut in HEAD..=bytes.len() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cut.wal");
         std::fs::write(&path, &bytes[..cut]).unwrap();
@@ -137,7 +139,8 @@ fn every_truncation_offset_recovers_exactly_the_complete_prefix() {
 fn incomplete_header_is_never_repaired() {
     let source = tempfile::tempdir().unwrap();
     let (_, bytes, _) = fixture(source.path());
-    for cut in 0..8 {
+    // A cut header is never a torn tail.
+    for cut in 0..HEAD {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cut.wal");
         std::fs::write(&path, &bytes[..cut]).unwrap();
@@ -224,7 +227,7 @@ fn foreign_bytes_after_the_last_frame_are_corrupt_not_torn() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("foreign.wal");
     let mut plausible = 64u32.to_le_bytes().to_vec();
-    plausible.extend_from_slice(b"{\"sequence\":999,\"previous_hash\":[");
+    plausible.extend_from_slice(b"{\"sequence\":999,\"previous_hash\":\"");
     for tail in [
         vec![0u8; 4],
         vec![0u8; 64],
@@ -351,7 +354,7 @@ fn byte_budget_reserves_room_for_safety_records() {
     assert!(length <= maximum - reserved && length + FRAME > maximum - reserved);
     assert!(writer.past_soft_watermark());
     assert!(writer.append_class(&"x", Class::Risk).is_err());
-    assert!(writer.append(&"x").is_err());
+    assert!(writer.append(&json!({"fill":"record"})).is_err());
 
     // Safety records may use the reserve, up to the hard limit.
     let records = Journal::read(&path, MAX).unwrap().len();

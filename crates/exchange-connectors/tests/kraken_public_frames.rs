@@ -86,6 +86,38 @@ fn documented_book_frames_build_the_book() {
     assert!(a.book().invalid.is_none());
 }
 
+/// A full-depth snapshot covers its deepest levels, not just its best ones:
+/// the first delta after it may take out the best bid or ask (seen live on
+/// PF_ZECUSD, where it invalidated the book and forced a resubscription).
+#[test]
+fn the_first_delta_may_remove_the_best_level_of_the_snapshot() {
+    let snapshot = br#"{"feed":"book_snapshot","product_id":"PF_XBTUSD","timestamp":1,"seq":10,"tickSize":null,"bids":[{"price":100.0,"qty":1.0},{"price":99.5,"qty":2.0},{"price":99.0,"qty":3.0}],"asks":[{"price":100.5,"qty":1.0},{"price":101.0,"qty":2.0},{"price":101.5,"qty":3.0}]}"#;
+    for (delta, side) in [
+        (
+            br#"{"feed":"book","product_id":"PF_XBTUSD","side":"sell","seq":11,"price":100.5,"qty":0.0,"timestamp":2}"#.as_slice(),
+            "ask",
+        ),
+        (
+            br#"{"feed":"book","product_id":"PF_XBTUSD","side":"buy","seq":11,"price":100.0,"qty":0.0,"timestamp":2}"#.as_slice(),
+            "bid",
+        ),
+    ] {
+        let mut a = adapter();
+        let frame = a.decode(snapshot, 1).unwrap().unwrap();
+        let Fact::BookSnapshot(s) = &frame.facts[0] else {
+            panic!("expected snapshot")
+        };
+        assert_eq!((s.coverage.bid_floor, s.coverage.ask_ceiling), (990, 1015));
+        let frame = a.decode(delta, 2).unwrap().unwrap();
+        assert!(
+            matches!(frame.facts[0], Fact::BookDelta(_)),
+            "removing the best {side} invalidated the book: {:?}",
+            frame.facts
+        );
+        assert!(a.book().invalid.is_none(), "{side}");
+    }
+}
+
 #[test]
 fn documented_ticker_yields_mark_and_index_without_touching_the_book() {
     let mut a = adapter();

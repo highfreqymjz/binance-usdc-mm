@@ -8,8 +8,8 @@ use crate::{
     stream::{self, Record},
 };
 use mm_core::{
-    engine::{Config, Engine, Event, WAL_BUDGET_HALT},
-    journal::{Class, GroupCommit, Journal, TailPolicy, TornTail},
+    engine::{CheckpointPolicy, Config, Engine, Event, WAL_BUDGET_HALT},
+    journal::{ArchiveLimit, Class, GroupCommit, Journal, TailPolicy, TornTail},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -45,12 +45,19 @@ pub struct ConfigFile {
     /// Group commit of public observation records in both WALs.
     #[serde(default)]
     pub wal_group_commit: GroupCommitConfig,
-    /// Rotate the core WAL into segment files of about this size. Every
-    /// segment stays in the chain and in the byte budget: the core resumes by
-    /// replaying from its first record and has no checkpoint to cover older
-    /// segments yet. None (default): one file.
+    /// Rotate the core WAL into segment files of about this size. With
+    /// checkpoints, sealed segments a retained checkpoint covers move to
+    /// `archive/` and leave the byte budget; without rotation nothing can be
+    /// archived. None (default): one file.
     #[serde(default)]
     pub core_wal_segment_bytes: Option<u64>,
+    /// Kernel state checkpoints of the core WAL (default on).
+    #[serde(default)]
+    pub core_wal_checkpoint: CheckpointConfig,
+    /// Bounds on each WAL's archived segments; beyond them the oldest are
+    /// deleted, and every deletion is logged. Default: keep everything.
+    #[serde(default)]
+    pub archive_retention: ArchiveLimit,
     /// Rotate the evidence WAL into segment files of about this size.
     #[serde(default)]
     pub evidence_wal_segment_bytes: Option<u64>,
@@ -68,12 +75,25 @@ pub struct ConfigFile {
     /// Discardable diagnostics log; never read back, never part of recovery.
     #[serde(default)]
     pub runlog: Option<crate::runlog::Config>,
+    /// Local alert sink (`alerts::Config`): one JSON line per halt, fault,
+    /// overload, WAL budget event, failed reconciliation or fatal stop, and
+    /// an optional local command. None (default): off.
+    #[serde(default)]
+    pub alerts: Option<crate::alerts::Config>,
     pub binding: Binding,
     pub core: Config,
     pub core_wal: PathBuf,
     pub evidence_wal: PathBuf,
     pub stop_file: PathBuf,
+    /// Ingress records the stream workers may queue ahead of the service.
+    /// Sized for venue bursts (Kraken: 3 600+ book messages within a few
+    /// hundred milliseconds); every slot is allocated up front.
+    #[serde(default = "default_queue_capacity")]
     pub queue_capacity: usize,
+    /// Ingress records the service applies per loop turn before it serves
+    /// the model, the driver and the control socket again.
+    #[serde(default = "default_batch_records")]
+    pub maximum_batch_records: usize,
     pub maximum_record_bytes: usize,
     pub timeout_ms: u64,
     pub reconnects: u32,
@@ -142,12 +162,57 @@ impl OverloadWindow {
         self.events.len() > self.maximum as usize
     }
 }
+/// Kernel checkpoints of the core WAL. A checkpoint is written after the
+/// loop's commit once either interval has passed; resume starts from the
+/// newest one that verifies and replays only the records after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CheckpointConfig {
+    pub enabled: bool,
+    pub every_records: u64,
+    pub every_bytes: u64,
+    /// Checkpoints kept. Core segments are archived only once this many
+    /// exist, and only those the oldest kept one covers, so every kept
+    /// checkpoint can still be resumed from.
+    pub retained: usize,
+}
+impl Default for CheckpointConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            every_records: 200_000,
+            every_bytes: 64 << 20,
+            retained: 2,
+        }
+    }
+}
+impl CheckpointConfig {
+    fn policy(&self) -> Option<CheckpointPolicy> {
+        self.enabled.then_some(CheckpointPolicy {
+            every_records: self.every_records,
+            every_bytes: self.every_bytes,
+            retained: self.retained,
+        })
+    }
+}
 pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
 pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
 fn default_wal_bytes() -> u64 {
     1 << 30
+}
+/// About 16x the largest burst measured on PF_XBTUSD (one turn drained 3 619
+/// records). Memory: 65 536 preallocated slots of `INGRESS_SLOT_BYTES` (about
+/// 9 MiB), plus each queued record's raw frame, about 25 MiB when full.
+pub const DEFAULT_QUEUE_CAPACITY: usize = 65_536;
+/// Upper bound of one preallocated ingress queue slot (pinned by a test).
+pub const INGRESS_SLOT_BYTES: usize = 144;
+fn default_queue_capacity() -> usize {
+    DEFAULT_QUEUE_CAPACITY
+}
+fn default_batch_records() -> usize {
+    4096
 }
 fn default_ping_interval_ms() -> u64 {
     ConfigFile::default_stream_tuning()
@@ -164,6 +229,42 @@ fn default_silence_timeout_ms() -> u64 {
 const REFERENCE_PERIOD_MS: u64 = 1_000;
 /// Feed TTL in reference periods, so one late or lost push is not an outage.
 const REFERENCE_PERIODS_PER_TTL: u64 = 3;
+/// With execution, the oldest index/reference and executable depth a released
+/// model may decide on (`ModelRelease::maximum_market_age_ns`). Three
+/// reference periods: one late ticker push is tolerated, a stalled market is
+/// not. The feed TTL (`core.safety_policy.health_ttl_ms`) only proves the
+/// connection alive and may be far longer.
+pub const MAXIMUM_EXECUTION_MARKET_AGE_NS: u64 =
+    REFERENCE_PERIOD_MS * REFERENCE_PERIODS_PER_TTL * 1_000_000;
+/// With execution, the longest ingress delivery deadline and account health
+/// lifetime (`execution.recovery.health_ttl_ms`).
+pub const MAXIMUM_EXECUTION_DELIVERY_MS: u64 = 5_000;
+/// Market freshness of a service that can hold orders: the delivery deadline
+/// is bounded, and a released model's market age is bounded.
+pub fn validate_execution_freshness(
+    execution: &crate::driver::Config,
+    maximum_market_age_ns: Option<u64>,
+) -> Result<()> {
+    let delivery = execution.recovery.health_ttl_ms;
+    if delivery > MAXIMUM_EXECUTION_DELIVERY_MS {
+        return Err(format!(
+            "execution.recovery.health_ttl_ms ({delivery}) exceeds \
+             {MAXIMUM_EXECUTION_DELIVERY_MS} ms: it bounds how late market and account \
+             evidence may be applied"
+        ));
+    }
+    match maximum_market_age_ns {
+        None if !execution.emergency_only => {
+            Err("execution that may quote requires model_release.maximum_market_age_ns".into())
+        }
+        Some(age) if age == 0 || age > MAXIMUM_EXECUTION_MARKET_AGE_NS => Err(format!(
+            "model_release.maximum_market_age_ns ({age}) must be positive and at most \
+             {MAXIMUM_EXECUTION_MARKET_AGE_NS} with execution; health_ttl_ms is feed \
+             liveness, not market freshness"
+        )),
+        _ => Ok(()),
+    }
+}
 /// Kraken closes a connection that sends no ping for a minute.
 const KRAKEN_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
 /// Pure public observations are fsynced in batches bounded by a record count
@@ -341,14 +442,42 @@ impl ConfigFile {
         {
             return Err("core WAL soft watermark leaves no room for one record".into());
         }
+        if let Some(policy) = self.core_wal_checkpoint.policy() {
+            policy.validate()?;
+            // Steady state with archiving: segment 0, the segments since the
+            // oldest kept checkpoint and the active one stay in place. They
+            // must fit below the soft watermark, or the budget still halts.
+            if let Some(segment) = self.core_wal_segment_bytes {
+                let resident = (policy.retained as u64)
+                    .saturating_mul(policy.every_bytes)
+                    .saturating_add(segment.saturating_mul(3));
+                if resident > self.maximum_core_wal_bytes - soft {
+                    return Err(format!(
+                        "core WAL checkpoints keep up to {resident} bytes in place, above the \
+                         soft watermark of {} bytes",
+                        self.maximum_core_wal_bytes - soft
+                    ));
+                }
+            }
+        }
         // A service that can hold orders must be able to leave; refuse to
         // start rather than discover the missing capability in an emergency.
-        if self.execution.is_some() {
+        if let Some(execution) = &self.execution {
             self.core.contract.validate_safe_exit()?;
+            if !self.private {
+                return Err("execution requires private evidence".into());
+            }
+            validate_execution_freshness(
+                execution,
+                self.model_release
+                    .as_ref()
+                    .map(|release| release.maximum_market_age_ns),
+            )?;
         }
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
             || self.queue_capacity == 0
+            || self.maximum_batch_records == 0
             || self.maximum_record_bytes == 0
             || self.timeout_ms == 0
             || self.maximum_core_wal_bytes < self.maximum_record_bytes as u64
@@ -358,6 +487,22 @@ impl ConfigFile {
             || self.stop_file == self.evidence_wal
         {
             return Err("invalid service identity/resources/paths".into());
+        }
+        if let Some(alerts) = &self.alerts {
+            alerts.validate()?;
+            if [&self.core_wal, &self.evidence_wal]
+                .iter()
+                .any(|wal| beside_wal(&alerts.file, wal))
+                || [&self.core_wal, &self.evidence_wal, &self.stop_file]
+                    .iter()
+                    .any(|other| same_file(&alerts.file, other))
+            {
+                return Err(
+                    "alert file must not be a WAL, a WAL segment, checkpoint or archive, \
+                     or the stop file"
+                        .into(),
+                );
+            }
         }
         if let Some(runlog) = &self.runlog {
             runlog.validate()?;
@@ -369,6 +514,49 @@ impl ConfigFile {
             }
         }
         Ok(())
+    }
+}
+/// `path` made absolute and lexically normalized: `.` dropped and `..`
+/// resolved without consulting the file system.
+fn lexical(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+/// Whether `file` names, lexically, `wal` itself or a file kept beside it
+/// or in its `archive/` (segments, checkpoints, temporaries).
+fn beside_wal(file: &Path, wal: &Path) -> bool {
+    let (file, wal) = (lexical(file), lexical(wal));
+    if file == wal {
+        return true;
+    }
+    let (Some(directory), Some(name)) = (wal.parent(), wal.file_name()) else {
+        return false;
+    };
+    let mut prefix = name.to_os_string();
+    prefix.push(".");
+    file.file_name()
+        .is_some_and(|f| f.as_encoded_bytes().starts_with(prefix.as_encoded_bytes()))
+        && file
+            .parent()
+            .is_some_and(|p| p == directory || p == directory.join("archive"))
+}
+/// Both paths exist and are the same file (symlinks followed, hard links
+/// included).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => lexical(a) == lexical(b),
     }
 }
 /// Finite duration is useful for smoke tests. None runs until stop_file appears.
@@ -397,6 +585,90 @@ pub(crate) fn run_with(
     claimed: Option<u64>,
     registry: Arc<crate::registry::AdapterRegistry>,
 ) -> Result<Report> {
+    run_with_exit(config, resume, duration, claimed, registry, None)
+}
+/// Best-effort emergency exit before a fatal stop (private ingress overload,
+/// repeated public overload): the kernel's emergency plan for the latched
+/// halt, sent through the driver's durable, budgeted send path. Whatever it
+/// cannot send in time is left to the venue deadman.
+pub(crate) trait StopExit {
+    /// One bounded scheduler step that admits no new risk.
+    fn step(&mut self, engine: &mut Engine, session: &mut Session) -> Result<()>;
+    /// Nothing left to plan or send, and nothing in flight.
+    fn settled(&self, engine: &Engine, now_ns: u64) -> Result<bool>;
+}
+impl StopExit for crate::driver::Driver {
+    fn step(&mut self, engine: &mut Engine, session: &mut Session) -> Result<()> {
+        self.tick_with_ingress(engine, session, false).map(|_| ())
+    }
+    fn settled(&self, engine: &Engine, now_ns: u64) -> Result<bool> {
+        Ok(self.quiescent() && !exit_work_pending(engine.state(), now_ns)?)
+    }
+}
+/// Whether the kernel's emergency exit still has a cancel or reduce to plan
+/// or to send at `now_ns`.
+pub fn exit_work_pending(state: &mm_core::engine::State, now_ns: u64) -> Result<bool> {
+    if state
+        .commands
+        .keys()
+        .any(|id| state.safety_sendable(*id, now_ns))
+    {
+        return Ok(true);
+    }
+    let next = state
+        .commands
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or("command id overflow")?;
+    Ok(state
+        .exit_plan(now_ns, next)?
+        .is_some_and(|(_, plan)| !plan.commands.is_empty()))
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StopExitOutcome {
+    Settled { steps: u64 },
+    TimedOut { steps: u64 },
+    Failed { steps: u64, reason: String },
+}
+/// Runs `exit` until it settles, fails or `deadline` passes.
+pub(crate) fn exit_before_stop(
+    exit: &mut dyn StopExit,
+    engine: &mut Engine,
+    session: &mut Session,
+    deadline: Instant,
+    now_ns: impl Fn() -> Result<u64>,
+) -> StopExitOutcome {
+    let mut steps = 0u64;
+    loop {
+        let settled = now_ns().and_then(|now| exit.settled(engine, now));
+        match settled {
+            Ok(true) => return StopExitOutcome::Settled { steps },
+            Ok(false) => {}
+            Err(reason) => return StopExitOutcome::Failed { steps, reason },
+        }
+        if Instant::now() >= deadline {
+            return StopExitOutcome::TimedOut { steps };
+        }
+        steps = steps.saturating_add(1);
+        if let Err(reason) = exit.step(engine, session) {
+            return StopExitOutcome::Failed { steps, reason };
+        }
+        // The send runs on its own worker; poll it without spinning.
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+/// `run_with`, with a stand-in for the driver's fatal-stop exit (tests).
+pub(crate) fn run_with_exit(
+    config: ConfigFile,
+    resume: bool,
+    duration: Option<Duration>,
+    claimed: Option<u64>,
+    registry: Arc<crate::registry::AdapterRegistry>,
+    mut injected_exit: Option<Box<dyn StopExit>>,
+) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
     // Before WALs are created and before any worker can resolve or connect.
@@ -404,15 +676,29 @@ pub(crate) fn run_with(
     if config.stop_file.exists() {
         return Err("remove existing stop file before starting service".into());
     }
+    let (alerts, alerts_guard) = match &config.alerts {
+        Some(sink) => {
+            let (alerts, guard) = crate::alerts::start(
+                sink,
+                config.binding.venue.name(),
+                &config.binding.contract.identity.instrument,
+            )?;
+            (alerts, Some(guard))
+        }
+        None => (crate::alerts::Alerts::disabled(), None),
+    };
+    let mut alert_watch = crate::alerts::Watch::default();
     let mut repaired_tails = Vec::new();
+    let mut resumed_from = None;
     let mut engine = if resume {
-        let (engine, repaired) = Engine::resume_with_policy(
+        let resumed = Engine::resume_report(
             &config.core_wal,
             config.maximum_record_bytes,
             config.wal_tail_policy,
         )?;
-        repaired_tails.extend(repaired);
-        engine
+        repaired_tails.extend(resumed.repaired);
+        resumed_from = Some(resumed.origin);
+        resumed.engine
     } else {
         Engine::create(
             &config.core_wal,
@@ -421,6 +707,7 @@ pub(crate) fn run_with(
         )?
     };
     engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
+    engine.set_checkpoint_policy(config.core_wal_checkpoint.policy())?;
     engine.set_journal_maximum_bytes(config.maximum_core_wal_bytes)?;
     let (soft, reserved) = config.core_wal_reserves();
     engine.set_journal_reserves(soft, reserved)?;
@@ -515,6 +802,41 @@ pub(crate) fn run_with(
             .map_or(u64::MAX, |r| r.latency_window_ms),
     );
     watch.observe(&runlog, engine.state(), base_ns);
+    alert_watch.observe(&alerts, engine.state());
+    if let Some(origin) = &resumed_from {
+        for reason in &origin.rejected {
+            runlog.emit(Log::new(Category::Wal, Reason::CheckpointRejected).detail(reason));
+            eprintln!("core checkpoint rejected: {reason}");
+        }
+        let mut event = Log::new(Category::Wal, Reason::ResumeCheckpoint)
+            .wal_seq(engine.state().sequence)
+            .value("replayed", origin.replayed)
+            .value("rejected", origin.rejected.len() as u64);
+        if let Some(checkpoint) = origin.checkpoint {
+            event = event.value("checkpoint", checkpoint);
+        }
+        runlog.emit(event);
+    }
+    // Deletions beyond the archive bounds, each one logged.
+    let retire = |runlog: &crate::runlog::RunLog, wal: &Path| match mm_core::journal::prune_archive(
+        wal,
+        config.archive_retention,
+    ) {
+        Ok(pruned) => {
+            for segment in pruned {
+                runlog.emit(
+                    Log::new(Category::Wal, Reason::ArchivePruned)
+                        .detail(&wal.file_name().unwrap_or_default().to_string_lossy())
+                        .value("segment", segment.index)
+                        .value("bytes", segment.bytes),
+                );
+            }
+        }
+        // History only: the chain and the budget do not depend on it.
+        Err(reason) => {
+            runlog.emit(Log::new(Category::Wal, Reason::ArchivePruneFailed).detail(&reason))
+        }
+    };
     let control = config
         .control_socket
         .as_ref()
@@ -539,7 +861,7 @@ pub(crate) fn run_with(
         driver.set_runlog(runlog.clone());
     }
     let gate = Arc::new(AtomicBool::new(config.execution.is_none()));
-    let (budget_tx, budget_rx) = mpsc::sync_channel(config.queue_capacity);
+    let (budget_tx, budget_rx) = mpsc::sync_channel(config.maximum_batch_records);
     let broker = if config.execution.is_some() {
         Some(crate::broker::Broker::new(
             budget_tx,
@@ -594,7 +916,14 @@ pub(crate) fn run_with(
                 .get(options.venue.name())
                 .ok_or("venue adapter not registered".into())
                 .and_then(|adapter| {
-                    adapter.run_stream(options, &mut |r| {
+                    adapter.run_stream(options, &mut |mut r| {
+                        // The service reads public and private frames from
+                        // `raw` and journals them without the parsed copy:
+                        // drop it here, off the service thread, so a queued
+                        // record holds only its raw frame.
+                        if matches!(r.kind.as_str(), "public" | "private") && r.raw.is_some() {
+                            r.payload = serde_json::Value::Null;
+                        }
                         let connection = r.connection;
                         let disconnect = r.kind.ends_with("disconnect");
                         match tx.try_send(Ok(r)) {
@@ -634,6 +963,23 @@ pub(crate) fn run_with(
     // Latest public connection whose backlog is being dropped.
     let mut shed_public: Option<u32> = None;
     let mut dropped = 0u64;
+    // Records dropped from overloaded backlogs, and the overload event whose
+    // backlog is still being dropped: (connection, total before it). Logged
+    // once its backlog is gone, so it carries what that overload dropped.
+    let mut overload_dropped = 0u64;
+    let mut overload_pending: Option<(u32, u64)> = None;
+    let note_overload =
+        |runlog: &crate::runlog::RunLog, pending: &mut Option<(u32, u64)>, total: u64| {
+            if let Some((connection, before)) = pending.take() {
+                runlog.emit(
+                    Log::new(Category::Connection, Reason::ReconnectIngressOverload)
+                        .stream(false)
+                        .epoch(connection.into())
+                        .value("dropped", total.saturating_sub(before))
+                        .value("dropped_total", total),
+                );
+            }
+        };
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
     let mut overloads = OverloadWindow::new(
@@ -648,6 +994,51 @@ pub(crate) fn run_with(
         })
         .checked_mul(1_000_000)
         .ok_or("backlog bound overflow")?;
+    // A fatal stop first sends what the kernel's emergency plan allows,
+    // within one request timeout, then stops; the deadman covers the rest.
+    let exit_timeout = Duration::from_millis(config.timeout_ms);
+    let stop_exit = |engine: &mut Engine,
+                     session: &mut Session,
+                     driver: &mut Option<crate::driver::Driver>,
+                     injected: &mut Option<Box<dyn StopExit>>| {
+        let exit: &mut dyn StopExit = match (driver.as_mut(), injected.as_deref_mut()) {
+            (Some(driver), _) => driver,
+            (None, Some(exit)) => exit,
+            (None, None) => return,
+        };
+        let deadline = Instant::now() + exit_timeout;
+        let clock = || {
+            base_ns
+                .checked_add(
+                    u64::try_from(origin.elapsed().as_nanos())
+                        .map_err(|_| "stop exit clock overflow")?,
+                )
+                .ok_or_else(|| "stop exit clock overflow".to_string())
+        };
+        let outcome = exit_before_stop(exit, engine, session, deadline, clock);
+        let event = match &outcome {
+            StopExitOutcome::Settled { steps } => {
+                Log::new(Category::Emergency, Reason::StopExitSettled).value("steps", *steps)
+            }
+            StopExitOutcome::TimedOut { steps } => {
+                Log::new(Category::Emergency, Reason::StopExitTimedOut).value("steps", *steps)
+            }
+            StopExitOutcome::Failed { steps, reason } => {
+                Log::new(Category::Emergency, Reason::StopExitFailed)
+                    .value("steps", *steps)
+                    .detail(reason)
+            }
+        };
+        runlog.emit(event.wal_seq(engine.state().sequence));
+        if !matches!(outcome, StopExitOutcome::Settled { .. }) {
+            alerts.emit(
+                crate::alerts::Kind::StopExit,
+                &format!("{outcome:?}; venue deadman remains"),
+                Some(engine.state().sequence),
+            );
+            eprintln!("emergency exit before stop incomplete: {outcome:?}; venue deadman remains");
+        }
+    };
     let result = (|| -> Result<()> {
         loop {
             // Sticky: no cancel/flatten is attempted because every request
@@ -657,10 +1048,14 @@ pub(crate) fn run_with(
                 engine.apply(Event::Trip {
                     reason: "compliance_halt".into(),
                 })?;
-                journal.append(&Evidence::Fault {
-                    private: config.private,
-                    reason: notice,
-                })?;
+                append_fault(
+                    &journal,
+                    &alerts,
+                    Evidence::Fault {
+                        private: config.private,
+                        reason: notice,
+                    },
+                )?;
                 failures += 1;
                 return Err(
                     "compliance halt; service stopped and restart is refused until the halt file is cleared"
@@ -706,7 +1101,7 @@ pub(crate) fn run_with(
                     break;
                 }
             }
-            for _ in 0..config.queue_capacity {
+            for _ in 0..config.maximum_batch_records {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
                     break;
                 }
@@ -747,11 +1142,18 @@ pub(crate) fn run_with(
                 driver.invalidate_pending();
             }
             // Drain a bounded batch of ingress records per turn. The batch is
-            // bounded by queue_capacity so a continuously full queue cannot starve
+            // bounded by maximum_batch_records so a continuously full queue cannot starve
             // the safety/lease driver tick: the driver runs every loop iteration,
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
-            while drained < config.queue_capacity {
+            // A due checkpoint ends the batch early, so checkpoints follow
+            // the record count however the ingress is batched.
+            let mut checkpoint_cut = false;
+            while drained < config.maximum_batch_records {
+                if engine.checkpoint_due() {
+                    checkpoint_cut = true;
+                    break;
+                }
                 // Overloads first: they decide what the next record is worth.
                 if overload_private.latest().is_some() {
                     commit(&journal, &mut engine)?;
@@ -759,11 +1161,17 @@ pub(crate) fn run_with(
                         Log::new(Category::Connection, Reason::PrivateIngressOverload).stream(true),
                     );
                     session.disconnect(&mut engine, true)?;
-                    journal.append(&Evidence::Fault {
-                        private: true,
-                        reason: "private ingress overload: evidence lost".into(),
-                    })?;
+                    append_fault(
+                        &journal,
+                        &alerts,
+                        Evidence::Fault {
+                            private: true,
+                            reason: "private ingress overload: evidence lost".into(),
+                        },
+                    )?;
                     failures += 1;
+                    commit(&journal, &mut engine)?;
+                    stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
                     return Err(
                         "private evidence queue overloaded; private evidence cannot be shed, \
                          service stopped and recovery-locked"
@@ -774,29 +1182,31 @@ pub(crate) fn run_with(
                     && shed_public.is_none_or(|shed| connection > shed)
                 {
                     shed_public = Some(connection);
+                    note_overload(&runlog, &mut overload_pending, overload_dropped);
+                    overload_pending = Some((connection, overload_dropped));
                     session.disconnect_public(&mut engine, PUBLIC_OVERLOAD_HALT)?;
                     if let Some(driver) = &mut driver {
                         driver.reset_recovery(&mut engine)?;
                     }
                     restart_public.request(connection);
-                    journal.append(&Evidence::Fault {
-                        private: false,
-                        reason: format!(
-                            "public ingress overload: backlog of connection {connection} dropped"
-                        ),
-                    })?;
-                    runlog.emit(
-                        Log::new(Category::Connection, Reason::ReconnectIngressOverload)
-                            .stream(false)
-                            .epoch(connection.into())
-                            .value("dropped", dropped),
-                    );
+                    append_fault(
+                        &journal,
+                        &alerts,
+                        Evidence::Fault {
+                            private: false,
+                            reason: format!(
+                                "public ingress overload: backlog of connection {connection} dropped"
+                            ),
+                        },
+                    )?;
                     failures += 1;
                     if overloads.exceeded(Instant::now()) {
                         engine.apply(Event::Trip {
                             reason: PUBLIC_OVERLOAD_HALT.into(),
                         })?;
                         commit(&journal, &mut engine)?;
+                        note_overload(&runlog, &mut overload_pending, overload_dropped);
+                        stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
                         return Err(format!(
                             "public ingress overloaded more than {} times within {} ms; \
                              service stopped",
@@ -806,8 +1216,11 @@ pub(crate) fn run_with(
                 }
                 let received = match buffered.take().map_or_else(|| rx.try_recv(), Ok) {
                     Ok(record) => record,
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
+                        // Nothing of the shed backlog is left queued.
+                        note_overload(&runlog, &mut overload_pending, overload_dropped);
+                        break;
+                    }
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
                 // The shed connection's queued records are dropped unjournaled:
@@ -817,7 +1230,14 @@ pub(crate) fn run_with(
                     && shed_public.is_some_and(|shed| record.connection <= shed)
                 {
                     dropped = dropped.saturating_add(1);
+                    overload_dropped = overload_dropped.saturating_add(1);
                     continue;
+                }
+                // A successor's record: the shed backlog is behind it.
+                if let Ok(record) = &received
+                    && !record.kind.starts_with("private")
+                {
+                    note_overload(&runlog, &mut overload_pending, overload_dropped);
                 }
                 // A core WAL at its safety reserve can no longer record public
                 // observations: stop them for this run, before one is refused.
@@ -831,12 +1251,16 @@ pub(crate) fn run_with(
                         public_stopped = true;
                         commit(&journal, &mut engine)?;
                         session.disconnect_public(&mut engine, PUBLIC_WAL_RESERVE)?;
-                        journal.append(&Evidence::Fault {
-                            private: false,
-                            reason: format!(
-                                "{PUBLIC_WAL_RESERVE}: public observation stopped for this run"
-                            ),
-                        })?;
+                        append_fault(
+                            &journal,
+                            &alerts,
+                            Evidence::Fault {
+                                private: false,
+                                reason: format!(
+                                    "{PUBLIC_WAL_RESERVE}: public observation stopped for this run"
+                                ),
+                            },
+                        )?;
                         runlog.emit(
                             Log::new(Category::Connection, Reason::PublicStoppedWalReserve)
                                 .stream(false)
@@ -909,10 +1333,14 @@ pub(crate) fn run_with(
                                 driver.reset_recovery(&mut engine)?;
                             }
                             restart_private.request(record.connection);
-                            journal.append(&Evidence::Fault {
-                                private: true,
-                                reason: "input delivery deadline exceeded".into(),
-                            })?;
+                            append_fault(
+                                &journal,
+                                &alerts,
+                                Evidence::Fault {
+                                    private: true,
+                                    reason: "input delivery deadline exceeded".into(),
+                                },
+                            )?;
                             runlog.emit(
                                 Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
                                     .stream(true)
@@ -1009,10 +1437,14 @@ pub(crate) fn run_with(
                                 );
                             }
                             failures += 1;
-                            journal.append(&Evidence::Fault {
-                                private: record.kind.starts_with("private"),
-                                reason,
-                            })?;
+                            append_fault(
+                                &journal,
+                                &alerts,
+                                Evidence::Fault {
+                                    private: record.kind.starts_with("private"),
+                                    reason,
+                                },
+                            )?;
                         }
                     }
                     Err((private, reason)) => {
@@ -1023,7 +1455,7 @@ pub(crate) fn run_with(
                                 .detail(&reason),
                         );
                         session.disconnect(&mut engine, private)?;
-                        journal.append(&Evidence::Fault { private, reason })?;
+                        append_fault(&journal, &alerts, Evidence::Fault { private, reason })?;
                         failures += 1;
                         return Err(
                             "stream worker exhausted; service remains recovery-locked".into()
@@ -1038,12 +1470,46 @@ pub(crate) fn run_with(
             commit(&journal, &mut engine)?;
             latency.record_since(Stage::WalCommit, committing);
             if let Some(keep) = config.evidence_wal_retained_segments {
-                journal.with(|j| {
+                let archived = journal.with(|j| {
                     if j.sealed_segments() > keep + 1 {
-                        j.archive_sealed(keep)?;
+                        return j.archive_sealed(keep);
                     }
-                    Ok(())
+                    Ok(Vec::new())
                 })?;
+                if !archived.is_empty() {
+                    retire(&runlog, &config.evidence_wal);
+                }
+            }
+            if engine.checkpoint_due() {
+                let started = Instant::now();
+                match engine.checkpoint() {
+                    Ok(report) => {
+                        runlog.emit(
+                            Log::new(Category::Wal, Reason::CoreCheckpoint)
+                                .wal_seq(engine.state().sequence)
+                                .value("record", report.sequence)
+                                .value("bytes", report.bytes)
+                                .value("archived", report.archived.len() as u64)
+                                .value("removed", report.removed.len() as u64)
+                                .value(
+                                    "elapsed_us",
+                                    u64::try_from(started.elapsed().as_micros())
+                                        .unwrap_or(u64::MAX),
+                                ),
+                        );
+                        if !report.archived.is_empty() {
+                            retire(&runlog, &config.core_wal);
+                        }
+                    }
+                    // A missing checkpoint only leaves the WAL to grow toward
+                    // its budget; a failed commit has poisoned the journal
+                    // and the next durable record stops the service.
+                    Err(reason) => runlog.emit(
+                        Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                            .wal_seq(engine.state().sequence)
+                            .detail(&reason),
+                    ),
+                }
             }
             let now = base_ns
                 .checked_add(
@@ -1051,7 +1517,7 @@ pub(crate) fn run_with(
                         .map_err(|_| "reactor clock overflow")?,
                 )
                 .ok_or("reactor clock overflow")?;
-            let no_backlog = drained < config.queue_capacity;
+            let no_backlog = drained < config.maximum_batch_records && !checkpoint_cut;
             if no_backlog
                 && shutdown_deadline.is_none()
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
@@ -1080,10 +1546,14 @@ pub(crate) fn run_with(
                 engine.apply(Event::Trip {
                     reason: "driver_failure".into(),
                 })?;
-                journal.append(&Evidence::Fault {
-                    private: true,
-                    reason,
-                })?;
+                append_fault(
+                    &journal,
+                    &alerts,
+                    Evidence::Fault {
+                        private: true,
+                        reason,
+                    },
+                )?;
                 failures += 1;
                 return Err("scheduler driver lost authority or failed; service stopped".into());
             }
@@ -1091,6 +1561,7 @@ pub(crate) fn run_with(
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
+            alert_watch.observe(&alerts, engine.state());
             latency.flush_if_due(&runlog);
             if drained == 0 {
                 // A short bounded park avoids an unbounded idle spin while
@@ -1104,6 +1575,7 @@ pub(crate) fn run_with(
         }
         Ok(())
     })();
+    note_overload(&runlog, &mut overload_pending, overload_dropped);
     stop.store(true, Ordering::Relaxed);
     drop(budget_rx);
     drop(rx);
@@ -1122,6 +1594,7 @@ pub(crate) fn run_with(
             })?;
         }
         watch.observe(&runlog, engine.state(), engine.state().clock_ns);
+        alert_watch.observe(&alerts, engine.state());
         let committed = commit(&journal, &mut engine);
         result?;
         committed?;
@@ -1141,6 +1614,26 @@ pub(crate) fn run_with(
     })();
     latency.flush(&runlog);
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);
+    alert_watch.observe(&alerts, engine.state());
+    if let Err(reason) = &report {
+        alerts.emit(
+            crate::alerts::Kind::ServiceError,
+            reason,
+            Some(engine.state().sequence),
+        );
+    }
+    if let (Some(guard), Some(sink)) = (alerts_guard, &config.alerts) {
+        // Bounded: a stuck command cannot hold the process past its timeout.
+        if guard
+            .finish(Duration::from_millis(sink.command_timeout_ms + 1_000))
+            .is_none()
+        {
+            eprintln!(
+                "alert sink did not finish; {} alerts dropped",
+                alerts.dropped()
+            );
+        }
+    }
     crate::runlog::exit(
         &runlog,
         runlog_guard,
@@ -1164,6 +1657,18 @@ fn bind_evidence(
     let barrier = journal.clone();
     engine.set_journal_barrier(Box::new(move || barrier.with(|j| j.commit())));
     engine.set_group_commit(group)
+}
+/// An evidence fault, journaled, then sent to the alert sink.
+fn append_fault(
+    journal: &EvidenceLog,
+    alerts: &crate::alerts::Alerts,
+    fault: Evidence,
+) -> Result<u64> {
+    let appended = journal.append(&fault);
+    if let Evidence::Fault { reason, .. } = &fault {
+        alerts.fault(reason);
+    }
+    appended
 }
 /// Evidence first: the core barrier would do it too, but the evidence WAL may
 /// hold records the core has not turned into its own yet.
@@ -1279,8 +1784,10 @@ mod safe_exit_tests {
         let mut config: super::ConfigFile =
             serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
         config.validate().unwrap();
+        config.private = true;
         config.execution = Some(
             serde_json::from_value(serde_json::json!({
+                "emergency_only": true,
                 "bootstrap": {"exclusive_scopes": ["account"], "transport_drain_ms": 1},
                 "recovery": {
                     "inception_ms": 0, "retained_since_ms": 0, "maximum_pages": 1,
@@ -1297,6 +1804,58 @@ mod safe_exit_tests {
             contract.capabilities.reduce_only_limit = true;
         }
         config.validate().unwrap();
+    }
+
+    fn execution(health_ttl_ms: u64, emergency_only: bool) -> super::ConfigFile {
+        let mut config: super::ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        for contract in [&mut config.core.contract, &mut config.binding.contract] {
+            contract.capabilities.cancel = true;
+            contract.capabilities.reduce_only_limit = true;
+        }
+        config.private = true;
+        config.execution = Some(
+            serde_json::from_value(serde_json::json!({
+                "emergency_only": emergency_only,
+                "bootstrap": {"exclusive_scopes": ["account"], "transport_drain_ms": 1},
+                "recovery": {
+                    "inception_ms": 0, "retained_since_ms": 0, "maximum_pages": 1,
+                    "refresh_ms": 1, "health_ttl_ms": health_ttl_ms, "maximum_cycle_ms": 1
+                },
+                "authority": "authority", "owner": "test", "clock_epoch": "test",
+                "lease_ms": 1000, "maximum_admission_ms": 10, "server_uncertainty_ms": 1
+            }))
+            .unwrap(),
+        );
+        config
+    }
+
+    // Review 2 §2: with execution, the 20 s feed TTL of the example is only a
+    // liveness proof. Market freshness rests on the model release's
+    // maximum_market_age_ns and the delivery deadline recovery.health_ttl_ms,
+    // so both are required and bounded before the service may start.
+    #[test]
+    fn execution_requires_bounded_market_age_and_delivery_deadline() {
+        let config = execution(2_000, true);
+        config.validate().unwrap();
+        let refused = execution(super::MAXIMUM_EXECUTION_DELIVERY_MS + 1, true)
+            .validate()
+            .unwrap_err();
+        assert!(refused.contains("recovery.health_ttl_ms"), "{refused}");
+        // Quoting without a released model has no market age bound at all.
+        let refused = execution(2_000, false).validate().unwrap_err();
+        assert!(refused.contains("maximum_market_age_ns"), "{refused}");
+        let execution = config.execution.as_ref().unwrap();
+        let fresh = super::MAXIMUM_EXECUTION_MARKET_AGE_NS;
+        super::validate_execution_freshness(execution, Some(fresh)).unwrap();
+        let refused = super::validate_execution_freshness(execution, Some(fresh + 1)).unwrap_err();
+        assert!(refused.contains("maximum_market_age_ns"), "{refused}");
+        // The example release build allows 60 s: refused with execution.
+        let build: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/release-build-kraken.json"))
+                .unwrap();
+        let age = build["maximum_market_age_ns"].as_u64().unwrap();
+        assert!(super::validate_execution_freshness(execution, Some(age)).is_err());
     }
 }
 
@@ -1376,6 +1935,51 @@ mod stream_config_tests {
             config.validate().unwrap();
             assert!(config.core.safety_policy.health_ttl_ms > config.ping_interval_ms);
         }
+    }
+
+    /// The checked-in service examples spell out every ingress, WAL storage,
+    /// run log and alert setting, and the shadow example observes live
+    /// public data only: no private stream, execution, model or control.
+    #[test]
+    fn examples_spell_out_every_setting_and_the_shadow_is_public_only() {
+        for text in [
+            include_str!("../../../examples/kraken-service.json"),
+            include_str!("../../../examples/binance-service.json"),
+            include_str!("../../../examples/kraken-shadow.json"),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            for key in [
+                "queue_capacity",
+                "maximum_batch_records",
+                "ping_interval_ms",
+                "silence_timeout_ms",
+                "wal_group_commit",
+                "public_overload",
+                "core_wal_segment_bytes",
+                "core_wal_checkpoint",
+                "evidence_wal_segment_bytes",
+                "evidence_wal_retained_segments",
+                "archive_retention",
+                "runlog",
+                "alerts",
+            ] {
+                assert!(v.get(key).is_some(), "{key} missing");
+            }
+            let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.queue_capacity, super::DEFAULT_QUEUE_CAPACITY);
+        }
+        let shadow: super::ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/kraken-shadow.json")).unwrap();
+        assert_eq!(shadow.binding.environment, crate::Environment::Live);
+        assert!(!shadow.private);
+        assert!(shadow.execution.is_none() && shadow.model_release.is_none());
+        assert!(shadow.control_socket.is_none());
+        assert!(shadow.runlog.is_some());
+        let alerts = shadow.alerts.as_ref().unwrap();
+        assert!(alerts.command.is_none());
+        let caps = &shadow.binding.contract.capabilities;
+        assert!(!(caps.post_only || caps.cancel || caps.reduce_only_limit));
     }
 
     #[test]
@@ -1667,6 +2271,238 @@ mod public_restart_tests {
         assert!(resumed.core_sequence > report.core_sequence);
     }
 
+    fn checkpointed(
+        dir: &std::path::Path,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> super::ConfigFile {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.join("stop").to_str().unwrap().into();
+        v["core_wal_segment_bytes"] = (4u64 << 10).into();
+        v["core_wal_checkpoint"] = serde_json::json!({"enabled": true, "every_records": 50, "every_bytes": 1u64 << 20, "retained": 2});
+        v["archive_retention"] = serde_json::json!({});
+        // Small segments mean many fsyncs; a slow test host is not an overload.
+        v["public_overload"]["maximum_backlog_ms"] = 600_000.into();
+        v["runlog"] = serde_json::json!({ "directory": dir.join("runlog") });
+        edit(&mut v);
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        config.validate().unwrap();
+        config
+    }
+    fn run_on(config: &super::ConfigFile, resume: bool, script: Script) -> super::Report {
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Scripted(script)));
+        let config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        super::run_with(config, resume, None, None, Arc::new(registry)).unwrap()
+    }
+    fn names(dir: &std::path::Path, prefix: &str) -> Vec<String> {
+        let mut found: Vec<_> = std::fs::read_dir(dir)
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with(prefix))
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort();
+        found
+    }
+    fn runlog(dir: &std::path::Path) -> Vec<serde_json::Value> {
+        names(&dir.join("runlog"), "runlog-")
+            .iter()
+            .flat_map(|n| {
+                std::fs::read_to_string(dir.join("runlog").join(n))
+                    .unwrap()
+                    .lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect::<Vec<serde_json::Value>>()
+            })
+            .collect()
+    }
+    type Emit<'a> = dyn FnMut(u32, &str, Option<String>, u64) + 'a;
+    fn flood(options: &Options, emit: &mut Emit<'_>) -> crate::Result<()> {
+        emit(0, "public", Some(SNAPSHOT.into()), now(options));
+        for i in 1..=450 {
+            emit(0, "public", Some(delta(i)), now(options));
+        }
+        Ok(())
+    }
+
+    /// Production path: the daemon checkpoints and archives the core WAL,
+    /// and the state a resume builds from the newest checkpoint and the
+    /// retained tail equals a full replay of every record.
+    #[test]
+    fn daemon_checkpoints_archive_the_core_wal_and_equal_a_full_replay() {
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |_| {});
+        let report = run_on(&config, false, flood);
+        assert_eq!((report.records, report.failures), (451, 0));
+        let archived = names(&t.path().join("archive"), "core.wal.seg");
+        assert!(archived.len() >= 2, "{archived:?}");
+        let checkpoints = names(t.path(), "core.wal.ckpt");
+        assert_eq!(checkpoints.len(), 2, "{checkpoints:?}");
+        let logged: Vec<_> = runlog(t.path())
+            .into_iter()
+            .filter(|r| r["reason"] == "core_checkpoint")
+            .collect();
+        assert!(logged.len() >= 3, "{}", logged.len());
+        assert_eq!(logged[0]["category"], "wal");
+        // The full chain, put back together without checkpoints.
+        let full = tempfile::tempdir().unwrap();
+        for name in names(t.path(), "core.wal") {
+            if !name.contains(".ckpt") {
+                std::fs::copy(t.path().join(&name), full.path().join(&name)).unwrap();
+            }
+        }
+        for name in &archived {
+            std::fs::copy(t.path().join("archive").join(name), full.path().join(name)).unwrap();
+        }
+        let replay = mm_core::engine::Engine::resume_report(
+            &full.path().join("core.wal"),
+            config.maximum_record_bytes,
+            mm_core::journal::TailPolicy::Strict,
+        )
+        .unwrap();
+        assert_eq!(replay.origin.checkpoint, None);
+        let copy = tempfile::tempdir().unwrap();
+        for name in names(t.path(), "core.wal") {
+            std::fs::copy(t.path().join(&name), copy.path().join(&name)).unwrap();
+        }
+        let resumed = mm_core::engine::Engine::resume_report(
+            &copy.path().join("core.wal"),
+            config.maximum_record_bytes,
+            mm_core::journal::TailPolicy::Strict,
+        )
+        .unwrap();
+        assert!(resumed.origin.checkpoint.is_some());
+        assert!(resumed.origin.replayed < 100, "{:?}", resumed.origin);
+        assert_eq!(
+            mm_core::checkpoint::digest(resumed.engine.state()).unwrap(),
+            mm_core::checkpoint::digest(replay.engine.state()).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(resumed.engine.state()).unwrap(),
+            serde_json::to_value(replay.engine.state()).unwrap()
+        );
+    }
+
+    /// Archive retention deletes the oldest archived segments, logs each,
+    /// and the service resumes from its checkpoint afterwards.
+    #[test]
+    fn archive_retention_prunes_with_a_log_and_the_service_resumes() {
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["evidence_wal_segment_bytes"] = (16u64 << 10).into();
+            v["evidence_wal_retained_segments"] = 1.into();
+            v["archive_retention"] = serde_json::json!({"maximum_segments": 2});
+        });
+        let report = run_on(&config, false, flood);
+        let faults: Vec<_> = payloads(&t.path().join("raw.wal"))
+            .into_iter()
+            .filter(|p| p.get("Fault").is_some())
+            .collect();
+        assert_eq!((report.records, report.failures), (451, 0), "{faults:?}");
+        assert_eq!(names(&t.path().join("archive"), "core.wal.seg").len(), 2);
+        assert_eq!(names(&t.path().join("archive"), "raw.wal.seg").len(), 2);
+        let log = runlog(t.path());
+        let pruned: Vec<_> = log
+            .iter()
+            .filter(|r| r["reason"] == "archive_pruned")
+            .collect();
+        assert!(
+            pruned.iter().any(|r| r["detail"] == "core.wal"),
+            "{pruned:?}"
+        );
+        assert!(
+            pruned.iter().any(|r| r["detail"] == "raw.wal"),
+            "{pruned:?}"
+        );
+        assert!(
+            pruned
+                .iter()
+                .all(|r| r["values"]["bytes"].as_u64().unwrap() > 0)
+        );
+        let resumed = run_on(&config, true, |options, emit| {
+            emit(1, "public", Some(SNAPSHOT.into()), now(options));
+            Ok(())
+        });
+        assert_eq!((resumed.records, resumed.failures), (1, 0));
+        assert!(resumed.core_sequence > report.core_sequence);
+        let origin = runlog(t.path())
+            .into_iter()
+            .find(|r| r["reason"] == "resume_checkpoint")
+            .expect("resume origin logged");
+        assert!(
+            origin["values"]["checkpoint"].as_u64().is_some(),
+            "{origin}"
+        );
+        assert_eq!(origin["values"]["rejected"], 0);
+    }
+
+    #[test]
+    fn checkpoints_must_keep_the_core_wal_below_its_soft_watermark() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v = serde_json::to_value(checkpointed(t.path(), |_| {})).unwrap();
+        v["maximum_core_wal_bytes"] = (1u64 << 30).into();
+        v["core_wal_segment_bytes"] = (64u64 << 20).into();
+        v["core_wal_checkpoint"]["every_bytes"] = (512u64 << 20).into();
+        let config: super::ConfigFile = serde_json::from_value(v.clone()).unwrap();
+        let refused = config.validate().unwrap_err();
+        assert!(refused.contains("soft watermark"), "{refused}");
+        v["core_wal_checkpoint"]["every_bytes"] = (64u64 << 20).into();
+        let config: super::ConfigFile = serde_json::from_value(v.clone()).unwrap();
+        config.validate().unwrap();
+        v["core_wal_checkpoint"]["retained"] = 0.into();
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        assert!(config.validate().is_err());
+    }
+
+    /// Appending alert lines to a WAL file corrupts it under the running
+    /// writer, so no spelling of a WAL, its segments, checkpoints or archive
+    /// may be the alert file.
+    #[test]
+    fn the_alert_file_cannot_alias_a_wal_or_its_companions() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let base = serde_json::to_value(checkpointed(dir, |_| {})).unwrap();
+        let with = |file: std::path::PathBuf| {
+            let mut v = base.clone();
+            v["alerts"] = serde_json::json!({ "file": file });
+            serde_json::from_value::<super::ConfigFile>(v)
+                .unwrap()
+                .validate()
+        };
+        for alias in [
+            dir.join(".").join("core.wal"),
+            dir.join("runlog").join("..").join("raw.wal"),
+            dir.join("core.wal.seg000001"),
+            dir.join("core.wal.ckpt00000000000000000007"),
+            dir.join("archive").join("raw.wal.seg000003"),
+            dir.join("x").join("..").join("stop"),
+        ] {
+            let refused = with(alias.clone()).err();
+            assert!(
+                refused.as_deref().is_some_and(|r| r.contains("alert file")),
+                "{alias:?}: {refused:?}"
+            );
+        }
+        with(dir.join("alerts.jsonl")).unwrap();
+        with(dir.join("core.alerts.jsonl")).unwrap();
+        // An existing WAL reached through a symlink or a hard link.
+        std::fs::write(dir.join("core.wal"), b"BMMWAL02").unwrap();
+        std::os::unix::fs::symlink(dir.join("core.wal"), dir.join("linked.jsonl")).unwrap();
+        std::fs::hard_link(dir.join("core.wal"), dir.join("hard.jsonl")).unwrap();
+        for alias in ["linked.jsonl", "hard.jsonl"] {
+            let refused = with(dir.join(alias)).err();
+            assert!(
+                refused.as_deref().is_some_and(|r| r.contains("alert file")),
+                "{alias}: {refused:?}"
+            );
+        }
+        with(dir.join("alerts.jsonl")).unwrap();
+    }
+
     #[test]
     fn ingress_lag_alone_does_not_restart_the_public_connection() {
         let report = serve_with(
@@ -1719,6 +2555,8 @@ mod public_restart_tests {
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
         v["maximum_record_bytes"] = (16u64 << 10).into();
         v["maximum_core_wal_bytes"] = (400u64 << 10).into();
+        // The budget must fill: no checkpoint retires core segments here.
+        v["core_wal_checkpoint"]["enabled"] = false.into();
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         let mut registry = crate::registry::AdapterRegistry::new();
         registry.register(
@@ -1952,6 +2790,31 @@ mod overload_tests {
         Run { dir, report }
     }
 
+    /// `serve` whose fatal stops call `exit` in place of the driver.
+    fn serve_exit(
+        script: Script,
+        edit: impl FnOnce(&mut serde_json::Value),
+        exit: Box<dyn super::StopExit>,
+        dir: tempfile::TempDir,
+    ) -> Run {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = dir.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.path().join("stop").to_str().unwrap().into();
+        v["queue_capacity"] = 8.into();
+        v["wal_group_commit"] =
+            serde_json::json!({"enabled": false, "maximum_records": 1, "maximum_age_ms": 1});
+        v["runlog"] = serde_json::json!({ "directory": dir.path().join("runlog") });
+        edit(&mut v);
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Flooding(script)));
+        let report =
+            super::run_with_exit(config, false, None, None, Arc::new(registry), Some(exit));
+        Run { dir, report }
+    }
+
     #[test]
     fn public_overload_drops_the_backlog_and_subscribes_afresh() {
         let run = serve(
@@ -1996,6 +2859,64 @@ mod overload_tests {
                 .count(),
             4
         );
+    }
+
+    /// Soak 2: `reconnect_ingress_overload.dropped` was the count dropped
+    /// before the event (0 at the first overload, 4096 at the second). Each
+    /// event now carries the backlog it dropped and the running total.
+    #[test]
+    fn each_overload_event_reports_its_own_dropped_backlog_and_the_total() {
+        let run = serve(
+            |options, emit| {
+                flood(options, emit, 0)?;
+                shed(options, 0)?;
+                flood(options, emit, 1)?;
+                shed(options, 1)?;
+                emit(2, "public", Some(SNAPSHOT.into()), now(options))?;
+                Ok(())
+            },
+            |v| {
+                let dir = std::path::Path::new(v["core_wal"].as_str().unwrap())
+                    .parent()
+                    .unwrap()
+                    .join("runlog");
+                v["runlog"] = serde_json::json!({ "directory": dir });
+            },
+        );
+        let report = run.report.as_ref().unwrap();
+        let dir = run.dir.path().join("runlog");
+        let mut events = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("runlog-")
+            {
+                for line in std::fs::read_to_string(path).unwrap().lines() {
+                    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                    if v["reason"] == "reconnect_ingress_overload" {
+                        events.push(v);
+                    }
+                }
+            }
+        }
+        events.sort_by_key(|e| e["seq"].as_u64());
+        assert_eq!(events.len(), 2, "{events:?}");
+        let value = |e: &serde_json::Value, k: &str| e["values"][k].as_u64().unwrap();
+        assert!(value(&events[0], "dropped") > 0, "{events:?}");
+        assert!(value(&events[1], "dropped") > 0, "{events:?}");
+        assert_eq!(
+            value(&events[0], "dropped_total"),
+            value(&events[0], "dropped")
+        );
+        assert_eq!(
+            value(&events[1], "dropped_total"),
+            value(&events[0], "dropped") + value(&events[1], "dropped")
+        );
+        assert_eq!(value(&events[1], "dropped_total"), report.shed_records);
     }
 
     #[test]
@@ -2064,6 +2985,292 @@ mod overload_tests {
         let report = run.report.as_ref().unwrap();
         assert!(report.failures >= 1);
         assert!(run.core_has("BookInvalid", "public_ingress_overload"));
+    }
+
+    /// Live soak 2, PF_XBTUSD: Kraken delivers bursts of 3 600+ book messages
+    /// within a few hundred milliseconds, and the 4096-record queue of the
+    /// example overflowed twice in 20 minutes. The example configuration must
+    /// absorb an 8000-record burst, emitted as fast as the worker can queue
+    /// it, without an overload.
+    #[test]
+    fn an_8000_record_burst_fits_the_example_ingress_queue() {
+        let run = serve(
+            |options, emit| {
+                let deltas: Vec<String> = (1..=8000).map(delta).collect();
+                emit(0, "public", Some(SNAPSHOT.into()), now(options))?;
+                for delta in deltas {
+                    emit(0, "public", Some(delta), now(options))
+                        .map_err(|e| format!("burst refused: {e}"))?;
+                }
+                Ok(())
+            },
+            |v| {
+                let example: serde_json::Value =
+                    serde_json::from_str(include_str!("../../../examples/kraken-service.json"))
+                        .unwrap();
+                // The example's queue and group commit, not the flood setup.
+                v["queue_capacity"] = example["queue_capacity"].clone();
+                v["wal_group_commit"] = example["wal_group_commit"].clone();
+                // Queue capacity is under test, not the backlog age bound of
+                // a slow debug build.
+                v["public_overload"]["maximum_backlog_ms"] = 600_000.into();
+            },
+        );
+        let report = run.report.as_ref().unwrap();
+        assert_eq!(
+            (report.records, report.failures, report.shed_records),
+            (8001, 0, 0),
+            "{:?}",
+            run.faults()
+        );
+        assert!(!run.core_has("BookInvalid", "public_ingress_overload"));
+    }
+
+    /// The memory cost stated at `DEFAULT_QUEUE_CAPACITY`: each slot holds a
+    /// queued `Result<Record, _>` and its stamp; the parsed payload of a
+    /// public frame is dropped before it is queued.
+    #[test]
+    fn the_default_ingress_queue_costs_tens_of_mebibytes() {
+        let slot = std::mem::size_of::<crate::Result<Record>>() + 8;
+        assert!(slot <= super::INGRESS_SLOT_BYTES, "{slot}");
+        let preallocated = super::DEFAULT_QUEUE_CAPACITY * super::INGRESS_SLOT_BYTES;
+        assert!(preallocated <= 10 << 20, "{preallocated}");
+        // A full queue of typical book deltas (~150-byte raw frames, plus
+        // the symbol and kind strings).
+        let full = preallocated + super::DEFAULT_QUEUE_CAPACITY * (delta(1).len() + 64);
+        assert!(full <= 32 << 20, "{full}");
+    }
+
+    /// Scripted stand-in for the driver's emergency exit: records what the
+    /// service had made durable when it asked for the exit, and settles
+    /// after `steps` steps (never, with None), or fails.
+    struct ScriptedExit {
+        core_wal: std::path::PathBuf,
+        steps: Option<u32>,
+        fail: bool,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        taken: u32,
+    }
+    impl super::StopExit for ScriptedExit {
+        fn step(
+            &mut self,
+            engine: &mut mm_core::engine::Engine,
+            _: &mut crate::session::Session,
+        ) -> crate::Result<()> {
+            if self.taken == 0 {
+                // The halt that selects the cancel plan is on disk first.
+                let durable: Vec<String> = mm_core::journal::Journal::read(&self.core_wal, 1 << 23)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|r| r.payload.get("Trip").map(|t| t["reason"].to_string()))
+                    .collect();
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(format!("durable {}", durable.join(",")));
+                seen.push(format!(
+                    "halted {}",
+                    engine
+                        .state()
+                        .halted
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+            self.taken += 1;
+            if self.fail {
+                return Err("cancel transport failed".into());
+            }
+            Ok(())
+        }
+        fn settled(&self, _: &mm_core::engine::Engine, _: u64) -> crate::Result<bool> {
+            Ok(self.steps.is_some_and(|n| self.taken >= n))
+        }
+    }
+
+    fn scripted_exit(
+        dir: &tempfile::TempDir,
+        steps: Option<u32>,
+        fail: bool,
+    ) -> (Box<ScriptedExit>, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Box::new(ScriptedExit {
+                core_wal: dir.path().join("core.wal"),
+                steps,
+                fail,
+                seen: seen.clone(),
+                taken: 0,
+            }),
+            seen,
+        )
+    }
+
+    fn stop_exit_log(run: &Run) -> Vec<serde_json::Value> {
+        let dir = run.dir.path().join("runlog");
+        let mut events = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("runlog-")
+            {
+                for line in std::fs::read_to_string(path).unwrap().lines() {
+                    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                    if v["category"] == "emergency"
+                        && v["reason"].as_str().unwrap().starts_with("stop_exit")
+                    {
+                        events.push(v);
+                    }
+                }
+            }
+        }
+        events
+    }
+
+    fn repeated_overload(options: &Options, emit: &mut Emit<'_>) -> crate::Result<()> {
+        flood(options, emit, 0)?;
+        shed(options, 0)?;
+        flood(options, emit, 1)?;
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    }
+    fn one_overload_allowed(v: &mut serde_json::Value) {
+        v["public_overload"] = serde_json::json!({"maximum": 1, "window_ms": 300_000});
+    }
+
+    /// Review 2 §2: a repeated public overload stopped the service with its
+    /// resting orders left to the venue deadman. The halt is now durable,
+    /// then the kernel's emergency cancels get one bounded attempt, then the
+    /// service stops with the overload error.
+    #[test]
+    fn repeated_public_overload_cancels_before_the_service_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, seen) = scripted_exit(&dir, Some(3), false);
+        let run = serve_exit(repeated_overload, one_overload_allowed, exit, dir);
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("overload"), "{error}");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].contains("public_ingress_overload"), "{seen:?}");
+        assert!(seen[1].contains("public_ingress_overload"), "{seen:?}");
+        let log = stop_exit_log(&run);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0]["reason"], "stop_exit_settled");
+        assert_eq!(log[0]["values"]["steps"], 3);
+    }
+
+    #[test]
+    fn private_overload_cancels_before_the_service_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, seen) = scripted_exit(&dir, Some(1), false);
+        let run = serve_exit(
+            |options, emit| {
+                if !options.private {
+                    std::thread::sleep(Duration::from_secs(2));
+                    return Ok(());
+                }
+                for _ in 0..1_000_000 {
+                    if emit(0, "private_heartbeat", None, now(options)).is_err() {
+                        let _ = emit(0, "private_disconnect", None, now(options));
+                        return Err("private evidence refused".into());
+                    }
+                }
+                Err("the service kept up with the flood".into())
+            },
+            |v| v["private"] = true.into(),
+            exit,
+            dir,
+        );
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("private"), "{error}");
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen[0].contains("private_connection_lost"), "{seen:?}");
+        assert_eq!(stop_exit_log(&run)[0]["reason"], "stop_exit_settled");
+    }
+
+    /// An exit that cannot finish is bounded by the request timeout; the
+    /// service still stops with its own error and the deadman stays the
+    /// fallback.
+    #[test]
+    fn an_exit_that_does_not_settle_is_bounded_by_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, _) = scripted_exit(&dir, None, false);
+        let started = Instant::now();
+        let run = serve_exit(
+            repeated_overload,
+            |v| {
+                one_overload_allowed(v);
+                v["timeout_ms"] = 300.into();
+            },
+            exit,
+            dir,
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("overload"), "{error}");
+        let log = stop_exit_log(&run);
+        assert_eq!(log[0]["reason"], "stop_exit_timed_out", "{log:?}");
+    }
+
+    #[test]
+    fn a_failed_exit_still_stops_with_the_original_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, _) = scripted_exit(&dir, None, true);
+        let run = serve_exit(repeated_overload, one_overload_allowed, exit, dir);
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("overload"), "{error}");
+        let log = stop_exit_log(&run);
+        assert_eq!(log[0]["reason"], "stop_exit_failed", "{log:?}");
+        assert!(
+            log[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cancel transport failed")
+        );
+    }
+
+    /// The configured alert file gets one line per overload fault, the
+    /// overload halt and the service error, from the production loop.
+    #[test]
+    fn overloads_halts_and_the_stop_reach_the_alert_file() {
+        let run = serve(repeated_overload, |v| {
+            one_overload_allowed(v);
+            let file = std::path::Path::new(v["core_wal"].as_str().unwrap())
+                .parent()
+                .unwrap()
+                .join("alerts.jsonl");
+            v["alerts"] = serde_json::json!({ "file": file });
+        });
+        assert!(run.report.is_err());
+        let alerts: Vec<crate::alerts::Alert> =
+            std::fs::read_to_string(run.dir.path().join("alerts.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        use crate::alerts::Kind;
+        let count = |kind: Kind, needle: &str| {
+            alerts
+                .iter()
+                .filter(|a| a.kind == kind && a.reason.contains(needle))
+                .count()
+        };
+        assert_eq!(
+            count(Kind::Overload, "backlog of connection"),
+            2,
+            "{alerts:?}"
+        );
+        assert_eq!(
+            count(Kind::Overload, "public_ingress_overload"),
+            1,
+            "{alerts:?}"
+        );
+        assert_eq!(count(Kind::ServiceError, "overloaded"), 1, "{alerts:?}");
+        assert_eq!(alerts.last().unwrap().kind, Kind::ServiceError);
     }
 
     #[test]

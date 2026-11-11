@@ -112,6 +112,15 @@ fn reason_and_category_codes_are_stable() {
         "public_stopped_wal_reserve",
         "latency_wal_commit",
         "ingress_batch",
+        "core_checkpoint",
+        "core_checkpoint_failed",
+        "resume_checkpoint",
+        "checkpoint_rejected",
+        "archive_pruned",
+        "archive_prune_failed",
+        "stop_exit_settled",
+        "stop_exit_timed_out",
+        "stop_exit_failed",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);
@@ -136,6 +145,7 @@ fn reason_and_category_codes_are_stable() {
         (Category::Recovery, "recovery"),
         (Category::Latency, "latency"),
         (Category::Runlog, "runlog"),
+        (Category::Wal, "wal"),
     ];
     for (c, code) in categories {
         assert_eq!(serde_json::to_string(&c).unwrap(), format!("\"{code}\""));

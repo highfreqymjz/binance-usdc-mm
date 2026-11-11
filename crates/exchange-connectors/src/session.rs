@@ -818,6 +818,13 @@ impl Session {
                 engine.apply(Event::ExpireUnsent { now_ns: at_ns })?;
                 Ok(Step::Progress)
             }
+            Work::Withdraw { command_id } => {
+                engine.apply(Event::WithdrawUnsent {
+                    command_id,
+                    now_ns: now,
+                })?;
+                Ok(Step::Progress)
+            }
             Work::Emergency { ref plan, ref exit } if !plan.commands.is_empty() => {
                 let lifetime = options
                     .maximum_admission_ns
