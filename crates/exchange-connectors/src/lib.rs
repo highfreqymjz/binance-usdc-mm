@@ -12,6 +12,7 @@ pub mod execution;
 pub mod instrument;
 pub mod market;
 pub mod network;
+pub mod outcome;
 pub mod private;
 pub mod registry;
 pub mod rest;

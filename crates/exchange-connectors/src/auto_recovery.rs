@@ -287,23 +287,10 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }
-                let mut orders = history_facts::orders(binding, &self.order_rows)?;
-                // Retained history does not enumerate every currently active
-                // order. Merge the independently queried live snapshot and keep
-                // contradictions blocked instead of treating absence as cancel.
-                for active in &self.active_orders {
-                    if let Some(old) = orders
-                        .iter_mut()
-                        .find(|o| o.exchange_order_id == active.exchange_order_id)
-                    {
-                        if old.terminal {
-                            return Err("active order conflicts with terminal history".into());
-                        }
-                        *old = active.clone();
-                    } else {
-                        orders.push(active.clone());
-                    }
-                }
+                let orders = merge_active(
+                    history_facts::orders(binding, &self.order_rows)?,
+                    &self.active_orders,
+                )?;
                 let clients: BTreeMap<_, _> = orders
                     .iter()
                     .filter_map(|o| {
@@ -434,5 +421,72 @@ impl Recovery {
             Stage::Done => return Ok(Progress::Recovered),
         }
         Ok(Progress::Pending)
+    }
+}
+
+/// Retained history does not enumerate every currently active order. Merge the
+/// independently queried live snapshot and keep contradictions blocked instead
+/// of treating absence as cancel. A terminal history order (e.g. a rejected
+/// placement) that shares a client id with a different live order would let
+/// recovery confirm the wrong one, so that is a contradiction too.
+fn merge_active(
+    mut orders: Vec<crate::private::Order>,
+    active: &[crate::private::Order],
+) -> Result<Vec<crate::private::Order>> {
+    for active in active {
+        if orders.iter().any(|o| {
+            o.terminal
+                && o.client_id.is_some()
+                && o.client_id == active.client_id
+                && o.exchange_order_id != active.exchange_order_id
+        }) {
+            return Err("active order shares client id with terminal history".into());
+        }
+        if let Some(old) = orders
+            .iter_mut()
+            .find(|o| o.exchange_order_id == active.exchange_order_id)
+        {
+            if old.terminal {
+                return Err("active order conflicts with terminal history".into());
+            }
+            *old = active.clone();
+        } else {
+            orders.push(active.clone());
+        }
+    }
+    Ok(orders)
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+    use crate::private::Order;
+    fn order(exchange: &str, client: &str, terminal: bool) -> Order {
+        Order {
+            client_id: Some(client.into()),
+            exchange_order_id: exchange.into(),
+            symbol: "PF_XBTUSD".into(),
+            price: Some(495),
+            side: 1,
+            total: 1,
+            filled: 0,
+            terminal,
+            evidence_hash: "a".repeat(64),
+        }
+    }
+    #[test]
+    fn rejected_history_order_never_shadows_a_live_order_with_its_client_id() {
+        let history = vec![order("u-rejected", "c", true)];
+        assert!(merge_active(history, &[order("u-live", "c", false)]).is_err());
+    }
+    #[test]
+    fn live_snapshot_replaces_open_history_and_adds_unseen_orders() {
+        let history = vec![order("u-a", "a", false), order("u-old", "b", true)];
+        let mut live = order("u-a", "a", false);
+        live.filled = 1;
+        let merged = merge_active(history, &[live, order("u-c", "c", false)]).unwrap();
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].filled, 1);
+        assert!(merge_active(vec![order("u-a", "a", true)], &[order("u-a", "a", false)]).is_err());
     }
 }

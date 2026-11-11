@@ -2497,3 +2497,14 @@ mod journal_class_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(feature = "fault-injection")]
+impl Engine {
+    /// Test seam: a journal that begins at an arbitrary state, so adapter tests
+    /// can hold orders a synthetic model cannot produce. Not replayable.
+    pub fn from_state(path: &Path, state: State, max_record: usize) -> Result<Self> {
+        let mut journal = Journal::create(path, max_record)?;
+        journal.append(&Event::Initialize(Box::new(state.config.clone())))?;
+        Ok(Self { state, journal })
+    }
+}

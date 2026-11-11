@@ -95,6 +95,9 @@ pub fn fills(
 }
 pub fn orders(binding: &Binding, rows: &[Value]) -> Result<Vec<Order>> {
     let mut out = std::collections::BTreeMap::new();
+    // Kraken placements the venue refused. Kept apart so a refused duplicate
+    // never shadows the live order that owns the same client id.
+    let mut rejected = std::collections::BTreeMap::new();
     for row in rows {
         if binding.venue == Venue::Binance {
             let parsed = crate::reconcile::order_status(
@@ -112,48 +115,79 @@ pub fn orders(binding: &Binding, rows: &[Value]) -> Result<Vec<Order>> {
                 return Err("ambiguous order history event".into());
             }
             let (kind, body) = event.iter().next().ok_or("empty order event")?;
-            let terminal = match kind.as_str() {
-                "OrderPlaced" | "OrderUpdated" | "OrderEdited" => false,
-                "OrderCancelled" | "OrderCanceled" | "OrderFilled" | "OrderFullyFilled" => true,
+            // Variants per <https://docs.kraken.com/api-reference/account-history/get-order-events>.
+            let (o, terminal) = match kind.as_str() {
+                "OrderPlaced" | "OrderUpdated" | "OrderEdited" => {
+                    (body.get("newOrder").or_else(|| body.get("order")), false)
+                }
+                "OrderCancelled" | "OrderCanceled" | "OrderFilled" | "OrderFullyFilled" => {
+                    (body.get("newOrder").or_else(|| body.get("order")), true)
+                }
+                // Never on the book: terminal with whatever it filled.
+                "OrderRejected" => (body.get("order"), true),
+                // A refused edit changes nothing; later rows carry the order.
+                "OrderEditRejected" => {
+                    let old = body.get("oldOrder").ok_or("missing historical order")?;
+                    if old["tradeable"].as_str() != Some(&binding.contract.identity.instrument) {
+                        return Err("foreign historical order".into());
+                    }
+                    continue;
+                }
+                // A cancel or edit aimed at an id the venue did not hold. It
+                // carries no order and proves nothing about our orders.
+                "OrderNotFound" => {
+                    if body["orderId"].as_str().is_none_or(str::is_empty) {
+                        return Err("malformed order-not-found event".into());
+                    }
+                    continue;
+                }
                 _ => return Err(format!("unsupported historical order event:{kind}")),
             };
-            let o = body
-                .get("newOrder")
-                .or_else(|| body.get("order"))
-                .ok_or("missing historical order")?;
+            let o = o.ok_or("missing historical order")?;
             if o["tradeable"].as_str() != Some(&binding.contract.identity.instrument) {
                 return Err("foreign historical order".into());
             }
             let id = text(&o["uid"])?;
-            out.insert(
-                id.clone(),
-                Order {
-                    client_id: o["clientId"].as_str().map(str::to_owned),
-                    exchange_order_id: id,
-                    symbol: binding.contract.identity.instrument.clone(),
-                    price: if o["limitPrice"].is_null() {
-                        None
-                    } else {
-                        Some(decimal(
-                            &o["limitPrice"],
-                            binding.contract.units().price_decimals,
-                        )?)
-                    },
-                    side: match o["direction"].as_str() {
-                        Some("Buy") => 1,
-                        Some("Sell") => -1,
-                        _ => return Err("invalid historical order side".into()),
-                    },
-                    total: decimal(&o["quantity"], binding.contract.units().quantity_decimals)?,
-                    filled: decimal(&o["filled"], binding.contract.units().quantity_decimals)?,
-                    terminal,
-                    evidence_hash: hash(
-                        serde_json::to_string(row)
-                            .map_err(|e| e.to_string())?
-                            .as_bytes(),
-                    ),
+            let order = Order {
+                client_id: o["clientId"].as_str().map(str::to_owned),
+                exchange_order_id: id.clone(),
+                symbol: binding.contract.identity.instrument.clone(),
+                price: if o["limitPrice"].is_null() {
+                    None
+                } else {
+                    Some(decimal(
+                        &o["limitPrice"],
+                        binding.contract.units().price_decimals,
+                    )?)
                 },
-            );
+                side: match o["direction"].as_str() {
+                    Some("Buy") => 1,
+                    Some("Sell") => -1,
+                    _ => return Err("invalid historical order side".into()),
+                },
+                total: decimal(&o["quantity"], binding.contract.units().quantity_decimals)?,
+                filled: decimal(&o["filled"], binding.contract.units().quantity_decimals)?,
+                terminal,
+                evidence_hash: hash(
+                    serde_json::to_string(row)
+                        .map_err(|e| e.to_string())?
+                        .as_bytes(),
+                ),
+            };
+            if kind == "OrderRejected" {
+                rejected.insert(id, order);
+            } else {
+                out.insert(id, order);
+            }
+        }
+    }
+    for (id, order) in rejected {
+        let shadowed = out.contains_key(&id)
+            || out
+                .values()
+                .any(|o: &Order| o.client_id.is_some() && o.client_id == order.client_id);
+        if !shadowed {
+            out.insert(id, order);
         }
     }
     Ok(out.into_values().collect())
@@ -247,4 +281,149 @@ pub fn enrich_fees(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod order_event_tests {
+    //! Kraken order-history events, schema from
+    //! <https://docs.kraken.com/api-reference/account-history/get-order-events>.
+    //! `reason` and `orderError` are free strings there and are not interpreted.
+    use super::*;
+    use crate::execution::outcome_tests::{
+        POST, attempted, binding, needs_recovery, poll, post, status,
+    };
+    use mm_core::engine::{CommandStatus, Event};
+    use serde_json::json;
+
+    fn order(uid: &str, client: &str) -> Value {
+        json!({"uid":uid,"accountUid":"3c90c3cc-0d44-4b50-8888-8dd25736052a","tradeable":"PF_XBTUSD",
+            "direction":"Buy","quantity":"0.001","filled":"0","timestamp":1604937694000u64,
+            "limitPrice":"49.5","orderType":"Post","clientId":client,"reduceOnly":false,
+            "lastUpdateTimestamp":1604937694000u64})
+    }
+    fn row(event: Value) -> Value {
+        json!({"uid":"e1","timestamp":1604937694000u64,"event":event})
+    }
+
+    #[test]
+    fn rejected_placement_is_a_terminal_fact_not_a_recovery_error() {
+        let b = binding(Venue::Kraken);
+        let client = b.client_id(POST).unwrap();
+        let rows = [row(
+            json!({"OrderRejected":{"order":order("u-rejected", &client),
+            "reason":"synthetic","orderError":"synthetic"}}),
+        )];
+        let orders = orders(&b, &rows).unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(
+            (
+                orders[0].client_id.as_deref(),
+                orders[0].total,
+                orders[0].filled,
+                orders[0].terminal
+            ),
+            (Some(client.as_str()), 1, 0, true)
+        );
+    }
+
+    #[test]
+    fn rejected_placement_in_history_resolves_an_unknown_post() {
+        let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
+        poll(&mut engine, &b, Err("timed out".into()), true);
+        assert_eq!(status(&engine), CommandStatus::Unknown);
+        let rows = [row(
+            json!({"OrderRejected":{"order":order("u-rejected", &b.client_id(POST).unwrap()),
+            "reason":"synthetic","orderError":"synthetic"}}),
+        )];
+        let orders = orders(&b, &rows).unwrap();
+        let now = engine.state().clock_ns;
+        let receipt = crate::reconcile::receipt(&b, engine.state(), POST, &orders[0], now).unwrap();
+        engine.apply(Event::Receipt(receipt)).unwrap();
+        assert_eq!(engine.state().orders[&POST].order.remaining_bound(), 0);
+        let snapshot = crate::reconcile::snapshot(
+            &b,
+            engine.state(),
+            crate::reconcile::Coverage {
+                started_ns: now,
+                completed_ns: now,
+                private_watermarks: std::collections::BTreeMap::from([("private/test".into(), 1)]),
+                fills_complete: true,
+                cash_complete: true,
+                orders_complete: true,
+                equivalent_cash: engine.state().ledger.cash_product_atoms,
+                position: 0,
+                evidence_hashes: vec!["a".repeat(64)],
+            },
+            &orders,
+        )
+        .unwrap();
+        engine
+            .apply(Event::Reconciliation(Box::new(snapshot)))
+            .unwrap();
+        assert_eq!(
+            engine.state().recovery.as_ref().unwrap().issues,
+            Vec::<String>::new()
+        );
+        assert!(!needs_recovery(&engine));
+    }
+
+    #[test]
+    fn not_found_and_rejected_edit_leave_the_order_as_last_reported() {
+        let b = binding(Venue::Kraken);
+        let client = b.client_id(POST).unwrap();
+        let live = order("u-live", &client);
+        let mut attempted = live.clone();
+        attempted["limitPrice"] = json!("50.0");
+        let rows = [
+            row(
+                json!({"OrderPlaced":{"order":live,"reason":"new_placed_order_by_user","reducedQuantity":""}}),
+            ),
+            row(
+                json!({"OrderNotFound":{"accountUid":"3c90c3cc-0d44-4b50-8888-8dd25736052a",
+                "orderId":"Uuid(uuid=2ceb1d31-f619-457b-870c-fd4ddbb10d45)"}}),
+            ),
+            row(
+                json!({"OrderEditRejected":{"oldOrder":order("u-live", &client),
+                "attemptedOrder":attempted,"orderError":"synthetic"}}),
+            ),
+        ];
+        let orders = orders(&b, &rows).unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(
+            (
+                orders[0].exchange_order_id.as_str(),
+                orders[0].price,
+                orders[0].terminal
+            ),
+            ("u-live", Some(495), false)
+        );
+    }
+
+    #[test]
+    fn rejected_duplicate_does_not_shadow_the_live_order_with_the_same_client_id() {
+        let b = binding(Venue::Kraken);
+        let client = b.client_id(POST).unwrap();
+        let rows = [
+            row(
+                json!({"OrderPlaced":{"order":order("u-live", &client),"reason":"new_placed_order_by_user","reducedQuantity":""}}),
+            ),
+            row(
+                json!({"OrderRejected":{"order":order("u-duplicate", &client),
+                "reason":"synthetic","orderError":"synthetic"}}),
+            ),
+        ];
+        let orders = orders(&b, &rows).unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(
+            (orders[0].exchange_order_id.as_str(), orders[0].terminal),
+            ("u-live", false)
+        );
+    }
+
+    #[test]
+    fn undocumented_event_still_stops_recovery() {
+        let b = binding(Venue::Kraken);
+        let rows = [row(json!({"OrderTeleported":{"order":order("u", "c")}}))];
+        assert!(orders(&b, &rows).is_err());
+    }
 }
