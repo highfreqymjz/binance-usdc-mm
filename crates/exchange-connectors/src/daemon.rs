@@ -109,6 +109,77 @@ pub struct ConfigFile {
     /// What a public ingress overload does (`OverloadConfig`).
     #[serde(default)]
     pub public_overload: OverloadConfig,
+    /// When the monotonic clock is taken to have missed time (`ClockJumpConfig`).
+    #[serde(default)]
+    pub clock_jump: ClockJumpConfig,
+}
+/// The service clock is monotonic and, on macOS and Linux, stops while the
+/// host sleeps: a backlog read after waking would look fresh. Each loop turn
+/// compares it with the wall clock. When their advances differ by more than
+/// `maximum_skew_ms`, or one turn took longer than `maximum_loop_gap_ms`,
+/// every feed is taken as stale: the queued public backlog is dropped, the
+/// book is invalid and resubscribed from a snapshot, the private connection
+/// is replaced and the account reconciled, and the venue deadman is taken
+/// as possibly expired. Logged and alerted; not counted as an overload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClockJumpConfig {
+    pub maximum_skew_ms: u64,
+    pub maximum_loop_gap_ms: u64,
+}
+impl Default for ClockJumpConfig {
+    fn default() -> Self {
+        Self {
+            maximum_skew_ms: 2_000,
+            maximum_loop_gap_ms: 10_000,
+        }
+    }
+}
+/// A monotonic/wall clock divergence between two loop turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClockJump {
+    pub mono_gap_ns: u64,
+    pub wall_gap_ns: i64,
+}
+/// Compares successive (monotonic, wall) samples.
+pub(crate) struct ClockWatch {
+    last: Option<(u64, u64)>,
+    skew_ns: u64,
+    gap_ns: u64,
+}
+impl ClockWatch {
+    pub(crate) fn new(config: ClockJumpConfig) -> Self {
+        Self {
+            last: None,
+            skew_ns: config.maximum_skew_ms.saturating_mul(1_000_000),
+            gap_ns: config.maximum_loop_gap_ms.saturating_mul(1_000_000),
+        }
+    }
+    /// The jump since the previous sample, if any. Wall time moving back
+    /// counts as a divergence too.
+    pub(crate) fn sample(&mut self, mono_ns: u64, wall_ns: u64) -> Option<ClockJump> {
+        let previous = self.last.replace((mono_ns, wall_ns));
+        let (mono, wall) = previous?;
+        let mono_gap_ns = mono_ns.saturating_sub(mono);
+        let wall_gap = i128::from(wall_ns) - i128::from(wall);
+        let skew = (wall_gap - i128::from(mono_gap_ns)).unsigned_abs();
+        (skew > u128::from(self.skew_ns) || mono_gap_ns > self.gap_ns).then(|| ClockJump {
+            mono_gap_ns,
+            wall_gap_ns: i64::try_from(wall_gap).unwrap_or(if wall_gap < 0 {
+                i64::MIN
+            } else {
+                i64::MAX
+            }),
+        })
+    }
+}
+/// Book invalidation reason after a clock jump.
+pub const CLOCK_JUMP: &str = "clock_jump";
+/// Wall clock in nanoseconds since the epoch (0 before it).
+fn wall_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 /// A public connection whose records cannot be queued, or wait longer than
 /// the backlog bound, is overloaded: its queued backlog is dropped, the book
@@ -355,6 +426,8 @@ pub struct Report {
     /// connections, and every public record once the core WAL reached its
     /// safety reserve.
     pub shed_records: u64,
+    /// Clock jumps seen (`ClockJumpConfig`).
+    pub clock_jumps: u64,
     pub core_sequence: u64,
     pub position: i64,
     pub halted: Vec<String>,
@@ -421,6 +494,14 @@ impl ConfigFile {
         self.validate_liveness()?;
         if self.public_overload.window_ms == 0 || self.public_overload.maximum_backlog_ms == 0 {
             return Err("public_overload window_ms and maximum_backlog_ms must be positive".into());
+        }
+        if self.clock_jump.maximum_skew_ms < 100
+            || self.clock_jump.maximum_loop_gap_ms <= self.clock_jump.maximum_skew_ms
+        {
+            return Err(
+                "clock_jump.maximum_skew_ms must be at least 100 and below maximum_loop_gap_ms"
+                    .into(),
+            );
         }
         let (soft, reserved) = self.core_wal_reserves();
         if reserved > soft || soft > self.maximum_core_wal_bytes {
@@ -674,7 +755,27 @@ pub(crate) fn run_with_exit(
     duration: Option<Duration>,
     claimed: Option<u64>,
     registry: Arc<crate::registry::AdapterRegistry>,
+    injected_exit: Option<Box<dyn StopExit>>,
+) -> Result<Report> {
+    run_with_clock(
+        config,
+        resume,
+        duration,
+        claimed,
+        registry,
+        injected_exit,
+        &wall_ns,
+    )
+}
+/// `run_with_exit`, with an injected wall clock (tests).
+pub(crate) fn run_with_clock(
+    config: ConfigFile,
+    resume: bool,
+    duration: Option<Duration>,
+    claimed: Option<u64>,
+    registry: Arc<crate::registry::AdapterRegistry>,
     mut injected_exit: Option<Box<dyn StopExit>>,
+    wall: &dyn Fn() -> u64,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
@@ -1016,6 +1117,11 @@ pub(crate) fn run_with_exit(
         };
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
+    let mut clock = ClockWatch::new(config.clock_jump);
+    let mut clock_jumps = 0u64;
+    // Latest connections a record came from.
+    let mut public_connection: Option<u32> = None;
+    let mut private_connection: Option<u32> = None;
     let mut overloads = OverloadWindow::new(
         config.public_overload.maximum,
         Duration::from_millis(config.public_overload.window_ms),
@@ -1136,6 +1242,57 @@ pub(crate) fn run_with_exit(
                 if clean_shutdown || Instant::now() >= deadline {
                     break;
                 }
+            }
+            let mono =
+                u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?;
+            if let Some(jump) = clock.sample(mono, wall()) {
+                clock_jumps = clock_jumps.saturating_add(1);
+                commit(&journal, &mut engine)?;
+                let detail = format!(
+                    "monotonic clock advanced {} ms while the wall clock advanced {} ms",
+                    jump.mono_gap_ns / 1_000_000,
+                    jump.wall_gap_ns / 1_000_000
+                );
+                runlog.emit(
+                    Log::new(Category::Process, Reason::ClockJump)
+                        .wal_seq(engine.state().sequence)
+                        .value("mono_gap_ms", jump.mono_gap_ns / 1_000_000)
+                        .value("wall_gap_ms", jump.wall_gap_ns / 1_000_000)
+                        .detail(&detail),
+                );
+                alerts.emit(
+                    crate::alerts::Kind::ClockJump,
+                    &detail,
+                    Some(engine.state().sequence),
+                );
+                journal.append(&Evidence::Fault {
+                    private: false,
+                    reason: format!("{CLOCK_JUMP}: {detail}"),
+                })?;
+                // Everything queued was read before the jump was seen: the
+                // public backlog is dropped (as shed records, not as an
+                // overload), the book resubscribed from a snapshot.
+                if let Some(connection) = public_connection {
+                    shed_public = Some(shed_public.map_or(connection, |s| s.max(connection)));
+                    restart_public.request(connection);
+                }
+                session.disconnect_public(&mut engine, CLOCK_JUMP)?;
+                engine.apply(Event::ClockDiscontinuity {
+                    mono_gap_ns: jump.mono_gap_ns,
+                    wall_gap_ns: jump.wall_gap_ns,
+                })?;
+                // Private evidence is never shed; the connection is replaced
+                // and the account reconciled before anything is sent again.
+                if config.private {
+                    session.disconnect(&mut engine, true)?;
+                    if let Some(connection) = private_connection {
+                        restart_private.request(connection);
+                    }
+                }
+                if let Some(driver) = &mut driver {
+                    driver.reset_recovery(&mut engine)?;
+                }
+                commit(&journal, &mut engine)?;
             }
             for _ in 0..config.maximum_batch_records {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
@@ -1259,6 +1416,14 @@ pub(crate) fn run_with_exit(
                     }
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
+                if let Ok(record) = &received {
+                    let latest = if record.kind.starts_with("private") {
+                        &mut private_connection
+                    } else {
+                        &mut public_connection
+                    };
+                    *latest = Some(latest.map_or(record.connection, |c| c.max(record.connection)));
+                }
                 // The shed connection's queued records are dropped unjournaled:
                 // they never entered the service. Private records are kept.
                 if let Ok(record) = &received
@@ -1648,6 +1813,7 @@ pub(crate) fn run_with_exit(
             records,
             failures,
             shed_records: dropped,
+            clock_jumps,
             core_sequence: engine.state().sequence,
             position: engine.state().ledger.position,
             halted: engine.state().halted.iter().cloned().collect(),
@@ -2088,6 +2254,7 @@ mod stream_config_tests {
                 "silence_timeout_ms",
                 "wal_group_commit",
                 "public_overload",
+                "clock_jump",
                 "core_wal_segment_bytes",
                 "core_wal_checkpoint",
                 "evidence_wal_segment_bytes",
@@ -2701,6 +2868,114 @@ mod public_restart_tests {
             .filter(|r| r.payload.get("ClearCleanShutdown").is_some())
             .count();
         assert_eq!(last, clears);
+    }
+
+    #[test]
+    fn the_clock_watch_flags_skew_and_long_turns_only() {
+        let config = super::ClockJumpConfig {
+            maximum_skew_ms: 2_000,
+            maximum_loop_gap_ms: 10_000,
+        };
+        let mut watch = super::ClockWatch::new(config);
+        let ms = 1_000_000u64;
+        let wall0 = 1_700_000_000_000 * ms;
+        assert_eq!(watch.sample(0, wall0), None, "first sample");
+        assert_eq!(watch.sample(5 * ms, wall0 + 5 * ms), None);
+        // Ordinary jitter and a slow turn below both bounds.
+        assert_eq!(watch.sample(1_505 * ms, wall0 + 3_000 * ms), None);
+        // Host slept an hour: monotonic +1 ms, wall +1 h.
+        let jump = watch
+            .sample(1_506 * ms, wall0 + 3_000 * ms + 3_600_000 * ms)
+            .unwrap();
+        assert_eq!(jump.mono_gap_ns, ms);
+        assert_eq!(jump.wall_gap_ns, 3_600_000 * ms as i64);
+        // Wall clock stepped back.
+        assert!(watch.sample(1_507 * ms, wall0).is_some());
+        // A stalled turn: both clocks agree, but 11 s passed.
+        assert!(watch.sample(12_507 * ms, wall0 + 11_000 * ms).is_some());
+        assert_eq!(watch.sample(12_508 * ms, wall0 + 11_001 * ms), None);
+    }
+
+    static WALL_OFFSET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// A host sleep seen through an injected wall clock: the backlog the
+    /// old connection still delivers is dropped unjournaled, the book is
+    /// invalid and resubscribed, the deadman and health are dropped in the
+    /// kernel, and it is logged and alerted but never counted as overload.
+    #[test]
+    fn a_clock_jump_drops_the_backlog_and_resubscribes_without_an_overload() {
+        use std::sync::atomic::Ordering;
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["alerts"] = serde_json::json!({"file": t.path().join("alerts.jsonl")});
+            v["core_wal_checkpoint"]["enabled"] = false.into();
+        });
+        let script: Script = |options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            for i in 1..=5 {
+                emit(0, "public", Some(delta(i)), now(options));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            // The host sleeps: the wall clock moves an hour, monotonic not.
+            WALL_OFFSET_NS.store(3_600 * 1_000_000_000, Ordering::Relaxed);
+            assert!(wait_for_restart(options, 0, Duration::from_secs(10)));
+            // What the socket buffered across the sleep arrives now.
+            for i in 6..=40 {
+                emit(0, "public", Some(delta(i)), now(options));
+            }
+            emit(1, "public", Some(SNAPSHOT.into()), now(options));
+            let until = Instant::now() + Duration::from_secs(10);
+            while !options.stop.load(Ordering::Relaxed) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Scripted(script)));
+        let wall = || super::wall_ns() + WALL_OFFSET_NS.load(Ordering::Relaxed);
+        let report = super::run_with_clock(
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap(),
+            false,
+            Some(Duration::from_millis(600)),
+            None,
+            Arc::new(registry),
+            None,
+            &wall,
+        )
+        .unwrap();
+        assert_eq!(report.clock_jumps, 1);
+        assert_eq!(report.shed_records, 35, "the stale backlog is dropped");
+        assert_eq!(report.records, 7, "6 before the jump, 1 fresh snapshot");
+        assert!(
+            !report
+                .halted
+                .iter()
+                .any(|h| h == super::PUBLIC_OVERLOAD_HALT)
+        );
+        let rows = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.payload.get("ClockDiscontinuity").is_some())
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.payload["BookInvalid"]["reason"] == super::CLOCK_JUMP)
+        );
+        let log = runlog(t.path());
+        assert_eq!(
+            log.iter().filter(|r| r["reason"] == "clock_jump").count(),
+            1
+        );
+        assert!(
+            log.iter()
+                .all(|r| r["reason"] != "reconnect_ingress_overload")
+        );
+        let alerts = alert_lines(t.path());
+        assert_eq!(
+            alerts.iter().filter(|a| a["kind"] == "clock_jump").count(),
+            1
+        );
+        assert!(alerts.iter().all(|a| a["kind"] != "overload"));
     }
 
     /// Archive retention deletes the oldest archived segments, logs each,

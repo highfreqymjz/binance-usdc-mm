@@ -186,6 +186,10 @@
     "maximum_records": 1024,
     "maximum_age_ms": 5
   },
+  "clock_jump": {
+    "maximum_skew_ms": 2000,
+    "maximum_loop_gap_ms": 10000
+  },
   "public_overload": {
     "maximum": 3,
     "window_ms": 300000,

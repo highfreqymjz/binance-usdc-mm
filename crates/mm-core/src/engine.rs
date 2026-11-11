@@ -361,6 +361,16 @@ pub enum Event {
     ClearCleanShutdown {
         evidence_sequence: u64,
     },
+    /// The service's monotonic clock and the wall clock diverged (the host
+    /// slept, or the process was suspended or stalled): time passed that
+    /// the kernel clock did not see. Derived health is dropped, the position
+    /// is no longer confirmed, and a confirmed deadman renewal is treated as
+    /// possibly expired at the venue, so nothing is posted before it is
+    /// renewed. A renewal still unconfirmed stays to be reconciled.
+    ClockDiscontinuity {
+        mono_gap_ns: u64,
+        wall_gap_ns: i64,
+    },
 }
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
@@ -2581,6 +2591,19 @@ impl State {
                 // An external fault may have hidden fills: cancel at once,
                 // but reduce only after the position is reconciled again.
                 self.position_confirmed = false;
+            }
+            Event::ClockDiscontinuity { .. } => {
+                self.health = None;
+                self.safety.health = None;
+                self.position_confirmed = false;
+                if self
+                    .safety
+                    .renewal
+                    .as_ref()
+                    .is_some_and(|r| r.confirmed_at_ms.is_some())
+                {
+                    self.safety.renewal = None;
+                }
             }
             Event::ClearCleanShutdown { .. } => {
                 let exposed = self.ledger.position != 0

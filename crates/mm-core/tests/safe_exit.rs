@@ -1982,3 +1982,28 @@ fn a_clean_shutdown_clear_needs_the_halt_and_no_exposure() {
     let _ = digest_before;
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// Time the kernel clock did not see (host sleep): health is dropped, the
+/// position unconfirmed and a confirmed deadman taken as possibly expired,
+/// so nothing is posted before a fresh renewal.
+#[test]
+fn a_clock_discontinuity_drops_health_and_the_confirmed_deadman() {
+    let mut f = decided("clock-jump", quoting_config());
+    assert!(f.engine.state().safety.armed());
+    f.engine
+        .apply(Event::ClockDiscontinuity {
+            mono_gap_ns: 1_000_000,
+            wall_gap_ns: 3_600_000_000_000,
+        })
+        .unwrap();
+    let state = f.engine.state();
+    assert!(!state.safety.armed());
+    assert!(state.safety.renewal.is_none());
+    assert!(state.health.is_none() && state.safety.health.is_none());
+    assert!(!state.position_confirmed);
+    let now = state.clock_ns;
+    assert!(!matches!(
+        f.engine.next_work(now, 100).unwrap(),
+        mm_core::engine::Work::Submit { .. } | mm_core::engine::Work::DecideContinuous { .. }
+    ));
+}

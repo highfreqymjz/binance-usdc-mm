@@ -90,6 +90,9 @@ pub enum Kind {
     ServiceError,
     /// A resume found that the previous run did not stop cleanly.
     UncleanRestart,
+    /// The monotonic and wall clocks diverged (host sleep, suspension):
+    /// every feed was dropped and resubscribed.
+    ClockJump,
 }
 
 /// One alert line.

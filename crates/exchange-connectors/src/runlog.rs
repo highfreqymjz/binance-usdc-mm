@@ -220,6 +220,8 @@ pub enum Reason {
     // Added with the clean-stop handling of a resume.
     ResumeAfterCleanStop,
     ResumeAfterUncleanStop,
+    // Added with clock jump detection.
+    ClockJump,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -426,6 +428,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ArchiveNameConflict, "archive_name_conflict"),
     (Reason::ResumeAfterCleanStop, "resume_after_clean_stop"),
     (Reason::ResumeAfterUncleanStop, "resume_after_unclean_stop"),
+    (Reason::ClockJump, "clock_jump"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

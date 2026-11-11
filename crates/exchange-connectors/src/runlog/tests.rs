@@ -127,6 +127,7 @@ fn reason_and_category_codes_are_stable() {
         "archive_name_conflict",
         "resume_after_clean_stop",
         "resume_after_unclean_stop",
+        "clock_jump",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);
