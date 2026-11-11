@@ -95,6 +95,14 @@ impl ConfigFile {
         if reserved > soft || soft > self.maximum_core_wal_bytes {
             return Err("invalid core WAL reserves".into());
         }
+        // The wal_budget halt latches one maximum record before the watermark;
+        // without that room the service would start halted.
+        if soft > 0
+            && (self.maximum_record_bytes as u64).saturating_add(36)
+                > self.maximum_core_wal_bytes - soft
+        {
+            return Err("core WAL soft watermark leaves no room for one record".into());
+        }
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
             || self.queue_capacity == 0

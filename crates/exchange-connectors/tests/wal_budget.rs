@@ -10,6 +10,8 @@ use std::{collections::BTreeMap, path::Path};
 const MAXIMUM: u64 = 64 * 1024;
 const SOFT: u64 = 24 * 1024;
 const RESERVED: u64 = 8 * 1024;
+/// Record capacity; the halt latches one maximum frame before the watermark.
+const RECORD: usize = 8 * 1024;
 
 fn config() -> Config {
     let fixture: serde_json::Value =
@@ -47,7 +49,7 @@ fn length(path: &Path) -> u64 {
 }
 
 fn reconciled(path: &Path) -> Engine {
-    let mut engine = Engine::create(path, config(), 1_000_000).unwrap();
+    let mut engine = Engine::create(path, config(), RECORD).unwrap();
     engine
         .apply(Event::BookSnapshot(mm_core::facts::Snapshot {
             epoch: 1,
@@ -210,15 +212,19 @@ fn soft_watermark_latches_halt_refuses_risk_and_keeps_reserve_for_safety() {
     engine.set_journal_reserves(SOFT, RESERVED).unwrap();
     let artifact = artifact(&engine);
 
-    // Below the watermark nothing changes.
+    // While a maximum-size Risk record still fits nothing changes.
+    let latch = MAXIMUM - SOFT - RECORD as u64 - 36;
     let mut clock = 1;
-    while length(&path) <= MAXIMUM - SOFT {
+    while length(&path) <= latch {
         assert!(!engine.state().halted.contains(WAL_BUDGET_HALT));
         engine.apply(mark(clock)).unwrap();
         clock += 1;
     }
+    // The halt latches before the watermark itself, so no Risk record is ever
+    // refused for budget while risk is still enabled.
+    assert!(length(&path) <= MAXIMUM - SOFT);
 
-    // The first event past the watermark is preceded by a durable halt.
+    // The next event is preceded by a durable halt.
     let before = payloads(&path).len();
     engine.apply(mark(clock)).unwrap();
     clock += 1;
@@ -235,9 +241,16 @@ fn soft_watermark_latches_halt_refuses_risk_and_keeps_reserve_for_safety() {
         Work::Emergency { .. }
     ));
 
-    // Risk is refused without writing anything.
+    // Past the watermark itself Risk is refused without writing anything.
+    while length(&path) <= MAXIMUM - SOFT {
+        engine.apply(mark(clock)).unwrap();
+        clock += 1;
+    }
     let size = length(&path);
-    assert!(engine.install_continuous(artifact.clone(), vec![]).is_err());
+    let refused = engine
+        .install_continuous(artifact.clone(), vec![])
+        .unwrap_err();
+    assert!(refused.contains("soft"), "{refused}");
     assert_eq!(length(&path), size);
 
     // Routine records continue until the safety reserve.
@@ -288,7 +301,7 @@ fn soft_watermark_latches_halt_refuses_risk_and_keeps_reserve_for_safety() {
 
     // The halt is durable. Resuming needs a larger budget: the same one is
     // refused explicitly rather than silently re-opened.
-    let mut engine = Engine::resume(&path, 1_000_000).unwrap();
+    let mut engine = Engine::resume(&path, RECORD).unwrap();
     assert!(engine.state().halted.contains(WAL_BUDGET_HALT));
     assert!(engine.set_journal_maximum_bytes(MAXIMUM).is_err());
     engine

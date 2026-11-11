@@ -409,6 +409,19 @@ impl Journal {
         self.maximum_bytes
             .is_some_and(|limit| self.bytes_written > limit - self.soft_bytes)
     }
+    /// True once a maximum-size Risk record could be refused by the soft
+    /// watermark. Latching a halt here means no Risk record is ever refused
+    /// for budget before the halt is durable. False without reserves.
+    pub fn risk_headroom_exhausted(&self) -> bool {
+        self.maximum_bytes.is_some_and(|limit| {
+            self.soft_bytes > 0
+                && self
+                    .bytes_written
+                    .saturating_add(self.max_record as u64)
+                    .saturating_add(FRAMING)
+                    > limit - self.soft_bytes
+        })
+    }
     pub fn append<T: Serialize>(&mut self, event: &T) -> Result<u64> {
         self.append_class(event, Class::Routine)
     }

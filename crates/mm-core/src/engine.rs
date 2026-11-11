@@ -1942,7 +1942,7 @@ impl Engine {
     pub fn set_journal_maximum_bytes(&mut self, limit: u64) -> Result<()> {
         self.journal.set_maximum_bytes(limit)
     }
-    /// See `Journal::set_reserves`. Past the soft watermark the engine latches
+    /// See `Journal::set_reserves`. Near the soft watermark the engine latches
     /// `WAL_BUDGET_HALT`, so the scheduler turns to cancel/reduce work while the
     /// remaining bytes can still record it.
     pub fn set_journal_reserves(&mut self, soft: u64, reserved: u64) -> Result<()> {
@@ -2001,7 +2001,9 @@ impl Engine {
         }
     }
     pub fn apply(&mut self, event: Event) -> Result<u64> {
-        if self.journal.past_soft_watermark() && !self.state.halted.contains(WAL_BUDGET_HALT) {
+        // One maximum frame early, so the halt is durable before any Risk
+        // record can be refused for budget.
+        if self.journal.risk_headroom_exhausted() && !self.state.halted.contains(WAL_BUDGET_HALT) {
             self.commit(Event::Trip {
                 reason: WAL_BUDGET_HALT.into(),
             })?;
