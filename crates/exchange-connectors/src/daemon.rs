@@ -1884,6 +1884,51 @@ mod stream_config_tests {
         }
     }
 
+    /// The checked-in service examples spell out every ingress, WAL storage,
+    /// run log and alert setting, and the shadow example observes live
+    /// public data only: no private stream, execution, model or control.
+    #[test]
+    fn examples_spell_out_every_setting_and_the_shadow_is_public_only() {
+        for text in [
+            include_str!("../../../examples/kraken-service.json"),
+            include_str!("../../../examples/binance-service.json"),
+            include_str!("../../../examples/kraken-shadow.json"),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            for key in [
+                "queue_capacity",
+                "maximum_batch_records",
+                "ping_interval_ms",
+                "silence_timeout_ms",
+                "wal_group_commit",
+                "public_overload",
+                "core_wal_segment_bytes",
+                "core_wal_checkpoint",
+                "evidence_wal_segment_bytes",
+                "evidence_wal_retained_segments",
+                "archive_retention",
+                "runlog",
+                "alerts",
+            ] {
+                assert!(v.get(key).is_some(), "{key} missing");
+            }
+            let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.queue_capacity, super::DEFAULT_QUEUE_CAPACITY);
+        }
+        let shadow: super::ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/kraken-shadow.json")).unwrap();
+        assert_eq!(shadow.binding.environment, crate::Environment::Live);
+        assert!(!shadow.private);
+        assert!(shadow.execution.is_none() && shadow.model_release.is_none());
+        assert!(shadow.control_socket.is_none());
+        assert!(shadow.runlog.is_some());
+        let alerts = shadow.alerts.as_ref().unwrap();
+        assert!(alerts.command.is_none());
+        let caps = &shadow.binding.contract.capabilities;
+        assert!(!(caps.post_only || caps.cancel || caps.reduce_only_limit));
+    }
+
     #[test]
     fn ping_and_silence_are_service_settings() {
         let mut v = example();

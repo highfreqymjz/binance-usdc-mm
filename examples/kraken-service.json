@@ -164,6 +164,10 @@
       "health_ttl_ms": 20000,
       "countdown_ms": 10000,
       "delivery_budget_ms": 100
+    },
+    "fee_gate": {
+      "enabled": true,
+      "safety_margin_millibp": 100
     }
   },
   "core_wal": "/tmp/kraken-service-core.wal",
@@ -198,5 +202,7 @@
   "evidence_wal_retained_segments": 1,
   "archive_retention": {
     "maximum_bytes": 34359738368
-  }
+  },
+  "runlog": null,
+  "alerts": null
 }
