@@ -358,8 +358,11 @@ fn out_of_support_stops_new_risk_then_rewarms_in_support() {
         .public_at(&mut engine, &mark("130.0"), 1_100_000, 1_100_001)
         .unwrap();
     assert_live(&engine);
-    let reason = engine.state().model_unavailable.clone().unwrap();
-    assert!(reason.contains("support"), "{reason}");
+    // The value axis rejects it, not the observation contract.
+    assert_eq!(
+        engine.state().model_unavailable.as_deref(),
+        Some("continuous state outside value support")
+    );
     assert_eq!(engine.state().model_outages, 1);
     assert!(engine.state().continuous_state.is_none());
     assert!(engine.state().last_continuous.is_none());

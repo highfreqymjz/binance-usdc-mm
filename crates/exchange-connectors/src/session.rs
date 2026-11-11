@@ -319,8 +319,12 @@ impl Session {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or("command id overflow")?;
-            if matches!(engine.next_work(now_ns, id)?, Work::DecideContinuous { .. })
-                && Self::warm(engine, config, now_ns)
+            // A scheduler that cannot plan (e.g. halted with a pending order) is
+            // not model evidence; the driver surfaces it on its own call.
+            if matches!(
+                engine.next_work(now_ns, id),
+                Ok(Work::DecideContinuous { .. })
+            ) && Self::warm(engine, config, now_ns)
             {
                 engine.decide_continuous(received, now_ns)?;
             }
@@ -384,7 +388,10 @@ impl Session {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("command id overflow")?;
-        if !matches!(engine.next_work(now_ns, id)?, Work::DecideContinuous { .. }) {
+        if !matches!(
+            engine.next_work(now_ns, id),
+            Ok(Work::DecideContinuous { .. })
+        ) {
             return Ok(());
         }
         // Pending order state must be reconciled first; emergency planning owns that.
