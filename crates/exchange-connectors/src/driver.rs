@@ -87,6 +87,9 @@ pub struct Driver {
     clock: Clock,
     last_renew: Instant,
     maximum_bytes: usize,
+    runlog: crate::runlog::RunLog,
+    // Start time and service id of the open recovery round, for its record.
+    recovery_round: Option<(Instant, u64)>,
 }
 impl Driver {
     pub fn new(
@@ -184,7 +187,43 @@ impl Driver {
             clock,
             last_renew: Instant::now(),
             maximum_bytes,
+            runlog: crate::runlog::RunLog::disabled(),
+            recovery_round: None,
         })
+    }
+    pub fn set_runlog(&mut self, runlog: crate::runlog::RunLog) {
+        self.runlog = runlog;
+    }
+    fn note_recovery(&mut self, engine: &Engine, reason: crate::runlog::Reason) {
+        use crate::runlog::{Category, Event};
+        let service = engine.state().last_service_id;
+        let mut event = Event::new(Category::Recovery, reason).wal_seq(engine.state().sequence);
+        if reason == crate::runlog::Reason::RecoveryStarted {
+            self.recovery_round = Some((Instant::now(), service));
+        } else if let Some((started, first)) = self.recovery_round.take() {
+            event = event
+                .value(
+                    "duration_ns",
+                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                )
+                .value("requests", service.saturating_sub(first));
+        } else {
+            return;
+        }
+        self.runlog.emit(event);
+    }
+    fn note_emergency(&self, engine: &Engine, commands: usize) {
+        use crate::runlog::{Category, Event, Reason, Summary};
+        self.runlog.emit(
+            Event::new(Category::Emergency, Reason::EmergencyPlanPrepared)
+                .wal_seq(engine.state().sequence)
+                .value("commands", commands as u64),
+        );
+        self.runlog.incident(
+            Reason::EmergencyPlanPrepared,
+            None,
+            Summary::of(engine.state()),
+        );
     }
     pub fn admit_stream(
         &mut self,
@@ -294,6 +333,7 @@ impl Driver {
         Ok(())
     }
     pub fn reset_recovery(&mut self, engine: &mut Engine) -> Result<()> {
+        self.note_recovery(engine, crate::runlog::Reason::RecoveryAbandoned);
         self.reads.abandon(engine)?;
         self.protection.abandon(engine)?;
         self.recovery = None;
@@ -307,6 +347,7 @@ impl Driver {
         }
     }
     pub fn begin_shutdown(&mut self, engine: &mut Engine) -> Result<()> {
+        self.note_recovery(engine, crate::runlog::Reason::RecoveryAbandoned);
         self.invalidate_pending();
         self.reads.abandon(engine)?;
         self.recovery = None;
@@ -571,6 +612,7 @@ impl Driver {
                     now,
                     timestamp,
                 )?);
+                self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
             }
             if let Some(mut recovery) = self.recovery.take() {
                 let strategy = if self.config.emergency_only {
@@ -624,8 +666,14 @@ impl Driver {
                 };
                 match progress {
                     crate::auto_recovery::Progress::Pending => self.recovery = Some(recovery),
-                    crate::auto_recovery::Progress::Recovered => self.last_recovery_ns = now,
-                    crate::auto_recovery::Progress::AccountChanged => self.last_recovery_ns = 0,
+                    crate::auto_recovery::Progress::Recovered => {
+                        self.last_recovery_ns = now;
+                        self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
+                    }
+                    crate::auto_recovery::Progress::AccountChanged => {
+                        self.last_recovery_ns = 0;
+                        self.note_recovery(engine, crate::runlog::Reason::RecoveryAccountChanged);
+                    }
                 }
                 return Ok(crate::session::Step::Progress);
             }
@@ -659,6 +707,7 @@ impl Driver {
                     }
                 };
                 if !plan.commands.is_empty() {
+                    let commands = plan.commands.len();
                     engine.apply(mm_core::engine::Event::Prepare {
                         plan,
                         now_ns: now,
@@ -671,6 +720,7 @@ impl Driver {
                             )
                             .ok_or("emergency deadline overflow")?,
                     })?;
+                    self.note_emergency(engine, commands);
                 }
             }
             if engine.state().commands.values().any(|i| {
@@ -756,6 +806,7 @@ impl Driver {
                 Ok(crate::session::Step::Progress)
             }
             mm_core::engine::Work::Emergency { plan } if !plan.commands.is_empty() => {
+                let commands = plan.commands.len();
                 engine.apply(mm_core::engine::Event::Prepare {
                     plan,
                     now_ns: now,
@@ -768,6 +819,7 @@ impl Driver {
                         )
                         .ok_or("emergency deadline overflow")?,
                 })?;
+                self.note_emergency(engine, commands);
                 Ok(crate::session::Step::Progress)
             }
             mm_core::engine::Work::FinishSession => {
