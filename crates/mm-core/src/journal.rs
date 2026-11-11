@@ -518,6 +518,7 @@ pub struct Journal {
     sealed: Vec<(u64, PathBuf, u64)>,
 }
 impl Journal {
+    #[cfg(any(test, feature = "fault-injection"))]
     fn writer(
         file: Box<dyn DurableWrite>,
         next: u64,
