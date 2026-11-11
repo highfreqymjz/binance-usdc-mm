@@ -189,6 +189,11 @@ pub enum Reason {
     WsComplianceRefused,
     WsThrottled,
     EgressRefused,
+    // Added with the ingress overload policy and the reduce-refusal backoff.
+    ReconnectIngressOverload,
+    PrivateIngressOverload,
+    HaltPublicIngressOverload,
+    HaltReduceRefusedRepeatedly,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -249,6 +254,8 @@ impl Reason {
             "compliance_halt" => Self::HaltComplianceHalt,
             "risk_budget_exceeded" => Self::HaltRiskBudgetExceeded,
             h if h == mm_core::engine::WAL_BUDGET_HALT => Self::HaltWalBudget,
+            h if h == crate::daemon::PUBLIC_OVERLOAD_HALT => Self::HaltPublicIngressOverload,
+            h if h == mm_core::engine::REDUCE_REFUSED_HALT => Self::HaltReduceRefusedRepeatedly,
             _ => Self::HaltOther,
         }
     }
@@ -356,6 +363,19 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::WsComplianceRefused, "ws_compliance_refused"),
     (Reason::WsThrottled, "ws_throttled"),
     (Reason::EgressRefused, "egress_refused"),
+    (
+        Reason::ReconnectIngressOverload,
+        "reconnect_ingress_overload",
+    ),
+    (Reason::PrivateIngressOverload, "private_ingress_overload"),
+    (
+        Reason::HaltPublicIngressOverload,
+        "halt_public_ingress_overload",
+    ),
+    (
+        Reason::HaltReduceRefusedRepeatedly,
+        "halt_reduce_refused_repeatedly",
+    ),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

@@ -105,6 +105,10 @@ fn reason_and_category_codes_are_stable() {
         "ws_compliance_refused",
         "ws_throttled",
         "egress_refused",
+        "reconnect_ingress_overload",
+        "private_ingress_overload",
+        "halt_public_ingress_overload",
+        "halt_reduce_refused_repeatedly",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);
@@ -585,4 +589,16 @@ fn model_outage_is_a_named_gate_and_in_the_summary() {
     assert_eq!(gate_of(&state, 0).0, Reason::GateBlockedModelFault);
     state.halted.insert(mm_core::engine::WAL_BUDGET_HALT.into());
     assert_eq!(gate_of(&state, 0).0, Reason::GateBlockedHalted);
+}
+
+#[test]
+fn overload_and_reduce_refusal_halts_have_codes() {
+    assert_eq!(
+        Reason::from_halt(crate::daemon::PUBLIC_OVERLOAD_HALT),
+        Reason::HaltPublicIngressOverload
+    );
+    assert_eq!(
+        Reason::from_halt(mm_core::engine::REDUCE_REFUSED_HALT),
+        Reason::HaltReduceRefusedRepeatedly
+    );
 }

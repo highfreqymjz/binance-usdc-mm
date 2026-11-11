@@ -36,6 +36,13 @@ impl Restart {
     pub fn requested(&self, connection: u32) -> bool {
         self.0.load(Ordering::Relaxed) > u64::from(connection)
     }
+    /// The latest connection named by any request.
+    pub fn latest(&self) -> Option<u32> {
+        self.0
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .and_then(|c| u32::try_from(c).ok())
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Record {

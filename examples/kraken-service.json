@@ -175,5 +175,10 @@
   "reconnects": 100,
   "private": false,
   "ping_interval_ms": 15000,
-  "silence_timeout_ms": 45000
+  "silence_timeout_ms": 45000,
+  "public_overload": {
+    "maximum": 3,
+    "window_ms": 300000,
+    "maximum_backlog_ms": 5000
+  }
 }

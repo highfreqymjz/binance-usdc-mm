@@ -86,7 +86,63 @@ pub struct ConfigFile {
     /// A connection without any inbound frame for this long is dead.
     #[serde(default = "default_silence_timeout_ms")]
     pub silence_timeout_ms: u64,
+    /// What a public ingress overload does (`OverloadConfig`).
+    #[serde(default)]
+    pub public_overload: OverloadConfig,
 }
+/// A public connection whose records cannot be queued, or wait longer than
+/// the backlog bound, is overloaded: its queued backlog is dropped, the book
+/// is invalid (the gate admits no new risk on it and resting quotes are
+/// withdrawn) and the worker subscribes afresh from a snapshot. More than
+/// `maximum` overloads within `window_ms` stop the service fail-safe. Private
+/// evidence cannot be shed: a private overload always stops the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OverloadConfig {
+    pub maximum: u32,
+    pub window_ms: u64,
+    /// Public records waiting longer than this are a backlog to shed. With
+    /// execution the delivery deadline (`recovery.health_ttl_ms`) applies.
+    pub maximum_backlog_ms: u64,
+}
+impl Default for OverloadConfig {
+    fn default() -> Self {
+        Self {
+            maximum: 3,
+            window_ms: 300_000,
+            maximum_backlog_ms: 5_000,
+        }
+    }
+}
+/// Overload instants within the configured window.
+pub(crate) struct OverloadWindow {
+    maximum: u32,
+    window: Duration,
+    events: std::collections::VecDeque<Instant>,
+}
+impl OverloadWindow {
+    pub(crate) fn new(maximum: u32, window: Duration) -> Self {
+        Self {
+            maximum,
+            window,
+            events: std::collections::VecDeque::new(),
+        }
+    }
+    /// Records an overload at `now`; true when the window now holds more
+    /// than `maximum` of them.
+    pub(crate) fn exceeded(&mut self, now: Instant) -> bool {
+        while self
+            .events
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+        {
+            self.events.pop_front();
+        }
+        self.events.push_back(now);
+        self.events.len() > self.maximum as usize
+    }
+}
+pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 fn default_wal_bytes() -> u64 {
     1 << 30
 }
@@ -250,6 +306,9 @@ impl ConfigFile {
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
         self.validate_liveness()?;
+        if self.public_overload.window_ms == 0 || self.public_overload.maximum_backlog_ms == 0 {
+            return Err("public_overload window_ms and maximum_backlog_ms must be positive".into());
+        }
         let (soft, reserved) = self.core_wal_reserves();
         if reserved > soft || soft > self.maximum_core_wal_bytes {
             return Err("invalid core WAL reserves".into());
@@ -491,6 +550,10 @@ pub(crate) fn run_with(
     let mut workers = Vec::new();
     let restart_public = stream::Restart::default();
     let restart_private = stream::Restart::default();
+    // Connections whose records could not be queued (or, public, waited past
+    // the backlog bound): set by the workers and the service.
+    let overload_public = stream::Restart::default();
+    let overload_private = stream::Restart::default();
     for private in [false, true] {
         if private && !config.private {
             continue;
@@ -518,15 +581,39 @@ pub(crate) fn run_with(
             stop: stop.clone(),
             tuning: config.stream_tuning(),
         };
+        let overload = if private {
+            overload_private.clone()
+        } else {
+            overload_public.clone()
+        };
         workers.push(std::thread::spawn(move || {
             let result = registry
                 .get(options.venue.name())
                 .ok_or("venue adapter not registered".into())
                 .and_then(|adapter| {
                     adapter.run_stream(options, &mut |r| {
-                        tx.try_send(Ok(r)).map_err(|_| {
-                            "evidence queue full or consumer closed; reconnect required".into()
-                        })
+                        let connection = r.connection;
+                        let disconnect = r.kind.ends_with("disconnect");
+                        match tx.try_send(Ok(r)) {
+                            Ok(()) => Ok(()),
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                // The service learns of the lost records from
+                                // this flag, ahead of the queued backlog.
+                                overload.request(connection);
+                                if private {
+                                    Err("private evidence queue full; service stops".into())
+                                } else if disconnect {
+                                    // Stood in for by the overload flag.
+                                    Ok(())
+                                } else {
+                                    Err("public ingress overload; fresh subscription required"
+                                        .into())
+                                }
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                Err("evidence consumer closed".into())
+                            }
+                        }
                     })
                 });
             if let Err(reason) = result {
@@ -541,6 +628,21 @@ pub(crate) fn run_with(
     let mut clean_shutdown = false;
     let mut shutdown_started_ns = None;
     let mut buffered = None;
+    // Latest public connection whose backlog is being dropped.
+    let mut shed_public: Option<u32> = None;
+    let mut dropped = 0u64;
+    let mut overloads = OverloadWindow::new(
+        config.public_overload.maximum,
+        Duration::from_millis(config.public_overload.window_ms),
+    );
+    let backlog_ns = config
+        .execution
+        .as_ref()
+        .map_or(config.public_overload.maximum_backlog_ms, |e| {
+            e.recovery.health_ttl_ms
+        })
+        .checked_mul(1_000_000)
+        .ok_or("backlog bound overflow")?;
     let result = (|| -> Result<()> {
         loop {
             // Sticky: no cancel/flatten is attempted because every request
@@ -645,12 +747,73 @@ pub(crate) fn run_with(
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
             while drained < config.queue_capacity {
+                // Overloads first: they decide what the next record is worth.
+                if overload_private.latest().is_some() {
+                    commit(&journal, &mut engine)?;
+                    runlog.emit(
+                        Log::new(Category::Connection, Reason::PrivateIngressOverload).stream(true),
+                    );
+                    session.disconnect(&mut engine, true)?;
+                    journal.append(&Evidence::Fault {
+                        private: true,
+                        reason: "private ingress overload: evidence lost".into(),
+                    })?;
+                    failures += 1;
+                    return Err(
+                        "private evidence queue overloaded; private evidence cannot be shed, \
+                         service stopped and recovery-locked"
+                            .into(),
+                    );
+                }
+                if let Some(connection) = overload_public.latest()
+                    && shed_public.is_none_or(|shed| connection > shed)
+                {
+                    shed_public = Some(connection);
+                    session.disconnect_public(&mut engine, PUBLIC_OVERLOAD_HALT)?;
+                    if let Some(driver) = &mut driver {
+                        driver.reset_recovery(&mut engine)?;
+                    }
+                    restart_public.request(connection);
+                    journal.append(&Evidence::Fault {
+                        private: false,
+                        reason: format!(
+                            "public ingress overload: backlog of connection {connection} dropped"
+                        ),
+                    })?;
+                    runlog.emit(
+                        Log::new(Category::Connection, Reason::ReconnectIngressOverload)
+                            .stream(false)
+                            .epoch(connection.into())
+                            .value("dropped", dropped),
+                    );
+                    failures += 1;
+                    if overloads.exceeded(Instant::now()) {
+                        engine.apply(Event::Trip {
+                            reason: PUBLIC_OVERLOAD_HALT.into(),
+                        })?;
+                        commit(&journal, &mut engine)?;
+                        return Err(format!(
+                            "public ingress overloaded more than {} times within {} ms; \
+                             service stopped",
+                            config.public_overload.maximum, config.public_overload.window_ms
+                        ));
+                    }
+                }
                 let received = match buffered.take().map_or_else(|| rx.try_recv(), Ok) {
                     Ok(record) => record,
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => break,
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
+                // The shed connection's queued records are dropped unjournaled:
+                // they never entered the service. Private records are kept.
+                if let Ok(record) = &received
+                    && !record.kind.starts_with("private")
+                    && shed_public.is_some_and(|shed| record.connection <= shed)
+                {
+                    dropped = dropped.saturating_add(1);
+                    continue;
+                }
                 match received {
                     Ok(record) => {
                         if let Some(driver) = &mut driver {
@@ -683,7 +846,22 @@ pub(crate) fn run_with(
                             )
                             .ok_or("service clock overflow")?;
                         latency.record(Stage::IngressLag, now.saturating_sub(record.receive_ns));
+                        // A public backlog past the bound is an overload: shed
+                        // on the next record, as a full queue would be.
+                        if !record.kind.starts_with("private")
+                            && now.saturating_sub(record.receive_ns) > backlog_ns
+                        {
+                            overload_public.request(record.connection);
+                            runlog.emit(
+                                Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
+                                    .stream(false)
+                                    .epoch(record.connection.into())
+                                    .value("lag_ns", now.saturating_sub(record.receive_ns)),
+                            );
+                            continue;
+                        }
                         if let Some(execution) = &config.execution
+                            && record.kind.starts_with("private")
                             && now.saturating_sub(record.receive_ns)
                                 > execution
                                     .recovery
@@ -691,23 +869,20 @@ pub(crate) fn run_with(
                                     .checked_mul(1_000_000)
                                     .ok_or("delivery bound overflow")?
                         {
-                            let private = record.kind.starts_with("private");
-                            session.disconnect(&mut engine, private)?;
+                            // Private evidence is never shed: the connection is
+                            // replaced and the account reconciled afresh.
+                            session.disconnect(&mut engine, true)?;
                             if let Some(driver) = &mut driver {
                                 driver.reset_recovery(&mut engine)?;
                             }
-                            if private {
-                                restart_private.request(record.connection);
-                            } else {
-                                restart_public.request(record.connection);
-                            }
+                            restart_private.request(record.connection);
                             journal.append(&Evidence::Fault {
-                                private,
+                                private: true,
                                 reason: "input delivery deadline exceeded".into(),
                             })?;
                             runlog.emit(
                                 Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
-                                    .stream(private)
+                                    .stream(true)
                                     .epoch(record.connection.into())
                                     .value("lag_ns", now.saturating_sub(record.receive_ns)),
                             );
@@ -1449,6 +1624,288 @@ mod public_restart_tests {
         })
         .unwrap();
         assert_eq!(report.records, 9);
+    }
+}
+
+#[cfg(test)]
+mod overload_tests {
+    //! Soak report, PF_XBTUSD: the ingress queue filled after 90 s and the
+    //! service stopped with "reconnect required" while its own disconnect
+    //! record could not be queued either. Policy: a public overload drops
+    //! that connection's backlog, invalidates the book and subscribes afresh;
+    //! more than `maximum` overloads within `window_ms` stop the service; a
+    //! private overload stops it at once. Same daemon path as live adapters.
+    use crate::stream::{Options, Record};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    const SNAPSHOT: &str = include_str!("../tests/fixtures/kraken/book_snapshot.json");
+
+    fn delta(i: u64) -> String {
+        serde_json::json!({"feed":"book","product_id":"PF_XBTUSD","side":"buy",
+            "seq":326_072_249u64 + i,"price":34892.5,"qty":i,"timestamp":1612269825817u64})
+        .to_string()
+    }
+
+    /// Emits (connection, kind, raw, receive_ns) and sees the service's answer.
+    type Emit<'a> = dyn FnMut(u32, &str, Option<String>, u64) -> crate::Result<()> + 'a;
+    type Script = fn(&Options, &mut Emit<'_>) -> crate::Result<()>;
+
+    #[derive(Debug)]
+    struct Flooding(Script);
+    impl crate::ExecutionAdapter for Flooding {
+        fn key(&self) -> &str {
+            "kraken"
+        }
+        fn run_stream(
+            &self,
+            options: Options,
+            callback: &mut dyn FnMut(Record) -> crate::Result<()>,
+        ) -> crate::Result<()> {
+            let mut emit = |connection: u32, kind: &str, raw: Option<String>, receive_ns: u64| {
+                callback(Record {
+                    venue: options.venue,
+                    environment: options.environment,
+                    symbol: options.symbol.clone(),
+                    connection,
+                    receive_ns,
+                    kind: kind.into(),
+                    payload: serde_json::json!({}),
+                    raw,
+                })
+            };
+            (self.0)(&options, &mut emit)
+        }
+        fn prepare(
+            &self,
+            _: &crate::ProtocolBinding,
+            _: &mm_core::engine::State,
+            _: &mm_core::joint::control::Command,
+        ) -> crate::Result<crate::execution::WireRequest> {
+            Err("fixture".into())
+        }
+        fn query_request(
+            &self,
+            _: &crate::ProtocolBinding,
+            _: &crate::rest::Client,
+            _: crate::rest::Query,
+            _: Option<&str>,
+        ) -> crate::Result<(crate::execution::WireRequest, bool)> {
+            Err("fixture".into())
+        }
+        fn capabilities(
+            &self,
+            _: &crate::ProtocolBinding,
+        ) -> crate::Result<mm_core::contracts::Capabilities> {
+            Err("fixture".into())
+        }
+    }
+
+    fn now(options: &Options) -> u64 {
+        options.base_ns + u64::try_from(options.origin.elapsed().as_nanos()).unwrap()
+    }
+
+    /// Floods `connection` until the service refuses a record.
+    fn flood(options: &Options, emit: &mut Emit<'_>, connection: u32) -> crate::Result<()> {
+        emit(connection, "public", Some(SNAPSHOT.into()), now(options))?;
+        for i in 1..=1_000_000 {
+            if emit(connection, "public", Some(delta(i)), now(options)).is_err() {
+                // As the stream worker: the session ends and its disconnect
+                // record follows. The service must not fail on it.
+                return emit(connection, "disconnect", None, now(options));
+            }
+        }
+        Err("the service kept up with the flood".into())
+    }
+
+    /// Waits for the service to shed `connection` (it asks for a restart).
+    fn shed(options: &Options, connection: u32) -> crate::Result<()> {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !options.restart.requested(connection) {
+            if Instant::now() > until {
+                return Err("overloaded connection never shed".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The worker's reconnect delay.
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    }
+
+    struct Run {
+        dir: tempfile::TempDir,
+        report: crate::Result<super::Report>,
+    }
+    impl Run {
+        fn payloads(&self, name: &str) -> Vec<serde_json::Value> {
+            mm_core::journal::Journal::read(&self.dir.path().join(name), 1 << 23)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.payload)
+                .collect()
+        }
+        fn faults(&self) -> Vec<String> {
+            self.payloads("raw.wal")
+                .iter()
+                .filter_map(|p| p.get("Fault"))
+                .map(|f| f["reason"].as_str().unwrap().to_owned())
+                .collect()
+        }
+        fn core_has(&self, kind: &str, reason: &str) -> bool {
+            self.payloads("core.wal")
+                .iter()
+                .filter_map(|p| p.get(kind))
+                .any(|e| e["reason"] == reason)
+        }
+    }
+
+    fn serve(script: Script, edit: impl FnOnce(&mut serde_json::Value)) -> Run {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        v["core_wal"] = dir.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.path().join("stop").to_str().unwrap().into();
+        // A small queue and one fsync per record: the flood outruns it.
+        v["queue_capacity"] = 8.into();
+        v["wal_group_commit"] =
+            serde_json::json!({"enabled": false, "maximum_records": 1, "maximum_age_ms": 1});
+        edit(&mut v);
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Flooding(script)));
+        let report = super::run_with(config, false, None, None, Arc::new(registry));
+        Run { dir, report }
+    }
+
+    #[test]
+    fn public_overload_drops_the_backlog_and_subscribes_afresh() {
+        let run = serve(
+            |options, emit| {
+                flood(options, emit, 0)?;
+                shed(options, 0)?;
+                // The successor's snapshot and data are taken again.
+                emit(1, "public", Some(SNAPSHOT.into()), now(options))?;
+                for i in 1..=3 {
+                    emit(1, "public", Some(delta(i)), now(options))?;
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+        let report = run.report.as_ref().unwrap();
+        assert!(report.failures >= 1);
+        assert!(
+            !report
+                .halted
+                .contains(&"public_ingress_overload".to_owned()),
+            "{:?}",
+            report.halted
+        );
+        assert!(run.core_has("BookInvalid", "public_ingress_overload"));
+        assert!(
+            run.faults().iter().any(|f| f.contains("overload")),
+            "{:?}",
+            run.faults()
+        );
+        // The successor's records were journaled and applied.
+        let inputs: Vec<_> = run
+            .payloads("raw.wal")
+            .into_iter()
+            .filter_map(|p| p.get("Input").cloned())
+            .collect();
+        assert_eq!(
+            inputs
+                .iter()
+                .filter(|i| i["connection"] == 1 && i["kind"] == "public")
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn repeated_public_overload_stops_the_service_fail_safe() {
+        let run = serve(
+            |options, emit| {
+                flood(options, emit, 0)?;
+                shed(options, 0)?;
+                flood(options, emit, 1)?;
+                // The service stops; nothing more is accepted.
+                std::thread::sleep(Duration::from_millis(500));
+                Ok(())
+            },
+            |v| v["public_overload"] = serde_json::json!({"maximum": 1, "window_ms": 300_000}),
+        );
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("overload"), "{error}");
+        assert!(run.core_has("Trip", "public_ingress_overload"));
+    }
+
+    #[test]
+    fn private_overload_stops_the_service_at_once() {
+        let run = serve(
+            |options, emit| {
+                if !options.private {
+                    // A quiet public connection.
+                    std::thread::sleep(Duration::from_secs(2));
+                    return Ok(());
+                }
+                for _ in 0..1_000_000 {
+                    if emit(0, "private_heartbeat", None, now(options)).is_err() {
+                        let _ = emit(0, "private_disconnect", None, now(options));
+                        return Err("private evidence refused".into());
+                    }
+                }
+                Err("the service kept up with the flood".into())
+            },
+            |v| v["private"] = true.into(),
+        );
+        let error = run.report.as_ref().err().unwrap();
+        assert!(error.contains("private"), "{error}");
+        assert!(
+            run.faults().iter().any(|f| f.contains("overload")),
+            "{:?}",
+            run.faults()
+        );
+    }
+
+    #[test]
+    fn public_only_backlog_is_bounded() {
+        let run = serve(
+            |options, emit| {
+                let read = now(options);
+                emit(0, "public", Some(SNAPSHOT.into()), read)?;
+                // Read long ago: the service holds these well past the bound.
+                std::thread::sleep(Duration::from_millis(300));
+                for i in 1..=3 {
+                    emit(0, "public", Some(delta(i)), read + i)?;
+                }
+                shed(options, 0)?;
+                emit(1, "public", Some(SNAPSHOT.into()), now(options))?;
+                Ok(())
+            },
+            |v| v["public_overload"] = serde_json::json!({"maximum_backlog_ms": 100}),
+        );
+        let report = run.report.as_ref().unwrap();
+        assert!(report.failures >= 1);
+        assert!(run.core_has("BookInvalid", "public_ingress_overload"));
+    }
+
+    #[test]
+    fn overload_window_counts_only_recent_events() {
+        let mut window = super::OverloadWindow::new(3, Duration::from_secs(300));
+        let t = Instant::now();
+        assert!(!window.exceeded(t));
+        assert!(!window.exceeded(t + Duration::from_secs(1)));
+        assert!(!window.exceeded(t + Duration::from_secs(2)));
+        // The fourth within five minutes stops the service.
+        assert!(window.exceeded(t + Duration::from_secs(3)));
+        let mut window = super::OverloadWindow::new(3, Duration::from_secs(300));
+        for minute in 0..10 {
+            assert!(!window.exceeded(t + Duration::from_secs(minute * 120)));
+        }
     }
 }
 

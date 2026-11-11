@@ -587,12 +587,18 @@ impl Session {
                 reason: "private_connection_lost".into(),
             })?;
         } else {
-            self.last_public_transport_ns = 0;
-            self.market.disconnect();
-            engine.apply(Event::BookInvalid {
-                reason: "public_connection_lost".into(),
-            })?;
+            self.disconnect_public(engine, "public_connection_lost")?;
         }
+        Ok(())
+    }
+    /// The public connection's evidence ends here: the book is invalid until
+    /// a fresh snapshot, for `reason`.
+    pub fn disconnect_public(&mut self, engine: &mut Engine, reason: &str) -> Result<()> {
+        self.last_public_transport_ns = 0;
+        self.market.disconnect();
+        engine.apply(Event::BookInvalid {
+            reason: reason.into(),
+        })?;
         Ok(())
     }
     pub fn transport_deadlines(&self, ttl_ns: u64) -> Option<(u64, u64)> {
