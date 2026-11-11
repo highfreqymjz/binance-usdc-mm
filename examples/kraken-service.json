@@ -185,5 +185,17 @@
     "maximum": 3,
     "window_ms": 300000,
     "maximum_backlog_ms": 5000
+  },
+  "core_wal_segment_bytes": 67108864,
+  "core_wal_checkpoint": {
+    "enabled": true,
+    "every_records": 200000,
+    "every_bytes": 67108864,
+    "retained": 2
+  },
+  "evidence_wal_segment_bytes": 67108864,
+  "evidence_wal_retained_segments": 1,
+  "archive_retention": {
+    "maximum_bytes": 34359738368
   }
 }

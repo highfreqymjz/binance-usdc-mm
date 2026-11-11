@@ -110,6 +110,8 @@ pub enum Category {
     Recovery,
     Latency,
     Runlog,
+    /// Core checkpoints, archiving and archive retention.
+    Wal,
 }
 
 /// Stable reason codes. Renaming a variant breaks log consumers; add instead.
@@ -199,6 +201,13 @@ pub enum Reason {
     // Added with ingress queue and WAL commit observability.
     LatencyWalCommit,
     IngressBatch,
+    // Added with core checkpoints and archive retention.
+    CoreCheckpoint,
+    CoreCheckpointFailed,
+    ResumeCheckpoint,
+    CheckpointRejected,
+    ArchivePruned,
+    ArchivePruneFailed,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -387,6 +396,12 @@ const REASON_CODES: &[(Reason, &str)] = &[
     ),
     (Reason::LatencyWalCommit, "latency_wal_commit"),
     (Reason::IngressBatch, "ingress_batch"),
+    (Reason::CoreCheckpoint, "core_checkpoint"),
+    (Reason::CoreCheckpointFailed, "core_checkpoint_failed"),
+    (Reason::ResumeCheckpoint, "resume_checkpoint"),
+    (Reason::CheckpointRejected, "checkpoint_rejected"),
+    (Reason::ArchivePruned, "archive_pruned"),
+    (Reason::ArchivePruneFailed, "archive_prune_failed"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

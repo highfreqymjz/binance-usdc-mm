@@ -8,8 +8,8 @@ use crate::{
     stream::{self, Record},
 };
 use mm_core::{
-    engine::{Config, Engine, Event, WAL_BUDGET_HALT},
-    journal::{Class, GroupCommit, Journal, TailPolicy, TornTail},
+    engine::{CheckpointPolicy, Config, Engine, Event, WAL_BUDGET_HALT},
+    journal::{ArchiveLimit, Class, GroupCommit, Journal, TailPolicy, TornTail},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -45,12 +45,19 @@ pub struct ConfigFile {
     /// Group commit of public observation records in both WALs.
     #[serde(default)]
     pub wal_group_commit: GroupCommitConfig,
-    /// Rotate the core WAL into segment files of about this size. Every
-    /// segment stays in the chain and in the byte budget: the core resumes by
-    /// replaying from its first record and has no checkpoint to cover older
-    /// segments yet. None (default): one file.
+    /// Rotate the core WAL into segment files of about this size. With
+    /// checkpoints, sealed segments a retained checkpoint covers move to
+    /// `archive/` and leave the byte budget; without rotation nothing can be
+    /// archived. None (default): one file.
     #[serde(default)]
     pub core_wal_segment_bytes: Option<u64>,
+    /// Kernel state checkpoints of the core WAL (default on).
+    #[serde(default)]
+    pub core_wal_checkpoint: CheckpointConfig,
+    /// Bounds on each WAL's archived segments; beyond them the oldest are
+    /// deleted, and every deletion is logged. Default: keep everything.
+    #[serde(default)]
+    pub archive_retention: ArchiveLimit,
     /// Rotate the evidence WAL into segment files of about this size.
     #[serde(default)]
     pub evidence_wal_segment_bytes: Option<u64>,
@@ -140,6 +147,39 @@ impl OverloadWindow {
         }
         self.events.push_back(now);
         self.events.len() > self.maximum as usize
+    }
+}
+/// Kernel checkpoints of the core WAL. A checkpoint is written after the
+/// loop's commit once either interval has passed; resume starts from the
+/// newest one that verifies and replays only the records after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CheckpointConfig {
+    pub enabled: bool,
+    pub every_records: u64,
+    pub every_bytes: u64,
+    /// Checkpoints kept. Core segments are archived only once this many
+    /// exist, and only those the oldest kept one covers, so every kept
+    /// checkpoint can still be resumed from.
+    pub retained: usize,
+}
+impl Default for CheckpointConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            every_records: 200_000,
+            every_bytes: 64 << 20,
+            retained: 2,
+        }
+    }
+}
+impl CheckpointConfig {
+    fn policy(&self) -> Option<CheckpointPolicy> {
+        self.enabled.then_some(CheckpointPolicy {
+            every_records: self.every_records,
+            every_bytes: self.every_bytes,
+            retained: self.retained,
+        })
     }
 }
 pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
@@ -341,6 +381,24 @@ impl ConfigFile {
         {
             return Err("core WAL soft watermark leaves no room for one record".into());
         }
+        if let Some(policy) = self.core_wal_checkpoint.policy() {
+            policy.validate()?;
+            // Steady state with archiving: segment 0, the segments since the
+            // oldest kept checkpoint and the active one stay in place. They
+            // must fit below the soft watermark, or the budget still halts.
+            if let Some(segment) = self.core_wal_segment_bytes {
+                let resident = (policy.retained as u64)
+                    .saturating_mul(policy.every_bytes)
+                    .saturating_add(segment.saturating_mul(3));
+                if resident > self.maximum_core_wal_bytes - soft {
+                    return Err(format!(
+                        "core WAL checkpoints keep up to {resident} bytes in place, above the \
+                         soft watermark of {} bytes",
+                        self.maximum_core_wal_bytes - soft
+                    ));
+                }
+            }
+        }
         // A service that can hold orders must be able to leave; refuse to
         // start rather than discover the missing capability in an emergency.
         if self.execution.is_some() {
@@ -405,14 +463,16 @@ pub(crate) fn run_with(
         return Err("remove existing stop file before starting service".into());
     }
     let mut repaired_tails = Vec::new();
+    let mut resumed_from = None;
     let mut engine = if resume {
-        let (engine, repaired) = Engine::resume_with_policy(
+        let resumed = Engine::resume_report(
             &config.core_wal,
             config.maximum_record_bytes,
             config.wal_tail_policy,
         )?;
-        repaired_tails.extend(repaired);
-        engine
+        repaired_tails.extend(resumed.repaired);
+        resumed_from = Some(resumed.origin);
+        resumed.engine
     } else {
         Engine::create(
             &config.core_wal,
@@ -421,6 +481,7 @@ pub(crate) fn run_with(
         )?
     };
     engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
+    engine.set_checkpoint_policy(config.core_wal_checkpoint.policy())?;
     engine.set_journal_maximum_bytes(config.maximum_core_wal_bytes)?;
     let (soft, reserved) = config.core_wal_reserves();
     engine.set_journal_reserves(soft, reserved)?;
@@ -515,6 +576,40 @@ pub(crate) fn run_with(
             .map_or(u64::MAX, |r| r.latency_window_ms),
     );
     watch.observe(&runlog, engine.state(), base_ns);
+    if let Some(origin) = &resumed_from {
+        for reason in &origin.rejected {
+            runlog.emit(Log::new(Category::Wal, Reason::CheckpointRejected).detail(reason));
+            eprintln!("core checkpoint rejected: {reason}");
+        }
+        let mut event = Log::new(Category::Wal, Reason::ResumeCheckpoint)
+            .wal_seq(engine.state().sequence)
+            .value("replayed", origin.replayed)
+            .value("rejected", origin.rejected.len() as u64);
+        if let Some(checkpoint) = origin.checkpoint {
+            event = event.value("checkpoint", checkpoint);
+        }
+        runlog.emit(event);
+    }
+    // Deletions beyond the archive bounds, each one logged.
+    let retire = |runlog: &crate::runlog::RunLog, wal: &Path| match mm_core::journal::prune_archive(
+        wal,
+        config.archive_retention,
+    ) {
+        Ok(pruned) => {
+            for segment in pruned {
+                runlog.emit(
+                    Log::new(Category::Wal, Reason::ArchivePruned)
+                        .detail(&wal.file_name().unwrap_or_default().to_string_lossy())
+                        .value("segment", segment.index)
+                        .value("bytes", segment.bytes),
+                );
+            }
+        }
+        // History only: the chain and the budget do not depend on it.
+        Err(reason) => {
+            runlog.emit(Log::new(Category::Wal, Reason::ArchivePruneFailed).detail(&reason))
+        }
+    };
     let control = config
         .control_socket
         .as_ref()
@@ -751,7 +846,14 @@ pub(crate) fn run_with(
             // the safety/lease driver tick: the driver runs every loop iteration,
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
+            // A due checkpoint ends the batch early, so checkpoints follow
+            // the record count however the ingress is batched.
+            let mut checkpoint_cut = false;
             while drained < config.queue_capacity {
+                if engine.checkpoint_due() {
+                    checkpoint_cut = true;
+                    break;
+                }
                 // Overloads first: they decide what the next record is worth.
                 if overload_private.latest().is_some() {
                     commit(&journal, &mut engine)?;
@@ -1038,12 +1140,46 @@ pub(crate) fn run_with(
             commit(&journal, &mut engine)?;
             latency.record_since(Stage::WalCommit, committing);
             if let Some(keep) = config.evidence_wal_retained_segments {
-                journal.with(|j| {
+                let archived = journal.with(|j| {
                     if j.sealed_segments() > keep + 1 {
-                        j.archive_sealed(keep)?;
+                        return j.archive_sealed(keep);
                     }
-                    Ok(())
+                    Ok(Vec::new())
                 })?;
+                if !archived.is_empty() {
+                    retire(&runlog, &config.evidence_wal);
+                }
+            }
+            if engine.checkpoint_due() {
+                let started = Instant::now();
+                match engine.checkpoint() {
+                    Ok(report) => {
+                        runlog.emit(
+                            Log::new(Category::Wal, Reason::CoreCheckpoint)
+                                .wal_seq(engine.state().sequence)
+                                .value("record", report.sequence)
+                                .value("bytes", report.bytes)
+                                .value("archived", report.archived.len() as u64)
+                                .value("removed", report.removed.len() as u64)
+                                .value(
+                                    "elapsed_us",
+                                    u64::try_from(started.elapsed().as_micros())
+                                        .unwrap_or(u64::MAX),
+                                ),
+                        );
+                        if !report.archived.is_empty() {
+                            retire(&runlog, &config.core_wal);
+                        }
+                    }
+                    // A missing checkpoint only leaves the WAL to grow toward
+                    // its budget; a failed commit has poisoned the journal
+                    // and the next durable record stops the service.
+                    Err(reason) => runlog.emit(
+                        Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                            .wal_seq(engine.state().sequence)
+                            .detail(&reason),
+                    ),
+                }
             }
             let now = base_ns
                 .checked_add(
@@ -1051,7 +1187,7 @@ pub(crate) fn run_with(
                         .map_err(|_| "reactor clock overflow")?,
                 )
                 .ok_or("reactor clock overflow")?;
-            let no_backlog = drained < config.queue_capacity;
+            let no_backlog = drained < config.queue_capacity && !checkpoint_cut;
             if no_backlog
                 && shutdown_deadline.is_none()
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
@@ -1667,6 +1803,193 @@ mod public_restart_tests {
         assert!(resumed.core_sequence > report.core_sequence);
     }
 
+    fn checkpointed(
+        dir: &std::path::Path,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> super::ConfigFile {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.join("stop").to_str().unwrap().into();
+        v["core_wal_segment_bytes"] = (4u64 << 10).into();
+        v["core_wal_checkpoint"] = serde_json::json!({"enabled": true, "every_records": 50, "every_bytes": 1u64 << 20, "retained": 2});
+        v["archive_retention"] = serde_json::json!({});
+        // Small segments mean many fsyncs; a slow test host is not an overload.
+        v["public_overload"]["maximum_backlog_ms"] = 600_000.into();
+        v["runlog"] = serde_json::json!({ "directory": dir.join("runlog") });
+        edit(&mut v);
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        config.validate().unwrap();
+        config
+    }
+    fn run_on(config: &super::ConfigFile, resume: bool, script: Script) -> super::Report {
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Scripted(script)));
+        let config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        super::run_with(config, resume, None, None, Arc::new(registry)).unwrap()
+    }
+    fn names(dir: &std::path::Path, prefix: &str) -> Vec<String> {
+        let mut found: Vec<_> = std::fs::read_dir(dir)
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with(prefix))
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort();
+        found
+    }
+    fn runlog(dir: &std::path::Path) -> Vec<serde_json::Value> {
+        names(&dir.join("runlog"), "runlog-")
+            .iter()
+            .flat_map(|n| {
+                std::fs::read_to_string(dir.join("runlog").join(n))
+                    .unwrap()
+                    .lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect::<Vec<serde_json::Value>>()
+            })
+            .collect()
+    }
+    type Emit<'a> = dyn FnMut(u32, &str, Option<String>, u64) + 'a;
+    fn flood(options: &Options, emit: &mut Emit<'_>) -> crate::Result<()> {
+        emit(0, "public", Some(SNAPSHOT.into()), now(options));
+        for i in 1..=450 {
+            emit(0, "public", Some(delta(i)), now(options));
+        }
+        Ok(())
+    }
+
+    /// Production path: the daemon checkpoints and archives the core WAL,
+    /// and the state a resume builds from the newest checkpoint and the
+    /// retained tail equals a full replay of every record.
+    #[test]
+    fn daemon_checkpoints_archive_the_core_wal_and_equal_a_full_replay() {
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |_| {});
+        let report = run_on(&config, false, flood);
+        assert_eq!((report.records, report.failures), (451, 0));
+        let archived = names(&t.path().join("archive"), "core.wal.seg");
+        assert!(archived.len() >= 2, "{archived:?}");
+        let checkpoints = names(t.path(), "core.wal.ckpt");
+        assert_eq!(checkpoints.len(), 2, "{checkpoints:?}");
+        let logged: Vec<_> = runlog(t.path())
+            .into_iter()
+            .filter(|r| r["reason"] == "core_checkpoint")
+            .collect();
+        assert!(logged.len() >= 3, "{}", logged.len());
+        assert_eq!(logged[0]["category"], "wal");
+        // The full chain, put back together without checkpoints.
+        let full = tempfile::tempdir().unwrap();
+        for name in names(t.path(), "core.wal") {
+            if !name.contains(".ckpt") {
+                std::fs::copy(t.path().join(&name), full.path().join(&name)).unwrap();
+            }
+        }
+        for name in &archived {
+            std::fs::copy(t.path().join("archive").join(name), full.path().join(name)).unwrap();
+        }
+        let replay = mm_core::engine::Engine::resume_report(
+            &full.path().join("core.wal"),
+            config.maximum_record_bytes,
+            mm_core::journal::TailPolicy::Strict,
+        )
+        .unwrap();
+        assert_eq!(replay.origin.checkpoint, None);
+        let copy = tempfile::tempdir().unwrap();
+        for name in names(t.path(), "core.wal") {
+            std::fs::copy(t.path().join(&name), copy.path().join(&name)).unwrap();
+        }
+        let resumed = mm_core::engine::Engine::resume_report(
+            &copy.path().join("core.wal"),
+            config.maximum_record_bytes,
+            mm_core::journal::TailPolicy::Strict,
+        )
+        .unwrap();
+        assert!(resumed.origin.checkpoint.is_some());
+        assert!(resumed.origin.replayed < 100, "{:?}", resumed.origin);
+        assert_eq!(
+            mm_core::checkpoint::digest(resumed.engine.state()).unwrap(),
+            mm_core::checkpoint::digest(replay.engine.state()).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(resumed.engine.state()).unwrap(),
+            serde_json::to_value(replay.engine.state()).unwrap()
+        );
+    }
+
+    /// Archive retention deletes the oldest archived segments, logs each,
+    /// and the service resumes from its checkpoint afterwards.
+    #[test]
+    fn archive_retention_prunes_with_a_log_and_the_service_resumes() {
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["evidence_wal_segment_bytes"] = (16u64 << 10).into();
+            v["evidence_wal_retained_segments"] = 1.into();
+            v["archive_retention"] = serde_json::json!({"maximum_segments": 2});
+        });
+        let report = run_on(&config, false, flood);
+        let faults: Vec<_> = payloads(&t.path().join("raw.wal"))
+            .into_iter()
+            .filter(|p| p.get("Fault").is_some())
+            .collect();
+        assert_eq!((report.records, report.failures), (451, 0), "{faults:?}");
+        assert_eq!(names(&t.path().join("archive"), "core.wal.seg").len(), 2);
+        assert_eq!(names(&t.path().join("archive"), "raw.wal.seg").len(), 2);
+        let log = runlog(t.path());
+        let pruned: Vec<_> = log
+            .iter()
+            .filter(|r| r["reason"] == "archive_pruned")
+            .collect();
+        assert!(
+            pruned.iter().any(|r| r["detail"] == "core.wal"),
+            "{pruned:?}"
+        );
+        assert!(
+            pruned.iter().any(|r| r["detail"] == "raw.wal"),
+            "{pruned:?}"
+        );
+        assert!(
+            pruned
+                .iter()
+                .all(|r| r["values"]["bytes"].as_u64().unwrap() > 0)
+        );
+        let resumed = run_on(&config, true, |options, emit| {
+            emit(1, "public", Some(SNAPSHOT.into()), now(options));
+            Ok(())
+        });
+        assert_eq!((resumed.records, resumed.failures), (1, 0));
+        assert!(resumed.core_sequence > report.core_sequence);
+        let origin = runlog(t.path())
+            .into_iter()
+            .find(|r| r["reason"] == "resume_checkpoint")
+            .expect("resume origin logged");
+        assert!(
+            origin["values"]["checkpoint"].as_u64().is_some(),
+            "{origin}"
+        );
+        assert_eq!(origin["values"]["rejected"], 0);
+    }
+
+    #[test]
+    fn checkpoints_must_keep_the_core_wal_below_its_soft_watermark() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v = serde_json::to_value(checkpointed(t.path(), |_| {})).unwrap();
+        v["maximum_core_wal_bytes"] = (1u64 << 30).into();
+        v["core_wal_segment_bytes"] = (64u64 << 20).into();
+        v["core_wal_checkpoint"]["every_bytes"] = (512u64 << 20).into();
+        let config: super::ConfigFile = serde_json::from_value(v.clone()).unwrap();
+        let refused = config.validate().unwrap_err();
+        assert!(refused.contains("soft watermark"), "{refused}");
+        v["core_wal_checkpoint"]["every_bytes"] = (64u64 << 20).into();
+        let config: super::ConfigFile = serde_json::from_value(v.clone()).unwrap();
+        config.validate().unwrap();
+        v["core_wal_checkpoint"]["retained"] = 0.into();
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        assert!(config.validate().is_err());
+    }
+
     #[test]
     fn ingress_lag_alone_does_not_restart_the_public_connection() {
         let report = serve_with(
@@ -1719,6 +2042,8 @@ mod public_restart_tests {
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
         v["maximum_record_bytes"] = (16u64 << 10).into();
         v["maximum_core_wal_bytes"] = (400u64 << 10).into();
+        // The budget must fill: no checkpoint retires core segments here.
+        v["core_wal_checkpoint"]["enabled"] = false.into();
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         let mut registry = crate::registry::AdapterRegistry::new();
         registry.register(
