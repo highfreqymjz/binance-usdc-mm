@@ -1,0 +1,1583 @@
+//! Safe-exit channel regressions driven through the production engine path:
+//! every order below is created by the QVI controller decision, admitted with
+//! `take_command`, and resolved by receipt/fill events.
+use mm_core::{
+    engine::{AccountHealth, CommandStatus, Config, Engine, Event, Receipt},
+    joint::{
+        belief_qvi::{Affine, InterventionSpec, Reset, RiskBudget},
+        compile::Program,
+        control::{Action, Command, Delivered, Plan},
+        controller::fingerprint,
+        market::OrderKey,
+        qvi::State,
+        qvi_runtime::{Feature, mode_signature},
+    },
+    ledger::Trade,
+    request_budget::{CounterSnapshot, TimeRange},
+};
+use std::collections::BTreeMap;
+
+const MS: u64 = 1_000_000;
+const TIME: TimeRange = TimeRange {
+    lower_ms: 0,
+    upper_ms: 0,
+};
+
+fn config(limit: bool, market: bool) -> Config {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let mut config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    let caps = &mut config.contract.capabilities;
+    caps.post_only = true;
+    caps.cancel = true;
+    caps.reduce_only_limit = limit;
+    caps.reduce_only_market = market;
+    if market {
+        config.contract.market_limits = Some(config.contract.limits.clone());
+    }
+    config.contract.fee_schedule = Some(fees(0));
+    config
+}
+
+/// Maker fee in 1/1000 bp for the fixture's account and product.
+fn fees(maker_fee_millibp: i64) -> mm_core::contracts::FeeSchedule {
+    serde_json::from_value(serde_json::json!({
+        "venue": "binance", "instrument": "BTCUSDC", "account": "synthetic",
+        "source": "synthetic-only", "version": 1, "effective_ms": 1, "expires_ms": null,
+        "maker_fee_millibp": maker_fee_millibp, "taker_fee_millibp": 5000,
+        "fee_currency": "USDC", "eligible": true, "rounding_scale": 8
+    }))
+    .unwrap()
+}
+
+/// Adds one path-risk axis to every affine map of the checked-in example.
+fn widen(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                match k.as_str() {
+                    "coefficients" => x.as_array_mut().unwrap().push(serde_json::json!(0.0)),
+                    "scale" => x.as_array_mut().unwrap().push(serde_json::json!(1.0)),
+                    "shift" => x.as_array_mut().unwrap().push(serde_json::json!(0.0)),
+                    _ => widen(x),
+                }
+            }
+            for k in ["drift", "variance"] {
+                if let Some(a) = m.get_mut(k).and_then(|a| a.as_array_mut()) {
+                    a.push(
+                        serde_json::json!({"intercept":0,"coefficients":[0.0,0.0],"nonlinear":[]}),
+                    );
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(widen),
+        _ => {}
+    }
+}
+
+fn zero() -> Affine {
+    Affine {
+        intercept: 0.,
+        coefficients: vec![0., 0.],
+        nonlinear: vec![],
+    }
+}
+
+fn health(engine: &Engine, now: u64) -> AccountHealth {
+    let until = now + 900 * MS;
+    AccountHealth {
+        observed_ns: now,
+        valid_until_ns: until,
+        mark_price: 500,
+        equity: 10_000_000,
+        free_margin: 10_000_000,
+        reconciled_position: engine.state().ledger.position,
+        facts_version: engine.state().sequence + 1,
+        public_valid_until_ns: until,
+        private_valid_until_ns: until,
+        strategy_valid_until_ns: until,
+        transport_valid_until_ns: until,
+        book_epoch: engine.state().book.epoch,
+        book_sequence: engine.state().book.sequence,
+    }
+}
+
+fn snapshot(engine: &Engine, now: u64, orders: Vec<mm_core::recovery::OrderFact>) -> Event {
+    Event::Reconciliation(Box::new(mm_core::recovery::Snapshot {
+        identity: engine.state().config.contract.identity.clone(),
+        started_ns: now,
+        completed_ns: now,
+        private_watermarks: BTreeMap::from([("private/test".into(), 1)]),
+        complete_orders: true,
+        complete_fills: true,
+        complete_cash: true,
+        position: engine.state().ledger.position,
+        equivalent_cash: engine.state().ledger.cash_product_atoms,
+        money_decimals: engine.state().config.contract.money_decimals,
+        orders,
+        evidence_hash: "f".repeat(64),
+    }))
+}
+
+struct Fixture {
+    engine: Engine,
+    directory: std::path::PathBuf,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// Reconciled, healthy, deadman-armed engine whose controller has just
+/// decided a one-lot post-only bid (command 1, order 1) at tick 99, the touch
+/// of a 495/505 book (2 ticks wide).
+fn decided(name: &str, config: Config) -> Fixture {
+    let directory = std::env::temp_dir().join(format!(
+        "safe-exit-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let mut engine = Engine::create(&directory.join("state.wal"), config, 1_000_000).unwrap();
+    engine
+        .apply(Event::BookSnapshot(mm_core::facts::Snapshot {
+            epoch: 1,
+            sequence: 1,
+            receive_ns: 0,
+            bids: vec![mm_core::facts::Level {
+                price: 495,
+                quantity: 1,
+            }],
+            asks: vec![mm_core::facts::Level {
+                price: 505,
+                quantity: 1,
+            }],
+            coverage: mm_core::facts::Coverage {
+                bid_floor: 495,
+                ask_ceiling: 505,
+            },
+        }))
+        .unwrap();
+    engine
+        .apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+            run_id: "test".into(),
+            identity: engine.state().config.contract.identity.clone(),
+            source: "private/test".into(),
+            sequence: 1,
+            receive_ns: 0,
+            wall_time_ns: 0,
+            exchange_time_ns: None,
+            evidence_hash: "e".repeat(64),
+            facts: vec![],
+            delivered: None,
+            continuous: None,
+        })))
+        .unwrap();
+    engine
+        .apply(Event::RequestCounters {
+            time: TIME,
+            counters: vec![CounterSnapshot {
+                dimension: "account".into(),
+                window_start_ms: 0,
+                used: 0,
+            }],
+        })
+        .unwrap();
+    engine.apply(snapshot(&engine, 0, vec![])).unwrap();
+    engine.apply(Event::Health(health(&engine, 0))).unwrap();
+    engine.apply(Event::DeadmanRequested { now_ns: 0 }).unwrap();
+    engine
+        .apply(Event::DeadmanConfirmed {
+            now_ns: 0,
+            generation: 1,
+            countdown_ms: 10_000,
+        })
+        .unwrap();
+
+    let mut json: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/observed-local-model.json")).unwrap();
+    widen(&mut json);
+    json["dimension"] = serde_json::json!(2);
+    json["domain"]["axes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!([0.0, 1.0]));
+    json["domain"]["maximum_nodes"] = serde_json::json!(100);
+    let mut program: Program = serde_json::from_value(json).unwrap();
+    program.identity = engine.state().config.contract.identity.clone();
+    program.contract = Some(engine.state().config.contract.clone());
+    program.binding.mode_signatures = vec![mode_signature(engine.state()).unwrap()];
+    program.binding.features = vec![Feature::RiskBudget { index: 0 }];
+    let mut submitted = program.modes[0].clone();
+    submitted.resource_rank = 0;
+    program.modes.push(submitted);
+    program.domain.modes = 2;
+    program.binding.mode_signatures.push("c".repeat(64));
+    program.risk_budgets = vec![RiskBudget {
+        axis: 1,
+        terminal_loss: vec![vec![zero(), zero()], vec![zero(), zero()]],
+        minimum: 0.,
+        maximum: 1.,
+    }];
+    program.modes[0].interventions.push(InterventionSpec {
+        id: "post".into(),
+        plan: Plan {
+            commands: vec![Command {
+                id: 1,
+                after_ack: vec![],
+                action: Action::Post {
+                    key: OrderKey {
+                        id: 1,
+                        generation: 1,
+                    },
+                    side: 1,
+                    price: 99,
+                    lots: 1,
+                },
+            }],
+        },
+        reset: Reset {
+            mode: 1,
+            scale: vec![1., 1.],
+            shift: vec![0., 0.],
+            couplings: vec![],
+        },
+        // Synthetic reward so the controller selects the post; not a calibrated model.
+        wealth: Affine {
+            intercept: 100.,
+            coefficients: vec![0., 0.],
+            nonlinear: vec![],
+        },
+    });
+    let mut artifact = program.compile().unwrap().artifact;
+    let e = &mut artifact.value.error;
+    e.interpolation = Some(0.);
+    e.time_discretization = Some(0.);
+    e.state_truncation = Some(0.);
+    e.action_restriction = Some(0.);
+    e.belief_compression = Some(0.);
+    e.statistical = Some(0.);
+    e.structural = Some(0.);
+    let model_hash = fingerprint(&artifact.model).unwrap();
+    engine.install_continuous(artifact, vec![1.]).unwrap();
+    let delivered = Delivered {
+        time: 0.,
+        bids: BTreeMap::new(),
+        asks: BTreeMap::new(),
+        reference: 100.,
+        inventory: 0,
+        cash: 1000.,
+        remaining: BTreeMap::new(),
+        acknowledged: Default::default(),
+        cumulative_fills: BTreeMap::new(),
+        order_generations: BTreeMap::new(),
+        terminal_orders: Default::default(),
+        market_source_time: 0.,
+    };
+    engine
+        .apply(Event::ObservedPrior {
+            initial: Box::new(State {
+                mode: 0,
+                coordinates: vec![0.5, 1.],
+            }),
+            received: Box::new(delivered.clone()),
+            model_hash,
+            evidence_hash: "b".repeat(64),
+            now_ns: 0,
+        })
+        .unwrap();
+    let proposal = engine.decide_continuous(delivered, 0).unwrap();
+    assert_eq!(proposal.plan.commands.len(), 1);
+    Fixture { engine, directory }
+}
+/// As `posted`, with the bid admitted for sending.
+fn posted(name: &str, config: Config) -> Fixture {
+    let f = decided(name, config);
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Prepared
+    );
+    f
+}
+
+fn receipt(command_id: u64, total: i64, filled: i64, terminal: bool) -> Event {
+    Event::Receipt(Receipt {
+        command_id,
+        accepted: true,
+        total,
+        filled,
+        terminal,
+        evidence: format!("order-{command_id}"),
+    })
+}
+
+fn fill(order_id: u64, id: u64, side: i64, quantity: i64, fee: Option<i128>) -> Event {
+    Event::Fill {
+        order_id,
+        trade: Trade {
+            symbol: "BTCUSDC".into(),
+            id,
+            side,
+            quantity,
+            price: 495,
+            fee,
+        },
+    }
+}
+
+/// Long one lot through the controller's bid: admitted, acknowledged as
+/// resting, then fully executed by one private fill.
+fn long_one(name: &str, config: Config, fee: Option<i128>) -> Fixture {
+    let mut f = posted(name, config);
+    f.engine.take_command(1, MS, TIME).unwrap();
+    f.engine.apply(receipt(1, 1, 0, false)).unwrap();
+    f.engine.apply(fill(1, 7, 1, 1, fee)).unwrap();
+    assert_eq!(f.engine.state().ledger.position, 1);
+    f
+}
+
+#[test]
+fn controller_bid_reaches_a_filled_long_position() {
+    let f = long_one("smoke", config(true, false), Some(0));
+    assert_eq!(f.engine.state().orders[&1].order.filled, 1);
+}
+
+fn filled_fact(engine: &Engine) -> mm_core::recovery::OrderFact {
+    let order = &engine.state().orders[&1];
+    mm_core::recovery::OrderFact {
+        id: 1,
+        generation: order.generation,
+        side: 1,
+        total: 1,
+        filled: 1,
+        terminal: true,
+    }
+}
+
+/// Venue snapshot after the bid was completely filled (Binance FILLED).
+fn reconcile_filled(f: &mut Fixture, now: u64) {
+    let event = snapshot(&f.engine, now, vec![filled_fact(&f.engine)]);
+    f.engine.apply(event).unwrap();
+}
+
+fn next_id(engine: &Engine) -> u64 {
+    engine
+        .state()
+        .commands
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        + 1
+}
+
+/// The scheduler's emergency step and, as JSON, the exit it reports.
+fn emergency(engine: &Engine, now: u64) -> (Plan, serde_json::Value) {
+    let work = engine.next_work(now, next_id(engine)).unwrap();
+    let json = serde_json::to_value(&work).unwrap();
+    match work {
+        mm_core::engine::Work::Emergency { plan, .. } => (plan, json["Emergency"]["exit"].clone()),
+        other => panic!("expected an emergency step, got {other:?}"),
+    }
+}
+
+/// Journals the emergency plan and admits its first command for sending.
+fn send_first(f: &mut Fixture, plan: Plan, now: u64) -> u64 {
+    let id = plan.commands[0].id;
+    f.engine
+        .apply(Event::Prepare {
+            plan,
+            now_ns: now,
+            expires_ns: now + 1_000 * MS,
+        })
+        .unwrap();
+    f.engine.take_command(id, now + 1, TIME).unwrap();
+    assert_eq!(
+        f.engine.state().commands[&id].status,
+        CommandStatus::Attempted
+    );
+    id
+}
+
+fn assert_reduce(plan: &Plan, limit: Option<i64>) {
+    assert_eq!(plan.commands.len(), 1, "{plan:?}");
+    assert!(
+        matches!(plan.commands[0].action, Action::Reduce { side: -1, lots: 1, limit: l } if l == limit),
+        "{plan:?}"
+    );
+}
+
+// g3-27: the controller's bid rests, then one private fill completes it. The
+// order must close in that event, and the venue's FILLED record must agree.
+#[test]
+fn completely_filled_resting_order_is_terminal_and_reconciles() {
+    let mut f = long_one("filled", config(false, true), Some(0));
+    assert!(f.engine.state().orders[&1].order.terminal);
+    reconcile_filled(&mut f, 2 * MS);
+    let report = f.engine.state().recovery.as_ref().unwrap();
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    assert!(f.engine.state().halted.is_empty());
+}
+
+// g2-05: an unresolved fee blocks new risk, not the reduce-only exit.
+#[test]
+fn missing_fee_does_not_block_loss_limit_reduce() {
+    let mut f = long_one("fee", config(false, true), None);
+    assert_eq!(f.engine.state().ledger.missing_fees(), 1);
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    assert!(
+        f.engine
+            .state()
+            .recovery
+            .as_ref()
+            .unwrap()
+            .issues
+            .contains(&"unresolved_fees".into())
+    );
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    assert_reduce(&plan, None);
+    send_first(&mut f, plan, 3 * MS);
+}
+
+// g3-04: account facts showing an exhausted margin/loss budget are accepted
+// as evidence, latch a reduce-tier halt, and the reduce can still be sent
+// without any remaining budget.
+#[test]
+fn exhausted_budget_health_is_accepted_and_reduce_still_sends() {
+    let mut f = long_one("budget", config(false, true), Some(0));
+    reconcile_filled(&mut f, 2 * MS);
+    let mut h = health(&f.engine, 2 * MS);
+    h.equity = 0;
+    f.engine.apply(Event::Health(h)).unwrap();
+    assert!(f.engine.state().halted.contains("risk_budget_exceeded"));
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    assert_reduce(&plan, None);
+    send_first(&mut f, plan, 3 * MS);
+}
+
+// g3-04: any trip clears safety.health; the emergency cancel of a resting
+// order must still pass admission instead of stopping the driver.
+#[test]
+fn emergency_cancel_needs_no_safety_health() {
+    let mut f = posted("cancel", config(false, false));
+    f.engine.take_command(1, MS, TIME).unwrap();
+    f.engine.apply(receipt(1, 1, 0, false)).unwrap();
+    f.engine
+        .apply(Event::Trip {
+            reason: "private_connection_lost".into(),
+        })
+        .unwrap();
+    assert!(f.engine.state().safety.health.is_none());
+    let (plan, _) = emergency(&f.engine, 2 * MS);
+    assert!(matches!(
+        plan.commands.as_slice(),
+        [Command {
+            action: Action::Cancel {
+                key: OrderKey { id: 1, .. }
+            },
+            ..
+        }]
+    ));
+    send_first(&mut f, plan, 2 * MS);
+}
+
+// g6-23: a model fault (as after a restart or an unsupported observation)
+// stops new risk and cancels; it never sends a market order on inventory.
+#[test]
+fn model_fault_cancels_only_and_reports_residual() {
+    let mut f = long_one("model", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "model_observation_unsupported".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, exit) = emergency(&f.engine, 3 * MS);
+    assert!(plan.commands.is_empty(), "{plan:?}");
+    assert_eq!(exit["tier"], "CancelOnly");
+    assert_eq!(exit["residual_position"], 1);
+    assert_eq!(exit["residual_reason"], "cancel_only_tier");
+}
+
+// g3-28: with only the reduce-only limit capability the exit is a limit at
+// the observed touch (bid 495 atoms = tick 99), not an unsupported market.
+#[test]
+fn limit_only_contract_exits_with_touch_limit() {
+    let mut f = long_one("limit", config(true, false), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    assert_reduce(&plan, Some(99));
+    send_first(&mut f, plan, 3 * MS);
+}
+
+// g3-28: without any reduce capability the emergency keeps the cancelled
+// state and reports the residual; scheduling it is not an error.
+#[test]
+fn missing_reduce_capability_reports_residual_without_error() {
+    let mut f = long_one("nocap", config(false, false), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, exit) = emergency(&f.engine, 3 * MS);
+    assert!(plan.commands.is_empty(), "{plan:?}");
+    assert_eq!(exit["tier"], "Reduce");
+    assert_eq!(exit["residual_position"], 1);
+    assert_eq!(exit["residual_reason"], "no_reduce_capability");
+}
+
+#[test]
+fn startup_requires_cancel_and_one_reduce_form() {
+    assert!(config(false, false).contract.validate_safe_exit().is_err());
+    assert!(config(true, false).contract.validate_safe_exit().is_ok());
+    assert!(config(false, true).contract.validate_safe_exit().is_ok());
+    let mut market_without_rules = config(false, true);
+    market_without_rules.contract.market_limits = None;
+    assert!(market_without_rules.contract.validate_safe_exit().is_err());
+}
+
+// Operator flattening is explicit; shutdown and unknown reasons only cancel.
+#[test]
+fn only_declared_risk_triggers_reduce() {
+    for (event, tier) in [
+        (
+            Event::Trip {
+                reason: "shutdown_requested".into(),
+            },
+            "CancelOnly",
+        ),
+        (
+            Event::Trip {
+                reason: "operator".into(),
+            },
+            "CancelOnly",
+        ),
+        (
+            Event::TripReduce {
+                reason: "operator".into(),
+            },
+            "Reduce",
+        ),
+        (
+            Event::Trip {
+                reason: "watchdog_takeover".into(),
+            },
+            "Reduce",
+        ),
+    ] {
+        let mut f = long_one("tier", config(false, true), Some(0));
+        f.engine.apply(event).unwrap();
+        reconcile_filled(&mut f, 2 * MS);
+        let (plan, exit) = emergency(&f.engine, 3 * MS);
+        assert_eq!(exit["tier"], tier);
+        assert_eq!(plan.commands.is_empty(), tier == "CancelOnly");
+    }
+}
+
+// The kernel journals the emergency with its tier and reasons, and refuses a
+// plan or exit it did not derive itself.
+#[test]
+fn safe_exit_event_must_match_kernel_derivation() {
+    let mut f = long_one("event", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (exit, plan) = f
+        .engine
+        .state()
+        .exit_plan(3 * MS, next_id(&f.engine))
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.reasons, vec!["mark_loss_limit".to_string()]);
+    let mut forged = exit.clone();
+    forged.tier = mm_core::engine::ExitTier::CancelOnly;
+    let apply = |f: &mut Fixture, exit| {
+        f.engine.apply(Event::SafeExit {
+            exit,
+            plan: plan.clone(),
+            now_ns: 3 * MS,
+            expires_ns: 1_000 * MS,
+        })
+    };
+    assert!(apply(&mut f, forged).is_err());
+    apply(&mut f, exit).unwrap();
+}
+
+// A trip after the reduce was prepared makes the position unconfirmed; the
+// prepared reduce is no longer sendable, so a driver waits instead of failing.
+#[test]
+fn prepared_reduce_is_held_after_a_new_trip() {
+    let mut f = long_one("held", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    let id = plan.commands[0].id;
+    f.engine
+        .apply(Event::Prepare {
+            plan,
+            now_ns: 3 * MS,
+            expires_ns: 1_000 * MS,
+        })
+        .unwrap();
+    assert!(f.engine.state().safety_sendable(id, 3 * MS));
+    f.engine
+        .apply(Event::Trip {
+            reason: "private_connection_lost".into(),
+        })
+        .unwrap();
+    assert!(!f.engine.state().safety_sendable(id, 3 * MS));
+    assert!(f.engine.take_command(id, 3 * MS, TIME).is_err());
+}
+
+// Reduce-only admission never grows absolute inventory: an oversize or
+// same-direction reduce is refused even though the halt itself allows exits,
+// and new risk stays refused.
+#[test]
+fn reduce_cannot_cross_zero_or_add_risk() {
+    let mut f = long_one("bounds", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let id = next_id(&f.engine);
+    let prepare = |f: &mut Fixture, action| {
+        f.engine.apply(Event::Prepare {
+            plan: Plan {
+                commands: vec![Command {
+                    id,
+                    after_ack: vec![],
+                    action,
+                }],
+            },
+            now_ns: 3 * MS,
+            expires_ns: 1_000 * MS,
+        })
+    };
+    for action in [
+        Action::Reduce {
+            side: -1,
+            lots: 2,
+            limit: None,
+        },
+        Action::Reduce {
+            side: 1,
+            lots: 1,
+            limit: None,
+        },
+        Action::Post {
+            key: OrderKey {
+                id: 9,
+                generation: 1,
+            },
+            side: -1,
+            price: 101,
+            lots: 1,
+        },
+    ] {
+        assert!(prepare(&mut f, action.clone()).is_err(), "{action:?}");
+    }
+    prepare(
+        &mut f,
+        Action::Reduce {
+            side: -1,
+            lots: 1,
+            limit: None,
+        },
+    )
+    .unwrap();
+}
+
+// A trip may hide fills: without a fresh complete snapshot the exit only
+// cancels and asks for reconciliation; it never reduces a guessed position.
+#[test]
+fn unreconciled_trip_waits_for_snapshot_before_reducing() {
+    let mut f = long_one("unconfirmed", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    assert!(!f.engine.state().position_confirmed);
+    let work = f.engine.next_work(3 * MS, next_id(&f.engine)).unwrap();
+    assert!(matches!(work, mm_core::engine::Work::Reconcile), "{work:?}");
+    let (_, plan) = f
+        .engine
+        .state()
+        .exit_plan(3 * MS, next_id(&f.engine))
+        .unwrap()
+        .unwrap();
+    assert!(plan.commands.is_empty(), "{plan:?}");
+}
+
+// The venue still shows quantity live on an own order the kernel closed: a
+// reduce could self-match it, so the position is not treated as confirmed.
+#[test]
+fn venue_live_quantity_unknown_to_kernel_blocks_reduce() {
+    let mut f = long_one("hidden", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    let mut fact = filled_fact(&f.engine);
+    fact.total = 2;
+    fact.terminal = false;
+    let event = snapshot(&f.engine, 2 * MS, vec![fact]);
+    f.engine.apply(event).unwrap();
+    assert!(!f.engine.state().position_confirmed);
+    let work = f.engine.next_work(3 * MS, next_id(&f.engine)).unwrap();
+    assert!(matches!(work, mm_core::engine::Work::Reconcile), "{work:?}");
+}
+
+// A rejected upsizing amend leaves the old total; if executions already
+// reached it the order is closed rather than left live with nothing left.
+#[test]
+fn rejected_amend_closes_an_order_filled_to_its_old_total() {
+    let mut order = mm_core::orders::Order::new(1, 2).unwrap();
+    order.reconcile(2, 0, false).unwrap();
+    order
+        .begin(mm_core::orders::Pending::Amend { new_total: 3 })
+        .unwrap();
+    order.fill(1, 2).unwrap();
+    order.close_if_filled();
+    assert!(!order.terminal);
+    order.reject_command().unwrap();
+    assert!(order.terminal);
+    assert_eq!(order.remaining_bound(), 0);
+}
+
+// Integration of model liveness with the safe-exit tiers: a model outage is
+// not a halt, so the latched emergency stays empty and never reduces, yet the
+// resting quote must still be cancellable through the kernel's cancel set.
+#[test]
+fn model_outage_cancels_resting_order_without_latching_an_emergency() {
+    let mut f = posted("outage", config(true, true));
+    f.engine.take_command(1, MS, TIME).unwrap();
+    f.engine.apply(receipt(1, 1, 0, false)).unwrap();
+    f.engine
+        .apply(Event::ModelUnavailable {
+            reason: "continuous state outside value support".into(),
+            now_ns: 2 * MS,
+        })
+        .unwrap();
+    let state = f.engine.state();
+    assert!(state.halted.is_empty(), "{:?}", state.halted);
+    assert!(state.model_unavailable.is_some());
+    assert!(
+        state
+            .exit_plan(2 * MS, next_id(&f.engine))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.engine
+            .emergency_plan(next_id(&f.engine))
+            .unwrap()
+            .commands
+            .is_empty()
+    );
+    let cancels = state.resting_cancels(next_id(&f.engine)).unwrap();
+    assert!(
+        matches!(
+            cancels.as_slice(),
+            [Command {
+                action: Action::Cancel {
+                    key: OrderKey { id: 1, .. }
+                },
+                ..
+            }]
+        ),
+        "{cancels:?}"
+    );
+    send_first(&mut f, Plan { commands: cancels }, 2 * MS);
+    // The cancel is now pending: nothing further is offered until reconciled.
+    assert!(
+        f.engine
+            .state()
+            .resting_cancels(next_id(&f.engine))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// An unsent post abandoned by the outage leaves no live order to cancel.
+#[test]
+fn model_outage_abandons_unsent_post_and_leaves_nothing_to_cancel() {
+    let mut f = posted("outage-unsent", config(true, true));
+    f.engine
+        .apply(Event::ModelUnavailable {
+            reason: "unregistered batch".into(),
+            now_ns: MS,
+        })
+        .unwrap();
+    let state = f.engine.state();
+    assert_eq!(state.commands[&1].status, CommandStatus::Abandoned);
+    assert!(state.orders[&1].order.terminal);
+    assert!(
+        state
+            .resting_cancels(next_id(&f.engine))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn refuse_reduce(f: &mut Fixture, id: u64, now: u64) {
+    f.engine
+        .apply(Event::Receipt(Receipt {
+            command_id: id,
+            accepted: false,
+            total: 0,
+            filled: 0,
+            terminal: false,
+            evidence: format!("refused-{id}"),
+        }))
+        .unwrap();
+    f.engine
+        .apply(Event::ReduceRefused {
+            command_id: id,
+            now_ns: now,
+        })
+        .unwrap();
+}
+
+// Integration finding: a reduce refused as "would not reduce position" was
+// released at once and planned again next turn, resent every round. The
+// refusal now casts doubt on the position: reconcile first, back off, and stop
+// reducing after a bounded number of refusals.
+#[test]
+fn reduce_refused_as_not_reducing_reconciles_backs_off_then_trips() {
+    use mm_core::engine::{
+        MAXIMUM_REDUCE_REFUSALS, REDUCE_REFUSAL_BACKOFF_NS, REDUCE_REFUSED_HALT,
+    };
+    let mut f = long_one("refused", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    let mut now = 2 * MS;
+    reconcile_filled(&mut f, now);
+    for refusal in 1..=MAXIMUM_REDUCE_REFUSALS {
+        now += MS;
+        let (plan, _) = emergency(&f.engine, now);
+        assert_reduce(&plan, None);
+        let id = send_first(&mut f, plan, now);
+        refuse_reduce(&mut f, id, now + 2);
+        assert_eq!(f.engine.state().reduce_refusals, refusal);
+        assert!(!f.engine.state().position_confirmed);
+        if refusal == MAXIMUM_REDUCE_REFUSALS {
+            break;
+        }
+        // Not resent before an account snapshot.
+        let work = f.engine.next_work(now + 3, next_id(&f.engine)).unwrap();
+        assert!(matches!(work, mm_core::engine::Work::Reconcile), "{work:?}");
+        reconcile_filled(&mut f, now + 3);
+        assert!(f.engine.state().position_confirmed);
+        // Nor inside the backoff after it.
+        let (_, plan) = f
+            .engine
+            .state()
+            .exit_plan(now + 4, next_id(&f.engine))
+            .unwrap()
+            .unwrap();
+        assert!(plan.commands.is_empty(), "{plan:?}");
+        let (plan, exit) = emergency(&f.engine, now + 4);
+        assert!(plan.commands.is_empty());
+        assert_eq!(exit["residual_reason"], "reduce_refusal_backoff");
+        now += 2 + (REDUCE_REFUSAL_BACKOFF_NS << (refusal - 1));
+    }
+    assert!(f.engine.state().halted.contains(REDUCE_REFUSED_HALT));
+    // Reconciled again, no reduce is ever planned: cancel-only from here.
+    now += 10 * REDUCE_REFUSAL_BACKOFF_NS;
+    reconcile_filled(&mut f, now);
+    let (plan, exit) = emergency(&f.engine, now + 1);
+    assert!(plan.commands.is_empty(), "{plan:?}");
+    assert_eq!(exit["residual_reason"], "reduce_refused_repeatedly");
+    assert_eq!(exit["residual_position"], 1);
+    // Review: the refusal count only reset on an accepted reduce, which can
+    // never be planned once the count is at its bound, so the exit stayed
+    // locked even after the operator cleared the halt on a complete
+    // reconciliation (and across restarts, since the count is replayed).
+    let hash = f
+        .engine
+        .state()
+        .recovery
+        .as_ref()
+        .unwrap()
+        .snapshot_hash
+        .clone();
+    f.engine
+        .apply(Event::ClearTrip {
+            reason: REDUCE_REFUSED_HALT.into(),
+            reconciliation_hash: hash,
+        })
+        .unwrap();
+    assert_eq!(f.engine.state().reduce_refusals, 0);
+    let (plan, _) = emergency(&f.engine, now + 2);
+    assert_reduce(&plan, None);
+}
+
+// The event only follows the refusal receipt of a reduce.
+#[test]
+fn reduce_refusal_event_requires_a_rejected_reduce() {
+    let mut f = long_one("refusal-guard", config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    let (plan, _) = emergency(&f.engine, 3 * MS);
+    let id = send_first(&mut f, plan, 3 * MS);
+    // Still attempted: not a refusal.
+    assert!(
+        f.engine
+            .apply(Event::ReduceRefused {
+                command_id: id,
+                now_ns: 3 * MS + 2,
+            })
+            .is_err()
+    );
+    // The controller's filled bid is not a reduce.
+    assert!(
+        f.engine
+            .apply(Event::ReduceRefused {
+                command_id: 1,
+                now_ns: 3 * MS + 2,
+            })
+            .is_err()
+    );
+    assert_eq!(f.engine.state().reduce_refusals, 0);
+}
+
+/// The controller's bid was decided but is not admitted: it waits, is never
+/// sendable, books no order and lapses unsent.
+fn assert_quote_withheld(f: &mut Fixture) {
+    let intent = &f.engine.state().commands[&1];
+    assert_eq!(intent.status, CommandStatus::Waiting);
+    assert!(!f.engine.state().orders.contains_key(&1));
+    assert!(f.engine.take_command(1, MS, TIME).is_err());
+    let expires = f.engine.state().commands[&1].expires_ns;
+    f.engine
+        .apply(Event::ExpireUnsent { now_ns: expires })
+        .unwrap();
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Abandoned
+    );
+}
+
+// #61 static fee gate on quote admission: half of the 2-tick touch spread is
+// 5 atoms on a 495 bid, about 101 bp. A maker fee above that withholds it.
+#[test]
+fn quote_whose_half_spread_does_not_cover_the_maker_fee_is_withheld() {
+    let mut config = config(false, true);
+    config.contract.fee_schedule = Some(fees(110_000));
+    assert_quote_withheld(&mut decided("fee-gate", config));
+    // A smaller fee admits the same decision.
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(90_000));
+    posted("fee-gate-ok", config);
+}
+
+// The configured margin is added to the fee before the comparison.
+#[test]
+fn fee_gate_margin_is_configurable() {
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(50_000));
+    config.fee_gate.safety_margin_millibp = 60_000;
+    assert_quote_withheld(&mut decided("fee-margin", config));
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(50_000));
+    config.fee_gate.safety_margin_millibp = 40_000;
+    posted("fee-margin-ok", config);
+}
+
+// Default on: without an eligible schedule the fee cannot be checked, so no
+// quote is admitted. Disabled explicitly, the gate admits it.
+#[test]
+fn fee_gate_is_on_by_default_and_needs_an_eligible_schedule() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let default: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    assert!(default.fee_gate.enabled);
+    let mut config = quoting_config();
+    config.contract.fee_schedule = None;
+    assert_quote_withheld(&mut decided("fee-none", config));
+    let mut config = quoting_config();
+    config.contract.fee_schedule.as_mut().unwrap().eligible = false;
+    assert_quote_withheld(&mut decided("fee-ineligible", config));
+    let mut config = quoting_config();
+    config.contract.fee_schedule = None;
+    config.fee_gate.enabled = false;
+    posted("fee-off", config);
+}
+
+/// The bid of `posted` with the touch narrowed after its admission: an ask
+/// at 500 joins the 495/505 book, so the half spread is half a tick (about
+/// 50 bp on 495). Health and the book stay valid.
+fn narrowed(name: &str, maker_fee_millibp: i64) -> Fixture {
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(maker_fee_millibp));
+    let mut f = posted(name, config);
+    let now = f.engine.state().clock_ns;
+    f.engine
+        .apply(Event::BookDelta(mm_core::facts::Delta {
+            epoch: 1,
+            parent_sequence: 1,
+            sequence: 2,
+            receive_ns: now,
+            bids: vec![],
+            asks: vec![mm_core::facts::Level {
+                price: 500,
+                quantity: 1,
+            }],
+        }))
+        .unwrap();
+    assert!(f.engine.state().book.invalid.is_none());
+    assert!(f.engine.state().health.is_some());
+    f
+}
+
+// Review 2 §7: the fee gate only ran at activation, so a quote prepared on a
+// wide book was still sent after the touch narrowed. It is checked again at
+// the send: the attempt is refused, and the scheduler withdraws the quote.
+#[test]
+fn a_prepared_quote_is_withdrawn_once_the_spread_no_longer_covers_the_fee() {
+    let mut f = narrowed("fee-recheck", 90_000);
+    let refused = f.engine.take_command(1, MS, TIME).unwrap_err();
+    assert!(refused.contains("maker fee"), "{refused}");
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Prepared
+    );
+    let work = f.engine.next_work(MS, 2).unwrap();
+    assert!(
+        matches!(work, mm_core::engine::Work::Withdraw { command_id: 1 }),
+        "{work:?}"
+    );
+    f.engine
+        .apply(Event::WithdrawUnsent {
+            command_id: 1,
+            now_ns: MS,
+        })
+        .unwrap();
+    let intent = &f.engine.state().commands[&1];
+    assert_eq!(intent.status, CommandStatus::Abandoned);
+    assert!(f.engine.state().orders[&1].order.terminal);
+    // Nothing is left to send.
+    assert!(f.engine.take_command(1, MS, TIME).is_err());
+}
+
+// The withdrawal is a replayed fact: it is refused while the quote still
+// covers its fee, so the WAL cannot withdraw an admissible quote.
+#[test]
+fn a_quote_that_still_covers_its_fee_cannot_be_withdrawn() {
+    let mut f = narrowed("fee-recheck-ok", 40_000);
+    assert!(
+        f.engine
+            .apply(Event::WithdrawUnsent {
+                command_id: 1,
+                now_ns: MS,
+            })
+            .is_err()
+    );
+    assert!(matches!(
+        f.engine.next_work(MS, 2).unwrap(),
+        mm_core::engine::Work::Submit { command_id: 1 }
+    ));
+    f.engine.take_command(1, MS, TIME).unwrap();
+}
+
+fn quoting_config() -> Config {
+    config(false, true)
+}
+
+// ---- Kernel checkpoints ------------------------------------------------------
+// The script below covers a model release, a decided and filled post, a trip,
+// reconciliations, refused reduces with backoff and request accounting, so
+// the checkpointed state carries orders, commands, ledger, posterior and
+// request readiness.
+
+const RECORD: usize = 1_000_000;
+
+fn exercised(name: &str) -> Fixture {
+    let mut f = long_one(name, config(false, true), Some(0));
+    f.engine
+        .apply(Event::Trip {
+            reason: "mark_loss_limit".into(),
+        })
+        .unwrap();
+    let mut now = 2 * MS;
+    reconcile_filled(&mut f, now);
+    for refusal in 1..=2u32 {
+        now += MS;
+        let (plan, _) = emergency(&f.engine, now);
+        let id = send_first(&mut f, plan, now);
+        refuse_reduce(&mut f, id, now + 2);
+        reconcile_filled(&mut f, now + 3);
+        now += 2 + (mm_core::engine::REDUCE_REFUSAL_BACKOFF_NS << (refusal - 1));
+    }
+    f
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A fresh directory beside the fixture's; removed on drop.
+struct Scratch(std::path::PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn scratch(f: &Fixture, name: &str) -> Scratch {
+    let mut dir = f.directory.clone().into_os_string();
+    dir.push(format!("-{name}"));
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    Scratch(dir)
+}
+/// What a power loss would leave: every file as it is now. Nothing is
+/// pending, so the copy is the durable state.
+fn crash_copy(f: &Fixture, name: &str) -> Scratch {
+    let dir = scratch(f, name);
+    copy_dir(&f.directory, &dir.0);
+    dir
+}
+
+fn files(dir: &std::path::Path, part: &str) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().contains(part))
+        .collect();
+    found.sort();
+    found
+}
+
+fn resumed(dir: &std::path::Path) -> mm_core::engine::Resumed {
+    Engine::resume_report(
+        &dir.join("state.wal"),
+        RECORD,
+        mm_core::journal::TailPolicy::Strict,
+    )
+    .unwrap()
+}
+
+fn digest(engine: &Engine) -> String {
+    mm_core::checkpoint::digest(engine.state()).unwrap()
+}
+
+fn checkpointing(f: &mut Fixture) {
+    f.engine.set_journal_segment_bytes(Some(4096)).unwrap();
+    f.engine
+        .set_checkpoint_policy(Some(mm_core::engine::CheckpointPolicy {
+            every_records: 1,
+            every_bytes: 1,
+            retained: 2,
+        }))
+        .unwrap();
+}
+
+/// More history after the fixture, spread over several segments.
+fn more_history(f: &mut Fixture) {
+    let mut now = f.engine.state().clock_ns + mm_core::engine::REDUCE_REFUSAL_BACKOFF_NS;
+    for _ in 0..12 {
+        now += MS;
+        reconcile_filled(f, now);
+    }
+    f.engine.commit_pending().unwrap();
+}
+
+/// Kernel state a full replay of `dir` rebuilds, checkpoints ignored.
+fn full_replay(f: &Fixture, dir: &std::path::Path) -> String {
+    let copy = scratch(f, "full-replay");
+    copy_dir(dir, &copy.0);
+    for stale in files(&copy.0, ".ckpt") {
+        std::fs::remove_file(stale).unwrap();
+    }
+    let r = resumed(&copy.0);
+    assert_eq!(r.origin.checkpoint, None);
+    digest(&r.engine)
+}
+
+#[test]
+fn checkpoint_plus_tail_replay_equals_full_replay_at_every_record() {
+    let f = exercised("ckpt-equal");
+    f.engine.state();
+    let wal = f.directory.join("state.wal");
+    let records = mm_core::journal::Journal::read(&wal, RECORD).unwrap().len() as u64;
+    assert!(records > 20, "{records}");
+    let full = crash_copy(&f, "full");
+    let reference = resumed(&full.0);
+    assert_eq!(reference.origin.checkpoint, None);
+    let expected = digest(&reference.engine);
+    let expected_json = serde_json::to_value(reference.engine.state()).unwrap();
+    drop(reference);
+    for through in 1..=records {
+        let dir = scratch(&f, &format!("at-{through}"));
+        std::fs::create_dir(&dir.0).unwrap();
+        std::fs::copy(&wal, dir.0.join("state.wal")).unwrap();
+        Engine::write_checkpoint_offline(&dir.0.join("state.wal"), RECORD, through).unwrap();
+        let r = resumed(&dir.0);
+        assert_eq!(r.origin.checkpoint, Some(through), "through={through}");
+        assert_eq!(r.origin.replayed, records - through, "through={through}");
+        assert!(r.origin.rejected.is_empty(), "{:?}", r.origin.rejected);
+        assert_eq!(digest(&r.engine), expected, "through={through}");
+        assert_eq!(
+            serde_json::to_value(r.engine.state()).unwrap(),
+            expected_json,
+            "through={through}"
+        );
+    }
+}
+
+#[test]
+fn a_crash_at_any_checkpoint_step_resumes_to_the_same_state() {
+    use mm_core::checkpoint::Step;
+    let steps = [
+        Step::Created,
+        Step::Partial,
+        Step::Written,
+        Step::Synced,
+        Step::Renamed,
+        Step::DirectorySynced,
+        Step::Pruned,
+        Step::Archived,
+    ];
+    for (index, crash) in steps.into_iter().enumerate() {
+        let mut f = exercised(&format!("ckpt-crash-{index}"));
+        checkpointing(&mut f);
+        let oldest = f.engine.checkpoint().unwrap();
+        assert!(
+            oldest.archived.is_empty(),
+            "two checkpoints before archiving"
+        );
+        more_history(&mut f);
+        let first = f.engine.checkpoint().unwrap();
+        assert!(first.archived.is_empty(), "nothing before the oldest yet");
+        more_history(&mut f);
+        let expected = full_replay(&f, &f.directory);
+        let outcome = f.engine.checkpoint_with(&mut |step| {
+            if step == crash {
+                Err(format!("injected crash after {step:?}"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(outcome.unwrap_err().contains("injected crash"));
+        let crashed = crash_copy(&f, "crashed");
+        if crash == Step::Archived {
+            assert!(
+                std::fs::read_dir(crashed.0.join("archive"))
+                    .unwrap()
+                    .count()
+                    > 0,
+                "the second checkpoint archived segments"
+            );
+        }
+        let r = resumed(&crashed.0);
+        assert_eq!(digest(&r.engine), expected, "crash after {crash:?}");
+        // From Renamed on, the new checkpoint has its name and is used.
+        let newest = if index >= 4 {
+            r.origin.checkpoint > Some(first.sequence)
+        } else {
+            r.origin.checkpoint == Some(first.sequence)
+        };
+        assert!(newest, "crash after {crash:?}: {:?}", r.origin);
+        assert!(r.origin.rejected.is_empty(), "{:?}", r.origin.rejected);
+        // The next checkpoint replaces a stale temporary file.
+        let mut engine = r.engine;
+        engine
+            .set_checkpoint_policy(Some(mm_core::engine::CheckpointPolicy {
+                every_records: 1,
+                every_bytes: 1,
+                retained: 2,
+            }))
+            .unwrap();
+        engine.checkpoint().unwrap();
+        drop(engine);
+        let r = resumed(&crashed.0);
+        assert!(r.origin.rejected.is_empty(), "{:?}", r.origin.rejected);
+    }
+}
+
+#[test]
+fn a_damaged_or_foreign_checkpoint_falls_back_and_never_starts_unverified() {
+    let mut f = exercised("ckpt-damage");
+    checkpointing(&mut f);
+    f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let first = f.engine.checkpoint().unwrap();
+    more_history(&mut f);
+    let second = f.engine.checkpoint().unwrap();
+    assert!(!second.archived.is_empty(), "segments archived");
+    let base = crash_copy(&f, "base");
+    let expected = {
+        // A resume appends a Restart: never resume `base` itself.
+        let probe = scratch(&f, "probe");
+        copy_dir(&base.0, &probe.0);
+        let r = resumed(&probe.0);
+        assert_eq!(r.origin.checkpoint, Some(second.sequence));
+        assert_eq!(r.origin.replayed, 0);
+        digest(&r.engine)
+    };
+    let newest = |dir: &std::path::Path| {
+        mm_core::checkpoint::list(&dir.join("state.wal")).unwrap()[0]
+            .1
+            .clone()
+    };
+    let damage = |label: &str, edit: &dyn Fn(&std::path::Path)| {
+        let dir = scratch(&f, label);
+        copy_dir(&base.0, &dir.0);
+        edit(&dir.0);
+        let r = resumed(&dir.0);
+        assert_eq!(r.origin.checkpoint, Some(first.sequence), "{label}");
+        assert_eq!(
+            r.origin.rejected.len(),
+            1,
+            "{label}: {:?}",
+            r.origin.rejected
+        );
+        assert_eq!(digest(&r.engine), expected, "{label}");
+    };
+    damage("truncated", &|dir| {
+        let path = newest(dir);
+        let length = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(length / 2)
+            .unwrap();
+    });
+    damage("flipped", &|dir| {
+        let path = newest(dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+    });
+    damage("foreign-chain", &|dir| {
+        // Well-formed and self-consistent, but not this chain's hash.
+        let path = newest(dir);
+        let checkpoint = mm_core::checkpoint::load(&path).unwrap();
+        let bytes =
+            mm_core::checkpoint::encode(&checkpoint.state, checkpoint.header.sequence, [9; 32])
+                .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    });
+    damage("renamed", &|dir| {
+        let path = newest(dir);
+        let other = mm_core::checkpoint::path(&dir.join("state.wal"), second.sequence + 1);
+        std::fs::rename(&path, &other).unwrap();
+    });
+    damage("drifted", &|dir| {
+        // Hashes all agree, but the state does not reproduce its bytes (a
+        // field this build does not know): never trusted.
+        use sha2::{Digest, Sha256};
+        let path = newest(dir);
+        let bytes = std::fs::read(&path).unwrap();
+        let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&bytes[12..12 + length]).unwrap();
+        let body = &bytes[12 + length..bytes.len() - 32];
+        let mut drifted = body[..body.len() - 1].to_vec();
+        drifted.extend_from_slice(b",\"unknown_field\":1}");
+        let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        header["state_bytes"] = drifted.len().into();
+        header["state_sha256"] = hex(&Sha256::digest(&drifted)).into();
+        let head = serde_json::to_vec(&header).unwrap();
+        let mut out = b"BMMCKP01".to_vec();
+        out.extend_from_slice(&(head.len() as u32).to_le_bytes());
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&drifted);
+        let checksum = Sha256::digest(&out);
+        out.extend_from_slice(&checksum);
+        std::fs::write(&path, out).unwrap();
+    });
+    // A foreign chain hash with records after it: the first tail record
+    // does not continue it.
+    {
+        let dir = scratch(&f, "foreign-tail");
+        copy_dir(&base.0, &dir.0);
+        drop(resumed(&dir.0)); // appends a Restart after the newest checkpoint
+        let reference = scratch(&f, "foreign-tail-reference");
+        copy_dir(&dir.0, &reference.0);
+        let expected = digest(&resumed(&reference.0).engine);
+        let path = newest(&dir.0);
+        let checkpoint = mm_core::checkpoint::load(&path).unwrap();
+        let bytes =
+            mm_core::checkpoint::encode(&checkpoint.state, checkpoint.header.sequence, [9; 32])
+                .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let r = resumed(&dir.0);
+        assert_eq!(r.origin.checkpoint, Some(first.sequence));
+        assert_eq!(r.origin.rejected.len(), 1, "{:?}", r.origin.rejected);
+        assert!(
+            r.origin.rejected[0].contains("chain"),
+            "{:?}",
+            r.origin.rejected
+        );
+        assert_eq!(digest(&r.engine), expected);
+    }
+    // Segments are archived: with every checkpoint damaged nothing can be
+    // verified, and the engine refuses to start.
+    let dir = scratch(&f, "all-damaged");
+    copy_dir(&base.0, &dir.0);
+    for (_, path) in mm_core::checkpoint::list(&dir.0.join("state.wal")).unwrap() {
+        std::fs::write(path, b"BMMCKP01 damaged").unwrap();
+    }
+    let refused = Engine::resume(&dir.0.join("state.wal"), RECORD)
+        .err()
+        .unwrap();
+    assert!(refused.contains("missing"), "{refused}");
+}
+
+#[test]
+fn a_takeover_fork_of_an_archived_journal_starts_from_its_checkpoint() {
+    let mut f = exercised("ckpt-fork");
+    checkpointing(&mut f);
+    for _ in 0..3 {
+        more_history(&mut f);
+        f.engine.checkpoint().unwrap();
+    }
+    more_history(&mut f);
+    let source = crash_copy(&f, "source");
+    assert!(std::fs::read_dir(source.0.join("archive")).unwrap().count() > 0);
+    let expected = {
+        let probe = scratch(&f, "probe");
+        copy_dir(&source.0, &probe.0);
+        let mut engine = resumed(&probe.0).engine;
+        engine
+            .apply(Event::Trip {
+                reason: "watchdog_takeover".into(),
+            })
+            .unwrap();
+        digest(&engine)
+    };
+    let target = scratch(&f, "target");
+    std::fs::create_dir(&target.0).unwrap();
+    let fork = Engine::fork_recovery(
+        &source.0.join("state.wal"),
+        &target.0.join("state.wal"),
+        RECORD,
+        10_000,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(digest(&fork), expected);
+    let forked = serde_json::to_value(fork.state()).unwrap();
+    drop(fork);
+    // The fork resumes on its own: its chain starts after the checkpoint.
+    let again = resumed(&target.0);
+    assert!(again.origin.checkpoint.is_some(), "{:?}", again.origin);
+    assert!(again.origin.rejected.is_empty());
+    assert_eq!(
+        again.engine.state().sequence,
+        forked["sequence"].as_u64().unwrap() + 1
+    );
+    drop(again);
+    // Without a checkpoint to verify, an archived source cannot be forked.
+    let damaged = scratch(&f, "damaged");
+    copy_dir(&source.0, &damaged.0);
+    for (_, path) in mm_core::checkpoint::list(&damaged.0.join("state.wal")).unwrap() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let elsewhere = scratch(&f, "elsewhere");
+    std::fs::create_dir(&elsewhere.0).unwrap();
+    let refused = Engine::fork_recovery(
+        &damaged.0.join("state.wal"),
+        &elsewhere.0.join("state.wal"),
+        RECORD,
+        10_000,
+        || Ok(()),
+    )
+    .err()
+    .unwrap();
+    assert!(refused.contains("missing"), "{refused}");
+}
+
+#[test]
+fn core_segments_are_archived_only_once_the_retained_checkpoints_exist() {
+    let mut f = exercised("ckpt-retained");
+    checkpointing(&mut f);
+    more_history(&mut f);
+    let one = f.engine.checkpoint().unwrap();
+    assert!(
+        one.archived.is_empty(),
+        "one checkpoint of two retained archives nothing"
+    );
+    more_history(&mut f);
+    let two = f.engine.checkpoint().unwrap();
+    assert!(!two.archived.is_empty());
+    // Only what the older one covers, so either can still be resumed from.
+    let rows = mm_core::journal::Journal::read(&f.directory.join("state.wal"), RECORD).unwrap();
+    assert!(rows.iter().any(|r| r.sequence == one.sequence + 1));
+}
+
+/// A checkpoint taken without a policy (an operator's manual call) keeps
+/// every earlier checkpoint and archives nothing: only a configured
+/// retention may make a full replay impossible.
+#[test]
+fn a_checkpoint_without_a_policy_removes_and_archives_nothing() {
+    let mut f = exercised("ckpt-no-policy");
+    f.engine.set_journal_segment_bytes(Some(4096)).unwrap();
+    let mut reports = Vec::new();
+    for _ in 0..3 {
+        more_history(&mut f);
+        reports.push(f.engine.checkpoint().unwrap());
+    }
+    for report in &reports {
+        assert!(report.archived.is_empty(), "{report:?}");
+        assert!(report.removed.is_empty(), "{report:?}");
+    }
+    let wal = f.directory.join("state.wal");
+    assert_eq!(mm_core::checkpoint::list(&wal).unwrap().len(), 3);
+    assert!(
+        std::fs::read_dir(f.directory.join("archive"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+            == 0
+    );
+    // Every record is still in place: a full replay needs no checkpoint.
+    let expected = full_replay(&f, &f.directory);
+    let copy = crash_copy(&f, "no-policy");
+    assert_eq!(digest(&resumed(&copy.0).engine), expected);
+}

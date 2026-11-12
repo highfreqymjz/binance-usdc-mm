@@ -84,6 +84,7 @@ fn program() -> Program {
         binding: Binding {
             features: vec![],
             mode_signatures: vec!["a".repeat(64)],
+            observation: vec![],
         },
         expires_ns: 1_000_000_000,
         maximum_review_seconds: 0.01,
@@ -319,6 +320,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
             countdown_ms: 10_000,
             delivery_budget_ms: 100,
         },
+        fee_gate: Default::default(),
     };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -6,15 +6,18 @@
 //! venue protocol, auth or endpoint code.
 pub mod adapter;
 pub mod adapters;
+pub mod alerts;
 pub mod auth;
 pub mod capability;
 pub mod execution;
 pub mod instrument;
 pub mod market;
 pub mod network;
+pub mod outcome;
 pub mod private;
 pub mod registry;
 pub mod rest;
+pub mod runlog;
 pub use adapter::{ExecutionAdapter, ProtocolBinding};
 pub use registry::{AdapterRegistry, default_registry};
 use serde::{Deserialize, Serialize};

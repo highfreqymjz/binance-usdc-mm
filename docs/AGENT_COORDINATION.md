@@ -2,7 +2,17 @@
 
 唯一目标：[最终设计](FINAL_SYSTEM_DESIGN.md)。当前证据：[实施状态](IMPLEMENTATION_STATUS.md)。本页只列未完成任务、归属与合并门；已通过的局部改动不再保留为待办。GitHub [#51](https://github.com/highfreqymjz/binance-usdc-mm/issues/51) 总控，#52–#58 为任务入口。
 
-更新：2026-11-10；共享基准 `main` / `6aa105a`，各 agent 后续提交尚未集成。各 agent 只改独立 worktree，交付精确提交及实际测试。模型框架冻结；任务分配不授予真实账户或资金实验权限。
+更新：2026-11-10；共享基准 `main`，各 agent 后续提交尚未集成。各 agent 只改独立 worktree，交付精确提交及实际测试。模型框架冻结；任务分配不授予真实账户或资金实验权限。
+
+本轮已完成的工程修复（已提交到 `main`）：
+- `80fab77`：修复 clippy `collapsible_if`（`mm-core/src/contracts.rs:186`）+ 文档裸 URL，CI lint 恢复绿色。
+- `c992681`：观测类型去重，`SupportDomain`/`ModelRelease`/`ReleaseBuild`/`delivered`/`batch_signature`/`SupportDomain::check` 从 `exchange-connectors/src/observation_bridge.rs` 移入 `mm_core::contracts`（单一事实源），`observation_bridge` 改为 `pub use` 重导出，对外 API 不变。
+- `b61c21d`：`FeeSchedule` 允许带符号的 maker 返佣（负值），taker 保持非负，双向 ±10,000 bp 边界。
+- `b2e24d7`：集成预先存在的 E/G 工作树更改（account-economics 离线经济工具、ProtocolBinding 绑定、fee_schedule regression、docs 更新）。
+- `9004a9b`：`anyhow` 1.0.102→1.0.104，修复 RUSTSEC-2026-0190，`cargo audit` 零漏洞。
+- `6a264df`：新增 `crates/mm-core/tests/hot_path_performance.rs`（D6 热路径：Engine::process 吞吐、journal append 延迟、value-cache miss 成本），`tempfile` 作为 mm-core dev-dependency。
+
+工程门当前全部绿色：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --workspace --offline`（39 套，0 失败）、`cargo build --locked --release --workspace`、`scripts/smoke.sh`、`cargo doc -D warnings`、`cargo audit` 零漏洞。
 
 ## 当前未完成任务
 

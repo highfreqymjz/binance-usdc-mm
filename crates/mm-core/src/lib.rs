@@ -1,5 +1,6 @@
 //! Shared market-making kernel. No exchange protocol or networking dependency.
 pub use trading_types::{Result, Units};
+pub mod checkpoint;
 pub mod contracts;
 pub mod engine;
 pub mod health;

@@ -11,7 +11,9 @@
       "operating_cost": 0.2,
       "realized_fees": 0.1,
       "realized_funding": 0.0,
-      "all_execution_notional": 100.0
+      "all_execution_notional": 100.0,
+      "unresolved_orders": 0,
+      "unresolved_fees": 0
     }
   ]
 }

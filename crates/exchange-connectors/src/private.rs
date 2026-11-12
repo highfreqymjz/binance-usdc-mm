@@ -211,6 +211,20 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
         evidence_hash: h,
     })
 }
+/// Core trade id for a venue execution; stable across stream and history.
+pub fn trade_identity(binding: &Binding, symbol: &str, external_id: &str) -> Result<(u64, String)> {
+    let identity = serde_json::to_string(&(
+        binding.venue,
+        binding.environment,
+        &binding.contract.identity.account,
+        symbol,
+        external_id,
+    ))
+    .map_err(|e| e.to_string())?;
+    let id = u64::from_str_radix(&hash(identity.as_bytes())[..16], 16)
+        .map_err(|_| "fill identifier overflow")?;
+    Ok((id, identity))
+}
 /// Persist this registry with adapter checkpoints, or rebuild from the raw
 /// archive before resuming. Colliding external IDs fail closed, never dedupe.
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -236,16 +250,7 @@ impl FillRegistry {
             if !state.orders.contains_key(&id) {
                 return Err("unknown managed order; reconciliation required".into());
             }
-            let identity = serde_json::to_string(&(
-                binding.venue,
-                binding.environment,
-                &binding.contract.identity.account,
-                &f.symbol,
-                &f.external_id,
-            ))
-            .map_err(|e| e.to_string())?;
-            let trade_id = u64::from_str_radix(&hash(identity.as_bytes())[..16], 16)
-                .map_err(|_| "fill identifier overflow")?;
+            let (trade_id, identity) = trade_identity(binding, &f.symbol, &f.external_id)?;
             if next.ids.get(&trade_id).is_some_and(|old| old != &identity) {
                 return Err("external fill identity collision".into());
             }

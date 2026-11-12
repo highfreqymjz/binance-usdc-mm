@@ -57,6 +57,21 @@ pub struct Binding {
     pub features: Vec<Feature>,
     /// Hash of each discrete authoritative ledger/order/FSM/resource signature.
     pub mode_signatures: Vec<String>,
+    /// Per-feature observation contract, parallel to `features`. Empty means
+    /// every observed feature is `Predicted { tolerance: 0 }` (exact).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observation: Vec<FeatureObservation>,
+}
+/// How a bound coordinate relates to the value received for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FeatureObservation {
+    /// The model propagates the coordinate. The received value must agree
+    /// within `tolerance` and then replaces it.
+    Predicted { tolerance: f64 },
+    /// Exogenous known condition (index, book, clock): the received value is
+    /// the coordinate. Between receipts the model holds its own propagation,
+    /// which is never compared against the receipt.
+    Conditioned,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Artifact {
@@ -163,22 +178,25 @@ impl Artifact {
         }
         Err("observed local belief must be initialized from causal evidence".into())
     }
-    pub fn check_received(
-        &self,
-        state: &EngineState,
-        information: &qvi::State,
-        delivered: &Delivered,
-    ) -> Result<()> {
-        self.model.probabilities(information)?;
-        let signature = if let Some(execution) = &self.execution {
-            execution.signature(state, &self.binding.features)?
+    /// Discrete authoritative execution signature the binding's modes refer to.
+    pub fn execution_signature(&self, state: &EngineState) -> Result<String> {
+        if let Some(execution) = &self.execution {
+            execution.signature(state, &self.binding.features)
         } else {
-            mode_signature(state)?
-        };
-        if self.binding.mode_signatures.get(information.mode) != Some(&signature) {
-            return Err("continuous mode differs from authoritative execution state".into());
+            mode_signature(state)
         }
-        for (i, feature) in self.binding.features.iter().enumerate() {
+    }
+    fn rule(&self, feature: usize) -> FeatureObservation {
+        self.binding
+            .observation
+            .get(feature)
+            .cloned()
+            .unwrap_or(FeatureObservation::Predicted { tolerance: 0.0 })
+    }
+    /// Received value of every bound feature; None for unobserved resources.
+    fn observed(&self, state: &EngineState, delivered: &Delivered) -> Result<Vec<Option<f64>>> {
+        let mut values = Vec::with_capacity(self.binding.features.len());
+        for feature in &self.binding.features {
             let observed = match feature {
                 Feature::SlotPrice { side, index } => Some(
                     super::parametric::Slot {
@@ -275,14 +293,100 @@ impl Artifact {
                 Feature::Time => Some(delivered.time),
                 _ => None,
             };
-            if let Some(observed) = observed {
-                let predicted = information.coordinates[self.model.hidden_states - 1 + i];
-                if predicted != observed {
-                    return Err(
-                        "received feature outside joint reset/continuous observation support"
-                            .into(),
-                    );
-                }
+            values.push(observed);
+        }
+        Ok(values)
+    }
+    /// Applies the released observation contract to a propagated posterior.
+    /// Conditioned coordinates take the received value; predicted ones must
+    /// agree within their tolerance. Support is checked by the caller.
+    pub fn condition(
+        &self,
+        state: &EngineState,
+        information: &qvi::State,
+        delivered: &Delivered,
+    ) -> Result<qvi::State> {
+        let mut next = information.clone();
+        let offset = self.model.hidden_states - 1;
+        for (i, observed) in self.observed(state, delivered)?.into_iter().enumerate() {
+            let Some(observed) = observed else { continue };
+            let coordinate = next
+                .coordinates
+                .get_mut(offset + i)
+                .ok_or("continuous information state dimension mismatch")?;
+            // A NaN distance is never within tolerance.
+            let agrees = |tolerance: f64| (*coordinate - observed).abs() <= tolerance;
+            if let FeatureObservation::Predicted { tolerance } = self.rule(i)
+                && !agrees(tolerance)
+            {
+                return Err(
+                    "received feature outside joint reset/continuous observation support".into(),
+                );
+            }
+            *coordinate = observed;
+        }
+        Ok(next)
+    }
+    /// Deterministic causal prior after start, outage or restart: hidden law and
+    /// unobserved coordinates from the release, spent path-risk resources from
+    /// the durable ledger, the released mode matching the authoritative
+    /// execution state (fewest resources first), then the observation contract.
+    pub fn rewarm(
+        &self,
+        state: &EngineState,
+        prior: &qvi::State,
+        delivered: &Delivered,
+    ) -> Result<qvi::State> {
+        let signature = self.execution_signature(state)?;
+        let mode = self
+            .binding
+            .mode_signatures
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| **s == signature)
+            .map(|(i, _)| i)
+            .min_by_key(|i| (self.model.modes.get(*i).map(|m| m.resource_rank), *i))
+            .ok_or("authoritative execution state outside released modes")?;
+        let mut next = qvi::State {
+            mode,
+            coordinates: prior.coordinates.clone(),
+        };
+        if self.model.risk_budgets.len() != state.continuous_resources.len() {
+            return Err("path-risk resource dimension mismatch".into());
+        }
+        for (budget, resource) in self
+            .model
+            .risk_budgets
+            .iter()
+            .zip(&state.continuous_resources)
+        {
+            *next
+                .coordinates
+                .get_mut(budget.axis)
+                .ok_or("path-risk axis outside information state")? = *resource;
+        }
+        self.condition(state, &next, delivered)
+    }
+    pub fn check_received(
+        &self,
+        state: &EngineState,
+        information: &qvi::State,
+        delivered: &Delivered,
+    ) -> Result<()> {
+        self.model.probabilities(information)?;
+        if self.binding.mode_signatures.get(information.mode)
+            != Some(&self.execution_signature(state)?)
+        {
+            return Err("continuous mode differs from authoritative execution state".into());
+        }
+        let offset = self.model.hidden_states - 1;
+        for (i, observed) in self.observed(state, delivered)?.into_iter().enumerate() {
+            if let Some(observed) = observed
+                && information.coordinates[offset + i] != observed
+            {
+                return Err(
+                    "received feature outside joint reset/continuous observation support".into(),
+                );
             }
         }
         Ok(())
@@ -325,6 +429,8 @@ impl Artifact {
                 value: entry.value,
                 continuation_value: entry.continuation_value,
                 next_review: entry.next_review,
+                advantage: None,
+                epsilon_a: None,
             }
         } else {
             let decision = self.value.decide(
@@ -491,6 +597,28 @@ impl Artifact {
             })
         {
             return Err("invalid continuous value artifact support".into());
+        }
+        if !self.binding.observation.is_empty()
+            && self.binding.observation.len() != self.binding.features.len()
+        {
+            return Err("feature observation contract dimension mismatch".into());
+        }
+        for (feature, rule) in self.binding.features.iter().zip(&self.binding.observation) {
+            let unobserved = matches!(
+                feature,
+                Feature::ObservedMemory { .. }
+                    | Feature::RemainingRequests
+                    | Feature::RiskBudget { .. }
+            );
+            let invalid = match rule {
+                FeatureObservation::Predicted { tolerance } => {
+                    !tolerance.is_finite() || *tolerance < 0.0
+                }
+                FeatureObservation::Conditioned => unobserved,
+            };
+            if invalid {
+                return Err("invalid feature observation contract".into());
+            }
         }
         for (i, budget) in self.model.risk_budgets.iter().enumerate() {
             match self

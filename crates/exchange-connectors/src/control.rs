@@ -89,7 +89,9 @@ impl Server {
             // market/account health, budget counters, reconciliation or plans.
             if !match &request {
                 Request::Status => true,
-                Request::Event(event) => matches!(&**event, Event::Trip { .. }),
+                Request::Event(event) => {
+                    matches!(&**event, Event::Trip { .. } | Event::TripReduce { .. })
+                }
                 _ => false,
             } {
                 return Err("production control permits status and trip only".into());
@@ -145,6 +147,7 @@ pub fn apply(
                     | Event::RequestCounters { .. }
                     | Event::Prepare { .. }
                     | Event::Trip { .. }
+                    | Event::TripReduce { .. }
                     | Event::ClearTrip { .. }
                     | Event::ContractChanged { .. }
                     | Event::RequestPolicyChanged { .. }

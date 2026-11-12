@@ -1,5 +1,7 @@
 //! Automatic bounded account/history recovery. No state is unlocked until the
-//! independent account valuation, full retained history and private overlap agree.
+//! independent account valuation, history since the last reconciled watermark
+//! and private overlap agree. Each cycle reads only from that durable watermark
+//! (minus an overlap) so its cost does not grow with runtime.
 use crate::{
     Result, Venue, account,
     execution::Binding,
@@ -12,7 +14,48 @@ use crate::{
 use mm_core::engine::{AccountHealth, Engine, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Core evidence source whose sequence is the wall-clock ms through which
+/// history was last reconciled cleanly. Journaled like any other frame, so it
+/// survives restart; it never starts with `private/` and is not an overlap cursor.
+pub const CHECKPOINT_SOURCE: &str = "recovery/history";
+/// Re-read this much history before the watermark: covers venue publication
+/// delay and local/exchange clock skew. Re-read rows are idempotent in core.
+pub const OVERLAP_MS: u64 = 5 * 60_000;
+
+/// Reconciled watermark from committed core state, if any.
+pub fn checkpoint(state: &mm_core::engine::State) -> Option<u64> {
+    state
+        .source_sequences
+        .get(CHECKPOINT_SOURCE)
+        .map(|(ms, _)| *ms)
+}
+
+/// First history time this cycle must read. Fails with an explicit retention
+/// gap instead of reading a range the venue no longer serves.
+pub fn history_since(
+    venue: Venue,
+    policy: &Policy,
+    state: &mm_core::engine::State,
+    end_ms: u64,
+) -> Result<u64> {
+    let since = checkpoint(state).map_or(policy.inception_ms, |through| {
+        through.saturating_sub(OVERLAP_MS).max(policy.inception_ms)
+    });
+    if since >= end_ms {
+        return Err("recovery boundary does not follow reconciled watermark".into());
+    }
+    let floor = crate::history::retention_floor(venue, end_ms).max(policy.retained_since_ms);
+    if since < floor {
+        return Err(format!(
+            "history retention gap: recovery needs history since {since} ms but the venue \
+             retains only since {floor} ms; operator re-baseline required"
+        ));
+    }
+    Ok(since)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -65,9 +108,8 @@ enum Stage {
     AccountBefore,
     PositionsBefore,
     ActiveOrders,
-    Orders,
-    Fills,
-    Cash,
+    History,
+    Lookups,
     AccountAfter,
     PositionsAfter,
     Mark,
@@ -84,7 +126,12 @@ pub struct Recovery {
     active_orders: Vec<crate::private::Order>,
     account_after: Option<Response>,
     positions_after: Option<Response>,
-    pager: Pager,
+    /// Remaining (kind, since, before) shards; `None` until planned.
+    plan: Option<VecDeque<(Kind, u64, u64)>>,
+    pager: Option<Pager>,
+    /// Client ids still to query individually (Binance pre-window orders).
+    lookups: Option<Vec<String>>,
+    lookup_orders: Vec<crate::private::Order>,
     order_rows: Vec<Value>,
     fill_rows: Vec<Value>,
     cash_rows: Vec<Value>,
@@ -97,13 +144,7 @@ impl Recovery {
         if end_ms <= policy.inception_ms {
             return Err("recovery boundary is not after inception".into());
         }
-        let pager = Pager::new(
-            binding,
-            Kind::Orders,
-            policy.inception_ms,
-            end_ms,
-            policy.maximum_pages,
-        )?;
+        binding.validate()?;
         Ok(Self {
             policy,
             stage: Stage::Instrument,
@@ -114,7 +155,10 @@ impl Recovery {
             active_orders: vec![],
             account_after: None,
             positions_after: None,
-            pager,
+            plan: None,
+            pager: None,
+            lookups: None,
+            lookup_orders: vec![],
             order_rows: vec![],
             fill_rows: vec![],
             cash_rows: vec![],
@@ -143,6 +187,17 @@ impl Recovery {
         let binding = &session.binding.clone();
         match self.stage {
             Stage::Instrument => {
+                if self.plan.is_none() {
+                    let since =
+                        history_since(binding.venue, &self.policy, engine.state(), self.end_ms)?;
+                    let mut plan = VecDeque::new();
+                    for kind in [Kind::Orders, Kind::Fills, Kind::Cash] {
+                        for (a, b) in crate::history::windows(binding.venue, since, self.end_ms)? {
+                            plan.push_back((kind, a, b));
+                        }
+                    }
+                    self.plan = Some(plan);
+                }
                 let r = io.query(engine, binding, Query::Instruments, None)?;
                 crate::instrument::validate(binding, &r.body)?;
                 self.hashes.push(crate::hash(&r.body));
@@ -160,45 +215,64 @@ impl Recovery {
                 let response = io.query(engine, binding, Query::OpenOrders, None)?;
                 self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
                 self.hashes.push(crate::hash(&response.body));
-                self.stage = Stage::Orders;
+                self.stage = Stage::History;
             }
-            Stage::Orders | Stage::Fills | Stage::Cash => {
-                let rows = io.page(engine, binding, &mut self.pager)?;
-                match self.stage {
-                    Stage::Orders => self.order_rows.extend(rows),
-                    Stage::Fills => self.fill_rows.extend(rows),
-                    Stage::Cash => self.cash_rows.extend(rows),
-                    _ => unreachable!(),
+            Stage::History => {
+                if self.pager.is_none() {
+                    let plan = self.plan.as_mut().ok_or("history plan absent")?;
+                    let Some((kind, since, before)) = plan.pop_front() else {
+                        self.stage = Stage::Lookups;
+                        return Ok(Progress::Pending);
+                    };
+                    self.pager = Some(Pager::new(
+                        binding.clone(),
+                        kind,
+                        since,
+                        before,
+                        self.policy.maximum_pages,
+                    )?);
                 }
-                if self.pager.complete {
-                    self.hashes.extend(self.pager.evidence_hashes.clone());
-                    match self.stage {
-                        Stage::Orders => {
-                            self.pager = Pager::new(
-                                binding.clone(),
-                                Kind::Fills,
-                                self.policy.inception_ms,
-                                self.end_ms,
-                                self.policy.maximum_pages,
-                            )?;
-                            self.stage = Stage::Fills;
+                let pager = self.pager.as_mut().ok_or("history pager absent")?;
+                let rows = io.page(engine, binding, pager)?;
+                match pager.kind {
+                    Kind::Orders => self.order_rows.extend(rows),
+                    Kind::Fills => self.fill_rows.extend(rows),
+                    Kind::Cash => self.cash_rows.extend(rows),
+                }
+                if pager.complete {
+                    self.hashes.extend(pager.evidence_hashes.clone());
+                    self.pager = None;
+                }
+            }
+            Stage::Lookups => {
+                if self.lookups.is_none() {
+                    self.lookups = Some(lookup_candidates(
+                        binding,
+                        engine.state(),
+                        &history_facts::orders(binding, &self.order_rows)?,
+                        &self.active_orders,
+                    )?);
+                }
+                let lookups = self.lookups.as_mut().ok_or("lookups absent")?;
+                let Some(client_id) = lookups.last().cloned() else {
+                    self.stage = Stage::AccountAfter;
+                    return Ok(Progress::Pending);
+                };
+                match io.query(engine, binding, Query::Order, Some(&client_id)) {
+                    Ok(r) => {
+                        for order in crate::reconcile::order_status(binding, &r.body)? {
+                            if order.client_id.as_deref() == Some(client_id.as_str()) {
+                                self.hashes.push(order.evidence_hash.clone());
+                                self.lookup_orders.push(order);
+                            }
                         }
-                        Stage::Fills => {
-                            self.pager = Pager::new(
-                                binding.clone(),
-                                Kind::Cash,
-                                self.policy.inception_ms,
-                                self.end_ms,
-                                self.policy.maximum_pages,
-                            )?;
-                            self.stage = Stage::Cash;
-                        }
-                        Stage::Cash => {
-                            self.stage = Stage::AccountAfter;
-                        }
-                        _ => unreachable!(),
                     }
+                    // A rejected/not-found status is no evidence either way; the
+                    // order stays unreconciled and blocks this cycle's commit.
+                    Err(reason) if reason == LOOKUP_REJECTED => {}
+                    Err(reason) => return Err(reason),
                 }
+                lookups.pop();
             }
             Stage::AccountAfter => {
                 self.account_after = Some(io.query(engine, binding, Query::Account, None)?);
@@ -288,22 +362,15 @@ impl Recovery {
                     return Ok(Progress::AccountChanged);
                 }
                 let mut orders = history_facts::orders(binding, &self.order_rows)?;
-                // Retained history does not enumerate every currently active
-                // order. Merge the independently queried live snapshot and keep
-                // contradictions blocked instead of treating absence as cancel.
-                for active in &self.active_orders {
-                    if let Some(old) = orders
-                        .iter_mut()
-                        .find(|o| o.exchange_order_id == active.exchange_order_id)
+                for found in &self.lookup_orders {
+                    if !orders
+                        .iter()
+                        .any(|o| o.exchange_order_id == found.exchange_order_id)
                     {
-                        if old.terminal {
-                            return Err("active order conflicts with terminal history".into());
-                        }
-                        *old = active.clone();
-                    } else {
-                        orders.push(active.clone());
+                        orders.push(found.clone());
                     }
                 }
+                let orders = merge_active(orders, &self.active_orders)?;
                 let clients: BTreeMap<_, _> = orders
                     .iter()
                     .filter_map(|o| {
@@ -313,6 +380,7 @@ impl Recovery {
                     })
                     .collect();
                 let mut fills = history_facts::fills(binding, &self.fill_rows, &clients)?;
+                attribute_known_trades(binding, engine.state(), &mut fills)?;
                 history_facts::enrich_fees(binding, &mut fills, &self.cash_rows)?;
                 let extra = history_facts::cash(binding, &self.cash_rows)?;
                 let bound = engine.state().config.maximum_frame_facts;
@@ -389,6 +457,30 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }
+                // Advance the watermark only after a clean reconciliation.
+                if checkpoint(engine.state()).is_none_or(|through| self.end_ms > through) {
+                    engine.apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+                        run_id: binding.deployment.clone(),
+                        identity: binding.contract.identity.clone(),
+                        source: CHECKPOINT_SOURCE.into(),
+                        sequence: self.end_ms,
+                        receive_ns: now,
+                        wall_time_ns: now,
+                        exchange_time_ns: None,
+                        evidence_hash: crate::hash(
+                            serde_json::to_string(&(
+                                CHECKPOINT_SOURCE,
+                                self.end_ms,
+                                &report.snapshot_hash,
+                            ))
+                            .map_err(|e| e.to_string())?
+                            .as_bytes(),
+                        ),
+                        facts: vec![],
+                        delivered: None,
+                        continuous: None,
+                    })))?;
+                }
                 if let Some(strategy_until) = strategy_valid_until_ns {
                     let until = now
                         .checked_add(
@@ -434,5 +526,295 @@ impl Recovery {
             Stage::Done => return Ok(Progress::Recovered),
         }
         Ok(Progress::Pending)
+    }
+}
+
+/// Retained history does not enumerate every currently active order. Merge the
+/// independently queried live snapshot and keep contradictions blocked instead
+/// of treating absence as cancel. A terminal history order (e.g. a rejected
+/// placement) that shares a client id with a different live order would let
+/// recovery confirm the wrong one, so that is a contradiction too.
+fn merge_active(
+    mut orders: Vec<crate::private::Order>,
+    active: &[crate::private::Order],
+) -> Result<Vec<crate::private::Order>> {
+    for active in active {
+        if orders.iter().any(|o| {
+            o.terminal
+                && o.client_id.is_some()
+                && o.client_id == active.client_id
+                && o.exchange_order_id != active.exchange_order_id
+        }) {
+            return Err("active order shares client id with terminal history".into());
+        }
+        if let Some(old) = orders
+            .iter_mut()
+            .find(|o| o.exchange_order_id == active.exchange_order_id)
+        {
+            if old.terminal {
+                return Err("active order conflicts with terminal history".into());
+            }
+            *old = active.clone();
+        } else {
+            orders.push(active.clone());
+        }
+    }
+    Ok(orders)
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+    use crate::private::Order;
+    fn order(exchange: &str, client: &str, terminal: bool) -> Order {
+        Order {
+            client_id: Some(client.into()),
+            exchange_order_id: exchange.into(),
+            symbol: "PF_XBTUSD".into(),
+            price: Some(495),
+            side: 1,
+            total: 1,
+            filled: 0,
+            terminal,
+            evidence_hash: "a".repeat(64),
+        }
+    }
+    #[test]
+    fn rejected_history_order_never_shadows_a_live_order_with_its_client_id() {
+        let history = vec![order("u-rejected", "c", true)];
+        assert!(merge_active(history, &[order("u-live", "c", false)]).is_err());
+    }
+    #[test]
+    fn live_snapshot_replaces_open_history_and_adds_unseen_orders() {
+        let history = vec![order("u-a", "a", false), order("u-old", "b", true)];
+        let mut live = order("u-a", "a", false);
+        live.filled = 1;
+        let merged = merge_active(history, &[live, order("u-c", "c", false)]).unwrap();
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].filled, 1);
+        assert!(merge_active(vec![order("u-a", "a", true)], &[order("u-a", "a", false)]).is_err());
+    }
+}
+
+/// Error the service read layer returns for a non-2xx or error-body reply.
+const LOOKUP_REJECTED: &str = crate::service::QUERY_REJECTED;
+
+/// Binance history is filtered by order creation time, so a managed order
+/// created before the window is absent from it. Query such orders one by one
+/// when the core still needs their state: bounded by live/pending orders.
+/// Kraken order history is per event and already covers the window.
+fn lookup_candidates(
+    binding: &Binding,
+    state: &mm_core::engine::State,
+    window: &[crate::private::Order],
+    active: &[crate::private::Order],
+) -> Result<Vec<String>> {
+    if binding.venue != Venue::Binance {
+        return Ok(vec![]);
+    }
+    let seen: BTreeSet<_> = window
+        .iter()
+        .chain(active)
+        .filter_map(|o| o.client_id.clone())
+        .collect();
+    let mut out = Vec::new();
+    for (id, managed) in &state.orders {
+        if managed.order.terminal && managed.order.pending == mm_core::orders::Pending::None {
+            continue;
+        }
+        let client_id = binding.client_id(*id)?;
+        if !seen.contains(&client_id) {
+            out.push(client_id);
+        }
+    }
+    // Pop from the back; keep a deterministic ascending query order.
+    out.reverse();
+    Ok(out)
+}
+
+/// Binance trade history names only the exchange order id. A re-read trade
+/// whose order predates the window is attributed through the core order that
+/// already recorded that execution identity; anything else stays unattributed
+/// and fails closed in the fill registry.
+fn attribute_known_trades(
+    binding: &Binding,
+    state: &mm_core::engine::State,
+    evidence: &mut crate::private::PrivateEvidence,
+) -> Result<()> {
+    for fill in evidence.fills.iter_mut().filter(|f| f.client_id.is_none()) {
+        let (trade, _) = crate::private::trade_identity(binding, &fill.symbol, &fill.external_id)?;
+        let mut owners = state
+            .orders
+            .iter()
+            .filter(|(_, m)| m.order.has_trade(trade))
+            .map(|(id, _)| *id);
+        if let Some(id) = owners.next() {
+            if owners.next().is_some() {
+                return Err("execution recorded on several core orders".into());
+            }
+            fill.client_id = Some(binding.client_id(id)?);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_core::{
+        engine::{ManagedOrder, State},
+        orders::{Order, Pending},
+    };
+
+    fn fixture(name: &str) -> (Binding, State) {
+        let raw = match name {
+            "binance" => include_str!("../../../examples/binance-service.json"),
+            _ => include_str!("../../../examples/kraken-service.json"),
+        };
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
+        let state = State::new(serde_json::from_value(v["core"].clone()).unwrap()).unwrap();
+        (binding, state)
+    }
+
+    fn managed(terminal: bool, pending: Pending) -> ManagedOrder {
+        let mut order = Order::new(1, 1000).unwrap();
+        order.pending = pending;
+        order.terminal = terminal;
+        ManagedOrder {
+            order,
+            generation: 1,
+            price: 1000,
+            reduce_only: false,
+        }
+    }
+
+    fn known(binding: &Binding, id: u64) -> crate::private::Order {
+        crate::private::Order {
+            client_id: Some(binding.client_id(id).unwrap()),
+            exchange_order_id: format!("x{id}"),
+            symbol: binding.contract.identity.instrument.clone(),
+            price: None,
+            side: 1,
+            total: 1000,
+            filled: 0,
+            terminal: false,
+            evidence_hash: crate::hash(b"x"),
+        }
+    }
+
+    #[test]
+    fn binance_lookups_cover_only_unseen_live_or_pending_orders() {
+        let (binding, mut state) = fixture("binance");
+        state.orders.insert(1, managed(true, Pending::None));
+        state.orders.insert(2, managed(false, Pending::None));
+        state.orders.insert(3, managed(false, Pending::None));
+        state
+            .orders
+            .insert(4, managed(true, Pending::UnknownCancel));
+        state.orders.insert(5, managed(false, Pending::None));
+        let window = [known(&binding, 5)];
+        let active = [known(&binding, 2)];
+        let mut got = lookup_candidates(&binding, &state, &window, &active).unwrap();
+        got.reverse();
+        assert_eq!(
+            got,
+            vec![binding.client_id(3).unwrap(), binding.client_id(4).unwrap()]
+        );
+        let (kraken, mut kstate) = fixture("kraken");
+        kstate.orders.insert(3, managed(false, Pending::None));
+        assert!(
+            lookup_candidates(&kraken, &kstate, &[], &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rereads_of_pre_window_trades_attribute_to_recording_order() {
+        let (binding, mut state) = fixture("binance");
+        let symbol = binding.contract.identity.instrument.clone();
+        let (trade, _) = crate::private::trade_identity(&binding, &symbol, "42").unwrap();
+        let mut order = managed(false, Pending::None);
+        order.order.fill(trade, 10).unwrap();
+        state.orders.insert(9, order);
+        state.orders.insert(10, managed(false, Pending::None));
+        let fill = |external: &str| crate::private::Fill {
+            external_id: external.into(),
+            client_id: None,
+            exchange_order_id: "777".into(),
+            symbol: symbol.clone(),
+            side: 1,
+            quantity: 10,
+            price: 1000,
+            fee: None,
+            fee_currency: None,
+            event_ms: 1,
+            evidence_hash: crate::hash(b"f"),
+        };
+        let mut evidence = crate::private::PrivateEvidence {
+            fills: vec![fill("42"), fill("43")],
+            orders: vec![],
+            raw: Value::Null,
+            evidence_hash: crate::hash(b"e"),
+        };
+        attribute_known_trades(&binding, &state, &mut evidence).unwrap();
+        assert_eq!(
+            evidence.fills[0].client_id,
+            Some(binding.client_id(9).unwrap())
+        );
+        // Unknown execution of an unknown order stays unattributed (fails closed later).
+        assert_eq!(evidence.fills[1].client_id, None);
+    }
+
+    #[test]
+    fn watermark_window_and_gaps() {
+        let (binding, mut state) = fixture("binance");
+        let day = 86_400_000;
+        let policy = Policy {
+            inception_ms: 1_000 * day,
+            retained_since_ms: 1_000 * day,
+            maximum_pages: 1,
+            refresh_ms: 1,
+            health_ttl_ms: 2,
+            maximum_cycle_ms: 1,
+        };
+        let end = 1_010 * day;
+        assert_eq!(
+            history_since(binding.venue, &policy, &state, end).unwrap(),
+            policy.inception_ms
+        );
+        state
+            .source_sequences
+            .insert(CHECKPOINT_SOURCE.into(), (1_009 * day, crate::hash(b"c")));
+        assert_eq!(
+            history_since(binding.venue, &policy, &state, end).unwrap(),
+            1_009 * day - OVERLAP_MS
+        );
+        // Wall clock at or before the watermark is never silently accepted.
+        assert!(history_since(binding.venue, &policy, &state, 1_009 * day - OVERLAP_MS).is_err());
+        let err = history_since(binding.venue, &policy, &state, 1_200 * day).unwrap_err();
+        assert!(err.contains("retention gap"), "{err}");
+        // Kraken: no venue limit, but the operator retained bound still applies.
+        let (kraken, mut kstate) = fixture("kraken");
+        kstate
+            .source_sequences
+            .insert(CHECKPOINT_SOURCE.into(), (1_009 * day, crate::hash(b"c")));
+        assert!(history_since(kraken.venue, &policy, &kstate, 1_200 * day).is_ok());
+        let late = Policy {
+            retained_since_ms: 1_100 * day,
+            inception_ms: 1_100 * day,
+            ..policy
+        };
+        // A watermark older than a re-baselined inception clamps to inception.
+        assert_eq!(
+            history_since(kraken.venue, &late, &kstate, 1_200 * day).unwrap(),
+            1_100 * day
+        );
+        let strict = Policy {
+            retained_since_ms: 1_100 * day,
+            ..policy
+        };
+        assert!(history_since(kraken.venue, &strict, &kstate, 1_200 * day).is_err());
     }
 }

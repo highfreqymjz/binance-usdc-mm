@@ -1,0 +1,411 @@
+//! Bounded, incremental account recovery (#54 / audit g1-31, g2-32, g3-02).
+//! Synthetic in-process venue only; no network or credentials.
+
+use exchange_connectors::{
+    Environment, Result, Venue,
+    auto_recovery::{Io, Policy, Progress, Recovery},
+    execution::Binding,
+    history::Pager,
+    rest::{Query, Response},
+    session::Session,
+};
+use mm_core::{
+    contracts::{Capabilities, Contract},
+    engine::{Config, Engine},
+    joint::controller::Identity,
+    request_budget::{Limit, ManagedRequests},
+    risk::RiskMandate,
+    safety::Policy as SafetyPolicy,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use tempfile::TempDir;
+use trading_types::Units;
+
+const T0: u64 = 1_700_000_000_000;
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
+const SEVEN_DAYS: u64 = 7 * DAY;
+
+fn binding() -> Binding {
+    Binding {
+        venue: Venue::Binance,
+        environment: Environment::Demo,
+        deployment: "synthetic-test-only".into(),
+        contract: Contract {
+            identity: Identity {
+                venue: "binance".into(),
+                account: "synthetic".into(),
+                instrument: "BTCUSDC".into(),
+                settlement_currency: "USDC".into(),
+                rules_version: 1,
+                model_version: 1,
+                mandate_version: 1,
+            },
+            limits: trading_types::rules::LimitRules {
+                symbol: "BTCUSDC".into(),
+                version: 1,
+                units: Units {
+                    price_decimals: 1,
+                    quantity_decimals: 3,
+                    tick: 5,
+                    lot: 1,
+                },
+                min_price: 5,
+                max_price: 0,
+                min_quantity: 1,
+                max_quantity: 100000,
+                min_notional_product_atoms: 0,
+            },
+            market_limits: None,
+            multiplier_numerator: 1,
+            multiplier_denominator: 1,
+            money_decimals: 4,
+            capabilities: Capabilities {
+                post_only: true,
+                cancel: true,
+                amend_loses_priority: true,
+                reduce_only_limit: true,
+                reduce_only_market: false,
+            },
+            initial_margin_numerator: 1,
+            initial_margin_denominator: 10,
+            maintenance: vec![mm_core::risk::Bracket {
+                floor: 0,
+                cap: i128::MAX,
+                rate_numerator: 1,
+                rate_denominator: 100,
+                cumulative: 0,
+            }],
+            exit_reserve_numerator: 1,
+            exit_reserve_denominator: 100,
+            fee_schedule: None,
+        },
+    }
+}
+
+fn config(b: &Binding) -> Config {
+    Config {
+        contract: b.contract.clone(),
+        mandate: RiskMandate {
+            capital_product_atoms: 10000000,
+            protected_product_atoms: 0,
+            maximum_loss_product_atoms: 100000,
+            max_absolute_quantity_atoms: 100000,
+            experiment_loss_product_atoms: 0,
+            provenance: "synthetic".into(),
+        },
+        initial_cash: 10000000,
+        maximum_orders: 100,
+        maximum_book_levels: 100,
+        maximum_frame_facts: 100,
+        maximum_sources: 10,
+        maximum_commands: 100,
+        requests: ManagedRequests::new(
+            1,
+            BTreeMap::from([(
+                "account".into(),
+                Limit {
+                    window_ms: 60000,
+                    capacity: 100,
+                },
+            )]),
+            ["place", "cancel", "amend", "reduce"]
+                .into_iter()
+                .map(|s| (s.into(), BTreeMap::from([("account".into(), 1)])))
+                .collect(),
+            100,
+            100,
+        )
+        .unwrap(),
+        safety_policy: SafetyPolicy {
+            provenance: "synthetic".into(),
+            health_ttl_ms: 1000,
+            countdown_ms: 10000,
+            delivery_budget_ms: 100,
+        },
+        fee_gate: Default::default(),
+    }
+}
+
+fn policy() -> Policy {
+    Policy {
+        inception_ms: T0,
+        retained_since_ms: T0,
+        maximum_pages: 10,
+        refresh_ms: 1000,
+        health_ttl_ms: 60_000,
+        maximum_cycle_ms: 60_000,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Logged {
+    path: String,
+    parameters: BTreeMap<String, String>,
+}
+
+/// Synthetic Binance venue. Income rows carry their own `time`; the server
+/// filters by the requested inclusive [startTime, endTime] like the venue.
+struct Venue0 {
+    now_ns: u64,
+    wallet_atoms: i128,
+    income: Vec<Value>,
+    log: Vec<Logged>,
+}
+
+fn ok(body: Value) -> Response {
+    Response {
+        continuation_token: None,
+        complete: true,
+        status: 200,
+        body: serde_json::to_vec(&body).unwrap(),
+        retry_after_seconds: None,
+    }
+}
+
+fn money(atoms: i128) -> String {
+    format!("{}.{:04}", atoms / 10000, atoms % 10000)
+}
+
+impl Io for Venue0 {
+    fn query(
+        &mut self,
+        _engine: &mut Engine,
+        _binding: &Binding,
+        query: Query,
+        _client_id: Option<&str>,
+    ) -> Result<Response> {
+        self.log.push(Logged {
+            path: format!("{query:?}"),
+            parameters: BTreeMap::new(),
+        });
+        Ok(ok(match query {
+            Query::Instruments => json!({"symbols": [{
+                "symbol": "BTCUSDC", "contractType": "PERPETUAL", "status": "TRADING",
+                "baseAsset": "BTC", "quoteAsset": "USDC", "marginAsset": "USDC",
+                "underlyingType": "COIN", "timeInForce": ["GTX"],
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.5", "minPrice": "0.5", "maxPrice": "0"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "100"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "0"}
+                ]
+            }]}),
+            Query::Account => json!({
+                "multiAssetsMargin": false, "canTrade": true,
+                "positions": [{"symbol": "BTCUSDC", "positionAmt": "0", "isolated": true, "positionSide": "BOTH"}]
+            }),
+            Query::Positions => json!([{
+                "symbol": "BTCUSDC", "positionSide": "BOTH", "marginAsset": "USDC",
+                "isAutoAddMargin": "false", "positionAmt": "0", "entryPrice": "0",
+                "isolatedWallet": money(self.wallet_atoms), "unRealizedProfit": "0", "initialMargin": "0"
+            }]),
+            Query::OpenOrders => json!([]),
+            Query::Mark => json!({"symbol": "BTCUSDC", "markPrice": "100.0"}),
+            _ => return Err("unexpected synthetic query".into()),
+        }))
+    }
+    fn page(
+        &mut self,
+        _engine: &mut Engine,
+        _binding: &Binding,
+        pager: &mut Pager,
+    ) -> Result<Vec<Value>> {
+        let wire = pager.request()?;
+        self.log.push(Logged {
+            path: wire.path.clone(),
+            parameters: wire.parameters.clone(),
+        });
+        let start: u64 = wire.parameters["startTime"].parse().unwrap();
+        let end: u64 = wire.parameters["endTime"].parse().unwrap();
+        let rows: Vec<Value> = if wire.path == "/fapi/v1/income" {
+            self.income
+                .iter()
+                .filter(|r| (start..=end).contains(&r["time"].as_u64().unwrap()))
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
+        pager.accept(&ok(Value::Array(rows)))
+    }
+    fn now_ns(&mut self) -> Result<u64> {
+        self.now_ns += 1;
+        Ok(self.now_ns)
+    }
+}
+
+fn venue() -> Venue0 {
+    Venue0 {
+        now_ns: 1_000_000_000,
+        wallet_atoms: 10000000,
+        income: vec![],
+        log: vec![],
+    }
+}
+
+fn setup(dir: &TempDir) -> (Engine, Session) {
+    let b = binding();
+    let mut engine = Engine::create(&dir.path().join("core.wal"), config(&b), 1 << 22).unwrap();
+    b.bind_engine(&mut engine).unwrap();
+    let session = Session::new(b, &engine, Default::default()).unwrap();
+    (engine, session)
+}
+
+/// One complete recovery cycle at wall-clock `end_ms`; returns the requests it made.
+fn round(
+    engine: &mut Engine,
+    session: &mut Session,
+    io: &mut Venue0,
+    end_ms: u64,
+) -> Result<Vec<Logged>> {
+    io.now_ns += 1_000_000_000;
+    session.transport(engine, true, io.now_ns)?;
+    session.transport(engine, false, io.now_ns)?;
+    io.log.clear();
+    let mut recovery = Recovery::new(binding(), policy(), io.now_ns, end_ms)?;
+    for _ in 0..10_000 {
+        match recovery.step(engine, session, io, None)? {
+            Progress::Pending => {}
+            Progress::Recovered => return Ok(std::mem::take(&mut io.log)),
+            Progress::AccountChanged => return Err("synthetic account changed".into()),
+        }
+    }
+    Err("recovery did not finish".into())
+}
+
+fn history(log: &[Logged]) -> Vec<&Logged> {
+    log.iter()
+        .filter(|l| l.path.starts_with("/fapi/"))
+        .collect()
+}
+
+fn span(l: &Logged) -> (u64, u64) {
+    (
+        l.parameters["startTime"].parse().unwrap(),
+        l.parameters["endTime"].parse::<u64>().unwrap() + 1,
+    )
+}
+
+#[test]
+fn request_count_does_not_grow_with_runtime() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    let mut counts = vec![];
+    // Every six hours for thirty days: crosses the seven-day Binance range.
+    let mut end = T0 + HOUR;
+    while end <= T0 + 30 * DAY {
+        let log = round(&mut engine, &mut session, &mut io, end)
+            .unwrap_or_else(|e| panic!("recovery at day {} failed: {e}", (end - T0) / DAY));
+        for h in history(&log) {
+            let (since, before) = span(h);
+            assert_eq!(before, end);
+            assert!(
+                end - since <= 6 * HOUR + 10 * 60_000,
+                "window {since}..{before}"
+            );
+        }
+        counts.push(log.len());
+        end += 6 * HOUR;
+    }
+    assert!(counts.len() > 100);
+    assert!(counts.iter().all(|c| *c == counts[0]), "{counts:?}");
+}
+
+#[test]
+fn long_interval_is_sharded_into_seven_day_requests() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    let end = T0 + 20 * DAY + 5;
+    let log = round(&mut engine, &mut session, &mut io, end).unwrap();
+    for path in [
+        "/fapi/v1/allOrders",
+        "/fapi/v1/userTrades",
+        "/fapi/v1/income",
+    ] {
+        let spans: Vec<_> = history(&log)
+            .into_iter()
+            .filter(|l| l.path == path)
+            .map(span)
+            .collect();
+        assert_eq!(spans.len(), 3, "{path}: {spans:?}");
+        assert_eq!(spans[0].0, T0);
+        assert_eq!(spans.last().unwrap().1, end);
+        for w in spans.windows(2) {
+            assert_eq!(w[0].1, w[1].0, "{path}: gap or overlap between shards");
+        }
+        assert!(spans.iter().all(|(a, b)| b - a <= SEVEN_DAYS && b > a));
+    }
+}
+
+#[test]
+fn duplicate_and_unordered_history_is_applied_once() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    let row = |id: u64, t: u64, amount: &str| {
+        json!({"symbol": "BTCUSDC", "incomeType": "FUNDING_FEE", "income": amount,
+               "asset": "USDC", "info": "", "time": t, "tranId": id, "tradeId": ""})
+    };
+    // Unordered, with an exact duplicate inside the same page.
+    io.income = vec![
+        row(2, T0 + 50 * 60_000, "-0.2500"),
+        row(1, T0 + 10 * 60_000, "1.0000"),
+        row(2, T0 + 50 * 60_000, "-0.2500"),
+    ];
+    io.wallet_atoms = 10000000 + 10000 - 2500;
+    let end = T0 + HOUR;
+    round(&mut engine, &mut session, &mut io, end).unwrap();
+    assert_eq!(engine.state().ledger.cash_product_atoms, 10000000 + 7500);
+    // The next round re-reads the overlap: row 3 lands inside it, before the
+    // previous boundary (late visibility); rows 1-2 must not double count.
+    io.income.push(row(3, end - 60_000, "0.5000"));
+    io.income.push(row(2, T0 + 50 * 60_000, "-0.2500"));
+    io.wallet_atoms += 5000;
+    round(&mut engine, &mut session, &mut io, end + HOUR).unwrap();
+    assert_eq!(engine.state().ledger.cash_product_atoms, 10000000 + 12500);
+}
+
+#[test]
+fn watermark_survives_restart() {
+    let dir = TempDir::new().unwrap();
+    let wal = dir.path().join("core.wal");
+    let mut io = venue();
+    let first_end = T0 + 10 * DAY;
+    {
+        let (mut engine, mut session) = setup(&dir);
+        round(&mut engine, &mut session, &mut io, T0 + 5 * DAY).unwrap();
+        round(&mut engine, &mut session, &mut io, first_end).unwrap();
+    }
+    let mut engine = Engine::resume(&wal, 1 << 22).unwrap();
+    let mut session = Session::new(binding(), &engine, Default::default()).unwrap();
+    let end = first_end + HOUR;
+    let log = round(&mut engine, &mut session, &mut io, end).unwrap();
+    let spans: Vec<_> = history(&log).into_iter().map(span).collect();
+    assert_eq!(spans.len(), 3, "{spans:?}");
+    for (since, before) in spans {
+        assert_eq!(before, end);
+        assert!(
+            since < first_end && since > first_end - HOUR,
+            "since {since}"
+        );
+    }
+}
+
+#[test]
+fn retention_gap_is_reported_not_retried() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+    // Binance keeps trades/income three months and orders 90 days.
+    let err =
+        round(&mut engine, &mut session, &mut io, T0 + 120 * DAY).expect_err("gap must not pass");
+    assert!(err.contains("retention gap"), "{err}");
+    assert!(
+        history(&io.log).is_empty(),
+        "no history request after the gap is known"
+    );
+}

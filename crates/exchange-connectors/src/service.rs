@@ -13,6 +13,10 @@ use mm_core::{
     service::{Attempt, Kind},
 };
 use std::collections::BTreeMap;
+/// Error returned for a complete but non-2xx or error-body read reply: no
+/// evidence either way. Recovery matches on it, so keep it a single constant.
+pub const QUERY_REJECTED: &str = "query incomplete/rejected; recovery remains blocked";
+
 pub fn deadman_request(binding: &Binding, countdown_ms: u64) -> Result<WireRequest> {
     binding.validate()?;
     if countdown_ms == 0 {
@@ -271,7 +275,7 @@ pub fn query(
         },
     })?;
     if !complete {
-        return Err("query incomplete/rejected; recovery remains blocked".into());
+        return Err(QUERY_REJECTED.into());
     }
     Ok(response)
 }
@@ -454,7 +458,7 @@ impl AsyncReads {
                         })?;
                     }
                     if !complete {
-                        return Err("query incomplete/rejected; recovery remains blocked".into());
+                        return Err(QUERY_REJECTED.into());
                     }
                     Ok(response)
                 }
