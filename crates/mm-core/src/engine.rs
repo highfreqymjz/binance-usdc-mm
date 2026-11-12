@@ -395,6 +395,20 @@ pub enum Event {
         command_id: u64,
     },
     Receipt(Receipt),
+    /// Venue evidence that an order with no command pending reached a final
+    /// state on the venue's own initiative: a deadman (countdown) cancel, a
+    /// liquidation or administrative cancel, an expiry. Its cumulative
+    /// quantities must be the kernel's: executions are booked first, from
+    /// their own records. Evidence is order history or an individual order
+    /// status read after the order was accepted (`auto_recovery`), never
+    /// the absence of an order from an active-order snapshot.
+    OrderClosed {
+        order_id: u64,
+        generation: u64,
+        total: i64,
+        filled: i64,
+        evidence: String,
+    },
     /// The venue refused a reduce-only order because it would not reduce its
     /// position (Kraken `wouldNotReducePosition`, Binance -2022/-2024/-4118):
     /// venue and ledger disagree about inventory. Follows the refusal receipt.
@@ -2692,6 +2706,38 @@ impl State {
                         .request_serial
                         .ok_or("missing receipt request serial")?,
                 )?;
+                self.health = None;
+                self.activate_ready(self.clock_ns)?;
+            }
+            Event::OrderClosed {
+                order_id,
+                generation,
+                total,
+                filled,
+                evidence,
+            } => {
+                if evidence.trim().is_empty() {
+                    return Err("order close lacks venue evidence".into());
+                }
+                let managed = self
+                    .orders
+                    .get_mut(order_id)
+                    .ok_or("closed order unknown")?;
+                if managed.generation != *generation || managed.order.total != *total {
+                    return Err("order close does not match the order's generation".into());
+                }
+                if managed.order.terminal {
+                    return if managed.order.filled == *filled {
+                        Ok(())
+                    } else {
+                        Err("closed order fill conflict".into())
+                    };
+                }
+                if managed.order.pending != crate::orders::Pending::None {
+                    return Err("order close with a command pending; its evidence decides".into());
+                }
+                // Same checks as a receipt: missing executions first.
+                managed.order.reconcile(*total, *filled, true)?;
                 self.health = None;
                 self.activate_ready(self.clock_ns)?;
             }

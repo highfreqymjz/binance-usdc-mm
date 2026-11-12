@@ -38,10 +38,23 @@ pub struct Order {
     pub terminal: bool,
     pub evidence_hash: String,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removal {
+    pub exchange_order_id: String,
+    pub reason: Option<String>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrivateEvidence {
     pub fills: Vec<Fill>,
     pub orders: Vec<Order>,
+    /// Kraken `open_orders` removal messages: an order left the book (`order`
+    /// absent, `is_cancel`), with the venue's `reason` (`cancelled_by_user`,
+    /// `dead_man_switch`, `liquidation`, ...). They name the venue order id
+    /// only, with neither instrument nor quantities, so they say nothing
+    /// about cumulative executions: the session latches an account refresh
+    /// and recovery reads the order's final record.
+    #[serde(default)]
+    pub removed: Vec<Removal>,
     pub raw: Value,
     pub evidence_hash: String,
 }
@@ -89,6 +102,7 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     let v = root.get("data").unwrap_or(&root);
     let mut fills = Vec::new();
     let mut orders = Vec::new();
+    let mut removed = Vec::new();
     let h = hash(raw);
     let u = binding.contract.units();
     if binding.venue == Venue::Kraken {
@@ -142,9 +156,20 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
                 } else {
                     vec![&v["order"]]
                 };
+                if v["feed"] == "open_orders" && v["order"].is_null() {
+                    // Removal-only message ("Example: Cancelled Order"): no
+                    // cumulative quantities to invent; recorded as a removal.
+                    if v["is_cancel"] != true {
+                        return Err("Kraken open_orders message without order or removal".into());
+                    }
+                    removed.push(Removal {
+                        exchange_order_id: text(&v["order_id"])?,
+                        reason: v["reason"].as_str().map(str::to_owned),
+                    });
+                }
                 for o in list {
-                    // Removal-only messages do not contain cumulative quantities.
-                    // Keep raw evidence; do not invent a filled/zero total.
+                    // An order without cumulative quantities: keep the raw
+                    // evidence, do not invent a filled/zero total.
                     if o.is_null() || o.get("qty").is_none() {
                         continue;
                     }
@@ -285,6 +310,7 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     Ok(PrivateEvidence {
         fills,
         orders,
+        removed,
         raw: root,
         evidence_hash: h,
     })

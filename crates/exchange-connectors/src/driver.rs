@@ -86,6 +86,8 @@ pub struct Driver {
     /// The health observation (`observed_ns`) for which a skipped deadman
     /// renewal last forced a recovery cycle (`renewal_fits_health`).
     refresh_forced_for: Option<Option<u64>>,
+    /// Spacing of recovery cycles that keep ending in `AccountChanged`.
+    backoff: RecoveryBackoff,
     reads: crate::service::AsyncReads,
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
@@ -214,6 +216,7 @@ impl Driver {
             recovery: None,
             last_recovery_ns: 0,
             refresh_forced_for: None,
+            backoff: RecoveryBackoff::default(),
             reads: crate::service::AsyncReads::default(),
             protection: crate::service::AsyncReads::default(),
             dispatch: None,
@@ -849,8 +852,9 @@ impl Driver {
             // Trip already invalidates health. Persistent operational halts
             // (shutdown/takeover) must not cause an endless recovery loop after
             // a successful account check and starve the safety continuation.
-            let needs_recovery = engine.state().health.is_none()
-                || now.saturating_sub(self.last_recovery_ns) >= interval;
+            let needs_recovery = self.backoff.ready(now)
+                && (engine.state().health.is_none()
+                    || now.saturating_sub(self.last_recovery_ns) >= interval);
             if needs_recovery && self.recovery.is_none() {
                 self.recovery = Some(crate::auto_recovery::Recovery::new(
                     session.binding.clone(),
@@ -914,11 +918,22 @@ impl Driver {
                     crate::auto_recovery::Progress::Pending => self.recovery = Some(recovery),
                     crate::auto_recovery::Progress::Recovered => {
                         self.last_recovery_ns = now;
+                        self.backoff.recovered();
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
                     }
                     crate::auto_recovery::Progress::AccountChanged => {
+                        // Retried after a growing delay, not at once: a
+                        // difference that persists (e.g. an order the venue
+                        // closed without a record recovery can read) would
+                        // otherwise rerun every cycle without pause.
                         self.last_recovery_ns = 0;
+                        let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryAccountChanged);
+                        if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
+                            engine.apply(mm_core::engine::Event::Trip {
+                                reason: RECOVERY_NOT_CONVERGING_HALT.into(),
+                            })?;
+                        }
                     }
                 }
                 return Ok(crate::session::Step::Progress);
@@ -1018,6 +1033,48 @@ impl Driver {
             }
             other => Ok(crate::session::Step::NeedsEvidence(other)),
         }
+    }
+}
+
+/// Halt latched once `MAXIMUM_UNCONVERGED_CYCLES` recovery cycles in a row
+/// ended in `AccountChanged`: the account could not be verified for that
+/// long. Like any halt it stops new risk and the kernel's exit cancels
+/// resting orders; recovery keeps retrying at the capped delay, and the
+/// first clean reconciliation clears it (`Session::reconcile_clears`).
+pub const RECOVERY_NOT_CONVERGING_HALT: &str = "recovery_not_converging";
+/// Consecutive `AccountChanged` cycles before `RECOVERY_NOT_CONVERGING_HALT`.
+/// With the delay doubling from `refresh_ms` this is about 255 refresh
+/// periods (about 100 s at 400 ms) without one clean reconciliation.
+pub const MAXIMUM_UNCONVERGED_CYCLES: u32 = 8;
+/// Longest delay between two recovery cycles after `AccountChanged`.
+pub const MAXIMUM_RECOVERY_BACKOFF_MS: u64 = 60_000;
+/// Delay before the next recovery cycle after cycles that ended in
+/// `AccountChanged`: `refresh_ms`, doubled per further consecutive one, at
+/// most `MAXIMUM_RECOVERY_BACKOFF_MS`. A recovered cycle resets it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RecoveryBackoff {
+    consecutive: u32,
+    not_before_ns: u64,
+}
+impl RecoveryBackoff {
+    pub(crate) fn ready(&self, now_ns: u64) -> bool {
+        now_ns >= self.not_before_ns
+    }
+    pub(crate) fn recovered(&mut self) {
+        *self = Self::default();
+    }
+    /// Records one more `AccountChanged` at `now_ns`; true once the count
+    /// reaches `MAXIMUM_UNCONVERGED_CYCLES`.
+    pub(crate) fn changed(&mut self, now_ns: u64, refresh_ms: u64) -> Result<bool> {
+        self.consecutive = self.consecutive.saturating_add(1);
+        let doublings = self.consecutive.saturating_sub(1).min(32);
+        let delay_ms = refresh_ms
+            .saturating_mul(1u64 << doublings)
+            .min(MAXIMUM_RECOVERY_BACKOFF_MS);
+        self.not_before_ns = now_ns
+            .checked_add(delay_ms.checked_mul(1_000_000).ok_or("backoff overflow")?)
+            .ok_or("backoff overflow")?;
+        Ok(self.consecutive >= MAXIMUM_UNCONVERGED_CYCLES)
     }
 }
 
@@ -1275,5 +1332,43 @@ mod startup_cooldown_tests {
         assert!(refuse(wall + 60_000, wall, 500).is_err());
         // Without Retry-After the cooldown has no end.
         assert!(refuse(u64::MAX, wall, 500).is_err());
+    }
+}
+#[cfg(test)]
+mod backoff_tests {
+    use super::{MAXIMUM_RECOVERY_BACKOFF_MS, MAXIMUM_UNCONVERGED_CYCLES, RecoveryBackoff};
+    const MS: u64 = 1_000_000;
+
+    /// Audit 2026-11-11 (P3): an `AccountChanged` cycle reset the recovery
+    /// clock and the next tick started another at once, for ever. Injected
+    /// times; no venue.
+    #[test]
+    fn persistent_account_changes_back_off_and_reach_a_bounded_halt() {
+        let mut backoff = RecoveryBackoff::default();
+        assert!(backoff.ready(0));
+        let mut now = 1_000 * MS;
+        let mut delays = vec![];
+        for cycle in 1..=MAXIMUM_UNCONVERGED_CYCLES + 3 {
+            let limit = backoff.changed(now, 400).unwrap();
+            assert_eq!(limit, cycle >= MAXIMUM_UNCONVERGED_CYCLES, "cycle {cycle}");
+            let mut wait = 0;
+            while !backoff.ready(now + wait) {
+                wait += MS;
+            }
+            delays.push(wait / MS);
+            now += wait;
+        }
+        assert_eq!(
+            &delays[..9],
+            &[
+                400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 51_200, 60_000
+            ]
+        );
+        assert!(delays.iter().all(|d| *d <= MAXIMUM_RECOVERY_BACKOFF_MS));
+        backoff.recovered();
+        assert!(backoff.ready(now));
+        assert!(!backoff.changed(now, 400).unwrap());
+        assert!(!backoff.ready(now + 399 * MS));
+        assert!(backoff.ready(now + 400 * MS));
     }
 }

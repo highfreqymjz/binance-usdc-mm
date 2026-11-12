@@ -195,6 +195,13 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 
 否则拒绝启动。
 
+### 交易所侧终止的订单与恢复退避
+
+- 交易所自己结束的订单（deadman 倒计时撤单、强平、管理员撤单、到期）：恢复读到它在订单历史（Binance 另有逐单查询）里的终态记录，且方向、总量、已成交量与内核一致、内核没有在途命令时，写内核事件 `OrderClosed`，订单收敛为终态，对账不再报 `order_difference`。成交量不一致时先补成交，订单保持原状由对账报告。订单仅仅不在活动挂单列表里，不算终态证据。
+- Kraken `open_orders` 的移除消息（只有 `order_id`、`is_cancel`、`reason`，如 `dead_man_switch`）解码为移除事实，锁存 `account_refresh_required`，促使恢复去读该订单的终态。
+- 恢复以 `AccountChanged` 结束时不再立即重跑：下一轮推迟 `refresh_ms`，之后每次连续失败翻倍，最长 60000 ms；成功一次就复位。连续 8 轮（约 255 个 `refresh_ms`）都没对上，锁存 halt `recovery_not_converging`：不再新增风险，内核的退出计划撤掉挂单；恢复仍按上限间隔重试，第一次完整、无 issue 的对账自动清除它。
+- 注意：`OrderClosed` 是新的 core WAL 事件，本版本之前的二进制不认识它（内核 `State` 的结构没有变，`STATE_VERSION` 不变）。
+
 ### 运行中复测交易所时钟（Binance）
 
 driver 启动时测一次服务器时钟偏移（`GET /fapi/v1/time`），偏移超出 `execution.server_uncertainty_ms`，或签名请求会落到 `recvWindow`（5000 ms）之外时拒绝启动。运行中每隔 `execution.clock_check_interval_ms` 再测一次：

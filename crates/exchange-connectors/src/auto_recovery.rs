@@ -517,6 +517,7 @@ impl Recovery {
                         }
                     }
                 }
+                close_venue_terminated(binding, engine, &orders)?;
                 if external.iter().any(|o| !o.terminal) {
                     engine.apply(Event::Trip {
                         reason: "account_refresh_required".into(),
@@ -627,6 +628,52 @@ impl Recovery {
         }
         Ok(Progress::Pending)
     }
+}
+
+/// Orders the venue closed on its own initiative (a deadman countdown, a
+/// liquidation or administrative cancel, an expiry) while no command of the
+/// kernel was pending: their final record in this cycle's history or
+/// individual status (`orders`, already merged with the active snapshot,
+/// whose live row takes precedence) closes them in the kernel
+/// (`Event::OrderClosed`). Only when the record agrees with the kernel's
+/// side, total and executions; an order the record does not match, or that
+/// is merely absent from the active snapshot, stays as it is and the
+/// reconciliation reports it.
+fn close_venue_terminated(
+    binding: &Binding,
+    engine: &mut Engine,
+    orders: &[crate::private::Order],
+) -> Result<()> {
+    let mut closes = Vec::new();
+    for (id, managed) in &engine.state().orders {
+        if managed.order.terminal || managed.order.pending != mm_core::orders::Pending::None {
+            continue;
+        }
+        let client_id = binding.client_id(*id)?;
+        let mut records = orders
+            .iter()
+            .filter(|o| o.client_id.as_deref() == Some(client_id.as_str()));
+        let (Some(record), None) = (records.next(), records.next()) else {
+            continue;
+        };
+        if record.terminal
+            && record.side == managed.order.side
+            && record.total == managed.order.total
+            && record.filled == managed.order.filled
+        {
+            closes.push(Event::OrderClosed {
+                order_id: *id,
+                generation: managed.generation,
+                total: record.total,
+                filled: record.filled,
+                evidence: record.evidence_hash.clone(),
+            });
+        }
+    }
+    for close in closes {
+        engine.apply(close)?;
+    }
+    Ok(())
 }
 
 /// Retained history does not enumerate every currently active order. Merge the
@@ -864,6 +911,7 @@ mod tests {
         let mut evidence = crate::private::PrivateEvidence {
             fills: vec![fill("42"), fill("43")],
             orders: vec![],
+            removed: vec![],
             raw: Value::Null,
             evidence_hash: crate::hash(b"e"),
         };
@@ -925,5 +973,84 @@ mod tests {
             ..policy
         };
         assert!(history_since(kraken.venue, &strict, &kstate, 1_200 * day).is_err());
+    }
+}
+
+#[cfg(test)]
+mod venue_close_tests {
+    //! Audit 2026-11-11 (P3): an order the venue closed on its own stayed
+    //! live in the kernel and reported `order_difference` on every cycle.
+    //! Synthetic records in-process; not verified on a live venue.
+    use super::*;
+    use mm_core::{
+        engine::{ManagedOrder, State},
+        orders::{Order, Pending},
+    };
+
+    fn engine(dir: &std::path::Path, pending: Pending) -> (Binding, Engine) {
+        let v: Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
+        let mut state = State::new(serde_json::from_value(v["core"].clone()).unwrap()).unwrap();
+        let mut order = Order::new(1, 1000).unwrap();
+        order.pending = pending;
+        state.orders.insert(
+            1,
+            ManagedOrder {
+                order,
+                generation: 1,
+                price: 1000,
+                reduce_only: false,
+            },
+        );
+        let engine = Engine::from_state(&dir.join("core.wal"), state, 1 << 20).unwrap();
+        (binding, engine)
+    }
+
+    fn record(binding: &Binding, terminal: bool, filled: i64) -> crate::private::Order {
+        crate::private::Order {
+            client_id: Some(binding.client_id(1).unwrap()),
+            exchange_order_id: "x1".into(),
+            symbol: binding.contract.identity.instrument.clone(),
+            price: Some(1000),
+            side: 1,
+            total: 1000,
+            filled,
+            terminal,
+            evidence_hash: crate::hash(b"history row"),
+        }
+    }
+
+    #[test]
+    fn a_terminal_history_record_closes_a_resting_order_the_venue_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binding, mut engine) = engine(dir.path(), Pending::None);
+        close_venue_terminated(&binding, &mut engine, &[record(&binding, true, 0)]).unwrap();
+        assert!(engine.state().orders[&1].order.terminal);
+    }
+
+    /// Absence, a live record, a record with executions the kernel has not
+    /// booked, and an order with a command pending are not closes.
+    #[test]
+    fn only_a_matching_final_record_without_a_pending_command_closes() {
+        let cases: [(Pending, Vec<(bool, i64)>); 4] = [
+            (Pending::None, vec![]),
+            (Pending::None, vec![(false, 0)]),
+            (Pending::None, vec![(true, 1)]),
+            (Pending::UnknownCancel, vec![(true, 0)]),
+        ];
+        for (pending, records) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (binding, mut engine) = engine(dir.path(), pending);
+            let records: Vec<_> = records
+                .into_iter()
+                .map(|(terminal, filled)| record(&binding, terminal, filled))
+                .collect();
+            close_venue_terminated(&binding, &mut engine, &records).unwrap();
+            assert!(
+                !engine.state().orders[&1].order.terminal,
+                "{pending:?} {records:?}"
+            );
+        }
     }
 }

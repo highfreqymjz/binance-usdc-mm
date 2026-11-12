@@ -717,3 +717,34 @@ fn a_status_row_without_quantities_is_no_evidence_but_does_not_fail_the_query() 
         Some(binding("PF_XBTUSD").client_id(8).unwrap())
     );
 }
+
+/// Audit 2026-11-11 (P3): the documented removal message ("Example:
+/// Cancelled Order", an order id and a `reason`, no order) was skipped, so a
+/// venue-side cancel (`dead_man_switch`, `liquidation`, ...) left no trace
+/// and did not even prompt a reconciliation. It is now a removal fact that
+/// latches an account refresh, so recovery reads the order's final record.
+/// Documentation example, not a live frame.
+#[test]
+fn the_documented_removal_message_is_a_fact_and_latches_an_account_refresh() {
+    let binding = {
+        let (_dir, _engine, session) = setup("PF_XRPUSD");
+        session.binding.clone()
+    };
+    let evidence =
+        exchange_connectors::private::decode(&binding, &fixture("open_orders_cancelled.json"))
+            .unwrap();
+    assert_eq!(
+        evidence.removed,
+        vec![exchange_connectors::private::Removal {
+            exchange_order_id: "660c6b23-8007-48c1-a7c9-4893f4572e8c".into(),
+            reason: Some("cancelled_by_user".into()),
+        }]
+    );
+    let (_dir, mut engine, mut session) = setup("PF_XRPUSD");
+    assert!(!halted(&engine, "account_refresh_required"));
+    session
+        .private(&mut engine, &fixture("open_orders_cancelled.json"), 10)
+        .unwrap();
+    assert!(halted(&engine, "account_refresh_required"));
+    assert!(!halted(&engine, "private_evidence_invalid"));
+}
