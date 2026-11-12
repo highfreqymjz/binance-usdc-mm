@@ -525,10 +525,11 @@ fn repeated_fills_have_stable_ids_and_unknown_fees_are_not_zero() {
     let raw = serde_json::to_vec(&json!({"feed":"fills","fills":[{"instrument":"PF_XBTUSD","fill_id":"uuid-1","order_id":"order-1","cli_ord_id":b.client_id(1).unwrap(),"time":1,"buy":true,"qty":0.125,"price":100}]})).unwrap();
     let e = private::decode(&b, &raw).unwrap();
     let mut registry = private::FillRegistry::default();
-    let a = registry.facts(&b, &state, &e).unwrap();
+    let (a, external) = registry.facts(&b, &state, &e).unwrap();
+    assert_eq!(external, 0);
     let mut restored: private::FillRegistry =
         serde_json::from_value(serde_json::to_value(registry).unwrap()).unwrap();
-    let second = restored.facts(&b, &state, &e).unwrap();
+    let (second, _) = restored.facts(&b, &state, &e).unwrap();
     assert_eq!(
         serde_json::to_value(&a).unwrap(),
         serde_json::to_value(second).unwrap()

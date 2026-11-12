@@ -370,3 +370,89 @@ fn a_fee_finer_than_money_units_is_rounded_and_its_residual_kept() {
     assert_eq!(evidence.fills[0].fee, None);
     assert_eq!(evidence.fills[0].fee_residual, 0);
 }
+
+/// The documented fills snapshot has a PF_XBTUSD fill without `cli_ord_id`
+/// ("returned only if the order has a client order id"): a manual order's
+/// fill, not this system's. It is not an evidence error, but the position is
+/// no longer confirmed: the session latches `account_refresh_required`, which
+/// only a complete reconciliation (account position and cash agreeing with
+/// the ledger) clears. Before the fix the frame failed ("external fill
+/// without managed client id") and latched `private_evidence_invalid` on
+/// every private connection.
+#[test]
+fn a_fill_of_an_order_not_placed_by_this_system_requires_reconciliation() {
+    let (_dir, mut engine, mut session) = setup("PF_XBTUSD");
+    session
+        .private(&mut engine, &fixture("fills_snapshot.json"), 10)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!halted(&engine, "private_evidence_invalid"));
+    assert!(halted(&engine, "account_refresh_required"));
+    // Nothing was booked for it.
+    assert_eq!(engine.state().ledger.position, 0);
+    let watermarks = BTreeMap::from([(
+        "private/fills".to_string(),
+        engine.state().source_sequences["private/fills"].0,
+    )]);
+    let coverage = clean_coverage(&engine, watermarks.clone());
+    let report = session.recover(&mut engine, coverage, &[]).unwrap();
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    assert!(!halted(&engine, "account_refresh_required"));
+    // If the account shows the foreign fill's position, it does not clear.
+    assert!(
+        session
+            .private(&mut engine, &fixture("fills_snapshot.json"), 20)
+            .is_ok()
+    );
+    let mut coverage = clean_coverage(&engine, watermarks);
+    coverage.position = 5000;
+    let report = session.recover(&mut engine, coverage, &[]).unwrap();
+    assert!(report.issues.contains(&"position_difference".to_string()));
+    assert!(halted(&engine, "account_refresh_required"));
+}
+
+/// The four documented first frames on PF_XBTUSD, where the fills snapshot
+/// holds that external fill: the stream is ready, and reconciliation is due.
+#[test]
+fn the_documented_frames_on_the_bound_instrument_are_ready_but_unreconciled() {
+    let (_dir, mut engine, mut session) = setup("PF_XBTUSD");
+    for name in [
+        "fills_snapshot.json",
+        "open_orders_snapshot.json",
+        "open_positions.json",
+        "balances_snapshot.json",
+    ] {
+        session
+            .private(&mut engine, &fixture(name), 10)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    assert!(session.private_ready());
+    assert!(!halted(&engine, "private_evidence_invalid"));
+    assert!(halted(&engine, "account_refresh_required"));
+}
+
+/// The same documented fill with `cli_ord_id` set: another deployment's id
+/// is external like a manual order's; an id in this deployment's namespace
+/// for an order the kernel does not know stays an evidence error, since it
+/// may be this system's own order (derived frames, not pinned).
+#[test]
+fn only_a_provably_foreign_client_id_is_external() {
+    let with_client = |id: String| {
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&fixture("fills_snapshot.json")).unwrap();
+        snapshot["fills"][0]["cli_ord_id"] = id.into();
+        serde_json::to_vec(&snapshot).unwrap()
+    };
+    let mut other = binding("PF_XBTUSD");
+    other.deployment = "another-deployment".into();
+    let (_dir, mut engine, mut session) = setup("PF_XBTUSD");
+    session
+        .private(&mut engine, &with_client(other.client_id(1).unwrap()), 10)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!halted(&engine, "private_evidence_invalid"));
+    assert!(halted(&engine, "account_refresh_required"));
+
+    let (_dir, mut engine, mut session) = setup("PF_XBTUSD");
+    let own = session.binding.client_id(1).unwrap();
+    assert!(session.private(&mut engine, &with_client(own), 10).is_err());
+    assert!(halted(&engine, "private_evidence_invalid"));
+}

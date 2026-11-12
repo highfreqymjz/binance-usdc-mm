@@ -255,21 +255,35 @@ pub struct FillRegistry {
     ids: BTreeMap<u64, String>,
 }
 impl FillRegistry {
+    /// Core facts for the fills of this system's orders, and how many fills
+    /// are provably of other orders: no client order id (a manual order;
+    /// Kraken returns `cli_ord_id` "only if the order has a client order
+    /// id"), or one outside this deployment's namespace (another deployment
+    /// or tool). Those are not booked and not an evidence error, but the
+    /// caller must treat the position as unconfirmed until reconciled. A
+    /// fill with an id in this namespace for an order the kernel does not
+    /// know is an error: it may be this system's own order.
     pub fn facts(
         &mut self,
         binding: &Binding,
         state: &State,
         evidence: &PrivateEvidence,
-    ) -> Result<Vec<Fact>> {
+    ) -> Result<(Vec<Fact>, usize)> {
         binding.check_state(state)?;
         let mut next = self.clone();
         let mut facts = Vec::new();
+        let mut external = 0usize;
         for f in &evidence.fills {
-            let id = binding.order_id(
-                f.client_id
-                    .as_deref()
-                    .ok_or("external fill without managed client id; reconciliation required")?,
-            )?;
+            let Some(id) = f
+                .client_id
+                .as_deref()
+                .and_then(|c| binding.order_id(c).ok())
+            else {
+                external = external
+                    .checked_add(1)
+                    .ok_or("external fill count overflow")?;
+                continue;
+            };
             if !state.orders.contains_key(&id) {
                 return Err("unknown managed order; reconciliation required".into());
             }
@@ -294,6 +308,6 @@ impl FillRegistry {
         // Receipts require command-specific account evidence. An open-order
         // snapshot or transport ACK alone never resolves UNKNOWN.
         *self = next;
-        Ok(facts)
+        Ok((facts, external))
     }
 }

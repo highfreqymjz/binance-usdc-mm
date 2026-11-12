@@ -581,7 +581,7 @@ impl Session {
             }
             next.private_sequences.insert(source.clone(), highest);
         }
-        let facts = next.fills.facts(&self.binding, engine.state(), &evidence)?;
+        let (facts, external) = next.fills.facts(&self.binding, engine.state(), &evidence)?;
         let sequence = engine
             .state()
             .source_sequences
@@ -603,7 +603,10 @@ impl Session {
             continuous: None,
         };
         let mut seq = next.canonical(engine, frame, apply_ns)?;
-        if !evidence.orders.is_empty()
+        // A fill of an order this system did not place (`FillRegistry::facts`)
+        // leaves the position unconfirmed: reconcile before any new risk.
+        if external > 0
+            || !evidence.orders.is_empty()
             || matches!(v["feed"].as_str(), Some("open_positions" | "balances"))
             || matches!(v["e"].as_str(), Some("ACCOUNT_UPDATE" | "MARGIN_CALL"))
         {
@@ -702,7 +705,7 @@ impl Session {
         now_ns: u64,
     ) -> Result<u64> {
         let mut registry = self.fills.clone();
-        let mut facts = registry.facts(&self.binding, engine.state(), evidence)?;
+        let (mut facts, external) = registry.facts(&self.binding, engine.state(), evidence)?;
         facts.extend(extra);
         let source = "private/history";
         let sequence = engine
@@ -725,6 +728,15 @@ impl Session {
             delivered: None,
             continuous: None,
         })))?;
+        // As on the stream: the reconciliation that follows decides whether
+        // the account still agrees with the ledger.
+        let sequence = if external > 0 {
+            engine.apply(Event::Trip {
+                reason: "account_refresh_required".into(),
+            })?
+        } else {
+            sequence
+        };
         self.fills = registry;
         Ok(sequence)
     }
