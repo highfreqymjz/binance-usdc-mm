@@ -539,7 +539,9 @@ pub fn validate_execution_freshness(
 ///   up to `ping_interval_ms` earlier on a quiet connection. The next
 ///   commit comes at most `refresh_ms` after the previous one, plus one
 ///   in-flight write that delays the next cycle's start
-///   (`maximum_admission_ms`), plus the cycle itself (`maximum_cycle_ms`).
+///   (`maximum_admission_ms`), plus the cycle itself (`maximum_cycle_ms`),
+///   which must outlast one ping interval: its commit waits for a private
+///   heartbeat after the account reads (`auto_recovery`).
 ///   So in steady state a renewal fits only if
 ///   `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms`
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
@@ -583,6 +585,13 @@ pub fn validate_execution_timing(
         return Err(format!(
             "ping_interval_ms ({ping}) is not below execution.recovery.health_ttl_ms ({ttl}): \
              on a quiet private connection the heartbeat is older than the transport health"
+        ));
+    }
+    let cycle = recovery.maximum_cycle_ms;
+    if cycle <= ping {
+        return Err(format!(
+            "execution.recovery.maximum_cycle_ms ({cycle}) is not above ping_interval_ms ({ping}): \
+             a recovery commit waits for a private heartbeat after its account reads"
         ));
     }
     let needed = recovery
@@ -2768,6 +2777,12 @@ mod execution_timing_tests {
             &config,
             &["ping_interval_ms (15000)", "health_ttl_ms (5000)"],
         );
+        let mut config = demo_execution();
+        config.ping_interval_ms = 2_000;
+        refused(
+            &config,
+            &["maximum_cycle_ms (2000)", "ping_interval_ms (2000)"],
+        );
     }
 
     #[test]
@@ -2783,8 +2798,8 @@ mod execution_timing_tests {
             &[
                 "health_ttl_ms (5000)",
                 "refresh_ms (500)",
-                "maximum_cycle_ms (1500)",
-                "ping_interval_ms (1000)",
+                "maximum_cycle_ms (2000)",
+                "ping_interval_ms (500)",
                 "maximum_admission_ms (1000)",
                 "= 5000",
             ],

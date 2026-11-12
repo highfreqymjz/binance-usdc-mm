@@ -185,8 +185,8 @@
   "reconnects": 100,
   "reconnect_reset_after_ms": 300000,
   "private": true,
-  "ping_interval_ms": 1000,
-  "silence_timeout_ms": 5000,
+  "ping_interval_ms": 500,
+  "silence_timeout_ms": 3000,
   "wal_group_commit": {
     "enabled": true,
     "maximum_records": 1024,
@@ -231,7 +231,7 @@
       "maximum_pages": 10,
       "refresh_ms": 400,
       "health_ttl_ms": 5000,
-      "maximum_cycle_ms": 1500
+      "maximum_cycle_ms": 2000
     },
     "authority": "/tmp/kraken-demo-execution/authority",
     "owner": "kraken-demo-execution",

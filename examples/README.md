@@ -189,7 +189,8 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 - 时序互相一致（`daemon::validate_execution_timing`，报错时写明是哪几个值冲突）：
   - `execution.maximum_admission_ms` 不小于 `timeout_ms`（请求在准入上限内一定结束），`execution.lease_ms` 大于 3 × `maximum_admission_ms`；
   - `maximum_admission_ms` 和 `ping_interval_ms` 都小于 `execution.recovery.health_ttl_ms`；
-  - `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms < health_ttl_ms`。原因：deadman 续期只有在“现在准入、最晚 `maximum_admission_ms` 后结束”仍早于所有健康截止时间时才发送。账户健康从一次恢复提交起持续 `health_ttl_ms`；它带的传输健康从提交前最后一次心跳算起，安静连接上最多早一个 `ping_interval_ms`；下一次提交最晚在 `refresh_ms` 之后，再加一个在途写入推迟的开始（`maximum_admission_ms`），再加整轮恢复（`maximum_cycle_ms`）。示例：400 + 1500 + 1000 + 2 × 1000 = 4900 < 5000。
+  - `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms < health_ttl_ms`。原因：deadman 续期只有在“现在准入、最晚 `maximum_admission_ms` 后结束”仍早于所有健康截止时间时才发送。账户健康从一次恢复提交起持续 `health_ttl_ms`；它带的传输健康从提交前最后一次心跳算起，安静连接上最多早一个 `ping_interval_ms`；下一次提交最晚在 `refresh_ms` 之后，再加一个在途写入推迟的开始（`maximum_admission_ms`），再加整轮恢复（`maximum_cycle_ms`）。示例：400 + 2000 + 500 + 2 × 1000 = 4900 < 5000。
+  - `maximum_cycle_ms` 大于 `ping_interval_ms`：恢复提交前要等账户读完之后私有流的下一个帧（见下文“恢复的覆盖水位线”），安静连接上最多等一个 ping 间隔。
   - 恢复每 `refresh_ms` 最多开始一轮，每轮至少发 `auto_recovery::minimum_queries_per_cycle` 个查询（Kraken 10 个，Binance 12 个，绑定费率表时 13 个）；它们和 deadman 续期合计，在 `command_costs` 计费的每个预算维度里最多占四分之三容量，其余留给下单和撤单。超出时恢复会等预算、超过 `maximum_cycle_ms`，服务停止，所以启动前就拒绝。
 - 运行中如果续期仍然赶上健康快到期（例如心跳比 `ping_interval_ms` 晚到），driver 跳过这一轮续期并立即开始一轮恢复来刷新健康（每次健康观测最多一次），runlog 记 `deadman_renewal_lost`（detail 写明“renewal skipped”），不再停机。少续一次是安全方向：交易所的倒计时更早到期，距上次确认超过 `countdown_ms − delivery_budget_ms` 后也不再发新挂单。
 
@@ -201,6 +202,11 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 - Kraken `open_orders` 的移除消息（只有 `order_id`、`is_cancel`、`reason`，如 `dead_man_switch`）解码为移除事实，锁存 `account_refresh_required`，促使恢复去读该订单的终态。
 - 恢复以 `AccountChanged` 结束时不再立即重跑：下一轮推迟 `refresh_ms`，之后每次连续失败翻倍，最长 60000 ms；成功一次就复位。连续 8 轮（约 255 个 `refresh_ms`）都没对上，锁存 halt `recovery_not_converging`：不再新增风险，内核的退出计划撤掉挂单；恢复仍按上限间隔重试，第一次完整、无 issue 的对账自动清除它。
 - 注意：`OrderClosed` 是新的 core WAL 事件，本版本之前的二进制不认识它（内核 `State` 的结构没有变，`STATE_VERSION` 不变）。
+
+### 恢复的覆盖水位线和完整性
+
+- 水位线在读账户之前记录（各私有源的内核帧计数），`private/transport` 取最后一次账户读取结束时的计数加 1：提交前私有流必须在 REST 快照之后至少再来一帧（心跳或数据），证明它在快照之后仍然活着、覆盖了快照。没来就等（在 `maximum_cycle_ms` 之内），内核对账时再核对一次，不满足报 `private_overlap:<源>`。
+- `fills_complete`、`cash_complete`、`orders_complete` 按历史分页是否读到末尾如实填写：某类历史读满 `maximum_pages` 页还没读完，该类标为不完整，内核报 `*_not_complete`，这一轮不对上（按上文退避重试）。以前这种情况是 driver 致命停机。
 
 ### 运行中复测交易所时钟（Binance）
 

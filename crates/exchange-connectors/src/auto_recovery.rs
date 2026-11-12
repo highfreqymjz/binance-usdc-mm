@@ -162,6 +162,49 @@ pub struct Recovery {
     /// when this cycle began reading the account modes. A later one means
     /// the modes it proved may be stale: the cycle does not commit.
     config_updates_at_proof: Option<u64>,
+    /// Private source cursors (kernel frame counts) when this cycle began
+    /// reading the account, before the first account read.
+    watermarks_before: Option<BTreeMap<String, u64>>,
+    /// `private/transport` cursor when the last account read completed.
+    /// The commit waits for a private frame after it: the private stream
+    /// was demonstrably alive after the REST snapshot, so it covers it.
+    transport_after_reads: Option<u64>,
+    /// History kinds whose shards were not all read to their end (the page
+    /// budget ran out): reported to the kernel as not complete.
+    incomplete: BTreeSet<&'static str>,
+}
+/// Private source cursors (kernel frame counts) of `state`, excluding the
+/// recovery's own history source.
+fn private_cursors(state: &mm_core::engine::State) -> BTreeMap<String, u64> {
+    state
+        .source_sequences
+        .iter()
+        .filter(|(s, _)| s.starts_with("private/") && s.as_str() != "private/history")
+        .map(|(s, (n, _))| (s.clone(), *n))
+        .collect()
+}
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Orders => "orders",
+        Kind::Fills => "fills",
+        Kind::Cash => "cash",
+    }
+}
+/// The private overlap a commit requires: every private source at least
+/// where it was before the account reads, and the private transport past
+/// where it was when they ended (one more frame). Kernel frame counts.
+pub fn overlap_watermarks(
+    before: &BTreeMap<String, u64>,
+    transport_after_reads: u64,
+) -> Result<BTreeMap<String, u64>> {
+    let mut watermarks = before.clone();
+    watermarks.insert(
+        "private/transport".into(),
+        transport_after_reads
+            .checked_add(1)
+            .ok_or("transport watermark overflow")?,
+    );
+    Ok(watermarks)
 }
 impl Recovery {
     pub fn new(binding: Binding, policy: Policy, started_ns: u64, end_ms: u64) -> Result<Self> {
@@ -191,6 +234,9 @@ impl Recovery {
             hashes: vec![],
             mark: None,
             config_updates_at_proof: None,
+            watermarks_before: None,
+            transport_after_reads: None,
+            incomplete: BTreeSet::new(),
         })
     }
     pub fn step(
@@ -277,6 +323,9 @@ impl Recovery {
                 self.stage = Stage::AccountBefore;
             }
             Stage::AccountBefore => {
+                if self.watermarks_before.is_none() {
+                    self.watermarks_before = Some(private_cursors(engine.state()));
+                }
                 self.account_before = Some(io.query(engine, binding, Query::Account, None)?);
                 self.stage = Stage::PositionsBefore;
             }
@@ -306,6 +355,13 @@ impl Recovery {
                     )?);
                 }
                 let pager = self.pager.as_mut().ok_or("history pager absent")?;
+                if !pager.complete && pager.pages >= pager.maximum_pages {
+                    // Read to the page budget, not to the end: the kernel is
+                    // told this kind is not complete and does not reconcile.
+                    self.incomplete.insert(kind_name(pager.kind));
+                    self.pager = None;
+                    return Ok(Progress::Pending);
+                }
                 let rows = io.page(engine, binding, pager)?;
                 match pager.kind {
                     Kind::Orders => self.order_rows.extend(rows),
@@ -353,6 +409,13 @@ impl Recovery {
             }
             Stage::PositionsAfter => {
                 self.positions_after = Some(io.query(engine, binding, Query::Positions, None)?);
+                self.transport_after_reads = Some(
+                    engine
+                        .state()
+                        .source_sequences
+                        .get("private/transport")
+                        .map_or(0, |(n, _)| *n),
+                );
                 self.stage = Stage::Mark;
             }
             Stage::Mark => {
@@ -525,14 +588,21 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }
-                let watermarks: BTreeMap<_, _> = engine
+                let watermarks = overlap_watermarks(
+                    self.watermarks_before
+                        .as_ref()
+                        .ok_or("pre-read watermarks absent")?,
+                    self.transport_after_reads
+                        .ok_or("post-read transport cursor absent")?,
+                )?;
+                // Wait (within the cycle bound) for the private stream to
+                // show it was alive after the account reads.
+                if engine
                     .state()
                     .source_sequences
-                    .iter()
-                    .filter(|(s, _)| s.starts_with("private/") && s.as_str() != "private/history")
-                    .map(|(s, (n, _))| (s.clone(), *n))
-                    .collect();
-                if !watermarks.contains_key("private/transport") {
+                    .get("private/transport")
+                    .is_none_or(|(n, _)| *n < watermarks["private/transport"])
+                {
                     return Ok(Progress::Pending);
                 }
                 let mut hashes = self.hashes.clone();
@@ -544,9 +614,9 @@ impl Recovery {
                         started_ns: self.started_ns,
                         completed_ns: now,
                         private_watermarks: watermarks,
-                        fills_complete: true,
-                        cash_complete: true,
-                        orders_complete: true,
+                        fills_complete: !self.incomplete.contains("fills"),
+                        cash_complete: !self.incomplete.contains("cash"),
+                        orders_complete: !self.incomplete.contains("orders"),
                         equivalent_cash: after.equivalent_cash,
                         equivalent_cash_tolerance: after.equivalent_cash_tolerance,
                         position: after.position,
