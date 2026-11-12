@@ -1454,9 +1454,19 @@ pub(crate) fn run_stoppable(
             execution.server_uncertainty_ms,
         )?;
     }
+    // A stop requested during startup (SIGTERM/SIGINT through
+    // `stop_requested`) is taken at every remaining startup step, not only
+    // once the service loop runs: from the first step that sees it no venue
+    // link is built, no startup request sent and no stream connected, and
+    // the loop goes straight to the controlled stop (`shutdown_requested`,
+    // `Stopped`). WAL replay above is not interrupted; the flag is read
+    // right after it.
+    let startup_stop = || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst));
+    let mut startup_interrupted = startup_stop();
     let mut driver = config
         .execution
         .clone()
+        .filter(|_| !startup_interrupted)
         .map(|c| {
             let link = io.link(
                 &config.binding,
@@ -1479,6 +1489,10 @@ pub(crate) fn run_stoppable(
     if let Some(driver) = &mut driver {
         driver.set_runlog(runlog.clone());
     }
+    // The driver's startup request (the Binance clock measurement) is
+    // bounded by one request timeout; a stop that arrived meanwhile is
+    // taken before any stream connects.
+    startup_interrupted |= startup_stop();
     let gate = Arc::new(AtomicBool::new(config.execution.is_none()));
     let (budget_tx, budget_rx) = mpsc::sync_channel(config.maximum_batch_records);
     let broker = if config.execution.is_some() {
@@ -1499,7 +1513,8 @@ pub(crate) fn run_stoppable(
     let overload_public = stream::Restart::default();
     let overload_private = stream::Restart::default();
     for private in [false, true] {
-        if private && !config.private {
+        startup_interrupted |= startup_stop();
+        if (private && !config.private) || startup_interrupted {
             continue;
         }
         let tx = tx.clone();
@@ -1688,7 +1703,8 @@ pub(crate) fn run_stoppable(
                 );
             }
             if shutdown_deadline.is_none()
-                && (config.stop_file.exists()
+                && (startup_interrupted
+                    || config.stop_file.exists()
                     || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst))
                     || duration.is_some_and(|d| origin.elapsed() >= d))
             {
@@ -1701,14 +1717,23 @@ pub(crate) fn run_stoppable(
                         .ok_or("shutdown clock overflow")?,
                 );
                 begin_stop(&mut engine, &mut session, driver.as_mut())?;
+                // Stopped during startup: nothing was connected or sent, so
+                // there is no exit to wait for; the stop is judged at once
+                // (unclean while an account was never reconciled).
+                let wait = if startup_interrupted {
+                    eprintln!("stop requested during startup; no connection was opened");
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(
+                        config
+                            .execution
+                            .as_ref()
+                            .map_or(config.timeout_ms, |e| e.recovery.maximum_cycle_ms),
+                    )
+                };
                 shutdown_deadline = Some(
                     Instant::now()
-                        .checked_add(Duration::from_millis(
-                            config
-                                .execution
-                                .as_ref()
-                                .map_or(config.timeout_ms, |e| e.recovery.maximum_cycle_ms),
-                        ))
+                        .checked_add(wait)
                         .ok_or("shutdown deadline overflow")?,
                 );
             }
@@ -3595,6 +3620,79 @@ mod public_restart_tests {
         assert_eq!(
             evidence.last().unwrap().get("Stopped"),
             Some(&serde_json::json!({"clean": true}))
+        );
+    }
+
+    static STARTUP_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    static STARTUP_CONNECTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static STARTUP_LINKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Review 7 (C3): a SIGTERM/SIGINT that arrives during startup, before
+    /// the service loop, waited for the loop: the driver still made its
+    /// startup venue request and the stream workers still connected. Now
+    /// every startup step checks the flag: an execution service stopped
+    /// during startup builds no venue link, opens no connection, latches
+    /// `shutdown_requested` and writes an unclean `Stopped` (the account was
+    /// never reconciled). The flag is set before the call; no venue involved.
+    #[test]
+    fn a_stop_requested_during_startup_opens_nothing_and_writes_an_unclean_stop() {
+        use std::sync::atomic::Ordering;
+        let t = tempfile::tempdir().unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-demo-execution.json"))
+                .unwrap();
+        v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
+        v["execution"]["authority"] = t.path().join("authority").to_str().unwrap().into();
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register(
+            "kraken".into(),
+            Box::new(Scripted(|_, _| {
+                STARTUP_CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })),
+        );
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let io = super::VenueIo::injected(|_, _, _| {
+                STARTUP_LINKED.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("no venue in this test".into())
+            });
+            let _ = done.send(super::run_stoppable(
+                config,
+                false,
+                None,
+                None,
+                Arc::new(registry),
+                None,
+                &super::wall_ns,
+                Some(&STARTUP_STOP),
+                io,
+            ));
+        });
+        let report = finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the service ignored the stop flag")
+            .unwrap();
+        assert!(!STARTUP_LINKED.load(Ordering::SeqCst), "venue link built");
+        assert!(
+            !STARTUP_CONNECTED.load(Ordering::SeqCst),
+            "stream connected"
+        );
+        assert!(!report.clean_shutdown, "never reconciled: not clean");
+        assert!(
+            report
+                .halted
+                .contains(&mm_core::engine::SHUTDOWN_HALT.to_string())
+        );
+        let evidence = payloads(&t.path().join("raw.wal"));
+        assert_eq!(
+            evidence.last().unwrap().get("Stopped"),
+            Some(&serde_json::json!({"clean": false}))
         );
     }
 

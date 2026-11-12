@@ -19,11 +19,35 @@ pub struct Outcome {
     pub report: Option<Report>,
 }
 pub fn run(
+    config: ConfigFile,
+    emergency_wal: PathBuf,
+    emergency_evidence: PathBuf,
+    maximum_source_records: usize,
+    duration: Option<Duration>,
+) -> Result<Outcome> {
+    // Before the wait for the primary's lease: a SIGTERM or SIGINT while
+    // waiting ends the watchdog without a takeover (`signals`).
+    crate::signals::install()?;
+    run_until(
+        config,
+        emergency_wal,
+        emergency_evidence,
+        maximum_source_records,
+        duration,
+        crate::signals::requested(),
+    )
+}
+/// `run`, stopped while it waits for the primary's lease by `stop` (the
+/// flag the signal handler sets; tests pass their own). Once the lease is
+/// taken the takeover runs as the service, which reads the handler's flag
+/// itself (`daemon::run_claimed`).
+fn run_until(
     mut config: ConfigFile,
     emergency_wal: PathBuf,
     emergency_evidence: PathBuf,
     maximum_source_records: usize,
     duration: Option<Duration>,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Outcome> {
     config.validate()?;
     if maximum_source_records == 0
@@ -52,7 +76,9 @@ pub fn run(
     let started = Instant::now();
     let authority = Authority::open(&execution.authority, config.maximum_record_bytes)?;
     let term = loop {
-        if duration.is_some_and(|d| started.elapsed() >= d) {
+        if duration.is_some_and(|d| started.elapsed() >= d)
+            || stop.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Ok(Outcome {
                 source_torn_tail: None,
                 took_over: false,
@@ -118,4 +144,65 @@ pub fn run(
         took_over: true,
         report: Some(report),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::atomic::AtomicBool, time::Duration};
+
+    static STOP: AtomicBool = AtomicBool::new(true);
+
+    /// Review 7 (C3): a stop requested while the watchdog waits for the
+    /// primary's lease ends the wait without a takeover. The lease is held
+    /// by a live primary for an hour and no duration bounds the wait.
+    #[test]
+    fn a_stop_while_waiting_for_the_lease_ends_without_a_takeover() {
+        use mm_core::handoff::MonotonicClock;
+        let t = tempfile::tempdir().unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-demo-execution.json"))
+                .unwrap();
+        v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
+        let authority = t.path().join("authority");
+        v["execution"]["authority"] = authority.to_str().unwrap().into();
+        let config: crate::daemon::ConfigFile = serde_json::from_value(v).unwrap();
+        let execution = config.execution.as_ref().unwrap();
+        let mut clock = crate::driver::Clock {
+            origin: std::time::Instant::now(),
+            base_ns: 0,
+            epoch: execution.clock_epoch.clone(),
+        };
+        let held = mm_core::fencing::Authority::create(
+            &authority,
+            execution.clock_epoch.clone(),
+            config.maximum_record_bytes,
+        )
+        .unwrap();
+        held.acquire(
+            &execution.owner,
+            &clock.fencing_sample().unwrap(),
+            3_600_000_000_000,
+        )
+        .unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let dir = t.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = done.send(super::run_until(
+                config,
+                dir.join("emergency.wal"),
+                dir.join("emergency-raw.wal"),
+                1000,
+                None,
+                &STOP,
+            ));
+        });
+        let outcome = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the watchdog ignored the stop flag")
+            .unwrap();
+        assert!(!outcome.took_over);
+        assert!(!t.path().join("emergency.wal").exists());
+    }
 }
