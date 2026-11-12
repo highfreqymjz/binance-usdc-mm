@@ -1945,6 +1945,86 @@ fn e2e_fault_placement_lost_before_execution_stays_unknown_not_resent_unverified
     assert!(!finished.report().clean_shutdown);
     never_placed_again(&finished);
 }
+/// Fault -5022: the venue rejects the post-only bid (it would have
+/// crossed). Nothing rests, nothing is retried, no failure. Loopback, not
+/// verified against the live venue.
+#[test]
+fn e2e_fault_post_only_rejected_5022_is_not_retried_unverified_live() {
+    let mut run = quoting_run(
+        1,
+        |v| {
+            v.inject(
+                "POST",
+                "/fapi/v1/order",
+                1,
+                Inject::Error {
+                    status: 400,
+                    code: -5022,
+                    retry_after: None,
+                },
+            )
+        },
+        |_| {},
+        None,
+    );
+    run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
+    let completed = lines_of(run.dir.path(), "recovery_completed").len();
+    run.wait_runlog("recovery_completed", completed + 2);
+    let finished = run.finish();
+    assert_eq!(first(&finished, "POST", "/fapi/v1/order").status, 400);
+    assert!(venue_orders(&finished).is_empty());
+    let engine = finished.engine();
+    assert!(engine.state().orders[&1].order.terminal);
+    assert_eq!(
+        engine.state().commands[&1].status,
+        mm_core::engine::CommandStatus::Rejected
+    );
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    assert_eq!(finished.venue.count("DELETE", "/fapi/v1/order"), 0);
+    assert_no(&finished, &["halt_driver_failure"]);
+    quoting_invariants(&finished);
+}
+
+/// Fault 503 with -1008 (throttled by system-level protection) on the
+/// placement: nothing executed at the venue; the placement is not resent
+/// and the account stays flat. Loopback, not verified against the live
+/// venue.
+#[test]
+fn e2e_fault_placement_503_1008_is_not_resent_unverified_live() {
+    let mut run = quoting_run(
+        1,
+        |v| {
+            v.inject(
+                "POST",
+                "/fapi/v1/order",
+                1,
+                Inject::Error {
+                    status: 503,
+                    code: -1008,
+                    retry_after: None,
+                },
+            )
+        },
+        |_| {},
+        None,
+    );
+    run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
+    let completed = lines_of(run.dir.path(), "recovery_completed").len();
+    run.wait_runlog("recovery_completed", completed + 2);
+    let finished = run.finish();
+    assert_eq!(first(&finished, "POST", "/fapi/v1/order").status, 503);
+    assert!(venue_orders(&finished).is_empty());
+    let engine = finished.engine();
+    assert!(engine.state().orders[&1].order.terminal);
+    assert!(engine.state().commands.values().all(|c| !matches!(
+        c.status,
+        mm_core::engine::CommandStatus::Unknown | mm_core::engine::CommandStatus::Attempted
+    )));
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    assert_eq!(engine.state().ledger.position, 0);
+    assert_no(&finished, &["halt_driver_failure"]);
+    quoting_invariants(&finished);
+}
 /// Scenario 6: one lot long, the mark falls until the loss passes the
 /// mandate's loss limit: `mark_loss_limit` latches the reduce tier and the
 /// kernel's exit plan sends one reduce-only sell, which the venue fills at
