@@ -1753,6 +1753,7 @@ fn venue_orders(finished: &Finished) -> Vec<crate::venue_double::binance::Order>
         .cloned()
         .collect()
 }
+
 /// Scenario 4: the bid rests; the kernel's exit (the synthetic release
 /// has no mode for the state after its post, so the next observation halts
 /// new risk) cancels it. The cancel names the same client id, the venue
@@ -1819,6 +1820,7 @@ fn e2e_fault_cancel_of_a_filled_order_2011_converges_unverified_live() {
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
+
 /// Scenario 5: the one placement goes out and its answer never comes (the
 /// connection is reset): the command becomes unknown (`command_unknown`,
 /// sent) and is never placed again.
@@ -1950,6 +1952,7 @@ fn e2e_fault_placement_lost_before_execution_stays_unknown_not_resent_unverified
     assert!(!finished.report().clean_shutdown);
     never_placed_again(&finished);
 }
+
 /// Fault -5022: the venue rejects the post-only bid (it would have
 /// crossed). Nothing rests, nothing is retried, no failure. Loopback, not
 /// verified against the live venue.
@@ -2030,6 +2033,7 @@ fn e2e_fault_placement_503_1008_is_not_resent_unverified_live() {
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
+
 /// Fault: the user data stream loses the fill's events (the venue filled
 /// the bid on acceptance and pushed only NEW). The kernel's cancel is
 /// answered -2011; the full reconciliation books the fill from history,
@@ -2106,6 +2110,7 @@ fn e2e_fault_trade_lite_and_order_update_book_one_fill_unverified_live() {
     assert_no(&finished, &["halt_driver_failure", "recovery_mismatch"]);
     quoting_invariants(&finished);
 }
+
 /// Scenario 6: one lot long, the mark falls until the loss passes the
 /// mandate's loss limit: `mark_loss_limit` latches the reduce tier and the
 /// kernel's exit plan sends one reduce-only sell, which the venue fills at
@@ -2158,6 +2163,7 @@ fn e2e_binance_loss_limit_exits_with_a_reduce_only_order_unverified_live() {
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
+
 /// Scenario 7b: the stop arrives while the bid is at the venue (the stop
 /// is requested as the placement reaches the double, before it is
 /// answered). The order is cancelled before the clean `Stopped` record.
@@ -2256,6 +2262,7 @@ fn e2e_fault_stop_with_a_failing_cancel_records_an_unclean_stop_unverified_live(
     assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
     quoting_invariants(&finished);
 }
+
 /// Fault: the venue's countdown runs out (every renewal and every cancel
 /// is refused) and the venue cancels the resting bid itself. The kernel
 /// learns of it from the CANCELED event, closes its order, stops
@@ -2307,6 +2314,7 @@ fn e2e_fault_venue_countdown_expiry_cancels_the_bid_and_the_kernel_converges_unv
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
+
 /// Fault: an order placed on the account by someone else appears (its
 /// NEW event on the user data stream, then in the open orders). The account
 /// stays locked: no reconciliation completes after it, and nothing is
@@ -2386,6 +2394,7 @@ fn e2e_fault_margin_call_latches_a_halt_reconciliation_does_not_clear_unverified
     );
     assert_no(&finished, &["halt_driver_failure"]);
 }
+
 /// Review 7 (uncovered): a history read that uses up its page budget is
 /// incomplete. Every income page is full (the double pads it to `limit`)
 /// and the budget is one page: the cycle is reported `cash_not_complete`,
@@ -2427,6 +2436,7 @@ fn e2e_fault_history_page_budget_exhausted_is_incomplete_not_reconciled_unverifi
     );
     assert_no(&finished, &["halt_driver_failure"]);
 }
+
 /// Review 7 (M9, uncovered): a deadman renewal the request budget refuses
 /// is skipped and retried, never a fatal stop. The renewal is also charged
 /// to the ten-second order count (a budget dimension named after Binance's
@@ -2500,6 +2510,7 @@ fn e2e_fault_deadman_renewal_refused_by_the_budget_is_skipped_not_fatal_unverifi
     assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
     finished.assert_durable_before_send();
 }
+
 /// Review 7 (uncovered): a failed listen-key keepalive (-1125, the key is
 /// unknown) ends the private connection: the latch is set, a new key is
 /// created, the stream reconnects and a full reconciliation clears the
@@ -2570,4 +2581,39 @@ fn e2e_fault_listen_key_keepalive_failure_reconnects_with_a_new_key_unverified_l
     assert_no(&finished, &["halt_driver_failure"]);
     assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
     finished.assert_durable_before_send();
+}
+
+/// Known issue (not fixed: a design question): an order write whose worker
+/// has not reached the socket is revoked by any ingress record that arrives
+/// after its dispatch started (`Driver::invalidate_pending`, called for
+/// every received record, heartbeats included). With the double's normal
+/// cadence (depth every 50 ms, ticker, trade and mark every second, pongs
+/// every 500 ms on each connection) the synthetic release's bid is decided
+/// and then, in a debug build, usually revoked before it is sent (measured:
+/// the worker reached the socket 4.6 ms after the dispatch started; a
+/// record queued meanwhile revoked it). Nothing is sent, which is safe, but
+/// the release then has no mode for the state left behind and halts new
+/// risk. On a live feed of many frames a second the same race recurs on
+/// every quote. Ignored: it fails in debug builds. Loopback, not verified
+/// against the live venue.
+#[test]
+#[ignore = "known issue: dense ingress revokes a decided quote before it is sent"]
+fn e2e_known_issue_dense_frames_revoke_a_decided_bid_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = quoting_config(dir.path(), BID_TICKS);
+    let mut run = Run::start(venue, dir, config);
+    run.wait_with("the bid or its revocation", |run| {
+        run.venue.count("POST", "/fapi/v1/order") >= 1
+            || lines_of(run.dir.path(), "command_rejected")
+                .iter()
+                .any(|l| l["values"]["sent"] == 0)
+    });
+    let finished = run.finish();
+    assert_eq!(
+        finished.venue.count("POST", "/fapi/v1/order"),
+        1,
+        "the decided bid was revoked before it was sent\n{}",
+        finished.diagnostics
+    );
 }
