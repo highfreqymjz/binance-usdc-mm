@@ -22,25 +22,25 @@ pub trait ExecutionAdapter: Send + Sync + fmt::Debug {
     /// Pure encoding; does not grant socket, budget or risk authority.
     fn prepare(
         &self,
-        binding: &ProtocolBinding,
+        binding: &Binding,
         state: &State,
         command: &Command,
     ) -> Result<WireRequest>;
     /// Pure query encoding. Caller must durably admit it before transport.
     fn query_request(
         &self,
-        binding: &ProtocolBinding,
+        binding: &Binding,
         client: &Client,
         query: Query,
         client_id: Option<&str>,
     ) -> Result<(WireRequest, bool)>;
-    fn capabilities(&self, binding: &ProtocolBinding) -> Result<Capabilities>;
+    fn capabilities(&self, binding: &Binding) -> Result<Capabilities>;
 }
 
 /// Shared binding guard, used before any protocol or network operation.
-pub(crate) fn validate_binding(key: &str, binding: &ProtocolBinding) -> Result<()> {
+pub(crate) fn validate_binding(key: &str, binding: &Binding) -> Result<()> {
     binding.validate()?;
-    if key != binding.adapter_key {
+    if key != binding.venue.name() {
         return Err("adapter registry key does not match binding venue".into());
     }
     Ok(())
@@ -48,13 +48,13 @@ pub(crate) fn validate_binding(key: &str, binding: &ProtocolBinding) -> Result<(
 
 pub(crate) fn query_request(
     key: &str,
-    binding: &ProtocolBinding,
+    binding: &Binding,
     client: &Client,
     query: Query,
     client_id: Option<&str>,
 ) -> Result<(WireRequest, bool)> {
     validate_binding(key, binding)?;
-    if client.venue.name() != binding.adapter_key || client.environment != binding.environment {
+    if client.venue != binding.venue || client.environment != binding.environment {
         return Err("query transport environment mismatch".into());
     }
     client.query_wire(query, &binding.contract.identity.instrument, client_id)

@@ -2,8 +2,8 @@
 //! remain in their single shared implementations; no second wire sender exists.
 use crate::{
     Result,
-    adapter::{self, ExecutionAdapter, ProtocolBinding},
-    execution::{self, WireRequest},
+    adapter::{self, ExecutionAdapter},
+    execution::{self, Binding, WireRequest},
     rest::{Client, Query},
     stream::{self, Options, Record},
 };
@@ -26,25 +26,20 @@ impl ExecutionAdapter for BinanceAdapter {
         }
         stream::run(options, callback)
     }
-    fn prepare(
-        &self,
-        binding: &ProtocolBinding,
-        state: &State,
-        command: &Command,
-    ) -> Result<WireRequest> {
+    fn prepare(&self, binding: &Binding, state: &State, command: &Command) -> Result<WireRequest> {
         adapter::validate_binding(self.key(), binding)?;
-        execution::prepare(&binding.builtin()?, state, command)
+        execution::prepare(binding, state, command)
     }
     fn query_request(
         &self,
-        binding: &ProtocolBinding,
+        binding: &Binding,
         client: &Client,
         query: Query,
         client_id: Option<&str>,
     ) -> Result<(WireRequest, bool)> {
         adapter::query_request(self.key(), binding, client, query, client_id)
     }
-    fn capabilities(&self, binding: &ProtocolBinding) -> Result<Capabilities> {
+    fn capabilities(&self, binding: &Binding) -> Result<Capabilities> {
         adapter::validate_binding(self.key(), binding)?;
         Ok(binding.contract.capabilities.clone())
     }

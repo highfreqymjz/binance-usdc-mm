@@ -1,8 +1,9 @@
 //! Deterministic fixture stream through the same registry/worker callback as live
 //! adapters. It has no credentials, sockets, fabricated ACKs or trading authority.
 use crate::{
+    execution::Binding,
     Result,
-    adapter::{ExecutionAdapter, ProtocolBinding},
+    adapter::ExecutionAdapter,
     execution::WireRequest,
     rest::{Client, Query},
     stream::{Options, Record},
@@ -55,24 +56,19 @@ impl ExecutionAdapter for SyntheticAdapter {
             None => Ok(()),
         }
     }
-    fn prepare(
-        &self,
-        _binding: &ProtocolBinding,
-        _state: &State,
-        _command: &Command,
-    ) -> Result<WireRequest> {
+    fn prepare(&self, _binding: &Binding, _state: &State, _command: &Command) -> Result<WireRequest> {
         Err("fixture stream has no venue mutation capability".into())
     }
     fn query_request(
         &self,
-        _binding: &ProtocolBinding,
+        _binding: &Binding,
         _client: &Client,
         _query: Query,
         _client_id: Option<&str>,
     ) -> Result<(WireRequest, bool)> {
         Err("fixture stream has no network query capability".into())
     }
-    fn capabilities(&self, _binding: &ProtocolBinding) -> Result<Capabilities> {
+    fn capabilities(&self, _binding: &Binding) -> Result<Capabilities> {
         Ok(Capabilities {
             post_only: false,
             cancel: false,

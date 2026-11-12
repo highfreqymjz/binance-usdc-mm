@@ -26,6 +26,10 @@ use std::{
 #[derive(Clone, Debug, Default)]
 pub struct Restart(Arc<AtomicU64>);
 impl Restart {
+    pub fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU64::new(0)))
+    }
+
     /// Requests a restart of `connection`; true only for the first request.
     pub fn request(&self, connection: u32) -> bool {
         let wanted = u64::from(connection) + 1;

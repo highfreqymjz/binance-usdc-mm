@@ -3449,7 +3449,7 @@ mod public_restart_tests {
         }
         fn prepare(
             &self,
-            _: &crate::ProtocolBinding,
+            _: &crate::execution::Binding,
             _: &mm_core::engine::State,
             _: &mm_core::joint::control::Command,
         ) -> crate::Result<crate::execution::WireRequest> {
@@ -3457,7 +3457,7 @@ mod public_restart_tests {
         }
         fn query_request(
             &self,
-            _: &crate::ProtocolBinding,
+            _: &crate::execution::Binding,
             _: &crate::rest::Client,
             _: crate::rest::Query,
             _: Option<&str>,
@@ -3466,7 +3466,7 @@ mod public_restart_tests {
         }
         fn capabilities(
             &self,
-            _: &crate::ProtocolBinding,
+            _: &crate::execution::Binding,
         ) -> crate::Result<mm_core::contracts::Capabilities> {
             Err("fixture".into())
         }
@@ -4708,7 +4708,7 @@ mod overload_tests {
         }
         fn prepare(
             &self,
-            _: &crate::ProtocolBinding,
+            _: &crate::execution::Binding,
             _: &mm_core::engine::State,
             _: &mm_core::joint::control::Command,
         ) -> crate::Result<crate::execution::WireRequest> {
@@ -4716,7 +4716,7 @@ mod overload_tests {
         }
         fn query_request(
             &self,
-            _: &crate::ProtocolBinding,
+            _: &crate::execution::Binding,
             _: &crate::rest::Client,
             _: crate::rest::Query,
             _: Option<&str>,
@@ -4725,7 +4725,7 @@ mod overload_tests {
         }
         fn capabilities(
             &self,
-            _: &crate::ProtocolBinding,
+            _: &crate::execution::Binding,
         ) -> crate::Result<mm_core::contracts::Capabilities> {
             Err("fixture".into())
         }

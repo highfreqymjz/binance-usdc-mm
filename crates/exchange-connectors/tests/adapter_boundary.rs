@@ -6,7 +6,7 @@ use exchange_connectors::{
     execution::Binding,
     registry::{AdapterRegistry, default_registry},
     rest::{Client, Query},
-    stream::{Options, Record},
+    stream::{Options, Record, Restart, Tuning},
 };
 use mm_core::{
     engine::{Config, State},
@@ -31,10 +31,10 @@ fn options() -> Options {
         private: false,
         origin: Instant::now(),
         base_ns: 1,
-        restart: Default::default(),
-        overload: Default::default(),
+        restart: Restart::new(),
+        overload: Restart::new(),
         stop: Arc::new(AtomicBool::new(false)),
-        tuning: Default::default(),
+        tuning: Tuning::default(),
     }
 }
 fn record() -> Record {
@@ -142,7 +142,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     };
     assert!(
         adapter
-            .prepare(&(&binding).into(), &state, &command)
+            .prepare(&binding, &state, &command)
             .is_err(),
         "undurable command must have no wire request"
     );
@@ -150,7 +150,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         registry
             .get("binance")
             .unwrap()
-            .capabilities(&(&binding).into())
+            .capabilities(&binding)
             .is_err()
     );
     state.commands.insert(
@@ -169,7 +169,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         },
     );
     let wire = adapter
-        .prepare(&(&binding).into(), &state, &command)
+        .prepare(&binding, &state, &command)
         .unwrap();
     assert_eq!(wire.parameters["size"], "0.003");
     assert_eq!(wire.parameters["limitPrice"], "5.0");
@@ -185,9 +185,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         lots: 3,
     };
     assert!(
-        adapter
-            .prepare(&(&binding).into(), &state, &changed)
-            .is_err()
+        adapter.prepare(&binding, &state, &changed).is_err()
     );
     let client = Client::new(
         Venue::Kraken,
@@ -197,7 +195,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     )
     .unwrap();
     let (wire, private) = adapter
-        .query_request(&(&binding).into(), &client, Query::Book, None)
+        .query_request(&binding, &client, Query::Book, None)
         .unwrap();
     assert_eq!(wire.path, "/derivatives/api/v3/orderbook");
     assert_eq!(wire.parameters["symbol"], "PF_XBTUSD");
@@ -211,7 +209,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     .unwrap();
     assert!(
         adapter
-            .query_request(&(&binding).into(), &client, Query::Account, None)
+            .query_request(&binding, &client, Query::Account, None)
             .is_err()
     );
 }
@@ -304,7 +302,7 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
     };
     assert!(
         adapter
-            .prepare(&(&binding).into(), &state, &command)
+            .prepare(&binding, &state, &command)
             .is_err(),
         "synthetic adapter must not prepare venue writes"
     );
@@ -319,13 +317,13 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
     .unwrap();
     assert!(
         adapter
-            .query_request(&(&binding).into(), &client, Query::Book, None)
+            .query_request(&binding, &client, Query::Book, None)
             .is_err(),
         "synthetic adapter must not prepare network queries"
     );
 
     // capabilities are all zero: no venue trading authority.
-    let caps = adapter.capabilities(&(&binding).into()).unwrap();
+    let caps = adapter.capabilities(&binding).unwrap();
     assert!(!caps.post_only);
     assert!(!caps.cancel);
     assert!(!caps.amend_loses_priority);
@@ -337,7 +335,7 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
 fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
     use exchange_connectors::adapters::synthetic::{SyntheticAdapter, SyntheticConfig};
     use exchange_connectors::registry::AdapterRegistry;
-    use exchange_connectors::stream::{Options, Record};
+    use exchange_connectors::stream::{Options, Record, Restart, Tuning};
     use std::sync::{Arc, atomic::AtomicBool};
     use std::time::Instant;
 
@@ -373,10 +371,10 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
         private: false,
         origin: Instant::now(),
         base_ns: 1,
-        restart: Default::default(),
-        overload: Default::default(),
+        restart: Restart::new(),
+        overload: Restart::new(),
         stop: Arc::new(AtomicBool::new(false)),
-        tuning: Default::default(),
+        tuning: Tuning::default(),
     };
     let err = registry
         .run_stream("synthetic", options, &mut |_| Ok(()))

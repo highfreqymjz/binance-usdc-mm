@@ -77,7 +77,7 @@ impl crate::ExecutionAdapter for Flood {
     }
     fn prepare(
         &self,
-        _: &crate::ProtocolBinding,
+        _: &crate::execution::Binding,
         _: &mm_core::engine::State,
         _: &mm_core::joint::control::Command,
     ) -> crate::Result<crate::execution::WireRequest> {
@@ -85,7 +85,7 @@ impl crate::ExecutionAdapter for Flood {
     }
     fn query_request(
         &self,
-        _: &crate::ProtocolBinding,
+        _: &crate::execution::Binding,
         _: &crate::rest::Client,
         _: crate::rest::Query,
         _: Option<&str>,
@@ -94,7 +94,7 @@ impl crate::ExecutionAdapter for Flood {
     }
     fn capabilities(
         &self,
-        _: &crate::ProtocolBinding,
+        _: &crate::execution::Binding,
     ) -> crate::Result<mm_core::contracts::Capabilities> {
         Err("fixture".into())
     }
@@ -275,7 +275,7 @@ impl crate::ExecutionAdapter for Recorded {
     }
     fn prepare(
         &self,
-        _: &crate::ProtocolBinding,
+        _: &crate::execution::Binding,
         _: &mm_core::engine::State,
         _: &mm_core::joint::control::Command,
     ) -> crate::Result<crate::execution::WireRequest> {
@@ -283,7 +283,7 @@ impl crate::ExecutionAdapter for Recorded {
     }
     fn query_request(
         &self,
-        _: &crate::ProtocolBinding,
+        _: &crate::execution::Binding,
         _: &crate::rest::Client,
         _: crate::rest::Query,
         _: Option<&str>,
@@ -292,7 +292,7 @@ impl crate::ExecutionAdapter for Recorded {
     }
     fn capabilities(
         &self,
-        _: &crate::ProtocolBinding,
+        _: &crate::execution::Binding,
     ) -> crate::Result<mm_core::contracts::Capabilities> {
         Err("fixture".into())
     }
