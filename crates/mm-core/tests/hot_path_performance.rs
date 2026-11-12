@@ -137,17 +137,13 @@ fn value_cache_lookup_miss_is_fast() {
         operator_error_money: None,
         next_review: 0.1,
     };
-    cache
-        .insert("hash", 0, 0., &domain, &state, entry)
-        .unwrap();
+    cache.insert("hash", 0, 0., &domain, &state, entry).unwrap();
 
     let n = 100_000;
     let start = Instant::now();
     for i in 0..n {
         // Vary time so every lookup is a miss (exercises the miss path).
-        let _ = cache
-            .lookup("hash", 0, i as f64, &domain, &state)
-            .unwrap();
+        let _ = cache.lookup("hash", 0, i as f64, &domain, &state).unwrap();
     }
     let elapsed = start.elapsed();
     let per_lookup_ns = elapsed.as_nanos() / n as u128;

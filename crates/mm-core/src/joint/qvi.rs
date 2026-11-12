@@ -955,16 +955,22 @@ impl ValueFunction {
         // Paired Action Advantage of the chosen action over Keep, computed under
         // the same configuration so common error cancels. Keep itself has no
         // advantage against itself.
-        let keep_value = candidates
-            .iter()
-            .find(|c| c.id == "Keep")
-            .and_then(|c| if c.supported && c.value.is_finite() { Some(c.value) } else { None });
+        let keep_value = candidates.iter().find(|c| c.id == "Keep").and_then(|c| {
+            if c.supported && c.value.is_finite() {
+                Some(c.value)
+            } else {
+                None
+            }
+        });
         let (advantage, epsilon_a) = match (&choice, keep_value) {
             (Choice::Wait(id) | Choice::Intervene(id), Some(kv)) if id != "Keep" => {
-                let chosen = candidates
-                    .iter()
-                    .find(|c| &c.id == id)
-                    .and_then(|c| if c.supported && c.value.is_finite() { Some(c.value) } else { None });
+                let chosen = candidates.iter().find(|c| &c.id == id).and_then(|c| {
+                    if c.supported && c.value.is_finite() {
+                        Some(c.value)
+                    } else {
+                        None
+                    }
+                });
                 match chosen {
                     Some(cv) => {
                         let a = cv - kv;
