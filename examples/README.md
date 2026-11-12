@@ -43,7 +43,7 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 
 | 配置项 | 默认 | 含义 |
 |---|---|---|
-| `wal_group_commit` | 开，1024 条 / 5 ms | 公开行情记录按批 fsync。订单、撤单、deadman、查询之前的记录仍然立即 fsync。 |
+| `wal_group_commit` | 开，1024 条 / 5 ms | 公开行情记录按批 fsync。订单、撤单、deadman、查询之前的记录仍然立即 fsync。积压时 5 ms 的年龄上限让 fsync 成为主要开销：离线基准（20 万条 PF_XBTUSD 实录帧，本机 macOS）默认配置约 2.0 万条/秒，`maximum_age_ms` 设为 50 约 4.3 万条/秒；代价是崩溃时最多丢失约 50 ms 尚未 fsync 的公开行情记录（任何发送都不依赖它们）。 |
 | `core_wal_segment_bytes` / `evidence_wal_segment_bytes` | 不分段 | 按这个大小把 WAL 分段。不分段就无法归档。 |
 | `core_wal_checkpoint.enabled` | 开 | 写内核状态检查点。恢复时从最新一个验证通过的检查点开始，只重放它之后的记录。 |
 | `core_wal_checkpoint.every_records` / `every_bytes` | 200000 / 64 MiB | 达到任一条件就写一个检查点。 |
