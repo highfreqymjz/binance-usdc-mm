@@ -2851,3 +2851,242 @@ fn consumed_loss_and_marked_wealth_use_the_exact_cash() {
         state.config.initial_cash - booked
     );
 }
+
+// ---- Market frames and account health (FINAL_SYSTEM_DESIGN 15.6.1) ----------
+// A public ticker, trade or mark is not account evidence: it leaves the
+// account health in place (it expires on its own deadline). What depends on
+// the mark (loss limit, margin, price band) is judged at the latest mark.
+
+/// `long_one` with a fresh account health at `now`: mark 500, free margin
+/// `free_margin`, valid for 900 ms. No price band, a loss limit of 50 money
+/// atoms (0.005 USDC: one lot loses one atom per mark atom).
+fn long_one_healthy(name: &str, now: u64, free_margin: i128) -> Fixture {
+    let mut config = config(true, false);
+    config.contract.price_band = None;
+    config.mandate.maximum_loss_product_atoms = 50;
+    let mut f = long_one(name, config, Some(0));
+    let mut h = health(&f.engine, now);
+    h.free_margin = free_margin;
+    f.engine.apply(Event::Health(h)).unwrap();
+    assert!(f.engine.state().health.is_some() && f.engine.state().safety.health.is_some());
+    f
+}
+
+/// Flat, reconciled engine without a model or a deadman renewal (so one
+/// is due at once), with a fresh account health at `now` valid for 900 ms.
+fn flat_healthy(name: &str, now: u64) -> Fixture {
+    let mut f = unrenewed(name);
+    let h = health(&f.engine, now);
+    f.engine.apply(Event::Health(h)).unwrap();
+    f
+}
+
+/// A one-lot bid (command and order 2) at tick 99 (495, the touch).
+fn bid_two() -> Plan {
+    Plan {
+        commands: vec![Command {
+            id: 2,
+            after_ack: vec![],
+            action: Action::Post {
+                key: OrderKey {
+                    id: 2,
+                    generation: 1,
+                },
+                side: 1,
+                price: 99,
+                lots: 1,
+            },
+        }],
+    }
+}
+
+/// Whether the kernel admits the new bid at `now` (prepares it for sending).
+fn admits_bid(engine: &Engine, now: u64) -> bool {
+    engine
+        .state()
+        .preview_plan(&bid_two(), now, now + 500 * MS)
+        .is_ok_and(|s| s.commands[&2].status == CommandStatus::Prepared)
+}
+
+fn market_frames(f: &mut Fixture, at: u64, mark: i64, trade_id: u64) {
+    f.engine
+        .apply(Event::Ticker(mm_core::facts::Ticker {
+            bid: 495,
+            bid_quantity: 1,
+            ask: 505,
+            ask_quantity: 1,
+            receive_ns: at,
+        }))
+        .unwrap();
+    f.engine
+        .apply(Event::PublicTrade(mm_core::facts::PublicTrade {
+            trade_id,
+            side: 1,
+            price: 500,
+            quantity: 1,
+            receive_ns: at + 1,
+        }))
+        .unwrap();
+    f.engine
+        .apply(Event::ReferencePrice(mm_core::facts::OfficialMark {
+            price_atoms: 500,
+            receive_ns: at + 2,
+        }))
+        .unwrap();
+    f.engine
+        .apply(Event::OfficialMark(mm_core::facts::OfficialMark {
+            price_atoms: mark,
+            receive_ns: at + 3,
+        }))
+        .unwrap();
+}
+
+/// (a) Ticker, trade, reference and an unchanged mark leave the account
+/// health in place, and a due deadman renewal is scheduled (before this
+/// fix every one of them cleared it, so the scheduler only offered
+/// `RefreshHealth` and renewals starved under dense market data).
+#[test]
+fn market_frames_keep_account_health_and_a_due_renewal_is_scheduled() {
+    let now = 10 * MS;
+    let mut f = flat_healthy("market-keeps-health", now);
+    for i in 0..20 {
+        market_frames(&mut f, now + 10 * i * MS, 500, i + 1);
+        let state = f.engine.state();
+        assert!(
+            state.health.is_some(),
+            "frame {i} cleared the account health"
+        );
+        assert!(state.safety.health.is_some());
+        assert!(state.halted.is_empty(), "{:?}", state.halted);
+    }
+    let at = f.engine.state().clock_ns;
+    let work = f.engine.next_work(at, 3).unwrap();
+    assert!(
+        matches!(work, mm_core::engine::Work::RenewDeadman),
+        "{work:?}"
+    );
+    assert!(admits_bid(&f.engine, at));
+}
+
+/// (b) A mark that moves the long position past the loss limit after the
+/// account health still refuses new risk: the loss is judged at the new
+/// mark, not the health's.
+#[test]
+fn a_mark_past_the_loss_limit_refuses_new_risk_after_market_frames() {
+    let now = 10 * MS;
+    let mut f = long_one_healthy("mark-loss", now, 10_000_000);
+    assert!(admits_bid(&f.engine, now + MS));
+    // Bought at 495: at 440 the lot has lost 55 > 50.
+    market_frames(&mut f, now + 2 * MS, 440, 1);
+    let state = f.engine.state();
+    assert!(
+        state.halted.contains("mark_loss_limit"),
+        "{:?}",
+        state.halted
+    );
+    assert!(!admits_bid(&f.engine, now + 3 * MS));
+    assert!(
+        state.safety.consumed_loss >= 55,
+        "{}",
+        state.safety.consumed_loss
+    );
+}
+
+/// The margin a second lot needs at a mark: both lots at the higher of the
+/// bid (495) and the mark, less what the held lot already needs.
+fn bid_margin(engine: &Engine, mark: i64) -> i128 {
+    let contract = &engine.state().config.contract;
+    let reachable = contract
+        .required_margin(contract.notional(mark.max(495), 2).unwrap())
+        .unwrap();
+    let held = contract
+        .required_margin(contract.notional(mark, 1).unwrap())
+        .unwrap();
+    reachable - held
+}
+
+/// (b) Free margin that just covers the bid at the health's mark does not
+/// cover it once an adverse mark (within the loss limit) arrives: the
+/// account's free margin is reduced by the mark-to-market loss since the
+/// health and the margin is recomputed at the new mark. A favourable mark
+/// is never credited.
+#[test]
+fn an_adverse_mark_within_the_loss_limit_still_refuses_a_bid_free_margin_cannot_cover() {
+    let now = 10 * MS;
+    let probe = long_one_healthy("mark-margin-probe", now, 10_000_000);
+    let needed = bid_margin(&probe.engine, 500);
+    drop(probe);
+    let mut f = long_one_healthy("mark-margin", now, needed);
+    assert!(admits_bid(&f.engine, now + MS));
+    let mut short = long_one_healthy("mark-margin-short", now, needed - 1);
+    assert!(!admits_bid(&short.engine, now + MS));
+    // A favourable mark (the lot gains) adds no margin.
+    market_frames(&mut short, now + 2 * MS, 540, 1);
+    assert!(short.engine.state().halted.is_empty());
+    assert!(!admits_bid(&short.engine, now + 3 * MS));
+    // Adverse by 30 atoms: a 25-atom loss on a lot bought at 495.
+    market_frames(&mut f, now + 2 * MS, 470, 1);
+    let state = f.engine.state();
+    assert!(state.halted.is_empty(), "{:?}", state.halted);
+    assert!(state.health.is_some());
+    assert!(!admits_bid(&f.engine, now + 3 * MS));
+    // Back at the health's mark the snapshot's free margin applies again.
+    market_frames(&mut f, now + 4 * MS, 500, 2);
+    assert!(admits_bid(&f.engine, now + 5 * MS));
+}
+
+/// (b) The safety interlock's view of the account (which the deadman
+/// renewal requires) is re-marked too: a mark whose margin the account's
+/// equity cannot carry makes the process unhealthy, and an exhausted margin
+/// budget latches a halt, as with an account health at that mark.
+#[test]
+fn the_safety_interlock_is_re_marked_by_an_official_mark() {
+    let now = 10 * MS;
+    let mut f = long_one_healthy("mark-safety", now, 10_000_000);
+    let rules = f.engine.state().config.contract.identity.rules_version;
+    assert!(f.engine.state().safety.healthy(rules));
+    market_frames(&mut f, now + MS, 470, 1);
+    let state = f.engine.state();
+    let h = state.safety.health.as_ref().unwrap();
+    assert_eq!(h.mark, 470);
+    let contract = &state.config.contract;
+    assert_eq!(
+        h.maintenance_and_exit,
+        contract
+            .required_margin(contract.notional(470, 1).unwrap())
+            .unwrap()
+    );
+    assert_eq!(h.isolated_equity, 10_000_000 - 30);
+    assert_eq!(h.free_margin, 10_000_000 - 30);
+}
+
+/// (c) The account health still expires on its own deadline, market frames
+/// or not: then the scheduler asks for fresh health and new risk waits.
+#[test]
+fn account_health_expires_on_its_own_deadline_despite_market_frames() {
+    let now = 10 * MS;
+    let mut f = flat_healthy("health-expires", now);
+    let until = f.engine.state().health.as_ref().unwrap().valid_until_ns;
+    let ttl = f.engine.state().config.safety_policy.health_ttl_ms * MS;
+    let mut at = now + MS;
+    let mut id = 1;
+    while at + 10 * MS < until {
+        market_frames(&mut f, at, 500, id);
+        at += 50 * MS;
+        id += 1;
+    }
+    assert!(f.engine.state().health.is_some());
+    assert!(admits_bid(&f.engine, until - MS));
+    assert!(!matches!(
+        f.engine.next_work(until - MS, 3).unwrap(),
+        mm_core::engine::Work::RefreshHealth
+    ));
+    let work = f.engine.next_work(until, 3).unwrap();
+    assert!(
+        matches!(work, mm_core::engine::Work::RefreshHealth),
+        "{work:?}"
+    );
+    assert!(!admits_bid(&f.engine, until));
+    let account = mm_core::health::account(f.engine.state(), ttl, until).unwrap();
+    assert_eq!(account.status, mm_core::health::FeedStatus::Stale);
+}

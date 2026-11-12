@@ -128,6 +128,12 @@ pub struct AccountHealth {
     pub book_epoch: u64,
     pub book_sequence: u64,
 }
+/// An account health judged at the latest mark (`State::marked`).
+struct Marked {
+    mark: i64,
+    equity: i128,
+    free_margin: i128,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandStatus {
     Waiting,
@@ -700,8 +706,104 @@ impl State {
                 .ok_or("quantity overflow")?,
         ))
     }
+    /// The latest mark: the official mark when it was received after the
+    /// account health, else the health's own.
+    fn latest_mark(&self) -> Option<i64> {
+        match (&self.health, &self.official_mark) {
+            (Some(h), Some(m)) if m.receive_ns > h.observed_ns => Some(m.price_atoms),
+            (Some(h), _) => Some(h.mark_price),
+            (None, m) => m.as_ref().map(|m| m.price_atoms),
+        }
+    }
+    /// The account health judged at the latest mark (`latest_mark`): the
+    /// mark-to-market loss since the health's mark is taken from its equity
+    /// and free margin, and so is any rise in the held position's margin;
+    /// a gain is never credited. A market frame thus never clears the
+    /// account health (FINAL_SYSTEM_DESIGN 15.6.1), and nothing that
+    /// depends on the mark is judged at an older one.
+    fn marked(&self, h: &AccountHealth) -> Result<Marked> {
+        let mark = self.latest_mark().unwrap_or(h.mark_price);
+        if mark == h.mark_price {
+            return Ok(Marked {
+                mark,
+                equity: h.equity,
+                free_margin: h.free_margin,
+            });
+        }
+        let decimals = self.config.contract.money_decimals;
+        let loss = self
+            .ledger
+            .risk_wealth(mark, decimals)?
+            .checked_sub(self.ledger.risk_wealth(h.mark_price, decimals)?)
+            .ok_or("mark change overflow")?
+            .min(0);
+        let held = self
+            .ledger
+            .position
+            .checked_abs()
+            .ok_or("position overflow")?;
+        let margin = |price| -> Result<i128> {
+            self.config
+                .contract
+                .required_margin(self.config.contract.notional(price, held)?)
+        };
+        let rise = margin(mark)?
+            .checked_sub(margin(h.mark_price)?)
+            .ok_or("margin change overflow")?
+            .max(0);
+        Ok(Marked {
+            mark,
+            equity: h.equity.checked_add(loss).ok_or("equity overflow")?,
+            free_margin: h
+                .free_margin
+                .checked_add(loss)
+                .and_then(|m| m.checked_sub(rise))
+                .ok_or("free margin overflow")?,
+        })
+    }
+    /// The safety interlock's view of the account health at the latest mark.
+    fn safety_health(&self, h: &AccountHealth) -> Result<crate::safety::Health> {
+        let marked = self.marked(h)?;
+        let notional = self.config.contract.notional(
+            marked.mark,
+            self.ledger
+                .position
+                .checked_abs()
+                .ok_or("position overflow")?,
+        )?;
+        Ok(crate::safety::Health {
+            observed_at_ms: h.observed_ns / 1_000_000,
+            public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
+            private_valid_until_ms: h.private_valid_until_ns / 1_000_000,
+            strategy_valid_until_ms: h.strategy_valid_until_ns / 1_000_000,
+            account_valid_until_ms: h.valid_until_ns / 1_000_000,
+            transport_valid_until_ms: h.transport_valid_until_ns / 1_000_000,
+            book_epoch: h.book_epoch,
+            book_sequence: h.book_sequence,
+            mark: marked.mark,
+            rules_version: self.config.contract.identity.rules_version,
+            isolated_equity: marked.equity,
+            maintenance_and_exit: self.config.contract.required_margin(notional)?,
+            free_margin: marked.free_margin,
+        })
+    }
+    /// Loss already consumed at `mark`: it ratchets up and is never
+    /// replenished (`Safety::consumed_loss`).
+    fn consume_loss_at(&mut self, mark: i64) -> Result<()> {
+        let loss = self
+            .config
+            .initial_cash
+            .checked_sub(
+                self.ledger
+                    .risk_wealth(mark, self.config.contract.money_decimals)?,
+            )
+            .ok_or("loss overflow")?
+            .max(0);
+        self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
+        Ok(())
+    }
     fn check_risk(&self, now: u64) -> Result<()> {
-        let h = self.healthy(now)?;
+        let h = self.marked(self.healthy(now)?)?;
         let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
         if active.len() > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
@@ -713,11 +815,11 @@ impl State {
             .checked_abs()
             .ok_or("exposure overflow")?
             .max(high.checked_abs().ok_or("exposure overflow")?);
-        let price = active.iter().map(|o| o.price).fold(h.mark_price, i64::max);
+        let price = active.iter().map(|o| o.price).fold(h.mark, i64::max);
         let notional = self.config.contract.notional(price, quantity)?;
         let margin = self.config.contract.required_margin(notional)?;
         let position_notional = self.config.contract.notional(
-            h.mark_price,
+            h.mark,
             self.ledger
                 .position
                 .checked_abs()
@@ -729,7 +831,7 @@ impl State {
         }
         let wealth = self
             .ledger
-            .risk_wealth(h.mark_price, self.config.contract.money_decimals)?;
+            .risk_wealth(h.mark, self.config.contract.money_decimals)?;
         let loss = self
             .config
             .initial_cash
@@ -1092,12 +1194,7 @@ impl State {
                     .ok_or("reduce quantity overflow")?;
                 self.check_reduce(intent.command.id, *side, quantity)?;
                 // Bookkeeping price of a market order; never sent to the venue.
-                let mark = self
-                    .health
-                    .as_ref()
-                    .map(|h| h.mark_price)
-                    .or(self.official_mark.as_ref().map(|m| m.price_atoms))
-                    .unwrap_or(0);
+                let mark = self.latest_mark().unwrap_or(0);
                 let price = if let Some(limit) = limit {
                     if !caps.reduce_only_limit {
                         return Err("reduce-only limit unsupported".into());
@@ -1936,8 +2033,22 @@ impl State {
                 }
                 self.clock(mark.receive_ns)?;
                 self.official_mark = Some(mark.clone());
-                self.health = None;
-                self.safety.health = None;
+                // Not account evidence: the account health stays and is
+                // judged at this mark (`marked`), and so is the safety
+                // interlock's view of it, as an account health at this mark
+                // would be. Without the account health it rests on, the
+                // interlock's view goes.
+                self.consume_loss_at(mark.price_atoms)?;
+                if self.safety.health.is_some() {
+                    if let Some(h) = self.health.clone() {
+                        self.safety.health = Some(self.safety_health(&h)?);
+                        if self.safety.check_budget(&self.config.mandate).is_err() {
+                            self.halted.insert("risk_budget_exceeded".into());
+                        }
+                    } else {
+                        self.safety.health = None;
+                    }
+                }
                 let wealth = self
                     .ledger
                     .risk_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
@@ -1965,9 +2076,8 @@ impl State {
                 if trade.price <= 0 || trade.quantity <= 0 {
                     return Err("invalid public trade amount".into());
                 }
+                // Trade feed evidence only: account health is unaffected.
                 self.last_public_trade = Some(trade.clone());
-                self.health = None;
-                self.safety.health = None;
             }
             Event::Ticker(ticker) => {
                 self.clock(ticker.receive_ns)?;
@@ -1981,9 +2091,8 @@ impl State {
                 if ticker.bid <= 0 || ticker.ask <= 0 || ticker.bid >= ticker.ask {
                     return Err("crossed or invalid ticker".into());
                 }
+                // Top-of-book evidence only: account health is unaffected.
                 self.last_ticker = Some(ticker.clone());
-                self.health = None;
-                self.safety.health = None;
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
@@ -2322,38 +2431,11 @@ impl State {
                     return Err("invalid public/private/strategy health evidence".into());
                 }
                 self.safety.tick(h.observed_ns / 1_000_000)?;
-                let loss = self
-                    .config
-                    .initial_cash
-                    .checked_sub(
-                        self.ledger
-                            .risk_wealth(h.mark_price, self.config.contract.money_decimals)?,
-                    )
-                    .ok_or("loss overflow")?
-                    .max(0);
-                self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
-                let notional = self.config.contract.notional(
-                    h.mark_price,
-                    self.ledger
-                        .position
-                        .checked_abs()
-                        .ok_or("position overflow")?,
-                )?;
-                self.safety.health = Some(crate::safety::Health {
-                    observed_at_ms: h.observed_ns / 1_000_000,
-                    public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
-                    private_valid_until_ms: h.private_valid_until_ns / 1_000_000,
-                    strategy_valid_until_ms: h.strategy_valid_until_ns / 1_000_000,
-                    account_valid_until_ms: h.valid_until_ns / 1_000_000,
-                    transport_valid_until_ms: h.transport_valid_until_ns / 1_000_000,
-                    book_epoch: h.book_epoch,
-                    book_sequence: h.book_sequence,
-                    mark: h.mark_price,
-                    rules_version: self.config.contract.identity.rules_version,
-                    isolated_equity: h.equity,
-                    maintenance_and_exit: self.config.contract.required_margin(notional)?,
-                    free_margin: h.free_margin,
-                });
+                self.consume_loss_at(h.mark_price)?;
+                // No official mark can be newer than this health (the clock
+                // is monotonic), so this is the health at its own mark.
+                self.health = Some(h.clone());
+                self.safety.health = Some(self.safety_health(h)?);
                 // Account facts are evidence. An exhausted loss or margin
                 // budget latches a reduce-tier halt; rejecting the facts
                 // would stop the service with the position still open.

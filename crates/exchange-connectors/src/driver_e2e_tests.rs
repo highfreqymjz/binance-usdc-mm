@@ -781,22 +781,17 @@ fn e2e_fault_deadman_receipt_after_the_delivery_budget_is_lost_not_armed_unverif
     finished.assert_durable_before_send();
 }
 
-/// Known defect, kept failing (ignored) for the coordinator: every public
-/// ticker, aggregate trade and mark clears the kernel's account health
-/// (`Event::Ticker`, `Event::PublicTrade`, `Event::OfficialMark` set
-/// `health = None`), contrary to FINAL_SYSTEM_DESIGN 15.6.1 ("a degraded
-/// feed does not invalidate unrelated feeds"). Without account health the
-/// scheduler offers `RefreshHealth`, not `RenewDeadman`, so a renewal can
-/// only go out between a recovery commit and the next market frame. With
-/// ticker, trade and mark frames every 50 ms (live rates are higher) the
-/// renewals fall far behind `renewal_interval_ms`, silently (no
-/// `deadman_renewal_lost`): the venue countdown then lapses and quoting
-/// stays disarmed. Measured on loopback: 1 to 2 renewals in three
-/// intervals of 3.1 s, where the same test passes with the double's
-/// default 1 s cadence. Changing it changes the kernel's replay semantics,
-/// which needs a decision. Loopback, unverified live.
+/// Review 7, defect A (fixed): public ticker, aggregate trade and mark
+/// frames used to clear the kernel's account health, so the scheduler
+/// offered `RefreshHealth` instead of `RenewDeadman` and renewals starved
+/// under dense market data (1 to 2 in three intervals), while a recovery
+/// restarted after every frame. They now leave it to expire on its own
+/// deadline (FINAL_SYSTEM_DESIGN 15.6.1), the mark-dependent checks being
+/// made at the latest mark. With ticker, trade and mark frames every 50 ms
+/// a renewal goes out once per interval, recovery completes within its
+/// time bound and the run stops cleanly. (The name is kept from when it
+/// was an ignored known-defect test.) Loopback, unverified live.
 #[test]
-#[ignore = "known defect: market frames clear account health; needs a coordinator decision"]
 fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
@@ -812,7 +807,53 @@ fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
     let finished = run.finish();
     let renewals = finished.venue.count("POST", "/fapi/v1/countdownCancelAll");
     // One at arming, then one per interval.
-    assert!(renewals >= 3, "{renewals} renewals in three intervals");
+    assert!(
+        renewals >= 3,
+        "{renewals} renewals in three intervals\n{}",
+        finished.diagnostics
+    );
+    let countdown = finished.config.core.safety_policy.countdown_ms;
+    let at: Vec<u64> = finished
+        .venue
+        .log()
+        .into_iter()
+        .filter(|l| l.path == "/fapi/v1/countdownCancelAll")
+        .map(|l| l.at_ms)
+        .collect();
+    for pair in at.windows(2) {
+        assert!(pair[1] - pair[0] < countdown, "{at:?}");
+    }
+    assert_eq!(finished.venue.state.lock().unwrap().countdown_fired, 0);
+    let reasons = finished.runlog_reasons();
+    for bad in [
+        "deadman_renewal_lost",
+        "recovery_abandoned",
+        "recovery_mismatch",
+        "halt_driver_failure",
+    ] {
+        assert!(
+            !reasons.iter().any(|r| r == bad),
+            "{bad}\n{}",
+            finished.diagnostics
+        );
+    }
+    // Market frames no longer restart recovery: one at start, then one per
+    // `refresh_ms` at most (plus the one in flight at the stop).
+    let refresh = finished
+        .config
+        .execution
+        .as_ref()
+        .unwrap()
+        .recovery
+        .refresh_ms;
+    let started = reasons.iter().filter(|r| *r == "recovery_started").count() as u64;
+    assert!(
+        started <= 2 + 3 * interval / refresh,
+        "{started} recoveries started\n{}",
+        finished.diagnostics
+    );
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    finished.assert_durable_before_send();
 }
 
 /// The bid of the synthetic release: 199 ticks of 0.5 = 99.5, the touch.
