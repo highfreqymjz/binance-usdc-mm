@@ -145,10 +145,11 @@
 ### A4 持仓与账户（v3）
 
 - `B query positions --state-dir DIR`（`/fapi/v3/positionRisk?symbol=BTCUSDC`）
-  - 需要确认的关键点：**空仓时是否仍返回 BTCUSDC 这一行。** 程序要求这一行存在（`positionAmt` 为 `"0"`）。如果空仓时返回空数组，recovery 会一直报 `missing Binance position including flat state`，要回来改代码。
-  - 其余字段：`positionSide == "BOTH"`，`marginAsset == "USDC"`，`isolatedWallet`、`unRealizedProfit`、`initialMargin` 都是十进制字符串。
+  - 文档写明 v3 只返回有持仓或挂单的交易对。空仓且无挂单时预期是空数组 `[]`，程序按空仓处理；如果实际返回 `positionAmt` 为 `"0"` 的一行，也按空仓处理。两种情况都要记录下来。
+  - 有这一行时：`positionSide == "BOTH"`，`marginAsset == "USDC"`，`positionAmt`、`entryPrice` 是十进制字符串。`isolatedWallet` 不再参与对账。
 - `B query account --state-dir DIR`（`/fapi/v3/account`）
   - 预期：`positions` 中除 BTCUSDC 外的 `positionAmt` 全为 0。这个响应里没有 `canTrade` 和 `multiAssetsMargin`，这两项已改由 A1 提供。
+  - `assets` 中恰好一条 `asset == "USDC"`，带 `walletBalance`、`marginBalance`、`availableBalance`。程序拿 `walletBalance − 持仓 × entryPrice` 与账本现金比较，所以空仓时 `walletBalance` 应等于配置里的 `initial_cash`（按 money_decimals 换算），之后的差额必须能由成交、资金费、划转、返佣等收入记录逐笔解释。对不上时 recovery 报 `equivalent_cash_difference` 并保持停止新增。
 - `B query open-orders --state-dir DIR`：预期返回空数组 `[]`。账户必须专用，不能有外部挂单。
 
 ### A5 用户数据流（listenKey）

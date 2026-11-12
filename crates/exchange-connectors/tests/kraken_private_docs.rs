@@ -311,6 +311,52 @@ fn fills_seq_must_increase_but_need_not_be_consecutive() {
     assert!(halted(&engine, "private_stream_gap"));
 }
 
+/// What the increasing-only `seq` rule cannot see, and what catches it. A
+/// delta lost between 42 and 50 leaves no trace on the stream: the jump adds
+/// no halt. The backstop is reconciliation, which compares the venue's
+/// position (read over REST) with the ledger and does not depend on `seq`:
+/// a fill the stream lost shows as `position_difference`, which latches
+/// `reconciliation_required` and clears nothing. (A position change is also
+/// pushed on `open_positions`, which latches `account_refresh_required`.)
+/// Review follow-up; derived frames, not pinned. Not verified against a live
+/// or demo account.
+#[test]
+fn a_lost_fills_delta_passes_the_seq_check_and_is_caught_by_reconciliation() {
+    let (_dir, mut engine, mut session) = setup("PF_XRPUSD");
+    session
+        .private(&mut engine, &fixture("fills_snapshot.json"), 10)
+        .unwrap();
+    session
+        .private(&mut engine, &fills_delta(&[42]), 11)
+        .unwrap();
+    let before = engine.state().halted.clone();
+    // 43..=49 never arrive.
+    session
+        .private(&mut engine, &fills_delta(&[50]), 12)
+        .unwrap();
+    assert_eq!(engine.state().halted, before, "the jump itself is silent");
+    let watermarks = BTreeMap::from([(
+        "private/fills".to_string(),
+        engine.state().source_sequences["private/fills"].0,
+    )]);
+    // The venue's position includes the lost fill; the ledger does not.
+    let mut coverage = clean_coverage(&engine, watermarks);
+    coverage.position = engine.state().ledger.position + 1;
+    let report = session.recover(&mut engine, coverage, &[]).unwrap();
+    assert!(
+        report.issues.contains(&"position_difference".to_string()),
+        "{:?}",
+        report.issues
+    );
+    assert!(halted(&engine, "reconciliation_required"));
+    for reason in &before {
+        assert!(
+            halted(&engine, reason),
+            "{reason} cleared by a failed reconciliation"
+        );
+    }
+}
+
 /// A delta before any snapshot still latches `private_sequence_unanchored`,
 /// and one complete reconciliation clears it (before the fix it was not in
 /// the set a reconciliation clears, so it needed a manual clear).

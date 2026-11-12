@@ -893,6 +893,7 @@ fn watchdog_fork_preserves_source_and_old_owner_is_fenced() {
         .apply(Event::Cash {
             id: "proof".into(),
             delta: -7,
+            residual: 0,
         })
         .unwrap();
     let before = std::fs::read(&source).unwrap();

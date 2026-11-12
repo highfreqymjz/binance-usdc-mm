@@ -177,6 +177,7 @@ fn engine_classifies_market_data_risk_and_halts() {
                 vec![mm_core::input::Fact::Cash {
                     id: "c".into(),
                     delta: 1,
+                    residual: 0,
                 }],
             ))),
             Class::Safety,

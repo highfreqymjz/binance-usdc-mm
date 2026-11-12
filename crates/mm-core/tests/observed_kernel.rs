@@ -532,6 +532,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
         facts: vec![mm_core::input::Fact::Cash {
             id: "actual-deposit".into(),
             delta: 1000,
+            residual: 0,
         }],
         delivered: Some(factual),
         continuous: Some(mm_core::input::ContinuousObservation {

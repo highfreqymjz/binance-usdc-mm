@@ -378,6 +378,7 @@ fn full_trade_lifecycle_replay() {
                     facts: vec![Fact::Cash {
                         id: "fee_001".into(),
                         delta: -5_000_000, // 5 USDC in 4-decimal atoms
+                        residual: 0,
                     }],
                     delivered: None,
                     continuous: None,

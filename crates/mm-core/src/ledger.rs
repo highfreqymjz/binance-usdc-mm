@@ -19,7 +19,7 @@ pub struct Trade {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fee_residual: i128,
 }
-fn is_zero(v: &i128) -> bool {
+pub(crate) fn is_zero(v: &i128) -> bool {
     *v == 0
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +31,11 @@ pub struct Ledger {
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
     cash_events: OrdMap<String, i128>,
+    /// For each cash event reported finer than the money unit: the reported
+    /// amount minus the booked `cash_events` atoms, exactly, in `10^-18`
+    /// money units. Left out when empty.
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    cash_residuals: OrdMap<String, i128>,
     /// Number of recorded trades whose fee is still unknown; kept in step with `trades`
     /// so that `missing_fees` does not scan the whole trade history. Derived data:
     /// never serialized, recounted from `trades` on deserialization.
@@ -40,6 +45,9 @@ pub struct Ledger {
     /// derived like `missing_fee_count`, recounted on deserialization.
     #[serde(skip)]
     fee_residual_total: i128,
+    /// Sum of `cash_residuals`; derived, recounted on deserialization.
+    #[serde(skip)]
+    cash_residual_total: i128,
 }
 #[derive(Deserialize)]
 struct LedgerWire {
@@ -49,6 +57,8 @@ struct LedgerWire {
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
     cash_events: OrdMap<String, i128>,
+    #[serde(default)]
+    cash_residuals: OrdMap<String, i128>,
 }
 impl From<LedgerWire> for Ledger {
     fn from(w: LedgerWire) -> Self {
@@ -59,6 +69,10 @@ impl From<LedgerWire> for Ledger {
             .values()
             .filter(|t| t.fee.is_some())
             .fold(0i128, |a, t| a.saturating_add(t.fee_residual));
+        let cash_residual_total = w
+            .cash_residuals
+            .values()
+            .fold(0i128, |a, r| a.saturating_add(*r));
         Self {
             symbol: w.symbol,
             position: w.position,
@@ -66,8 +80,10 @@ impl From<LedgerWire> for Ledger {
             notional_multiplier: w.notional_multiplier,
             trades: w.trades,
             cash_events: w.cash_events,
+            cash_residuals: w.cash_residuals,
             missing_fee_count,
             fee_residual_total,
+            cash_residual_total,
         }
     }
 }
@@ -80,8 +96,10 @@ impl Ledger {
             notional_multiplier: 1,
             trades: OrdMap::new(),
             cash_events: OrdMap::new(),
+            cash_residuals: OrdMap::new(),
             missing_fee_count: 0,
             fee_residual_total: 0,
+            cash_residual_total: 0,
         }
     }
     /// Construct an exact ledger whose cash and fees use the declared money scale.
@@ -180,12 +198,18 @@ impl Ledger {
         self.trades.insert(t.id, t);
         Ok(signed)
     }
-    pub fn cash_event(&mut self, id: String, delta: i128) -> Result<()> {
+    /// Books `delta` money atoms once per `id`. `residual` is the reported
+    /// amount minus `delta`, exactly, in `10^-18` money units (non-zero only
+    /// when the venue reports more decimals than the money unit); it is kept
+    /// so reconciliation compares the exact cash (`fee_residual`). The same
+    /// id with another delta or residual is a conflict.
+    pub fn cash_event(&mut self, id: String, delta: i128, residual: i128) -> Result<()> {
         if id.is_empty() {
             return Err("empty cash event ID".into());
         }
         if let Some(old) = self.cash_events.get(&id) {
-            return if *old == delta {
+            let old_residual = self.cash_residuals.get(&id).copied().unwrap_or(0);
+            return if *old == delta && old_residual == residual {
                 Ok(())
             } else {
                 Err("cash event ID conflict".into())
@@ -195,7 +219,15 @@ impl Ledger {
             .cash_product_atoms
             .checked_add(delta)
             .ok_or("cash overflow")?;
+        let total = self
+            .cash_residual_total
+            .checked_add(residual)
+            .ok_or("cash residual overflow")?;
         self.cash_product_atoms = cash;
+        self.cash_residual_total = total;
+        if residual != 0 {
+            self.cash_residuals.insert(id.clone(), residual);
+        }
         self.cash_events.insert(id, delta);
         Ok(())
     }
@@ -214,9 +246,45 @@ impl Ledger {
     pub fn missing_fees(&self) -> usize {
         self.missing_fee_count
     }
-    /// Accumulated `Trade::fee_residual`, in `10^-18` money units: the exact
-    /// cash is `cash_product_atoms` (in money atoms) minus this.
+    /// Accumulated rounding residual, in `10^-18` money units: the exact
+    /// cash is `cash_product_atoms` (in money atoms) minus this. It is the
+    /// sum of `Trade::fee_residual` (a fee is a cost) less the cash events'
+    /// residuals (a cash event is a credit). Saturates; a sum that large
+    /// cannot agree with any account.
     pub fn fee_residual(&self) -> i128 {
         self.fee_residual_total
+            .saturating_sub(self.cash_residual_total)
+    }
+}
+
+#[cfg(test)]
+mod cash_residual_tests {
+    use super::*;
+
+    #[test]
+    fn a_cash_event_finer_than_the_money_unit_keeps_its_exact_residual() {
+        let mut ledger = Ledger::new("BTCUSDC".into(), 1_000);
+        // 0.00012345 at 4 decimals: 1 atom booked, 0.2345 atom (in 1e-18
+        // units) kept; exact cash = booked + residual.
+        let residual = 2_345 * 10i128.pow(10);
+        ledger.cash_event("rebate".into(), 1, residual).unwrap();
+        assert_eq!(ledger.cash_product_atoms, 1_001);
+        assert_eq!(ledger.fee_residual(), -residual);
+        // Applied again: once. Another residual for the same id: conflict.
+        ledger.cash_event("rebate".into(), 1, residual).unwrap();
+        assert_eq!(ledger.cash_product_atoms, 1_001);
+        assert!(ledger.cash_event("rebate".into(), 1, 0).is_err());
+        // Survives a round trip (recounted on deserialization).
+        let back: Ledger = serde_json::from_str(&serde_json::to_string(&ledger).unwrap()).unwrap();
+        assert_eq!(back.fee_residual(), -residual);
+        assert_eq!(back, ledger);
+        // Without a residual nothing new is serialized.
+        let mut plain = Ledger::new("BTCUSDC".into(), 1_000);
+        plain.cash_event("funding".into(), -3, 0).unwrap();
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("cash_residuals")
+        );
     }
 }
