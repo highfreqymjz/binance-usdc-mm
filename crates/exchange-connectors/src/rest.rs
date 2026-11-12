@@ -366,6 +366,46 @@ impl Client {
             private,
         ))
     }
+    /// The exact query string a request sends and its authentication
+    /// headers. Every parameter travels in the URL query (the body is empty)
+    /// and the signature is computed over this same encoded string: Binance
+    /// appends `timestamp`, `recvWindow` and finally `signature`
+    /// (general-info, SIGNED endpoints); Kraken signs it as `postData` with
+    /// an empty nonce and the path without `/derivatives` (futures-rest
+    /// guide, Authentication).
+    pub(crate) fn signed_parts(
+        &self,
+        path: &str,
+        params: &BTreeMap<String, String>,
+        credentials: Option<&Credentials>,
+        timestamp_ms: u64,
+    ) -> Result<(String, Vec<(&'static str, String)>)> {
+        let mut headers = Vec::new();
+        let Some(c) = credentials else {
+            return Ok((form(params), headers));
+        };
+        let encoded = if self.venue == Venue::Binance {
+            let mut params = params.clone();
+            params.insert("timestamp".into(), timestamp_ms.to_string());
+            params.insert("recvWindow".into(), BINANCE_RECV_WINDOW_MS.to_string());
+            headers.push(("X-MBX-APIKEY", c.key.clone()));
+            binance_protocol::signed_query(&params, &c.secret)?
+        } else {
+            let encoded = form(params);
+            headers.push(("APIKey", c.key.clone()));
+            headers.push((
+                "Authent",
+                kraken_signature(
+                    &c.secret,
+                    &encoded,
+                    "",
+                    path.strip_prefix("/derivatives").unwrap_or(path),
+                )?,
+            ));
+            encoded
+        };
+        Ok((encoded, headers))
+    }
     pub(crate) fn request(
         &self,
         method: &str,
@@ -376,17 +416,7 @@ impl Client {
     ) -> Result<Response> {
         // After a compliance signal nothing leaves this process, cancels included.
         self.egress.check()?;
-        let mut params = params.clone();
-        let encoded = if credentials.is_some() && self.venue == Venue::Binance {
-            params.insert("timestamp".into(), timestamp_ms.to_string());
-            params.insert("recvWindow".into(), BINANCE_RECV_WINDOW_MS.to_string());
-            binance_protocol::signed_query(
-                &params,
-                &credentials.ok_or("missing credentials")?.secret,
-            )?
-        } else {
-            form(&params)
-        };
+        let (encoded, headers) = self.signed_parts(path, params, credentials, timestamp_ms)?;
         let host = self.venue.rest_host(self.environment);
         let url = format!(
             "https://{}{}{}{}",
@@ -395,23 +425,6 @@ impl Client {
             if encoded.is_empty() { "" } else { "?" },
             encoded
         );
-        let mut headers = Vec::new();
-        if let Some(c) = credentials {
-            if self.venue == Venue::Binance {
-                headers.push(("X-MBX-APIKEY", c.key.clone()));
-            } else {
-                headers.push(("APIKey", c.key.clone()));
-                headers.push((
-                    "Authent",
-                    kraken_signature(
-                        &c.secret,
-                        &encoded,
-                        "",
-                        path.strip_prefix("/derivatives").unwrap_or(path),
-                    )?,
-                ));
-            }
-        }
         // Do not propagate HTTP library errors: they may contain signed URLs.
         let response = match method {
             "GET" => {
@@ -843,3 +856,6 @@ mod egress_tests {
         assert!(!head.contains("signature") && !head.contains("X-MBX-APIKEY"));
     }
 }
+
+#[cfg(test)]
+mod wire_golden;
