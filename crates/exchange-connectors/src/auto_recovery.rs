@@ -207,7 +207,11 @@ impl Recovery {
                     self.plan = Some(plan);
                 }
                 let r = io.query(engine, binding, Query::Instruments, None)?;
-                crate::instrument::validate(binding, &r.body)?;
+                crate::instrument::validate_orders(
+                    binding,
+                    &r.body,
+                    engine.state().config.maximum_orders,
+                )?;
                 self.hashes.push(crate::hash(&r.body));
                 self.stage = if binding.venue == Venue::Binance {
                     Stage::AccountConfig

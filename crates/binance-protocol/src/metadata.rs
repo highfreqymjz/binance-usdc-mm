@@ -27,6 +27,10 @@ pub struct Instrument {
     /// multiplierDown`); `None` when the filter is absent.
     #[serde(default)]
     pub percent_price: Option<PriceBand>,
+    /// MAX_NUM_ORDERS `limit`: open orders an account may have on the
+    /// symbol, algo orders included; `None` when the filter is absent.
+    #[serde(default)]
+    pub max_num_orders: Option<u64>,
 }
 fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v.get(key)
@@ -142,6 +146,21 @@ pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
         1 => Some(percent_price(get("PERCENT_PRICE")?)?),
         _ => return Err("duplicate PERCENT_PRICE".into()),
     };
+    let max_num_orders = match filters
+        .iter()
+        .filter(|f| f.get("filterType").and_then(Value::as_str) == Some("MAX_NUM_ORDERS"))
+        .count()
+    {
+        0 => None,
+        1 => Some(
+            get("MAX_NUM_ORDERS")?
+                .get("limit")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+                .ok_or("invalid MAX_NUM_ORDERS limit")?,
+        ),
+        _ => return Err("duplicate MAX_NUM_ORDERS".into()),
+    };
     let additional_filters = filters
         .iter()
         .filter(|f| {
@@ -153,6 +172,7 @@ pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
                         | "MIN_NOTIONAL"
                         | "MARKET_LOT_SIZE"
                         | "PERCENT_PRICE"
+                        | "MAX_NUM_ORDERS"
                 )
             )
         })
@@ -192,6 +212,7 @@ pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
         },
         market_rules,
         percent_price,
+        max_num_orders,
     })
 }
 /// `multiplierUp` / `multiplierDown` as exact integers at

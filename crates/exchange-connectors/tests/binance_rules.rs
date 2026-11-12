@@ -83,6 +83,39 @@ fn documented_filters_compile_to_the_bound_grid() {
     check(&binding(caps(true, true, false), None), &exchange_info()).unwrap();
 }
 
+/// MAX_NUM_ORDERS (documentation example: limit 200) bounds the configured
+/// `maximum_orders`; without the filter nothing is compared.
+#[test]
+fn maximum_orders_may_not_exceed_the_documented_max_num_orders() {
+    let info = exchange_info();
+    let spec =
+        binance_protocol::metadata::compile(&serde_json::to_vec(&info).unwrap(), "BTCUSDC", 1)
+            .unwrap();
+    assert_eq!(spec.max_num_orders, Some(200));
+    assert!(
+        !spec
+            .additional_filters
+            .iter()
+            .any(|f| f["filterType"] == "MAX_NUM_ORDERS")
+    );
+    let b = binding(caps(true, true, false), None);
+    let raw = serde_json::to_vec(&info).unwrap();
+    instrument::validate_orders(&b, &raw, 200).unwrap();
+    let refused = instrument::validate_orders(&b, &raw, 201).unwrap_err();
+    assert!(refused.contains("MAX_NUM_ORDERS"), "{refused}");
+    let mut unlisted = info.clone();
+    unlisted["symbols"][0]["filters"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|f| f["filterType"] != "MAX_NUM_ORDERS");
+    instrument::validate_orders(&b, &serde_json::to_vec(&unlisted).unwrap(), 10_000).unwrap();
+    for bad in [json!(0), json!("200"), json!(-1), json!(1.5)] {
+        let mut v = info.clone();
+        v["symbols"][0]["filters"][3]["limit"] = bad;
+        assert!(check(&b, &v).is_err());
+    }
+}
+
 /// The bound price band must be the venue's PERCENT_PRICE exactly: another
 /// band, none, or one the venue does not list refuses to start.
 #[test]

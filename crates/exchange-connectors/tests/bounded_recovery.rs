@@ -154,6 +154,8 @@ struct Venue0 {
     wallet_atoms: i128,
     income: Vec<Value>,
     log: Vec<Logged>,
+    /// MAX_NUM_ORDERS `limit` listed in exchangeInfo, if any.
+    max_num_orders: Option<u64>,
 }
 
 fn ok(body: Value) -> Response {
@@ -184,7 +186,8 @@ impl Io for Venue0 {
             parameters: BTreeMap::new(),
         });
         Ok(ok(match query {
-            Query::Instruments => json!({"symbols": [{
+            Query::Instruments => {
+                let mut info = json!({"symbols": [{
                 "symbol": "BTCUSDC", "contractType": "PERPETUAL", "status": "TRADING",
                 "baseAsset": "BTC", "quoteAsset": "USDC", "marginAsset": "USDC",
                 "underlyingType": "COIN", "timeInForce": ["GTC", "IOC", "FOK", "GTX"],
@@ -194,7 +197,15 @@ impl Io for Venue0 {
                     {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "100"},
                     {"filterType": "MIN_NOTIONAL", "notional": "0"}
                 ]
-            }]}),
+                }]});
+                if let Some(limit) = self.max_num_orders {
+                    info["symbols"][0]["filters"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"filterType": "MAX_NUM_ORDERS", "limit": limit}));
+                }
+                info
+            }
             // Shapes of Account-Config, Symbol-Config, Account-Information-V3
             // and Position-Information-V3 (fields this test needs).
             Query::AccountConfig => json!({
@@ -255,6 +266,7 @@ fn venue() -> Venue0 {
         wallet_atoms: 10000000,
         income: vec![],
         log: vec![],
+        max_num_orders: None,
     }
 }
 
@@ -422,4 +434,18 @@ fn retention_gap_is_reported_not_retried() {
         history(&io.log).is_empty(),
         "no history request after the gap is known"
     );
+}
+
+/// Recovery refuses a configured `maximum_orders` (100) above the venue's
+/// MAX_NUM_ORDERS: the kernel would allow more open orders than the venue.
+#[test]
+fn recovery_refuses_more_orders_than_max_num_orders_allows() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    io.max_num_orders = Some(99);
+    let refused = round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap_err();
+    assert!(refused.contains("MAX_NUM_ORDERS"), "{refused}");
+    io.max_num_orders = Some(100);
+    round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
 }

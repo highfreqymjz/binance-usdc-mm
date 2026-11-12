@@ -2,6 +2,28 @@
 //! are deliberately not inferred from public instrument metadata.
 use crate::{Result, Venue, decimal, execution::Binding};
 use serde_json::Value;
+/// `validate`, and the kernel's `maximum_orders` (concurrent nonterminal
+/// orders) within the venue's per-symbol open-order limit (Binance
+/// MAX_NUM_ORDERS; Kraken lists none). Recovery runs this at every start.
+pub fn validate_orders(binding: &Binding, raw: &[u8], maximum_orders: usize) -> Result<()> {
+    validate(binding, raw)?;
+    if binding.venue == Venue::Binance {
+        let c = &binding.contract;
+        let spec = binance_protocol::metadata::compile(
+            raw,
+            &c.identity.instrument,
+            c.identity.rules_version,
+        )?;
+        if let Some(limit) = spec.max_num_orders
+            && u64::try_from(maximum_orders).map_or(true, |n| n > limit)
+        {
+            return Err(format!(
+                "maximum_orders {maximum_orders} exceeds Binance MAX_NUM_ORDERS {limit}"
+            ));
+        }
+    }
+    Ok(())
+}
 pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
     binding.validate()?;
     let c = &binding.contract;

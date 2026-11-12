@@ -50,7 +50,7 @@
 | `MARKET_LOT_SIZE` | 记录实际值；`stepSize` 应等于 `LOT_SIZE.stepSize` | 配了 `market_limits` 时必须相同 |
 | `MIN_NOTIONAL.notional` | 记录实际值（文档示例是 `"5.0"`） | 与 `min_notional_product_atoms` 不同就拒绝启动 |
 | `PERCENT_PRICE.multiplierUp/Down/multiplierDecimal` | 记录实际值 | 与绑定的 `price_band` 不同（或一边没有）就拒绝启动；内核按官方标记价在发送前扣住越界报价，安全余量 `core.price_band_gate.safety_margin_bp`（默认 10 bp） |
-| `MAX_NUM_ORDERS.limit` | 记录实际值 | 应 ≥ 配置的 `maximum_orders`，这一项要人工核对 |
+| `MAX_NUM_ORDERS.limit` | 记录实际值（文档示例是 200） | 配置的 `core.maximum_orders` 超过它就拒绝启动（对账恢复时检查）。它按账户和合约计数，含条件单；同一账户上别的程序挂的单也占用这个额度，这一点程序查不到，要人工确认 |
 
 - 注意：`examples/binance-service.json` 里的网格（价格 1 位小数、tick 5、数量 3 位小数）是**合成值**。必须按上表的实际值重写 `binding.contract.limits`（`binding` 和 `core` 两处）。
 - 顶层 `rateLimits`：记录每一条的 `rateLimitType / interval / intervalNum / limit`。文档示例只有 `REQUEST_WEIGHT 1 MINUTE 2400` 和 `ORDERS 1 MINUTE 1200`。看实网有没有 `ORDERS 10 SECOND`（常见为 300），按实际值配置预算维度 `x-mbx-used-weight-1m`（60000 ms）、`x-mbx-order-count-10s`（10000 ms）、`x-mbx-order-count-1m`（60000 ms）。
