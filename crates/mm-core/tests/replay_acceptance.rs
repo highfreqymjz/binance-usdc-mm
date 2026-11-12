@@ -502,7 +502,7 @@ fn engine_next_work_is_deterministic_on_replay() {
             (Work::DecideContinuous { at_ns: x }, Work::DecideContinuous { at_ns: y }) => x == y,
             (Work::Submit { command_id: x }, Work::Submit { command_id: y }) => x == y,
             (Work::WaitUntil { at_ns: x }, Work::WaitUntil { at_ns: y }) => x == y,
-            (Work::Emergency { plan: px }, Work::Emergency { plan: py }) => {
+            (Work::Emergency { plan: px, exit: _ }, Work::Emergency { plan: py, exit: _ }) => {
                 px.commands.len() == py.commands.len()
                     && px.commands.iter().zip(py.commands.iter()).all(|(cx, cy)| {
                         cx.id == cy.id
