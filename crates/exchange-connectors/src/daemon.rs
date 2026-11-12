@@ -2836,6 +2836,33 @@ mod execution_timing_tests {
         }
     }
 
+    /// Found by the loopback end-to-end runs: an execution run's stream
+    /// workers have the broker admit every connect, message, Binance listen
+    /// key and depth snapshot through the request budget
+    /// (`mm_core::service::Kind`). A cost missing from `command_costs` made
+    /// every connection fail ("missing service request costs") while the
+    /// configuration passed validation. Loopback evidence only.
+    #[test]
+    fn every_stream_request_kind_of_the_venue_needs_a_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (demo_execution(), vec!["ws_connect", "ws_message"]),
+            (
+                crate::driver_e2e_tests::config(dir.path()),
+                vec!["ws_connect", "ws_message", "public_read", "listen_key"],
+            ),
+        ];
+        for (config, kinds) in cases {
+            config.validate().unwrap();
+            for kind in kinds {
+                let mut missing: super::ConfigFile =
+                    serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+                missing.core.requests.command_costs.remove(kind);
+                refused(&missing, &[&format!("missing {kind} request costs")]);
+            }
+        }
+    }
+
     #[test]
     fn the_demo_execution_example_passes_every_check() {
         let config = demo_execution();
