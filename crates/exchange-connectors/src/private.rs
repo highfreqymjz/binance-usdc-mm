@@ -67,10 +67,11 @@ pub(crate) fn fee(v: &Value, scale: u8) -> Result<(Option<i128>, i128)> {
 /// (ACCOUNT_UPDATE: account refresh; MARGIN_CALL: a margin-call halt;
 /// ACCOUNT_CONFIG_UPDATE: the account modes are no longer proven;
 /// listenKeyExpired: the private connection is lost). The algo, strategy and
-/// grid events concern order kinds this system never places; any execution
-/// they lead to arrives as ORDER_TRADE_UPDATE / ACCOUNT_UPDATE and is handled
-/// there, so they latch nothing. An event not listed here, or not documented,
-/// is still invalid evidence.
+/// grid events and the conditional trigger reject concern order kinds this
+/// system never places, held outside the open-order reads: they latch
+/// `session::EXTERNAL_ALGO_HALT`, which only an operator clears; any
+/// execution they lead to also arrives as ORDER_TRADE_UPDATE. An event not
+/// listed here, or not documented, is still invalid evidence.
 /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams>
 pub const BINANCE_RECORDED_EVENTS: &[&str] = &[
     "ACCOUNT_UPDATE",

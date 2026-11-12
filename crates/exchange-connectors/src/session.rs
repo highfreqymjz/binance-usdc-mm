@@ -54,6 +54,10 @@ pub struct Session {
 pub const MARGIN_CALL_HALT: &str = "margin_call";
 /// Halt of a Binance ACCOUNT_CONFIG_UPDATE: account modes unproven.
 pub const ACCOUNT_MODE_HALT: &str = "account_mode_unproven";
+/// Halt of a Binance ALGO_UPDATE, STRATEGY_UPDATE, GRID_UPDATE or
+/// CONDITIONAL_ORDER_TRIGGER_REJECT: orders this system never places, which
+/// the open-order reads cannot see. Not cleared by reconciliation.
+pub const EXTERNAL_ALGO_HALT: &str = "external_algo_order";
 /// Private source of Binance ACCOUNT_CONFIG_UPDATE frames.
 pub const ACCOUNT_CONFIG_SOURCE: &str = "private/ACCOUNT_CONFIG_UPDATE";
 fn enabled() -> bool {
@@ -635,6 +639,18 @@ impl Session {
                 Some("ACCOUNT_CONFIG_UPDATE") => Some(ACCOUNT_MODE_HALT),
                 // Normally ends the connection before it reaches here.
                 Some("listenKeyExpired") => Some("private_connection_lost"),
+                // Algo (conditional), strategy and grid orders: this system
+                // places none. A NEW algo order waits in the Algo Service,
+                // outside the open-order reads recovery compares, so a
+                // reconciliation cannot prove it gone: no new risk until an
+                // operator clears this after checking the account. Its
+                // executions, if any, also arrive as ORDER_TRADE_UPDATE.
+                Some(
+                    "ALGO_UPDATE"
+                    | "STRATEGY_UPDATE"
+                    | "GRID_UPDATE"
+                    | "CONDITIONAL_ORDER_TRIGGER_REJECT",
+                ) => Some(EXTERNAL_ALGO_HALT),
                 _ => None,
             };
             if let Some(reason) = halt {
@@ -1190,8 +1206,16 @@ mod binance_private_event_tests {
             .collect())
     }
 
+    /// ALGO_UPDATE is pushed "When new algo order created, order status
+    /// changed"; a NEW algo order is held by the Algo Service until it
+    /// triggers, so the open-order reads recovery compares never list it.
+    /// This system places no algo, strategy or grid order, so any of these
+    /// events (or a conditional trigger reject) means orders it does not
+    /// control in its dedicated account, which reconciliation cannot see:
+    /// no new risk until an operator clears the halt. Before the review fix
+    /// they were recorded and latched nothing.
     #[test]
-    fn documented_events_without_accounting_effect_are_recorded_not_tripped() {
+    fn algo_strategy_and_grid_events_halt_until_an_operator_clears_them() {
         for raw in [
             fixture!("CONDITIONAL_ORDER_TRIGGER_REJECT"),
             fixture!("STRATEGY_UPDATE"),
@@ -1201,13 +1225,13 @@ mod binance_private_event_tests {
             let (_dir, mut engine, mut session) = session();
             let v: Value = serde_json::from_str(raw).unwrap();
             let source = format!("private/{}", v["e"].as_str().unwrap());
-            assert_eq!(
-                apply(&mut engine, &mut session, &v).unwrap(),
-                Vec::<String>::new(),
-                "{raw}"
-            );
+            let added = apply(&mut engine, &mut session, &v).unwrap();
+            assert_eq!(added, vec![EXTERNAL_ALGO_HALT.to_string()], "{raw}");
             // Recorded: the kernel holds the frame's source sequence.
             assert_eq!(engine.state().source_sequences[&source].0, 1);
+            // Not evidence trouble, and not cleared by a reconciliation.
+            assert!(!engine.state().halted.contains("private_evidence_invalid"));
+            assert!(!session.reconcile_clears().contains(&EXTERNAL_ALGO_HALT));
         }
     }
 
