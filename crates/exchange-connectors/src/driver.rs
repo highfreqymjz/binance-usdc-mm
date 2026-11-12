@@ -86,6 +86,9 @@ pub struct Driver {
     /// The health observation (`observed_ns`) for which a skipped deadman
     /// renewal last forced a recovery cycle (`renewal_fits_health`).
     refresh_forced_for: Option<Option<u64>>,
+    /// No renewal is attempted before this (a renewal the request budget
+    /// refused).
+    renewal_deferred_until_ns: u64,
     /// Spacing of recovery cycles that keep ending in `AccountChanged`.
     backoff: RecoveryBackoff,
     reads: crate::service::AsyncReads,
@@ -237,6 +240,7 @@ impl Driver {
             recovery: None,
             last_recovery_ns: 0,
             refresh_forced_for: None,
+            renewal_deferred_until_ns: 0,
             backoff: RecoveryBackoff::default(),
             reads: crate::service::AsyncReads::default(),
             protection: crate::service::AsyncReads::default(),
@@ -805,10 +809,12 @@ impl Driver {
             session.refresh_health(engine, now)?;
         }
         let renew = self.protection.write_pending()
-            || (matches!(
-                engine.next_work(now, next_id)?,
-                mm_core::engine::Work::RenewDeadman
-            ) && self.renewal_fits_health(engine, now)?);
+            || (now >= self.renewal_deferred_until_ns
+                && matches!(
+                    engine.next_work(now, next_id)?,
+                    mm_core::engine::Work::RenewDeadman
+                )
+                && self.renewal_fits_health(engine, now)?);
         if renew {
             let countdown = engine.state().config.safety_policy.countdown_ms;
             let wire = crate::service::deadman_request(&session.binding, countdown)?;
@@ -876,6 +882,15 @@ impl Driver {
                     }
                 }
                 Err(reason) if reason == crate::service::READ_PENDING => {}
+                Err(reason) if budget_refused(&reason) => {
+                    // The request budget had no room: nothing was recorded or
+                    // sent (`Engine::apply` is atomic). A skipped renewal, the
+                    // safe direction, retried after a short pause.
+                    self.renewal_deferred_until_ns = now
+                        .checked_add(RENEWAL_RETRY_NS)
+                        .ok_or("renewal retry overflow")?;
+                    self.note_renewal_lost(engine, &reason);
+                }
                 Err(reason) => {
                     if !renewal_lost(engine, before, self.protection.completed_id()) {
                         return Err(reason);
@@ -951,14 +966,7 @@ impl Driver {
                 let progress = match recovery.step(engine, session, &mut io, strategy) {
                     Ok(progress) => progress,
                     Err(reason)
-                        if matches!(
-                            reason.as_str(),
-                            crate::service::READ_PENDING
-                                | "shared venue request capacity exceeded"
-                                | "shared venue token capacity exceeded"
-                                | "venue throttle/ban cooldown active"
-                                | "updated counter exceeds remaining capacity"
-                        ) =>
+                        if reason == crate::service::READ_PENDING || budget_refused(&reason) =>
                     {
                         self.recovery = Some(recovery);
                         return Ok(crate::session::Step::NeedsEvidence(
@@ -1106,6 +1114,21 @@ impl Driver {
             other => Ok(crate::session::Step::NeedsEvidence(other)),
         }
     }
+}
+
+/// Pause before a renewal the request budget refused is tried again.
+const RENEWAL_RETRY_NS: u64 = 100_000_000;
+/// The request budget refused a request before anything was recorded:
+/// shared capacity or tokens exhausted, a throttle cooldown, a counter
+/// update past the capacity.
+pub(crate) fn budget_refused(reason: &str) -> bool {
+    matches!(
+        reason,
+        "shared venue request capacity exceeded"
+            | "shared venue token capacity exceeded"
+            | "venue throttle/ban cooldown active"
+            | "updated counter exceeds remaining capacity"
+    )
 }
 
 /// Whether a recovery step failed on its transport or its time bound, not
