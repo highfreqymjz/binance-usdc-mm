@@ -104,28 +104,43 @@ pub struct Driver {
     recovery_round: Option<(Instant, u64)>,
     /// Periodic venue clock check (Binance only).
     clock_check: Option<crate::clock_check::ClockCheck>,
+    /// Times the periodic clock measurements.
+    probe: ClockProbe,
+}
+/// Local wall clock (UTC ms) that times the venue clock measurements: the
+/// send and receive times around each Binance `GET /fapi/v1/time`. Outside
+/// tests `ClockProbe::system` is the only constructor.
+#[derive(Clone)]
+pub(crate) struct ClockProbe {
+    wall_ms: std::sync::Arc<dyn Fn() -> Result<u64> + Send + Sync>,
+}
+impl ClockProbe {
+    pub(crate) fn system() -> Self {
+        Self {
+            wall_ms: std::sync::Arc::new(crate::rest::system_wall_ms),
+        }
+    }
+    /// A scripted wall clock (test builds only).
+    #[cfg(test)]
+    pub(crate) fn scripted(wall_ms: impl Fn() -> Result<u64> + Send + Sync + 'static) -> Self {
+        Self {
+            wall_ms: std::sync::Arc::new(wall_ms),
+        }
+    }
+    pub(crate) fn wall_ms(&self) -> Result<u64> {
+        (self.wall_ms)()
+    }
+}
+/// What the driver reaches the venue with, built by its caller: the REST
+/// client (also used for the startup clock query), the account
+/// credentials, and the wall clock that times clock measurements. The
+/// driver itself reads no environment variable and opens no client.
+pub(crate) struct Link {
+    pub client: Client,
+    pub credentials: Credentials,
+    pub probe: ClockProbe,
 }
 impl Driver {
-    pub fn new(
-        config: Config,
-        binding: &Binding,
-        origin: Instant,
-        base_ns: u64,
-        timeout_ms: u64,
-        maximum_bytes: usize,
-        delivery_budget_ms: u64,
-    ) -> Result<Self> {
-        Self::with_claim(
-            config,
-            binding,
-            origin,
-            base_ns,
-            timeout_ms,
-            maximum_bytes,
-            delivery_budget_ms,
-            None,
-        )
-    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_claim(
         config: Config,
@@ -136,6 +151,7 @@ impl Driver {
         maximum_bytes: usize,
         delivery_budget_ms: u64,
         claimed: Option<u64>,
+        link: Link,
     ) -> Result<Self> {
         if config.owner.is_empty()
             || config.clock_epoch.is_empty()
@@ -148,19 +164,24 @@ impl Driver {
         {
             return Err("invalid driver lease/write bounds".into());
         }
-        let credentials = Credentials::from_env(binding.venue)?;
-        let client = Client::new(
-            binding.venue,
-            binding.environment,
-            std::time::Duration::from_millis(timeout_ms),
-            maximum_bytes,
-        )?;
+        let Link {
+            client,
+            credentials,
+            probe,
+        } = link;
+        // The lease and admission bounds above assume this client's timeout.
+        if client.venue != binding.venue
+            || client.environment != binding.environment
+            || client.timeout() != std::time::Duration::from_millis(timeout_ms)
+        {
+            return Err("driver client does not match the binding and timeout".into());
+        }
         // Every request's accounting interval assumes the local clock is
         // within server_uncertainty_ms of the venue's. Measure it once before
         // any signed request, and refuse to start when it is not, or when
         // signed requests would fall outside recvWindow.
         let clock_check = if binding.venue == crate::Venue::Binance {
-            let offset = client.binance_clock_offset()?;
+            let offset = client.binance_clock_offset_with(&|| probe.wall_ms())?;
             crate::rest::check_binance_clock(offset, config.server_uncertainty_ms)?;
             // upper - lower = received - sent: the measured round trip.
             let round_trip = u64::try_from(offset.1 - offset.0).map_err(|_| "round trip sign")?;
@@ -231,6 +252,7 @@ impl Driver {
             runlog: crate::runlog::RunLog::disabled(),
             recovery_round: None,
             clock_check,
+            probe,
         })
     }
     pub fn set_runlog(&mut self, runlog: crate::runlog::RunLog) {
@@ -405,6 +427,7 @@ impl Driver {
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
+        now: Instant,
         wall_ms: u64,
     ) -> Result<()> {
         use crate::clock_check::Outcome;
@@ -413,6 +436,7 @@ impl Driver {
             return Ok(());
         };
         let client = self.client.clone();
+        let probe = self.probe.clone();
         let mut finish = |engine: &mut Engine, id, evidence, status, retry| {
             self.finish_stream(engine, id, evidence, status, retry)
         };
@@ -420,22 +444,20 @@ impl Driver {
             Some(outcome) => Ok(Some(outcome)),
             None => check.start(
                 engine,
-                Instant::now(),
+                now,
                 wall_ms,
                 |engine| {
                     self.admit_stream(engine, mm_core::service::Kind::PublicRead)
                         .map(|ticket| ticket.id)
                 },
                 move || {
-                    client
-                        .binance_server_time()
-                        .map(
-                            |(response, sent_ms, received_ms)| crate::clock_check::Measured {
-                                response,
-                                sent_ms,
-                                received_ms,
-                            },
-                        )
+                    client.binance_server_time_with(&|| probe.wall_ms()).map(
+                        |(response, sent_ms, received_ms)| crate::clock_check::Measured {
+                            response,
+                            sent_ms,
+                            received_ms,
+                        },
+                    )
                 },
             ),
         });
@@ -720,7 +742,7 @@ impl Driver {
                 },
             ));
         }
-        self.check_clock(engine, session, timestamp)?;
+        self.check_clock(engine, session, Instant::now(), timestamp)?;
         let mut next_budget = engine.state().requests.budget.clone();
         next_budget.retire_completed(time)?;
         next_budget.retire_service_windows(time)?;
@@ -1372,3 +1394,5 @@ mod backoff_tests {
         assert!(backoff.ready(now + 400 * MS));
     }
 }
+#[cfg(test)]
+mod link_tests;

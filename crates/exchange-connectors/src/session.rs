@@ -828,6 +828,10 @@ impl Session {
     pub fn set_clear_clock_halt_on_reconcile(&mut self, clear: bool) {
         self.clear_clock_halt_on_reconcile = clear;
     }
+    #[cfg(test)]
+    pub(crate) fn clears_clock_halt_on_reconcile(&self) -> bool {
+        self.clear_clock_halt_on_reconcile
+    }
     /// Halts a complete reconciliation clears.
     pub(crate) fn reconcile_clears(&self) -> Vec<&'static str> {
         let mut halts = vec![

@@ -1385,6 +1385,16 @@ pub(crate) fn run_stoppable(
         .execution
         .clone()
         .map(|c| {
+            let link = crate::driver::Link {
+                client: crate::rest::Client::new(
+                    config.binding.venue,
+                    config.binding.environment,
+                    Duration::from_millis(config.timeout_ms),
+                    config.maximum_record_bytes,
+                )?,
+                credentials: crate::auth::Credentials::from_env(config.binding.venue)?,
+                probe: crate::driver::ClockProbe::system(),
+            };
             crate::driver::Driver::with_claim(
                 c,
                 &config.binding,
@@ -1394,6 +1404,7 @@ pub(crate) fn run_stoppable(
                 config.maximum_record_bytes,
                 config.core.safety_policy.delivery_budget_ms,
                 claimed,
+                link,
             )
         })
         .transpose()?;

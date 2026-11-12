@@ -65,6 +65,16 @@ impl Response {
 pub const BINANCE_RECV_WINDOW_MS: u64 = 5000;
 /// How far ahead of the server a Binance timestamp may be.
 pub const BINANCE_AHEAD_MS: i64 = 1000;
+/// The local wall clock, UTC ms.
+pub(crate) fn system_wall_ms() -> Result<u64> {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "invalid UTC clock")?
+            .as_millis(),
+    )
+    .map_err(|_| "UTC clock overflow".into())
+}
 /// Bounds on `server - local` clock offset, in ms, from one `GET /fapi/v1/time`
 /// whose local send and receive times were `sent_ms` and `received_ms`: the
 /// server stamped its time somewhere between the two.
@@ -296,7 +306,14 @@ impl Client {
     /// One public `GET /fapi/v1/time`, timed with the local wall clock.
     /// Returns the bounds on `server - local` offset (`binance_clock_offset`).
     pub fn binance_clock_offset(&self) -> Result<(i64, i64)> {
-        let (response, sent, received) = self.binance_server_time()?;
+        self.binance_clock_offset_with(&system_wall_ms)
+    }
+    /// `binance_clock_offset`, timed with `wall` (UTC ms).
+    pub(crate) fn binance_clock_offset_with(
+        &self,
+        wall: &dyn Fn() -> Result<u64>,
+    ) -> Result<(i64, i64)> {
+        let (response, sent, received) = self.binance_server_time_with(wall)?;
         if response.status != 200 || !response.complete {
             return Err(format!("server time HTTP {}", response.status));
         }
@@ -305,18 +322,16 @@ impl Client {
     /// One public `GET /fapi/v1/time` and the local wall times (ms) at which
     /// it was sent and its response received.
     pub fn binance_server_time(&self) -> Result<(Response, u64, u64)> {
+        self.binance_server_time_with(&system_wall_ms)
+    }
+    /// `binance_server_time`, timed with `wall` (UTC ms).
+    pub(crate) fn binance_server_time_with(
+        &self,
+        wall: &dyn Fn() -> Result<u64>,
+    ) -> Result<(Response, u64, u64)> {
         if self.venue != Venue::Binance {
             return Err("server time query is Binance only".into());
         }
-        let wall = || -> Result<u64> {
-            u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| "invalid UTC clock")?
-                    .as_millis(),
-            )
-            .map_err(|_| "UTC clock overflow".into())
-        };
         let (wire, _) = self.query_wire(Query::ServerTime, "BTCUSDC", None)?;
         let sent = wall()?;
         let response = self.request(&wire.method, &wire.path, &wire.parameters, None, sent)?;
