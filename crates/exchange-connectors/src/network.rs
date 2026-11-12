@@ -496,6 +496,31 @@ pub fn arm(state_dir: &Path) -> Result<()> {
 pub fn halt_notice() -> Option<String> {
     PROCESS_EGRESS.halt_notice().map(str::to_owned)
 }
+/// Exit status of a process whose stream worker stopped on a venue throttle
+/// it does not wait out in-process (HTTP 418, or a 429 whose `Retry-After`
+/// is past the in-process ceiling): EX_TEMPFAIL. The systemd units list it in
+/// `RestartPreventExitStatus`, because an automatic restart would connect
+/// again before the venue's limit has lifted.
+pub const THROTTLE_STOP_EXIT: i32 = 75;
+static THROTTLE_STOP: OnceLock<String> = OnceLock::new();
+/// Records, process-wide and sticky (first notice wins), that a stream worker
+/// stopped on a venue throttle (`THROTTLE_STOP_EXIT`).
+pub fn note_throttle_stop(reason: &str) {
+    let _ = THROTTLE_STOP.set(reason.to_owned());
+}
+/// The first throttle stop of this process, if any.
+pub fn throttle_stop() -> Option<String> {
+    THROTTLE_STOP.get().cloned()
+}
+/// Exit status of a failed process: `THROTTLE_STOP_EXIT` after a throttle
+/// stop, 1 otherwise.
+pub fn exit_code() -> i32 {
+    if THROTTLE_STOP.get().is_some() {
+        THROTTLE_STOP_EXIT
+    } else {
+        1
+    }
+}
 
 /// Queries can carry signatures and the Binance private path is the listen key.
 fn redact_path(path: &str) -> String {

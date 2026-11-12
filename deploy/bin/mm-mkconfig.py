@@ -13,6 +13,9 @@ exactly from the venue's rules, the same way the service checks them
 (crates/exchange-connectors/src/instrument.rs, crates/binance-protocol/src/metadata.rs):
   Kraken   tickSize -> price grid; contractValueTradePrecision -> quantity
            decimals (lot 1); maxPositionSize -> max_quantity; contractSize -> multiplier.
+  Both     money_decimals is raised to price + quantity decimals when the example's
+           is smaller (the service refuses a scale that cannot represent price x
+           quantity exactly); initial_cash is rescaled to the same amount.
   Binance  PRICE_FILTER / LOT_SIZE / MIN_NOTIONAL (MARKET_LOT_SIZE stepSize must
            equal LOT_SIZE's); PERCENT_PRICE -> price_band (removed when the symbol
            lists none; Kraken contracts never carry one); rateLimits -> capacities
@@ -116,6 +119,10 @@ def one(items, symbol, key):
 
 def kraken(body, symbol):
     i = one(body.get("instruments") or [], symbol, "symbol")
+    # Mirror of execution::Binding::validate: only PF_ perpetuals (dated FF_
+    # futures are listed as flexible_futures too).
+    if not symbol.startswith("PF_") or i.get("lastTradingTime") is not None:
+        raise Refused("%s is not a Kraken PF_ linear perpetual" % symbol)
     if (i.get("tradeable") is not True or i.get("type") != "flexible_futures"
             or i.get("isExpired") is True or i.get("suspended") is True):
         raise Refused("%s is not trading as a Kraken linear perpetual (tradeable=%s type=%s suspended=%s isExpired=%s)"
@@ -265,11 +272,24 @@ def main(argv=None):
             raise Refused("%s exists; pass --replace to overwrite it (the WALs beside it are bound to the old config)" % target)
         c = example
         digest = hashlib.sha256(raw).hexdigest()
+        # The service needs money_decimals >= price + quantity decimals, or it
+        # cannot represent price x quantity exactly and refuses the contract.
+        # Raise the example's scale to fit; initial_cash is in money atoms, so
+        # it is rescaled to the same amount.
+        product = rules["units"]["price_decimals"] + rules["units"]["quantity_decimals"]
+        base = c["core"]["contract"]["money_decimals"]
+        if c["binding"]["contract"]["money_decimals"] != base:
+            raise Refused("the example's binding and core money_decimals differ")
+        money = max(base, product)
+        if money > 18:
+            raise Refused("price and quantity decimals together (%d) exceed the 18 money decimals the service supports" % product)
+        c["core"]["initial_cash"] = c["core"]["initial_cash"] * 10 ** (money - base)
         for contract in (c["binding"]["contract"], c["core"]["contract"]):
             contract["identity"]["instrument"] = a.symbol
             version = contract["limits"].get("version", contract["identity"].get("rules_version", 1))
             contract["limits"] = dict(rules, version=version)
             contract["multiplier_numerator"], contract["multiplier_denominator"] = num, den
+            contract["money_decimals"] = money
             if band is None:
                 contract.pop("price_band", None)
             else:

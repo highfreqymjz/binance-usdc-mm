@@ -776,6 +776,11 @@ pub fn run_with_clock(
                 }
                 // 418 stops the worker and 429 waits out the venue's cool-down.
                 let Some(delay) = network::reconnect_delay(failure.as_ref(), unstable) else {
+                    // A throttle not waited out here must not be cut short
+                    // by an automatic restart of the process either.
+                    if failure.as_ref().is_some_and(|f| f.throttle().is_some()) {
+                        network::note_throttle_stop(&reason);
+                    }
                     return Err(reason);
                 };
                 let until = time.now() + delay;

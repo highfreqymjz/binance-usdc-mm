@@ -4,11 +4,11 @@
 //! matching engine. Generates latent discrete events per the DES contract.
 
 use crate::{
-    Budget, Event, EventKind, SimTime,
+    SimTime,
     matching::{ConsumeOutcome, Fill, MatchingEngine, Order, Owner, Side},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use trading_types::Result;
 
 /// Simulated market state visible to the public feed (aggregated L2).
@@ -73,10 +73,24 @@ impl World {
         for i in 0..10i64 {
             let bid_price = best_bid - i * 2;
             let ask_price = best_ask + i * 2;
-            let bid_order =
-                Order::new((1000 + i) as u64, 0, Side::Bid, bid_price, 100, Owner::External, time)?;
-            let ask_order =
-                Order::new((1010 + i) as u64, 0, Side::Ask, ask_price, 100, Owner::External, time)?;
+            let bid_order = Order::new(
+                (1000 + i) as u64,
+                0,
+                Side::Bid,
+                bid_price,
+                100,
+                Owner::External,
+                time,
+            )?;
+            let ask_order = Order::new(
+                (1010 + i) as u64,
+                0,
+                Side::Ask,
+                ask_price,
+                100,
+                Owner::External,
+                time,
+            )?;
             engine.seed_order(bid_order)?;
             engine.seed_order(ask_order)?;
             bids.insert(bid_price, 100);
@@ -181,16 +195,16 @@ impl World {
             t.active = false;
         }
         // Remove cancelled quantity from public depth if it was external.
-        if let Some(t) = self.tracked.get(&(id, generation)) {
-            if t.owner == Owner::External {
-                let level = self.view.level_mut(t.side)?;
-                let q = level.get(&t.price).copied().unwrap_or(0);
-                let new_q = q.saturating_sub(remaining);
-                if new_q == 0 {
-                    level.remove(&t.price);
-                } else {
-                    level.insert(t.price, new_q);
-                }
+        if let Some(t) = self.tracked.get(&(id, generation))
+            && t.owner == Owner::External
+        {
+            let level = self.view.level_mut(t.side)?;
+            let q = level.get(&t.price).copied().unwrap_or(0);
+            let new_q = q.saturating_sub(remaining);
+            if new_q == 0 {
+                level.remove(&t.price);
+            } else {
+                level.insert(t.price, new_q);
             }
         }
         self.time = self.engine.time();
@@ -223,12 +237,12 @@ impl World {
                 *self.external_volume.entry((f.price, f.side)).or_default() += f.quantity;
             }
             // Update tracked own order remaining.
-            if f.owner == Owner::Own {
-                if let Some(t) = self.tracked.get_mut(&(f.order_id, 0)) {
-                    t.remaining = t.remaining.saturating_sub(f.quantity);
-                    if t.remaining == 0 {
-                        t.active = false;
-                    }
+            if f.owner == Owner::Own
+                && let Some(t) = self.tracked.get_mut(&(f.order_id, 0))
+            {
+                t.remaining = t.remaining.saturating_sub(f.quantity);
+                if t.remaining == 0 {
+                    t.active = false;
                 }
             }
             self.view.last_trade_price = Some(f.price);

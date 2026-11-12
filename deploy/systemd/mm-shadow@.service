@@ -36,8 +36,10 @@ Restart=on-failure
 RestartSec=30
 RestartSteps=5
 RestartMaxDelaySec=600
-# 3: the venue refused service (compliance_halt.json). 78: config refused.
-RestartPreventExitStatus=3 78
+# 3: the venue refused service (compliance_halt.json). 75: a stream stopped
+# on a venue throttle it does not wait out (HTTP 418, or Retry-After past one
+# hour); a restart would connect again before the limit lifts. 78: config refused.
+RestartPreventExitStatus=3 75 78
 LimitNOFILE=65536
 UMask=0027
 

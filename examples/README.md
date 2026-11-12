@@ -102,6 +102,7 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 | `binding.contract.fee_schedule`（`binance-service.json`） | maker 0 / taker 4000 millibp | 只是示例：USDC 永续当前促销费率（maker 0、taker 4 bp），交易所随时可改；做市返佣档是负的 maker 费（−0.1 到 −0.5 bp，即 −100 到 −500 millibp）。实盘必须换成该账户 `GET /fapi/v1/commissionRate` 的实际费率：恢复时若配置的 maker 或 taker 低于账户实际值就拒绝；启动时费率表不在有效期内也拒绝。运行中服务每轮按墙钟检查一次：过了 `expires_ms`（或墙钟回退到 `effective_ms` 之前）时，新报价被扣住（走模型不可用的路径：未发送的报价和改价作废），已挂的报价经撤单通道撤掉（只撤单，不减仓，不锁存 halt），runlog 记 `fee_schedule_expired`，告警 `fee_schedule_expired`。本次运行内不再恢复，模型输入恢复也不重新预热；换上有效的费率表重启后才恢复。`binding` 与 `core` 两处必须一致。 |
 | `core.requests.budget.limits` 中以 `x-mbx-` 开头的维度 | 示例未配置 | Binance 响应头 `X-MBX-USED-WEIGHT-1M`、`X-MBX-ORDER-COUNT-10S`、`X-MBX-ORDER-COUNT-1M` 按同名（小写）维度计入预算，只会抬高已用量。维度的 `window_ms` 必须等于头里的窗口（10s = 10000、1m = 60000），否则拒绝启动。 |
 | `core.requests.budget.throttle.margin_ms` / `maximum_ms` | 5000 / 259200000（3 天） | 限速响应（HTTP 429、418，Kraken `apiLimitExceeded`，Binance -1003/-1015）的冷却，见下文“限速冷却”。`maximum_ms` 必须不小于最长预算窗口加 `margin_ms`，否则拒绝启动。 |
+| `core.safety_policy.countdown_ms` / `delivery_budget_ms` / `renewal_interval_ms` | 示例 10000 / 100 / 3300 | 交易所侧 deadman：Binance `POST /fapi/v1/countdownCancelAll`（`countdownTime` 毫秒，文档权重 10），Kraken `cancelallordersafter`（`timeout` 整秒）。续期在上一次尝试（不论确认还是丢失）之后 `renewal_interval_ms` 到期，与是否还在报价无关；省略时取 `(countdown_ms − delivery_budget_ms) / 3`。启动时要求 `3 × renewal_interval_ms + delivery_budget_ms ≤ countdown_ms`，即连续丢失 2 次续期后，第 3 次重试只要在交付期限内确认，就赶在上一次确认的倒计时结束之前；否则拒绝启动。丢失是指请求出错、超时、非 2xx，或回执晚于 `delivery_budget_ms`：driver 记 runlog `deadman_renewal_lost` 后继续运行，下一次按间隔重试，不连发；同一时间只有一个续期在途。回执的倒计时或合约与请求不符仍然停机。报价只看最近一次确认的续期：距它的请求超过 `countdown_ms − delivery_budget_ms` 后不再发新挂单和改单（与没有续期时倒计时自然到期的处理相同），下一次确认后恢复。配了 `execution` 时还要求续期在 `command_costs.deadman` 计费的每个预算维度里最多占一半容量：每个窗口最多 `window_ms / renewal_interval_ms + 1` 次（示例 19 次/分钟）。Binance 按实际权重配置时，`x-mbx-used-weight-1m` 的 deadman 成本应为 10。 |
 | `core.safety_policy.health_ttl_ms` | 示例 20000 | 只表示 feed 活性：连接在最近这段时间内证明过自己活着。它不代表行情新鲜。 |
 
 ## 限速冷却
@@ -149,7 +150,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown 
 
 ## 升级与离线 WAL 工具
 
-检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 6）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`，版本 4 起内核配置多了 `price_band_gate`、合约多了可选的 `price_band`，版本 5 起账本里的成交可以带 `fee_residual`（交易所报的费用比账务单位更细时，舍入到账务单位后的精确差额），版本 6 起账本可以带 `cash_residuals`（资金费、返佣、划转等现金记录比账务单位更细时的同类精确差额）。版本 1、2、3、4、5 的检查点对本版本是“不兼容”。
+检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 7）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`，版本 4 起内核配置多了 `price_band_gate`、合约多了可选的 `price_band`，版本 5 起账本里的成交可以带 `fee_residual`（交易所报的费用比账务单位更细时，舍入到账务单位后的精确差额）。版本 6 起安全状态多了 `confirmed`（最近一次确认的 deadman 续期）、安全策略多了可选的 `renewal_interval_ms`。版本 7 起账本可以带 `cash_residuals`（资金费、返佣、划转等现金记录比账务单位更细时的同类精确差额）。版本 1 到 6 的检查点对本版本是“不兼容”。
 
 - `--resume` 沿用 WAL 里记录的内核配置。版本 4 之前建的 Binance WAL，合约里没有 `price_band`，而 exchangeInfo 列有 `PERCENT_PRICE`，所以恢复时的合约比对会拒绝启动 execution；要用价格保护，需要按新配置从新 WAL 开始。这项比对在对账恢复里进行，没有账户访问的运行不做。
 

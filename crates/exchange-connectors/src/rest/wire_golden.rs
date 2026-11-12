@@ -169,6 +169,7 @@ fn config(b: &Binding) -> Config {
         )
         .unwrap(),
         safety_policy: mm_core::safety::Policy {
+            renewal_interval_ms: None,
             provenance: "synthetic".into(),
             health_ttl_ms: 1000,
             countdown_ms: DEADMAN_MS,
