@@ -789,8 +789,7 @@ impl RequestBudget {
                 let first = self.longest_window_ms() + self.throttle.margin_ms;
                 let doublings = self.throttle_streak.min(MAXIMUM_THROTTLE_DOUBLINGS);
                 first
-                    .checked_mul(1u64 << doublings)
-                    .unwrap_or(u64::MAX)
+                    .saturating_mul(1u64 << doublings)
                     .min(self.throttle.maximum_ms)
             }
         };
