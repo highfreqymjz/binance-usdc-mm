@@ -354,3 +354,139 @@ fn income_history_is_read_for_every_symbol() {
     assert_eq!(request.path, "/fapi/v1/income");
     assert!(!request.parameters.contains_key("symbol"));
 }
+
+/// Equivalent cash (`walletBalance - positionAmt * entryPrice`) against the
+/// ledger through a position's life: two buys (average entry), a partial
+/// close with realized PnL and a maker rebate, a fee finer than the money
+/// unit, a reduce through zero (the entry resets to the flip price), a
+/// funding fee and a first API rebate finer than the money unit, the last
+/// two booked through `history_facts::cash` from income rows.
+///
+/// The venue side is our model of the documented fields, not a documented
+/// example: Account-Information-V3 / ACCOUNT_UPDATE say the wallet balance
+/// moves with realized PnL and commission (`bc` is the "Balance Change
+/// except PnL and Commission") and with funding; `entryPrice` is taken to
+/// be the average cost, unchanged by a reduce. The documentation has no
+/// worked example to check these numbers against. Not verified against the
+/// live venue.
+#[test]
+fn equivalent_cash_tracks_the_ledger_through_pnl_funding_and_rebates() {
+    use mm_core::ledger::{Ledger, Trade};
+    let b = binding();
+    let mut ledger = Ledger::with_contract(&b.contract, 10_000_000).unwrap();
+    let mut id = 0;
+    let mut fill = |ledger: &mut Ledger, side: i64, quantity: i64, price: i64, fee: &str| {
+        let (fee, fee_residual) = trading_types::rounded_atoms(fee, 4).unwrap();
+        id += 1;
+        ledger
+            .trade(Trade {
+                symbol: "BTCUSDC".into(),
+                id,
+                side,
+                quantity,
+                price,
+                fee: Some(fee),
+                fee_residual,
+            })
+            .unwrap();
+    };
+    // (ledger state, walletBalance, positionAmt, entryPrice) after each step.
+    let check = |ledger: &Ledger, wallet: &str, amount: &str, entry: &str| {
+        let mut account = account_v3(amount);
+        for field in ["walletBalance", "marginBalance", "availableBalance"] {
+            account["assets"][1][field] = json!(wallet);
+        }
+        let mut risk: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+        risk[0]["positionAmt"] = json!(amount);
+        risk[0]["entryPrice"] = json!(entry);
+        let o = exchange_connectors::account::decode(
+            &b,
+            &serde_json::to_vec(&account).unwrap(),
+            &serde_json::to_vec(&risk).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(o.position, ledger.position, "{wallet}");
+        // `recovery::cash_agrees`: exact ledger cash is the booked atoms
+        // minus the accumulated residual (1e-18 units).
+        let factor = 10i128.pow(14);
+        let difference =
+            (o.equivalent_cash - ledger.cash_product_atoms) * factor + ledger.fee_residual();
+        assert!(
+            difference.abs() <= o.equivalent_cash_tolerance * factor,
+            "{wallet}: off by {difference}e-18, tolerance {}",
+            o.equivalent_cash_tolerance
+        );
+        difference
+    };
+    // 1000 USDC, flat.
+    assert_eq!(check(&ledger, "1000.00000000", "0", "0"), 0);
+    // Buy 0.010 at 60000.0, taker fee 0.24.
+    fill(&mut ledger, 1, 10, 600_000, "0.24");
+    assert_eq!(check(&ledger, "999.76000000", "0.010", "60000"), 0);
+    // Buy 0.010 at 62000.0, fee 0.248: average entry 61000.
+    fill(&mut ledger, 1, 10, 620_000, "0.248");
+    assert_eq!(check(&ledger, "999.51200000", "0.020", "61000"), 0);
+    // Sell 0.015 at 63000.0, maker rebate 0.0945: realized 30.
+    fill(&mut ledger, -1, 15, 630_000, "-0.0945");
+    assert_eq!(check(&ledger, "1029.60650000", "0.005", "61000"), 0);
+    // Sell 0.001 at 62500.0, fee 0.00625 (finer than 4 decimals): realized 1.5.
+    fill(&mut ledger, -1, 1, 625_000, "0.00625");
+    // The wallet 1031.10025 is read as 1031.1003 (half an atom up); the
+    // ledger keeps the fee's exact half atom: they agree within 1 atom.
+    assert_eq!(
+        check(&ledger, "1031.10025000", "0.004", "61000"),
+        5 * 10i128.pow(13)
+    );
+    // Sell 0.010 at 64000.0 through zero: realized 0.004 * 3000 = 12, short
+    // 0.006 entered at 64000.
+    fill(&mut ledger, -1, 10, 640_000, "0");
+    assert_eq!(
+        check(&ledger, "1043.10025000", "-0.006", "64000"),
+        5 * 10i128.pow(13)
+    );
+    // A funding fee and a first API rebate, from income rows.
+    for (id, delta, residual) in cash_facts(&[
+        income_row("FUNDING_FEE", "-0.12340000", "BTCUSDC"),
+        {
+            let mut row = income_row("API_REBATE", "0.00012345", "");
+            row["tranId"] = json!(9689322393u64);
+            row
+        },
+        // Realized PnL and commission rows are booked through the fills.
+        income_row("REALIZED_PNL", "12.00000000", "BTCUSDC"),
+        income_row("COMMISSION", "-0.00625000", "BTCUSDC"),
+    ])
+    .unwrap()
+    {
+        ledger.cash_event(id, delta, residual).unwrap();
+    }
+    // 1042.97697345 is read as 1042.9770: 0.2655 atom from the exact cash.
+    assert_eq!(
+        check(&ledger, "1042.97697345", "-0.006", "64000"),
+        2_655 * 10i128.pow(10)
+    );
+    // The tolerance here is 3 atoms (1 for the rounded wallet, 2 for the
+    // entry notional): a wallet 0.0004 higher than the ledger's cash no
+    // longer agrees, so a difference above 0.0003 USDC is never absorbed.
+    let account = {
+        let mut a = account_v3("-0.006");
+        for field in ["walletBalance", "marginBalance", "availableBalance"] {
+            a["assets"][1][field] = json!("1042.97737345");
+        }
+        a
+    };
+    let mut risk: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+    risk[0]["positionAmt"] = json!("-0.006");
+    risk[0]["entryPrice"] = json!("64000");
+    let o = exchange_connectors::account::decode(
+        &b,
+        &serde_json::to_vec(&account).unwrap(),
+        &serde_json::to_vec(&risk).unwrap(),
+    )
+    .unwrap();
+    let factor = 10i128.pow(14);
+    let difference =
+        (o.equivalent_cash - ledger.cash_product_atoms) * factor + ledger.fee_residual();
+    assert_eq!(o.equivalent_cash_tolerance, 3);
+    assert!(difference.abs() > o.equivalent_cash_tolerance * factor);
+}
