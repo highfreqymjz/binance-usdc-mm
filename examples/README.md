@@ -121,6 +121,8 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 
 收到限速响应后，冷却结束前不发任何请求，包括启动时的 `GET /fapi/v1/time`（配了 `execution` 时，冷却期内拒绝启动）。冷却记在 core WAL（内核事件 `RequestThrottled`），重启后仍然有效。
 
+冷却只管 REST 请求和新建 WebSocket 连接。已建立的 WebSocket 连接上的消息（心跳 ping 等，成本 `ws_message`）照常准入、照常记账，不因冷却被拒，所以一次 REST 限流不会让公共流和私有流断开；冷却期内断开的连接要等冷却结束才重连（`ws_connect` 仍被拒）。依据：Binance USDⓈ-M 期货 General Info 的 LIMITS 一节（https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info ，本次能读到的是 2026-11-12 从该站保存的副本，页面 canonical 为 legacy-docs 路径；当天再次抓取被站点的机器人校验挡住）写的是：限额按 IP 计、针对请求，收到 429 后须退避，继续请求会被自动封 IP（418，2 分钟到 3 天）；没有写封禁期内不得在已有 WebSocket 连接上发送。若以后文档写明封禁也覆盖已建立的连接，应改回一并拒绝。未经实网验证。
+
 - 有 `Retry-After`：冷却到它给出的时间，不会更早结束。
 - 429（以及 Kraken `apiLimitExceeded`、Binance -1003/-1015）没有 `Retry-After`：冷却到最长预算窗口结束再加 `margin_ms`。示例里最长窗口是 60000 ms，所以第一次是 65 秒。连续发生时每次翻倍，最长 `maximum_ms`。冷却结束后第一个成功响应把连续计数清零（内核事件 `RequestThrottleSettled`）。
 - 418 没有 `Retry-After`：直接冷却 `maximum_ms`。

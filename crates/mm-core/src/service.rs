@@ -63,16 +63,26 @@ pub fn begin(
         .clone();
     let id = format!("service/{}", attempt.id);
     let version = requests.budget.version;
-    let serial = requests.budget.reserve(
+    // A message on an established WebSocket connection (a ping, a
+    // subscription) is not a REST request: a REST throttle or ban cooldown
+    // does not refuse it (`RequestBudget::reserve_with`), so it does not end
+    // the public and private streams. A new connection still waits.
+    let on_open_connection = attempt.kind == Kind::WsMessage;
+    let serial = requests.budget.reserve_with(
         &id,
         version,
         costs,
         attempt.accounting_time,
         Purpose::Safety,
+        on_open_connection,
     )?;
-    requests
-        .budget
-        .begin_attempt(&id, version, serial, attempt.accounting_time)?;
+    requests.budget.begin_attempt_with(
+        &id,
+        version,
+        serial,
+        attempt.accounting_time,
+        on_open_connection,
+    )?;
     records.insert(
         attempt.id,
         Record {

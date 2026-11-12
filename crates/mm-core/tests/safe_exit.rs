@@ -3153,3 +3153,82 @@ fn an_attempted_or_unknown_placement_is_still_taken_as_possibly_live() {
         assert!(f.engine.state().halted.contains("reconciliation_required"));
     }
 }
+
+// ---- WebSocket admission during a REST throttle or ban cooldown -----------
+// Binance's limits and IP bans (HTTP 429/418) are on requests to the REST
+// API (USDⓈ-M futures General Info, "LIMITS"): nothing there forbids frames
+// on an already established WebSocket connection. A message on an open
+// connection (a ping) is still charged to its own budget but not refused
+// by the cooldown, so the cooldown does not end the public and private
+// streams; a new connection waits for the cooldown to end.
+
+fn ws_attempt(engine: &Engine, kind: mm_core::service::Kind, at_ms: u64) -> Event {
+    Event::ServiceAttempt(mm_core::service::Attempt {
+        id: engine.state().last_service_id + 1,
+        kind,
+        request_hash: "a".repeat(64),
+        now_ns: engine.state().clock_ns,
+        accounting_time: mm_core::request_budget::TimeRange {
+            lower_ms: at_ms,
+            upper_ms: at_ms,
+        },
+    })
+}
+
+#[test]
+fn a_rest_cooldown_refuses_new_connections_but_not_messages_on_open_ones() {
+    let mut f = unrenewed("ws-cooldown");
+    let mut config = f.engine.state().config.clone();
+    for kind in ["ws_connect", "ws_message", "public_read", "listen_key"] {
+        config
+            .requests
+            .command_costs
+            .insert(kind.into(), BTreeMap::from([("account".into(), 1)]));
+    }
+    let directory = f.directory.join("ws");
+    std::fs::create_dir(&directory).unwrap();
+    let mut engine = Engine::create(&directory.join("state.wal"), config, RECORD).unwrap();
+    engine
+        .apply(Event::RequestCounters {
+            time: TIME,
+            counters: vec![CounterSnapshot {
+                dimension: "account".into(),
+                window_start_ms: 0,
+                used: 0,
+            }],
+        })
+        .unwrap();
+    f.engine = engine;
+    use mm_core::service::Kind;
+    f.engine
+        .apply(Event::RequestThrottled {
+            upper_server_ms: 0,
+            retry_after_ms: Some(10_000),
+            ban: true,
+        })
+        .unwrap();
+    assert_eq!(f.engine.state().requests.budget.blocked_until_ms, 10_000);
+    // A ping on an open connection goes; a new connection and a REST read
+    // do not.
+    f.engine
+        .apply(ws_attempt(&f.engine, Kind::WsMessage, 5_000))
+        .unwrap();
+    for kind in [
+        Kind::WsConnect,
+        Kind::Query,
+        Kind::PublicRead,
+        Kind::ListenKey,
+    ] {
+        assert_eq!(
+            f.engine
+                .apply(ws_attempt(&f.engine, kind, 5_000))
+                .unwrap_err(),
+            "venue throttle/ban cooldown active",
+            "{kind:?}"
+        );
+    }
+    // Once the cooldown has ended a connection may be opened again.
+    f.engine
+        .apply(ws_attempt(&f.engine, Kind::WsConnect, 10_000))
+        .unwrap();
+}

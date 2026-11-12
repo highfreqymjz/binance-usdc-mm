@@ -1052,6 +1052,18 @@ fn throttled(status: u16, code: i64, seconds: u64) {
         "{}",
         finished.diagnostics
     );
+    // Neither stream is ended by the REST cooldown: a ping on an open
+    // connection is not refused by it (only a new connection would be).
+    let ended: Vec<String> = runlog_lines(finished.dir.path())
+        .iter()
+        .filter(|l| {
+            l["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("venue throttle/ban cooldown active"))
+        })
+        .map(|l| l.to_string())
+        .collect();
+    assert!(ended.is_empty(), "{ended:#?}\n{}", finished.diagnostics);
     finished.assert_durable_before_send();
 }
 #[test]
