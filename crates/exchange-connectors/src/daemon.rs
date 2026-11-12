@@ -3698,13 +3698,16 @@ mod public_restart_tests {
             let report = super::run_with_clock(
                 serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap(),
                 false,
-                Some(Duration::from_millis(150)),
+                // Long enough for the K-th reading on a loaded test host:
+                // the stop starts when the duration has passed.
+                Some(Duration::from_millis(1_000)),
                 None,
                 Arc::new(registry),
                 None,
                 &wall,
             )
             .unwrap();
+            assert!(readings.get() > k, "k={k}: {} readings", readings.get());
             assert_eq!(report.clock_jumps, 1, "k={k}");
             let reasons: Vec<String> = runlog(t.path())
                 .iter()
