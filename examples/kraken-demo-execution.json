@@ -167,8 +167,8 @@
       "provenance": "synthetic-observation-only",
       "health_ttl_ms": 20000,
       "countdown_ms": 10000,
-      "delivery_budget_ms": 100,
-      "renewal_interval_ms": 3300
+      "delivery_budget_ms": 500,
+      "renewal_interval_ms": 3100
     },
     "fee_gate": {
       "enabled": true,

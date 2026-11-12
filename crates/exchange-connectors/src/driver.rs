@@ -111,6 +111,7 @@ impl Driver {
         base_ns: u64,
         timeout_ms: u64,
         maximum_bytes: usize,
+        delivery_budget_ms: u64,
     ) -> Result<Self> {
         Self::with_claim(
             config,
@@ -119,9 +120,11 @@ impl Driver {
             base_ns,
             timeout_ms,
             maximum_bytes,
+            delivery_budget_ms,
             None,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_claim(
         config: Config,
         binding: &Binding,
@@ -129,6 +132,7 @@ impl Driver {
         base_ns: u64,
         timeout_ms: u64,
         maximum_bytes: usize,
+        delivery_budget_ms: u64,
         claimed: Option<u64>,
     ) -> Result<Self> {
         if config.owner.is_empty()
@@ -154,10 +158,11 @@ impl Driver {
         // any signed request, and refuse to start when it is not, or when
         // signed requests would fall outside recvWindow.
         let clock_check = if binding.venue == crate::Venue::Binance {
-            crate::rest::check_binance_clock(
-                client.binance_clock_offset()?,
-                config.server_uncertainty_ms,
-            )?;
+            let offset = client.binance_clock_offset()?;
+            crate::rest::check_binance_clock(offset, config.server_uncertainty_ms)?;
+            // upper - lower = received - sent: the measured round trip.
+            let round_trip = u64::try_from(offset.1 - offset.0).map_err(|_| "round trip sign")?;
+            crate::rest::check_delivery_budget(delivery_budget_ms, round_trip)?;
             Some(crate::clock_check::ClockCheck::new(
                 config.clock_check_interval_ms,
                 config.server_uncertainty_ms,

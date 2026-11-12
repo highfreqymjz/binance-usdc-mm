@@ -102,6 +102,35 @@ pub fn check_binance_clock(offset: (i64, i64), server_uncertainty_ms: u64) -> Re
     }
     Ok(())
 }
+/// What a deadman receipt needs on top of one network round trip before the
+/// kernel sees it: the durable attempt record, the worker thread handing the
+/// response back, and the service loop polling it between ingress batches.
+pub const DELIVERY_SCHEDULING_MARGIN_MS: u64 = 100;
+/// Whether `core.safety_policy.delivery_budget_ms` can confirm a deadman
+/// receipt over a link whose measured round trip is `round_trip_ms` (the
+/// startup clock query, connection set-up included): the budget must cover
+/// one round trip plus `DELIVERY_SCHEDULING_MARGIN_MS`. A smaller budget
+/// can never confirm a renewal, so the service would never arm; it is
+/// refused with a suggestion of twice the round trip plus the margin, which
+/// leaves room for jitter.
+pub fn check_delivery_budget(delivery_budget_ms: u64, round_trip_ms: u64) -> Result<()> {
+    let minimum = round_trip_ms.saturating_add(DELIVERY_SCHEDULING_MARGIN_MS);
+    if delivery_budget_ms < minimum {
+        let suggested = round_trip_ms
+            .saturating_mul(2)
+            .saturating_add(DELIVERY_SCHEDULING_MARGIN_MS)
+            .div_ceil(50)
+            .saturating_mul(50);
+        return Err(format!(
+            "core.safety_policy.delivery_budget_ms ({delivery_budget_ms}) is below the measured \
+             round trip to the venue ({round_trip_ms} ms) plus {DELIVERY_SCHEDULING_MARGIN_MS} ms \
+             scheduling margin ({minimum} ms): no deadman receipt could be confirmed in time. \
+             Suggested: delivery_budget_ms = {suggested} (2 x round trip + margin), with \
+             3 x renewal_interval_ms + delivery_budget_ms <= countdown_ms"
+        ));
+    }
+    Ok(())
+}
 /// Window length of a Binance counter header suffix such as `1m` or `10s`.
 pub fn counter_window_ms(header: &str) -> Option<u64> {
     let suffix = header
@@ -874,3 +903,28 @@ mod egress_tests {
 mod loopback_writes;
 #[cfg(test)]
 mod wire_golden;
+#[cfg(test)]
+mod delivery_budget_tests {
+    /// Audit 2026-11-11 (P2): a 100 ms delivery budget cannot confirm a
+    /// receipt over a cross-region round trip, so the service never arms.
+    /// The startup measurement (offline numbers, not a live venue) refuses
+    /// such a budget and suggests a value.
+    #[test]
+    fn a_budget_below_round_trip_plus_margin_is_refused_with_a_suggestion() {
+        use super::{DELIVERY_SCHEDULING_MARGIN_MS as MARGIN, check_delivery_budget};
+        // Exactly one round trip plus the margin is enough; one more is not.
+        check_delivery_budget(500, 500 - MARGIN).unwrap();
+        assert!(check_delivery_budget(500, 500 - MARGIN + 1).is_err());
+        let refused = check_delivery_budget(100, 180).unwrap_err();
+        assert!(refused.contains("delivery_budget_ms (100)"), "{refused}");
+        assert!(
+            refused.contains("round trip to the venue (180 ms)"),
+            "{refused}"
+        );
+        // 2 x 180 + 100 = 460, rounded up to 500.
+        assert!(
+            refused.contains("Suggested: delivery_budget_ms = 500"),
+            "{refused}"
+        );
+    }
+}

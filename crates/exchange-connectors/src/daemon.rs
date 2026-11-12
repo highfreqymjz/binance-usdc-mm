@@ -1349,6 +1349,7 @@ pub(crate) fn run_with_clock(
                 base_ns,
                 config.timeout_ms,
                 config.maximum_record_bytes,
+                config.core.safety_policy.delivery_budget_ms,
                 claimed,
             )
         })
