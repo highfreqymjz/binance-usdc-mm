@@ -207,10 +207,9 @@ impl Io for Venue0 {
                 info
             }
             // Shapes of Account-Config and Symbol-Config (fields this test
-            // needs). Account-Information-V3 and Position-Information-V3 are
-            // the documented examples (fixtures/binance) with our symbol,
-            // asset and a flat position; the USDC wallet is the cash the
-            // ledger is compared with.
+            // needs). Account-Information-V3 is the documented example
+            // (fixtures/binance) for an idle account; its USDC wallet is the
+            // cash the ledger is compared with.
             Query::AccountConfig => json!({
                 "feeTier": 0, "canTrade": true, "canDeposit": true, "canWithdraw": true,
                 "dualSidePosition": false, "updateTime": 0, "multiAssetsMargin": false,
@@ -230,22 +229,13 @@ impl Io for Venue0 {
                 for field in ["walletBalance", "marginBalance", "availableBalance"] {
                     usdc[field] = json!(money(self.wallet_atoms));
                 }
-                v["positions"][0]["symbol"] = json!("BTCUSDC");
-                v["positions"][0]["positionAmt"] = json!("0");
+                v["positions"] = json!([]);
                 v
             }
-            Query::Positions => {
-                let mut v: Value = serde_json::from_str(include_str!(
-                    "fixtures/binance/positionRisk_v3_one_way.json"
-                ))
-                .unwrap();
-                let row = &mut v[0];
-                row["symbol"] = json!("BTCUSDC");
-                row["marginAsset"] = json!("USDC");
-                row["positionAmt"] = json!("0");
-                row["entryPrice"] = json!("0");
-                v
-            }
+            // Flat and without open orders, the documented v3 answer has no
+            // row for the symbol: "only symbol that has position or open
+            // orders will be returned" (and `positions` of the account alike).
+            Query::Positions => json!([]),
             Query::OpenOrders => json!([]),
             Query::Mark => json!({"symbol": "BTCUSDC", "markPrice": "100.0"}),
             _ => return Err("unexpected synthetic query".into()),

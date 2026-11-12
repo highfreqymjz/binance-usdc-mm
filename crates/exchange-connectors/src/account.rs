@@ -235,20 +235,34 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
             if assets.next().is_some() {
                 return Err("duplicate settlement asset in account".into());
             }
+            // Position-Information-V3 returns "only symbol that has position
+            // or open orders": no row for the bound symbol is the flat
+            // position (a fresh, idle account answers `[]`). A row for
+            // another symbol is refused like an account position there.
+            // https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Position-Information-V3
             let rows = positions.as_array().ok_or("missing Binance positions")?;
-            let mut matches = rows
-                .iter()
-                .filter(|p| p["symbol"].as_str() == Some(&c.identity.instrument));
-            let row = matches
-                .next()
-                .ok_or("missing Binance position including flat state")?;
-            if matches.next().is_some()
-                || row["positionSide"] != "BOTH"
-                || row["marginAsset"].as_str() != Some(&c.identity.settlement_currency)
-            {
-                return Err("unsupported hedge/margin position mode".into());
+            let mut row = None;
+            for p in rows {
+                if p["symbol"].as_str() != Some(&c.identity.instrument) {
+                    if decimal(&p["positionAmt"], c.units().quantity_decimals)? != 0 {
+                        return Err("external position in dedicated Binance account".into());
+                    }
+                    continue;
+                }
+                if row.replace(p).is_some()
+                    || p["positionSide"] != "BOTH"
+                    || p["marginAsset"].as_str() != Some(&c.identity.settlement_currency)
+                {
+                    return Err("unsupported hedge/margin position mode".into());
+                }
             }
-            let position = decimal(&row["positionAmt"], c.units().quantity_decimals)?;
+            let (position, entry) = match row {
+                Some(row) => (
+                    decimal(&row["positionAmt"], c.units().quantity_decimals)?,
+                    row["entryPrice"].clone(),
+                ),
+                None => (0, Value::Null),
+            };
             let wallet = wallet_money(&asset["walletBalance"], c.money_decimals)?;
             // Equity is the asset's `marginBalance` ("margin balance": the
             // wallet plus unrealized PnL); free margin its `availableBalance`
@@ -256,7 +270,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
             let floor = |v: &Value| resource_money(v, c.money_decimals);
             let equity = floor(&asset["marginBalance"])?;
             let free = floor(&asset["availableBalance"])?.min(equity);
-            (position, row["entryPrice"].clone(), wallet, equity, free)
+            (position, entry, wallet, equity, free)
         }
     };
     let ((wallet, wallet_tolerance), equity, free_margin) = (wallet, equity, free_margin);

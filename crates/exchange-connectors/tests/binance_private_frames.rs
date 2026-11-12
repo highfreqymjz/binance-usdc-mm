@@ -149,6 +149,28 @@ fn account_cash_is_the_settlement_wallet_not_the_isolated_wallet() {
 }
 
 #[test]
+fn an_idle_account_with_no_position_rows_is_flat() {
+    let b = binding();
+    // Both v3 endpoints list only symbols with a position or open orders, so
+    // a fresh, idle account has no row for the bound symbol in either. The
+    // documentation shows no empty example; `[]` is that documented case.
+    let mut account = account_v3("0");
+    account["positions"] = json!([]);
+    let account = serde_json::to_vec(&account).unwrap();
+    let o = exchange_connectors::account::decode(&b, &account, b"[]").unwrap();
+    assert_eq!((o.position, o.wallet, o.equivalent_cash), (0, 1_031_235, 1_031_235));
+    assert_eq!(o.equivalent_cash_tolerance, 1);
+    // A flat row (open orders only) is the same flat position.
+    let mut flat: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+    flat[0]["positionAmt"] = json!("0");
+    let flat = serde_json::to_vec(&flat).unwrap();
+    let f = exchange_connectors::account::decode(&b, &account, &flat).unwrap();
+    assert_eq!((f.position, f.equivalent_cash), (0, 1_031_235));
+    // A position on another symbol is still refused.
+    assert!(exchange_connectors::account::decode(&b, &account, &position_risk("ETHUSDC")).is_err());
+}
+
+#[test]
 fn account_v3_without_mode_fields_is_valued_from_position_risk() {
     let b = binding();
     // Account-Information-V3 has no canTrade/multiAssetsMargin/isolated.
