@@ -141,9 +141,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         },
     };
     assert!(
-        adapter
-            .prepare(&binding, &state, &command)
-            .is_err(),
+        adapter.prepare(&binding, &state, &command).is_err(),
         "undurable command must have no wire request"
     );
     assert!(
@@ -168,9 +166,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
             previous_price: None,
         },
     );
-    let wire = adapter
-        .prepare(&binding, &state, &command)
-        .unwrap();
+    let wire = adapter.prepare(&binding, &state, &command).unwrap();
     assert_eq!(wire.parameters["size"], "0.003");
     assert_eq!(wire.parameters["limitPrice"], "5.0");
     assert_eq!(wire.parameters["symbol"], "PF_XBTUSD");
@@ -184,9 +180,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         price: 10,
         lots: 3,
     };
-    assert!(
-        adapter.prepare(&binding, &state, &changed).is_err()
-    );
+    assert!(adapter.prepare(&binding, &state, &changed).is_err());
     let client = Client::new(
         Venue::Kraken,
         Environment::Demo,
@@ -301,9 +295,7 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
         },
     };
     assert!(
-        adapter
-            .prepare(&binding, &state, &command)
-            .is_err(),
+        adapter.prepare(&binding, &state, &command).is_err(),
         "synthetic adapter must not prepare venue writes"
     );
 

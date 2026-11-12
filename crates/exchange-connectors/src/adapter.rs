@@ -20,12 +20,7 @@ pub trait ExecutionAdapter: Send + Sync + fmt::Debug {
         callback: &mut dyn FnMut(Record) -> Result<()>,
     ) -> Result<()>;
     /// Pure encoding; does not grant socket, budget or risk authority.
-    fn prepare(
-        &self,
-        binding: &Binding,
-        state: &State,
-        command: &Command,
-    ) -> Result<WireRequest>;
+    fn prepare(&self, binding: &Binding, state: &State, command: &Command) -> Result<WireRequest>;
     /// Pure query encoding. Caller must durably admit it before transport.
     fn query_request(
         &self,
