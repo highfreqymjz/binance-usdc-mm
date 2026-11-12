@@ -15,7 +15,8 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 - 不加 `--seconds` 会一直运行。要停机，在另一个终端执行 `touch /tmp/kraken-shadow/stop`。
 - 再次启动前先删掉 stop 文件，然后加 `--resume`，沿用原来的两个 WAL。
 - 只连接 `futures.kraken.com` 的公开 WebSocket。
-- 合约单位（价格 0 位小数、数量 4 位小数、tick 1、lot 1）取自试运行时 Kraken 公开的 instruments 接口。使用前可以用 `query instruments` 核对一次。
+- 合约单位（价格 0 位小数、数量 4 位小数、tick 1、lot 1）取自试运行时 Kraken 公开的 instruments 接口。换合约或长期运行时，用 `deploy/bin/mm-mkconfig.py` 从 `query instruments` 的输出重新生成配置（见 `deploy/README.md`），不要手填。
+- 在 Linux 服务器上用 systemd 长期运行，按 `deploy/README.md` 操作。
 - 输出位置：
   - 退出时，stdout 打印运行报告（records、failures、shed_records、halted 等）；
   - `/tmp/kraken-shadow/runlog/`：诊断日志，可以丢弃，恢复时不读；
@@ -130,6 +131,8 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 
   5. `serve --resume` 启动；之后新检查点写成新版本，已覆盖的段照常归档。
 - `wal-verify`：只读。逐个检查点校验并重放到链头，报告 `verified` / `incompatible` / `invalid` / `not_in_chain`、缺段、隔离文件和遗留临时文件；`--full-replay` 再从第 1 条全量重放，逐个比较检查点所在序号和链头的状态摘要（需要所有段在原位，长 WAL 很慢）。无法恢复或摘要不一致时退出码非零。
+- `wal-bench`：离线测一块盘的 WAL 写入能力（服务自己的写入路径和组提交参数），见 `deploy/README.md` 第 3 节。
+- `evidence-report`：离线、只读的 evidence WAL 数据质量报告（哈希链含 `archive/`、计数、断连原因、盘口序号缺口、静默与速率、交易所时间差），见 `deploy/README.md` 第 13 节。
 - `wal-checkpoint`：在 `--through`（默认最后一条记录）处写检查点，从不晚于它的最新可用检查点重放，没有就从第 1 条重放。不修改 WAL；服务运行中也可以执行（临时文件加锁，服务不会删它）。命令行的 `--symbol` 必须与 WAL 一致。
 
 ## 配了 execution 才有的约束

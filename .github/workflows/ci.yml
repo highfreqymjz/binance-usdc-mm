@@ -96,7 +96,7 @@ jobs:
         run: ./scripts/smoke.sh target/release/exchange-connectors
 
   census:
-    name: market-census offline tests
+    name: "tools: offline tests"
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -104,10 +104,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Standard library only: the runner's own python3 is enough. Never touches the network.
-      - name: Unit tests
+      # Standard library only: the runner's own python3 and bash are enough. Never touches the network.
+      - name: market-census unit tests
         working-directory: tools/market-census
         run: python3 -m unittest discover -s tests -v
+      - name: deploy unit tests
+        run: python3 -m unittest discover -s deploy/tests -v
+      - name: deploy shell syntax
+        run: |
+          for f in deploy/bin/*.sh deploy/bin/mm-shadow-run deploy/bin/mm-shadow-stop scripts/smoke.sh; do
+            bash -n "$f"
+          done
 
   audit:
     name: Dependency advisories (cargo audit)
