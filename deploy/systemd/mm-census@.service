@@ -1,0 +1,61 @@
+# Public market census collector (tools/market-census/collect.py): public
+# REST market data only, no account, no credentials, no orders.
+#
+# Instance name = venue: mm-census@kraken.service, mm-census@binance.service.
+# Output: /var/lib/mm/census/<venue>/. Optional settings in
+# /etc/mm/census-<venue>.env:
+#   CENSUS_HOURS=120
+#   CENSUS_ARGS=--top 40              (kraken)  or  --symbols BTCUSDC,ETHUSDC (binance)
+# See deploy/README.md and tools/market-census/README.md.
+[Unit]
+Description=Public market census collector (%i, read-only)
+Documentation=file:///opt/mm/census/README.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mm
+Group=mm
+Environment=CENSUS_HOURS=120 CENSUS_ARGS=
+EnvironmentFile=-/etc/mm/census-%i.env
+# SIGTERM (systemctl stop): the collector finishes the current request,
+# saves state.json and exits 0; the same --out resumes.
+# systemd expands ${CENSUS_HOURS} as one word and $CENSUS_ARGS split at spaces.
+ExecStart=/usr/bin/python3 -s /opt/mm/census/collect.py --venue %i --hours ${CENSUS_HOURS} --out /var/lib/mm/census $CENSUS_ARGS
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=60
+RestartSteps=5
+RestartMaxDelaySec=1800
+# 3: HTTP 451, the venue refuses service to this IP. Never retried.
+RestartPreventExitStatus=3
+UMask=0027
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mm/census
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

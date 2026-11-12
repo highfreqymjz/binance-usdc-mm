@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Start one PUBLIC READ-ONLY shadow service (ExecStart of mm-shadow@.service).
+#
+# usage: mm-shadow-run INSTANCE
+#   INSTANCE   run directory name under $MM_STATE_ROOT, e.g. kraken-PF_XBTUSD
+#   environment (from /etc/mm/INSTANCE.env): VENUE, SYMBOL, ENVIRONMENT (default live),
+#               optional TAIL_POLICY (strict | repair-torn, used only with --resume)
+#   MM_BIN (default /opt/mm/bin/exchange-connectors), MM_STATE_ROOT (default /var/lib/mm)
+#
+# Refuses (exit 78, not restarted) a config that is not public read-only, whose
+# identity differs from the environment, or whose WAL/stop paths are outside the
+# run directory. Exit 3 (not restarted): compliance_halt.json is present, i.e. the
+# venue refused service (HTTP 451/403). Otherwise: removes a stop file left by the
+# previous stop, starts fresh when there is no core.wal and with --resume when
+# there is one, and keeps the exit report as report.json (history: reports.ndjson).
+set -euo pipefail
+
+instance=${1:?usage: mm-shadow-run INSTANCE}
+case $instance in
+  '' | */* | .*) echo "mm-shadow-run: invalid instance name '$instance'" >&2; exit 64 ;;
+esac
+: "${VENUE:?VENUE is not set (EnvironmentFile /etc/mm/$instance.env)}"
+: "${SYMBOL:?SYMBOL is not set (EnvironmentFile /etc/mm/$instance.env)}"
+ENVIRONMENT=${ENVIRONMENT:-live}
+root=${MM_STATE_ROOT:-/var/lib/mm}
+bin=${MM_BIN:-/opt/mm/bin/exchange-connectors}
+dir=$root/$instance
+config=$dir/config.json
+
+if [[ ! -f $config ]]; then
+  echo "mm-shadow-run: $config is missing; write it with mm-mkconfig.py first" >&2
+  exit 78
+fi
+if [[ -e $dir/compliance_halt.json ]]; then
+  echo "mm-shadow-run: $dir/compliance_halt.json exists: the venue refused service; not starting." >&2
+  echo "mm-shadow-run: review it; see deploy/README.md (故障对照表)." >&2
+  exit 3
+fi
+
+paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" <<'PY'
+import json, os, sys
+path, run, venue, symbol, environment = sys.argv[1:]
+c = json.load(open(path))
+problems = []
+if c.get("private") is not False:
+    problems.append("private is not false")
+for key in ("execution", "control_socket", "model_release"):
+    if c.get(key) is not None:
+        problems.append(key + " is set")
+for name in ("binding", "core"):
+    contract = c[name]["contract"]
+    caps = contract.get("capabilities") or {}
+    if not caps or any(v is not False for v in caps.values()):
+        problems.append(name + ".contract.capabilities are not all false")
+    if contract.get("fee_schedule") is not None:
+        problems.append(name + ".contract.fee_schedule is set")
+b = c["binding"]
+if (b["venue"], b["environment"], b["contract"]["identity"]["instrument"]) != (venue, environment, symbol):
+    problems.append("config is %s/%s/%s, environment says %s/%s/%s" % (
+        b["venue"], b["environment"], b["contract"]["identity"]["instrument"], venue, environment, symbol))
+for key in ("core_wal", "evidence_wal", "stop_file"):
+    if os.path.dirname(os.path.abspath(c[key])) != os.path.abspath(run):
+        problems.append(key + " is not in " + run)
+if problems:
+    sys.exit("not a public read-only shadow config for this instance: " + "; ".join(problems))
+print(c["core_wal"])
+print(c["stop_file"])
+PY
+) || { echo "mm-shadow-run: refusing $config" >&2; exit 78; }
+core=$(sed -n 1p <<<"$paths")
+stop=$(sed -n 2p <<<"$paths")
+
+if [[ -e $stop ]]; then
+  echo "mm-shadow-run: removing the stop file of the previous stop: $stop"
+  rm -f -- "$stop"
+fi
+args=()
+if [[ -e $core ]]; then
+  args+=(--resume)
+  if [[ -n ${TAIL_POLICY:-} ]]; then
+    args+=(--tail-policy "$TAIL_POLICY")
+  fi
+  echo "mm-shadow-run: $core exists: resuming"
+else
+  echo "mm-shadow-run: no $core: starting a new run"
+fi
+
+report=$dir/report.json
+set +e
+"$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
+  serve --config "$config" ${args[@]+"${args[@]}"} >"$report.new"
+rc=$?
+set -e
+if [[ -s $report.new ]]; then
+  cat "$report.new"
+  cat "$report.new" >>"$dir/reports.ndjson"
+  mv -f -- "$report.new" "$report"
+else
+  rm -f -- "$report.new"
+fi
+if [[ -e $dir/compliance_halt.json ]]; then
+  echo "mm-shadow-run: the venue refused service (compliance_halt.json); exit 3, not restarted" >&2
+  exit 3
+fi
+echo "mm-shadow-run: serve exited with $rc"
+exit "$rc"

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Ask a shadow service for a clean stop (ExecStop of mm-shadow@.service): write
+# its stop file, then wait for the process to exit by itself.
+#
+# usage: mm-shadow-stop INSTANCE   (systemd sets MAINPID; MM_STOP_WAIT_S, default 90)
+# Exit 0 once the service is gone. Exit 1 if it is still running after the wait:
+# systemd then terminates it, which is an unclean stop (next start alerts
+# unclean_restart and keeps the halt latched).
+set -euo pipefail
+
+instance=${1:?usage: mm-shadow-stop INSTANCE}
+case $instance in
+  '' | */* | .*) echo "mm-shadow-stop: invalid instance name '$instance'" >&2; exit 64 ;;
+esac
+root=${MM_STATE_ROOT:-/var/lib/mm}
+config=$root/$instance/config.json
+pid=${MAINPID:-}
+if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null; then
+  exit 0
+fi
+stop=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["stop_file"])' "$config")
+touch -- "$stop"
+wait_s=${MM_STOP_WAIT_S:-90}
+for ((i = 0; i < wait_s; i++)); do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    exit 0
+  fi
+  sleep 1
+done
+echo "mm-shadow-stop: $instance still running ${wait_s}s after $stop was written; systemd will terminate it (unclean stop)" >&2
+exit 1
