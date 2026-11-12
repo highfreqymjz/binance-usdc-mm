@@ -1078,7 +1078,7 @@ impl Driver {
                     term: self.term,
                     timestamp_ms: timestamp,
                 };
-                self.dispatch = Some(crate::execution::AsyncDispatch::start(
+                match crate::execution::AsyncDispatch::start(
                     engine,
                     &session.binding,
                     command_id,
@@ -1087,7 +1087,21 @@ impl Driver {
                     options,
                     &mut self.clock,
                     self.config.authority.clone(),
-                )?);
+                ) {
+                    Ok(dispatch) => self.dispatch = Some(dispatch),
+                    Err(reason) => {
+                        return defer_uncovered_write(reason).map(|wait| {
+                            // Nothing was admitted or sent. The account
+                            // health a quote rests on is about to expire:
+                            // refresh it now rather than wait out the
+                            // interval, then the quote may go.
+                            self.last_recovery_ns = 0;
+                            crate::session::Step::NeedsEvidence(mm_core::engine::Work::WaitUntil {
+                                at_ns: now.saturating_add(wait),
+                            })
+                        });
+                    }
+                }
                 Ok(crate::session::Step::Progress)
             }
             mm_core::engine::Work::ExpireUnsent { at_ns } => {
@@ -1116,6 +1130,20 @@ impl Driver {
     }
 }
 
+/// A quote write `AsyncDispatch::start` refused because it could not
+/// complete before its intent or account health deadlines
+/// (`execution::WRITE_NOT_COVERED`) is deferred, not a fatal stop: nothing
+/// was admitted or sent, which is the safe direction. Returns the pause
+/// before the scheduler is asked again; any other refusal stays an error.
+pub(crate) fn defer_uncovered_write(reason: String) -> Result<u64> {
+    if reason == crate::execution::WRITE_NOT_COVERED {
+        Ok(WRITE_DEFER_NS)
+    } else {
+        Err(reason)
+    }
+}
+/// Pause before a quote write that did not fit its deadlines is retried.
+const WRITE_DEFER_NS: u64 = 10_000_000;
 /// Pause before a renewal the request budget refused is tried again.
 const RENEWAL_RETRY_NS: u64 = 100_000_000;
 /// The request budget refused a request before anything was recorded:

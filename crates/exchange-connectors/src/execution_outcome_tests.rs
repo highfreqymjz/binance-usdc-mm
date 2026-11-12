@@ -1139,3 +1139,57 @@ fn only_an_unconfirmed_renewal_completed_now_counts_as_lost() {
         assert!(!crate::driver::renewal_lost(&engine, Some(2), Some(3)));
     }
 }
+
+/// A prepared post is due no later than the earliest of its intent's expiry
+/// and every account health deadline; a write admitted now must complete
+/// (admission plus request timeout) strictly before it. One that cannot is
+/// deferred by the driver (nothing admitted or sent), not a fatal stop;
+/// any other refusal stays an error.
+#[test]
+fn a_quote_write_that_cannot_finish_before_its_health_deadline_is_deferred() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = binding(Venue::Binance);
+    let mut state = reconciled(&b, dir.path());
+    post(&mut state);
+    state.commands.get_mut(&POST).unwrap().expires_ns = 2_000_000_000;
+    let health = state.health.as_mut().unwrap();
+    health.private_valid_until_ns = 900_000_000;
+    let deadline = crate::execution::write_deadline(&state, POST).unwrap();
+    assert_eq!(deadline, 900_000_000);
+    assert!(crate::execution::write_fits(
+        deadline,
+        0,
+        400_000_000,
+        400_000_000
+    ));
+    assert!(!crate::execution::write_fits(
+        deadline,
+        100_000_000,
+        400_000_000,
+        400_000_000
+    ));
+    assert!(!crate::execution::write_fits(
+        deadline,
+        0,
+        500_000_000,
+        400_000_000
+    ));
+    // A cancel rests on its intent alone.
+    state.commands.get_mut(&POST).unwrap().command.action = Action::Cancel {
+        key: OrderKey {
+            id: POST,
+            generation: 1,
+        },
+    };
+    assert_eq!(
+        crate::execution::write_deadline(&state, POST).unwrap(),
+        2_000_000_000
+    );
+    assert!(
+        crate::driver::defer_uncovered_write(crate::execution::WRITE_NOT_COVERED.into()).is_ok()
+    );
+    assert_eq!(
+        crate::driver::defer_uncovered_write("transport environment mismatch".into()),
+        Err("transport environment mismatch".to_string())
+    );
+}

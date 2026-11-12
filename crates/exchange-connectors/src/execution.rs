@@ -522,6 +522,51 @@ fn refusal(command_id: u64, evidence: String) -> Receipt {
     }
 }
 
+/// `AsyncDispatch::start` refused before admitting anything: the write,
+/// admitted now, could outlive its intent or the account health a post or
+/// amend rests on (`write_deadline`). Not sending is the safe direction.
+pub(crate) const WRITE_NOT_COVERED: &str = "intent cannot cover asynchronous bounded write";
+
+/// The time by which a write of the prepared command `id` must complete:
+/// its intent's expiry and, for a post or amend, every account health
+/// deadline.
+pub(crate) fn write_deadline(state: &mm_core::engine::State, id: u64) -> Result<u64> {
+    let intent = state.commands.get(&id).ok_or("missing durable command")?;
+    let mut deadline = intent.expires_ns;
+    if matches!(
+        intent.command.action,
+        Action::Post { .. } | Action::Amend { .. }
+    ) {
+        let h = state.health.as_ref().ok_or("account health missing")?;
+        deadline = [
+            deadline,
+            h.valid_until_ns,
+            h.public_valid_until_ns,
+            h.private_valid_until_ns,
+            h.strategy_valid_until_ns,
+            h.transport_valid_until_ns,
+        ]
+        .into_iter()
+        .min()
+        .ok_or("no write deadline")?;
+    }
+    Ok(deadline)
+}
+
+/// Whether a write admitted at `now_ns` completes, within
+/// `maximum_admission_ns` and its request timeout, before `deadline`.
+pub(crate) fn write_fits(
+    deadline: u64,
+    now_ns: u64,
+    maximum_admission_ns: u64,
+    timeout_ns: u64,
+) -> bool {
+    now_ns
+        .checked_add(maximum_admission_ns)
+        .and_then(|t| t.checked_add(timeout_ns))
+        .is_some_and(|t| t < deadline)
+}
+
 /// At most one bounded order write, with no Engine or WAL in the I/O worker.
 /// Dropping/cancelling this handle never releases the admitted risk; only
 /// `poll` does, on a stated refusal or when the worker never reached the socket.
@@ -573,32 +618,10 @@ impl AsyncDispatch {
             .ok_or("missing durable command")?
             .command;
         let wire = prepare(binding, engine.state(), command)?;
-        let mut deadline = engine.state().commands[&id].expires_ns;
-        if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
-            let h = engine
-                .state()
-                .health
-                .as_ref()
-                .ok_or("account health missing")?;
-            deadline = [
-                deadline,
-                h.valid_until_ns,
-                h.public_valid_until_ns,
-                h.private_valid_until_ns,
-                h.strategy_valid_until_ns,
-                h.transport_valid_until_ns,
-            ]
-            .into_iter()
-            .min()
-            .unwrap();
-        }
+        let deadline = write_deadline(engine.state(), id)?;
         let before = clock.now_ns()?;
-        if before
-            .checked_add(options.maximum_admission_ns)
-            .and_then(|t| t.checked_add(timeout_ns))
-            .is_none_or(|t| t >= deadline)
-        {
-            return Err("intent cannot cover asynchronous bounded write".into());
+        if !write_fits(deadline, before, options.maximum_admission_ns, timeout_ns) {
+            return Err(WRITE_NOT_COVERED.into());
         }
         // Fail before admission if authority cannot cover the complete request.
         let guard = options.authority.guard(
