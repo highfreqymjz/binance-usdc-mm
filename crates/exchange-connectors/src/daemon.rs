@@ -268,6 +268,8 @@ pub(crate) struct ClockWatch {
     last: Option<(u64, u64)>,
     skew_ns: u64,
     gap_ns: u64,
+    /// A jump seen right before a tick, handled at the next turn's start.
+    pending: Option<ClockJump>,
 }
 impl ClockWatch {
     pub(crate) fn new(config: ClockJumpConfig) -> Self {
@@ -275,6 +277,25 @@ impl ClockWatch {
             last: None,
             skew_ns: config.maximum_skew_ms.saturating_mul(1_000_000),
             gap_ns: config.maximum_loop_gap_ms.saturating_mul(1_000_000),
+            pending: None,
+        }
+    }
+    /// At a turn's start: the jump to handle now, if any.
+    pub(crate) fn turn(&mut self, mono_ns: u64, wall_ns: u64) -> Option<ClockJump> {
+        self.pending
+            .take()
+            .or_else(|| self.sample(mono_ns, wall_ns))
+    }
+    /// Right before the model and driver tick: false when the host slept
+    /// (or the process stalled) since the last sample. The tick must then
+    /// not run on what was drained before the jump; `turn` returns it next.
+    pub(crate) fn before_tick(&mut self, mono_ns: u64, wall_ns: u64) -> bool {
+        match self.sample(mono_ns, wall_ns) {
+            Some(jump) => {
+                self.pending = Some(jump);
+                false
+            }
+            None => true,
         }
     }
     /// The jump since the previous sample, if any. Wall time moving back
@@ -1407,7 +1428,7 @@ pub(crate) fn run_with_clock(
             }
             let mono =
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?;
-            if let Some(jump) = clock.sample(mono, wall()) {
+            if let Some(jump) = clock.turn(mono, wall()) {
                 clock_jumps = clock_jumps.saturating_add(1);
                 commit(&journal, &mut engine)?;
                 let detail = format!(
@@ -1880,6 +1901,15 @@ pub(crate) fn run_with_clock(
                             .detail(&reason),
                     ),
                 }
+            }
+            // The host may have slept while this turn drained its batch: the
+            // model and the driver must not act on what was read before the
+            // jump. The jump is handled at the start of the next turn.
+            if !clock.before_tick(
+                u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
+                wall(),
+            ) {
+                continue;
             }
             let now = base_ns
                 .checked_add(
@@ -3073,6 +3103,29 @@ mod public_restart_tests {
             .filter(|r| r.payload.get("ClearCleanShutdown").is_some())
             .count();
         assert_eq!(last, clears);
+    }
+
+    /// The host can sleep while a turn drains its batch: the jump is then
+    /// seen again right before the model and driver tick, which must not
+    /// run on the stale book; the jump is handled at the next turn's start.
+    #[test]
+    fn a_jump_seen_before_the_tick_skips_it_and_is_handled_next_turn() {
+        let config = super::ClockJumpConfig {
+            maximum_skew_ms: 2_000,
+            maximum_loop_gap_ms: 10_000,
+        };
+        let mut watch = super::ClockWatch::new(config);
+        let ms = 1_000_000u64;
+        let wall0 = 1_700_000_000_000 * ms;
+        assert_eq!(watch.turn(0, wall0), None);
+        assert!(watch.before_tick(ms, wall0 + ms));
+        assert_eq!(watch.turn(2 * ms, wall0 + 2 * ms), None);
+        // The host sleeps an hour during the drain.
+        assert!(!watch.before_tick(3 * ms, wall0 + 3_600_000 * ms));
+        let jump = watch.turn(4 * ms, wall0 + 3_600_001 * ms).unwrap();
+        assert_eq!(jump.mono_gap_ns, ms);
+        assert_eq!(watch.turn(5 * ms, wall0 + 3_600_002 * ms), None);
+        assert!(watch.before_tick(6 * ms, wall0 + 3_600_003 * ms));
     }
 
     #[test]
