@@ -1032,8 +1032,10 @@ pub(crate) fn run_claimed(
 /// `Credentials::from_env` and the system wall clock. Stream workers reach
 /// the venue through the adapter registry (`stream::run`).
 pub(crate) struct VenueIo {
-    link: Box<dyn Fn(&Binding, Duration, usize) -> Result<crate::driver::Link>>,
+    link: Box<LinkFactory>,
 }
+/// Builds the driver's link for a binding, REST timeout and body bound.
+type LinkFactory = dyn Fn(&Binding, Duration, usize) -> Result<crate::driver::Link>;
 impl VenueIo {
     pub(crate) fn production() -> Self {
         Self {
