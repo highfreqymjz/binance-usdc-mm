@@ -1242,6 +1242,7 @@ fn recovery_requires_observed_private_watermark_even_on_fresh_session() {
         complete_cash: true,
         position: state.ledger.position,
         equivalent_cash: state.ledger.cash_product_atoms,
+        equivalent_cash_tolerance: 0,
         money_decimals: b.contract.money_decimals,
         orders: vec![],
         evidence_hash: "a".repeat(64),

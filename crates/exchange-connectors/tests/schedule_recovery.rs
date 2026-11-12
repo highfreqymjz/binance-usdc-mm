@@ -234,6 +234,7 @@ fn recover_clears_private_trips() {
         cash_complete: true,
         orders_complete: true,
         equivalent_cash: 10000000,
+        equivalent_cash_tolerance: 0,
         position: 0,
         evidence_hashes: vec![EVIDENCE_HASH.into()],
     };
@@ -318,6 +319,7 @@ fn a_clean_stop_halt_is_cleared_only_by_a_complete_reconciliation_when_expected(
         cash_complete: true,
         orders_complete: true,
         equivalent_cash: 10000000,
+        equivalent_cash_tolerance: 0,
         position: 0,
         evidence_hashes: vec![EVIDENCE_HASH.into()],
     };

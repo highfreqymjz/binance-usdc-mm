@@ -14,7 +14,14 @@ pub struct Fill {
     pub side: i64,
     pub quantity: i64,
     pub price: i64,
+    /// The fee in contract money atoms, rounded to the nearest atom (a tie
+    /// away from zero) when the venue reports more decimals; `None` when
+    /// unknown (never zero). Positive is a cost, negative a rebate.
     pub fee: Option<i128>,
+    /// The reported fee minus `fee`, exactly, in `10^-18` money units
+    /// (`trading_types::rounded_atoms`): the rounding is kept, not lost.
+    #[serde(default)]
+    pub fee_residual: i128,
     pub fee_currency: Option<String>,
     pub event_ms: u64,
     pub evidence_hash: String,
@@ -45,12 +52,15 @@ fn text(v: &Value) -> Result<String> {
         _ => Err("missing private identifier".into()),
     }
 }
-fn fee(v: &Value, scale: u8) -> Result<Option<i128>> {
+/// A reported fee, rounded to money atoms with its exact residual (see
+/// `Fill::fee_residual`); `(None, 0)` when absent.
+pub(crate) fn fee(v: &Value, scale: u8) -> Result<(Option<i128>, i128)> {
     if v.is_null() {
-        return Ok(None);
+        return Ok((None, 0));
     }
     let s = text(v)?;
-    trading_types::wide_atoms(&s, scale).map(Some)
+    let (atoms, residual) = trading_types::rounded_atoms(&s, scale)?;
+    Ok((Some(atoms), residual))
 }
 pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     binding.validate()?;
@@ -69,6 +79,18 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
                         continue;
                     }
                     let currency = f["fee_currency"].as_str().map(str::to_owned);
+                    // `fee_paid` is documented as a "positive float", but the
+                    // documented example has -0.00009142857 on a maker fill and
+                    // 0.00685588921 on a taker fill: the value is booked as
+                    // reported, positive a cost and negative a rebate.
+                    // A fee in another currency than settlement stays unknown.
+                    let (fee_atoms, fee_residual) = if currency.as_deref()
+                        == Some(&binding.contract.identity.settlement_currency)
+                    {
+                        fee(&f["fee_paid"], binding.contract.money_decimals)?
+                    } else {
+                        (None, 0)
+                    };
                     fills.push(Fill {
                         external_id: text(&f["fill_id"])?,
                         client_id: f["cli_ord_id"].as_str().map(str::to_owned),
@@ -81,13 +103,8 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
                         },
                         quantity: decimal(&f["qty"], u.quantity_decimals)?,
                         price: decimal(&f["price"], u.price_decimals)?,
-                        fee: if currency.as_deref()
-                            == Some(&binding.contract.identity.settlement_currency)
-                        {
-                            fee(&f["fee_paid"], binding.contract.money_decimals)?
-                        } else {
-                            None
-                        },
+                        fee: fee_atoms,
+                        fee_residual,
                         fee_currency: currency,
                         event_ms: f["time"].as_u64().ok_or("missing fill clock")?,
                         evidence_hash: h.clone(),
@@ -172,6 +189,12 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
         });
         if o["x"] == "TRADE" {
             let currency = o["N"].as_str().map(str::to_owned);
+            let (fee_atoms, fee_residual) =
+                if currency.as_deref() == Some(&binding.contract.identity.settlement_currency) {
+                    fee(&o["n"], binding.contract.money_decimals)?
+                } else {
+                    (None, 0)
+                };
             fills.push(Fill {
                 external_id: text(&o["t"])?,
                 client_id,
@@ -184,12 +207,8 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
                 },
                 quantity: decimal(&o["l"], u.quantity_decimals)?,
                 price: decimal(&o["L"], u.price_decimals)?,
-                fee: if currency.as_deref() == Some(&binding.contract.identity.settlement_currency)
-                {
-                    fee(&o["n"], binding.contract.money_decimals)?
-                } else {
-                    None
-                },
+                fee: fee_atoms,
+                fee_residual,
                 fee_currency: currency,
                 event_ms: o["T"].as_u64().ok_or("missing fill clock")?,
                 evidence_hash: h.clone(),
@@ -268,6 +287,7 @@ impl FillRegistry {
                     quantity: f.quantity,
                     price: f.price,
                     fee: f.fee,
+                    fee_residual: f.fee_residual,
                 },
             });
         }

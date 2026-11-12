@@ -179,6 +179,10 @@ pub struct Coverage {
     pub orders_complete: bool,
     /// Independent account valuation in the contract money unit; not a copy of core cash.
     pub equivalent_cash: i128,
+    /// `mm_core::recovery::Snapshot::equivalent_cash_tolerance`, from the
+    /// account adapter (`account::Observation`).
+    #[serde(default)]
+    pub equivalent_cash_tolerance: i128,
     pub position: i64,
     pub evidence_hashes: Vec<String>,
 }
@@ -196,6 +200,7 @@ pub fn snapshot(
             .evidence_hashes
             .iter()
             .any(|s| s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit()))
+        || coverage.equivalent_cash_tolerance < 0
     {
         return Err("missing recovery coverage or evidence".into());
     }
@@ -233,6 +238,7 @@ pub fn snapshot(
         complete_cash: coverage.cash_complete,
         position: coverage.position,
         equivalent_cash: coverage.equivalent_cash,
+        equivalent_cash_tolerance: coverage.equivalent_cash_tolerance,
         money_decimals: binding.contract.money_decimals,
         orders: facts,
         evidence_hash: hash(

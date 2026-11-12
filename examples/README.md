@@ -149,7 +149,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown 
 
 ## 升级与离线 WAL 工具
 
-检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 4）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`，版本 4 起内核配置多了 `price_band_gate`、合约多了可选的 `price_band`。版本 1、2、3 的检查点对本版本是“不兼容”。
+检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 5）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`，版本 4 起内核配置多了 `price_band_gate`、合约多了可选的 `price_band`，版本 5 起账本里的成交可以带 `fee_residual`（交易所报的费用比账务单位更细时，舍入到账务单位后的精确差额）。版本 1、2、3、4 的检查点对本版本是“不兼容”。
 
 - `--resume` 沿用 WAL 里记录的内核配置。版本 4 之前建的 Binance WAL，合约里没有 `price_band`，而 exchangeInfo 列有 `PERCENT_PRICE`，所以恢复时的合约比对会拒绝启动 execution；要用价格保护，需要按新配置从新 WAL 开始。这项比对在对账恢复里进行，没有账户访问的运行不做。
 

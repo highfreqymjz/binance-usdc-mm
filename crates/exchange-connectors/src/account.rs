@@ -9,6 +9,9 @@ pub struct Observation {
     pub position: i64,
     pub wallet: i128,
     pub equivalent_cash: i128,
+    /// Bound, in money atoms, on `equivalent_cash`'s distance from the exact
+    /// value (`mm_core::recovery::Snapshot::equivalent_cash_tolerance`).
+    pub equivalent_cash_tolerance: i128,
     pub equity: i128,
     pub free_margin: i128,
     pub evidence_hashes: Vec<String>,
@@ -183,6 +186,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         position,
         wallet,
         equivalent_cash,
+        equivalent_cash_tolerance: 0,
         equity,
         free_margin,
         evidence_hashes: vec![hash(account_raw), hash(positions_raw)],

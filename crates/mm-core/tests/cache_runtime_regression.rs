@@ -277,6 +277,7 @@ fn continuous_engine_decision_and_wal_replay_ignore_ephemeral_cache() {
                 complete_cash: true,
                 position: 0,
                 equivalent_cash: engine.state().ledger.cash_product_atoms,
+                equivalent_cash_tolerance: 0,
                 money_decimals: engine.state().config.contract.money_decimals,
                 orders: vec![],
                 evidence_hash: "f".repeat(64),

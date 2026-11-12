@@ -234,6 +234,7 @@ fn clean_coverage(engine: &Engine, watermarks: BTreeMap<String, u64>) -> Coverag
         cash_complete: true,
         orders_complete: true,
         equivalent_cash: engine.state().ledger.cash_product_atoms,
+        equivalent_cash_tolerance: 0,
         position: engine.state().ledger.position,
         evidence_hashes: vec![
             "0000000000000000000000000000000000000000000000000000000000000000".into(),
@@ -335,4 +336,37 @@ fn a_complete_reconciliation_clears_an_unanchored_sequence() {
     assert!(report.issues.is_empty(), "{:?}", report.issues);
     assert!(!halted(&engine, "private_sequence_unanchored"));
     assert!(!halted(&engine, "private_evidence_invalid"));
+}
+
+/// The documented fills snapshot with its PF_XBTUSD fill's `fee_currency`
+/// set to the contract's settlement currency (the example says BTC, which a
+/// USD contract does not book as a fee: that stays unknown). Derived here,
+/// not pinned.
+fn usd_fee_snapshot() -> Vec<u8> {
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&fixture("fills_snapshot.json")).unwrap();
+    snapshot["fills"][0]["fee_currency"] = "USD".into();
+    serde_json::to_vec(&snapshot).unwrap()
+}
+
+/// The documented fee `-0.00009142857` has more decimals than the contract's
+/// 4 money decimals. It is booked rounded to the nearest atom (`-1`, a
+/// rebate: the example pairs the negative fee with a `maker` fill and the
+/// positive one with a `taker` fill), and the exact rounding difference is
+/// kept (`fee_residual`, in 1e-18 units), so the reported value is not lost.
+/// Before the fix decoding failed with "precision loss".
+#[test]
+fn a_fee_finer_than_money_units_is_rounded_and_its_residual_kept() {
+    let b = binding("PF_XBTUSD");
+    let evidence = exchange_connectors::private::decode(&b, &usd_fee_snapshot())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let fill = &evidence.fills[0];
+    assert_eq!(fill.fee, Some(-1));
+    assert_eq!(fill.fee_residual, 8_571_430_000_000);
+    // As documented (fee_currency BTC on a USD contract): the fee is unknown,
+    // never zero.
+    let evidence =
+        exchange_connectors::private::decode(&b, &fixture("fills_snapshot.json")).unwrap();
+    assert_eq!(evidence.fills[0].fee, None);
+    assert_eq!(evidence.fills[0].fee_residual, 0);
 }

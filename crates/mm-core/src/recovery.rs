@@ -30,9 +30,39 @@ pub struct Snapshot {
     /// Account-adapter derived self-financing equivalent cash, with explicit
     /// contract units. This is not the raw derivatives wallet balance.
     pub equivalent_cash: i128,
+    /// Bound, in money atoms, on how far `equivalent_cash` may be from the
+    /// exact value because the venue reports amounts the money unit cannot
+    /// hold exactly (rounded wallet fields, an average entry price); see
+    /// the account adapter. Zero when exact; left out when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub equivalent_cash_tolerance: i128,
     pub money_decimals: u8,
     pub orders: Vec<OrderFact>,
     pub evidence_hash: String,
+}
+fn is_zero(v: &i128) -> bool {
+    *v == 0
+}
+/// Whether the account's `equivalent_cash` agrees with the ledger: the
+/// ledger's exact cash is its booked atoms minus the accumulated fee
+/// rounding residual (`Ledger::fee_residual`, `10^-18` units), and the two
+/// may differ by at most `equivalent_cash_tolerance` atoms. All in integers
+/// at `10^-18`; an overflow counts as a difference.
+fn cash_agrees(state: &State, snapshot: &Snapshot) -> bool {
+    let Some(scale) = trading_types::RESIDUAL_DECIMALS.checked_sub(snapshot.money_decimals) else {
+        return false;
+    };
+    let factor = 10i128.pow(u32::from(scale));
+    let diff = snapshot
+        .equivalent_cash
+        .checked_sub(state.ledger.cash_product_atoms)
+        .and_then(|d| d.checked_mul(factor))
+        .and_then(|d| d.checked_add(state.ledger.fee_residual()));
+    let allowed = snapshot.equivalent_cash_tolerance.checked_mul(factor);
+    match (diff, allowed) {
+        (Some(d), Some(a)) if a >= 0 => d.checked_abs().is_some_and(|d| d <= a),
+        _ => false,
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
@@ -80,7 +110,7 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
     if snapshot.position != state.ledger.position {
         issues.push("position_difference".into());
     }
-    if snapshot.equivalent_cash != state.ledger.cash_product_atoms {
+    if !cash_agrees(state, snapshot) {
         issues.push("equivalent_cash_difference".into());
     }
     if state.ledger.missing_fees() != 0 {
