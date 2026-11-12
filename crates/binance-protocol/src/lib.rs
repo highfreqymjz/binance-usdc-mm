@@ -35,31 +35,6 @@ impl DepthDelta {
         Ok(e)
     }
 }
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Unknown,
-    Rejected,
-    Throttled,
-    Banned,
-    Success,
-}
-/// Unrecognized server errors stay ambiguous; never infer a failed submit from timeout.
-pub fn classify(status: u16, message: &str) -> Outcome {
-    match status {
-        200..=299 => Outcome::Success,
-        429 => Outcome::Throttled,
-        418 => Outcome::Banned,
-        408 => Outcome::Unknown,
-        503 if message.contains("Service Unavailable")
-            || message.contains("Internal error; unable to process") =>
-        {
-            Outcome::Rejected
-        }
-        500..=599 => Outcome::Unknown,
-        400..=499 => Outcome::Rejected,
-        _ => Outcome::Unknown,
-    }
-}
 fn encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
