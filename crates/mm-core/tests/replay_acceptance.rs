@@ -319,7 +319,10 @@ fn full_trade_lifecycle_replay() {
         let mut receive_ns: u64 = 1_000_000_000;
         let mut seq: u64 = 1;
         engine
-            .process(book_snapshot_frame(seq, 1, receive_ns, 100_000, 100_010), seq)
+            .process(
+                book_snapshot_frame(seq, 1, receive_ns, 100_000, 100_010),
+                seq,
+            )
             .unwrap();
         seq += 1;
 
