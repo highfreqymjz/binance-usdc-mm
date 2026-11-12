@@ -373,6 +373,19 @@ impl Client {
     /// (general-info, SIGNED endpoints); Kraken signs it as `postData` with
     /// an empty nonce and the path without `/derivatives` (futures-rest
     /// guide, Authentication).
+    ///
+    /// Kraken state-changing POSTs: the two official sources disagree on
+    /// where the parameters go, and we keep them in the query. The endpoint
+    /// specifications (send-order, edit-order, cancel-order, get-order-status,
+    /// dead man's switch; read 2026-11-12) declare every parameter
+    /// `in: query` and define no request body. The futures-rest guide, "Calls
+    /// and Returns", says state-changing calls go as POST or PUT "with request
+    /// parameters submitted in the request body". Kraken's own clients on
+    /// GitHub (krakenfx/kraken-cli `futures/mod.rs`, krakenfx/api-go
+    /// `pkg/derivatives/rest.go`) send a POST's parameters as an
+    /// `application/x-www-form-urlencoded` body and sign that body. Which
+    /// placements the live venue accepts is unverified; only a demo or live
+    /// account can settle it.
     pub(crate) fn signed_parts(
         &self,
         path: &str,
