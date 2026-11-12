@@ -152,6 +152,42 @@ enum Mode {
         #[arg(long)]
         through: Option<u64>,
     },
+    /// Offline WAL write benchmark of the disk under --dir: the service's
+    /// journal path (evidence plus core WAL, evidence fsync barrier, group
+    /// commit, segment rotation) for --records records, then its files are
+    /// removed. Prints a JSON report; exits non-zero below
+    /// --require-records-per-s.
+    WalBench {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 100_000)]
+        records: u64,
+        /// Evidence payload filler bytes (265: frames of about 443 bytes, the
+        /// mean of live PF_XBTUSD evidence).
+        #[arg(long, default_value_t = 265)]
+        record_bytes: usize,
+        #[arg(long, default_value_t = 3)]
+        core_records_per_record: u32,
+        /// Core payload filler bytes (0: frames of about 185 bytes; live
+        /// PF_XBTUSD core frames average 177).
+        #[arg(long, default_value_t = 0)]
+        core_record_bytes: usize,
+        /// Take wal_group_commit, the segment size and maximum_record_bytes
+        /// from this service config instead of the flags below.
+        #[arg(long, conflicts_with_all = ["group_records", "group_age_ms", "segment_bytes", "no_group_commit"])]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        group_records: Option<usize>,
+        #[arg(long)]
+        group_age_ms: Option<u64>,
+        /// Fsync every record on its own (`wal_group_commit.enabled=false`).
+        #[arg(long)]
+        no_group_commit: bool,
+        #[arg(long, default_value_t = 67_108_864)]
+        segment_bytes: u64,
+        #[arg(long)]
+        require_records_per_s: Option<f64>,
+    },
     /// Normalize archived public book evidence. Optional WAL receives canonical facts only.
     Replay {
         #[arg(long)]
@@ -411,6 +447,64 @@ fn run() -> Result<()> {
                 *through,
             )?;
             write_json(&mut std::io::stdout().lock(), &written)
+        }
+        Mode::WalBench {
+            dir,
+            records,
+            record_bytes,
+            core_records_per_record,
+            core_record_bytes,
+            config,
+            group_records,
+            group_age_ms,
+            no_group_commit,
+            segment_bytes,
+            require_records_per_s,
+        } => {
+            let (group, segment_bytes, maximum_record_bytes) = if let Some(path) = config {
+                let c = exchange_connectors::daemon::load(path, cli.maximum_bytes)?;
+                (
+                    c.wal_group_commit,
+                    c.evidence_wal_segment_bytes.or(c.core_wal_segment_bytes),
+                    c.maximum_record_bytes,
+                )
+            } else {
+                let mut group = exchange_connectors::daemon::GroupCommitConfig {
+                    enabled: !no_group_commit,
+                    ..Default::default()
+                };
+                if let Some(n) = group_records {
+                    group.maximum_records = *n;
+                }
+                if let Some(n) = group_age_ms {
+                    group.maximum_age_ms = *n;
+                }
+                (group, Some(*segment_bytes), cli.maximum_bytes)
+            };
+            let mut report =
+                exchange_connectors::wal_bench::run(&exchange_connectors::wal_bench::Options {
+                    directory: dir.clone(),
+                    records: *records,
+                    record_bytes: *record_bytes,
+                    core_records_per_record: *core_records_per_record,
+                    core_record_bytes: *core_record_bytes,
+                    group,
+                    segment_bytes,
+                    maximum_record_bytes,
+                })?;
+            if let Some(required) = require_records_per_s {
+                report.required_records_per_s = Some(*required);
+                report.passed = Some(report.records_per_s >= *required);
+            }
+            write_json(&mut std::io::stdout().lock(), &report)?;
+            if report.passed == Some(false) {
+                return Err(format!(
+                    "wal-bench: {:.0} records/s is below the required {}",
+                    report.records_per_s,
+                    require_records_per_s.unwrap_or_default()
+                ));
+            }
+            Ok(())
         }
         Mode::Replay {
             input,
