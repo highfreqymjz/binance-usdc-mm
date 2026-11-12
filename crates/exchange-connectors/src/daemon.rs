@@ -1024,6 +1024,7 @@ pub(crate) fn run_claimed(
     )
 }
 /// Same service with an injected adapter registry (fixture streams in tests).
+#[cfg(test)]
 pub(crate) fn run_with(
     config: ConfigFile,
     resume: bool,
@@ -1107,6 +1108,7 @@ pub(crate) fn exit_before_stop(
     }
 }
 /// `run_with`, with a stand-in for the driver's fatal-stop exit (tests).
+#[cfg(test)]
 pub(crate) fn run_with_exit(
     config: ConfigFile,
     resume: bool,
@@ -1126,6 +1128,7 @@ pub(crate) fn run_with_exit(
     )
 }
 /// `run_with_exit`, with an injected wall clock (tests).
+#[cfg(test)]
 pub(crate) fn run_with_clock(
     config: ConfigFile,
     resume: bool,
