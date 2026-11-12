@@ -72,3 +72,80 @@ fn a_binance_config_from_exchange_info_passes_the_service_checks() {
     let example = daemon::load(&root().join("examples/binance-shadow.json"), 1 << 22).unwrap();
     assert!(instrument::validate(&example.binding, &raw).is_err());
 }
+
+#[test]
+fn ticks_that_are_not_powers_of_ten_give_the_grid_the_service_checks() {
+    // Synthetic variations of a live entry (no such contract is implied):
+    // the tick sets the price decimals and is a whole number of atoms.
+    let t = tempfile::tempdir().unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root().join("deploy/tests/fixtures/kraken-instruments.json")).unwrap(),
+    )
+    .unwrap();
+    for (tick, decimals, atoms) in [
+        (serde_json::json!(0.5), 1u8, 5i64),
+        (serde_json::json!(25), 0, 25),
+        (serde_json::json!(0.0025), 4, 25),
+        (serde_json::json!("0.000005"), 6, 5),
+    ] {
+        let mut v = snapshot.clone();
+        let entry = v["instruments"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|i| i["symbol"] == "PF_XBTUSD")
+            .unwrap();
+        entry["tickSize"] = tick.clone();
+        let raw = serde_json::to_vec(&v).unwrap();
+        let dir = t.path().join(format!("tick-{decimals}-{atoms}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instruments.json");
+        std::fs::write(&path, &raw).unwrap();
+        let config = mkconfig("kraken", "PF_XBTUSD", &path, &dir.join("run"));
+        config.validate().unwrap();
+        instrument::validate(&config.binding, &raw).unwrap();
+        let units = config.binding.contract.units();
+        assert_eq!(
+            (units.price_decimals, units.tick),
+            (decimals, atoms),
+            "{tick}"
+        );
+    }
+    // Binance: a tick with trailing zeros and one that is not a power of ten.
+    let info: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            root().join("crates/exchange-connectors/tests/fixtures/binance/exchangeInfo.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for (tick, decimals, atoms) in [("0.10", 1u8, 1i64), ("0.50", 1, 5)] {
+        let mut info = info.clone();
+        let s = &mut info["symbols"][0];
+        s["symbol"] = "BTCUSDC".into();
+        s["pair"] = "BTCUSDC".into();
+        s["quoteAsset"] = "USDC".into();
+        s["marginAsset"] = "USDC".into();
+        for f in s["filters"].as_array_mut().unwrap() {
+            if f["filterType"] == "PRICE_FILTER" {
+                f["tickSize"] = tick.into();
+                f["minPrice"] = "0.50".into();
+                f["maxPrice"] = "4529764.50".into();
+            }
+        }
+        let dir = t.path().join(format!("binance-{tick}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("info.json");
+        let raw = serde_json::to_vec(&info).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        let config = mkconfig("binance", "BTCUSDC", &path, &dir.join("run"));
+        config.validate().unwrap();
+        instrument::validate(&config.binding, &raw).unwrap();
+        let units = config.binding.contract.units();
+        assert_eq!(
+            (units.price_decimals, units.tick),
+            (decimals, atoms),
+            "{tick}"
+        );
+    }
+}

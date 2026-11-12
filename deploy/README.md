@@ -152,7 +152,8 @@ sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue kraken --symbol PF_LINKUSD --instr
 - 从交易所自己的合约规则精确推出 `units` 和 `limits`（`binding` 和 `core` 两处），不经过浮点：
   - Kraken：`tickSize` → 价格小数位和 tick；`contractValueTradePrecision` → 数量小数位（lot 1）；`maxPositionSize` → `max_quantity`；`contractSize` → 合约乘数。
   - Binance：`PRICE_FILTER`、`LOT_SIZE`、`MIN_NOTIONAL`（`MARKET_LOT_SIZE` 的 `stepSize` 必须和 `LOT_SIZE` 相同），与服务的 `binance_protocol::metadata::compile` 同一规则；另外按 `rateLimits` 改写 `x-mbx-*` 预算维度的容量，没有对应条目的维度保留示例值并提示。
-- 拒绝（退出码 2，不写文件）：合约不存在或出现多次；Kraken 不是 `tradeable`、`suspended`、`isExpired`、不是 `flexible_futures`；Binance 不是 `TRADING`、不是 `PERPETUAL`、不是 USDC；数值不是精确小数、不在网格上、超过 18 位小数。
+  - 两个交易所：价格小数位加数量小数位大于示例的 `money_decimals`（4）时，把 `money_decimals` 提高到两者之和，`initial_cash` 按同一金额换算。服务要求金额精度能精确表示价格乘数量，否则拒绝启动；2026-11-12 的 Kraken 合约列表里 197 个 PF_ 永续中有 93 个属于这种情况（例如 tick 0.00001、整张合约）。
+- 拒绝（退出码 2，不写文件）：合约不存在或出现多次；Kraken 不是 `tradeable`、`suspended`、`isExpired`、不是 `flexible_futures`、不是 `PF_` 永续（带 `lastTradingTime` 的 `FF_` 定期合约也是 `flexible_futures`，服务不接受）、`contractValueTradePrecision` 为负（最小单位是 10 张以上的合约，同一列表里有 12 个）；Binance 不是 `TRADING`、不是 `PERPETUAL`、不是 USDC；数值不是精确小数、不在网格上、超过 18 位小数。
 - 示例和输出都必须是公开只读配置（`private=false`；没有 `execution`、`control_socket`、`model_release`、`fee_schedule`；所有 capabilities 为 false），否则拒绝。
 - WAL、stop 文件、runlog、告警文件的路径都放在 `--out` 下。`mandate.provenance` 记录规则文件的 sha256。
 - 已有 `config.json` 时拒绝，除非加 `--replace`。注意：已有 WAL 的实例换了合约规则，`--resume` 会因绑定不一致而拒绝，那就该换一个新目录。
