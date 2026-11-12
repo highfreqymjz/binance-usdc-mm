@@ -60,10 +60,13 @@ fn run(failures: Vec<network::ConnectError>) -> (exchange_connectors::Result<()>
         stop: stop.clone(),
         tuning: Default::default(),
     };
+    let rest = production_client(&options);
     let result = stream::run_with_clock(
         options,
         Tuning::default(),
         &clock,
+        rest,
+        None,
         |_, _, _, _| match script.lock().unwrap().next() {
             Some(failure) => Err(failure),
             None => {
@@ -121,4 +124,16 @@ fn a_throttle_the_worker_does_not_wait_out_stops_the_process_from_restarting() {
     assert!(result.unwrap_err().contains("418"));
     assert!(network::throttle_stop().unwrap().contains("429"));
     assert_eq!(network::exit_code(), network::THROTTLE_STOP_EXIT);
+}
+
+/// The production REST client for a public session (never asked to send
+/// here: the tests' dialers and snapshots stand in for the venue).
+fn production_client(options: &stream::Options) -> exchange_connectors::rest::Client {
+    exchange_connectors::rest::Client::new(
+        options.venue,
+        options.environment,
+        Duration::from_millis(options.timeout_ms),
+        options.maximum_bytes,
+    )
+    .unwrap()
 }

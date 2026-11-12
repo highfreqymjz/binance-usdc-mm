@@ -172,9 +172,49 @@ fn now_ms() -> Result<u64> {
     )
     .map_err(|_| "UTC clock overflow".into())
 }
+/// The production session: the venue's REST client (depth snapshots and
+/// Binance listen keys), the account credentials from the environment for
+/// a private session, and the direct WebSocket dialer. The only place a
+/// stream session reads credentials.
 pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
     let tuning = options.tuning;
-    run_with_transport(options, tuning, network::connect, callback)
+    let client = Client::new(
+        options.venue,
+        options.environment,
+        Duration::from_millis(options.timeout_ms),
+        options.maximum_bytes,
+    )?;
+    let credentials = if options.private {
+        Some(Credentials::from_env(options.venue)?)
+    } else {
+        None
+    };
+    run_with_clock(
+        options,
+        tuning,
+        &SystemClock,
+        client,
+        credentials,
+        network::connect,
+        public_depth,
+        callback,
+    )
+}
+fn public_depth(client: &Client, symbol: &str) -> Result<crate::rest::Response> {
+    client.query(Query::Book, symbol, None, now_ms()?, None)
+}
+/// A public session's production REST client (`Client::new`); a private
+/// session needs credentials, which only `run` and `run_with_clock` take.
+fn public_client(options: &Options) -> Result<Client> {
+    if options.private {
+        return Err("a private session takes its credentials and client explicitly".into());
+    }
+    Client::new(
+        options.venue,
+        options.environment,
+        Duration::from_millis(options.timeout_ms),
+        options.maximum_bytes,
+    )
 }
 /// `run` with explicit liveness bounds and an injectable WebSocket dialer, so
 /// the read loop can be driven against a loopback server.
@@ -194,13 +234,7 @@ pub fn run_with_transport(
     ) -> std::result::Result<network::Feed, network::ConnectError>,
     callback: impl FnMut(Record) -> Result<()>,
 ) -> Result<()> {
-    run_with_io(
-        options,
-        tuning,
-        dial,
-        |client: &Client, symbol: &str| client.query(Query::Book, symbol, None, now_ms()?, None),
-        callback,
-    )
+    run_with_io(options, tuning, dial, public_depth, callback)
 }
 /// `run_with_transport` with an injectable REST depth snapshot as well
 /// (Binance public sessions), so a whole session can run against loopback.
@@ -216,9 +250,21 @@ pub fn run_with_io(
     snapshot: impl FnMut(&Client, &str) -> Result<crate::rest::Response>,
     callback: impl FnMut(Record) -> Result<()>,
 ) -> Result<()> {
-    run_with_clock(options, tuning, &SystemClock, dial, snapshot, callback)
+    let client = public_client(&options)?;
+    run_with_clock(
+        options,
+        tuning,
+        &SystemClock,
+        client,
+        None,
+        dial,
+        snapshot,
+        callback,
+    )
 }
-/// `run_with_io` on an injectable clock.
+/// `run_with_io` on an injectable clock, with the session's REST client
+/// (depth snapshots, Binance listen keys) and, for a private session, its
+/// credentials. Neither is built or read here.
 ///
 /// Connections are numbered from 0 and the number only grows: it names the
 /// connection in every record and in `Restart` requests. `reconnects` is a
@@ -229,10 +275,13 @@ pub fn run_with_io(
 /// after an ingress overload (`Options::overload`), neither add to the count
 /// nor clear it; a rotation also reconnects at once, without failure
 /// back-off.
+#[allow(clippy::too_many_arguments)]
 pub fn run_with_clock(
     options: Options,
     tuning: Tuning,
     time: &dyn Clock,
+    client: Client,
+    credentials: Option<Credentials>,
     mut dial: impl FnMut(
         &str,
         &str,
@@ -253,19 +302,13 @@ pub fn run_with_clock(
     let lifetime = tuning
         .connection_lifetime
         .or(venue_connection_lifetime(options.venue));
-    let cli = &options;
     let private = options.private;
-    let client = Client::new(
-        options.venue,
-        options.environment,
-        Duration::from_millis(options.timeout_ms),
-        options.maximum_bytes,
-    )?;
-    let credentials = if private {
-        Some(Credentials::from_env(cli.venue)?)
-    } else {
-        None
-    };
+    if client.venue != options.venue || client.environment != options.environment {
+        return Err("stream client does not match the session venue".into());
+    }
+    if private != credentials.is_some() {
+        return Err("a private session, and only a private session, takes credentials".into());
+    }
     let deadline = options.duration.unwrap_or(Duration::MAX);
     let started = options.origin;
     let cli = &options;
@@ -830,3 +873,5 @@ mod restart_tests {
         assert!(!restart.requested(2));
     }
 }
+#[cfg(test)]
+mod session_link_tests;

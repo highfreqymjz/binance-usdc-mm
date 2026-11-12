@@ -13,6 +13,7 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 
 - 命令行的 `--venue`、`--environment`、`--symbol` 必须和配置里的 `binding` 一致，否则拒绝启动。
 - 不加 `--seconds` 会一直运行。要停机，在另一个终端执行 `touch /tmp/kraken-shadow/stop`。
+- SIGTERM（`systemctl stop`、`kill`）和 SIGINT（Ctrl-C）走和 stop 文件相同的受控停机：锁存 `shutdown_requested`，按内核的退出计划撤单，写 `Stopped`。信号处理只置一个标志，服务主循环下一轮读到；第二个信号不改变什么。只有 SIGKILL（`kill -9`）会直接结束进程，这时没有 `Stopped` 记录，挂单交给交易所的 deadman。
 - 再次启动前先删掉 stop 文件，然后加 `--resume`，沿用原来的两个 WAL。
 - 只连接 `futures.kraken.com` 的公开 WebSocket。
 - 合约单位（价格 0 位小数、数量 4 位小数、tick 1、lot 1）取自试运行时 Kraken 公开的 instruments 接口。换合约或长期运行时，用 `deploy/bin/mm-mkconfig.py` 从 `query instruments` 的输出重新生成配置（见 `deploy/README.md`），不要手填。
@@ -101,9 +102,16 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 | `core.price_band_gate.safety_margin_bp` / `maximum_mark_age_ms` | 10 / 3000 | 合约有 `price_band` 时，新挂单和改单在激活、调度和发送前都按官方标记价检查：买价须不高于 `mark × up × (1 − 余量)`，卖价须不低于 `mark × down × (1 + 余量)`，全部是精确整数运算。标记价不存在或比当前时刻早超过 `maximum_mark_age_ms`（Binance 标记价流每秒一条）时同样扣住。扣住的报价不发送：未激活的等到过期作废，已准备的撤回（`WithdrawUnsent`）。撤单和减仓不受影响。余量须小于 10000，标记价时限须大于 0。 |
 | `binding.contract.fee_schedule`（`binance-service.json`） | maker 0 / taker 4000 millibp | 只是示例：USDC 永续当前促销费率（maker 0、taker 4 bp），交易所随时可改；做市返佣档是负的 maker 费（−0.1 到 −0.5 bp，即 −100 到 −500 millibp）。实盘必须换成该账户 `GET /fapi/v1/commissionRate` 的实际费率：恢复时若配置的 maker 或 taker 低于账户实际值就拒绝；启动时费率表不在有效期内也拒绝。运行中服务每轮按墙钟检查一次：过了 `expires_ms`（或墙钟回退到 `effective_ms` 之前）时，新报价被扣住（走模型不可用的路径：未发送的报价和改价作废），已挂的报价经撤单通道撤掉（只撤单，不减仓，不锁存 halt），runlog 记 `fee_schedule_expired`，告警 `fee_schedule_expired`。本次运行内不再恢复，模型输入恢复也不重新预热；换上有效的费率表重启后才恢复。`binding` 与 `core` 两处必须一致。 |
 | `core.requests.budget.limits` 中以 `x-mbx-` 开头的维度 | 示例未配置 | Binance 响应头 `X-MBX-USED-WEIGHT-1M`、`X-MBX-ORDER-COUNT-10S`、`X-MBX-ORDER-COUNT-1M` 按同名（小写）维度计入预算，只会抬高已用量。维度的 `window_ms` 必须等于头里的窗口（10s = 10000、1m = 60000），否则拒绝启动。 |
+| `core.requests.command_costs` 中的流请求种类 | `kraken-demo-execution.json`：`ws_connect`、`ws_message` 各 1 | 配了 `execution` 时，流 worker 的每次建连（`ws_connect`）、每条发出的消息（`ws_message`，含 ping 和 Kraken 的订阅）、Binance 的 listenKey 创建和续期（`listen_key`）以及 depth 快照（`public_read`）都要经过请求预算准入。缺少对应成本时每条连接都在第一次准入失败，所以启动时拒绝：Kraken 要求 `ws_connect`、`ws_message`，Binance 另要求 `public_read`、`listen_key`。 |
 | `core.requests.budget.throttle.margin_ms` / `maximum_ms` | 5000 / 259200000（3 天） | 限速响应（HTTP 429、418，Kraken `apiLimitExceeded`，Binance -1003/-1015）的冷却，见下文“限速冷却”。`maximum_ms` 必须不小于最长预算窗口加 `margin_ms`，否则拒绝启动。 |
-| `core.safety_policy.countdown_ms` / `delivery_budget_ms` / `renewal_interval_ms` | 示例 10000 / 100 / 3300 | 交易所侧 deadman：Binance `POST /fapi/v1/countdownCancelAll`（`countdownTime` 毫秒，文档权重 10），Kraken `cancelallordersafter`（`timeout` 整秒）。续期在上一次尝试（不论确认还是丢失）之后 `renewal_interval_ms` 到期，与是否还在报价无关；省略时取 `(countdown_ms − delivery_budget_ms) / 3`。启动时要求 `3 × renewal_interval_ms + delivery_budget_ms ≤ countdown_ms`，即连续丢失 2 次续期后，第 3 次重试只要在交付期限内确认，就赶在上一次确认的倒计时结束之前；否则拒绝启动。丢失是指请求出错、超时、非 2xx，或回执晚于 `delivery_budget_ms`：driver 记 runlog `deadman_renewal_lost` 后继续运行，下一次按间隔重试，不连发；同一时间只有一个续期在途。回执的倒计时或合约与请求不符仍然停机。报价只看最近一次确认的续期：距它的请求超过 `countdown_ms − delivery_budget_ms` 后不再发新挂单和改单（与没有续期时倒计时自然到期的处理相同），下一次确认后恢复。配了 `execution` 时还要求续期在 `command_costs.deadman` 计费的每个预算维度里最多占一半容量：每个窗口最多 `window_ms / renewal_interval_ms + 1` 次（示例 19 次/分钟）。Binance 按实际权重配置时，`x-mbx-used-weight-1m` 的 deadman 成本应为 10。 |
+| `core.safety_policy.countdown_ms` / `delivery_budget_ms` / `renewal_interval_ms` | 示例 10000 / 100 / 3300（纯公开示例，不发续期）；`kraken-demo-execution.json` 为 10000 / 500 / 3100 | 交易所侧 deadman：Binance `POST /fapi/v1/countdownCancelAll`（`countdownTime` 毫秒，文档权重 10），Kraken `cancelallordersafter`（`timeout` 整秒）。续期在上一次尝试（不论确认还是丢失）之后 `renewal_interval_ms` 到期，与是否还在报价无关；省略时取 `(countdown_ms − delivery_budget_ms) / 3`。启动时要求 `3 × renewal_interval_ms + delivery_budget_ms ≤ countdown_ms`，即连续丢失 2 次续期后，第 3 次重试只要在交付期限内确认，就赶在上一次确认的倒计时结束之前；否则拒绝启动。丢失是指请求出错、超时、非 2xx，或回执晚于 `delivery_budget_ms`：driver 记 runlog `deadman_renewal_lost` 后继续运行，下一次按间隔重试，不连发；同一时间只有一个续期在途。回执的倒计时或合约与请求不符仍然停机。报价只看最近一次确认的续期：距它的请求超过 `countdown_ms − delivery_budget_ms` 后不再发新挂单和改单（与没有续期时倒计时自然到期的处理相同），下一次确认后恢复。配了 `execution` 时还要求续期在 `command_costs.deadman` 计费的每个预算维度里最多占一半容量：每个窗口最多 `window_ms / renewal_interval_ms + 1` 次（示例 19 次/分钟）。Binance 按实际权重配置时，`x-mbx-used-weight-1m` 的 deadman 成本应为 10。 |
+| `core.safety_policy.delivery_budget_ms` 怎么选 | — | 续期回执必须在请求后 `delivery_budget_ms` 内被内核确认，否则算丢失、不算武装。它要盖住一次网络往返（冷连接还包括 TCP 和 TLS 握手），再加调度余量：落盘续期记录、工作线程交回结果、主循环在两批入站记录之间轮询到它（`rest::DELIVERY_SCHEDULING_MARGIN_MS` = 100 ms）。取法：在部署主机上测到交易所的往返时延 RTT，取 `delivery_budget_ms ≥ RTT + 100`，建议 `2 × RTT + 100`（留抖动），再按 `3 × renewal_interval_ms + delivery_budget_ms ≤ countdown_ms` 定续期间隔。示例 500 / 3100 适用于 RTT 不超过 400 ms 的链路。Binance 启动时用测时钟偏移的那次 `GET /fapi/v1/time` 的往返时延核对：不满足 `RTT + 100` 就拒绝启动，报错给出建议值。Kraken 启动时不测往返时延（也不测时钟），预算太小时每次续期都记 `deadman_renewal_lost`、永远不武装、不报价（安全方向），需要按 runlog 自查。 |
+| Kraken `cancelallordersafter` 回执 | — | 要求 `triggerTime − currentTime` 恰好等于请求的 `timeout`。文档（dead-mans-switch 页及 OpenAPI 的 `CancelAllOrdersAfterSuccessExample`）没有给出任何容差，唯一的示例恰好相差 timeout，所以不放宽。不相等时按“回执与请求不符”停机。 |
 | `core.safety_policy.health_ttl_ms` | 示例 20000 | 只表示 feed 活性：连接在最近这段时间内证明过自己活着。它不代表行情新鲜。 |
+
+### 风控和盈亏读的现金
+
+账本按账务单位记现金（`cash_product_atoms`），比账务单位更细的手续费和现金记录各自舍入，精确差额另记（`fee_residual` / `cash_residuals`）。每次舍入最多半个单位，费率和下单规模固定时会总朝一个方向偏（例如 maker 返佣 −0.0000914 每笔都记成 −0.0001）。所以亏损上限（`mark_loss_limit`、准入时的财富检查）、已消耗亏损（`consumed_loss`）和状态里的 `marked_wealth` 一律用精确现金（记账值减累计差额）向下取整到一个账务单位：不高于精确值，且差不到一个单位，与成交笔数无关。状态里的 `equivalent_cash` 仍是记账值；对账一直按精确值比较。给模型的现金观测仍是记账值（WAL 里记录的模型观测要与之逐位一致），它不参与上面这些风控判定。内核 `State` 的结构没有变，`STATE_VERSION` 不变。
 
 ## 限速冷却
 
@@ -135,6 +143,20 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown 
 - 打开 WAL 本身会写一条普通的 `Restart` 记录（和每次 `--resume` 一样），即使随后被拒绝。
 
 注意：`RequestThrottled`、`RequestThrottleSettled`、`ClearRequestCooldown` 是新的 core WAL 事件，本版本之前的二进制不认识。
+
+## 人工清除 `external_algo_order`（Binance）
+
+锁存原因：私有流收到 `ALGO_UPDATE`、`STRATEGY_UPDATE`、`GRID_UPDATE` 或 `CONDITIONAL_ORDER_TRIGGER_REJECT`。本系统从不下条件单、策略单或网格单；收到这类事件说明专用账户里有本系统不控制的挂单。状态为 NEW 的条件单由 Algo Service 持有、还没进撮合引擎，恢复读的挂单列表看不到它，所以对账不能证明它已经消失，这个 halt 不会被对账清除（`margin_call` 同理）。锁存期间不新增风险，内核按退出计划撤掉本系统的挂单，deadman 照常。
+
+本版本**没有**在运行中清除它的命令：生产控制口只接受 `status` 和 `trip`，halt 记在 core WAL 里，`--resume` 之后仍然锁存。清除步骤：
+
+1. 查明来源：在交易所自己的界面或官方接口里查看该账户、该合约的条件单/算法单（文档 “Current All Algo Open Orders (USER_DATA)”、“Query Algo Order”：`GET /fapi/v1/algoOrder`），以及策略交易和网格。找出并停掉下这些单的人或程序（这是专用账户，不应有）。
+2. 撤掉它们：例如 “Cancel All Algo Open Orders (TRADE)”：`DELETE /fapi/v1/algoOpenOrders`（参数 `symbol`），用交易所界面或另一个已授权的工具，不经本服务。再确认该合约没有本系统以外的普通挂单。
+3. 停服务：`touch <stop_file>` 或 `systemctl stop`（SIGTERM，同一条受控停机路径），等它退出，确认 evidence WAL 最后一条是 `Stopped`。
+4. 平仓并撤掉剩余挂单（在交易所侧手工完成），记下账户此刻的等价现金。
+5. 从新的 WAL 重新起算：保留旧的 `core_wal` / `evidence_wal` 供审计，配置里换新路径；`core.initial_cash` 改为第 4 步的等价现金，`execution.recovery.inception_ms` / `retained_since_ms` 改为重新起算的时刻；不带 `--resume` 启动。首轮恢复必须在无 issue 的情况下完成（runlog `recovery_completed`），之后才会报价。
+
+这条路径会丢掉旧 WAL 里的对账水位线和请求预算记录，需要人工操作；把它变成一条离线命令（像 `clear-request-cooldown` 那样要求 `--note`，并要求一次此后完整、无 issue 的对账）需要统筹另行设计。
 
 ## 停机后重启（`--resume`）
 
@@ -176,14 +198,36 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 
 ## 配了 execution 才有的约束
 
-这三个示例都没有 `execution`。配了 `execution` 时，启动前必须满足：
+上面四个服务和影子示例都没有 `execution`。`kraken-demo-execution.json` 是唯一带 `execution` 的示例：demo 环境、合成规则、`emergency_only=true`（只做保护：撤单、减仓、deadman、对账，从不报价），它会读凭据。它能通过下面全部校验（有测试固定），**未经实网验证**；里面的 `inception_ms` / `retained_since_ms` 是占位值，要改成账户开始由本系统管理的时刻（离启动越近，首轮恢复读的历史越少，越不容易超过 `maximum_cycle_ms`）；`account` 预算容量 2400/分钟也是合成值，要换成交易所实际限额。
+
+配了 `execution` 时，启动前必须满足：
 
 - `private=true`。
 - 除非 `emergency_only`，必须有 `model_release`，而且 `model_release.maximum_market_age_ns` 不超过 3 秒。
 - `execution.recovery.health_ttl_ms` 不超过 5000 ms。
 - `execution.clock_check_interval_ms`（默认 300000）大于 0。
+- 时序互相一致（`daemon::validate_execution_timing`，报错时写明是哪几个值冲突）：
+  - `execution.maximum_admission_ms` 不小于 `timeout_ms`（请求在准入上限内一定结束），`execution.lease_ms` 大于 3 × `maximum_admission_ms`；
+  - `maximum_admission_ms` 和 `ping_interval_ms` 都小于 `execution.recovery.health_ttl_ms`；
+  - `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms < health_ttl_ms`。原因：deadman 续期只有在“现在准入、最晚 `maximum_admission_ms` 后结束”仍早于所有健康截止时间时才发送。账户健康从一次恢复提交起持续 `health_ttl_ms`；它带的传输健康从提交前最后一次心跳算起，安静连接上最多早一个 `ping_interval_ms`；下一次提交最晚在 `refresh_ms` 之后，再加一个在途写入推迟的开始（`maximum_admission_ms`），再加整轮恢复（`maximum_cycle_ms`）。示例：400 + 2000 + 500 + 2 × 1000 = 4900 < 5000。
+  - `maximum_cycle_ms` 大于 `ping_interval_ms`：恢复提交前要等账户读完之后私有流的下一个帧（见下文“恢复的覆盖水位线”），安静连接上最多等一个 ping 间隔。
+  - 恢复每 `refresh_ms` 最多开始一轮，每轮至少发 `auto_recovery::minimum_queries_per_cycle` 个查询（Kraken 10 个，Binance 12 个，绑定费率表时 13 个）；它们和 deadman 续期合计，在 `command_costs` 计费的每个预算维度里最多占四分之三容量，其余留给下单和撤单。超出时恢复会等预算、超过 `maximum_cycle_ms`，这一轮作废重来，账户一直锁着，所以启动前就拒绝。
+- 运行中如果续期仍然赶上健康快到期（例如心跳比 `ping_interval_ms` 晚到），driver 跳过这一轮续期并立即开始一轮恢复来刷新健康（每次健康观测最多一次），runlog 记 `deadman_renewal_lost`（detail 写明“renewal skipped”），不再停机。少续一次是安全方向：交易所的倒计时更早到期，距上次确认超过 `countdown_ms − delivery_budget_ms` 后也不再发新挂单。
 
 否则拒绝启动。
+
+### 交易所侧终止的订单与恢复退避
+
+- 交易所自己结束的订单（deadman 倒计时撤单、强平、管理员撤单、到期）：恢复读到它在订单历史（Binance 另有逐单查询）里的终态记录，且方向、总量、已成交量与内核一致、内核没有在途命令时，写内核事件 `OrderClosed`，订单收敛为终态，对账不再报 `order_difference`。成交量不一致时先补成交，订单保持原状由对账报告。订单仅仅不在活动挂单列表里，不算终态证据。
+- Kraken `open_orders` 的移除消息（只有 `order_id`、`is_cancel`、`reason`，如 `dead_man_switch`）解码为移除事实，锁存 `account_refresh_required`，促使恢复去读该订单的终态。
+- 恢复以 `AccountChanged` 结束时不再立即重跑：下一轮推迟 `refresh_ms`，之后每次连续失败翻倍，最长 60000 ms；成功一次就复位。连续 8 轮（约 255 个 `refresh_ms`）都没对上，锁存 halt `recovery_not_converging`：不再新增风险，内核的退出计划撤掉挂单；恢复仍按上限间隔重试，第一次完整、无 issue 的对账自动清除它。
+- 一轮恢复的某次读取失败（非 2xx、响应体不完整、传输失败、读取线程丢失）或整轮超过 `maximum_cycle_ms` 时，这一轮作废：它还没有提交任何东西，账户保持原来的锁定状态；仍在途的读取被放弃（其尝试记为未解决）。runlog 记 `recovery_abandoned`，detail 写原因；下一轮按与 `AccountChanged` 相同的退避推迟，连续次数也计入同一个 `recovery_not_converging` 上限。之前这类失败会让 driver 致命停机且不先撤单。失去授权、合规停机、与内核矛盾的证据仍然停机。
+- 注意：`OrderClosed` 是新的 core WAL 事件，本版本之前的二进制不认识它（内核 `State` 的结构没有变，`STATE_VERSION` 不变）。
+
+### 恢复的覆盖水位线和完整性
+
+- 水位线在读账户之前记录（各私有源的内核帧计数），`private/transport` 取最后一次账户读取结束时的计数加 1：提交前私有流必须在 REST 快照之后至少再来一帧（心跳或数据），证明它在快照之后仍然活着、覆盖了快照。没来就等（在 `maximum_cycle_ms` 之内），内核对账时再核对一次，不满足报 `private_overlap:<源>`。
+- `fills_complete`、`cash_complete`、`orders_complete` 按历史分页是否读到末尾如实填写：某类历史读满 `maximum_pages` 页还没读完，该类标为不完整，内核报 `*_not_complete`，这一轮不对上（按上文退避重试）。以前这种情况是 driver 致命停机。
 
 ### 运行中复测交易所时钟（Binance）
 

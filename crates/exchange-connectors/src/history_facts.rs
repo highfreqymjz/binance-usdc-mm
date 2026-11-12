@@ -92,6 +92,7 @@ pub fn fills(
     Ok(PrivateEvidence {
         fills,
         orders: vec![],
+        removed: vec![],
         raw: serde_json::from_slice(&raw).map_err(|e| e.to_string())?,
         evidence_hash,
     })

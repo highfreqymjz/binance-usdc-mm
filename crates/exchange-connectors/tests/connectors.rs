@@ -574,6 +574,24 @@ fn deadman_receipt_checks_scope_and_exact_duration() {
         .is_err()
     );
 }
+/// The documented `cancelallordersafter` success example (fixture README):
+/// `triggerTime` is exactly `currentTime` plus the 60 s timeout, to the
+/// millisecond. The page documents no tolerance, so none is allowed: a
+/// receipt one millisecond off is not a confirmation of this countdown.
+/// Documentation example, not verified against a live venue.
+#[test]
+fn documented_kraken_deadman_receipt_confirms_exactly_its_timeout() {
+    let b = binding(Venue::Kraken);
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/kraken/rest/cancelallordersafter.json"
+    ))
+    .unwrap();
+    service::validate_deadman_response(&b, 60_000, &response(doc.clone())).unwrap();
+    assert!(service::validate_deadman_response(&b, 59_000, &response(doc.clone())).is_err());
+    let mut off = doc;
+    off["status"]["triggerTime"] = "2018-06-19T16:52:23.840Z".into();
+    assert!(service::validate_deadman_response(&b, 60_000, &response(off)).is_err());
+}
 #[test]
 fn service_attempts_are_durable_and_unknown_debits_survive() {
     use mm_core::{

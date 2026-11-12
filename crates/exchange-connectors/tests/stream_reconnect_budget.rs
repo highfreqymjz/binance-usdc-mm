@@ -179,10 +179,13 @@ fn drive(reconnects: u32, script: impl Fn(u32) -> Option<Step> + Sync) -> Run {
         ..Tuning::default()
     };
     let step = |n: u32| script(n).expect("the worker stopped before this connection");
+    let rest = production_client(&options);
     let result = stream::run_with_clock(
         options,
         tuning,
         &clock,
+        rest,
+        None,
         |_host, path, timeout, maximum_bytes| {
             if step(current.load(Ordering::SeqCst)) == Step::Fail {
                 return Err(network::ConnectError::Transport(
@@ -396,10 +399,13 @@ fn the_reset_bound_must_be_positive() {
         reconnect_reset_after: Duration::ZERO,
         ..Tuning::default()
     };
+    let rest = production_client(&options);
     let error = stream::run_with_clock(
         options,
         tuning,
         &clock,
+        rest,
+        None,
         |_, _, _, _| panic!("no dial with invalid tuning"),
         |_, _| panic!("no snapshot with invalid tuning"),
         |_| Ok(()),
@@ -514,10 +520,13 @@ fn a_rotation_before_the_connection_is_ready_counts_against_the_budget() {
         reconnect_reset_after: RESET_AFTER,
         ..Tuning::default()
     };
+    let rest = production_client(&options);
     let result = stream::run_with_clock(
         options,
         tuning,
         &clock,
+        rest,
+        None,
         |_host, path, timeout, maximum_bytes| {
             network::connect_at(
                 "localhost",
@@ -555,4 +564,16 @@ fn a_rotation_before_the_connection_is_ready_counts_against_the_budget() {
         disconnects.iter().all(|r| r == CONNECTION_LIFETIME),
         "{disconnects:?}"
     );
+}
+
+/// The production REST client for a public session (never asked to send
+/// here: the tests' dialers and snapshots stand in for the venue).
+fn production_client(options: &stream::Options) -> exchange_connectors::rest::Client {
+    exchange_connectors::rest::Client::new(
+        options.venue,
+        options.environment,
+        Duration::from_millis(options.timeout_ms),
+        options.maximum_bytes,
+    )
+    .unwrap()
 }

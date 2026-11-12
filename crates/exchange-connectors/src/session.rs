@@ -617,6 +617,7 @@ impl Session {
         // leaves the position unconfirmed: reconcile before any new risk.
         if external > 0
             || !evidence.orders.is_empty()
+            || !evidence.removed.is_empty()
             || matches!(v["feed"].as_str(), Some("open_positions" | "balances"))
             || matches!(
                 v["e"].as_str(),
@@ -827,6 +828,10 @@ impl Session {
     pub fn set_clear_clock_halt_on_reconcile(&mut self, clear: bool) {
         self.clear_clock_halt_on_reconcile = clear;
     }
+    #[cfg(test)]
+    pub(crate) fn clears_clock_halt_on_reconcile(&self) -> bool {
+        self.clear_clock_halt_on_reconcile
+    }
     /// Halts a complete reconciliation clears.
     pub(crate) fn reconcile_clears(&self) -> Vec<&'static str> {
         let mut halts = vec![
@@ -841,6 +846,9 @@ impl Session {
             // Recovery reads accountConfig and symbolConfig again, and does
             // not commit if a config update arrived after that read.
             ACCOUNT_MODE_HALT,
+            // Latched after too many unconverged cycles; a clean one is the
+            // convergence it waited for.
+            crate::driver::RECOVERY_NOT_CONVERGING_HALT,
         ];
         if self.clear_shutdown_on_reconcile {
             halts.push(mm_core::engine::SHUTDOWN_HALT);

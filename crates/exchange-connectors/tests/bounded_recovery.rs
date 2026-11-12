@@ -170,6 +170,12 @@ struct Venue0 {
     /// The USDC wallet as the venue writes it (8 decimals), if not
     /// `wallet_atoms` at the money unit.
     wallet_text: Option<&'static str>,
+    /// The private stream sends a heartbeat once the account reads are
+    /// done (set by the mark query, which follows them), as a live
+    /// connection does within a ping interval. Off: a stream silent since
+    /// before the REST snapshot.
+    heartbeat_after_reads: bool,
+    reads_done: bool,
 }
 
 fn ok(body: Value) -> Response {
@@ -295,7 +301,10 @@ impl Io for Venue0 {
                 }
             },
             Query::OpenOrders => Value::Array(self.open_orders.clone()),
-            Query::Mark => json!({"symbol": "BTCUSDC", "markPrice": "100.0"}),
+            Query::Mark => {
+                self.reads_done = true;
+                json!({"symbol": "BTCUSDC", "markPrice": "100.0"})
+            }
             _ => return Err("unexpected synthetic query".into()),
         }))
     }
@@ -344,6 +353,8 @@ fn venue() -> Venue0 {
         open_orders: vec![],
         position: None,
         wallet_text: None,
+        heartbeat_after_reads: true,
+        reads_done: false,
     }
 }
 
@@ -369,7 +380,11 @@ fn round(
     let mut recovery = Recovery::new(binding(), policy(), io.now_ns, end_ms)?;
     for _ in 0..10_000 {
         match recovery.step(engine, session, io, None)? {
-            Progress::Pending => {}
+            Progress::Pending => {
+                if std::mem::take(&mut io.reads_done) && io.heartbeat_after_reads {
+                    session.transport(engine, true, io.now_ns)?;
+                }
+            }
             Progress::Recovered => return Ok(std::mem::take(&mut io.log)),
             Progress::AccountChanged => return Err("synthetic account changed".into()),
         }
@@ -660,4 +675,41 @@ fn a_first_api_rebate_finer_than_the_money_unit_is_booked_and_reconciles() {
     assert_eq!(ledger.cash_product_atoms, 10000000 + 123);
     assert_eq!(ledger.fee_residual(), -4_567 * 10i128.pow(10));
     assert!(engine.state().recovery.as_ref().unwrap().issues.is_empty());
+}
+
+/// Audit 2026-11-11 (P4): the overlap watermark was read from the state it
+/// was checked against, so "the private stream covers the REST snapshot"
+/// always held. It is now the private transport cursor when the account
+/// reads ended, plus one: a stream silent since before the snapshot does
+/// not commit; one frame after it does. Synthetic venue, not a live one.
+#[test]
+fn a_private_stream_silent_since_the_snapshot_does_not_cover_it() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    io.heartbeat_after_reads = false;
+    let error = round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap_err();
+    assert_eq!(error, "recovery did not finish");
+    assert!(
+        engine.state().recovery.is_none(),
+        "no reconciliation committed"
+    );
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+    assert!(engine.state().recovery.as_ref().unwrap().issues.is_empty());
+}
+
+/// The overlap requirement itself: every private cursor where it was before
+/// the reads, the transport one frame past where it was after them.
+#[test]
+fn the_overlap_requires_one_private_frame_after_the_reads() {
+    let before = BTreeMap::from([
+        ("private/transport".to_string(), 4),
+        ("private/fills".to_string(), 2),
+    ]);
+    let w = exchange_connectors::auto_recovery::overlap_watermarks(&before, 6).unwrap();
+    assert_eq!(w["private/transport"], 7);
+    assert_eq!(w["private/fills"], 2);
 }

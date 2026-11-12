@@ -1,0 +1,11 @@
+{
+  "-1000": "An unknown error occured while processing the request.",
+  "-1003": "Too many requests; current limit is %s requests per minute. Please use the websocket for live updates to avoid polling the API.",
+  "-1008": "Request throttled by system-level protection. Reduce-only/close-position orders are exempt. Please try again.",
+  "-1021": "Timestamp for this request is outside of the recvWindow.",
+  "-1022": "Signature for this request is not valid.",
+  "-1125": "This listenKey does not exist.",
+  "-2011": "Unknown order sent",
+  "-2013": "Order does not exist.",
+  "-5022": "Due to the order could not be executed as maker, the Post Only order will be rejected."
+}
