@@ -83,6 +83,14 @@ pub struct Driver {
     bootstrapped: bool,
     recovery: Option<crate::auto_recovery::Recovery>,
     last_recovery_ns: u64,
+    /// The health observation (`observed_ns`) for which a skipped deadman
+    /// renewal last forced a recovery cycle (`renewal_fits_health`).
+    refresh_forced_for: Option<Option<u64>>,
+    /// No renewal is attempted before this (a renewal the request budget
+    /// refused).
+    renewal_deferred_until_ns: u64,
+    /// Spacing of recovery cycles that keep ending in `AccountChanged`.
+    backoff: RecoveryBackoff,
     reads: crate::service::AsyncReads,
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
@@ -99,26 +107,44 @@ pub struct Driver {
     recovery_round: Option<(Instant, u64)>,
     /// Periodic venue clock check (Binance only).
     clock_check: Option<crate::clock_check::ClockCheck>,
+    /// Times the periodic clock measurements.
+    probe: ClockProbe,
+}
+/// Local wall clock (UTC ms) that times the venue clock measurements: the
+/// send and receive times around each Binance `GET /fapi/v1/time`. Outside
+/// tests `ClockProbe::system` is the only constructor.
+#[derive(Clone)]
+pub(crate) struct ClockProbe {
+    wall_ms: std::sync::Arc<dyn Fn() -> Result<u64> + Send + Sync>,
+}
+impl ClockProbe {
+    pub(crate) fn system() -> Self {
+        Self {
+            wall_ms: std::sync::Arc::new(crate::rest::system_wall_ms),
+        }
+    }
+    /// A scripted wall clock (test builds only).
+    #[cfg(test)]
+    pub(crate) fn scripted(wall_ms: impl Fn() -> Result<u64> + Send + Sync + 'static) -> Self {
+        Self {
+            wall_ms: std::sync::Arc::new(wall_ms),
+        }
+    }
+    pub(crate) fn wall_ms(&self) -> Result<u64> {
+        (self.wall_ms)()
+    }
+}
+/// What the driver reaches the venue with, built by its caller: the REST
+/// client (also used for the startup clock query), the account
+/// credentials, and the wall clock that times clock measurements. The
+/// driver itself reads no environment variable and opens no client.
+pub(crate) struct Link {
+    pub client: Client,
+    pub credentials: Credentials,
+    pub probe: ClockProbe,
 }
 impl Driver {
-    pub fn new(
-        config: Config,
-        binding: &Binding,
-        origin: Instant,
-        base_ns: u64,
-        timeout_ms: u64,
-        maximum_bytes: usize,
-    ) -> Result<Self> {
-        Self::with_claim(
-            config,
-            binding,
-            origin,
-            base_ns,
-            timeout_ms,
-            maximum_bytes,
-            None,
-        )
-    }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_claim(
         config: Config,
         binding: &Binding,
@@ -126,7 +152,9 @@ impl Driver {
         base_ns: u64,
         timeout_ms: u64,
         maximum_bytes: usize,
+        delivery_budget_ms: u64,
         claimed: Option<u64>,
+        link: Link,
     ) -> Result<Self> {
         if config.owner.is_empty()
             || config.clock_epoch.is_empty()
@@ -139,22 +167,28 @@ impl Driver {
         {
             return Err("invalid driver lease/write bounds".into());
         }
-        let credentials = Credentials::from_env(binding.venue)?;
-        let client = Client::new(
-            binding.venue,
-            binding.environment,
-            std::time::Duration::from_millis(timeout_ms),
-            maximum_bytes,
-        )?;
+        let Link {
+            client,
+            credentials,
+            probe,
+        } = link;
+        // The lease and admission bounds above assume this client's timeout.
+        if client.venue != binding.venue
+            || client.environment != binding.environment
+            || client.timeout() != std::time::Duration::from_millis(timeout_ms)
+        {
+            return Err("driver client does not match the binding and timeout".into());
+        }
         // Every request's accounting interval assumes the local clock is
         // within server_uncertainty_ms of the venue's. Measure it once before
         // any signed request, and refuse to start when it is not, or when
         // signed requests would fall outside recvWindow.
         let clock_check = if binding.venue == crate::Venue::Binance {
-            crate::rest::check_binance_clock(
-                client.binance_clock_offset()?,
-                config.server_uncertainty_ms,
-            )?;
+            let offset = client.binance_clock_offset_with(&|| probe.wall_ms())?;
+            crate::rest::check_binance_clock(offset, config.server_uncertainty_ms)?;
+            // upper - lower = received - sent: the measured round trip.
+            let round_trip = u64::try_from(offset.1 - offset.0).map_err(|_| "round trip sign")?;
+            crate::rest::check_delivery_budget(delivery_budget_ms, round_trip)?;
             Some(crate::clock_check::ClockCheck::new(
                 config.clock_check_interval_ms,
                 config.server_uncertainty_ms,
@@ -205,6 +239,9 @@ impl Driver {
             bootstrapped: false,
             recovery: None,
             last_recovery_ns: 0,
+            refresh_forced_for: None,
+            renewal_deferred_until_ns: 0,
+            backoff: RecoveryBackoff::default(),
             reads: crate::service::AsyncReads::default(),
             protection: crate::service::AsyncReads::default(),
             dispatch: None,
@@ -219,6 +256,7 @@ impl Driver {
             runlog: crate::runlog::RunLog::disabled(),
             recovery_round: None,
             clock_check,
+            probe,
         })
     }
     pub fn set_runlog(&mut self, runlog: crate::runlog::RunLog) {
@@ -239,6 +277,23 @@ impl Driver {
                 .value("requests", service.saturating_sub(first));
         } else {
             return;
+        }
+        self.runlog.emit(event);
+    }
+    /// A recovery cycle given up on a failed or late read.
+    fn note_recovery_failed(&mut self, engine: &Engine, reason: &str) {
+        use crate::runlog::{Category, Event, Reason};
+        let service = engine.state().last_service_id;
+        let mut event = Event::new(Category::Recovery, Reason::RecoveryAbandoned)
+            .wal_seq(engine.state().sequence)
+            .detail(reason);
+        if let Some((started, first)) = self.recovery_round.take() {
+            event = event
+                .value(
+                    "duration_ns",
+                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                )
+                .value("requests", service.saturating_sub(first));
         }
         self.runlog.emit(event);
     }
@@ -393,6 +448,7 @@ impl Driver {
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
+        now: Instant,
         wall_ms: u64,
     ) -> Result<()> {
         use crate::clock_check::Outcome;
@@ -401,6 +457,7 @@ impl Driver {
             return Ok(());
         };
         let client = self.client.clone();
+        let probe = self.probe.clone();
         let mut finish = |engine: &mut Engine, id, evidence, status, retry| {
             self.finish_stream(engine, id, evidence, status, retry)
         };
@@ -408,22 +465,20 @@ impl Driver {
             Some(outcome) => Ok(Some(outcome)),
             None => check.start(
                 engine,
-                Instant::now(),
+                now,
                 wall_ms,
                 |engine| {
                     self.admit_stream(engine, mm_core::service::Kind::PublicRead)
                         .map(|ticket| ticket.id)
                 },
                 move || {
-                    client
-                        .binance_server_time()
-                        .map(
-                            |(response, sent_ms, received_ms)| crate::clock_check::Measured {
-                                response,
-                                sent_ms,
-                                received_ms,
-                            },
-                        )
+                    client.binance_server_time_with(&|| probe.wall_ms()).map(
+                        |(response, sent_ms, received_ms)| crate::clock_check::Measured {
+                            response,
+                            sent_ms,
+                            received_ms,
+                        },
+                    )
                 },
             ),
         });
@@ -563,6 +618,48 @@ impl Driver {
             .plan_exit(engine, now)?
             .then_some(crate::session::Step::Progress))
     }
+    /// Whether a due deadman renewal may be sent now: admitted at `now`, it
+    /// completes within `maximum_admission_ms`, before any health deadline
+    /// (`deadman_write_fits`). When it does not, the renewal is skipped,
+    /// never a fatal stop: not renewing is the safe direction (the venue
+    /// countdown runs out sooner, and quoting stops once the last confirmed
+    /// renewal ages out). Health is then refreshed by an immediate recovery
+    /// cycle, once per health observation so a health that cannot get
+    /// fresher (e.g. a stale heartbeat) does not spin recovery. A
+    /// configuration that passes `daemon::validate_execution_timing` does
+    /// not get here in steady state.
+    fn renewal_fits_health(&mut self, engine: &Engine, now: u64) -> Result<bool> {
+        let admission_ns = self
+            .config
+            .maximum_admission_ms
+            .checked_mul(1_000_000)
+            .ok_or("write bound overflow")?;
+        let health = engine.state().health.as_ref();
+        // The kernel refuses a renewal request while its feeds are not
+        // usable for risk; that is a skipped renewal, not a fatal stop.
+        let feeds = engine
+            .state()
+            .system_health
+            .as_ref()
+            .is_none_or(|h| h.risk_usable(now));
+        if feeds && deadman_write_fits(health, now, admission_ns)? {
+            return Ok(true);
+        }
+        let observed = health.map(|h| h.observed_ns);
+        if self.refresh_forced_for != Some(observed) {
+            self.refresh_forced_for = Some(observed);
+            self.last_recovery_ns = 0;
+            self.runlog.emit(
+                crate::runlog::Event::new(
+                    crate::runlog::Category::Gate,
+                    crate::runlog::Reason::DeadmanRenewalLost,
+                )
+                .wal_seq(engine.state().sequence)
+                .detail("renewal skipped: health expires within maximum_admission_ms; refreshing"),
+            );
+        }
+        Ok(false)
+    }
     pub fn mutation_inflight(&self) -> bool {
         self.dispatch.is_some() || self.protection.write_pending()
     }
@@ -673,7 +770,7 @@ impl Driver {
                 },
             ));
         }
-        self.check_clock(engine, session, timestamp)?;
+        self.check_clock(engine, session, Instant::now(), timestamp)?;
         let mut next_budget = engine.state().requests.budget.clone();
         next_budget.retire_completed(time)?;
         next_budget.retire_service_windows(time)?;
@@ -704,41 +801,23 @@ impl Driver {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("command id overflow")?;
-        if self.protection.write_pending()
-            || matches!(
-                engine.next_work(now, next_id)?,
-                mm_core::engine::Work::RenewDeadman
-            )
-        {
+        // Feed health is derived from committed facts when a frame is
+        // applied; a recovery committed between frames leaves it describing
+        // the account before it. Derive it now, so the scheduler and the
+        // kernel's own checks judge the same health.
+        if !self.protection.write_pending() {
+            session.refresh_health(engine, now)?;
+        }
+        let renew = self.protection.write_pending()
+            || (now >= self.renewal_deferred_until_ns
+                && matches!(
+                    engine.next_work(now, next_id)?,
+                    mm_core::engine::Work::RenewDeadman
+                )
+                && self.renewal_fits_health(engine, now)?);
+        if renew {
             let countdown = engine.state().config.safety_policy.countdown_ms;
             let wire = crate::service::deadman_request(&session.binding, countdown)?;
-            if !self.protection.write_pending() {
-                let deadline = now
-                    .checked_add(
-                        self.config
-                            .maximum_admission_ms
-                            .checked_mul(1_000_000)
-                            .ok_or("write bound overflow")?,
-                    )
-                    .ok_or("write deadline overflow")?;
-                let h = engine
-                    .state()
-                    .health
-                    .as_ref()
-                    .ok_or("deadman health unavailable")?;
-                if [
-                    h.valid_until_ns,
-                    h.public_valid_until_ns,
-                    h.private_valid_until_ns,
-                    h.strategy_valid_until_ns,
-                    h.transport_valid_until_ns,
-                ]
-                .iter()
-                .any(|t| deadline >= *t)
-                {
-                    return Err("deadman health expires before bounded write".into());
-                }
-            }
             let proof = crate::service::WriteAuthority {
                 path: self.config.authority.clone(),
                 owner: self.config.owner.clone(),
@@ -803,6 +882,15 @@ impl Driver {
                     }
                 }
                 Err(reason) if reason == crate::service::READ_PENDING => {}
+                Err(reason) if budget_refused(&reason) => {
+                    // The request budget had no room: nothing was recorded or
+                    // sent (`Engine::apply` is atomic). A skipped renewal, the
+                    // safe direction, retried after a short pause.
+                    self.renewal_deferred_until_ns = now
+                        .checked_add(RENEWAL_RETRY_NS)
+                        .ok_or("renewal retry overflow")?;
+                    self.note_renewal_lost(engine, &reason);
+                }
                 Err(reason) => {
                     if !renewal_lost(engine, before, self.protection.completed_id()) {
                         return Err(reason);
@@ -832,8 +920,9 @@ impl Driver {
             // Trip already invalidates health. Persistent operational halts
             // (shutdown/takeover) must not cause an endless recovery loop after
             // a successful account check and starve the safety continuation.
-            let needs_recovery = engine.state().health.is_none()
-                || now.saturating_sub(self.last_recovery_ns) >= interval;
+            let needs_recovery = self.backoff.ready(now)
+                && (engine.state().health.is_none()
+                    || now.saturating_sub(self.last_recovery_ns) >= interval);
             if needs_recovery && self.recovery.is_none() {
                 self.recovery = Some(crate::auto_recovery::Recovery::new(
                     session.binding.clone(),
@@ -877,19 +966,31 @@ impl Driver {
                 let progress = match recovery.step(engine, session, &mut io, strategy) {
                     Ok(progress) => progress,
                     Err(reason)
-                        if matches!(
-                            reason.as_str(),
-                            crate::service::READ_PENDING
-                                | "shared venue request capacity exceeded"
-                                | "shared venue token capacity exceeded"
-                                | "venue throttle/ban cooldown active"
-                                | "updated counter exceeds remaining capacity"
-                        ) =>
+                        if reason == crate::service::READ_PENDING || budget_refused(&reason) =>
                     {
                         self.recovery = Some(recovery);
                         return Ok(crate::session::Step::NeedsEvidence(
                             mm_core::engine::Work::Reconcile,
                         ));
+                    }
+                    Err(reason) if recovery_cycle_failed(&reason) => {
+                        // The cycle's reads are incomplete: nothing of it was
+                        // committed and the account stays as locked as it
+                        // was. A read still in flight is abandoned (its
+                        // attempt stays unresolved). Retried after the same
+                        // growing delay as an account change, and bounded
+                        // by the same halt; a fatal stop here would leave
+                        // resting orders to the venue countdown.
+                        self.reads.abandon(engine)?;
+                        self.last_recovery_ns = 0;
+                        let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
+                        self.note_recovery_failed(engine, &reason);
+                        if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
+                            engine.apply(mm_core::engine::Event::Trip {
+                                reason: RECOVERY_NOT_CONVERGING_HALT.into(),
+                            })?;
+                        }
+                        return Ok(crate::session::Step::Progress);
                     }
                     Err(reason) => return Err(reason),
                 };
@@ -897,11 +998,22 @@ impl Driver {
                     crate::auto_recovery::Progress::Pending => self.recovery = Some(recovery),
                     crate::auto_recovery::Progress::Recovered => {
                         self.last_recovery_ns = now;
+                        self.backoff.recovered();
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
                     }
                     crate::auto_recovery::Progress::AccountChanged => {
+                        // Retried after a growing delay, not at once: a
+                        // difference that persists (e.g. an order the venue
+                        // closed without a record recovery can read) would
+                        // otherwise rerun every cycle without pause.
                         self.last_recovery_ns = 0;
+                        let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryAccountChanged);
+                        if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
+                            engine.apply(mm_core::engine::Event::Trip {
+                                reason: RECOVERY_NOT_CONVERGING_HALT.into(),
+                            })?;
+                        }
                     }
                 }
                 return Ok(crate::session::Step::Progress);
@@ -1002,6 +1114,103 @@ impl Driver {
             other => Ok(crate::session::Step::NeedsEvidence(other)),
         }
     }
+}
+
+/// Pause before a renewal the request budget refused is tried again.
+const RENEWAL_RETRY_NS: u64 = 100_000_000;
+/// The request budget refused a request before anything was recorded:
+/// shared capacity or tokens exhausted, a throttle cooldown, a counter
+/// update past the capacity.
+pub(crate) fn budget_refused(reason: &str) -> bool {
+    matches!(
+        reason,
+        "shared venue request capacity exceeded"
+            | "shared venue token capacity exceeded"
+            | "venue throttle/ban cooldown active"
+            | "updated counter exceeds remaining capacity"
+    )
+}
+
+/// Whether a recovery step failed on its transport or its time bound, not
+/// on what it read: a read answered with a non-2xx status or cut short
+/// (`service::QUERY_REJECTED`), a transport failure, a lost read worker,
+/// or a cycle past `maximum_cycle_ms`. Such a cycle is retried; anything
+/// else (lost authority, a compliance halt, evidence that contradicts the
+/// kernel) stays fatal.
+pub(crate) fn recovery_cycle_failed(reason: &str) -> bool {
+    matches!(
+        reason,
+        crate::service::QUERY_REJECTED
+            | "REST transport failed; mutation outcome unknown"
+            | "recovery read worker lost"
+            | "recovery cycle exceeded declared time bound"
+    )
+}
+
+/// Halt latched once `MAXIMUM_UNCONVERGED_CYCLES` recovery cycles in a row
+/// ended in `AccountChanged`: the account could not be verified for that
+/// long. Like any halt it stops new risk and the kernel's exit cancels
+/// resting orders; recovery keeps retrying at the capped delay, and the
+/// first clean reconciliation clears it (`Session::reconcile_clears`).
+pub const RECOVERY_NOT_CONVERGING_HALT: &str = "recovery_not_converging";
+/// Consecutive `AccountChanged` cycles before `RECOVERY_NOT_CONVERGING_HALT`.
+/// With the delay doubling from `refresh_ms` this is about 255 refresh
+/// periods (about 100 s at 400 ms) without one clean reconciliation.
+pub const MAXIMUM_UNCONVERGED_CYCLES: u32 = 8;
+/// Longest delay between two recovery cycles after `AccountChanged`.
+pub const MAXIMUM_RECOVERY_BACKOFF_MS: u64 = 60_000;
+/// Delay before the next recovery cycle after cycles that ended in
+/// `AccountChanged`: `refresh_ms`, doubled per further consecutive one, at
+/// most `MAXIMUM_RECOVERY_BACKOFF_MS`. A recovered cycle resets it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RecoveryBackoff {
+    consecutive: u32,
+    not_before_ns: u64,
+}
+impl RecoveryBackoff {
+    pub(crate) fn ready(&self, now_ns: u64) -> bool {
+        now_ns >= self.not_before_ns
+    }
+    pub(crate) fn recovered(&mut self) {
+        *self = Self::default();
+    }
+    /// Records one more `AccountChanged` at `now_ns`; true once the count
+    /// reaches `MAXIMUM_UNCONVERGED_CYCLES`.
+    pub(crate) fn changed(&mut self, now_ns: u64, refresh_ms: u64) -> Result<bool> {
+        self.consecutive = self.consecutive.saturating_add(1);
+        let doublings = self.consecutive.saturating_sub(1).min(32);
+        let delay_ms = refresh_ms
+            .saturating_mul(1u64 << doublings)
+            .min(MAXIMUM_RECOVERY_BACKOFF_MS);
+        self.not_before_ns = now_ns
+            .checked_add(delay_ms.checked_mul(1_000_000).ok_or("backoff overflow")?)
+            .ok_or("backoff overflow")?;
+        Ok(self.consecutive >= MAXIMUM_UNCONVERGED_CYCLES)
+    }
+}
+
+/// Whether a deadman write admitted at `now_ns` and bounded by
+/// `maximum_admission_ns` ends before every deadline of `health`: account,
+/// public and private transport, strategy. No health: it does not.
+pub(crate) fn deadman_write_fits(
+    health: Option<&mm_core::engine::AccountHealth>,
+    now_ns: u64,
+    maximum_admission_ns: u64,
+) -> Result<bool> {
+    let deadline = now_ns
+        .checked_add(maximum_admission_ns)
+        .ok_or("write deadline overflow")?;
+    Ok(health.is_some_and(|h| {
+        [
+            h.valid_until_ns,
+            h.public_valid_until_ns,
+            h.private_valid_until_ns,
+            h.strategy_valid_until_ns,
+            h.transport_valid_until_ns,
+        ]
+        .iter()
+        .all(|t| deadline < *t)
+    }))
 }
 
 /// A deadman renewal that completed in this poll (`after` differs from
@@ -1236,3 +1445,43 @@ mod startup_cooldown_tests {
         assert!(refuse(u64::MAX, wall, 500).is_err());
     }
 }
+#[cfg(test)]
+mod backoff_tests {
+    use super::{MAXIMUM_RECOVERY_BACKOFF_MS, MAXIMUM_UNCONVERGED_CYCLES, RecoveryBackoff};
+    const MS: u64 = 1_000_000;
+
+    /// Audit 2026-11-11 (P3): an `AccountChanged` cycle reset the recovery
+    /// clock and the next tick started another at once, for ever. Injected
+    /// times; no venue.
+    #[test]
+    fn persistent_account_changes_back_off_and_reach_a_bounded_halt() {
+        let mut backoff = RecoveryBackoff::default();
+        assert!(backoff.ready(0));
+        let mut now = 1_000 * MS;
+        let mut delays = vec![];
+        for cycle in 1..=MAXIMUM_UNCONVERGED_CYCLES + 3 {
+            let limit = backoff.changed(now, 400).unwrap();
+            assert_eq!(limit, cycle >= MAXIMUM_UNCONVERGED_CYCLES, "cycle {cycle}");
+            let mut wait = 0;
+            while !backoff.ready(now + wait) {
+                wait += MS;
+            }
+            delays.push(wait / MS);
+            now += wait;
+        }
+        assert_eq!(
+            &delays[..9],
+            &[
+                400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 51_200, 60_000
+            ]
+        );
+        assert!(delays.iter().all(|d| *d <= MAXIMUM_RECOVERY_BACKOFF_MS));
+        backoff.recovered();
+        assert!(backoff.ready(now));
+        assert!(!backoff.changed(now, 400).unwrap());
+        assert!(!backoff.ready(now + 399 * MS));
+        assert!(backoff.ready(now + 400 * MS));
+    }
+}
+#[cfg(test)]
+mod link_tests;

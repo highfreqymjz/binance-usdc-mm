@@ -80,6 +80,20 @@ impl Policy {
         Ok(())
     }
 }
+/// The fewest `query` requests one recovery cycle sends (`Recovery::step`):
+/// instruments, account and positions before and after, open orders, at
+/// least one history page each of orders, fills and cash, and the mark;
+/// Binance adds the account and symbol configuration, and the commission
+/// rate when a fee schedule is bound. Order lookups and further history
+/// pages come on top.
+pub fn minimum_queries_per_cycle(binding: &Binding) -> u64 {
+    let common = 10;
+    if binding.venue == Venue::Binance {
+        common + 2 + u64::from(binding.contract.fee_schedule.is_some())
+    } else {
+        common
+    }
+}
 pub trait Io {
     fn query(
         &mut self,
@@ -148,6 +162,49 @@ pub struct Recovery {
     /// when this cycle began reading the account modes. A later one means
     /// the modes it proved may be stale: the cycle does not commit.
     config_updates_at_proof: Option<u64>,
+    /// Private source cursors (kernel frame counts) when this cycle began
+    /// reading the account, before the first account read.
+    watermarks_before: Option<BTreeMap<String, u64>>,
+    /// `private/transport` cursor when the last account read completed.
+    /// The commit waits for a private frame after it: the private stream
+    /// was demonstrably alive after the REST snapshot, so it covers it.
+    transport_after_reads: Option<u64>,
+    /// History kinds whose shards were not all read to their end (the page
+    /// budget ran out): reported to the kernel as not complete.
+    incomplete: BTreeSet<&'static str>,
+}
+/// Private source cursors (kernel frame counts) of `state`, excluding the
+/// recovery's own history source.
+fn private_cursors(state: &mm_core::engine::State) -> BTreeMap<String, u64> {
+    state
+        .source_sequences
+        .iter()
+        .filter(|(s, _)| s.starts_with("private/") && s.as_str() != "private/history")
+        .map(|(s, (n, _))| (s.clone(), *n))
+        .collect()
+}
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Orders => "orders",
+        Kind::Fills => "fills",
+        Kind::Cash => "cash",
+    }
+}
+/// The private overlap a commit requires: every private source at least
+/// where it was before the account reads, and the private transport past
+/// where it was when they ended (one more frame). Kernel frame counts.
+pub fn overlap_watermarks(
+    before: &BTreeMap<String, u64>,
+    transport_after_reads: u64,
+) -> Result<BTreeMap<String, u64>> {
+    let mut watermarks = before.clone();
+    watermarks.insert(
+        "private/transport".into(),
+        transport_after_reads
+            .checked_add(1)
+            .ok_or("transport watermark overflow")?,
+    );
+    Ok(watermarks)
 }
 impl Recovery {
     pub fn new(binding: Binding, policy: Policy, started_ns: u64, end_ms: u64) -> Result<Self> {
@@ -177,6 +234,9 @@ impl Recovery {
             hashes: vec![],
             mark: None,
             config_updates_at_proof: None,
+            watermarks_before: None,
+            transport_after_reads: None,
+            incomplete: BTreeSet::new(),
         })
     }
     pub fn step(
@@ -263,6 +323,9 @@ impl Recovery {
                 self.stage = Stage::AccountBefore;
             }
             Stage::AccountBefore => {
+                if self.watermarks_before.is_none() {
+                    self.watermarks_before = Some(private_cursors(engine.state()));
+                }
                 self.account_before = Some(io.query(engine, binding, Query::Account, None)?);
                 self.stage = Stage::PositionsBefore;
             }
@@ -292,6 +355,13 @@ impl Recovery {
                     )?);
                 }
                 let pager = self.pager.as_mut().ok_or("history pager absent")?;
+                if !pager.complete && pager.pages >= pager.maximum_pages {
+                    // Read to the page budget, not to the end: the kernel is
+                    // told this kind is not complete and does not reconcile.
+                    self.incomplete.insert(kind_name(pager.kind));
+                    self.pager = None;
+                    return Ok(Progress::Pending);
+                }
                 let rows = io.page(engine, binding, pager)?;
                 match pager.kind {
                     Kind::Orders => self.order_rows.extend(rows),
@@ -339,6 +409,13 @@ impl Recovery {
             }
             Stage::PositionsAfter => {
                 self.positions_after = Some(io.query(engine, binding, Query::Positions, None)?);
+                self.transport_after_reads = Some(
+                    engine
+                        .state()
+                        .source_sequences
+                        .get("private/transport")
+                        .map_or(0, |(n, _)| *n),
+                );
                 self.stage = Stage::Mark;
             }
             Stage::Mark => {
@@ -503,6 +580,7 @@ impl Recovery {
                         }
                     }
                 }
+                close_venue_terminated(binding, engine, &orders)?;
                 if external.iter().any(|o| !o.terminal) {
                     engine.apply(Event::Trip {
                         reason: "account_refresh_required".into(),
@@ -510,14 +588,21 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }
-                let watermarks: BTreeMap<_, _> = engine
+                let watermarks = overlap_watermarks(
+                    self.watermarks_before
+                        .as_ref()
+                        .ok_or("pre-read watermarks absent")?,
+                    self.transport_after_reads
+                        .ok_or("post-read transport cursor absent")?,
+                )?;
+                // Wait (within the cycle bound) for the private stream to
+                // show it was alive after the account reads.
+                if engine
                     .state()
                     .source_sequences
-                    .iter()
-                    .filter(|(s, _)| s.starts_with("private/") && s.as_str() != "private/history")
-                    .map(|(s, (n, _))| (s.clone(), *n))
-                    .collect();
-                if !watermarks.contains_key("private/transport") {
+                    .get("private/transport")
+                    .is_none_or(|(n, _)| *n < watermarks["private/transport"])
+                {
                     return Ok(Progress::Pending);
                 }
                 let mut hashes = self.hashes.clone();
@@ -529,9 +614,9 @@ impl Recovery {
                         started_ns: self.started_ns,
                         completed_ns: now,
                         private_watermarks: watermarks,
-                        fills_complete: true,
-                        cash_complete: true,
-                        orders_complete: true,
+                        fills_complete: !self.incomplete.contains("fills"),
+                        cash_complete: !self.incomplete.contains("cash"),
+                        orders_complete: !self.incomplete.contains("orders"),
                         equivalent_cash: after.equivalent_cash,
                         equivalent_cash_tolerance: after.equivalent_cash_tolerance,
                         position: after.position,
@@ -613,6 +698,52 @@ impl Recovery {
         }
         Ok(Progress::Pending)
     }
+}
+
+/// Orders the venue closed on its own initiative (a deadman countdown, a
+/// liquidation or administrative cancel, an expiry) while no command of the
+/// kernel was pending: their final record in this cycle's history or
+/// individual status (`orders`, already merged with the active snapshot,
+/// whose live row takes precedence) closes them in the kernel
+/// (`Event::OrderClosed`). Only when the record agrees with the kernel's
+/// side, total and executions; an order the record does not match, or that
+/// is merely absent from the active snapshot, stays as it is and the
+/// reconciliation reports it.
+fn close_venue_terminated(
+    binding: &Binding,
+    engine: &mut Engine,
+    orders: &[crate::private::Order],
+) -> Result<()> {
+    let mut closes = Vec::new();
+    for (id, managed) in &engine.state().orders {
+        if managed.order.terminal || managed.order.pending != mm_core::orders::Pending::None {
+            continue;
+        }
+        let client_id = binding.client_id(*id)?;
+        let mut records = orders
+            .iter()
+            .filter(|o| o.client_id.as_deref() == Some(client_id.as_str()));
+        let (Some(record), None) = (records.next(), records.next()) else {
+            continue;
+        };
+        if record.terminal
+            && record.side == managed.order.side
+            && record.total == managed.order.total
+            && record.filled == managed.order.filled
+        {
+            closes.push(Event::OrderClosed {
+                order_id: *id,
+                generation: managed.generation,
+                total: record.total,
+                filled: record.filled,
+                evidence: record.evidence_hash.clone(),
+            });
+        }
+    }
+    for close in closes {
+        engine.apply(close)?;
+    }
+    Ok(())
 }
 
 /// Retained history does not enumerate every currently active order. Merge the
@@ -850,6 +981,7 @@ mod tests {
         let mut evidence = crate::private::PrivateEvidence {
             fills: vec![fill("42"), fill("43")],
             orders: vec![],
+            removed: vec![],
             raw: Value::Null,
             evidence_hash: crate::hash(b"e"),
         };
@@ -911,5 +1043,84 @@ mod tests {
             ..policy
         };
         assert!(history_since(kraken.venue, &strict, &kstate, 1_200 * day).is_err());
+    }
+}
+
+#[cfg(test)]
+mod venue_close_tests {
+    //! Audit 2026-11-11 (P3): an order the venue closed on its own stayed
+    //! live in the kernel and reported `order_difference` on every cycle.
+    //! Synthetic records in-process; not verified on a live venue.
+    use super::*;
+    use mm_core::{
+        engine::{ManagedOrder, State},
+        orders::{Order, Pending},
+    };
+
+    fn engine(dir: &std::path::Path, pending: Pending) -> (Binding, Engine) {
+        let v: Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
+        let mut state = State::new(serde_json::from_value(v["core"].clone()).unwrap()).unwrap();
+        let mut order = Order::new(1, 1000).unwrap();
+        order.pending = pending;
+        state.orders.insert(
+            1,
+            ManagedOrder {
+                order,
+                generation: 1,
+                price: 1000,
+                reduce_only: false,
+            },
+        );
+        let engine = Engine::from_state(&dir.join("core.wal"), state, 1 << 20).unwrap();
+        (binding, engine)
+    }
+
+    fn record(binding: &Binding, terminal: bool, filled: i64) -> crate::private::Order {
+        crate::private::Order {
+            client_id: Some(binding.client_id(1).unwrap()),
+            exchange_order_id: "x1".into(),
+            symbol: binding.contract.identity.instrument.clone(),
+            price: Some(1000),
+            side: 1,
+            total: 1000,
+            filled,
+            terminal,
+            evidence_hash: crate::hash(b"history row"),
+        }
+    }
+
+    #[test]
+    fn a_terminal_history_record_closes_a_resting_order_the_venue_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binding, mut engine) = engine(dir.path(), Pending::None);
+        close_venue_terminated(&binding, &mut engine, &[record(&binding, true, 0)]).unwrap();
+        assert!(engine.state().orders[&1].order.terminal);
+    }
+
+    /// Absence, a live record, a record with executions the kernel has not
+    /// booked, and an order with a command pending are not closes.
+    #[test]
+    fn only_a_matching_final_record_without_a_pending_command_closes() {
+        let cases: [(Pending, Vec<(bool, i64)>); 4] = [
+            (Pending::None, vec![]),
+            (Pending::None, vec![(false, 0)]),
+            (Pending::None, vec![(true, 1)]),
+            (Pending::UnknownCancel, vec![(true, 0)]),
+        ];
+        for (pending, records) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (binding, mut engine) = engine(dir.path(), pending);
+            let records: Vec<_> = records
+                .into_iter()
+                .map(|(terminal, filled)| record(&binding, terminal, filled))
+                .collect();
+            close_venue_terminated(&binding, &mut engine, &records).unwrap();
+            assert!(
+                !engine.state().orders[&1].order.terminal,
+                "{pending:?} {records:?}"
+            );
+        }
     }
 }

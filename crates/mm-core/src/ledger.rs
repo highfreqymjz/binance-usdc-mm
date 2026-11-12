@@ -243,6 +243,33 @@ impl Ledger {
             .checked_add(marked)
             .ok_or("wealth overflow".into())
     }
+    /// Cash for risk and P&L: the exact cash (booked atoms minus the
+    /// accumulated rounding residual, `fee_residual`), rounded down to a
+    /// money atom of `money_decimals`. Never above the exact cash and less
+    /// than one atom below it, however many rounded fees and cash events
+    /// were booked; the booked `cash_product_atoms` may be off by up to half
+    /// an atom per booking, and in one direction when a fixed fee rate
+    /// rounds the same way every time.
+    pub fn risk_cash(&self, money_decimals: u8) -> Result<i128> {
+        let scale = trading_types::RESIDUAL_DECIMALS
+            .checked_sub(money_decimals)
+            .ok_or("money unit finer than the residual unit")?;
+        let factor = 10i128.pow(u32::from(scale));
+        self.cash_product_atoms
+            .checked_mul(factor)
+            .and_then(|c| c.checked_sub(self.fee_residual()))
+            .map(|exact| exact.div_euclid(factor))
+            .ok_or_else(|| "exact cash overflow".into())
+    }
+    /// Marked wealth on `risk_cash`: what loss limits, consumed loss and
+    /// the marked-wealth readout use.
+    pub fn risk_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
+        let booked = self.wealth(price)?;
+        booked
+            .checked_sub(self.cash_product_atoms)
+            .and_then(|marked| marked.checked_add(self.risk_cash(money_decimals).ok()?))
+            .ok_or_else(|| "wealth overflow".into())
+    }
     pub fn missing_fees(&self) -> usize {
         self.missing_fee_count
     }
@@ -260,6 +287,49 @@ impl Ledger {
 #[cfg(test)]
 mod cash_residual_tests {
     use super::*;
+
+    /// Review 6 (fee rounding): a fixed maker rebate of -0.0000914 rounds
+    /// to -0.0001 at 4 decimals on every fill, so the booked cash overstates
+    /// the rebate by 0.0000086 a fill, always the same way. Risk cash stays
+    /// within one atom of the exact cash whatever the number of fills.
+    #[test]
+    fn risk_cash_follows_the_exact_cash_not_the_rounded_bookings() {
+        let mut ledger = Ledger::new("BTCUSDC".into(), 10_000_000);
+        // Reported -0.0000914 = booked -1 atom + residual 0.0000086
+        // (in 1e-18 units: 86 * 10^11).
+        let residual = 86 * 10i128.pow(11);
+        for fill in 0..1_000u64 {
+            ledger
+                .trade(Trade {
+                    symbol: "BTCUSDC".into(),
+                    id: fill,
+                    side: if fill % 2 == 0 { 1 } else { -1 },
+                    quantity: 1,
+                    price: 100,
+                    fee: Some(-1),
+                    fee_residual: residual,
+                })
+                .unwrap();
+        }
+        // 500 buys and 500 sells at one price: flat, trade cash nets to 0.
+        assert_eq!(ledger.position, 0);
+        // Booked: 1000 rebates of 1 atom. Exact: 1000 x 0.914 = 914 atoms.
+        assert_eq!(ledger.cash_product_atoms, 10_000_000 + 1_000);
+        assert_eq!(ledger.risk_cash(4).unwrap(), 10_000_000 + 914);
+        assert_eq!(ledger.risk_wealth(100, 4).unwrap(), 10_000_000 + 914);
+        assert_eq!(ledger.wealth(100).unwrap(), 10_000_000 + 1_000);
+        // A fractional exact cash rounds down: never above the exact value.
+        let mut one = Ledger::new("BTCUSDC".into(), 0);
+        one.cash_event("rebate".into(), 1, 4 * 10i128.pow(13))
+            .unwrap();
+        // Reported 0.00014: booked 1, exact 1.4 atoms; risk cash 1.
+        assert_eq!(one.risk_cash(4).unwrap(), 1);
+        let mut cost = Ledger::new("BTCUSDC".into(), 0);
+        cost.cash_event("funding".into(), -1, 4 * 10i128.pow(13))
+            .unwrap();
+        // Reported -0.00006: booked -1, exact -0.6 atoms; risk cash -1.
+        assert_eq!(cost.risk_cash(4).unwrap(), -1);
+    }
 
     #[test]
     fn a_cash_event_finer_than_the_money_unit_keeps_its_exact_residual() {

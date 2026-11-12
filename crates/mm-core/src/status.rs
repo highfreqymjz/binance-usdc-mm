@@ -49,7 +49,11 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
     let marked_wealth = state
         .official_mark
         .as_ref()
-        .map(|m| state.ledger.wealth(m.price_atoms))
+        .map(|m| {
+            state
+                .ledger
+                .risk_wealth(m.price_atoms, state.config.contract.money_decimals)
+        })
         .transpose()?;
     Ok(Status {
         model_version: state

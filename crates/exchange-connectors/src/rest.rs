@@ -65,6 +65,16 @@ impl Response {
 pub const BINANCE_RECV_WINDOW_MS: u64 = 5000;
 /// How far ahead of the server a Binance timestamp may be.
 pub const BINANCE_AHEAD_MS: i64 = 1000;
+/// The local wall clock, UTC ms.
+pub(crate) fn system_wall_ms() -> Result<u64> {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "invalid UTC clock")?
+            .as_millis(),
+    )
+    .map_err(|_| "UTC clock overflow".into())
+}
 /// Bounds on `server - local` clock offset, in ms, from one `GET /fapi/v1/time`
 /// whose local send and receive times were `sent_ms` and `received_ms`: the
 /// server stamped its time somewhere between the two.
@@ -98,6 +108,35 @@ pub fn check_binance_clock(offset: (i64, i64), server_uncertainty_ms: u64) -> Re
     {
         return Err(format!(
             "server clock offset {lower}..{upper} ms would put signed requests outside recvWindow"
+        ));
+    }
+    Ok(())
+}
+/// What a deadman receipt needs on top of one network round trip before the
+/// kernel sees it: the durable attempt record, the worker thread handing the
+/// response back, and the service loop polling it between ingress batches.
+pub const DELIVERY_SCHEDULING_MARGIN_MS: u64 = 100;
+/// Whether `core.safety_policy.delivery_budget_ms` can confirm a deadman
+/// receipt over a link whose measured round trip is `round_trip_ms` (the
+/// startup clock query, connection set-up included): the budget must cover
+/// one round trip plus `DELIVERY_SCHEDULING_MARGIN_MS`. A smaller budget
+/// can never confirm a renewal, so the service would never arm; it is
+/// refused with a suggestion of twice the round trip plus the margin, which
+/// leaves room for jitter.
+pub fn check_delivery_budget(delivery_budget_ms: u64, round_trip_ms: u64) -> Result<()> {
+    let minimum = round_trip_ms.saturating_add(DELIVERY_SCHEDULING_MARGIN_MS);
+    if delivery_budget_ms < minimum {
+        let suggested = round_trip_ms
+            .saturating_mul(2)
+            .saturating_add(DELIVERY_SCHEDULING_MARGIN_MS)
+            .div_ceil(50)
+            .saturating_mul(50);
+        return Err(format!(
+            "core.safety_policy.delivery_budget_ms ({delivery_budget_ms}) is below the measured \
+             round trip to the venue ({round_trip_ms} ms) plus {DELIVERY_SCHEDULING_MARGIN_MS} ms \
+             scheduling margin ({minimum} ms): no deadman receipt could be confirmed in time. \
+             Suggested: delivery_budget_ms = {suggested} (2 x round trip + margin), with \
+             3 x renewal_interval_ms + delivery_budget_ms <= countdown_ms"
         ));
     }
     Ok(())
@@ -149,10 +188,53 @@ pub struct Client {
     agent: ureq::Agent,
     egress: Arc<crate::network::Egress>,
 }
+/// How a `Client` reaches its venue: the HTTP agent (name resolution and
+/// TLS trust roots) and the sticky egress state it reports statuses to.
+///
+/// Outside tests `Transport::production` is the only constructor: public
+/// DNS, the webpki roots, no proxy, the process-wide egress state. The
+/// request host is never part of it; it is always the venue's own
+/// (`Venue::rest_host`).
+pub(crate) struct Transport {
+    agent: ureq::Agent,
+    egress: Arc<crate::network::Egress>,
+}
+impl Transport {
+    pub(crate) fn production(timeout: Duration) -> Self {
+        Self {
+            agent: ureq::Agent::new_with_config(crate::network::agent_config(timeout)),
+            egress: crate::network::process_egress(),
+        }
+    }
+    /// An agent and egress state built by a test (a loopback venue double
+    /// with a resolver and trust root of its own). Test builds only.
+    #[cfg(test)]
+    pub(crate) fn injected(agent: ureq::Agent, egress: Arc<crate::network::Egress>) -> Self {
+        Self { agent, egress }
+    }
+}
 impl Client {
     pub fn new(
         venue: Venue,
         environment: Environment,
+        timeout: Duration,
+        maximum_body: usize,
+    ) -> Result<Self> {
+        Self::with_transport(
+            venue,
+            environment,
+            Transport::production(timeout),
+            timeout,
+            maximum_body,
+        )
+    }
+    /// `new` over a given transport. Requests still go to
+    /// `venue.rest_host(environment)`; only resolution and trust roots come
+    /// from `transport`.
+    pub(crate) fn with_transport(
+        venue: Venue,
+        environment: Environment,
+        transport: Transport,
         timeout: Duration,
         maximum_body: usize,
     ) -> Result<Self> {
@@ -161,15 +243,14 @@ impl Client {
         }
         // Proxy variables and a standing compliance halt refuse here, before
         // any request can resolve or connect.
-        let egress = crate::network::process_egress();
-        egress.preflight()?;
+        transport.egress.preflight()?;
         Ok(Self {
             venue,
             environment,
             timeout,
             maximum_body,
-            agent: ureq::Agent::new_with_config(crate::network::agent_config(timeout)),
-            egress,
+            agent: transport.agent,
+            egress: transport.egress,
         })
     }
     /// Session management only; never submits, changes or cancels orders.
@@ -225,7 +306,14 @@ impl Client {
     /// One public `GET /fapi/v1/time`, timed with the local wall clock.
     /// Returns the bounds on `server - local` offset (`binance_clock_offset`).
     pub fn binance_clock_offset(&self) -> Result<(i64, i64)> {
-        let (response, sent, received) = self.binance_server_time()?;
+        self.binance_clock_offset_with(&system_wall_ms)
+    }
+    /// `binance_clock_offset`, timed with `wall` (UTC ms).
+    pub(crate) fn binance_clock_offset_with(
+        &self,
+        wall: &dyn Fn() -> Result<u64>,
+    ) -> Result<(i64, i64)> {
+        let (response, sent, received) = self.binance_server_time_with(wall)?;
         if response.status != 200 || !response.complete {
             return Err(format!("server time HTTP {}", response.status));
         }
@@ -234,18 +322,16 @@ impl Client {
     /// One public `GET /fapi/v1/time` and the local wall times (ms) at which
     /// it was sent and its response received.
     pub fn binance_server_time(&self) -> Result<(Response, u64, u64)> {
+        self.binance_server_time_with(&system_wall_ms)
+    }
+    /// `binance_server_time`, timed with `wall` (UTC ms).
+    pub(crate) fn binance_server_time_with(
+        &self,
+        wall: &dyn Fn() -> Result<u64>,
+    ) -> Result<(Response, u64, u64)> {
         if self.venue != Venue::Binance {
             return Err("server time query is Binance only".into());
         }
-        let wall = || -> Result<u64> {
-            u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| "invalid UTC clock")?
-                    .as_millis(),
-            )
-            .map_err(|_| "UTC clock overflow".into())
-        };
         let (wire, _) = self.query_wire(Query::ServerTime, "BTCUSDC", None)?;
         let sent = wall()?;
         let response = self.request(&wire.method, &wire.path, &wire.parameters, None, sent)?;
@@ -622,18 +708,21 @@ mod egress_tests {
         let egress = Arc::new(Egress::new());
         egress.arm(state.path()).unwrap();
         Edge {
-            client: Client {
+            client: Client::with_transport(
                 venue,
-                environment: Environment::Demo,
-                timeout,
-                maximum_body: 4096,
-                agent: ureq::Agent::with_parts(
-                    config,
-                    ureq::unversioned::transport::DefaultConnector::default(),
-                    Loopback(address),
+                Environment::Demo,
+                Transport::injected(
+                    ureq::Agent::with_parts(
+                        config,
+                        ureq::unversioned::transport::DefaultConnector::default(),
+                        Loopback(address),
+                    ),
+                    egress.clone(),
                 ),
-                egress: egress.clone(),
-            },
+                timeout,
+                4096,
+            )
+            .unwrap(),
             egress,
             requests,
             seen,
@@ -874,3 +963,28 @@ mod egress_tests {
 mod loopback_writes;
 #[cfg(test)]
 mod wire_golden;
+#[cfg(test)]
+mod delivery_budget_tests {
+    /// Audit 2026-11-11 (P2): a 100 ms delivery budget cannot confirm a
+    /// receipt over a cross-region round trip, so the service never arms.
+    /// The startup measurement (offline numbers, not a live venue) refuses
+    /// such a budget and suggests a value.
+    #[test]
+    fn a_budget_below_round_trip_plus_margin_is_refused_with_a_suggestion() {
+        use super::{DELIVERY_SCHEDULING_MARGIN_MS as MARGIN, check_delivery_budget};
+        // Exactly one round trip plus the margin is enough; one more is not.
+        check_delivery_budget(500, 500 - MARGIN).unwrap();
+        assert!(check_delivery_budget(500, 500 - MARGIN + 1).is_err());
+        let refused = check_delivery_budget(100, 180).unwrap_err();
+        assert!(refused.contains("delivery_budget_ms (100)"), "{refused}");
+        assert!(
+            refused.contains("round trip to the venue (180 ms)"),
+            "{refused}"
+        );
+        // 2 x 180 + 100 = 460, rounded up to 500.
+        assert!(
+            refused.contains("Suggested: delivery_budget_ms = 500"),
+            "{refused}"
+        );
+    }
+}

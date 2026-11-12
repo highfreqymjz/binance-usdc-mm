@@ -153,6 +153,7 @@ pub mod daemon;
 pub(crate) mod clock_check;
 pub mod control;
 pub mod driver;
+pub(crate) mod signals;
 
 pub mod bootstrap;
 
@@ -169,3 +170,10 @@ pub mod observation_bridge;
 pub mod wal_bench;
 
 pub mod evidence_report;
+
+#[cfg(test)]
+mod driver_e2e_tests;
+#[cfg(test)]
+mod production_entry_tests;
+#[cfg(test)]
+mod venue_double;
