@@ -175,3 +175,35 @@ fn zero_and_rebate_maker_fees_pass_the_spread_gate_exactly() {
     assert!(!half_spread_covers_maker_fee(100, tick, bid, with_margin - 1).unwrap());
     assert!(half_spread_covers_maker_fee(100, tick, bid, with_margin).unwrap());
 }
+
+/// Auto-Cancel-All-Open-Orders example `{"symbol":"BTCUSDT","countdownTime":"100000"}`.
+#[test]
+fn documented_countdown_reply_confirms_only_the_requested_countdown() {
+    use exchange_connectors::service::{deadman_request, validate_deadman_response};
+    let b = service_binding();
+    let wire = deadman_request(&b, 100_000).unwrap();
+    assert_eq!(
+        (wire.method.as_str(), wire.path.as_str()),
+        ("POST", "/fapi/v1/countdownCancelAll")
+    );
+    assert_eq!(wire.parameters["symbol"], "BTCUSDC");
+    assert_eq!(wire.parameters["countdownTime"], "100000");
+    // countdownTime 0 cancels the timer: never sent as a renewal.
+    assert!(deadman_request(&b, 0).is_err());
+    let reply = |raw: &str, status: u16| exchange_connectors::rest::Response {
+        continuation_token: None,
+        complete: true,
+        status,
+        body: raw.as_bytes().to_vec(),
+        retry_after_seconds: None,
+        counters: Default::default(),
+    };
+    let ours = fixture!("countdownCancelAll").replace("BTCUSDT", "BTCUSDC");
+    validate_deadman_response(&b, 100_000, &reply(&ours, 200)).unwrap();
+    assert!(validate_deadman_response(&b, 120_000, &reply(&ours, 200)).is_err());
+    assert!(validate_deadman_response(&b, 100_000, &reply(&ours, 500)).is_err());
+    assert!(
+        validate_deadman_response(&b, 100_000, &reply(fixture!("countdownCancelAll"), 200))
+            .is_err()
+    );
+}
