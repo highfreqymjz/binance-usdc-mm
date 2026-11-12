@@ -2488,6 +2488,7 @@ mod stream_config_tests {
             include_str!("../../../examples/kraken-service.json"),
             include_str!("../../../examples/binance-service.json"),
             include_str!("../../../examples/kraken-shadow.json"),
+            include_str!("../../../examples/binance-shadow.json"),
         ] {
             let v: serde_json::Value = serde_json::from_str(text).unwrap();
             for key in [
@@ -2513,17 +2514,51 @@ mod stream_config_tests {
             config.validate().unwrap();
             assert_eq!(config.queue_capacity, super::DEFAULT_QUEUE_CAPACITY);
         }
+        for text in [
+            include_str!("../../../examples/kraken-shadow.json"),
+            include_str!("../../../examples/binance-shadow.json"),
+        ] {
+            let shadow: super::ConfigFile = serde_json::from_str(text).unwrap();
+            assert_eq!(shadow.binding.environment, crate::Environment::Live);
+            assert!(!shadow.private);
+            assert!(shadow.execution.is_none() && shadow.model_release.is_none());
+            assert!(shadow.control_socket.is_none());
+            assert!(shadow.runlog.is_some());
+            let alerts = shadow.alerts.as_ref().unwrap();
+            assert!(alerts.command.is_none());
+            let caps = &shadow.binding.contract.capabilities;
+            assert!(
+                !(caps.post_only
+                    || caps.cancel
+                    || caps.reduce_only_limit
+                    || caps.reduce_only_market
+                    || caps.amend_loses_priority)
+            );
+            assert!(shadow.binding.contract.fee_schedule.is_none());
+            shadow.validate_venue_rules(1_000).unwrap();
+        }
+    }
+
+    /// The Binance shadow budgets by the venue's own usage headers, each
+    /// dimension with the window its name states.
+    #[test]
+    fn the_binance_shadow_budgets_by_the_venue_usage_headers() {
         let shadow: super::ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/kraken-shadow.json")).unwrap();
-        assert_eq!(shadow.binding.environment, crate::Environment::Live);
-        assert!(!shadow.private);
-        assert!(shadow.execution.is_none() && shadow.model_release.is_none());
-        assert!(shadow.control_socket.is_none());
-        assert!(shadow.runlog.is_some());
-        let alerts = shadow.alerts.as_ref().unwrap();
-        assert!(alerts.command.is_none());
-        let caps = &shadow.binding.contract.capabilities;
-        assert!(!(caps.post_only || caps.cancel || caps.reduce_only_limit));
+            serde_json::from_str(include_str!("../../../examples/binance-shadow.json")).unwrap();
+        assert_eq!(shadow.binding.venue, crate::Venue::Binance);
+        let limits = &shadow.core.requests.budget.limits;
+        for (name, window) in [
+            ("x-mbx-used-weight-1m", 60_000),
+            ("x-mbx-order-count-10s", 10_000),
+            ("x-mbx-order-count-1m", 60_000),
+        ] {
+            assert_eq!(limits[name].window_ms, window, "{name}");
+            assert_eq!(crate::rest::counter_window_ms(name), Some(window));
+        }
+        assert!(limits.keys().all(|k| k.starts_with("x-mbx-")));
+        for costs in shadow.core.requests.command_costs.values() {
+            assert!(costs.keys().all(|k| limits.contains_key(k)));
+        }
     }
 
     #[test]

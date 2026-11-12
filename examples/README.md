@@ -1,6 +1,6 @@
 # 示例配置说明
 
-`kraken-service.json`、`binance-service.json` 是 demo 环境、合成规则的服务示例。`kraken-shadow.json` 是 PF_XBTUSD 真实公开行情的影子观测配置。三者都是纯公开模式：`private=false`，没有 `execution`、`model_release` 和 `control_socket`，交易能力全部关闭。所以它们不读凭据，也不可能发单。
+`kraken-service.json`、`binance-service.json` 是 demo 环境、合成规则的服务示例。`kraken-shadow.json` 是 PF_XBTUSD 真实公开行情的影子观测配置，`binance-shadow.json` 是 BTCUSDC 的对应配置（见下文“Binance 影子配置”）。四者都是纯公开模式：`private=false`，没有 `execution`、`model_release` 和 `control_socket`，交易能力全部关闭。所以它们不读凭据，也不可能发单。
 
 ## 纯公开影子模式怎么跑
 
@@ -25,6 +25,24 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
   - core WAL 约 38 MB/分钟，evidence WAL 约 31 MB/分钟；
   - 留在原位的部分受检查点和预算约束；
   - `archive/` 会一直增长，直到每个 WAL 达到 `archive_retention.maximum_bytes`（32 GiB），之后删除最旧的段。
+
+## Binance 影子配置（`binance-shadow.json`）
+
+**未经实网验证。** 这份配置从未连过 Binance，只用官方文档示例离线测过。第一次使用前按 `BINANCE_FIRST_CONNECT_CHECKLIST.md` 第一部分逐项核对。
+
+- 与 `kraken-shadow.json` 相同：`environment=live`、`private=false`，没有 `execution`、`model_release`、`control_socket`，所有 capabilities 都是 false，也没有 `fee_schedule`。不读凭据，不可能发单。
+- **网格是占位值**（价格 1 位小数、tick 1、数量 3 位小数、lot 1，`mandate.provenance` 里也写明了）。必须先用 `query instruments` 存下 exchangeInfo，再用 `deploy/bin/mm-mkconfig.py` 按 `PRICE_FILTER`、`LOT_SIZE`、`MIN_NOTIONAL` 重写 `binding` 和 `core` 两处的 `limits`：
+
+```sh
+B="target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC"
+$B query instruments --state-dir /var/lib/mm/binance-BTCUSDC > info.json
+python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments info.json \
+  --example examples/binance-shadow.json --out /var/lib/mm/binance-BTCUSDC
+```
+
+- 请求预算的维度直接用 Binance 响应头的名字（小写）：`x-mbx-used-weight-1m`（60000 ms，容量 2400）、`x-mbx-order-count-10s`（10000 ms，300）、`x-mbx-order-count-1m`（60000 ms，1200）。名字里的窗口和 `window_ms` 不一致时拒绝启动。容量取文档示例的 `rateLimits`，以实网 exchangeInfo 的 `rateLimits` 为准。`command_costs` 只是示例：影子模式不发任何下单、撤单或查询命令，这些成本不会被用到。
+- 公开流按文档分两条连接（`/public`：depth、bookTicker；`/market`：aggTrade、markPrice），不读凭据。
+- 收到 HTTP 451 或 403 时写 `compliance_halt.json` 并拒绝之后的一切请求，不重试。
 
 ## 配置项
 
