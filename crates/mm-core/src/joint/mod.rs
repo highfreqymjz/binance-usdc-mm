@@ -7,7 +7,6 @@ pub mod connected;
 pub mod control;
 pub mod ctmc;
 pub mod decision;
-pub mod direct;
 pub mod evidence;
 pub mod hawkes;
 pub mod inference;
