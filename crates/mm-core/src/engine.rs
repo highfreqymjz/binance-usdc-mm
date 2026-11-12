@@ -727,7 +727,9 @@ impl State {
         if margin > h.equity || margin.saturating_sub(existing_margin) > h.free_margin {
             return Err("reachable prefix violates account margin".into());
         }
-        let wealth = self.ledger.wealth(h.mark_price)?;
+        let wealth = self
+            .ledger
+            .risk_wealth(h.mark_price, self.config.contract.money_decimals)?;
         let loss = self
             .config
             .initial_cash
@@ -1936,7 +1938,9 @@ impl State {
                 self.official_mark = Some(mark.clone());
                 self.health = None;
                 self.safety.health = None;
-                let wealth = self.ledger.wealth(mark.price_atoms)?;
+                let wealth = self
+                    .ledger
+                    .risk_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
                 let loss = self
                     .config
                     .initial_cash
@@ -2321,7 +2325,10 @@ impl State {
                 let loss = self
                     .config
                     .initial_cash
-                    .checked_sub(self.ledger.wealth(h.mark_price)?)
+                    .checked_sub(
+                        self.ledger
+                            .risk_wealth(h.mark_price, self.config.contract.money_decimals)?,
+                    )
                     .ok_or("loss overflow")?
                     .max(0);
                 self.safety.consumed_loss = self.safety.consumed_loss.max(loss);

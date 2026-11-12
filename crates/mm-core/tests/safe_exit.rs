@@ -2808,3 +2808,46 @@ fn an_order_with_a_pending_cancel_is_not_closed_by_venue_evidence() {
             .is_err()
     );
 }
+
+// Review 6 (fee rounding): loss limits and consumed loss read the booked
+// cash, which a fixed fee rate can round the same way on every fill. They
+// now read the exact cash (booked minus the accumulated residual), rounded
+// down to an atom.
+#[test]
+fn consumed_loss_and_marked_wealth_use_the_exact_cash() {
+    let mut f = posted("exact-cash", config(false, true));
+    f.engine.take_command(1, MS, TIME).unwrap();
+    f.engine.apply(receipt(1, 1, 0, false)).unwrap();
+    // A maker rebate of 0.914 atom, booked as 1 atom with the 0.086 atom
+    // difference (1e-18 units) kept as its residual.
+    f.engine
+        .apply(Event::Fill {
+            order_id: 1,
+            trade: Trade {
+                symbol: "BTCUSDC".into(),
+                id: 7,
+                side: 1,
+                quantity: 1,
+                price: 495,
+                fee: Some(-1),
+                fee_residual: 86 * 10i128.pow(11),
+            },
+        })
+        .unwrap();
+    let state = f.engine.state();
+    let decimals = state.config.contract.money_decimals;
+    assert_eq!(decimals, 4, "the residual above is for 4 decimals");
+    let booked = state.ledger.wealth(400).unwrap();
+    let exact = state.ledger.risk_wealth(400, decimals).unwrap();
+    assert_eq!(exact, booked - 1);
+    let mut h = health(&f.engine, 2 * MS);
+    h.mark_price = 400;
+    f.engine.apply(Event::Health(h)).unwrap();
+    let state = f.engine.state();
+    assert_eq!(
+        state.safety.consumed_loss,
+        state.config.initial_cash - exact,
+        "booked would give {}",
+        state.config.initial_cash - booked
+    );
+}
