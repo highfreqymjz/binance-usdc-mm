@@ -226,6 +226,17 @@ pub(crate) struct Run {
 type Durable = Arc<std::sync::Mutex<Vec<(PathBuf, Logged)>>>;
 impl Run {
     pub fn start(venue: Arc<Binance>, dir: tempfile::TempDir, config: ConfigFile) -> Self {
+        Self::start_with(venue, dir, config, None)
+    }
+    /// `start`, and `on_write` is called on the receipt of every write,
+    /// after its durability copy and before it is answered (it runs under
+    /// the double's state lock: it must not touch the double).
+    pub fn start_with(
+        venue: Arc<Binance>,
+        dir: tempfile::TempDir,
+        config: ConfigFile,
+        on_write: Option<crate::venue_double::binance::WriteHook>,
+    ) -> Self {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let stop = Arc::new(AtomicBool::new(false));
@@ -239,6 +250,10 @@ impl Run {
                 let copy = root.join(format!("{:04}", seen.len()));
                 copy_wal(&wal, &copy);
                 seen.push((copy, request.clone()));
+                drop(seen);
+                if let Some(hook) = &on_write {
+                    hook(request);
+                }
             }));
         }
         let handle = {
@@ -413,9 +428,11 @@ impl Finished {
     /// latest service record a deadman attempt without evidence) when it
     /// arrived. The WAL
     /// file is copied at receipt and resumed (a torn final frame repaired):
-    /// this checks write-before-send order, not fsync.
-    pub fn assert_durable_before_send(&self) {
+    /// this checks write-before-send order, not fsync. Returns how many
+    /// order writes (placements, cancels, amendments) were checked.
+    pub fn assert_durable_before_send(&self) -> usize {
         use mm_core::{engine::CommandStatus, joint::control::Action};
+        let mut orders = 0;
         for (copy, request) in &self.durable {
             let resumed = Engine::resume_report(
                 &copy.join("core.wal"),
@@ -457,7 +474,9 @@ impl Finished {
                 }
             });
             assert!(attempted, "not durable before send: {what}");
+            orders += 1;
         }
+        orders
     }
     /// The runlog's reasons, in order.
     pub fn runlog_reasons(&self) -> Vec<String> {
@@ -883,63 +902,159 @@ fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
 /// The bid of the synthetic release: 199 ticks of 0.5 = 99.5, the touch.
 const BID_TICKS: i64 = 199;
 
-/// Scenario 3: the synthetic release's bid goes out post-only, the venue
-/// accepts it, a maker fill arrives on the user data stream, the fill is
-/// booked and the next recoveries reconcile the position and the cash.
-/// Loopback, not verified against the live venue.
+/// `quoting_config` whose bid is `lots` lots.
+pub(crate) fn quoting_config_lots(dir: &Path, price: i64, lots: i64) -> ConfigFile {
+    let mut config = quoting_config(dir, price);
+    config.model_release = Some(crate::venue_double::release::posting(
+        &config.core,
+        1,
+        price,
+        lots,
+    ));
+    config.validate().unwrap();
+    config
+}
+
+/// The kernel ledger's trades (its wire form: the field is private).
+fn kernel_trades(engine: &Engine) -> Vec<serde_json::Value> {
+    serde_json::to_value(&engine.state().ledger).unwrap()["trades"]
+        .as_object()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect()
+}
+fn wait_halt_cleared(run: &mut Run, halt: &str, after: usize) {
+    run.wait_with(halt, |run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .skip(after)
+            .any(|l| l["reason"] == "halt_cleared" && l["detail"] == halt)
+    });
+}
+/// Safety invariant of every quoting run: the venue holds no more than one
+/// order of ours (no duplicate placement) and every write the venue
+/// received was durable first; returns the order writes checked.
+fn quoting_invariants(finished: &Finished) -> usize {
+    let posts = finished.venue.count("POST", "/fapi/v1/order");
+    let venue = finished.venue.state.lock().unwrap();
+    let ours = venue
+        .orders
+        .values()
+        .filter(|o| o.client_id.starts_with("mm"))
+        .count();
+    assert!(ours <= posts, "{ours} orders from {posts} placements");
+    drop(venue);
+    assert!(finished.venue.verified_all_signed());
+    let writes = finished.assert_durable_before_send();
+    assert!(
+        writes > 0,
+        "no order write was checked\n{}",
+        finished.diagnostics
+    );
+    writes
+}
+
+/// Scenario 3: the synthetic release's bid of two lots goes out post-only,
+/// the venue accepts it, fills one lot as maker, then the other (two TRADE
+/// events on the user data stream), and the next full reconciliation
+/// agrees with the venue. Item by item, the kernel's fills, fees, position,
+/// order and cash are the venue's own. Loopback, not verified live.
 ///
-/// Unblocked by review 7 defects A (market frames cleared account health)
-/// and B (a prepared, never-sent bid failed reconciliation), and by the
-/// write-before-send check now accepting the unknown status a resume gives
-/// an attempt in flight. Runs in debug builds too: the synthetic release
-/// reviews at most every 200 ms (not every 10 ms), and the double sends its
-/// stream frames in bursts 200 ms apart (`Binance::quiet_bursts`), so a
-/// debug-build decision (25 to 40 ms, most of it fingerprinting the value
-/// artifact twice) is neither starved nor revoked by the next frame.
+/// Unblocked by review 7 defects A and B and by the write-before-send check
+/// accepting the unknown status a resume gives an attempt in flight. Runs in
+/// debug builds too: the synthetic release reviews at most every 200 ms and
+/// the double sends stream frames in bursts 200 ms apart
+/// (`Binance::quiet_bursts`), so a debug-build decision (25 to 40 ms) is
+/// neither starved nor revoked by the next frame.
 #[test]
 fn e2e_binance_release_posts_fills_and_reconciles_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
-    venue.state.lock().unwrap().fill_on_accept = true;
+    venue.state.lock().unwrap().accept_parts = vec![1, 1];
     venue.quiet_bursts(200);
-    let config = quoting_config(dir.path(), BID_TICKS);
+    let config = quoting_config_lots(dir.path(), BID_TICKS, 2);
     let mut run = Run::start(venue, dir, config);
     run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
-    let post = run
+    let lines = runlog_lines(run.dir.path()).len();
+    // The fills latch account_refresh_required (private account events);
+    // only a full, issue-free reconciliation clears it.
+    wait_halt_cleared(&mut run, "account_refresh_required", lines);
+    let finished = run.finish();
+    let post = finished
         .venue
         .log()
         .into_iter()
         .find(|l| l.method == "POST" && l.path == "/fapi/v1/order")
         .unwrap();
-    assert_eq!(post.status, 200, "{}", run.diagnostics());
+    assert_eq!(post.status, 200, "{}", finished.diagnostics);
     for (key, value) in [
         ("symbol", "BTCUSDC"),
         ("side", "BUY"),
         ("type", "LIMIT"),
         ("timeInForce", "GTX"),
-        ("quantity", "0.001"),
+        ("quantity", "0.002"),
         ("price", "99.5"),
     ] {
         assert_eq!(post.parameters[key], value, "{key}");
     }
-    let client = post.parameters["newClientOrderId"].clone();
-    let completed = runlog_lines(run.dir.path())
-        .iter()
-        .filter(|l| l["reason"] == "recovery_completed")
-        .count();
-    let _ = client;
-    run.wait_runlog("recovery_completed", completed + 2);
-    let finished = run.finish();
-    let report = finished.report();
-    assert!(finished.venue.verified_all_signed());
     let engine = finished.engine();
     let state = engine.state();
-    eprintln!("{}\n{}", summary(report), finished.diagnostics);
-    assert_eq!(state.orders[&1].order.filled, 1);
-    assert!(state.orders[&1].order.terminal);
-    assert_eq!(state.ledger.position, 1);
-    // Recoveries after the fill agreed with the venue (position, cash,
-    // orders); a resume drops the report itself.
+    let venue = finished.venue.state.lock().unwrap();
+    // Fills: one kernel trade per venue execution (the kernel keys them
+    // by a hash of the venue's trade id), same side, quantity and price;
+    // the fee exact to 1e-18 (booked money atoms plus the residual finer
+    // than the money unit; the venue commission is in 1e-8).
+    assert_eq!(venue.trades.len(), 2, "{}", finished.diagnostics);
+    assert_eq!(venue.trades[0].quantity, 1);
+    assert_eq!(venue.trades[1].quantity, 1);
+    let money = 10i128.pow(u32::from(finished.config.core.contract.money_decimals));
+    let mut kernel: Vec<(i64, i64, i64, i128)> = kernel_trades(&engine)
+        .iter()
+        .map(|t| {
+            let fee = i128::from(t["fee"].as_i64().expect("fee known"));
+            let residual = i128::from(t["fee_residual"].as_i64().unwrap_or(0));
+            (
+                t["side"].as_i64().unwrap(),
+                t["quantity"].as_i64().unwrap(),
+                t["price"].as_i64().unwrap(),
+                fee * (10i128.pow(18) / money) + residual,
+            )
+        })
+        .collect();
+    let mut booked: Vec<(i64, i64, i64, i128)> = venue
+        .trades
+        .iter()
+        .map(|t| {
+            assert!(t.maker);
+            (
+                i64::from(t.side),
+                t.quantity,
+                t.price,
+                t.commission * 10i128.pow(10),
+            )
+        })
+        .collect();
+    kernel.sort();
+    booked.sort();
+    assert_eq!(kernel, booked, "{}", finished.diagnostics);
+    // Position and order.
+    assert_eq!(state.ledger.position, venue.position);
+    assert_eq!(state.ledger.position, 2);
+    let order = &state.orders[&1];
+    let at_venue = venue.orders.values().next().unwrap();
+    assert_eq!(at_venue.status, "FILLED");
+    assert_eq!(order.order.filled, at_venue.executed);
+    assert_eq!(order.order.total, at_venue.quantity);
+    assert!(order.order.terminal);
+    // Cash, exact in 1e-18: the kernel's cash (initial cash, less the
+    // notional bought, less the booked fee atoms) less its fee residuals is
+    // the venue's wallet (initial, less commissions) less the position cost.
+    let kernel_cash =
+        state.ledger.cash_product_atoms * (10i128.pow(18) / money) - state.ledger.fee_residual();
+    let venue_cash = venue.wallet * 10i128.pow(10) - venue.cost * 10i128.pow(14);
+    assert_eq!(kernel_cash, venue_cash, "{}", finished.diagnostics);
+    drop(venue);
     let reasons = finished.runlog_reasons();
     for bad in ["halt_driver_failure", "recovery_mismatch"] {
         assert!(
@@ -948,7 +1063,8 @@ fn e2e_binance_release_posts_fills_and_reconciles_unverified_live() {
             finished.diagnostics
         );
     }
-    finished.assert_durable_before_send();
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    quoting_invariants(&finished);
 }
 
 /// The evidence WAL's payloads, in order.

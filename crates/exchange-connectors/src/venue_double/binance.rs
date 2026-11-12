@@ -151,6 +151,10 @@ pub(crate) enum Inject {
     Transport { execute: bool, fault: Fault },
     /// The request executes normally and the answer is held this long.
     Late(Duration),
+    /// The order named by `origClientOrderId` is filled in full as maker
+    /// (its TRADE events pushed) just before the request is handled, as
+    /// when an execution races a cancel or an amendment.
+    FillFirst,
 }
 #[derive(Debug, Clone)]
 struct Rule {
@@ -174,7 +178,7 @@ pub(crate) struct State {
     pub income: Vec<Value>,
     /// Position quantity atoms (signed) and its cost (Σ price × quantity).
     pub position: i64,
-    cost: i128,
+    pub cost: i128,
     /// Settlement wallet, 1e-8.
     pub wallet: i128,
     pub bid: i64,
@@ -192,6 +196,19 @@ pub(crate) struct State {
     /// A post-only order that rests is filled in full as maker right after
     /// it is accepted (its NEW event, then the TRADE).
     pub fill_on_accept: bool,
+    /// When not empty: a post-only order that rests is filled as maker in
+    /// these quantity parts (atoms) right after it is accepted, one TRADE
+    /// event each (a partial fill, then the rest).
+    pub accept_parts: Vec<i64>,
+    /// The private events of this many next executions are not pushed: the
+    /// user data stream loses those deltas (history still has them).
+    pub drop_fill_events: u32,
+    /// Each execution also pushes a TRADE_LITE before its
+    /// ORDER_TRADE_UPDATE: the same trade twice on the user data stream.
+    pub trade_lite: bool,
+    /// Income history answers are padded with zero TRANSFER rows to exactly
+    /// the requested `limit`: every page is a full page.
+    pub full_income_pages: bool,
     /// Interval of the book ticker, aggregate trade and mark frames.
     pub ticker_every_ms: u64,
     /// Last public aggregate trade id.
@@ -249,6 +266,10 @@ impl Binance {
             depth_sequence: 1_000,
             ticker_every_ms: 1_000,
             fill_on_accept: false,
+            accept_parts: vec![],
+            drop_fill_events: 0,
+            trade_lite: false,
+            full_income_pages: false,
             aggregate_trade: 5_933_014,
             rules: VecDeque::new(),
             on_write: None,
@@ -308,6 +329,60 @@ impl Binance {
     }
     pub fn verified_all_signed(&self) -> bool {
         self.log().iter().all(|l| l.verified != Some(false))
+    }
+    /// Pushes one raw event to every private connection.
+    pub fn push_private(&self, frame: String) {
+        self.state.lock().unwrap().push(frame);
+    }
+    /// The documented MARGIN_CALL event for this account's position.
+    pub fn margin_call(&self) {
+        let mut s = self.state.lock().unwrap();
+        let mut v = template(fixture!("MARGIN_CALL"));
+        v["E"] = json!(s.now_ms());
+        v["cw"] = json!(decimal(s.wallet, WALLET_DECIMALS));
+        let p = &mut v["p"][0];
+        p["s"] = json!(SYMBOL);
+        p["ps"] = json!("BOTH");
+        p["pa"] = json!(decimal(s.position.into(), QUANTITY_DECIMALS));
+        p["mt"] = json!("ISOLATED");
+        p["mp"] = json!(decimal(s.mark.into(), PRICE_DECIMALS));
+        let event = v.to_string();
+        s.push(event);
+    }
+    /// An order placed on the account by someone else (e.g. by hand on the
+    /// web site): a resting limit order with a foreign client id, its NEW
+    /// event pushed.
+    pub fn external_order(&self, side: i8, price: i64, quantity: i64) {
+        let mut s = self.state.lock().unwrap();
+        let now = s.now_ms();
+        let id = s.next_order;
+        s.next_order += 1;
+        let order = Order {
+            id,
+            client_id: format!("web_{id}"),
+            side,
+            price,
+            quantity,
+            executed: 0,
+            quote: 0,
+            status: "NEW",
+            kind: "LIMIT".into(),
+            time_in_force: "GTC".into(),
+            reduce_only: false,
+            time: now,
+            update_time: now,
+        };
+        s.orders.insert(id, order.clone());
+        let event = s.order_event(&order, "NEW", None);
+        s.push(event);
+    }
+    /// Lets the venue's countdown run out now: every open order is
+    /// cancelled (CANCELED events pushed), as when no renewal reached it.
+    pub fn expire_countdown(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.cancel_all(true);
+        s.countdown = None;
+        s.countdown_fired += 1;
     }
     /// Every stream connection reads and writes only at wall-clock
     /// multiples of `ms` (`ws::WsEdge::grid_ms`): inbound frames arrive in
@@ -489,13 +564,37 @@ impl State {
         } else {
             "PARTIALLY_FILLED"
         };
-        if push {
+        if push && self.drop_fill_events > 0 {
+            self.drop_fill_events -= 1;
+        } else if push {
             let o = self.orders[&id].clone();
+            if self.trade_lite {
+                let lite = self.trade_lite_event(&o, &row);
+                self.push(lite);
+            }
             let event = self.order_event(&o, "TRADE", Some(&row));
             self.push(event);
             let account = self.account_event();
             self.push(account);
         }
+    }
+    /// TRADE_LITE of one execution (fewer fields, no fee).
+    fn trade_lite_event(&self, o: &Order, t: &TradeRow) -> String {
+        let mut v = template(fixture!("TRADE_LITE"));
+        let now = self.now_ms();
+        v["E"] = json!(now);
+        v["T"] = json!(now);
+        v["s"] = json!(SYMBOL);
+        v["q"] = json!(decimal(o.quantity.into(), QUANTITY_DECIMALS));
+        v["p"] = json!(decimal(o.price.into(), PRICE_DECIMALS));
+        v["m"] = json!(t.maker);
+        v["c"] = json!(o.client_id);
+        v["S"] = json!(if o.side > 0 { "BUY" } else { "SELL" });
+        v["L"] = json!(decimal(t.price.into(), PRICE_DECIMALS));
+        v["l"] = json!(decimal(t.quantity.into(), QUANTITY_DECIMALS));
+        v["t"] = json!(t.id);
+        v["i"] = json!(o.id);
+        v.to_string()
     }
     fn cancel_all(&mut self, push: bool) {
         let now = self.now_ms();
@@ -711,6 +810,21 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
             }
             Some(Inject::Late(hold)) => {
                 answer(&mut s, request, &parameters, true).with_fault(Fault::Delayed(hold))
+            }
+            Some(Inject::FillFirst) => {
+                let client = parameters
+                    .get("origClientOrderId")
+                    .cloned()
+                    .unwrap_or_default();
+                let open = s
+                    .orders
+                    .values()
+                    .find(|o| o.client_id == client && o.open())
+                    .map(|o| (o.id, o.quantity - o.executed));
+                if let Some((id, rest)) = open {
+                    s.execute(id, rest, true, true);
+                }
+                answer(&mut s, request, &parameters, true)
             }
         }
     })();
@@ -933,7 +1047,25 @@ fn answer(s: &mut State, request: &Request, p: &BTreeMap<String, String>, push: 
                 .collect();
             ok(Value::Array(window(rows, "time")))
         }
-        ("GET", "/fapi/v1/income") => ok(Value::Array(window(s.income.clone(), "time"))),
+        ("GET", "/fapi/v1/income") => {
+            let mut rows = window(s.income.clone(), "time");
+            if s.full_income_pages {
+                let limit: usize = p.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+                let at: u64 = p
+                    .get("startTime")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(now);
+                let mut padding = template(fixture!("income"))[0].clone();
+                padding["income"] = json!("0.00000000");
+                padding["asset"] = json!(ASSET);
+                padding["time"] = json!(at);
+                for k in rows.len()..limit {
+                    padding["tranId"] = json!(5_000_000_000u64 + k as u64);
+                    rows.push(padding.clone());
+                }
+            }
+            ok(Value::Array(rows))
+        }
         ("GET", "/fapi/v1/order") => {
             let client = p.get("origClientOrderId").cloned().unwrap_or_default();
             match s.orders.values().find(|o| o.client_id == client) {
@@ -1060,6 +1192,14 @@ fn new_order(s: &mut State, p: &BTreeMap<String, String>, push: bool) -> Reply {
     }
     if time_in_force == "GTX" && s.fill_on_accept {
         s.execute(id, quantity, true, push);
+    }
+    if time_in_force == "GTX" && !s.accept_parts.is_empty() {
+        for part in s.accept_parts.clone() {
+            let rest = s.orders[&id].quantity - s.orders[&id].executed;
+            if rest > 0 {
+                s.execute(id, part.min(rest), true, push);
+            }
+        }
     }
     let taker = time_in_force == "IOC" || order.kind == "MARKET";
     if taker {
