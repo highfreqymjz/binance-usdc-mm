@@ -166,6 +166,9 @@ struct Venue0 {
     trades: Vec<Value>,
     open_orders: Vec<Value>,
     position: Option<(&'static str, &'static str)>,
+    /// The USDC wallet as the venue writes it (8 decimals), if not
+    /// `wallet_atoms` at the money unit.
+    wallet_text: Option<&'static str>,
 }
 
 fn ok(body: Value) -> Response {
@@ -264,7 +267,10 @@ impl Io for Venue0 {
                 let usdc = &mut v["assets"][1];
                 assert_eq!(usdc["asset"], "USDC");
                 for field in ["walletBalance", "marginBalance", "availableBalance"] {
-                    usdc[field] = json!(money(self.wallet_atoms));
+                    usdc[field] = json!(
+                        self.wallet_text
+                            .map_or_else(|| money(self.wallet_atoms), str::to_owned)
+                    );
                 }
                 v["positions"] = json!([]);
                 v
@@ -336,6 +342,7 @@ fn venue() -> Venue0 {
         trades: vec![],
         open_orders: vec![],
         position: None,
+        wallet_text: None,
     }
 }
 
@@ -626,4 +633,30 @@ fn an_open_order_this_system_did_not_place_keeps_the_account_unreconciled() {
     let error = round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap_err();
     assert_eq!(error, "synthetic account changed");
     assert!(engine.state().halted.contains("account_refresh_required"));
+}
+
+#[test]
+fn a_first_api_rebate_finer_than_the_money_unit_is_booked_and_reconciles() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    // The documented income row shape, as a USDC API rebate of 0.01234567
+    // (no symbol) and a USDT transfer, which moves another wallet.
+    let mut rows: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/binance/income.json")).unwrap();
+    rows[0]["time"] = json!(T0 + 60_000);
+    let mut rebate = rows[0].clone();
+    rebate["incomeType"] = json!("API_REBATE");
+    rebate["info"] = json!("API_REBATE");
+    rebate["income"] = json!("0.01234567");
+    rebate["asset"] = json!("USDC");
+    rebate["tranId"] = json!(1);
+    io.income = vec![rows[0].clone(), rebate];
+    // The venue's USDC wallet, to its own 8 decimals.
+    io.wallet_text = Some("1000.01234567");
+    round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+    let ledger = &engine.state().ledger;
+    assert_eq!(ledger.cash_product_atoms, 10000000 + 123);
+    assert_eq!(ledger.fee_residual(), -4_567 * 10i128.pow(10));
+    assert!(engine.state().recovery.as_ref().unwrap().issues.is_empty());
 }

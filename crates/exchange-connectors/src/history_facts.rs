@@ -195,22 +195,95 @@ pub fn orders(binding: &Binding, rows: &[Value]) -> Result<Vec<Order>> {
     }
     Ok(out.into_values().collect())
 }
+/// How a documented Binance `incomeType` enters this contract's ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncomeClass {
+    /// Already in the ledger through the execution it belongs to (the fill's
+    /// price and commission); booking it again would count it twice.
+    FromTrades,
+    /// A wallet flow tied to a position (funding, insurance clearing,
+    /// delivery settlement, position-limit fee): booked as cash; its
+    /// `symbol`, when given, must be the bound one.
+    ContractCash,
+    /// A wallet flow of the asset that no position causes (transfers,
+    /// bonuses, rebates, rewards, conversions): booked as cash whatever its
+    /// `symbol`.
+    WalletCash,
+}
+/// Every `incomeType` listed for `GET /fapi/v1/income` (read 2026-11-11,
+/// spelling as documented, including `DELIVERED_SETTELMENT`), and how it is
+/// booked. The page documents the names only, not what each one is; the
+/// classes follow the names. A row in the settlement asset changes that
+/// asset's `walletBalance`, which `account::decode` compares with the
+/// ledger, so every class but `FromTrades` is booked as cash; if a class is
+/// wrong, the amounts disagree and recovery stops for reconciliation. A type
+/// not listed here stops recovery.
+/// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Get-Income-History>
+pub const BINANCE_INCOME_TYPES: &[(&str, IncomeClass)] = &[
+    ("TRANSFER", IncomeClass::WalletCash),
+    ("WELCOME_BONUS", IncomeClass::WalletCash),
+    ("REALIZED_PNL", IncomeClass::FromTrades),
+    ("FUNDING_FEE", IncomeClass::ContractCash),
+    ("COMMISSION", IncomeClass::FromTrades),
+    ("INSURANCE_CLEAR", IncomeClass::ContractCash),
+    ("REFERRAL_KICKBACK", IncomeClass::WalletCash),
+    ("COMMISSION_REBATE", IncomeClass::WalletCash),
+    ("API_REBATE", IncomeClass::WalletCash),
+    ("CONTEST_REWARD", IncomeClass::WalletCash),
+    ("CROSS_COLLATERAL_TRANSFER", IncomeClass::WalletCash),
+    ("OPTIONS_PREMIUM_FEE", IncomeClass::WalletCash),
+    ("OPTIONS_SETTLE_PROFIT", IncomeClass::WalletCash),
+    ("INTERNAL_TRANSFER", IncomeClass::WalletCash),
+    ("AUTO_EXCHANGE", IncomeClass::WalletCash),
+    ("DELIVERED_SETTELMENT", IncomeClass::ContractCash),
+    ("COIN_SWAP_DEPOSIT", IncomeClass::WalletCash),
+    ("COIN_SWAP_WITHDRAW", IncomeClass::WalletCash),
+    ("POSITION_LIMIT_INCREASE_FEE", IncomeClass::ContractCash),
+    ("STRATEGY_UMFUTURES_TRANSFER", IncomeClass::WalletCash),
+    ("FEE_RETURN", IncomeClass::WalletCash),
+    ("BFUSD_REWARD", IncomeClass::WalletCash),
+    ("SPECIAL_FUNDING_FEE", IncomeClass::ContractCash),
+];
+pub fn binance_income_class(kind: &str) -> Option<IncomeClass> {
+    BINANCE_INCOME_TYPES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, c)| *c)
+}
 pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
     let mut out = Vec::new();
     for row in rows {
-        let (id, delta) = if binding.venue == Venue::Binance {
-            if row["asset"].as_str() != Some(&binding.contract.identity.settlement_currency) {
-                return Err("cash conversion evidence missing".into());
-            }
+        let (id, delta, residual) = if binding.venue == Venue::Binance {
             let kind = row["incomeType"].as_str().ok_or("missing cash type")?;
-            match kind {
-                "REALIZED_PNL" | "COMMISSION" => continue,
-                "FUNDING_FEE" | "TRANSFER" | "COMMISSION_REBATE" | "WELCOME_BONUS" => {}
-                _ => return Err(format!("unsupported income type:{kind}")),
+            let class =
+                binance_income_class(kind).ok_or(format!("unsupported income type:{kind}"))?;
+            // Single-asset mode (proven by `account::binance_mode`): each
+            // asset has its own wallet, and only the settlement asset's is
+            // compared with the ledger. A row of another asset moves another
+            // wallet. (A conversion that moves this one, e.g. AUTO_EXCHANGE,
+            // has its own row in this asset.)
+            if row["asset"].as_str() != Some(&binding.contract.identity.settlement_currency) {
+                continue;
             }
+            let symbol = row["symbol"].as_str().unwrap_or("");
+            let ours = symbol.is_empty() || symbol == binding.contract.identity.instrument;
+            match class {
+                IncomeClass::FromTrades | IncomeClass::ContractCash if !ours => {
+                    return Err(format!("{kind} of another symbol in a dedicated account"));
+                }
+                IncomeClass::FromTrades => continue,
+                IncomeClass::ContractCash | IncomeClass::WalletCash => {}
+            }
+            // Income is reported to 8 decimals; finer than the money unit it
+            // is booked rounded, with the exact residual kept.
+            let (delta, residual) = trading_types::rounded_atoms(
+                &text(&row["income"])?,
+                binding.contract.money_decimals,
+            )?;
             (
                 format!("income:{kind}:{}", text(&row["tranId"])?),
-                money(&row["income"], binding.contract.money_decimals)?,
+                delta,
+                residual,
             )
         } else {
             if row["asset"].as_str() != Some(&binding.contract.identity.settlement_currency) {
@@ -222,6 +295,7 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
                 out.push(Fact::Cash {
                     id: format!("kraken:account-log:{}:funding", text(&row["id"])?),
                     delta,
+                    residual: 0,
                 });
                 continue;
             }
@@ -240,11 +314,13 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
                 money(&row["new_balance"], binding.contract.money_decimals)?
                     .checked_sub(money(&row["old_balance"], binding.contract.money_decimals)?)
                     .ok_or("cash delta overflow")?,
+                0,
             )
         };
         out.push(Fact::Cash {
             id: format!("{}:{id}", binding.venue.name()),
             delta,
+            residual,
         });
     }
     Ok(out)

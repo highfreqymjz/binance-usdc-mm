@@ -30,7 +30,9 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// - 4: `Config` carries `price_band_gate`; `Contract` may carry `price_band`.
 /// - 5: `ledger::Trade` may carry `fee_residual` (the exact rounding of a fee
 ///   reported finer than the money unit).
-pub const STATE_VERSION: u32 = 5;
+/// - 6: `ledger::Ledger` may carry `cash_residuals` (the exact rounding of a
+///   cash event reported finer than the money unit).
+pub const STATE_VERSION: u32 = 6;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 
@@ -405,6 +407,12 @@ pub enum Event {
     Cash {
         id: String,
         delta: i128,
+        /// The amount as the venue reported it minus `delta`, exactly, in
+        /// `10^-18` money units, when it has more decimals than the money
+        /// unit (`trading_types::rounded_atoms`); see `Ledger::cash_event`.
+        /// Left out when zero.
+        #[serde(default, skip_serializing_if = "crate::ledger::is_zero")]
+        residual: i128,
     },
     Trip {
         reason: String,
@@ -1824,9 +1832,14 @@ impl State {
                             trade: trade.clone(),
                         },
                         Fact::Receipt(r) => Event::Receipt(r.clone()),
-                        Fact::Cash { id, delta } => Event::Cash {
+                        Fact::Cash {
+                            id,
+                            delta,
+                            residual,
+                        } => Event::Cash {
                             id: id.clone(),
                             delta: *delta,
+                            residual: *residual,
                         },
                         Fact::Health(h) => {
                             if h.observed_ns != frame.receive_ns {
@@ -2719,8 +2732,12 @@ impl State {
                 self.health = None;
                 self.safety.health = None;
             }
-            Event::Cash { id, delta } => {
-                self.ledger.cash_event(id.clone(), *delta)?;
+            Event::Cash {
+                id,
+                delta,
+                residual,
+            } => {
+                self.ledger.cash_event(id.clone(), *delta, *residual)?;
                 self.health = None;
                 self.safety.health = None;
             }

@@ -1,7 +1,7 @@
 //! Binance USDⓈ-M user-data and account examples from the official
 //! documentation (fixtures/binance/README.md). Offline: no network, no
 //! credentials. Documentation samples only; not verified against the venue.
-use exchange_connectors::{execution::Binding, private, reconcile, stream};
+use exchange_connectors::{execution::Binding, history_facts, private, reconcile, stream};
 use serde_json::{Value, json};
 
 macro_rules! fixture {
@@ -247,4 +247,110 @@ fn documented_account_and_symbol_config_are_checked_for_supported_modes() {
     ] {
         assert!(mode(&account, &symbol).is_err());
     }
+}
+
+// ----- GET /fapi/v1/income (Get-Income-History) -----
+
+fn income() -> Vec<Value> {
+    serde_json::from_str(fixture!("income")).unwrap()
+}
+
+/// The documented TRANSFER row as a USDC row of `kind`, `amount`, `symbol`.
+fn income_row(kind: &str, amount: &str, symbol: &str) -> Value {
+    let mut row = income()[0].clone();
+    row["incomeType"] = json!(kind);
+    row["info"] = json!(kind);
+    row["income"] = json!(amount);
+    row["asset"] = json!("USDC");
+    row["symbol"] = json!(symbol);
+    row
+}
+
+fn cash_facts(rows: &[Value]) -> exchange_connectors::Result<Vec<(String, i128, i128)>> {
+    use mm_core::input::Fact;
+    Ok(history_facts::cash(&binding(), rows)?
+        .into_iter()
+        .map(|f| match f {
+            Fact::Cash {
+                id,
+                delta,
+                residual,
+            } => (id, delta, residual),
+            _ => panic!("not a cash fact"),
+        })
+        .collect())
+}
+
+#[test]
+fn the_documented_income_example_moves_no_usdc_wallet() {
+    // As documented both rows are USDT: another asset's wallet.
+    assert!(cash_facts(&income()).unwrap().is_empty());
+}
+
+#[test]
+fn every_documented_income_type_is_classified() {
+    use history_facts::{BINANCE_INCOME_TYPES, IncomeClass};
+    assert_eq!(BINANCE_INCOME_TYPES.len(), 23);
+    for (kind, class) in BINANCE_INCOME_TYPES {
+        let facts = cash_facts(&[income_row(kind, "-0.37500000", "BTCUSDC")]).unwrap();
+        match class {
+            IncomeClass::FromTrades => assert!(facts.is_empty(), "{kind}"),
+            _ => assert_eq!(
+                facts,
+                vec![(format!("binance:income:{kind}:9689322392"), -3750, 0)],
+                "{kind}"
+            ),
+        }
+        // Without a symbol (as the documented TRANSFER row).
+        let empty = cash_facts(&[income_row(kind, "-0.37500000", "")]).unwrap();
+        assert_eq!(empty.len(), usize::from(*class != IncomeClass::FromTrades));
+        // Of another symbol: a wallet flow is still booked; a position's or
+        // an execution's means activity elsewhere in a dedicated account.
+        let other = cash_facts(&[income_row(kind, "-0.37500000", "ETHUSDC")]);
+        match class {
+            IncomeClass::WalletCash => assert_eq!(other.unwrap().len(), 1, "{kind}"),
+            _ => assert!(other.is_err(), "{kind}"),
+        }
+    }
+}
+
+#[test]
+fn a_first_maker_rebate_is_booked_exactly_not_refused() {
+    for kind in ["COMMISSION_REBATE", "API_REBATE"] {
+        // Eight decimals, finer than the 4-decimal money unit.
+        let facts = cash_facts(&[income_row(kind, "0.01234567", "BTCUSDC")]).unwrap();
+        assert_eq!(
+            facts,
+            vec![(
+                format!("binance:income:{kind}:9689322392"),
+                123,
+                4_567 * 10i128.pow(10)
+            )],
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn an_undocumented_income_type_still_stops_recovery() {
+    assert!(cash_facts(&[income_row("NEW_KIND", "1", "")]).is_err());
+    // Whatever its asset.
+    let mut row = income_row("NEW_KIND", "1", "");
+    row["asset"] = json!("USDT");
+    assert!(cash_facts(&[row]).is_err());
+}
+
+#[test]
+fn income_history_is_read_for_every_symbol() {
+    let pager = exchange_connectors::history::Pager::new(
+        binding(),
+        exchange_connectors::history::Kind::Cash,
+        1,
+        2,
+        3,
+    )
+    .unwrap();
+    let request = pager.request().unwrap();
+    assert_eq!(request.path, "/fapi/v1/income");
+    assert!(!request.parameters.contains_key("symbol"));
 }

@@ -162,10 +162,11 @@ impl Pager {
                 "/fapi/v1/allOrders"
             }
             (Venue::Binance, Kind::Cash) => {
-                p.insert(
-                    "symbol".into(),
-                    self.binding.contract.identity.instrument.clone(),
-                );
+                // No `symbol`: the page does not say whether a symbol filter
+                // keeps rows without a symbol (TRANSFER has `"symbol": ""`
+                // in its example), and every row of the settlement asset
+                // moves the wallet reconciled with the ledger.
+                // `history_facts::cash` classifies each row.
                 p.insert("startTime".into(), self.since_ms.to_string());
                 p.insert("endTime".into(), (self.before_ms - 1).to_string());
                 p.insert("limit".into(), "1000".into());

@@ -1954,8 +1954,12 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 5;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v5.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 6;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v6.ckpt");
+/// The checkpoint pinned for version 5 (before the ledger could carry a cash
+/// event's rounding residual), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V5: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v5.ckpt");
 /// The checkpoint pinned for version 4 (before a ledger trade could carry
 /// its fee rounding residual), kept to show it is refused as another
 /// structure.
@@ -2050,6 +2054,25 @@ fn a_version_2_checkpoint_is_refused_as_incompatible_not_as_damaged() {
             panic!("a version 2 checkpoint was refused as damaged: {reason}")
         }
         Ok(_) => panic!("a version 2 checkpoint was read as the current version"),
+    }
+}
+
+/// The checkpoint pinned for version 5 is refused as of another structure,
+/// never as damaged.
+#[test]
+fn a_version_5_checkpoint_is_refused_as_incompatible_not_as_damaged() {
+    let bytes = std::fs::read(STATE_FIXTURE_V5).unwrap();
+    match mm_core::checkpoint::decode_checked(&bytes) {
+        Err(mm_core::checkpoint::Refusal::Incompatible {
+            found, expected, ..
+        }) => {
+            assert_eq!(found, 5);
+            assert_eq!(expected, mm_core::engine::STATE_VERSION);
+        }
+        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => {
+            panic!("a version 5 checkpoint was refused as damaged: {reason}")
+        }
+        Ok(_) => panic!("a version 5 checkpoint was read as the current version"),
     }
 }
 
