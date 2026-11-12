@@ -93,3 +93,25 @@ the real venue.
   `incomeType` parameter row of the same page (23 names, spelling as
   published, including `DELIVERED_SETTELMENT`). The page defines the names
   only, not their meaning.
+
+Loopback venue double templates added 2026-11-12, read through
+`https://developers.binance.com/legacy-docs/derivatives/usds-margined-futures/...`
+(same paths as below). Only `// ...` comments were removed; no value changed.
+The double (`src/venue_double/binance.rs`, test builds only) substitutes
+ids, quantities, prices, times, the symbol and the margin asset per request.
+Documentation samples, NOT live traffic; not verified against the real venue.
+
+- listenKey.json: user-data-streams/Start-User-Data-Stream.
+- listenKeyKeepalive.json: user-data-streams/Keepalive-User-Data-Stream.
+- cancelOrder.json: trade/rest-api/Cancel-Order.
+- modifyOrder.json: trade/rest-api/Modify-Order.
+- queryOrder.json: trade/rest-api/Query-Order.
+- openOrders.json: trade/rest-api/Current-All-Open-Orders.
+- premiumIndex.json: the single-symbol example of market-data/rest-api/Mark-Price.
+- error.json: the error payload example at the top of error-code
+  (`{"code":-1121,"msg":"Invalid symbol."}`).
+- errorMessages.json: not one example but a list of message strings, each
+  copied as published: -1000, -1021, -1022, -1125, -2013, -5022 from
+  error-code; -2011 is the quoted "Unknown order sent" of its row; -1008 is
+  the HTTP 503 variant quoted in general-info ("Request throttled by
+  system-level protection. ..."). The live messages may differ.

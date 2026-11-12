@@ -8,6 +8,9 @@
 //! random fakes generated per test; nothing here reads or sets an
 //! environment variable. A loopback double is not production evidence:
 //! nothing it answers has been verified against the live venues.
+pub(crate) mod binance;
+pub(crate) mod ws;
+
 use crate::{
     Environment, Venue,
     auth::Credentials,
@@ -37,6 +40,22 @@ pub(crate) struct Reply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// How the answer goes on the wire (default: whole, then closed).
+    pub fault: Fault,
+}
+/// How a reply reaches the client: injected transport faults.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Fault {
+    /// The whole answer, then the connection is closed.
+    #[default]
+    Whole,
+    /// The head declares the whole body but only half of it is written
+    /// before the connection is closed (a half-delivered response).
+    Truncated,
+    /// No answer: the TCP connection is reset (SO_LINGER 0, then closed).
+    Reset,
+    /// The answer is held for this long before it is written.
+    Delayed(Duration),
 }
 impl Reply {
     pub fn json(status: u16, body: impl Into<Vec<u8>>) -> Self {
@@ -44,7 +63,12 @@ impl Reply {
             status,
             headers: vec![("content-type".into(), "application/json".into())],
             body: body.into(),
+            fault: Fault::Whole,
         }
+    }
+    pub fn with_fault(mut self, fault: Fault) -> Self {
+        self.fault = fault;
+        self
     }
 }
 pub(crate) type Handler = Arc<dyn Fn(&Request) -> Reply + Send + Sync>;
@@ -96,30 +120,15 @@ impl Double {
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
+        // One thread per connection: a held or slow answer never delays
+        // another request.
         std::thread::spawn(move || {
             for socket in listener.incoming() {
                 let Ok(socket) = socket else { break };
-                let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
-                let mut stream =
-                    StreamOwned::new(ServerConnection::new(server.clone()).unwrap(), socket);
-                let Some(request) = read_request(&mut stream) else {
-                    continue;
-                };
-                seen.lock().unwrap().push(request.clone());
-                let reply = handler(&request);
-                let mut head = format!("HTTP/1.1 {} Double\r\n", reply.status);
-                for (name, value) in &reply.headers {
-                    head.push_str(&format!("{name}: {value}\r\n"));
-                }
-                head.push_str(&format!(
-                    "content-length: {}\r\nconnection: close\r\n\r\n",
-                    reply.body.len()
-                ));
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&reply.body);
-                let _ = stream.flush();
-                stream.conn.send_close_notify();
-                let _ = stream.flush();
+                let server = server.clone();
+                let seen = seen.clone();
+                let handler = handler.clone();
+                std::thread::spawn(move || serve(socket, server, &seen, &handler));
             }
         });
         let state = tempfile::tempdir().unwrap();
@@ -173,6 +182,72 @@ impl Double {
         )
         .unwrap()
     }
+}
+
+fn serve(
+    socket: std::net::TcpStream,
+    server: Arc<ServerConfig>,
+    seen: &Mutex<Vec<Request>>,
+    handler: &Handler,
+) {
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+    let raw = socket.try_clone().ok();
+    let mut stream = StreamOwned::new(ServerConnection::new(server).unwrap(), socket);
+    let Some(request) = read_request(&mut stream) else {
+        return;
+    };
+    seen.lock().unwrap().push(request.clone());
+    let reply = handler(&request);
+    if let Fault::Delayed(hold) = reply.fault {
+        std::thread::sleep(hold);
+    }
+    if let Fault::Reset = reply.fault {
+        if let Some(raw) = raw {
+            reset(&raw);
+        }
+        return;
+    }
+    let mut head = format!("HTTP/1.1 {} Double\r\n", reply.status);
+    for (name, value) in &reply.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!(
+        "content-length: {}\r\nconnection: close\r\n\r\n",
+        reply.body.len()
+    ));
+    let _ = stream.write_all(head.as_bytes());
+    if let Fault::Truncated = reply.fault {
+        let _ = stream.write_all(&reply.body[..reply.body.len() / 2]);
+        let _ = stream.flush();
+        if let Some(raw) = raw {
+            reset(&raw);
+        }
+        return;
+    }
+    let _ = stream.write_all(&reply.body);
+    let _ = stream.flush();
+    stream.conn.send_close_notify();
+    let _ = stream.flush();
+}
+/// Makes the connection end with a TCP reset, not an orderly close, once
+/// its descriptors are closed.
+fn reset(socket: &std::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: a valid open socket descriptor and a correctly sized option.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&linger as *const libc::linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+    // Both descriptors close when the connection's owners drop.
 }
 
 fn read_request(stream: &mut impl Read) -> Option<Request> {

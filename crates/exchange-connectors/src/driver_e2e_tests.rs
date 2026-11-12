@@ -1,0 +1,419 @@
+//! End-to-end runs of the whole service (`daemon::run_stoppable`, the real
+//! `Driver`, `Session`, stream workers and recovery) against the
+//! protocol-level Binance double (`venue_double::binance`), with random fake
+//! credentials and no environment read.
+//!
+//! NOT PRODUCTION EVIDENCE, NOT VERIFIED AGAINST THE LIVE VENUE: the double
+//! and the client come from the same reading of the documentation, so a
+//! misreading of the wire format is copied into both. These tests prove
+//! only our own state machine, fault handling and safety invariants. Every
+//! response body is a documentation example with variables substituted
+//! (`tests/fixtures/binance/README.md`).
+//!
+//! The service runs on the real monotonic and wall clocks: a run is waited
+//! on by polling for an observable condition with a generous bound, never
+//! by sleeping a fixed time, and comparisons use the values observed.
+use crate::{
+    Result,
+    adapter::ExecutionAdapter,
+    daemon::{ConfigFile, Report, VenueIo, run_stoppable},
+    driver::{ClockProbe, Link},
+    execution::WireRequest,
+    rest::{Client, Query},
+    stream::{self, Options, Record},
+    venue_double::binance::{Binance, Logged},
+};
+use mm_core::{contracts::Capabilities, engine::Engine, joint::control::Command};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+/// Ledger cash of the example core config: 1000.0000 USDC.
+const INITIAL_WALLET: i128 = 1_000 * 100_000_000;
+
+/// The Binance stream worker on the double's stream host: the production
+/// session loop (`stream::run_with_clock`) with the double's REST client,
+/// fake credentials and loopback dialer.
+#[derive(Debug)]
+struct LoopbackBinance(Arc<VenueRef>);
+struct VenueRef(Arc<Binance>);
+impl std::fmt::Debug for VenueRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("binance double")
+    }
+}
+impl ExecutionAdapter for LoopbackBinance {
+    fn key(&self) -> &str {
+        "binance"
+    }
+    fn run_stream(
+        &self,
+        options: Options,
+        callback: &mut dyn FnMut(Record) -> Result<()>,
+    ) -> Result<()> {
+        let venue = self.0.0.clone();
+        let client = venue.client(
+            Duration::from_millis(options.timeout_ms),
+            options.maximum_bytes,
+        );
+        let credentials = options.private.then(|| venue.credentials());
+        let tuning = options.tuning;
+        stream::run_with_clock(
+            options,
+            tuning,
+            &stream::SystemClock,
+            client,
+            credentials,
+            |host, path, timeout, maximum| venue.ws.dial(host, path, timeout, maximum),
+            |client: &Client, symbol: &str| {
+                client.query(Query::Book, symbol, None, wall_ms(), None)
+            },
+            callback,
+        )
+    }
+    fn prepare(
+        &self,
+        binding: &crate::ProtocolBinding,
+        state: &mm_core::engine::State,
+        command: &Command,
+    ) -> Result<WireRequest> {
+        crate::adapters::binance::BinanceAdapter.prepare(binding, state, command)
+    }
+    fn query_request(
+        &self,
+        binding: &crate::ProtocolBinding,
+        client: &Client,
+        query: Query,
+        client_id: Option<&str>,
+    ) -> Result<(WireRequest, bool)> {
+        crate::adapters::binance::BinanceAdapter.query_request(binding, client, query, client_id)
+    }
+    fn capabilities(&self, binding: &crate::ProtocolBinding) -> Result<Capabilities> {
+        crate::adapters::binance::BinanceAdapter.capabilities(binding)
+    }
+}
+
+fn wall_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+fn wall_ns() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap()
+}
+
+/// A Binance service configuration that passes the service's validation:
+/// the checked-in Binance example with the Kraken demo example's execution
+/// timing (the same recipe as `daemon::venue_io_tests`), private evidence,
+/// the account's documented commission rates as its fee schedule, and the
+/// exit capabilities. `emergency_only` until a test installs a release.
+pub(crate) fn config(dir: &Path) -> ConfigFile {
+    let mut v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let demo: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/kraken-demo-execution.json")).unwrap();
+    for contract in ["/binding/contract", "/core/contract"] {
+        let contract = v.pointer_mut(contract).unwrap();
+        let capabilities = &mut contract["capabilities"];
+        capabilities["cancel"] = true.into();
+        capabilities["reduce_only_limit"] = true.into();
+        // commissionRate.json: maker 0.0002 (2 bp), taker 0.0004 (4 bp).
+        contract["fee_schedule"]["maker_fee_millibp"] = 2_000.into();
+        contract["fee_schedule"]["taker_fee_millibp"] = 4_000.into();
+    }
+    v["execution"] = demo["execution"].clone();
+    v["execution"]["authority"] = dir.join("authority").to_str().unwrap().into();
+    v["execution"]["recovery"]["refresh_ms"] = 1_400.into();
+    v["execution"]["recovery"]["maximum_cycle_ms"] = 1_000.into();
+    for key in [
+        "private",
+        "timeout_ms",
+        "ping_interval_ms",
+        "silence_timeout_ms",
+    ] {
+        v[key] = demo[key].clone();
+    }
+    for key in ["requests", "safety_policy"] {
+        v["core"][key] = demo["core"][key].clone();
+    }
+    // The example's one-minute request window, scaled to two seconds at the
+    // same rate (2400 per minute): the startup bootstrap waits for the
+    // window to roll over, and a test should not wait a minute for it.
+    v["core"]["requests"]["budget"]["limits"]["account"] =
+        serde_json::json!({"window_ms": 2_000, "capacity": 80});
+    for kind in ["ws_connect", "ws_message", "public_read", "listen_key"] {
+        v["core"]["requests"]["command_costs"][kind] = serde_json::json!({"account": 1});
+    }
+    v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
+    v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
+    v["stop_file"] = dir.join("stop").to_str().unwrap().into();
+    v["runlog"] = serde_json::json!({"directory": dir.join("runlog")});
+    serde_json::from_value(v).unwrap()
+}
+
+/// One service run against the double, on its own thread.
+pub(crate) struct Run {
+    pub venue: Arc<Binance>,
+    pub dir: tempfile::TempDir,
+    pub config: ConfigFile,
+    pub stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<Result<Report>>>,
+}
+impl Run {
+    pub fn start(venue: Arc<Binance>, dir: tempfile::TempDir, config: ConfigFile) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let venue = venue.clone();
+            let config = clone_config(&config);
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut registry = crate::registry::AdapterRegistry::new();
+                registry.register(
+                    "binance".into(),
+                    Box::new(LoopbackBinance(Arc::new(VenueRef(venue.clone())))),
+                );
+                let link_venue = venue.clone();
+                let io = VenueIo::injected(move |binding, timeout, maximum_bytes| {
+                    assert_eq!(binding.environment, crate::Environment::Demo);
+                    Ok(Link {
+                        client: link_venue.client(timeout, maximum_bytes),
+                        credentials: link_venue.credentials(),
+                        probe: ClockProbe::system(),
+                    })
+                });
+                let calls = crate::auth::FROM_ENV_CALLS.with(std::cell::Cell::get);
+                let result = run_stoppable(
+                    config,
+                    false,
+                    None,
+                    None,
+                    Arc::new(registry),
+                    None,
+                    &wall_ns,
+                    Some(&stop),
+                    io,
+                );
+                assert_eq!(
+                    crate::auth::FROM_ENV_CALLS.with(std::cell::Cell::get),
+                    calls,
+                    "the service read the environment"
+                );
+                result
+            })
+        };
+        Self {
+            venue,
+            dir,
+            config,
+            stop,
+            handle: Some(handle),
+        }
+    }
+    /// Polls `condition` until it holds; panics with the request log when
+    /// the run ends first or `bound` passes (a bound, not a schedule).
+    pub fn wait(&mut self, what: &str, condition: impl Fn(&Binance) -> bool) {
+        let bound = Duration::from_secs(60);
+        let started = Instant::now();
+        loop {
+            if condition(&self.venue) {
+                return;
+            }
+            if self.handle.as_ref().is_some_and(JoinHandle::is_finished) {
+                let result = self.handle.take().unwrap().join().unwrap();
+                panic!(
+                    "service ended before {what}: {:?}\n{}",
+                    result.map(|r| summary(&r)),
+                    self.diagnostics()
+                );
+            }
+            if started.elapsed() > bound {
+                panic!("timed out waiting for {what}\n{}", self.diagnostics());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    pub fn diagnostics(&self) -> String {
+        let log: Vec<String> = self
+            .venue
+            .log()
+            .iter()
+            .map(|l| format!("{} {} {}", l.method, l.path, l.status))
+            .collect();
+        let mut runlog = String::new();
+        if let Ok(entries) = std::fs::read_dir(self.dir.path().join("runlog")) {
+            for entry in entries.flatten() {
+                runlog.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+            }
+        }
+        let tail: String = runlog
+            .lines()
+            .rev()
+            .take(60)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("requests:\n{}\nrunlog tail:\n{tail}", log.join("\n"))
+    }
+    /// Requests a stop (as SIGTERM does) and waits for the service.
+    pub fn finish(mut self) -> Finished {
+        self.stop.store(true, Ordering::SeqCst);
+        let result = self.handle.take().unwrap().join().unwrap();
+        let diagnostics = self.diagnostics();
+        Finished {
+            result,
+            diagnostics,
+            venue: self.venue.clone(),
+            config: clone_config(&self.config),
+            dir: std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap()),
+        }
+    }
+    /// Waits for the service to end on its own.
+    pub fn join(mut self) -> Finished {
+        let handle = self.handle.take().unwrap();
+        let started = Instant::now();
+        while !handle.is_finished() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "service did not end\n{}",
+                self.diagnostics()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = handle.join().unwrap();
+        let diagnostics = self.diagnostics();
+        Finished {
+            result,
+            diagnostics,
+            venue: self.venue.clone(),
+            config: clone_config(&self.config),
+            dir: std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap()),
+        }
+    }
+}
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+pub(crate) struct Finished {
+    pub result: Result<Report>,
+    pub diagnostics: String,
+    pub venue: Arc<Binance>,
+    pub config: ConfigFile,
+    pub dir: tempfile::TempDir,
+}
+impl Finished {
+    pub fn report(&self) -> &Report {
+        match &self.result {
+            Ok(report) => report,
+            Err(e) => panic!("service failed: {e}\n{}", self.diagnostics),
+        }
+    }
+    /// The core state the run left on disk.
+    pub fn engine(&self) -> Engine {
+        let copy = self.dir.path().join("inspect");
+        copy_wal(&self.config.core_wal, &copy);
+        Engine::resume(&copy.join("core.wal"), self.config.maximum_record_bytes).unwrap()
+    }
+}
+fn clone_config(config: &ConfigFile) -> ConfigFile {
+    serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap()
+}
+pub(crate) fn summary(report: &Report) -> String {
+    format!(
+        "clean {} records {} failures {} position {} halted {:?}",
+        report.clean_shutdown, report.records, report.failures, report.position, report.halted
+    )
+}
+fn copy_wal(wal: &Path, into: &Path) {
+    std::fs::create_dir_all(into).unwrap();
+    let directory = wal.parent().unwrap();
+    let name = wal.file_name().unwrap().to_string_lossy().into_owned();
+    for entry in std::fs::read_dir(directory).unwrap().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.starts_with(&name) {
+            let from: PathBuf = entry.path();
+            if from.is_dir() {
+                copy_dir(&from, &into.join(&file));
+            } else {
+                std::fs::copy(&from, into.join(&file)).unwrap();
+            }
+        }
+    }
+}
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &to.join(entry.file_name()));
+        } else {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+fn reads(log: &[Logged], path: &str) -> usize {
+    log.iter().filter(|l| l.path == path).count()
+}
+
+/// Scenario 1: protection only, no quotes. The service checks the clock,
+/// opens the user data stream, becomes private-ready and completes its
+/// first recovery on a flat, idle account; then stops cleanly. Loopback,
+/// not verified against the live venue.
+#[test]
+fn e2e_binance_emergency_only_startup_recovers_a_flat_account_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    // The second positionRisk read of a cycle, then the mark: one
+    // complete recovery round of reads.
+    run.wait("a complete recovery read round", |v| {
+        v.count("GET", "/fapi/v1/premiumIndex") >= 1
+    });
+    run.wait("the deadman armed", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 1
+    });
+    let finished = run.finish();
+    let report = finished.report();
+    assert!(
+        report.clean_shutdown,
+        "{}\n{}",
+        summary(report),
+        finished.diagnostics
+    );
+    let log = finished.venue.log();
+    assert!(finished.venue.verified_all_signed());
+    assert_eq!(log[0].path, "/fapi/v1/time", "{}", finished.diagnostics);
+    assert!(reads(&log, "/fapi/v1/listenKey") >= 1);
+    assert!(reads(&log, "/fapi/v3/positionRisk") >= 2);
+    assert!(
+        log.iter()
+            .all(|l| l.path != "/fapi/v1/order" || l.method == "GET")
+    );
+    let engine = finished.engine();
+    assert_eq!(engine.state().ledger.position, 0);
+    assert!(
+        engine.state().health.is_some(),
+        "{:?}",
+        engine.state().halted
+    );
+}

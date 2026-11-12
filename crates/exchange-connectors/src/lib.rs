@@ -172,6 +172,8 @@ pub mod wal_bench;
 pub mod evidence_report;
 
 #[cfg(test)]
+mod driver_e2e_tests;
+#[cfg(test)]
 mod production_entry_tests;
 #[cfg(test)]
 mod venue_double;
