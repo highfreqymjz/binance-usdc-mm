@@ -2422,3 +2422,76 @@ fn e2e_fault_history_page_budget_exhausted_is_incomplete_not_reconciled_unverifi
     );
     assert_no(&finished, &["halt_driver_failure"]);
 }
+/// Review 7 (M9, uncovered): a deadman renewal the request budget refuses
+/// is skipped and retried, never a fatal stop. The renewal is also charged
+/// to the ten-second order count (a budget dimension named after Binance's
+/// `X-MBX-ORDER-COUNT-10S` header, so it follows the venue's own count);
+/// once the armed deadman is renewing, the venue reports that count used
+/// up for a while. The next renewals are refused before anything is
+/// recorded or sent (`deadman_renewal_lost`, budget detail), the service
+/// keeps running, and once the venue's count is low again a renewal goes
+/// out and is confirmed. The venue countdown may lapse meanwhile (no order
+/// rests; quoting would stop on the unarmed deadman). Test configuration
+/// only. Loopback, not verified against the live venue.
+#[test]
+fn e2e_fault_deadman_renewal_refused_by_the_budget_is_skipped_not_fatal_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let mut config = config(dir.path());
+    config.core.requests.budget.limits.insert(
+        "x-mbx-order-count-10s".into(),
+        serde_json::from_value(serde_json::json!({"window_ms": 10_000, "capacity": 20})).unwrap(),
+    );
+    config
+        .core
+        .requests
+        .command_costs
+        .get_mut("deadman")
+        .unwrap()
+        .insert("x-mbx-order-count-10s".into(), 1);
+    config
+        .execution
+        .as_mut()
+        .unwrap()
+        .bootstrap
+        .exclusive_scopes
+        .push("x-mbx-order-count-10s".into());
+    config.validate().unwrap();
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.wait("the deadman armed", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 1
+    });
+    run.venue.state.lock().unwrap().order_count_10s = Some(20);
+    let refused = |run: &Run| {
+        lines_of(run.dir.path(), "deadman_renewal_lost")
+            .iter()
+            .any(|l| {
+                l["detail"]
+                    .as_str()
+                    .is_some_and(crate::driver::budget_refused)
+            })
+    };
+    run.wait_with("a renewal refused by the budget", refused);
+    let refused_ms = wall_ms();
+    run.venue.state.lock().unwrap().order_count_10s = None;
+    run.wait("a renewal after the refusal", |v| {
+        v.log().iter().any(|l| {
+            l.path == "/fapi/v1/countdownCancelAll" && l.status == 200 && l.at_ms > refused_ms
+        })
+    });
+    let finished = run.finish();
+    assert!(
+        finished
+            .venue
+            .log()
+            .iter()
+            .filter(|l| l.path == "/fapi/v1/countdownCancelAll")
+            .all(|l| l.status == 200),
+        "a refused renewal reached the venue\n{}",
+        finished.diagnostics
+    );
+    assert_no(&finished, &["halt_driver_failure"]);
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    finished.assert_durable_before_send();
+}

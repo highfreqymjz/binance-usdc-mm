@@ -209,6 +209,9 @@ pub(crate) struct State {
     /// Income history answers are padded with zero TRANSFER rows to exactly
     /// the requested `limit`: every page is a full page.
     pub full_income_pages: bool,
+    /// When set, every answer carries `X-MBX-ORDER-COUNT-10S` with this
+    /// value: the venue reports the account's ten-second order count.
+    pub order_count_10s: Option<u64>,
     /// Interval of the book ticker, aggregate trade and mark frames.
     pub ticker_every_ms: u64,
     /// Last public aggregate trade id.
@@ -270,6 +273,7 @@ impl Binance {
             drop_fill_events: 0,
             trade_lite: false,
             full_income_pages: false,
+            order_count_10s: None,
             aggregate_trade: 5_933_014,
             rules: VecDeque::new(),
             on_write: None,
@@ -821,6 +825,11 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
     reply
         .headers
         .push(("x-mbx-used-weight-1m".into(), s.weight.to_string()));
+    if let Some(count) = s.order_count_10s {
+        reply
+            .headers
+            .push(("x-mbx-order-count-10s".into(), count.to_string()));
+    }
     if request.path == "/fapi/v1/order" && request.method != "GET" {
         s.order_count += 1;
         reply
