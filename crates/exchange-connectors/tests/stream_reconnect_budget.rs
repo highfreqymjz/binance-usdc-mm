@@ -407,3 +407,152 @@ fn the_reset_bound_must_be_positive() {
     .unwrap_err();
     assert_eq!(error, "invalid stream tuning");
 }
+
+/// Advances by a fixed step on every reading, so a connection that never
+/// becomes ready still reaches its planned rotation without real waiting.
+struct SteppingClock {
+    base: Instant,
+    offset_ns: AtomicU64,
+}
+impl Clock for SteppingClock {
+    fn now(&self) -> Instant {
+        let step = u64::try_from(Duration::from_millis(20).as_nanos()).unwrap();
+        self.base + Duration::from_nanos(self.offset_ns.fetch_add(step, Ordering::SeqCst))
+    }
+    fn wait(&self, duration: Duration) {
+        self.offset_ns.fetch_add(
+            u64::try_from(duration.as_nanos()).unwrap(),
+            Ordering::SeqCst,
+        );
+    }
+}
+
+#[test]
+fn a_rotation_before_the_connection_is_ready_counts_against_the_budget() {
+    // A Kraken public connection that is acknowledged and kept alive by
+    // heartbeats but never sends its book snapshot: it reaches its planned
+    // lifetime unready. Such rotations are unstable connections, so three
+    // reconnects allow four of them and the worker then fails.
+    let certificate =
+        CertificateDer::from(include_bytes!("fixtures/tls/localhost.cert.der").to_vec());
+    let key = PrivatePkcs8KeyDer::from(include_bytes!("fixtures/tls/localhost.key.der").to_vec());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.clone()).unwrap();
+    let client = Arc::new(
+        ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let server = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.into())
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(socket) = socket else { break };
+            let server = server.clone();
+            thread::spawn(move || {
+                let stream = StreamOwned::new(ServerConnection::new(server).unwrap(), socket);
+                let Ok(mut ws) = tungstenite::accept(stream) else {
+                    return;
+                };
+                let frames = [
+                    r#"{"event":"info","version":1}"#.to_owned(),
+                    include_str!("fixtures/kraken/book_subscribed.json")
+                        .replace("PI_XBTUSD", "PF_XBTUSD"),
+                ];
+                for frame in frames {
+                    if ws.write(Message::Text(frame.into())).is_err() {
+                        return;
+                    }
+                }
+                let heartbeat = include_str!("fixtures/kraken/heartbeat.json");
+                for _ in 0..1000 {
+                    if ws.write(Message::Text(heartbeat.into())).is_err() || ws.flush().is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+        }
+    });
+    let clock = SteppingClock {
+        base: Instant::now(),
+        offset_ns: AtomicU64::new(0),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let disconnects = Mutex::new(Vec::<String>::new());
+    let options = Options {
+        broker: None,
+        gate: None,
+        venue: Venue::Kraken,
+        environment: Environment::Demo,
+        symbol: "PF_XBTUSD".into(),
+        timeout_ms: 5_000,
+        maximum_bytes: 1 << 20,
+        duration: None,
+        reconnects: 3,
+        private: false,
+        origin: clock.base,
+        base_ns: 1_000_000_000,
+        restart: Restart::default(),
+        overload: Restart::default(),
+        stop: stop.clone(),
+        tuning: Default::default(),
+    };
+    let tuning = Tuning {
+        connection_lifetime: Some(LIFETIME),
+        reconnect_reset_after: RESET_AFTER,
+        ..Tuning::default()
+    };
+    let result = stream::run_with_clock(
+        options,
+        tuning,
+        &clock,
+        |_host, path, timeout, maximum_bytes| {
+            network::connect_at(
+                "localhost",
+                path,
+                address,
+                client.clone(),
+                timeout,
+                maximum_bytes,
+            )
+        },
+        |_, _| panic!("a Kraken public connection takes no REST snapshot"),
+        |record: Record| {
+            assert_ne!(record.kind, "public", "no snapshot was ever sent");
+            if record.kind == "disconnect" {
+                let mut disconnects = disconnects.lock().unwrap();
+                disconnects.push(
+                    record.payload["reason"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                // Bounds the run if unready rotations were (wrongly) free.
+                if disconnects.len() >= 12 {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        },
+    );
+    let disconnects = disconnects.into_inner().unwrap();
+    let error = result.unwrap_err();
+    assert!(error.contains("reconnect budget"), "{error}");
+    assert_eq!(disconnects.len(), 4, "{disconnects:?}");
+    assert!(
+        disconnects.iter().all(|r| r == CONNECTION_LIFETIME),
+        "{disconnects:?}"
+    );
+}
