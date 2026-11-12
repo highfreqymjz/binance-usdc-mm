@@ -252,11 +252,24 @@ impl Book {
             self.invalid = Some(error.clone());
             return Err(error);
         }
-        // Recalculate coverage from the live book so deltas that remove the
-        // best bid/ask tighten the known-depth range instead of leaving a
-        // stale floor/ceiling. Delta range is not itself known-depth coverage.
-        let bid_floor = self.bids.keys().next().copied();
-        let ask_ceiling = self.asks.keys().next_back().copied();
+        // Known depth only narrows: deltas that remove the deepest levels
+        // tighten the floor/ceiling to what is still held, while a level a
+        // delta adds beyond them does not make the unseen gap known. A
+        // partial snapshot (Binance REST depth, at most 1000 levels) is
+        // therefore never widened by later deltas.
+        let old = self.coverage.as_ref().map(|c| (c.bid_floor, c.ask_ceiling));
+        let bid_floor = self
+            .bids
+            .keys()
+            .next()
+            .copied()
+            .map(|b| old.map_or(b, |(floor, _)| b.max(floor)));
+        let ask_ceiling = self
+            .asks
+            .keys()
+            .next_back()
+            .copied()
+            .map(|a| old.map_or(a, |(_, ceiling)| a.min(ceiling)));
         match (bid_floor, ask_ceiling) {
             (Some(bf), Some(ac)) if bf < ac => {
                 self.sequence = delta.sequence;
@@ -379,13 +392,24 @@ mod delta_equivalence_tests {
         }
         next.sequence = delta.sequence;
         next.receive_ns = delta.receive_ns;
-        let bid_floor = next.bids.iter().map(|l| l.0).min();
-        let ask_ceiling = next.asks.iter().map(|l| l.0).max();
+        let old = book.coverage.as_ref().map(|c| (c.bid_floor, c.ask_ceiling));
+        let bid_floor = next
+            .bids
+            .iter()
+            .map(|l| *l.0)
+            .min()
+            .map(|b| old.map_or(b, |(f, _)| b.max(f)));
+        let ask_ceiling = next
+            .asks
+            .iter()
+            .map(|l| *l.0)
+            .max()
+            .map(|a| old.map_or(a, |(_, c)| a.min(c)));
         match (bid_floor, ask_ceiling) {
-            (Some(bf), Some(ac)) if *bf < *ac => {
+            (Some(bf), Some(ac)) if bf < ac => {
                 next.coverage = Some(Coverage {
-                    bid_floor: *bf,
-                    ask_ceiling: *ac,
+                    bid_floor: bf,
+                    ask_ceiling: ac,
                 });
             }
             _ => {
