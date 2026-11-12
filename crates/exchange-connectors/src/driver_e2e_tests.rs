@@ -2251,3 +2251,54 @@ fn e2e_fault_stop_with_a_failing_cancel_records_an_unclean_stop_unverified_live(
     assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
     quoting_invariants(&finished);
 }
+/// Fault: the venue's countdown runs out (every renewal and every cancel
+/// is refused) and the venue cancels the resting bid itself. The kernel
+/// learns of it from the CANCELED event, closes its order, stops
+/// cancelling it and places nothing new. Loopback, not verified live.
+#[test]
+fn e2e_fault_venue_countdown_expiry_cancels_the_bid_and_the_kernel_converges_unverified_live() {
+    let mut run = quoting_run(
+        1,
+        |v| {
+            v.inject(
+                "DELETE",
+                "/fapi/v1/order",
+                1_000,
+                Inject::Error {
+                    status: 400,
+                    code: -1008,
+                    retry_after: None,
+                },
+            );
+        },
+        |_| {},
+        None,
+    );
+    run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
+    // From now on no renewal reaches the venue.
+    run.venue.inject(
+        "POST",
+        "/fapi/v1/countdownCancelAll",
+        1_000,
+        Inject::Status(503),
+    );
+    run.wait("the venue countdown fired", |v| {
+        v.state.lock().unwrap().countdown_fired >= 1
+    });
+    run.wait_with("the kernel's order closed", |run| {
+        peek(run).is_some_and(|e| e.state().orders.get(&1).is_some_and(|o| o.order.terminal))
+    });
+    let cancels = run.venue.count("DELETE", "/fapi/v1/order");
+    let finished = run.finish();
+    let at_venue = venue_orders(&finished);
+    assert_eq!(at_venue[0].status, "CANCELED");
+    let engine = finished.engine();
+    assert_eq!(engine.state().orders[&1].order.filled, 0);
+    assert_eq!(engine.state().ledger.position, 0);
+    // No cancel of the closed order after the kernel learned of it (the
+    // stop's own exit has nothing to cancel either).
+    assert_eq!(finished.venue.count("DELETE", "/fapi/v1/order"), cancels);
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    assert_no(&finished, &["halt_driver_failure"]);
+    quoting_invariants(&finished);
+}
