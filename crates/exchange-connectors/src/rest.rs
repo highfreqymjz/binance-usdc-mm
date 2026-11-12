@@ -178,10 +178,53 @@ pub struct Client {
     agent: ureq::Agent,
     egress: Arc<crate::network::Egress>,
 }
+/// How a `Client` reaches its venue: the HTTP agent (name resolution and
+/// TLS trust roots) and the sticky egress state it reports statuses to.
+///
+/// Outside tests `Transport::production` is the only constructor: public
+/// DNS, the webpki roots, no proxy, the process-wide egress state. The
+/// request host is never part of it; it is always the venue's own
+/// (`Venue::rest_host`).
+pub(crate) struct Transport {
+    agent: ureq::Agent,
+    egress: Arc<crate::network::Egress>,
+}
+impl Transport {
+    pub(crate) fn production(timeout: Duration) -> Self {
+        Self {
+            agent: ureq::Agent::new_with_config(crate::network::agent_config(timeout)),
+            egress: crate::network::process_egress(),
+        }
+    }
+    /// An agent and egress state built by a test (a loopback venue double
+    /// with a resolver and trust root of its own). Test builds only.
+    #[cfg(test)]
+    pub(crate) fn injected(agent: ureq::Agent, egress: Arc<crate::network::Egress>) -> Self {
+        Self { agent, egress }
+    }
+}
 impl Client {
     pub fn new(
         venue: Venue,
         environment: Environment,
+        timeout: Duration,
+        maximum_body: usize,
+    ) -> Result<Self> {
+        Self::with_transport(
+            venue,
+            environment,
+            Transport::production(timeout),
+            timeout,
+            maximum_body,
+        )
+    }
+    /// `new` over a given transport. Requests still go to
+    /// `venue.rest_host(environment)`; only resolution and trust roots come
+    /// from `transport`.
+    pub(crate) fn with_transport(
+        venue: Venue,
+        environment: Environment,
+        transport: Transport,
         timeout: Duration,
         maximum_body: usize,
     ) -> Result<Self> {
@@ -190,15 +233,14 @@ impl Client {
         }
         // Proxy variables and a standing compliance halt refuse here, before
         // any request can resolve or connect.
-        let egress = crate::network::process_egress();
-        egress.preflight()?;
+        transport.egress.preflight()?;
         Ok(Self {
             venue,
             environment,
             timeout,
             maximum_body,
-            agent: ureq::Agent::new_with_config(crate::network::agent_config(timeout)),
-            egress,
+            agent: transport.agent,
+            egress: transport.egress,
         })
     }
     /// Session management only; never submits, changes or cancels orders.
@@ -651,18 +693,21 @@ mod egress_tests {
         let egress = Arc::new(Egress::new());
         egress.arm(state.path()).unwrap();
         Edge {
-            client: Client {
+            client: Client::with_transport(
                 venue,
-                environment: Environment::Demo,
-                timeout,
-                maximum_body: 4096,
-                agent: ureq::Agent::with_parts(
-                    config,
-                    ureq::unversioned::transport::DefaultConnector::default(),
-                    Loopback(address),
+                Environment::Demo,
+                Transport::injected(
+                    ureq::Agent::with_parts(
+                        config,
+                        ureq::unversioned::transport::DefaultConnector::default(),
+                        Loopback(address),
+                    ),
+                    egress.clone(),
                 ),
-                egress: egress.clone(),
-            },
+                timeout,
+                4096,
+            )
+            .unwrap(),
             egress,
             requests,
             seen,

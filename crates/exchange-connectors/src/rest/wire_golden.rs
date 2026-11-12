@@ -234,14 +234,17 @@ fn history(b: &Binding, kind: History) -> WireRequest {
 
 /// A client that is never asked to send: only `signed_parts` is used.
 pub(super) fn offline_client(venue: Venue) -> Client {
-    Client {
+    Client::with_transport(
         venue,
-        environment: Environment::Demo,
-        timeout: Duration::from_secs(1),
-        maximum_body: 1,
-        agent: ureq::Agent::new_with_defaults(),
-        egress: Arc::new(crate::network::Egress::new()),
-    }
+        Environment::Demo,
+        super::Transport::injected(
+            ureq::Agent::new_with_defaults(),
+            Arc::new(crate::network::Egress::new()),
+        ),
+        Duration::from_secs(1),
+        1,
+    )
+    .unwrap()
 }
 
 /// Fresh random fake credentials (never read from the environment). The
