@@ -96,6 +96,8 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 | 配置项 | 默认 | 含义 |
 |---|---|---|
 | `core.fee_gate.enabled` / `safety_margin_millibp` | 开 / 100 | 半价差必须盖住 maker 费加安全边际，单位是 1/1000 bp。激活报价时检查，发送前再查一次。发送前不满足就撤回，不发送。 |
+| `binding.contract.price_band`（只有 Binance） | 示例为文档值 1.1500 / 0.8500 / 4 | 交易所 `PERCENT_PRICE` 价格保护：买单价格不得高于 `markPrice × multiplierUp`，卖单价格不得低于 `markPrice × multiplierDown`。字段为 `multiplier_up`、`multiplier_down`（按 `multiplier_decimals` 位小数的整数）。恢复时与 exchangeInfo 逐项比对，不同（包括一边有一边没有）就拒绝启动；Kraken 合约不能配置。`binding` 与 `core` 两处必须一致。`mm-mkconfig.py` 从 exchangeInfo 生成。 |
+| `core.price_band_gate.safety_margin_bp` / `maximum_mark_age_ms` | 10 / 3000 | 合约有 `price_band` 时，新挂单和改单在激活、调度和发送前都按官方标记价检查：买价须不高于 `mark × up × (1 − 余量)`，卖价须不低于 `mark × down × (1 + 余量)`，全部是精确整数运算。标记价不存在或比当前时刻早超过 `maximum_mark_age_ms`（Binance 标记价流每秒一条）时同样扣住。扣住的报价不发送：未激活的等到过期作废，已准备的撤回（`WithdrawUnsent`）。撤单和减仓不受影响。余量须小于 10000，标记价时限须大于 0。 |
 | `binding.contract.fee_schedule`（`binance-service.json`） | maker 0 / taker 4000 millibp | 只是示例：USDC 永续当前促销费率（maker 0、taker 4 bp），交易所随时可改；做市返佣档是负的 maker 费（−0.1 到 −0.5 bp，即 −100 到 −500 millibp）。实盘必须换成该账户 `GET /fapi/v1/commissionRate` 的实际费率：恢复时若配置的 maker 或 taker 低于账户实际值就拒绝；启动时费率表不在有效期内也拒绝。运行中服务每轮按墙钟检查一次：过了 `expires_ms`（或墙钟回退到 `effective_ms` 之前）时，新报价被扣住（走模型不可用的路径：未发送的报价和改价作废），已挂的报价经撤单通道撤掉（只撤单，不减仓，不锁存 halt），runlog 记 `fee_schedule_expired`，告警 `fee_schedule_expired`。本次运行内不再恢复，模型输入恢复也不重新预热；换上有效的费率表重启后才恢复。`binding` 与 `core` 两处必须一致。 |
 | `core.requests.budget.limits` 中以 `x-mbx-` 开头的维度 | 示例未配置 | Binance 响应头 `X-MBX-USED-WEIGHT-1M`、`X-MBX-ORDER-COUNT-10S`、`X-MBX-ORDER-COUNT-1M` 按同名（小写）维度计入预算，只会抬高已用量。维度的 `window_ms` 必须等于头里的窗口（10s = 10000、1m = 60000），否则拒绝启动。 |
 | `core.requests.budget.throttle.margin_ms` / `maximum_ms` | 5000 / 259200000（3 天） | 限速响应（HTTP 429、418，Kraken `apiLimitExceeded`，Binance -1003/-1015）的冷却，见下文“限速冷却”。`maximum_ms` 必须不小于最长预算窗口加 `margin_ms`，否则拒绝启动。 |
@@ -146,7 +148,9 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown 
 
 ## 升级与离线 WAL 工具
 
-检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 3）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`。版本 1、2 的检查点对本版本是“不兼容”。
+检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 4）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`，版本 4 起内核配置多了 `price_band_gate`、合约多了可选的 `price_band`。版本 1、2、3 的检查点对本版本是“不兼容”。
+
+- `--resume` 沿用 WAL 里记录的内核配置。版本 4 之前建的 Binance WAL，合约里没有 `price_band`，而 exchangeInfo 列有 `PERCENT_PRICE`，所以恢复时的合约比对会拒绝启动 execution；要用价格保护，需要按新配置从新 WAL 开始。这项比对在对账恢复里进行，没有账户访问的运行不做。
 
 - 新二进制的 `STATE_VERSION` 与检查点不同时，该检查点被判为“不兼容”：不读取、不隔离（回退到旧二进制时仍可用），runlog 记 `checkpoint_rejected`。
 - 所有检查点都不可用时只能全量重放，这需要从 `seg000001` 起的每个段都在原位。缺段时拒绝启动，错误信息列出需要的段、`archive/` 里有哪些、哪些只有压缩/改名形式、哪些已经不存在。

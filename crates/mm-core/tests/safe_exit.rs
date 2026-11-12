@@ -133,6 +133,12 @@ impl Drop for Fixture {
 /// decided a one-lot post-only bid (command 1, order 1) at tick 99, the touch
 /// of a 495/505 book (2 ticks wide).
 fn decided(name: &str, config: Config) -> Fixture {
+    decided_at_mark(name, config, None)
+}
+
+/// As `decided`, with an official mark received at 0 before the account
+/// health (whose mark of 500 is otherwise taken as the official one).
+fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
     let directory = std::env::temp_dir().join(format!(
         "safe-exit-{name}-{}-{}",
         std::process::id(),
@@ -188,7 +194,19 @@ fn decided(name: &str, config: Config) -> Fixture {
         })
         .unwrap();
     engine.apply(snapshot(&engine, 0, vec![])).unwrap();
-    engine.apply(Event::Health(health(&engine, 0))).unwrap();
+    if let Some(price_atoms) = mark {
+        engine
+            .apply(Event::OfficialMark(mm_core::facts::OfficialMark {
+                price_atoms,
+                receive_ns: 0,
+            }))
+            .unwrap();
+    }
+    let mut account = health(&engine, 0);
+    if let Some(price_atoms) = mark {
+        account.mark_price = price_atoms;
+    }
+    engine.apply(Event::Health(account)).unwrap();
     engine.apply(Event::DeadmanRequested { now_ns: 0 }).unwrap();
     engine
         .apply(Event::DeadmanConfirmed {
@@ -1118,6 +1136,208 @@ fn quoting_config() -> Config {
     config(false, true)
 }
 
+// ---- Venue price band (Binance PERCENT_PRICE) ---------------------------------
+// The controller's bid is at 495 atoms (tick 99 of 5 atoms). With a band, a
+// post or amend is admitted and sent only inside mark × [down, up], narrowed
+// by the margin, against a mark at most `maximum_mark_age_ms` old.
+
+fn banded(up: i64, margin_bp: u32) -> Config {
+    let mut config = quoting_config();
+    config.contract.price_band = Some(mm_core::PriceBand {
+        multiplier_up: up,
+        multiplier_down: 8_500,
+        multiplier_decimals: 4,
+    });
+    config.price_band_gate.safety_margin_bp = margin_bp;
+    config
+}
+
+// Inclusive at the edge: 450 × 1.1 = 495 admits the 495 bid; 449 × 1.1 =
+// 493.9 withholds it.
+#[test]
+fn a_bid_above_mark_times_multiplier_up_is_withheld() {
+    posted_at_mark("band-edge", banded(11_000, 0), 450);
+    let mut f = decided_at_mark("band-over", banded(11_000, 0), Some(449));
+    assert_quote_withheld(&mut f);
+}
+
+// The margin narrows the band: 450 × 1.1 × (1 − 10 bp) = 494.505 < 495.
+#[test]
+fn the_price_band_margin_withholds_a_bid_at_the_edge() {
+    let mut f = decided_at_mark("band-margin", banded(11_000, 10), Some(450));
+    assert_quote_withheld(&mut f);
+    posted_at_mark("band-margin-ok", banded(11_000, 9), 451);
+    // The checked-in default is 10 bp and 3 s.
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let default: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    assert_eq!(default.price_band_gate, Default::default());
+    assert_eq!(default.price_band_gate.safety_margin_bp, 10);
+    assert_eq!(default.price_band_gate.maximum_mark_age_ms, 3_000);
+}
+
+fn posted_at_mark(name: &str, config: Config, mark: i64) -> Fixture {
+    let f = decided_at_mark(name, config, Some(mark));
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Prepared
+    );
+    f
+}
+
+// Sells are bound below by mark × down, amends by the side of their order.
+#[test]
+fn sells_and_amends_are_checked_against_their_side_of_the_band() {
+    let f = posted_at_mark("band-sides", banded(11_000, 0), 500);
+    let state = f.engine.state();
+    let sell = |price| Action::Post {
+        key: OrderKey {
+            id: 9,
+            generation: 1,
+        },
+        side: -1,
+        price,
+        lots: 1,
+    };
+    // 500 × 0.85 = 425 atoms = 85 ticks.
+    state.price_band_gate(&sell(85), 0).unwrap();
+    assert!(state.price_band_gate(&sell(84), 0).is_err());
+    assert!(state.quote_gate(&sell(84), 0).is_err());
+    // Order 1 is a bid: 500 × 1.1 = 550 atoms = 110 ticks.
+    let amend = |price| Action::Amend {
+        key: OrderKey {
+            id: 1,
+            generation: 1,
+        },
+        new_generation: 2,
+        price,
+        total_lots: 1,
+    };
+    state.price_band_gate(&amend(110), 0).unwrap();
+    assert!(state.price_band_gate(&amend(111), 0).is_err());
+    // Cancels and reduces are never gated.
+    state
+        .price_band_gate(
+            &Action::Reduce {
+                side: 1,
+                lots: 1,
+                limit: Some(1_000),
+            },
+            0,
+        )
+        .unwrap();
+}
+
+/// A band with marks of at most 1 ms: the bid is admitted at 0 on the
+/// health's mark of 500 (well inside), then the mark ages.
+fn aging(name: &str, band: bool) -> Fixture {
+    let mut config = banded(11_500, 10);
+    if !band {
+        config.contract.price_band = None;
+    }
+    config.price_band_gate.maximum_mark_age_ms = 1;
+    posted(name, config)
+}
+
+// A mark older than the bound holds the send and the scheduler withdraws
+// the quote; at exactly the bound it is still sent.
+#[test]
+fn a_stale_official_mark_holds_the_quote_and_it_is_withdrawn() {
+    let mut f = aging("band-fresh", true);
+    f.engine.take_command(1, MS, TIME).unwrap();
+    let mut f = aging("band-stale", true);
+    let refused = f.engine.take_command(1, 2 * MS, TIME).unwrap_err();
+    assert!(refused.contains("official mark too old"), "{refused}");
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Prepared
+    );
+    let work = f.engine.next_work(2 * MS, 2).unwrap();
+    assert!(
+        matches!(work, mm_core::engine::Work::Withdraw { command_id: 1 }),
+        "{work:?}"
+    );
+    // The withdrawal is a replayed fact, refused while the mark is fresh.
+    assert!(
+        f.engine
+            .apply(Event::WithdrawUnsent {
+                command_id: 1,
+                now_ns: MS,
+            })
+            .is_err()
+    );
+    f.engine
+        .apply(Event::WithdrawUnsent {
+            command_id: 1,
+            now_ns: 2 * MS,
+        })
+        .unwrap();
+    assert_eq!(
+        f.engine.state().commands[&1].status,
+        CommandStatus::Abandoned
+    );
+    assert!(f.engine.state().orders[&1].order.terminal);
+    // A fresh mark lets the next quote through again.
+    f.engine
+        .apply(Event::OfficialMark(mm_core::facts::OfficialMark {
+            price_atoms: 500,
+            receive_ns: 2 * MS,
+        }))
+        .unwrap();
+    assert!(
+        f.engine
+            .state()
+            .quote_gate(&f.engine.state().commands[&1].command.action, 2 * MS)
+            .is_ok()
+    );
+    // Replayed, the withdrawal is the same fact with the same reason; a
+    // checkpoint at the last record resumes to the full replay's state.
+    f.engine.commit_pending().unwrap();
+    let copy = crash_copy(&f, "band-replay");
+    let full = full_replay(&f, &copy.0);
+    let wal = copy.0.join("state.wal");
+    let records = mm_core::journal::Journal::read(&wal, RECORD).unwrap().len() as u64;
+    Engine::write_checkpoint_offline(&wal, RECORD, records).unwrap();
+    let r = resumed(&copy.0);
+    assert_eq!(r.origin.checkpoint, Some(records));
+    assert_eq!(digest(&r.engine), full);
+    let intent = &r.engine.state().commands[&1];
+    assert_eq!(intent.status, CommandStatus::Abandoned);
+    assert!(
+        intent
+            .resolved_evidence
+            .as_deref()
+            .is_some_and(|e| e.contains("official mark too old")),
+        "{intent:?}"
+    );
+}
+
+// Without a band (Kraken) neither the mark's age nor its level holds a quote.
+#[test]
+fn a_contract_without_a_price_band_is_not_gated() {
+    let mut f = aging("band-none", false);
+    f.engine.take_command(1, 2 * MS, TIME).unwrap();
+    let mut config = quoting_config();
+    config.contract.price_band = None;
+    posted_at_mark("band-none-low-mark", config, 1);
+}
+
+// An invalid band or gate is refused when the kernel is created.
+#[test]
+fn an_invalid_price_band_or_gate_is_refused() {
+    let dir = std::env::temp_dir().join(format!("band-invalid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let mut config = banded(9_999, 0);
+    assert!(Engine::create(&dir.join("a.wal"), config.clone(), RECORD).is_err());
+    config = banded(11_500, 10_000);
+    assert!(Engine::create(&dir.join("b.wal"), config.clone(), RECORD).is_err());
+    config = banded(11_500, 10);
+    config.price_band_gate.maximum_mark_age_ms = 0;
+    assert!(Engine::create(&dir.join("c.wal"), config, RECORD).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // ---- Kernel checkpoints ------------------------------------------------------
 // The script below covers a model release, a decided and filled post, a trip,
 // reconciliations, refused reduces with backoff and request accounting, so
@@ -1732,8 +1952,12 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 3;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v3.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 4;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v4.ckpt");
+/// The checkpoint pinned for version 3 (before the kernel configuration
+/// carried the price band gate), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v3.ckpt");
 /// The checkpoint pinned for version 2 (before the request budget carried
 /// its throttle policy and streak), kept to show it is refused as another
 /// structure.
@@ -1820,6 +2044,25 @@ fn a_version_2_checkpoint_is_refused_as_incompatible_not_as_damaged() {
             panic!("a version 2 checkpoint was refused as damaged: {reason}")
         }
         Ok(_) => panic!("a version 2 checkpoint was read as the current version"),
+    }
+}
+
+/// The checkpoint pinned for version 3 is refused as of another structure,
+/// never as damaged.
+#[test]
+fn a_version_3_checkpoint_is_refused_as_incompatible_not_as_damaged() {
+    let bytes = std::fs::read(STATE_FIXTURE_V3).unwrap();
+    match mm_core::checkpoint::decode_checked(&bytes) {
+        Err(mm_core::checkpoint::Refusal::Incompatible {
+            found, expected, ..
+        }) => {
+            assert_eq!(found, 3);
+            assert_eq!(expected, mm_core::engine::STATE_VERSION);
+        }
+        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => {
+            panic!("a version 3 checkpoint was refused as damaged: {reason}")
+        }
+        Ok(_) => panic!("a version 3 checkpoint was read as the current version"),
     }
 }
 

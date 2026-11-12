@@ -321,6 +321,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
             delivery_budget_ms: 100,
         },
         fee_gate: Default::default(),
+        price_band_gate: Default::default(),
     };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

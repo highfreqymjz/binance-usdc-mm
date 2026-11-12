@@ -145,12 +145,28 @@ class BinanceTest(unittest.TestCase):
             self.assertEqual(limits["max_quantity"], 10_000_000)
             self.assertEqual(limits["min_notional_product_atoms"], 50_000)
             self.assertIsNone(contract["market_limits"])
+            # PERCENT_PRICE multiplierUp 1.1500, multiplierDown 0.8500, multiplierDecimal 4.
+            self.assertEqual(contract["price_band"],
+                             dict(multiplier_up=11500, multiplier_down=8500, multiplier_decimals=4))
         limits = c["core"]["requests"]["budget"]["limits"]
         # rateLimits: REQUEST_WEIGHT 1 MINUTE 2400, ORDERS 1 MINUTE 1200; no 10 s entry.
         self.assertEqual(limits["x-mbx-used-weight-1m"], {"window_ms": 60000, "capacity": 2400})
         self.assertEqual(limits["x-mbx-order-count-1m"], {"window_ms": 60000, "capacity": 1200})
         self.assertEqual(limits["x-mbx-order-count-10s"]["window_ms"], 10000)
         self.assertIn("x-mbx-order-count-10s", p.stderr)  # kept from the example, and said so
+
+    def test_the_price_band_follows_percent_price(self):
+        run = Run(self)
+        info = binance_usdc()
+        info["symbols"][0]["filters"] = [f for f in info["symbols"][0]["filters"] if f["filterType"] != "PERCENT_PRICE"]
+        p, c, _ = run("binance", "BTCUSDC", run.write("i.json", info), BINANCE_EXAMPLE)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for contract in (c["binding"]["contract"], c["core"]["contract"]):
+            self.assertNotIn("price_band", contract)
+        self.refused(lambda s, i: self.filt(s, "PERCENT_PRICE").update(multiplierDecimal=1), "finer")
+        self.refused(lambda s, i: self.filt(s, "PERCENT_PRICE").update(multiplierDecimal=True), "multiplierDecimal")
+        self.refused(lambda s, i: self.filt(s, "PERCENT_PRICE").update(multiplierUp="0.9000"), "bracket")
+        self.refused(lambda s, i: s["filters"].append(dict(self.filt(s, "PERCENT_PRICE"))), "more than once")
 
     def test_a_ten_second_order_limit_is_taken_when_listed(self):
         run = Run(self)

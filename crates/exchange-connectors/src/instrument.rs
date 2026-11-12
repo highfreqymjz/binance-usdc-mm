@@ -41,7 +41,16 @@ pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
         {
             return Err("Binance MARKET_LOT_SIZE differs from bound market rules".into());
         }
+        // The kernel withholds quotes outside the bound band; a band other
+        // than the venue's would let it send orders the venue refuses (or
+        // hold back ones it accepts), so it must be the venue's exactly.
+        if spec.percent_price != c.price_band {
+            return Err("Binance PERCENT_PRICE differs from the bound price band".into());
+        }
         return Ok(());
+    }
+    if c.price_band.is_some() {
+        return Err("Kraken contracts carry no price band".into());
     }
     let v: Value = serde_json::from_slice(raw).map_err(|_| "invalid instrument response")?;
     let mut found = v["instruments"]

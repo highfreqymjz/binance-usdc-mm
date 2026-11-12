@@ -19,6 +19,11 @@ nothing here has been verified against the real venue.
 - exchangeInfo.json (the page shows one `symbols` element and abbreviates
   `assets`; `assets` is left empty here):
   https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information
+  The PERCENT_PRICE and MAX_NUM_ORDERS rules (a buy at or below markPrice ×
+  multiplierUp, a sell at or above markPrice × multiplierDown; the open-order
+  limit per symbol, algo orders included) are from the Filters section of
+  https://developers.binance.com/docs/derivatives/usds-margined-futures/common-definition
+  (read 2026-11-11); its example values are the ones in this exchangeInfo.
 - serverTime.json:
   https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Check-Server-Time
 - listenKeyExpired.json:

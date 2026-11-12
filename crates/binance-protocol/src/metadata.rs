@@ -1,5 +1,9 @@
 //! Compile unit grids from exchange filters, never from display precision.
-use crate::{Result, Units, atoms, rules::LimitRules, wide_atoms};
+use crate::{
+    Result, Units, atoms,
+    rules::{LimitRules, PriceBand},
+    wide_atoms,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -18,6 +22,11 @@ pub struct Instrument {
     /// bounds); `None` when the filter is absent.
     #[serde(default)]
     pub market_rules: Option<LimitRules>,
+    /// PERCENT_PRICE: the price band around the mark price (buy at most
+    /// `markPrice × multiplierUp`, sell at least `markPrice ×
+    /// multiplierDown`); `None` when the filter is absent.
+    #[serde(default)]
+    pub percent_price: Option<PriceBand>,
 }
 fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v.get(key)
@@ -124,12 +133,27 @@ pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
         }
         _ => return Err("duplicate MARKET_LOT_SIZE".into()),
     };
+    let percent_price = match filters
+        .iter()
+        .filter(|f| f.get("filterType").and_then(Value::as_str) == Some("PERCENT_PRICE"))
+        .count()
+    {
+        0 => None,
+        1 => Some(percent_price(get("PERCENT_PRICE")?)?),
+        _ => return Err("duplicate PERCENT_PRICE".into()),
+    };
     let additional_filters = filters
         .iter()
         .filter(|f| {
             !matches!(
                 f.get("filterType").and_then(Value::as_str),
-                Some("PRICE_FILTER" | "LOT_SIZE" | "MIN_NOTIONAL" | "MARKET_LOT_SIZE")
+                Some(
+                    "PRICE_FILTER"
+                        | "LOT_SIZE"
+                        | "MIN_NOTIONAL"
+                        | "MARKET_LOT_SIZE"
+                        | "PERCENT_PRICE"
+                )
             )
         })
         .cloned()
@@ -167,5 +191,35 @@ pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
                 .collect::<Result<Vec<_>>>()?,
         },
         market_rules,
+        percent_price,
     })
+}
+/// `multiplierUp` / `multiplierDown` as exact integers at
+/// `multiplierDecimal` (a number, or a string of digits); more fractional
+/// digits than that are refused, never rounded.
+fn percent_price(f: &Value) -> Result<PriceBand> {
+    let decimals = match f.get("multiplierDecimal") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse().ok()
+        }
+        _ => None,
+    }
+    .and_then(|n| u8::try_from(n).ok())
+    .filter(|n| *n <= 18)
+    .ok_or("invalid PERCENT_PRICE multiplierDecimal")?;
+    let multiplier = |key: &str| -> Result<i64> {
+        let raw = str_field(f, key)?;
+        if scale(raw)? > decimals {
+            return Err(format!("PERCENT_PRICE {key} finer than multiplierDecimal"));
+        }
+        atoms(raw, decimals)
+    };
+    let band = PriceBand {
+        multiplier_up: multiplier("multiplierUp")?,
+        multiplier_down: multiplier("multiplierDown")?,
+        multiplier_decimals: decimals,
+    };
+    band.validate()?;
+    Ok(band)
 }

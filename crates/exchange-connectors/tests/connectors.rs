@@ -79,6 +79,7 @@ fn binding(venue: Venue) -> Binding {
             exit_reserve_numerator: 1,
             exit_reserve_denominator: 100,
             fee_schedule: None,
+            price_band: None,
         },
     }
 }
@@ -123,6 +124,7 @@ fn config(b: &Binding) -> Config {
             delivery_budget_ms: 100,
         },
         fee_gate: Default::default(),
+        price_band_gate: Default::default(),
     }
 }
 fn state_command(b: &Binding, action: Action) -> (State, Command) {
@@ -443,6 +445,14 @@ fn kraken_instrument_rules_reject_inverse_and_grid_mismatch() {
     let b = binding(Venue::Kraken);
     let mut v = json!({"instruments":[{"symbol":"PF_XBTUSD","type":"flexible_futures","tradeable":true,"tickSize":0.5,"contractSize":1,"contractValueTradePrecision":3}]});
     instrument::validate(&b, &serde_json::to_vec(&v).unwrap()).unwrap();
+    // Kraken lists no PERCENT_PRICE band; a bound one is refused.
+    let mut banded = b.clone();
+    banded.contract.price_band = Some(mm_core::PriceBand {
+        multiplier_up: 11_500,
+        multiplier_down: 8_500,
+        multiplier_decimals: 4,
+    });
+    assert!(instrument::validate(&banded, &serde_json::to_vec(&v).unwrap()).is_err());
     v["instruments"][0]["type"] = json!("futures_inverse");
     assert!(instrument::validate(&b, &serde_json::to_vec(&v).unwrap()).is_err());
 }

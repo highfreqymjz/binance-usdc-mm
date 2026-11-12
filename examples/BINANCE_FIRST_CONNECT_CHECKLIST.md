@@ -49,7 +49,7 @@
 | `LOT_SIZE.stepSize/minQty/maxQty` | 记录实际值 | 同上（`quantity_decimals/lot`、`min_quantity/max_quantity`） |
 | `MARKET_LOT_SIZE` | 记录实际值；`stepSize` 应等于 `LOT_SIZE.stepSize` | 配了 `market_limits` 时必须相同 |
 | `MIN_NOTIONAL.notional` | 记录实际值（文档示例是 `"5.0"`） | 与 `min_notional_product_atoms` 不同就拒绝启动 |
-| `PERCENT_PRICE.multiplierUp/Down` | 记录实际值 | 本系统**不执行**此价格保护，只保留原文；越界报价会被交易所以 -4024 等代码拒绝 |
+| `PERCENT_PRICE.multiplierUp/Down/multiplierDecimal` | 记录实际值 | 与绑定的 `price_band` 不同（或一边没有）就拒绝启动；内核按官方标记价在发送前扣住越界报价，安全余量 `core.price_band_gate.safety_margin_bp`（默认 10 bp） |
 | `MAX_NUM_ORDERS.limit` | 记录实际值 | 应 ≥ 配置的 `maximum_orders`，这一项要人工核对 |
 
 - 注意：`examples/binance-service.json` 里的网格（价格 1 位小数、tick 5、数量 3 位小数）是**合成值**。必须按上表的实际值重写 `binding.contract.limits`（`binding` 和 `core` 两处）。

@@ -80,6 +80,7 @@ fn binding() -> Binding {
             exit_reserve_numerator: 1,
             exit_reserve_denominator: 100,
             fee_schedule: None,
+            price_band: None,
         },
     }
 }
@@ -125,6 +126,7 @@ fn config(b: &Binding) -> Config {
             delivery_budget_ms: 100,
         },
         fee_gate: Default::default(),
+        price_band_gate: Default::default(),
     }
 }
 

@@ -27,7 +27,8 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// - 1: the state as first checkpointed.
 /// - 2: `joint::qvi::Decision` carries `advantage` and `epsilon_a`.
 /// - 3: `request_budget::RequestBudget` carries `throttle` and `throttle_streak`.
-pub const STATE_VERSION: u32 = 3;
+/// - 4: `Config` carries `price_band_gate`; `Contract` may carry `price_band`.
+pub const STATE_VERSION: u32 = 4;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 
@@ -48,6 +49,43 @@ pub struct Config {
     /// Static fee gate on quote admission (#61).
     #[serde(default)]
     pub fee_gate: FeeGate,
+    /// Venue price band check on quote admission (`Contract::price_band`).
+    #[serde(default)]
+    pub price_band_gate: PriceBandGate,
+}
+/// With a contract price band (Binance `PERCENT_PRICE`), a post or amend is
+/// admitted, and sent, only while its price lies inside the band around the
+/// official mark, narrowed by `safety_margin_bp`, and that mark was received
+/// at most `maximum_mark_age_ms` before. Otherwise it is withheld like a
+/// quote that fails the fee gate: it waits and lapses unsent, or, prepared,
+/// is withdrawn. Cancels and reduces are never gated; a contract without a
+/// band is not gated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PriceBandGate {
+    /// Narrows the band on the side it binds, in bp (10 = 0.1 %).
+    pub safety_margin_bp: u32,
+    /// Oldest official mark the band is computed from.
+    pub maximum_mark_age_ms: u64,
+}
+impl Default for PriceBandGate {
+    fn default() -> Self {
+        Self {
+            safety_margin_bp: 10,
+            maximum_mark_age_ms: 3_000,
+        }
+    }
+}
+impl PriceBandGate {
+    pub fn validate(&self) -> Result<()> {
+        if self.safety_margin_bp >= 10_000
+            || self.maximum_mark_age_ms == 0
+            || self.maximum_mark_age_ms.checked_mul(1_000_000).is_none()
+        {
+            return Err("invalid price band gate".into());
+        }
+        Ok(())
+    }
 }
 /// A post or amend is admitted only while its expected spread capture, half
 /// the round-trip spread it quotes around the canonical mid, strictly exceeds
@@ -480,6 +518,7 @@ impl State {
     pub fn new(config: Config) -> Result<Self> {
         config.contract.validate()?;
         config.mandate.validate()?;
+        config.price_band_gate.validate()?;
         if config.maximum_orders == 0
             || config.maximum_commands == 0
             || config.maximum_frame_facts == 0
@@ -792,7 +831,8 @@ impl State {
             if (matches!(
                 intent.command.action,
                 Action::Post { .. } | Action::Amend { .. }
-            ) && (self.healthy(now).is_err() || self.fee_gate(&intent.command.action).is_err()))
+            ) && (self.healthy(now).is_err()
+                || self.quote_gate(&intent.command.action, now).is_err()))
                 || (matches!(intent.command.action, Action::Reduce { .. })
                     && !self.position_confirmed)
             {
@@ -816,26 +856,69 @@ impl State {
         }
         Ok(())
     }
+    /// Both quote admission gates (`fee_gate`, `price_band_gate`) for a
+    /// post or amend at `now_ns`: checked when it is activated, when it is
+    /// sent and by the scheduler, which withdraws a prepared quote that
+    /// fails either.
+    pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
+        self.fee_gate(action)?;
+        self.price_band_gate(action, now_ns)
+    }
+    /// Side (positive buys) and price in ticks of a post or amend; `None`
+    /// for cancels and reduces.
+    fn quote_side_price(&self, action: &Action) -> Result<Option<(i64, i64)>> {
+        Ok(match action {
+            Action::Post { side, price, .. } => Some((i64::from(*side), *price)),
+            Action::Amend { key, price, .. } => Some((
+                self.orders
+                    .get(&key.id)
+                    .ok_or("unknown amend order")?
+                    .order
+                    .side,
+                *price,
+            )),
+            Action::Cancel { .. } | Action::Reduce { .. } => None,
+        })
+    }
+    /// The venue price band (`PriceBandGate`) for a post or amend at its
+    /// price, against the official mark as of `now_ns`.
+    pub fn price_band_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
+        let Some(band) = &self.config.contract.price_band else {
+            return Ok(());
+        };
+        let Some((side, price)) = self.quote_side_price(action)? else {
+            return Ok(());
+        };
+        let gate = &self.config.price_band_gate;
+        let mark = self
+            .official_mark
+            .as_ref()
+            .ok_or("no official mark for the price band: new quotes withheld")?;
+        let maximum_age_ns = gate
+            .maximum_mark_age_ms
+            .checked_mul(1_000_000)
+            .ok_or("price band mark age overflow")?;
+        if now_ns.saturating_sub(mark.receive_ns) > maximum_age_ns {
+            return Err("official mark too old for the price band: new quotes withheld".into());
+        }
+        let price = price
+            .checked_mul(self.config.contract.units().tick)
+            .ok_or("price overflow")?;
+        if !band.admits(side, price, mark.price_atoms, gate.safety_margin_bp)? {
+            return Err("quote outside the venue price band around the official mark".into());
+        }
+        Ok(())
+    }
     /// The static fee gate (`FeeGate`) for a post or amend at its price.
     pub fn fee_gate(&self, action: &Action) -> Result<()> {
         let gate = &self.config.fee_gate;
         if !gate.enabled {
             return Ok(());
         }
-        let (side, price) = match action {
-            Action::Post { side, price, .. } => (i128::from(*side), *price),
-            Action::Amend { key, price, .. } => (
-                i128::from(
-                    self.orders
-                        .get(&key.id)
-                        .ok_or("unknown amend order")?
-                        .order
-                        .side,
-                ),
-                *price,
-            ),
-            Action::Cancel { .. } | Action::Reduce { .. } => return Ok(()),
+        let Some((side, price)) = self.quote_side_price(action)? else {
+            return Ok(());
         };
+        let side = i128::from(side);
         let schedule = self
             .config
             .contract
@@ -2373,8 +2456,8 @@ impl State {
                 {
                     return Err("only a prepared quote can be withdrawn".into());
                 }
-                let Err(reason) = self.fee_gate(&intent.command.action) else {
-                    return Err("quote still covers its fee; not withdrawn".into());
+                let Err(reason) = self.quote_gate(&intent.command.action, *now_ns) else {
+                    return Err("quote still passes its admission gates; not withdrawn".into());
                 };
                 let order_id = Self::target(&intent.command)?;
                 let order = self
@@ -2438,9 +2521,10 @@ impl State {
                     }
                     action => {
                         self.check_risk(*now_ns)?;
-                        // Admission checked the fee at the book of its time;
-                        // the send needs it at the book of now.
-                        self.fee_gate(action)?;
+                        // Admission checked the fee and the price band at
+                        // the book and mark of its time; the send needs
+                        // them at the book and mark of now.
+                        self.quote_gate(action, *now_ns)?;
                     }
                 }
                 self.safety.tick(*now_ns / 1_000_000)?;
@@ -4007,7 +4091,11 @@ impl Engine {
                     command.command.action,
                     Action::Post { .. } | Action::Amend { .. }
                 ) {
-                    if self.state.fee_gate(&command.command.action).is_err() {
+                    if self
+                        .state
+                        .quote_gate(&command.command.action, now_ns)
+                        .is_err()
+                    {
                         return Ok(Work::Withdraw { command_id: *id });
                     }
                     let mut safety = self.state.safety.clone();
