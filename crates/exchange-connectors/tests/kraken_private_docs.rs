@@ -225,7 +225,6 @@ fn an_undocumented_feed_name_is_refused() {
 
 /// Coverage that matches the fresh engine (flat, initial cash), so a
 /// reconciliation that reports no issue clears the clearable halts.
-#[allow(dead_code)]
 fn clean_coverage(engine: &Engine, watermarks: BTreeMap<String, u64>) -> Coverage {
     Coverage {
         started_ns: engine.state().clock_ns,
@@ -240,4 +239,100 @@ fn clean_coverage(engine: &Engine, watermarks: BTreeMap<String, u64>) -> Coverag
             "0000000000000000000000000000000000000000000000000000000000000000".into(),
         ],
     }
+}
+
+/// The documented fills snapshot re-wrapped as a `fills` delta carrying its
+/// own elements with the given `seq` values. The page documents one example
+/// ("Snapshot & Delta" share the element schema); no delta example exists,
+/// so the delta is derived here, not pinned as a fixture.
+fn fills_delta(seqs: &[u64]) -> Vec<u8> {
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&fixture("fills_snapshot.json")).unwrap();
+    let element = snapshot["fills"][0].clone();
+    let fills: Vec<serde_json::Value> = seqs
+        .iter()
+        .map(|s| {
+            let mut e = element.clone();
+            e["seq"] = (*s).into();
+            e
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({"feed": "fills", "fills": fills})).unwrap()
+}
+
+fn empty_fills_snapshot() -> Vec<u8> {
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&fixture("fills_snapshot.json")).unwrap();
+    snapshot["fills"] = serde_json::json!([]);
+    serde_json::to_vec(&snapshot).unwrap()
+}
+
+/// A new account's fills snapshot is empty; it still anchors the sequence,
+/// so the account's first fill does not latch `private_sequence_unanchored`.
+/// Before the fix the first delta tripped it.
+#[test]
+fn an_empty_fills_snapshot_anchors_the_sequence() {
+    let (_dir, mut engine, mut session) = setup("PF_XRPUSD");
+    session
+        .private(&mut engine, &empty_fills_snapshot(), 10)
+        .unwrap();
+    session
+        .private(&mut engine, &fills_delta(&[1]), 11)
+        .unwrap();
+    assert!(!halted(&engine, "private_sequence_unanchored"));
+    assert!(!halted(&engine, "private_evidence_invalid"));
+}
+
+/// `seq` is documented only as "The subscription message sequence number";
+/// the documented snapshot has 36 then 39. A later delta is accepted as long
+/// as its `seq` is above every one seen (a jump is not a gap); before the fix
+/// 39 then 42 tripped `private_stream_gap`.
+#[test]
+fn fills_seq_must_increase_but_need_not_be_consecutive() {
+    let (_dir, mut engine, mut session) = setup("PF_XRPUSD");
+    session
+        .private(&mut engine, &fixture("fills_snapshot.json"), 10)
+        .unwrap();
+    session
+        .private(&mut engine, &fills_delta(&[42]), 11)
+        .unwrap();
+    session
+        .private(&mut engine, &fills_delta(&[43, 50]), 12)
+        .unwrap();
+    assert!(!halted(&engine, "private_stream_gap"));
+    // Not above the last one seen: the stream is not in the documented order.
+    assert!(
+        session
+            .private(&mut engine, &fills_delta(&[50]), 13)
+            .is_err()
+    );
+    assert!(halted(&engine, "private_stream_gap"));
+}
+
+/// A delta before any snapshot still latches `private_sequence_unanchored`,
+/// and one complete reconciliation clears it (before the fix it was not in
+/// the set a reconciliation clears, so it needed a manual clear).
+#[test]
+fn a_complete_reconciliation_clears_an_unanchored_sequence() {
+    let (_dir, mut engine, mut session) = setup("PF_XRPUSD");
+    assert!(
+        session
+            .private(&mut engine, &fills_delta(&[7]), 10)
+            .is_err()
+    );
+    assert!(halted(&engine, "private_sequence_unanchored"));
+    // The snapshot then arrives; the latch stays until reconciled.
+    session
+        .private(&mut engine, &fixture("fills_snapshot.json"), 11)
+        .unwrap();
+    assert!(halted(&engine, "private_sequence_unanchored"));
+    let watermarks = BTreeMap::from([(
+        "private/fills".to_string(),
+        engine.state().source_sequences["private/fills"].0,
+    )]);
+    let coverage = clean_coverage(&engine, watermarks);
+    let report = session.recover(&mut engine, coverage, &[]).unwrap();
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    assert!(!halted(&engine, "private_sequence_unanchored"));
+    assert!(!halted(&engine, "private_evidence_invalid"));
 }
