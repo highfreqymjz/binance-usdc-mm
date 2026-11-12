@@ -2025,6 +2025,82 @@ fn e2e_fault_placement_503_1008_is_not_resent_unverified_live() {
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
+/// Fault: the user data stream loses the fill's events (the venue filled
+/// the bid on acceptance and pushed only NEW). The kernel's cancel is
+/// answered -2011; the full reconciliation books the fill from history,
+/// with its fee, and agrees with the venue. Loopback, not verified live.
+#[test]
+fn e2e_fault_lost_fill_delta_is_recovered_from_history_unverified_live() {
+    let mut run = quoting_run(
+        1,
+        |v| {
+            let mut s = v.state.lock().unwrap();
+            s.fill_on_accept = true;
+            s.drop_fill_events = 1;
+        },
+        |_| {},
+        None,
+    );
+    run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
+    run.wait_with("the fill booked", |run| {
+        peek(run).is_some_and(|e| e.state().ledger.position == 1)
+    });
+    let lines = runlog_lines(run.dir.path()).len();
+    run.wait_with("a clean full reconciliation", |run| {
+        completions(&runlog_lines(run.dir.path()))
+            .iter()
+            .any(|(light, i)| !light && *i >= lines)
+    });
+    let finished = run.finish();
+    let engine = finished.engine();
+    assert_eq!(engine.state().ledger.position, 1);
+    assert_eq!(finished.venue.state.lock().unwrap().position, 1);
+    let trades = kernel_trades(&engine);
+    assert_eq!(trades.len(), 1);
+    assert!(trades[0]["fee"].is_i64(), "{trades:#?}");
+    assert!(engine.state().orders[&1].order.terminal);
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    assert_no(&finished, &["halt_driver_failure"]);
+    quoting_invariants(&finished);
+}
+
+/// Fault: every execution arrives twice on the user data stream, as
+/// TRADE_LITE and as ORDER_TRADE_UPDATE. It is booked once, with the fee of
+/// the full event, and reconciles. Loopback, not verified live.
+#[test]
+fn e2e_fault_trade_lite_and_order_update_book_one_fill_unverified_live() {
+    let mut run = quoting_run(
+        1,
+        |v| {
+            let mut s = v.state.lock().unwrap();
+            s.fill_on_accept = true;
+            s.trade_lite = true;
+        },
+        |_| {},
+        None,
+    );
+    run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
+    let lines = runlog_lines(run.dir.path()).len();
+    wait_halt_cleared(&mut run, "account_refresh_required", lines);
+    let finished = run.finish();
+    let engine = finished.engine();
+    let trades = kernel_trades(&engine);
+    assert_eq!(trades.len(), 1, "{trades:#?}");
+    let venue = finished.venue.state.lock().unwrap();
+    let row = &venue.trades[0];
+    let money = 10i128.pow(u32::from(finished.config.core.contract.money_decimals));
+    let fee = i128::from(trades[0]["fee"].as_i64().unwrap());
+    let residual = i128::from(trades[0]["fee_residual"].as_i64().unwrap_or(0));
+    assert_eq!(
+        fee * (10i128.pow(18) / money) + residual,
+        row.commission * 10i128.pow(10)
+    );
+    assert_eq!(engine.state().ledger.position, venue.position);
+    assert_eq!(engine.state().ledger.position, 1);
+    drop(venue);
+    assert_no(&finished, &["halt_driver_failure", "recovery_mismatch"]);
+    quoting_invariants(&finished);
+}
 /// Scenario 6: one lot long, the mark falls until the loss passes the
 /// mandate's loss limit: `mark_loss_limit` latches the reduce tier and the
 /// kernel's exit plan sends one reduce-only sell, which the venue fills at
