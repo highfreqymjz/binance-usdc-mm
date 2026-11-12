@@ -142,8 +142,10 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     }
     v["execution"] = demo["execution"].clone();
     v["execution"]["authority"] = dir.join("authority").to_str().unwrap().into();
-    v["execution"]["recovery"]["refresh_ms"] = 1_400.into();
-    v["execution"]["recovery"]["maximum_cycle_ms"] = 1_000.into();
+    // health_ttl_ms (5000) must exceed refresh + cycle + ping (500) + 2 ×
+    // admission (1000): 1000 + 1400 + 500 + 2000 = 4900.
+    v["execution"]["recovery"]["refresh_ms"] = 1_000.into();
+    v["execution"]["recovery"]["maximum_cycle_ms"] = 1_400.into();
     for key in [
         "private",
         "timeout_ms",
@@ -172,6 +174,9 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
 
 /// One service run against the double, on its own thread.
 pub(crate) struct Run {
+    /// One service run at a time in this process: the runs share the
+    /// machine, and a recovery cycle has a declared time bound.
+    _serial: std::sync::MutexGuard<'static, ()>,
     pub venue: Arc<Binance>,
     pub dir: tempfile::TempDir,
     pub config: ConfigFile,
@@ -180,6 +185,8 @@ pub(crate) struct Run {
 }
 impl Run {
     pub fn start(venue: Arc<Binance>, dir: tempfile::TempDir, config: ConfigFile) -> Self {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let stop = Arc::new(AtomicBool::new(false));
         let handle = {
             let venue = venue.clone();
@@ -221,6 +228,7 @@ impl Run {
             })
         };
         Self {
+            _serial: serial,
             venue,
             dir,
             config,
@@ -261,7 +269,7 @@ impl Run {
             if started.elapsed() > bound {
                 panic!("timed out waiting for {what}\n{}", self.diagnostics());
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     pub fn diagnostics(&self) -> String {
@@ -463,7 +471,7 @@ fn e2e_binance_emergency_only_startup_recovers_a_flat_account_unverified_live() 
 /// A run that meets `fault` on its first recovery reads keeps the account
 /// locked, retries, completes a later recovery and arms the deadman,
 /// instead of stopping. Loopback, not verified against the live venue.
-fn survives_recovery_fault(method: &str, path: &str, times: u32, inject: Inject) {
+fn survives_recovery_fault(method: &str, path: &str, times: u32, inject: Inject, detail: &str) {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
     venue.inject(method, path, times, inject);
@@ -487,6 +495,17 @@ fn survives_recovery_fault(method: &str, path: &str, times: u32, inject: Inject)
         "{}",
         finished.diagnostics
     );
+    // The faulted cycle was given up for the expected reason.
+    let abandoned: Vec<String> = runlog_lines(finished.dir.path())
+        .iter()
+        .filter(|l| l["reason"] == "recovery_abandoned")
+        .filter_map(|l| l["detail"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        abandoned.iter().any(|d| d == detail),
+        "{abandoned:?}\n{}",
+        finished.diagnostics
+    );
     // The faulted read and its retry both reached the venue.
     assert!(
         finished.venue.count(method, path) >= 2,
@@ -498,7 +517,13 @@ fn survives_recovery_fault(method: &str, path: &str, times: u32, inject: Inject)
 
 #[test]
 fn e2e_fault_recovery_read_5xx_is_retried_not_fatal_unverified_live() {
-    survives_recovery_fault("GET", "/fapi/v1/openOrders", 1, Inject::Status(500));
+    survives_recovery_fault(
+        "GET",
+        "/fapi/v1/openOrders",
+        1,
+        Inject::Status(500),
+        crate::service::QUERY_REJECTED,
+    );
 }
 #[test]
 fn e2e_fault_recovery_read_half_response_is_retried_not_fatal_unverified_live() {
@@ -510,6 +535,7 @@ fn e2e_fault_recovery_read_half_response_is_retried_not_fatal_unverified_live() 
             execute: true,
             fault: Fault::Truncated,
         },
+        crate::service::QUERY_REJECTED,
     );
 }
 #[test]
@@ -522,16 +548,18 @@ fn e2e_fault_recovery_read_connection_reset_is_retried_not_fatal_unverified_live
             execute: false,
             fault: Fault::Reset,
         },
+        "REST transport failed; mutation outcome unknown",
     );
 }
-/// Two reads each answered after 600 ms (within the 1000 ms request
-/// timeout) push the cycle past maximum_cycle_ms (1000 ms).
+/// Two reads each answered after 800 ms (within the 1000 ms request
+/// timeout) push the cycle past maximum_cycle_ms (1400 ms).
 #[test]
 fn e2e_fault_slow_recovery_cycle_is_retried_not_fatal_unverified_live() {
     survives_recovery_fault(
         "GET",
         "/fapi/v1/userTrades",
         2,
-        Inject::Late(Duration::from_millis(600)),
+        Inject::Late(Duration::from_millis(800)),
+        "recovery cycle exceeded declared time bound",
     );
 }

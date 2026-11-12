@@ -276,6 +276,23 @@ impl Driver {
         }
         self.runlog.emit(event);
     }
+    /// A recovery cycle given up on a failed or late read.
+    fn note_recovery_failed(&mut self, engine: &Engine, reason: &str) {
+        use crate::runlog::{Category, Event, Reason};
+        let service = engine.state().last_service_id;
+        let mut event = Event::new(Category::Recovery, Reason::RecoveryAbandoned)
+            .wal_seq(engine.state().sequence)
+            .detail(reason);
+        if let Some((started, first)) = self.recovery_round.take() {
+            event = event
+                .value(
+                    "duration_ns",
+                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                )
+                .value("requests", service.saturating_sub(first));
+        }
+        self.runlog.emit(event);
+    }
     fn note_renewal_lost(&self, engine: &Engine, reason: &str) {
         use crate::runlog::{Category, Event, Reason};
         self.runlog.emit(
@@ -948,6 +965,25 @@ impl Driver {
                             mm_core::engine::Work::Reconcile,
                         ));
                     }
+                    Err(reason) if recovery_cycle_failed(&reason) => {
+                        // The cycle's reads are incomplete: nothing of it was
+                        // committed and the account stays as locked as it
+                        // was. A read still in flight is abandoned (its
+                        // attempt stays unresolved). Retried after the same
+                        // growing delay as an account change, and bounded
+                        // by the same halt; a fatal stop here would leave
+                        // resting orders to the venue countdown.
+                        self.reads.abandon(engine)?;
+                        self.last_recovery_ns = 0;
+                        let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
+                        self.note_recovery_failed(engine, &reason);
+                        if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
+                            engine.apply(mm_core::engine::Event::Trip {
+                                reason: RECOVERY_NOT_CONVERGING_HALT.into(),
+                            })?;
+                        }
+                        return Ok(crate::session::Step::Progress);
+                    }
                     Err(reason) => return Err(reason),
                 };
                 match progress {
@@ -1070,6 +1106,22 @@ impl Driver {
             other => Ok(crate::session::Step::NeedsEvidence(other)),
         }
     }
+}
+
+/// Whether a recovery step failed on its transport or its time bound, not
+/// on what it read: a read answered with a non-2xx status or cut short
+/// (`service::QUERY_REJECTED`), a transport failure, a lost read worker,
+/// or a cycle past `maximum_cycle_ms`. Such a cycle is retried; anything
+/// else (lost authority, a compliance halt, evidence that contradicts the
+/// kernel) stays fatal.
+pub(crate) fn recovery_cycle_failed(reason: &str) -> bool {
+    matches!(
+        reason,
+        crate::service::QUERY_REJECTED
+            | "REST transport failed; mutation outcome unknown"
+            | "recovery read worker lost"
+            | "recovery cycle exceeded declared time bound"
+    )
 }
 
 /// Halt latched once `MAXIMUM_UNCONVERGED_CYCLES` recovery cycles in a row
