@@ -111,7 +111,11 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 
 ### 风控和盈亏读的现金
 
-账本按账务单位记现金（`cash_product_atoms`），比账务单位更细的手续费和现金记录各自舍入，精确差额另记（`fee_residual` / `cash_residuals`）。每次舍入最多半个单位，费率和下单规模固定时会总朝一个方向偏（例如 maker 返佣 −0.0000914 每笔都记成 −0.0001）。所以亏损上限（`mark_loss_limit`、准入时的财富检查）、已消耗亏损（`consumed_loss`）和状态里的 `marked_wealth` 一律用精确现金（记账值减累计差额）向下取整到一个账务单位：不高于精确值，且差不到一个单位，与成交笔数无关。状态里的 `equivalent_cash` 仍是记账值；对账一直按精确值比较。给模型的现金观测仍是记账值（WAL 里记录的模型观测要与之逐位一致），它不参与上面这些风控判定。内核 `State` 的结构没有变，`STATE_VERSION` 不变。
+账本按账务单位记现金（`cash_product_atoms`），比账务单位更细的手续费和现金记录各自舍入，精确差额另记（`fee_residual` / `cash_residuals`）。每次舍入最多半个单位，费率和下单规模固定时会总朝一个方向偏（例如 maker 返佣 −0.0000914 每笔都记成 −0.0001）。所以亏损上限（`mark_loss_limit`、准入时的财富检查）、已消耗亏损（`consumed_loss`）和状态里的 `marked_wealth` 一律用精确现金（记账值减累计差额）向下取整到一个账务单位：不高于精确值，且差不到一个单位，与成交笔数无关。状态里的 `equivalent_cash` 仍是记账值；对账一直按精确值比较。给模型的现金观测仍是记账值（WAL 里记录的模型观测要与之逐位一致），它不参与上面这些风控判定。内核 `State` 的结构没有变，但已有事件的应用结果变了，所以与下面两项一起把 `STATE_VERSION` 升到 8（见“检查点”一节）。
+
+行情事件（`Ticker`、`PublicTrade`、`ReferencePrice`、`OfficialMark`）不再清空内核的账户健康；账户健康只按自己的截止时间过期，或被成交、现金、回执等账户事件清掉（盘口快照、盘口失效和深度不连续仍会清掉它）。依赖标记价的判断改用最新标记价：准入时的保证金和亏损检查按最新标记价计算，标记价相对账户健康那一刻的不利变动从权益和可用保证金里扣掉，持仓保证金因标记价上升而增加的部分也从可用保证金里扣掉，有利变动不计入；安全联锁看到的账户状态（deadman 续期依赖它）按同样方式重算，已消耗亏损随之只升不降，预算不够时锁存 `risk_budget_exceeded`。价格带检查本来就按官方标记价及其年龄判断，不变。
+
+对账时，已准备但从未发送（没有任何发送尝试记录）的挂单不再要求交易所侧有记录，不报 `missing_known_order`；已有发送尝试的（含结果未知的）仍按可能存在处理。
 
 ## 限速冷却
 
@@ -172,7 +176,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown 
 
 ## 升级与离线 WAL 工具
 
-检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 7）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`，版本 4 起内核配置多了 `price_band_gate`、合约多了可选的 `price_band`，版本 5 起账本里的成交可以带 `fee_residual`（交易所报的费用比账务单位更细时，舍入到账务单位后的精确差额）。版本 6 起安全状态多了 `confirmed`（最近一次确认的 deadman 续期）、安全策略多了可选的 `renewal_interval_ms`。版本 7 起账本可以带 `cash_residuals`（资金费、返佣、划转等现金记录比账务单位更细时的同类精确差额）。版本 1 到 6 的检查点对本版本是“不兼容”。
+检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 8）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`，版本 4 起内核配置多了 `price_band_gate`、合约多了可选的 `price_band`，版本 5 起账本里的成交可以带 `fee_residual`（交易所报的费用比账务单位更细时，舍入到账务单位后的精确差额）。版本 6 起安全状态多了 `confirmed`（最近一次确认的 deadman 续期）、安全策略多了可选的 `renewal_interval_ms`。版本 7 起账本可以带 `cash_residuals`（资金费、返佣、划转等现金记录比账务单位更细时的同类精确差额）。版本 8 的结构与版本 7 相同，变的是三项应用语义：风控（亏损上限、已消耗亏损、准入财富检查）改读精确现金；行情事件不再清空账户健康，官方标记价改为按最新标记价重算保证金、亏损和安全联锁；对账不再把从未发送的已准备挂单报为缺失。同一段 WAL 按版本 7 和版本 8 重放结果可能不同，所以版本 7 的检查点也判为“不兼容”，需要时用新二进制从头重放。版本 1 到 7 的检查点对本版本是“不兼容”。
 
 - `--resume` 沿用 WAL 里记录的内核配置。版本 4 之前建的 Binance WAL，合约里没有 `price_band`，而 exchangeInfo 列有 `PERCENT_PRICE`，所以恢复时的合约比对会拒绝启动 execution；要用价格保护，需要按新配置从新 WAL 开始。这项比对在对账恢复里进行，没有账户访问的运行不做。
 

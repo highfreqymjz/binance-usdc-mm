@@ -34,7 +34,17 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `renewal_interval_ms`.
 /// - 7: `ledger::Ledger` may carry `cash_residuals` (the exact rounding of a
 ///   cash event reported finer than the money unit).
-pub const STATE_VERSION: u32 = 7;
+/// - 8: the same structure, three changes in what existing events do when
+///   applied, so a version 7 state replayed with this source could differ:
+///   the loss limit, consumed loss and admission wealth check use the exact
+///   cash (booked cash less the accumulated rounding residuals);
+///   `Event::Ticker`, `Event::PublicTrade` and `Event::OfficialMark` no
+///   longer clear the account health, and an official mark re-marks it
+///   (margin and loss judged at the latest mark, the safety interlock's
+///   view re-derived, consumed loss ratcheted); and reconciliation no
+///   longer reports a prepared placement never sent as
+///   `missing_known_order`.
+pub const STATE_VERSION: u32 = 8;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 
