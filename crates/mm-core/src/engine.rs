@@ -28,7 +28,9 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// - 2: `joint::qvi::Decision` carries `advantage` and `epsilon_a`.
 /// - 3: `request_budget::RequestBudget` carries `throttle` and `throttle_streak`.
 /// - 4: `Config` carries `price_band_gate`; `Contract` may carry `price_band`.
-pub const STATE_VERSION: u32 = 4;
+/// - 5: `safety::Safety` carries `confirmed`; `safety::Policy` may carry
+///   `renewal_interval_ms`.
+pub const STATE_VERSION: u32 = 5;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 
@@ -2741,6 +2743,7 @@ impl State {
                 self.health = None;
                 self.safety.health = None;
                 self.position_confirmed = false;
+                self.safety.confirmed = None;
                 if self
                     .safety
                     .renewal
@@ -4101,16 +4104,19 @@ impl Engine {
                     let mut safety = self.state.safety.clone();
                     safety.tick(now_ns / 1_000_000)?;
                     if !safety.armed() {
-                        return Ok(Work::RenewDeadman);
+                        return renewal_work(&safety);
                     }
                 }
                 return Ok(Work::Submit { command_id: *id });
             }
         }
+        // Renewed on its interval, armed or not, so that lost renewals are
+        // retried while the venue's countdown still runs; never while one
+        // is in flight.
         let mut safety = self.state.safety.clone();
         safety.tick(now_ns / 1_000_000)?;
-        if !safety.armed() {
-            return Ok(Work::RenewDeadman);
+        if safety.renewal_due() || !safety.armed() {
+            return renewal_work(&safety);
         }
         if self.state.continuous.is_some() {
             let at_ns = if let Some(last) = &self.state.last_continuous {
@@ -4130,6 +4136,18 @@ impl Engine {
     }
 }
 
+/// `RenewDeadman` when a renewal is due, else a wait until it is.
+fn renewal_work(safety: &crate::safety::Safety) -> Result<Work> {
+    if safety.renewal_due() {
+        return Ok(Work::RenewDeadman);
+    }
+    Ok(Work::WaitUntil {
+        at_ns: safety
+            .renewal_due_at_ms()
+            .checked_mul(1_000_000)
+            .ok_or("deadman renewal time overflow")?,
+    })
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Processed {
     pub wal_sequence: u64,

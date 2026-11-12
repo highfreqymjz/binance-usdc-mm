@@ -469,6 +469,39 @@ pub const MAXIMUM_EXECUTION_MARKET_AGE_NS: u64 =
 pub const MAXIMUM_EXECUTION_DELIVERY_MS: u64 = 5_000;
 /// Market freshness of a service that can hold orders: the delivery deadline
 /// is bounded, and a released model's market age is bounded.
+/// Deadman renewals, one per `renewal_interval_ms` whether confirmed or
+/// lost, may take at most half of every budget dimension they are charged
+/// to (`command_costs.deadman`): a window of `window_ms` holds up to
+/// `window_ms / interval + 1` of them. The other half is left to orders,
+/// cancels and reads.
+pub fn deadman_request_load(core: &mm_core::engine::Config) -> Result<()> {
+    core.safety_policy.validate()?;
+    let interval = core.safety_policy.renewal_interval_ms();
+    let costs = core
+        .requests
+        .command_costs
+        .get(mm_core::service::Kind::Deadman.cost_key())
+        .ok_or("missing deadman request costs")?;
+    for (dimension, cost) in costs {
+        let limit = core
+            .requests
+            .budget
+            .limits
+            .get(dimension)
+            .ok_or("deadman cost charged to an unknown budget dimension")?;
+        let renewals = (limit.window_ms / interval).saturating_add(1);
+        if cost.saturating_mul(renewals) > limit.capacity / 2 {
+            return Err(format!(
+                "deadman renewals every {interval} ms cost up to {} of {dimension}'s {} per \
+                 {} ms, more than half",
+                cost.saturating_mul(renewals),
+                limit.capacity,
+                limit.window_ms
+            ));
+        }
+    }
+    Ok(())
+}
 pub fn validate_execution_freshness(
     execution: &crate::driver::Config,
     maximum_market_age_ns: Option<u64>,
@@ -744,6 +777,7 @@ impl ConfigFile {
         // start rather than discover the missing capability in an emergency.
         if let Some(execution) = &self.execution {
             self.core.contract.validate_safe_exit()?;
+            deadman_request_load(&self.core)?;
             if !self.private {
                 return Err("execution requires private evidence".into());
             }
@@ -2529,6 +2563,45 @@ mod safe_exit_tests {
         config.execution.as_mut().unwrap().clock_check_interval_ms = 0;
         let refused = config.validate().unwrap_err();
         assert!(refused.contains("clock_check_interval_ms"), "{refused}");
+    }
+
+    /// Renewals every 3300 ms are at most 60000 / 3300 + 1 = 19 per minute:
+    /// at a cost of 1 they fit half of the example's 100 per minute, at 3
+    /// (57) they do not. Binance: countdownCancelAll weighs 10 of 2400 per
+    /// minute (190). An interval that cannot absorb two lost renewals is
+    /// refused as well.
+    #[test]
+    fn deadman_renewals_must_fit_half_the_request_budget() {
+        let mut config = execution(2_000, true);
+        assert_eq!(config.core.safety_policy.renewal_interval_ms, Some(3_300));
+        config.validate().unwrap();
+        let costs = config
+            .core
+            .requests
+            .command_costs
+            .get_mut("deadman")
+            .unwrap();
+        costs.insert("account".into(), 3);
+        let refused = config.validate().unwrap_err();
+        assert!(refused.contains("deadman renewals"), "{refused}");
+        let mut binance = execution(2_000, true).core;
+        binance.requests.budget.limits.insert(
+            "x-mbx-used-weight-1m".into(),
+            mm_core::request_budget::Limit {
+                window_ms: 60_000,
+                capacity: 2_400,
+            },
+        );
+        binance
+            .requests
+            .command_costs
+            .get_mut("deadman")
+            .unwrap()
+            .insert("x-mbx-used-weight-1m".into(), 10);
+        super::deadman_request_load(&binance).unwrap();
+        let mut config = execution(2_000, true);
+        config.core.safety_policy.renewal_interval_ms = Some(3_301);
+        assert!(config.validate().is_err());
     }
 }
 

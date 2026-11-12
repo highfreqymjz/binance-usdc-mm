@@ -116,6 +116,7 @@ fn kraken_config(b: &Binding) -> Config {
             health_ttl_ms: 1000,
             countdown_ms: 10000,
             delivery_budget_ms: 100,
+            renewal_interval_ms: None,
         },
         fee_gate: Default::default(),
         price_band_gate: Default::default(),
