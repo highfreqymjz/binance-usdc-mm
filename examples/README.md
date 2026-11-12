@@ -143,6 +143,20 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown 
 
 注意：`RequestThrottled`、`RequestThrottleSettled`、`ClearRequestCooldown` 是新的 core WAL 事件，本版本之前的二进制不认识。
 
+## 人工清除 `external_algo_order`（Binance）
+
+锁存原因：私有流收到 `ALGO_UPDATE`、`STRATEGY_UPDATE`、`GRID_UPDATE` 或 `CONDITIONAL_ORDER_TRIGGER_REJECT`。本系统从不下条件单、策略单或网格单；收到这类事件说明专用账户里有本系统不控制的挂单。状态为 NEW 的条件单由 Algo Service 持有、还没进撮合引擎，恢复读的挂单列表看不到它，所以对账不能证明它已经消失，这个 halt 不会被对账清除（`margin_call` 同理）。锁存期间不新增风险，内核按退出计划撤掉本系统的挂单，deadman 照常。
+
+本版本**没有**在运行中清除它的命令：生产控制口只接受 `status` 和 `trip`，halt 记在 core WAL 里，`--resume` 之后仍然锁存。清除步骤：
+
+1. 查明来源：在交易所自己的界面或官方接口里查看该账户、该合约的条件单/算法单（文档 “Current All Algo Open Orders (USER_DATA)”、“Query Algo Order”：`GET /fapi/v1/algoOrder`），以及策略交易和网格。找出并停掉下这些单的人或程序（这是专用账户，不应有）。
+2. 撤掉它们：例如 “Cancel All Algo Open Orders (TRADE)”：`DELETE /fapi/v1/algoOpenOrders`（参数 `symbol`），用交易所界面或另一个已授权的工具，不经本服务。再确认该合约没有本系统以外的普通挂单。
+3. 停服务：`touch <stop_file>` 或 `systemctl stop`（SIGTERM，同一条受控停机路径），等它退出，确认 evidence WAL 最后一条是 `Stopped`。
+4. 平仓并撤掉剩余挂单（在交易所侧手工完成），记下账户此刻的等价现金。
+5. 从新的 WAL 重新起算：保留旧的 `core_wal` / `evidence_wal` 供审计，配置里换新路径；`core.initial_cash` 改为第 4 步的等价现金，`execution.recovery.inception_ms` / `retained_since_ms` 改为重新起算的时刻；不带 `--resume` 启动。首轮恢复必须在无 issue 的情况下完成（runlog `recovery_completed`），之后才会报价。
+
+这条路径会丢掉旧 WAL 里的对账水位线和请求预算记录，需要人工操作；把它变成一条离线命令（像 `clear-request-cooldown` 那样要求 `--note`，并要求一次此后完整、无 issue 的对账）需要统筹另行设计。
+
 ## 停机后重启（`--resume`）
 
 停机时内核锁存 `shutdown_requested`。重启时按 evidence WAL 的最后一条记录区分上次怎么结束：
