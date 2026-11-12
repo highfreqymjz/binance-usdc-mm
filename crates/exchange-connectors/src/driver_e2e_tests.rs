@@ -1611,3 +1611,206 @@ fn light_completions_in(lines: &[serde_json::Value]) -> usize {
         .filter(|(light, _)| *light)
         .count()
 }
+
+/// What a quoting run's write hook sees besides the request: the run's
+/// stop flag (as the signal handler sets it) and its stop file.
+type PostHook = Arc<dyn Fn(&Logged, &AtomicBool, &Path) + Send + Sync>;
+
+/// The core state on disk now, from a copy of the WAL.
+fn peek(run: &Run) -> Option<Engine> {
+    static PEEKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let copy = run
+        .dir
+        .path()
+        .join(format!("peek{}", PEEKS.fetch_add(1, Ordering::SeqCst)));
+    copy_wal(&run.config.core_wal, &copy);
+    let resumed = Engine::resume_report(
+        &copy.join("core.wal"),
+        run.config.maximum_record_bytes,
+        mm_core::journal::TailPolicy::RepairTorn,
+    )
+    .ok()
+    .map(|r| r.engine);
+    let _ = std::fs::remove_dir_all(&copy);
+    resumed
+}
+
+/// A quoting run on a quiet-burst double (`Binance::quiet_bursts`), its
+/// bid of `lots` at the touch; `setup` adjusts the double and `tweak` the
+/// configuration before start. Returns once the bid reached the double.
+///
+/// The service revokes an order write that has not reached the socket when
+/// any ingress record arrives after its dispatch started
+/// (`Driver::invalidate_pending`): nothing is sent, the command is
+/// rejected `not-sent`, and the synthetic release (no mode for that state)
+/// halts new risk for the rest of the run. The bursts make that rare, not
+/// impossible: a dispatch held back by a recovery read in flight starts at
+/// any moment. Such a run is checked to have sent no order write and is
+/// replaced by a fresh one, at most three times; any other outcome fails.
+fn quoting_run(
+    lots: i64,
+    setup: impl Fn(&Binance),
+    tweak: impl Fn(&mut ConfigFile),
+    on_write: Option<PostHook>,
+) -> Run {
+    for attempt in 1..=4 {
+        let dir = tempfile::tempdir().unwrap();
+        let venue = Binance::start(INITIAL_WALLET);
+        venue.quiet_bursts(200);
+        setup(&venue);
+        let mut config = quoting_config_lots(dir.path(), BID_TICKS, lots);
+        tweak(&mut config);
+        config.validate().unwrap();
+        let slot: Arc<std::sync::OnceLock<(Arc<AtomicBool>, PathBuf)>> = Arc::default();
+        let hook = on_write.clone().map(|hook| {
+            let slot = slot.clone();
+            Arc::new(move |request: &Logged| {
+                if let Some((stop, file)) = slot.get() {
+                    hook(request, stop, file);
+                }
+            }) as crate::venue_double::binance::WriteHook
+        });
+        let mut run = Run::start_with(venue, dir, config, hook);
+        slot.set((run.stop.clone(), run.config.stop_file.clone()))
+            .unwrap();
+        let revoked = |run: &Run| {
+            lines_of(run.dir.path(), "command_rejected")
+                .iter()
+                .any(|l| l["command"] == 1 && l["values"]["sent"] == 0)
+        };
+        run.wait_with("the bid or its revocation", |run| {
+            run.venue.count("POST", "/fapi/v1/order") >= 1 || revoked(run)
+        });
+        if run.venue.count("POST", "/fapi/v1/order") >= 1 {
+            return run;
+        }
+        let engine = peek(&run).unwrap();
+        let evidence = engine.state().commands[&1]
+            .resolved_evidence
+            .clone()
+            .unwrap_or_default();
+        assert_eq!(
+            evidence,
+            "not-sent:asynchronous write permit revoked before send",
+            "{}",
+            run.diagnostics()
+        );
+        let finished = run.finish();
+        assert!(
+            finished
+                .venue
+                .log()
+                .iter()
+                .all(|l| l.path != "/fapi/v1/order" || l.method == "GET"),
+            "{}",
+            finished.diagnostics
+        );
+        eprintln!("attempt {attempt}: the bid was revoked before it was sent; a fresh run");
+    }
+    panic!("the bid was revoked before it was sent in four runs");
+}
+/// The first request of `method path` the double logged.
+fn first(finished: &Finished, method: &str, path: &str) -> Logged {
+    finished
+        .venue
+        .log()
+        .into_iter()
+        .find(|l| l.method == method && l.path == path)
+        .unwrap_or_else(|| panic!("no {method} {path}\n{}", finished.diagnostics))
+}
+fn assert_no(finished: &Finished, reasons: &[&str]) {
+    let seen = finished.runlog_reasons();
+    for bad in reasons {
+        assert!(
+            !seen.iter().any(|r| r == bad),
+            "{bad}\n{}",
+            finished.diagnostics
+        );
+    }
+}
+/// Runlog lines of `reason`.
+fn lines_of(dir: &Path, reason: &str) -> Vec<serde_json::Value> {
+    runlog_lines(dir)
+        .into_iter()
+        .filter(|l| l["reason"] == reason)
+        .collect()
+}
+/// Our orders at the venue.
+fn venue_orders(finished: &Finished) -> Vec<crate::venue_double::binance::Order> {
+    finished
+        .venue
+        .state
+        .lock()
+        .unwrap()
+        .orders
+        .values()
+        .filter(|o| o.client_id.starts_with("mm"))
+        .cloned()
+        .collect()
+}
+/// Scenario 4: the bid rests; the kernel's exit (the synthetic release
+/// has no mode for the state after its post, so the next observation halts
+/// new risk) cancels it. The cancel names the same client id, the venue
+/// cancels it, the kernel's order is terminal and unfilled, the account
+/// flat. Loopback, not verified against the live venue.
+#[test]
+fn e2e_binance_resting_bid_is_cancelled_unverified_live() {
+    let mut run = quoting_run(1, |_| {}, |_| {}, None);
+    run.wait("the cancel", |v| v.count("DELETE", "/fapi/v1/order") >= 1);
+    let lines = runlog_lines(run.dir.path()).len();
+    wait_halt_cleared(&mut run, "account_refresh_required", lines);
+    let finished = run.finish();
+    let post = first(&finished, "POST", "/fapi/v1/order");
+    let cancel = first(&finished, "DELETE", "/fapi/v1/order");
+    assert_eq!(cancel.status, 200, "{}", finished.diagnostics);
+    assert_eq!(
+        cancel.parameters["origClientOrderId"],
+        post.parameters["newClientOrderId"]
+    );
+    assert!(cancel.at_ms >= post.at_ms);
+    let at_venue = venue_orders(&finished);
+    assert_eq!(at_venue.len(), 1);
+    assert_eq!(at_venue[0].status, "CANCELED");
+    let engine = finished.engine();
+    let order = &engine.state().orders[&1];
+    assert!(order.order.terminal);
+    assert_eq!(order.order.filled, 0);
+    assert_eq!(engine.state().ledger.position, 0);
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    assert_eq!(finished.venue.count("DELETE", "/fapi/v1/order"), 1);
+    assert_no(&finished, &["halt_driver_failure", "recovery_mismatch"]);
+    assert!(quoting_invariants(&finished) >= 2);
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+}
+
+/// Scenario 4, fault -2011: the bid fills in full just before the cancel
+/// reaches the venue (its TRADE events pushed first), and the cancel is
+/// answered -2011 (Unknown order sent). The kernel books the fill once,
+/// does not cancel again, and the next full reconciliation agrees: one
+/// lot long, the order filled and terminal. Loopback, not verified live.
+#[test]
+fn e2e_fault_cancel_of_a_filled_order_2011_converges_unverified_live() {
+    let mut run = quoting_run(
+        1,
+        |v| v.inject("DELETE", "/fapi/v1/order", 1, Inject::FillFirst),
+        |_| {},
+        None,
+    );
+    run.wait("the cancel", |v| v.count("DELETE", "/fapi/v1/order") >= 1);
+    let lines = runlog_lines(run.dir.path()).len();
+    wait_halt_cleared(&mut run, "account_refresh_required", lines);
+    let finished = run.finish();
+    let cancel = first(&finished, "DELETE", "/fapi/v1/order");
+    assert_eq!(cancel.status, 400, "{}", finished.diagnostics);
+    let engine = finished.engine();
+    let state = engine.state();
+    assert_eq!(state.orders[&1].order.filled, 1);
+    assert!(state.orders[&1].order.terminal);
+    assert_eq!(state.ledger.position, 1);
+    assert_eq!(finished.venue.state.lock().unwrap().position, 1);
+    assert_eq!(kernel_trades(&engine).len(), 1);
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    assert_eq!(finished.venue.count("DELETE", "/fapi/v1/order"), 1);
+    assert_no(&finished, &["halt_driver_failure"]);
+    quoting_invariants(&finished);
+}

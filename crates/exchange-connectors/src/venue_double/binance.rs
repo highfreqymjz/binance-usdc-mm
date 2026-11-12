@@ -330,10 +330,6 @@ impl Binance {
     pub fn verified_all_signed(&self) -> bool {
         self.log().iter().all(|l| l.verified != Some(false))
     }
-    /// Pushes one raw event to every private connection.
-    pub fn push_private(&self, frame: String) {
-        self.state.lock().unwrap().push(frame);
-    }
     /// The documented MARGIN_CALL event for this account's position.
     pub fn margin_call(&self) {
         let mut s = self.state.lock().unwrap();
@@ -375,14 +371,6 @@ impl Binance {
         s.orders.insert(id, order.clone());
         let event = s.order_event(&order, "NEW", None);
         s.push(event);
-    }
-    /// Lets the venue's countdown run out now: every open order is
-    /// cancelled (CANCELED events pushed), as when no renewal reached it.
-    pub fn expire_countdown(&self) {
-        let mut s = self.state.lock().unwrap();
-        s.cancel_all(true);
-        s.countdown = None;
-        s.countdown_fired += 1;
     }
     /// Every stream connection reads and writes only at wall-clock
     /// multiples of `ms` (`ws::WsEdge::grid_ms`): inbound frames arrive in
