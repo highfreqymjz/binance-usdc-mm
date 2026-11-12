@@ -1009,12 +1009,18 @@ pub(crate) fn run_claimed(
     duration: Option<Duration>,
     claimed: Option<u64>,
 ) -> Result<Report> {
-    run_with(
+    // Before anything else: a SIGTERM or SIGINT from here on stops the
+    // service the way the stop file does (`signals`).
+    crate::signals::install()?;
+    run_stoppable(
         config,
         resume,
         duration,
         claimed,
         Arc::new(crate::registry::default_registry()),
+        None,
+        &wall_ns,
+        Some(crate::signals::requested()),
     )
 }
 /// Same service with an injected adapter registry (fixture streams in tests).
@@ -1126,8 +1132,33 @@ pub(crate) fn run_with_clock(
     duration: Option<Duration>,
     claimed: Option<u64>,
     registry: Arc<crate::registry::AdapterRegistry>,
+    injected_exit: Option<Box<dyn StopExit>>,
+    wall: &dyn Fn() -> u64,
+) -> Result<Report> {
+    run_stoppable(
+        config,
+        resume,
+        duration,
+        claimed,
+        registry,
+        injected_exit,
+        wall,
+        None,
+    )
+}
+/// `run_with_clock`, with a stop request besides the stop file and the
+/// duration: the production entry passes the flag its SIGTERM/SIGINT
+/// handler sets (`signals`); tests pass their own.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_stoppable(
+    config: ConfigFile,
+    resume: bool,
+    duration: Option<Duration>,
+    claimed: Option<u64>,
+    registry: Arc<crate::registry::AdapterRegistry>,
     mut injected_exit: Option<Box<dyn StopExit>>,
     wall: &dyn Fn() -> u64,
+    stop_requested: Option<&AtomicBool>,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
@@ -1575,7 +1606,9 @@ pub(crate) fn run_with_clock(
                 );
             }
             if shutdown_deadline.is_none()
-                && (config.stop_file.exists() || duration.is_some_and(|d| origin.elapsed() >= d))
+                && (config.stop_file.exists()
+                    || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst))
+                    || duration.is_some_and(|d| origin.elapsed() >= d))
             {
                 shutdown_started_ns = Some(
                     base_ns
@@ -3390,6 +3423,61 @@ mod public_restart_tests {
             .into_iter()
             .map(|r| r.payload)
             .collect()
+    }
+
+    static SIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Audit 2026-11-11 (P5): a SIGTERM/SIGINT ended the process without the
+    /// controlled stop. The production entry hands the service the flag its
+    /// signal handler sets (`signals`; the handler itself is tested there);
+    /// here a test flag stands in for it, set while the stream is still
+    /// live. The service then takes the stop-file path: `shutdown_requested`
+    /// latched, a clean stop, `Stopped` written last. No venue involved.
+    #[test]
+    fn a_stop_signal_takes_the_stop_file_path_and_writes_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register(
+            "kraken".into(),
+            Box::new(Scripted(|options, emit| {
+                emit(0, "public", Some(SNAPSHOT.into()), now(options));
+                SIGNALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+                // A live connection: it ends only when the service stops it.
+                while !options.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            })),
+        );
+        let report = super::run_stoppable(
+            config,
+            false,
+            None,
+            None,
+            Arc::new(registry),
+            None,
+            &super::wall_ns,
+            Some(&SIGNALLED),
+        )
+        .unwrap();
+        assert!(report.clean_shutdown);
+        assert!(
+            report
+                .halted
+                .contains(&mm_core::engine::SHUTDOWN_HALT.to_string())
+        );
+        assert!(!t.path().join("stop").exists(), "no stop file was used");
+        let evidence = payloads(&t.path().join("raw.wal"));
+        assert_eq!(
+            evidence.last().unwrap().get("Stopped"),
+            Some(&serde_json::json!({"clean": true}))
+        );
     }
 
     /// Group-committed records are all durable once the service stops, in

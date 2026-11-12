@@ -13,6 +13,7 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 
 - 命令行的 `--venue`、`--environment`、`--symbol` 必须和配置里的 `binding` 一致，否则拒绝启动。
 - 不加 `--seconds` 会一直运行。要停机，在另一个终端执行 `touch /tmp/kraken-shadow/stop`。
+- SIGTERM（`systemctl stop`、`kill`）和 SIGINT（Ctrl-C）走和 stop 文件相同的受控停机：锁存 `shutdown_requested`，按内核的退出计划撤单，写 `Stopped`。信号处理只置一个标志，服务主循环下一轮读到；第二个信号不改变什么。只有 SIGKILL（`kill -9`）会直接结束进程，这时没有 `Stopped` 记录，挂单交给交易所的 deadman。
 - 再次启动前先删掉 stop 文件，然后加 `--resume`，沿用原来的两个 WAL。
 - 只连接 `futures.kraken.com` 的公开 WebSocket。
 - 合约单位（价格 0 位小数、数量 4 位小数、tick 1、lot 1）取自试运行时 Kraken 公开的 instruments 接口。换合约或长期运行时，用 `deploy/bin/mm-mkconfig.py` 从 `query instruments` 的输出重新生成配置（见 `deploy/README.md`），不要手填。
