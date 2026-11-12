@@ -10,5 +10,16 @@ serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtri
 sha2 = "0.10"
 imbl = { version = "7", features = ["serde"] }
 
+[dev-dependencies]
+argmin = "0.11.0"
+criterion = "0.8.2"
+faer = "0.24.4"
+hdrhistogram = "7.6.0"
+proptest = "1.12.0"
+rand_chacha = "0.10.0"
+rayon = "1.12.0"
+sprs = "0.11.6"
+tempfile = "3"
+
 [features]
 fault-injection = []

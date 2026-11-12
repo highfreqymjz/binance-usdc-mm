@@ -1,3 +1,0 @@
-{"e":"TRADE_LITE","E":1,"T":1,"s":"TESTUSDC","S":"BUY","c":"external-example","i":1,"t":1,"l":"20","L":"100"}
-{"e":"ORDER_TRADE_UPDATE","E":2,"T":1,"o":{"s":"TESTUSDC","S":"BUY","ps":"BOTH","c":"external-example","i":1,"t":1,"l":"20","L":"100","z":"20","q":"50","x":"TRADE","X":"PARTIALLY_FILLED","N":"USDC","n":"1"}}
-{"e":"ACCOUNT_UPDATE","E":3,"T":1,"a":{"m":"ORDER","B":[{"a":"USDC","wb":"999","cw":"989","bc":"0"}],"P":[{"s":"TESTUSDC","ps":"BOTH","pa":"20","mt":"isolated","iw":"10"}]}}

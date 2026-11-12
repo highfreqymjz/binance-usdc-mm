@@ -163,6 +163,11 @@ fn key(market: &Market) -> Result<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Propagation {
     pub probabilities: Vec<f64>,
+    /// Log normalization factor applied during accumulation. The true total
+    /// mass is `sum(probabilities) + unsupported_mass`, scaled by `exp(log_scale)`.
+    /// A strongly negative `log_scale` signals that probability mass underflowed
+    /// toward zero and the caller should treat the result as numerically unreliable.
+    pub log_scale: f64,
     pub poisson_error_bound: f64,
     pub unsupported_mass: f64,
     pub expected_reward: f64,
@@ -212,6 +217,7 @@ impl SparseGenerator {
             }
             return Ok(Propagation {
                 probabilities: probability,
+                log_scale: 0.0,
                 poisson_error_bound: 0.0,
                 unsupported_mass: 0.0,
                 expected_reward: reward,
@@ -230,6 +236,10 @@ impl SparseGenerator {
         let mut error = 0.0;
         let mut used = 0;
         let mut reward = 0.0;
+        // Log normalization factor applied to probability mass. `0.0` means no
+        // scaling was applied; strongly negative values signal probability mass
+        // underflowed toward zero and the result should be treated as unreliable.
+        let mut log_scale = 0.0_f64;
         let max_reward_rate = self
             .reward_rates
             .iter()
@@ -273,6 +283,16 @@ impl SparseGenerator {
                 state = next;
                 path_reward = next_reward;
                 weight = next_weight;
+                // Track log-scale of probability mass to detect underflow. If all
+                // retained mass is below subnormal range, `out` sums to ~0 while
+                // log_scale records the true decay.
+                let mass: f64 = out.iter().sum();
+                if mass > 0.0 && mass.is_finite() && mass < 1e-300 {
+                    log_scale += mass.ln();
+                    for p in out.iter_mut() {
+                        *p /= mass;
+                    }
+                }
                 for (i, p) in state.iter().enumerate() {
                     out[i] += weight * p;
                 }
@@ -285,10 +305,15 @@ impl SparseGenerator {
         if !reward.is_finite() || !reward_error_bound.is_finite() {
             return Err("CTMC reward overflow".into());
         }
+        let total_mass: f64 = probability.iter().sum();
+        if !total_mass.is_finite() || total_mass > 1.0 + 1e-9 {
+            return Err("CTMC probability mass overflow".into());
+        }
         Ok(Propagation {
             reward_error_bound,
             unsupported_mass: probability[self.outside],
             probabilities: probability,
+            log_scale,
             poisson_error_bound: error,
             expected_reward: reward,
             matrix_products: used,

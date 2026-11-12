@@ -429,6 +429,8 @@ impl Artifact {
                 value: entry.value,
                 continuation_value: entry.continuation_value,
                 next_review: entry.next_review,
+                advantage: None,
+                epsilon_a: None,
             }
         } else {
             let decision = self.value.decide(

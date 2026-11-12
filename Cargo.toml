@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/exchange-connectors", "crates/trading-types", "crates/mm-core", "crates/binance-protocol", "tests/legacy-regression"]
+# crates/mm-sim is not a member yet: only its src/world.rs is committed (no
+# Cargo.toml, no lib.rs), and a member without a manifest makes every cargo
+# command fail. Add it back together with the rest of the crate.
+members = ["crates/exchange-connectors", "crates/trading-types", "crates/mm-core", "crates/binance-protocol"]
 default-members = ["crates/exchange-connectors"]
 
 [profile.release]
