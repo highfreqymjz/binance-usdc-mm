@@ -2302,3 +2302,82 @@ fn e2e_fault_venue_countdown_expiry_cancels_the_bid_and_the_kernel_converges_unv
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
+/// Fault: an order placed on the account by someone else appears (its
+/// NEW event on the user data stream, then in the open orders). The account
+/// stays locked: no reconciliation completes after it, and nothing is
+/// placed. Emergency-only. Loopback, not verified against the live venue.
+#[test]
+fn e2e_fault_external_order_keeps_the_account_locked_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.wait("the deadman armed", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 1
+    });
+    run.venue.external_order(1, 990, 1);
+    let lines = runlog_lines(run.dir.path()).len();
+    run.wait_with("a full cycle that sees it", |run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .skip(lines)
+            .any(|l| l["reason"] == "recovery_account_changed" && l["values"]["light"] != 1)
+    });
+    let finished = run.finish();
+    let all = runlog_lines(finished.dir.path());
+    assert!(
+        completions(&all).iter().all(|(_, i)| *i < lines),
+        "a reconciliation completed with a foreign order open\n{}",
+        finished.diagnostics
+    );
+    assert!(
+        finished
+            .venue
+            .log()
+            .iter()
+            .all(|l| l.path != "/fapi/v1/order" || l.method == "GET")
+    );
+    assert!(!finished.report().clean_shutdown);
+    assert_no(&finished, &["halt_driver_failure"]);
+}
+
+/// Fault: MARGIN_CALL on the user data stream latches the `margin_call`
+/// halt, which later full reconciliations do not clear (only the offline
+/// operator release does). Emergency-only. Loopback, not verified live.
+#[test]
+fn e2e_fault_margin_call_latches_a_halt_reconciliation_does_not_clear_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.venue.margin_call();
+    run.wait_with("the margin_call halt", |run| {
+        lines_of(run.dir.path(), "halt_other")
+            .iter()
+            .any(|l| l["detail"] == crate::session::MARGIN_CALL_HALT)
+    });
+    let lines = runlog_lines(run.dir.path()).len();
+    run.wait_with("a full reconciliation after it", |run| {
+        completions(&runlog_lines(run.dir.path()))
+            .iter()
+            .any(|(light, i)| !light && *i >= lines)
+    });
+    let finished = run.finish();
+    assert!(
+        finished
+            .engine()
+            .state()
+            .halted
+            .contains(crate::session::MARGIN_CALL_HALT)
+    );
+    assert!(
+        !runlog_lines(finished.dir.path())
+            .iter()
+            .any(|l| l["reason"] == "halt_cleared" && l["detail"] == "margin_call"),
+        "{}",
+        finished.diagnostics
+    );
+    assert_no(&finished, &["halt_driver_failure"]);
+}
