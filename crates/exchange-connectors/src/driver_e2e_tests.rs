@@ -2381,3 +2381,44 @@ fn e2e_fault_margin_call_latches_a_halt_reconciliation_does_not_clear_unverified
     );
     assert_no(&finished, &["halt_driver_failure"]);
 }
+/// Review 7 (uncovered): a history read that uses up its page budget is
+/// incomplete. Every income page is full (the double pads it to `limit`)
+/// and the budget is one page: the cycle is reported `cash_not_complete`,
+/// nothing reconciles, the account stays locked; no failure. Loopback, not
+/// verified live.
+#[test]
+fn e2e_fault_history_page_budget_exhausted_is_incomplete_not_reconciled_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.state.lock().unwrap().full_income_pages = true;
+    let mut config = config(dir.path());
+    config.execution.as_mut().unwrap().recovery.maximum_pages = 1;
+    config.validate().unwrap();
+    let mut run = Run::start(venue, dir, config);
+    run.wait_with("an incomplete cycle", |run| {
+        runlog_lines(run.dir.path()).iter().any(|l| {
+            l["reason"] == "recovery_mismatch"
+                && l["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("cash_not_complete"))
+        })
+    });
+    let finished = run.finish();
+    assert!(
+        lines_of(finished.dir.path(), "recovery_completed").is_empty(),
+        "{}",
+        finished.diagnostics
+    );
+    assert!(
+        finished
+            .engine()
+            .state()
+            .halted
+            .contains("reconciliation_required")
+    );
+    assert_eq!(
+        finished.venue.count("POST", "/fapi/v1/countdownCancelAll"),
+        0
+    );
+    assert_no(&finished, &["halt_driver_failure"]);
+}
