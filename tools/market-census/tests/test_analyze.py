@@ -157,6 +157,18 @@ class Procedures(unittest.TestCase):
         self.assertEqual(sorted(an.holm([0.01, 0.02, 0.03])), [0, 1, 2])
         self.assertEqual(an.holm([0.2, 0.3]), [])
 
+    def test_holm_step_down_by_hand(self):
+        # sorted p: 0.005 <= .05/4, 0.01 <= .05/3, 0.03 > .05/2 -> stop; 0.04 not reached
+        self.assertEqual(an.holm([0.01, 0.04, 0.03, 0.005]), [3, 0])
+
+    def test_features_never_use_a_snapshot_at_or_after_the_trade(self):
+        # A snapshot stamped at the trade time may already show the trade's effect.
+        T = [10.0, 15.0, 20.0]
+        self.assertEqual(an.before(T, 20.0), 1)
+        self.assertEqual(an.before(T, 20.001), 2)
+        self.assertIsNone(an.before(T, 10.0))
+        self.assertIsNone(an.before([0.0], 12.5, maxage=12.0))
+
     def test_bonferroni_t(self):
         self.assertAlmostEqual(an.bonferroni_t(1), 1.6449, places=3)
         self.assertAlmostEqual(an.bonferroni_t(901), 3.87, places=2)
