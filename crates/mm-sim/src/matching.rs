@@ -172,7 +172,10 @@ impl MatchingEngine {
         let mut found_idx = None;
         let mut found_side = None;
         for (price, level) in self.bids.iter().chain(self.asks.iter()) {
-            if let Some(idx) = level.iter().position(|o| o.id == id && o.generation == generation) {
+            if let Some(idx) = level
+                .iter()
+                .position(|o| o.id == id && o.generation == generation)
+            {
                 found_price = Some(*price);
                 found_idx = Some(idx);
                 found_side = Some(Side::Bid);
@@ -180,7 +183,10 @@ impl MatchingEngine {
             }
         }
         for (price, level) in self.asks.iter() {
-            if let Some(idx) = level.iter().position(|o| o.id == id && o.generation == generation) {
+            if let Some(idx) = level
+                .iter()
+                .position(|o| o.id == id && o.generation == generation)
+            {
                 found_price = Some(*price);
                 found_idx = Some(idx);
                 found_side = Some(Side::Ask);
@@ -194,7 +200,9 @@ impl MatchingEngine {
             Side::Bid => &mut self.bids,
             Side::Ask => &mut self.asks,
         };
-        let level = book.get_mut(&price).ok_or_else(|| "missing level".to_string())?;
+        let level = book
+            .get_mut(&price)
+            .ok_or_else(|| "missing level".to_string())?;
         let remaining = level[idx].remaining;
         level[idx].active = false;
         level.retain(|o| o.active);

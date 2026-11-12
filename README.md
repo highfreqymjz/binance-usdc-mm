@@ -44,8 +44,8 @@ cargo run -- --venue kraken --symbol PF_XBTUSD model --input examples/fit-observ
 - `crates/mm-core`: shared model, controller, risk, ledger, order state, WAL, request budget and fencing.
 - `crates/trading-types`: exact quantities and neutral rules.
 - `crates/binance-protocol`: Binance wire decoding used by the adapter.
-- `tests/legacy-regression`: unpublished regression fixtures for old lifecycle/account protocols; no executable entry point and no production dependency on this package. Its historical Rust import name remains `binance_mm` solely for the retained tests.
+- `crates/mm-sim`: synthetic market simulation and fault-injection tools (test-only).
 
-The old `binance-mm` / `joint-model` executable entry points and duplicate main worktree have been removed. Useful legacy fault tests and historical WAL fixtures remain under `tests`, rather than being exposed as an alternative trading runtime.
+The old `binance-mm` / `joint-model` executable entry points and duplicate main worktree have been removed. Historical protocol/lifecycle tests and synthetic old-schema fixtures were retired with the legacy-regression crate removal; remaining regression tests live under `crates/exchange-connectors/tests/` and `crates/mm-core/tests/`.
 
 Read the [system design](docs/FINAL_SYSTEM_DESIGN.md) for the target contracts, [agent work plan](docs/AGENT_COORDINATION.md) for ownership and dependencies, [connection guide](docs/EXCHANGE_CONNECTIONS.md) for current CLI behavior, [implementation status](docs/IMPLEMENTATION_STATUS.md) for gaps, and [validation log](docs/VALIDATION_LOG.md) for dated evidence. [GitHub #51](https://github.com/highfreqymjz/binance-usdc-mm/issues/51) coordinates implementation; [PR #59](https://github.com/highfreqymjz/binance-usdc-mm/pull/59) is the unmerged baseline. Real private-account and execution acceptance is still required; passing offline checks is not a live trading certification.

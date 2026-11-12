@@ -3,7 +3,10 @@
 //! Holds the simulated limit order book, trader orders, market state and the
 //! matching engine. Generates latent discrete events per the DES contract.
 
-use crate::{SimTime, matching::{ConsumeOutcome, Fill, MatchingEngine, Order, Owner, Side}};
+use crate::{
+    SimTime,
+    matching::{ConsumeOutcome, Fill, MatchingEngine, Order, Owner, Side},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use trading_types::Result;
@@ -70,10 +73,24 @@ impl World {
         for i in 0..10i64 {
             let bid_price = best_bid - i * 2;
             let ask_price = best_ask + i * 2;
-            let bid_order =
-                Order::new((1000 + i) as u64, 0, Side::Bid, bid_price, 100, Owner::External, time)?;
-            let ask_order =
-                Order::new((1010 + i) as u64, 0, Side::Ask, ask_price, 100, Owner::External, time)?;
+            let bid_order = Order::new(
+                (1000 + i) as u64,
+                0,
+                Side::Bid,
+                bid_price,
+                100,
+                Owner::External,
+                time,
+            )?;
+            let ask_order = Order::new(
+                (1010 + i) as u64,
+                0,
+                Side::Ask,
+                ask_price,
+                100,
+                Owner::External,
+                time,
+            )?;
             engine.seed_order(bid_order)?;
             engine.seed_order(ask_order)?;
             bids.insert(bid_price, 100);
@@ -179,7 +196,8 @@ impl World {
         }
         // Remove cancelled quantity from public depth if it was external.
         if let Some(t) = self.tracked.get(&(id, generation))
-            && t.owner == Owner::External {
+            && t.owner == Owner::External
+        {
             let level = self.view.level_mut(t.side)?;
             let q = level.get(&t.price).copied().unwrap_or(0);
             let new_q = q.saturating_sub(remaining);
@@ -220,7 +238,8 @@ impl World {
             }
             // Update tracked own order remaining.
             if f.owner == Owner::Own
-                && let Some(t) = self.tracked.get_mut(&(f.order_id, 0)) {
+                && let Some(t) = self.tracked.get_mut(&(f.order_id, 0))
+            {
                 t.remaining = t.remaining.saturating_sub(f.quantity);
                 if t.remaining == 0 {
                     t.active = false;

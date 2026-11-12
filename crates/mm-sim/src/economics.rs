@@ -32,9 +32,7 @@ pub struct ResolvedWealth {
 }
 
 impl ResolvedWealth {
-    pub fn settle(
-        params: SettleParams,
-    ) -> Result<Self> {
+    pub fn settle(params: SettleParams) -> Result<Self> {
         let SettleParams {
             path_id,
             start_cash,

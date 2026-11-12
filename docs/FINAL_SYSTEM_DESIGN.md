@@ -1284,7 +1284,7 @@ exchange-connectors CLI / daemon / watchdog
   └─ admitted network workers ← shared risk/WAL/budget/fencing gate
 mm-core → trading-types
 binance-protocol → trading-types
-legacy-regression → test-only historical dependencies (no production reverse edge)
+mm-sim → mm-core, trading-types (test-only)
 offline model tools → shared model/math code (no credentials or order dispatch)
 ```
 
