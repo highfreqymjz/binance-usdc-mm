@@ -137,6 +137,16 @@ impl Driver {
             std::time::Duration::from_millis(timeout_ms),
             maximum_bytes,
         )?;
+        // Every request's accounting interval assumes the local clock is
+        // within server_uncertainty_ms of the venue's. Measure it once before
+        // any signed request, and refuse to start when it is not, or when
+        // signed requests would fall outside recvWindow.
+        if binding.venue == crate::Venue::Binance {
+            crate::rest::check_binance_clock(
+                client.binance_clock_offset()?,
+                config.server_uncertainty_ms,
+            )?;
+        }
         let mut clock = Clock {
             origin,
             base_ns,

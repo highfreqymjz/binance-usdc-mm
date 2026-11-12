@@ -54,6 +54,50 @@ impl Response {
         })
     }
 }
+/// `recvWindow` sent with every signed Binance request: the documented
+/// default, and the largest value the documentation recommends. The server
+/// processes a request only if `timestamp < serverTime + 1000` and
+/// `serverTime - timestamp <= recvWindow` (general-info, timing security).
+pub const BINANCE_RECV_WINDOW_MS: u64 = 5000;
+/// How far ahead of the server a Binance timestamp may be.
+pub const BINANCE_AHEAD_MS: i64 = 1000;
+/// Bounds on `server - local` clock offset, in ms, from one `GET /fapi/v1/time`
+/// whose local send and receive times were `sent_ms` and `received_ms`: the
+/// server stamped its time somewhere between the two.
+pub fn binance_clock_offset(sent_ms: u64, received_ms: u64, body: &[u8]) -> Result<(i64, i64)> {
+    if received_ms < sent_ms {
+        return Err("local clock went backwards during the time query".into());
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "invalid server time response")?;
+    let server = v["serverTime"].as_u64().ok_or("missing serverTime")?;
+    let signed = |n: u64| i64::try_from(n).map_err(|_| "time overflow".to_string());
+    Ok((
+        signed(server)? - signed(received_ms)?,
+        signed(server)? - signed(sent_ms)?,
+    ))
+}
+/// Whether a measured offset interval is inside the clock bound the request
+/// budget assumes (`server_uncertainty_ms`) and leaves signed requests
+/// acceptable: our timestamp must not be `BINANCE_AHEAD_MS` ahead of the
+/// server, nor further behind than `recvWindow`.
+pub fn check_binance_clock(offset: (i64, i64), server_uncertainty_ms: u64) -> Result<()> {
+    let bound = i64::try_from(server_uncertainty_ms).map_err(|_| "uncertainty overflow")?;
+    let (lower, upper) = offset;
+    if lower < -bound || upper > bound {
+        return Err(format!(
+            "server clock offset {lower}..{upper} ms exceeds server_uncertainty_ms {bound}"
+        ));
+    }
+    if lower <= -BINANCE_AHEAD_MS
+        || upper >= i64::try_from(BINANCE_RECV_WINDOW_MS).map_err(|_| "overflow")?
+    {
+        return Err(format!(
+            "server clock offset {lower}..{upper} ms would put signed requests outside recvWindow"
+        ));
+    }
+    Ok(())
+}
 /// Window length of a Binance counter header suffix such as `1m` or `10s`.
 pub fn counter_window_ms(header: &str) -> Option<u64> {
     let suffix = header
@@ -173,6 +217,30 @@ impl Client {
             return Err("invalid listen key".into());
         }
         Ok(key.into())
+    }
+    /// One public `GET /fapi/v1/time`, timed with the local wall clock.
+    /// Returns the bounds on `server - local` offset (`binance_clock_offset`).
+    pub fn binance_clock_offset(&self) -> Result<(i64, i64)> {
+        if self.venue != Venue::Binance {
+            return Err("server time query is Binance only".into());
+        }
+        let wall = || -> Result<u64> {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| "invalid UTC clock")?
+                    .as_millis(),
+            )
+            .map_err(|_| "UTC clock overflow".into())
+        };
+        let (wire, _) = self.query_wire(Query::ServerTime, "BTCUSDC", None)?;
+        let sent = wall()?;
+        let response = self.request(&wire.method, &wire.path, &wire.parameters, None, sent)?;
+        let received = wall()?;
+        if response.status != 200 || !response.complete {
+            return Err(format!("server time HTTP {}", response.status));
+        }
+        binance_clock_offset(sent, received, &response.body)
     }
     pub fn timeout(&self) -> Duration {
         self.timeout
@@ -297,7 +365,7 @@ impl Client {
         let mut params = params.clone();
         let encoded = if credentials.is_some() && self.venue == Venue::Binance {
             params.insert("timestamp".into(), timestamp_ms.to_string());
-            params.insert("recvWindow".into(), "5000".into());
+            params.insert("recvWindow".into(), BINANCE_RECV_WINDOW_MS.to_string());
             binance_protocol::signed_query(
                 &params,
                 &credentials.ok_or("missing credentials")?.secret,
@@ -731,5 +799,32 @@ mod egress_tests {
             assert_eq!(r.cooldown_until(10_000), until, "{status} {body}");
             assert_eq!(r.rate_limited(), until.is_some(), "{status} {body}");
         }
+    }
+
+    /// Check-Server-Time example `{"serverTime": 1499827319559}`.
+    #[test]
+    fn documented_server_time_bounds_the_clock_offset() {
+        let body = include_bytes!("../tests/fixtures/binance/serverTime.json");
+        let offset = binance_clock_offset(1_499_827_319_500, 1_499_827_319_600, body).unwrap();
+        assert_eq!(offset, (-41, 59));
+        check_binance_clock(offset, 100).unwrap();
+        // The measurement itself is wider than the assumed bound.
+        assert!(check_binance_clock(offset, 50).is_err());
+        // A bound the venue would not honour: we are a second ahead.
+        assert!(check_binance_clock((-1000, -900), 2000).is_err());
+        // Or behind by recvWindow.
+        assert!(check_binance_clock((4900, 5000), 6000).is_err());
+        assert!(binance_clock_offset(2, 1, body).is_err());
+        assert!(binance_clock_offset(1, 2, b"{}").is_err());
+    }
+
+    #[test]
+    fn server_time_is_one_public_unsigned_request() {
+        let edge = edge(Venue::Binance, 200, "");
+        // The loopback edge answers `{}`: no serverTime, so no offset.
+        assert!(edge.client.binance_clock_offset().is_err());
+        let head = edge.seen.lock().unwrap()[0].clone();
+        assert!(head.starts_with("GET /fapi/v1/time "), "{head}");
+        assert!(!head.contains("signature") && !head.contains("X-MBX-APIKEY"));
     }
 }
