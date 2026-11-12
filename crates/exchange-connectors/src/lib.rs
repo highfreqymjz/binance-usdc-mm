@@ -150,6 +150,7 @@ pub mod stream;
 
 pub mod daemon;
 
+pub(crate) mod clock_check;
 pub mod control;
 pub mod driver;
 

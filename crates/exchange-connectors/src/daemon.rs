@@ -677,6 +677,13 @@ impl ConfigFile {
                 .as_millis(),
         )?;
         self.core.requests.budget.validate_throttle()?;
+        if self
+            .execution
+            .as_ref()
+            .is_some_and(|e| e.clock_check_interval_ms == 0)
+        {
+            return Err("execution.clock_check_interval_ms must be positive".into());
+        }
         if self.public_overload.window_ms == 0 || self.public_overload.maximum_backlog_ms == 0 {
             return Err("public_overload window_ms and maximum_backlog_ms must be positive".into());
         }
@@ -2464,6 +2471,18 @@ mod safe_exit_tests {
                 .unwrap();
         let age = build["maximum_market_age_ns"].as_u64().unwrap();
         assert!(super::validate_execution_freshness(execution, Some(age)).is_err());
+    }
+
+    #[test]
+    fn the_clock_check_interval_defaults_to_five_minutes_and_must_be_positive() {
+        let mut config = execution(2_000, true);
+        assert_eq!(
+            config.execution.as_ref().unwrap().clock_check_interval_ms,
+            300_000
+        );
+        config.execution.as_mut().unwrap().clock_check_interval_ms = 0;
+        let refused = config.validate().unwrap_err();
+        assert!(refused.contains("clock_check_interval_ms"), "{refused}");
     }
 }
 

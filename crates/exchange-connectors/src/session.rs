@@ -39,6 +39,12 @@ pub struct Session {
     /// and dropped when this run's own shutdown begins.
     #[serde(skip)]
     clear_shutdown_on_reconcile: bool,
+    /// Whether a complete reconciliation also clears the server clock halt
+    /// (`clock_check::SERVER_CLOCK_HALT`). Off by default; the driver turns
+    /// it on only in a run that measured the clock in bounds at its start
+    /// and has not latched the halt itself.
+    #[serde(skip)]
+    clear_clock_halt_on_reconcile: bool,
 }
 fn enabled() -> bool {
     true
@@ -88,6 +94,7 @@ impl Session {
             model: None,
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
+            clear_clock_halt_on_reconcile: false,
         })
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
@@ -701,6 +708,27 @@ impl Session {
     pub fn set_clear_shutdown_on_reconcile(&mut self, clear: bool) {
         self.clear_shutdown_on_reconcile = clear;
     }
+    /// See `clear_clock_halt_on_reconcile`.
+    pub fn set_clear_clock_halt_on_reconcile(&mut self, clear: bool) {
+        self.clear_clock_halt_on_reconcile = clear;
+    }
+    /// Halts a complete reconciliation clears.
+    pub(crate) fn reconcile_clears(&self) -> Vec<&'static str> {
+        let mut halts = vec![
+            "private_evidence_invalid",
+            "private_stream_gap",
+            "private_snapshot_missing",
+            "private_connection_lost",
+            "account_refresh_required",
+        ];
+        if self.clear_shutdown_on_reconcile {
+            halts.push(mm_core::engine::SHUTDOWN_HALT);
+        }
+        if self.clear_clock_halt_on_reconcile {
+            halts.push(crate::clock_check::SERVER_CLOCK_HALT);
+        }
+        halts
+    }
     pub fn recover(
         &self,
         engine: &mut Engine,
@@ -715,17 +743,7 @@ impl Session {
             .clone()
             .ok_or("recovery report missing")?;
         if report.issues.is_empty() {
-            for reason in [
-                "private_evidence_invalid",
-                "private_stream_gap",
-                "private_snapshot_missing",
-                "private_connection_lost",
-                "account_refresh_required",
-                mm_core::engine::SHUTDOWN_HALT,
-            ] {
-                if reason == mm_core::engine::SHUTDOWN_HALT && !self.clear_shutdown_on_reconcile {
-                    continue;
-                }
+            for reason in self.reconcile_clears() {
                 if engine.state().halted.contains(reason) {
                     engine.apply(Event::ClearTrip {
                         reason: reason.into(),
@@ -986,6 +1004,47 @@ mod health_replay_tests {
         assert_eq!(
             replayed.state().system_health,
             serde_json::from_value(states.last().unwrap()["system_health"].clone()).unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod reconcile_clear_tests {
+    use super::*;
+    use crate::daemon::ConfigFile;
+
+    /// The server clock halt is cleared by a complete reconciliation only
+    /// in a run that turned the clearing on (one whose startup measurement
+    /// passed and that did not latch the halt itself); never by default.
+    #[test]
+    fn the_clock_halt_is_cleared_only_where_the_driver_allows_it() {
+        let config: ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::create(
+            &dir.path().join("core.wal"),
+            config.core.clone(),
+            config.maximum_record_bytes,
+        )
+        .unwrap();
+        config.binding.bind_engine(&mut engine).unwrap();
+        let mut session =
+            Session::new(config.binding.clone(), &engine, SupportDomain::default()).unwrap();
+        let clock = crate::clock_check::SERVER_CLOCK_HALT;
+        assert!(!session.reconcile_clears().contains(&clock));
+        assert!(
+            !session
+                .reconcile_clears()
+                .contains(&mm_core::engine::SHUTDOWN_HALT)
+        );
+        session.set_clear_clock_halt_on_reconcile(true);
+        assert!(session.reconcile_clears().contains(&clock));
+        session.set_clear_clock_halt_on_reconcile(false);
+        assert!(!session.reconcile_clears().contains(&clock));
+        assert!(
+            session
+                .reconcile_clears()
+                .contains(&"private_connection_lost")
         );
     }
 }

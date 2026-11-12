@@ -175,7 +175,18 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 - `private=true`。
 - 除非 `emergency_only`，必须有 `model_release`，而且 `model_release.maximum_market_age_ns` 不超过 3 秒。
 - `execution.recovery.health_ttl_ms` 不超过 5000 ms。
+- `execution.clock_check_interval_ms`（默认 300000）大于 0。
 
 否则拒绝启动。
+
+### 运行中复测交易所时钟（Binance）
+
+driver 启动时测一次服务器时钟偏移（`GET /fapi/v1/time`），偏移超出 `execution.server_uncertainty_ms`，或签名请求会落到 `recvWindow`（5000 ms）之外时拒绝启动。运行中每隔 `execution.clock_check_interval_ms` 再测一次：
+
+- 请求经请求预算准入（`public_read` 成本），和其它服务读取一样记账；限速冷却期内不测。测量在单独线程上执行，不阻塞主循环。
+- 偏移超出上述范围：内核锁存 halt `server_clock_offset`（`Trip`）。不再新增风险，已挂的单按紧急计划撤掉，发 `halt` 告警，runlog 记 `server_clock_out_of_bounds`。
+- 连续 3 次测量失败（传输错误、非 200、预算不准入）也按偏移未经核实处理，同样锁存。单次失败只记 runlog `server_clock_check_failed`。
+- 恢复：锁存后，本次运行内不会解除，之后测量正常也不解除。重启后 driver 启动时重新测量（不合格就拒绝启动），通过后，该次运行的第一次完整对账清除这个 halt。
+- Kraken 不做这项复测（启动时也不测）。
 
 私有流过载，或者公开流连续过载导致停机时，先按内核的紧急计划尽力撤单，再停机。撤单走 driver 已有的路径：发送前落盘、请求预算、fencing，总时长不超过一个 `timeout_ms`。没撤完的，交给交易所的 deadman。

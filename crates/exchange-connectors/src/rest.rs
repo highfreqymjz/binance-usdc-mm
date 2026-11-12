@@ -225,6 +225,15 @@ impl Client {
     /// One public `GET /fapi/v1/time`, timed with the local wall clock.
     /// Returns the bounds on `server - local` offset (`binance_clock_offset`).
     pub fn binance_clock_offset(&self) -> Result<(i64, i64)> {
+        let (response, sent, received) = self.binance_server_time()?;
+        if response.status != 200 || !response.complete {
+            return Err(format!("server time HTTP {}", response.status));
+        }
+        binance_clock_offset(sent, received, &response.body)
+    }
+    /// One public `GET /fapi/v1/time` and the local wall times (ms) at which
+    /// it was sent and its response received.
+    pub fn binance_server_time(&self) -> Result<(Response, u64, u64)> {
         if self.venue != Venue::Binance {
             return Err("server time query is Binance only".into());
         }
@@ -241,10 +250,7 @@ impl Client {
         let sent = wall()?;
         let response = self.request(&wire.method, &wire.path, &wire.parameters, None, sent)?;
         let received = wall()?;
-        if response.status != 200 || !response.complete {
-            return Err(format!("server time HTTP {}", response.status));
-        }
-        binance_clock_offset(sent, received, &response.body)
+        Ok((response, sent, received))
     }
     pub fn timeout(&self) -> Duration {
         self.timeout

@@ -230,6 +230,10 @@ pub enum Reason {
     ConnectionRotated,
     // Added with the bounded rate-limit cooldown and its operator release.
     RequestCooldownCleared,
+    // Added with the periodic venue clock check.
+    ServerClockOutOfBounds,
+    ServerClockCheckFailed,
+    HaltServerClockOffset,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -295,6 +299,7 @@ impl Reason {
             h if h == mm_core::engine::WAL_BUDGET_HALT => Self::HaltWalBudget,
             h if h == crate::daemon::PUBLIC_OVERLOAD_HALT => Self::HaltPublicIngressOverload,
             h if h == mm_core::engine::REDUCE_REFUSED_HALT => Self::HaltReduceRefusedRepeatedly,
+            h if h == crate::clock_check::SERVER_CLOCK_HALT => Self::HaltServerClockOffset,
             _ => Self::HaltOther,
         }
     }
@@ -445,6 +450,9 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ArchiveCompressFailed, "archive_compress_failed"),
     (Reason::ConnectionRotated, "connection_rotated"),
     (Reason::RequestCooldownCleared, "request_cooldown_cleared"),
+    (Reason::ServerClockOutOfBounds, "server_clock_out_of_bounds"),
+    (Reason::ServerClockCheckFailed, "server_clock_check_failed"),
+    (Reason::HaltServerClockOffset, "halt_server_clock_offset"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

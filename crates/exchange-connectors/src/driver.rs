@@ -30,6 +30,13 @@ pub struct Config {
     pub lease_ms: u64,
     pub maximum_admission_ms: u64,
     pub server_uncertainty_ms: u64,
+    /// Interval between re-measurements of the venue clock offset
+    /// (Binance; `clock_check`). Must be positive.
+    #[serde(default = "default_clock_check_interval_ms")]
+    pub clock_check_interval_ms: u64,
+}
+fn default_clock_check_interval_ms() -> u64 {
+    crate::clock_check::DEFAULT_CLOCK_CHECK_INTERVAL_MS
 }
 #[derive(Clone)]
 pub struct Clock {
@@ -90,6 +97,8 @@ pub struct Driver {
     runlog: crate::runlog::RunLog,
     // Start time and service id of the open recovery round, for its record.
     recovery_round: Option<(Instant, u64)>,
+    /// Periodic venue clock check (Binance only).
+    clock_check: Option<crate::clock_check::ClockCheck>,
 }
 impl Driver {
     pub fn new(
@@ -141,12 +150,22 @@ impl Driver {
         // within server_uncertainty_ms of the venue's. Measure it once before
         // any signed request, and refuse to start when it is not, or when
         // signed requests would fall outside recvWindow.
-        if binding.venue == crate::Venue::Binance {
+        let clock_check = if binding.venue == crate::Venue::Binance {
             crate::rest::check_binance_clock(
                 client.binance_clock_offset()?,
                 config.server_uncertainty_ms,
             )?;
-        }
+            Some(crate::clock_check::ClockCheck::new(
+                config.clock_check_interval_ms,
+                config.server_uncertainty_ms,
+                Instant::now(),
+            )?)
+        } else {
+            if config.clock_check_interval_ms == 0 {
+                return Err("execution.clock_check_interval_ms must be positive".into());
+            }
+            None
+        };
         let mut clock = Clock {
             origin,
             base_ns,
@@ -199,6 +218,7 @@ impl Driver {
             maximum_bytes,
             runlog: crate::runlog::RunLog::disabled(),
             recovery_round: None,
+            clock_check,
         })
     }
     pub fn set_runlog(&mut self, runlog: crate::runlog::RunLog) {
@@ -354,6 +374,63 @@ impl Driver {
             })?;
         } else if (200..300).contains(&status) {
             crate::execution::settle_throttle(engine, now.saturating_sub(uncertainty))?;
+        }
+        Ok(())
+    }
+    /// Re-measures the venue clock when due (`clock_check`), through the
+    /// request budget, and books a finished measurement. Only a run whose
+    /// startup measurement passed and that has not latched the clock halt
+    /// lets a reconciliation clear it.
+    fn check_clock(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        wall_ms: u64,
+    ) -> Result<()> {
+        use crate::clock_check::Outcome;
+        use crate::runlog::{Category, Event, Reason};
+        let Some(mut check) = self.clock_check.take() else {
+            return Ok(());
+        };
+        let client = self.client.clone();
+        let mut finish = |engine: &mut Engine, id, evidence, status, retry| {
+            self.finish_stream(engine, id, evidence, status, retry)
+        };
+        let result = check.poll(engine, &mut finish).and_then(|done| match done {
+            Some(outcome) => Ok(Some(outcome)),
+            None => check.start(
+                engine,
+                Instant::now(),
+                wall_ms,
+                |engine| {
+                    self.admit_stream(engine, mm_core::service::Kind::PublicRead)
+                        .map(|ticket| ticket.id)
+                },
+                move || {
+                    client
+                        .binance_server_time()
+                        .map(
+                            |(response, sent_ms, received_ms)| crate::clock_check::Measured {
+                                response,
+                                sent_ms,
+                                received_ms,
+                            },
+                        )
+                },
+            ),
+        });
+        session.set_clear_clock_halt_on_reconcile(!check.tripped());
+        self.clock_check = Some(check);
+        match result? {
+            Some(Outcome::Tripped(reason)) => self.runlog.emit(
+                Event::new(Category::Trip, Reason::ServerClockOutOfBounds)
+                    .wal_seq(engine.state().sequence)
+                    .detail(&reason),
+            ),
+            Some(Outcome::Failed(reason)) => self.runlog.emit(
+                Event::new(Category::Recovery, Reason::ServerClockCheckFailed).detail(&reason),
+            ),
+            Some(Outcome::Within(_)) | None => {}
         }
         Ok(())
     }
@@ -588,6 +665,7 @@ impl Driver {
                 },
             ));
         }
+        self.check_clock(engine, session, timestamp)?;
         let mut next_budget = engine.state().requests.budget.clone();
         next_budget.retire_completed(time)?;
         next_budget.retire_service_windows(time)?;
