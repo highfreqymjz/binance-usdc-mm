@@ -185,7 +185,8 @@ impl Io for Venue0 {
             Query::Instruments => json!({"symbols": [{
                 "symbol": "BTCUSDC", "contractType": "PERPETUAL", "status": "TRADING",
                 "baseAsset": "BTC", "quoteAsset": "USDC", "marginAsset": "USDC",
-                "underlyingType": "COIN", "timeInForce": ["GTX"],
+                "underlyingType": "COIN", "timeInForce": ["GTC", "IOC", "FOK", "GTX"],
+                "orderTypes": ["LIMIT", "MARKET"],
                 "filters": [
                     {"filterType": "PRICE_FILTER", "tickSize": "0.5", "minPrice": "0.5", "maxPrice": "0"},
                     {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "100"},
