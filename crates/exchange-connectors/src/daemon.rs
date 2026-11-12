@@ -526,6 +526,118 @@ pub fn validate_execution_freshness(
         _ => Ok(()),
     }
 }
+/// Timing of a service that can hold orders, checked before it starts: each
+/// rule names the values that contradict each other.
+///
+/// - Every request completes within `maximum_admission_ms`, which therefore
+///   covers the HTTP `timeout_ms`, and the fencing lease outlives three of
+///   them (`driver::Driver::with_claim`).
+/// - A deadman renewal is sent only if, admitted now, it completes before
+///   every health deadline (`driver::deadman_write_fits`). Account health
+///   lasts `recovery.health_ttl_ms` from a recovery commit; the transport
+///   deadlines it carries run from the last heartbeat before that commit,
+///   up to `ping_interval_ms` earlier on a quiet connection. The next
+///   commit comes at most `refresh_ms` after the previous one, plus one
+///   in-flight write that delays the next cycle's start
+///   (`maximum_admission_ms`), plus the cycle itself (`maximum_cycle_ms`).
+///   So in steady state a renewal fits only if
+///   `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms`
+///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
+///   end of every health period (`Driver::renewal_fits_health`).
+/// - Recovery cycles start at most once per `refresh_ms`, each sending at
+///   least `auto_recovery::minimum_queries_per_cycle` queries. With the
+///   deadman renewals they may take at most three quarters of every budget
+///   dimension they are charged to, leaving the rest to orders and cancels;
+///   a cycle that waits for budget runs past `maximum_cycle_ms` and stops
+///   the service.
+pub fn validate_execution_timing(
+    config: &ConfigFile,
+    execution: &crate::driver::Config,
+) -> Result<()> {
+    let admission = execution.maximum_admission_ms;
+    let timeout = config.timeout_ms;
+    if admission < timeout {
+        return Err(format!(
+            "execution.maximum_admission_ms ({admission}) is below timeout_ms ({timeout}): a \
+             request may still be in flight after its admission bound"
+        ));
+    }
+    let lease = execution.lease_ms;
+    if lease <= admission.saturating_mul(3) {
+        return Err(format!(
+            "execution.lease_ms ({lease}) must exceed 3 × execution.maximum_admission_ms \
+             ({admission})"
+        ));
+    }
+    let recovery = &execution.recovery;
+    let ttl = recovery.health_ttl_ms;
+    if admission >= ttl {
+        return Err(format!(
+            "execution.maximum_admission_ms ({admission}) is not below \
+             execution.recovery.health_ttl_ms ({ttl}): no deadman renewal could complete \
+             within account health"
+        ));
+    }
+    let ping = config.ping_interval_ms;
+    if ping >= ttl {
+        return Err(format!(
+            "ping_interval_ms ({ping}) is not below execution.recovery.health_ttl_ms ({ttl}): \
+             on a quiet private connection the heartbeat is older than the transport health"
+        ));
+    }
+    let needed = recovery
+        .refresh_ms
+        .saturating_add(recovery.maximum_cycle_ms)
+        .saturating_add(ping)
+        .saturating_add(admission.saturating_mul(2));
+    if needed >= ttl {
+        return Err(format!(
+            "execution.recovery.health_ttl_ms ({ttl}) must exceed recovery.refresh_ms ({}) + \
+             recovery.maximum_cycle_ms ({}) + ping_interval_ms ({ping}) + 2 × \
+             execution.maximum_admission_ms ({admission}) = {needed}: otherwise health expires \
+             before a deadman renewal admitted late in a refresh period completes",
+            recovery.refresh_ms, recovery.maximum_cycle_ms
+        ));
+    }
+    let core = &config.core;
+    let interval = core.safety_policy.renewal_interval_ms();
+    let queries = crate::auto_recovery::minimum_queries_per_cycle(&config.binding);
+    let query_costs = core
+        .requests
+        .command_costs
+        .get(mm_core::service::Kind::Query.cost_key())
+        .ok_or("missing query request costs")?;
+    let deadman_costs = core
+        .requests
+        .command_costs
+        .get(mm_core::service::Kind::Deadman.cost_key())
+        .ok_or("missing deadman request costs")?;
+    for (dimension, limit) in &core.requests.budget.limits {
+        let cycles = (limit.window_ms / recovery.refresh_ms.max(1)).saturating_add(1);
+        let renewals = (limit.window_ms / interval.max(1)).saturating_add(1);
+        let reads = query_costs
+            .get(dimension)
+            .copied()
+            .unwrap_or(0)
+            .saturating_mul(queries)
+            .saturating_mul(cycles);
+        let deadman = deadman_costs
+            .get(dimension)
+            .copied()
+            .unwrap_or(0)
+            .saturating_mul(renewals);
+        let load = reads.saturating_add(deadman);
+        if load > limit.capacity / 4 * 3 {
+            return Err(format!(
+                "execution.recovery.refresh_ms ({}) against budget {dimension} ({} per {} ms): \
+                 {cycles} recovery cycles of at least {queries} queries ({reads}) and {renewals} \
+                 deadman renewals ({deadman}) take {load}, more than three quarters",
+                recovery.refresh_ms, limit.capacity, limit.window_ms
+            ));
+        }
+    }
+    Ok(())
+}
 /// Kraken closes a connection that sends no ping for a minute.
 const KRAKEN_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
 /// Pure public observations are fsynced in batches bounded by a record count
@@ -787,6 +899,8 @@ impl ConfigFile {
                     .as_ref()
                     .map(|release| release.maximum_market_age_ns),
             )?;
+            execution.recovery.validate()?;
+            validate_execution_timing(self, execution)?;
         }
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
@@ -2489,23 +2603,12 @@ mod safe_exit_tests {
     // refused at startup, not discovered in an emergency.
     #[test]
     fn execution_requires_a_verified_reduce_capability() {
-        let mut config: super::ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let mut config = demo_execution();
         config.validate().unwrap();
-        config.private = true;
-        config.execution = Some(
-            serde_json::from_value(serde_json::json!({
-                "emergency_only": true,
-                "bootstrap": {"exclusive_scopes": ["account"], "transport_drain_ms": 1},
-                "recovery": {
-                    "inception_ms": 0, "retained_since_ms": 0, "maximum_pages": 1,
-                    "refresh_ms": 1, "health_ttl_ms": 2, "maximum_cycle_ms": 1
-                },
-                "authority": "authority", "owner": "test", "clock_epoch": "test",
-                "lease_ms": 1000, "maximum_admission_ms": 10, "server_uncertainty_ms": 1
-            }))
-            .unwrap(),
-        );
+        for contract in [&mut config.core.contract, &mut config.binding.contract] {
+            contract.capabilities.cancel = false;
+            contract.capabilities.reduce_only_limit = false;
+        }
         assert!(config.validate().is_err());
         for contract in [&mut config.core.contract, &mut config.binding.contract] {
             contract.capabilities.cancel = true;
@@ -2514,27 +2617,16 @@ mod safe_exit_tests {
         config.validate().unwrap();
     }
 
+    /// The checked-in execution example (`examples/kraken-demo-execution.json`).
+    pub(super) fn demo_execution() -> super::ConfigFile {
+        serde_json::from_str(include_str!("../../../examples/kraken-demo-execution.json")).unwrap()
+    }
+
     fn execution(health_ttl_ms: u64, emergency_only: bool) -> super::ConfigFile {
-        let mut config: super::ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
-        for contract in [&mut config.core.contract, &mut config.binding.contract] {
-            contract.capabilities.cancel = true;
-            contract.capabilities.reduce_only_limit = true;
-        }
-        config.private = true;
-        config.execution = Some(
-            serde_json::from_value(serde_json::json!({
-                "emergency_only": emergency_only,
-                "bootstrap": {"exclusive_scopes": ["account"], "transport_drain_ms": 1},
-                "recovery": {
-                    "inception_ms": 0, "retained_since_ms": 0, "maximum_pages": 1,
-                    "refresh_ms": 1, "health_ttl_ms": health_ttl_ms, "maximum_cycle_ms": 1
-                },
-                "authority": "authority", "owner": "test", "clock_epoch": "test",
-                "lease_ms": 1000, "maximum_admission_ms": 10, "server_uncertainty_ms": 1
-            }))
-            .unwrap(),
-        );
+        let mut config = demo_execution();
+        let execution = config.execution.as_mut().unwrap();
+        execution.emergency_only = emergency_only;
+        execution.recovery.health_ttl_ms = health_ttl_ms;
         config
     }
 
@@ -2544,14 +2636,16 @@ mod safe_exit_tests {
     // so both are required and bounded before the service may start.
     #[test]
     fn execution_requires_bounded_market_age_and_delivery_deadline() {
-        let config = execution(2_000, true);
+        let config = execution(super::MAXIMUM_EXECUTION_DELIVERY_MS, true);
         config.validate().unwrap();
         let refused = execution(super::MAXIMUM_EXECUTION_DELIVERY_MS + 1, true)
             .validate()
             .unwrap_err();
         assert!(refused.contains("recovery.health_ttl_ms"), "{refused}");
         // Quoting without a released model has no market age bound at all.
-        let refused = execution(2_000, false).validate().unwrap_err();
+        let refused = execution(super::MAXIMUM_EXECUTION_DELIVERY_MS, false)
+            .validate()
+            .unwrap_err();
         assert!(refused.contains("maximum_market_age_ns"), "{refused}");
         let execution = config.execution.as_ref().unwrap();
         let fresh = super::MAXIMUM_EXECUTION_MARKET_AGE_NS;
@@ -2568,7 +2662,7 @@ mod safe_exit_tests {
 
     #[test]
     fn the_clock_check_interval_defaults_to_five_minutes_and_must_be_positive() {
-        let mut config = execution(2_000, true);
+        let mut config = demo_execution();
         assert_eq!(
             config.execution.as_ref().unwrap().clock_check_interval_ms,
             300_000
@@ -2585,19 +2679,19 @@ mod safe_exit_tests {
     /// refused as well.
     #[test]
     fn deadman_renewals_must_fit_half_the_request_budget() {
-        let mut config = execution(2_000, true);
-        assert_eq!(config.core.safety_policy.renewal_interval_ms, Some(3_300));
-        config.validate().unwrap();
-        let costs = config
-            .core
-            .requests
+        let service: super::ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let mut core = service.core.clone();
+        assert_eq!(core.safety_policy.renewal_interval_ms, Some(3_300));
+        super::deadman_request_load(&core).unwrap();
+        core.requests
             .command_costs
             .get_mut("deadman")
-            .unwrap();
-        costs.insert("account".into(), 3);
-        let refused = config.validate().unwrap_err();
+            .unwrap()
+            .insert("account".into(), 3);
+        let refused = super::deadman_request_load(&core).unwrap_err();
         assert!(refused.contains("deadman renewals"), "{refused}");
-        let mut binance = execution(2_000, true).core;
+        let mut binance = service.core.clone();
         binance.requests.budget.limits.insert(
             "x-mbx-used-weight-1m".into(),
             mm_core::request_budget::Limit {
@@ -2612,9 +2706,176 @@ mod safe_exit_tests {
             .unwrap()
             .insert("x-mbx-used-weight-1m".into(), 10);
         super::deadman_request_load(&binance).unwrap();
-        let mut config = execution(2_000, true);
+        let mut config = demo_execution();
+        config.validate().unwrap();
         config.core.safety_policy.renewal_interval_ms = Some(3_301);
         assert!(config.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod execution_timing_tests {
+    //! Audit 2026-11-11 (P1): the deadman renewal was refused with a fatal
+    //! error whenever `now + maximum_admission_ms` reached a health deadline,
+    //! and no execution configuration could avoid that: health lasts at most
+    //! 5000 ms while the admission bound covers the 10000 ms request timeout.
+    //! Configuration-level and simulated evidence only, not verified on a
+    //! live venue.
+    use super::safe_exit_tests::demo_execution;
+    use mm_core::engine::AccountHealth;
+
+    const MS: u64 = 1_000_000;
+
+    fn refused(config: &super::ConfigFile, needles: &[&str]) {
+        let error = config.validate().unwrap_err();
+        for needle in needles {
+            assert!(error.contains(needle), "{needle} not named in: {error}");
+        }
+    }
+
+    #[test]
+    fn the_demo_execution_example_passes_every_check() {
+        let config = demo_execution();
+        config.validate().unwrap();
+        let execution = config.execution.as_ref().unwrap();
+        assert!(execution.emergency_only, "the example never quotes");
+        assert_eq!(config.binding.environment, crate::Environment::Demo);
+        super::validate_execution_timing(&config, execution).unwrap();
+    }
+
+    /// The audit's combination: the service example's 10000 ms request
+    /// timeout and 15000 ms ping with the longest allowed health.
+    #[test]
+    fn the_audited_combination_is_refused_and_names_both_values() {
+        let mut config = demo_execution();
+        config.timeout_ms = 10_000;
+        refused(
+            &config,
+            &["maximum_admission_ms (1000)", "timeout_ms (10000)"],
+        );
+        let execution = config.execution.as_mut().unwrap();
+        execution.maximum_admission_ms = 10_000;
+        execution.lease_ms = 40_000;
+        refused(
+            &config,
+            &["maximum_admission_ms (10000)", "health_ttl_ms (5000)"],
+        );
+        let mut config = demo_execution();
+        config.ping_interval_ms = 15_000;
+        config.silence_timeout_ms = 45_000;
+        refused(
+            &config,
+            &["ping_interval_ms (15000)", "health_ttl_ms (5000)"],
+        );
+    }
+
+    #[test]
+    fn each_contradicting_pair_is_refused_and_named() {
+        let mut config = demo_execution();
+        config.execution.as_mut().unwrap().lease_ms = 3_000;
+        refused(&config, &["lease_ms (3000)", "maximum_admission_ms (1000)"]);
+        // One more millisecond of refresh than the health period allows.
+        let mut config = demo_execution();
+        config.execution.as_mut().unwrap().recovery.refresh_ms = 500;
+        refused(
+            &config,
+            &[
+                "health_ttl_ms (5000)",
+                "refresh_ms (500)",
+                "maximum_cycle_ms (1500)",
+                "ping_interval_ms (1000)",
+                "maximum_admission_ms (1000)",
+                "= 5000",
+            ],
+        );
+        // The service example's synthetic budget (100 per minute) cannot
+        // carry a recovery cycle every 400 ms.
+        let mut config = demo_execution();
+        config
+            .core
+            .requests
+            .budget
+            .limits
+            .get_mut("account")
+            .unwrap()
+            .capacity = 100;
+        refused(&config, &["refresh_ms (400)", "account (100 per 60000 ms)"]);
+    }
+
+    /// AccountHealth as `auto_recovery` commits it at `commit`: account and
+    /// strategy (emergency only) health for one TTL, transport health from
+    /// the last heartbeats.
+    fn committed(commit: u64, heartbeat: u64, ttl: u64) -> AccountHealth {
+        AccountHealth {
+            observed_ns: commit,
+            valid_until_ns: commit + ttl,
+            mark_price: 1,
+            equity: 0,
+            free_margin: 0,
+            reconciled_position: 0,
+            facts_version: 1,
+            public_valid_until_ns: heartbeat + ttl,
+            private_valid_until_ns: heartbeat + ttl,
+            strategy_valid_until_ns: commit + ttl,
+            transport_valid_until_ns: heartbeat + ttl,
+            book_epoch: 1,
+            book_sequence: 1,
+        }
+    }
+
+    /// The renewals the driver may attempt between two recovery commits all
+    /// fit, at the worst case the timing rule allows: heartbeats a full ping
+    /// interval old at commit, and the next commit one refresh, one delayed
+    /// start and one full cycle later. Spending the slack the rule leaves
+    /// (a configuration it refuses) leaves a renewal that does not.
+    #[test]
+    fn steady_state_renewals_fit_the_health_of_a_valid_configuration() {
+        let config = demo_execution();
+        let execution = config.execution.as_ref().unwrap();
+        let recovery = &execution.recovery;
+        let ttl = recovery.health_ttl_ms * MS;
+        let admission = execution.maximum_admission_ms * MS;
+        let ping = config.ping_interval_ms * MS;
+        let gap =
+            (recovery.refresh_ms + execution.maximum_admission_ms + recovery.maximum_cycle_ms) * MS;
+        let first_unfit = |extra: u64| {
+            let mut commit = 10_000 * MS;
+            for _ in 0..5 {
+                let health = committed(commit, commit - ping - extra, ttl);
+                let next = commit + gap;
+                let mut t = commit;
+                while t <= next {
+                    if !crate::driver::deadman_write_fits(Some(&health), t, admission).unwrap() {
+                        return Some(t - commit);
+                    }
+                    t += MS / 4;
+                }
+                commit = next;
+            }
+            None
+        };
+        assert_eq!(first_unfit(0), None);
+        // What the rule leaves over: a heartbeat older by that much is what
+        // `refresh_ms + 1` (refused) would cost.
+        let slack = ttl - (gap + ping + admission);
+        assert!(slack > 0);
+        let unfit = first_unfit(slack).expect("a configuration at the bound must not fit");
+        assert!(unfit <= gap);
+    }
+
+    /// Near the end of its health a renewal is not admitted; this is an
+    /// answer, not an error, and the driver skips the renewal and refreshes
+    /// health instead of stopping (`Driver::renewal_fits_health`).
+    #[test]
+    fn a_renewal_near_health_expiry_is_skipped_not_fatal() {
+        let ttl = 5_000 * MS;
+        let health = committed(1_000 * MS, 1_000 * MS, ttl);
+        let fits = |t| crate::driver::deadman_write_fits(Some(&health), t, 1_000 * MS);
+        assert!(fits(1_000 * MS).unwrap());
+        assert!(fits(4_999 * MS - 1).unwrap());
+        assert!(!fits(5_000 * MS).unwrap());
+        assert!(!fits(7_000 * MS).unwrap());
+        assert!(!crate::driver::deadman_write_fits(None, 0, 1).unwrap());
     }
 }
 

@@ -176,12 +176,20 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 
 ## 配了 execution 才有的约束
 
-这三个示例都没有 `execution`。配了 `execution` 时，启动前必须满足：
+上面四个服务和影子示例都没有 `execution`。`kraken-demo-execution.json` 是唯一带 `execution` 的示例：demo 环境、合成规则、`emergency_only=true`（只做保护：撤单、减仓、deadman、对账，从不报价），它会读凭据。它能通过下面全部校验（有测试固定），**未经实网验证**；里面的 `inception_ms` / `retained_since_ms` 是占位值，要改成账户开始由本系统管理的时刻（离启动越近，首轮恢复读的历史越少，越不容易超过 `maximum_cycle_ms`）；`account` 预算容量 2400/分钟也是合成值，要换成交易所实际限额。
+
+配了 `execution` 时，启动前必须满足：
 
 - `private=true`。
 - 除非 `emergency_only`，必须有 `model_release`，而且 `model_release.maximum_market_age_ns` 不超过 3 秒。
 - `execution.recovery.health_ttl_ms` 不超过 5000 ms。
 - `execution.clock_check_interval_ms`（默认 300000）大于 0。
+- 时序互相一致（`daemon::validate_execution_timing`，报错时写明是哪几个值冲突）：
+  - `execution.maximum_admission_ms` 不小于 `timeout_ms`（请求在准入上限内一定结束），`execution.lease_ms` 大于 3 × `maximum_admission_ms`；
+  - `maximum_admission_ms` 和 `ping_interval_ms` 都小于 `execution.recovery.health_ttl_ms`；
+  - `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms < health_ttl_ms`。原因：deadman 续期只有在“现在准入、最晚 `maximum_admission_ms` 后结束”仍早于所有健康截止时间时才发送。账户健康从一次恢复提交起持续 `health_ttl_ms`；它带的传输健康从提交前最后一次心跳算起，安静连接上最多早一个 `ping_interval_ms`；下一次提交最晚在 `refresh_ms` 之后，再加一个在途写入推迟的开始（`maximum_admission_ms`），再加整轮恢复（`maximum_cycle_ms`）。示例：400 + 1500 + 1000 + 2 × 1000 = 4900 < 5000。
+  - 恢复每 `refresh_ms` 最多开始一轮，每轮至少发 `auto_recovery::minimum_queries_per_cycle` 个查询（Kraken 10 个，Binance 12 个，绑定费率表时 13 个）；它们和 deadman 续期合计，在 `command_costs` 计费的每个预算维度里最多占四分之三容量，其余留给下单和撤单。超出时恢复会等预算、超过 `maximum_cycle_ms`，服务停止，所以启动前就拒绝。
+- 运行中如果续期仍然赶上健康快到期（例如心跳比 `ping_interval_ms` 晚到），driver 跳过这一轮续期并立即开始一轮恢复来刷新健康（每次健康观测最多一次），runlog 记 `deadman_renewal_lost`（detail 写明“renewal skipped”），不再停机。少续一次是安全方向：交易所的倒计时更早到期，距上次确认超过 `countdown_ms − delivery_budget_ms` 后也不再发新挂单。
 
 否则拒绝启动。
 

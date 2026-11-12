@@ -83,6 +83,9 @@ pub struct Driver {
     bootstrapped: bool,
     recovery: Option<crate::auto_recovery::Recovery>,
     last_recovery_ns: u64,
+    /// The health observation (`observed_ns`) for which a skipped deadman
+    /// renewal last forced a recovery cycle (`renewal_fits_health`).
+    refresh_forced_for: Option<Option<u64>>,
     reads: crate::service::AsyncReads,
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
@@ -205,6 +208,7 @@ impl Driver {
             bootstrapped: false,
             recovery: None,
             last_recovery_ns: 0,
+            refresh_forced_for: None,
             reads: crate::service::AsyncReads::default(),
             protection: crate::service::AsyncReads::default(),
             dispatch: None,
@@ -563,6 +567,41 @@ impl Driver {
             .plan_exit(engine, now)?
             .then_some(crate::session::Step::Progress))
     }
+    /// Whether a due deadman renewal may be sent now: admitted at `now`, it
+    /// completes within `maximum_admission_ms`, before any health deadline
+    /// (`deadman_write_fits`). When it does not, the renewal is skipped,
+    /// never a fatal stop: not renewing is the safe direction (the venue
+    /// countdown runs out sooner, and quoting stops once the last confirmed
+    /// renewal ages out). Health is then refreshed by an immediate recovery
+    /// cycle, once per health observation so a health that cannot get
+    /// fresher (e.g. a stale heartbeat) does not spin recovery. A
+    /// configuration that passes `daemon::validate_execution_timing` does
+    /// not get here in steady state.
+    fn renewal_fits_health(&mut self, engine: &Engine, now: u64) -> Result<bool> {
+        let admission_ns = self
+            .config
+            .maximum_admission_ms
+            .checked_mul(1_000_000)
+            .ok_or("write bound overflow")?;
+        let health = engine.state().health.as_ref();
+        if deadman_write_fits(health, now, admission_ns)? {
+            return Ok(true);
+        }
+        let observed = health.map(|h| h.observed_ns);
+        if self.refresh_forced_for != Some(observed) {
+            self.refresh_forced_for = Some(observed);
+            self.last_recovery_ns = 0;
+            self.runlog.emit(
+                crate::runlog::Event::new(
+                    crate::runlog::Category::Gate,
+                    crate::runlog::Reason::DeadmanRenewalLost,
+                )
+                .wal_seq(engine.state().sequence)
+                .detail("renewal skipped: health expires within maximum_admission_ms; refreshing"),
+            );
+        }
+        Ok(false)
+    }
     pub fn mutation_inflight(&self) -> bool {
         self.dispatch.is_some() || self.protection.write_pending()
     }
@@ -704,41 +743,14 @@ impl Driver {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("command id overflow")?;
-        if self.protection.write_pending()
-            || matches!(
+        let renew = self.protection.write_pending()
+            || (matches!(
                 engine.next_work(now, next_id)?,
                 mm_core::engine::Work::RenewDeadman
-            )
-        {
+            ) && self.renewal_fits_health(engine, now)?);
+        if renew {
             let countdown = engine.state().config.safety_policy.countdown_ms;
             let wire = crate::service::deadman_request(&session.binding, countdown)?;
-            if !self.protection.write_pending() {
-                let deadline = now
-                    .checked_add(
-                        self.config
-                            .maximum_admission_ms
-                            .checked_mul(1_000_000)
-                            .ok_or("write bound overflow")?,
-                    )
-                    .ok_or("write deadline overflow")?;
-                let h = engine
-                    .state()
-                    .health
-                    .as_ref()
-                    .ok_or("deadman health unavailable")?;
-                if [
-                    h.valid_until_ns,
-                    h.public_valid_until_ns,
-                    h.private_valid_until_ns,
-                    h.strategy_valid_until_ns,
-                    h.transport_valid_until_ns,
-                ]
-                .iter()
-                .any(|t| deadline >= *t)
-                {
-                    return Err("deadman health expires before bounded write".into());
-                }
-            }
             let proof = crate::service::WriteAuthority {
                 path: self.config.authority.clone(),
                 owner: self.config.owner.clone(),
@@ -1002,6 +1014,30 @@ impl Driver {
             other => Ok(crate::session::Step::NeedsEvidence(other)),
         }
     }
+}
+
+/// Whether a deadman write admitted at `now_ns` and bounded by
+/// `maximum_admission_ns` ends before every deadline of `health`: account,
+/// public and private transport, strategy. No health: it does not.
+pub(crate) fn deadman_write_fits(
+    health: Option<&mm_core::engine::AccountHealth>,
+    now_ns: u64,
+    maximum_admission_ns: u64,
+) -> Result<bool> {
+    let deadline = now_ns
+        .checked_add(maximum_admission_ns)
+        .ok_or("write deadline overflow")?;
+    Ok(health.is_some_and(|h| {
+        [
+            h.valid_until_ns,
+            h.public_valid_until_ns,
+            h.private_valid_until_ns,
+            h.strategy_valid_until_ns,
+            h.transport_valid_until_ns,
+        ]
+        .iter()
+        .all(|t| deadline < *t)
+    }))
 }
 
 /// A deadman renewal that completed in this poll (`after` differs from

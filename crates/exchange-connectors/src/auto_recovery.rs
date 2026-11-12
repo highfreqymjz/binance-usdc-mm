@@ -80,6 +80,20 @@ impl Policy {
         Ok(())
     }
 }
+/// The fewest `query` requests one recovery cycle sends (`Recovery::step`):
+/// instruments, account and positions before and after, open orders, at
+/// least one history page each of orders, fills and cash, and the mark;
+/// Binance adds the account and symbol configuration, and the commission
+/// rate when a fee schedule is bound. Order lookups and further history
+/// pages come on top.
+pub fn minimum_queries_per_cycle(binding: &Binding) -> u64 {
+    let common = 10;
+    if binding.venue == Venue::Binance {
+        common + 2 + u64::from(binding.contract.fee_schedule.is_some())
+    } else {
+        common
+    }
+}
 pub trait Io {
     fn query(
         &mut self,
