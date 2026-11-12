@@ -48,6 +48,11 @@ fn binance_execution(dir: &Path) -> ConfigFile {
     for key in ["requests", "safety_policy"] {
         v["core"][key] = demo["core"][key].clone();
     }
+    // A Binance stream worker also has its listen key and depth snapshot
+    // admitted.
+    for kind in ["public_read", "listen_key"] {
+        v["core"]["requests"]["command_costs"][kind] = serde_json::json!({"account": 1});
+    }
     v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
     v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
     v["stop_file"] = dir.join("stop").to_str().unwrap().into();

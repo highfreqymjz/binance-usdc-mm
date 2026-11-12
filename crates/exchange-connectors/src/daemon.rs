@@ -609,6 +609,28 @@ pub fn validate_execution_timing(
         ));
     }
     let core = &config.core;
+    // Every stream request of an execution run is admitted through the
+    // request budget (`stream::run_with_clock`, `broker::permit`): without
+    // a cost, each connection fails at its first permit.
+    use mm_core::service::Kind;
+    let stream_kinds: &[Kind] = match config.binding.venue {
+        crate::Venue::Binance => &[
+            Kind::WsConnect,
+            Kind::WsMessage,
+            Kind::PublicRead,
+            Kind::ListenKey,
+        ],
+        crate::Venue::Kraken => &[Kind::WsConnect, Kind::WsMessage],
+    };
+    for kind in stream_kinds {
+        if !core.requests.command_costs.contains_key(kind.cost_key()) {
+            return Err(format!(
+                "missing {} request costs: every stream connection of an execution run is \
+                 admitted through core.requests.command_costs",
+                kind.cost_key()
+            ));
+        }
+    }
     let interval = core.safety_policy.renewal_interval_ms();
     let queries = crate::auto_recovery::minimum_queries_per_cycle(&config.binding);
     let query_costs = core

@@ -162,7 +162,7 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     // window to roll over, and a test should not wait a minute for it.
     v["core"]["requests"]["budget"]["limits"]["account"] =
         serde_json::json!({"window_ms": 2_000, "capacity": 80});
-    for kind in ["ws_connect", "ws_message", "public_read", "listen_key"] {
+    for kind in ["public_read", "listen_key"] {
         v["core"]["requests"]["command_costs"][kind] = serde_json::json!({"account": 1});
     }
     v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();

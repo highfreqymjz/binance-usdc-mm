@@ -160,6 +160,12 @@
         },
         "deadman": {
           "account": 1
+        },
+        "ws_connect": {
+          "account": 1
+        },
+        "ws_message": {
+          "account": 1
         }
       }
     },
