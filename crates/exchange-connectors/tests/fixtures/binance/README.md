@@ -45,3 +45,22 @@ WebSocket routing, connection lifetime and ping rules (no sample frame):
 https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams
 Pages were read through `developers.binance.com/legacy-docs/derivatives/...`;
 the `docs/derivatives/...` addresses above redirect to the new site.
+
+Account and user-data examples added 2026-11-11, read through
+`https://developers.binance.com/legacy-docs/derivatives/usds-margined-futures/...`
+(same paths as below). Only `// ...` comments were removed, unless a line here
+says otherwise. Documentation samples, NOT live traffic; not verified against
+the real venue.
+
+- positionRisk_v3_one_way.json: the "For One-way position mode" example of
+  https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Position-Information-V3
+  The page says "only symbol that has position or open orders will be
+  returned"; it shows no example of the empty (flat) response, so tests that
+  need one use `[]` and say so.
+- account_v3_single_asset.json: the "single-asset mode" example of
+  https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Account-Information-V3
+  The sample is not valid JSON as published. Repairs, syntax only, no value
+  changed: a comma added after the top-level `"maxWithdrawAmount"` and after
+  each asset's `"crossUnPnl"`; the trailing comma after the last asset
+  removed; non-breaking spaces and one NUL character from the page markup
+  (between the two asset objects) removed.

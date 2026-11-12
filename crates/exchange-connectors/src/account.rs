@@ -194,6 +194,47 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
                     return Err("unsupported hedge position mode".into());
                 }
             }
+            // The cash compared with the ledger is the settlement asset's
+            // `walletBalance` in `assets` of `/fapi/v3/account`, not the
+            // position's `isolatedWallet`. From the documentation:
+            // - Account-Information-V3 lists, per quote asset ("For assets
+            //   that are quote assets, USDT/USDC/BTC"), `walletBalance`
+            //   ("wallet balance") beside `crossWalletBalance`; in the
+            //   single-asset example without an isolated position both are
+            //   equal. ACCOUNT_UPDATE carries the same pair (`wb` "Wallet
+            //   Balance", `cw` "Cross Wallet Balance") and, per position,
+            //   `iw` "Isolated Wallet (if isolated position)": the isolated
+            //   wallet is the part of the asset's wallet set aside for one
+            //   isolated position, not the account's cash. It is 0 when flat
+            //   and moves when margin moves between wallets
+            //   (`MARGIN_TRANSFER`), which changes no cash.
+            // - ACCOUNT_UPDATE's `bc` is the "Balance Change except PnL and
+            //   Commission", so the wallet balance does change with realized
+            //   PnL and commission; a FUNDING_FEE "changes ... the user's
+            //   balance" and is pushed as a balance (`B`) update.
+            // So `walletBalance` = cash at start + transfers + realized PnL -
+            // commissions + funding + other income of this asset, and
+            // `walletBalance - position * entryPrice` is the ledger's cash
+            // (fills booked at their prices and fees, every other income row
+            // booked as a cash event by `history_facts::cash`). Rebates
+            // (COMMISSION_REBATE, API_REBATE) are taken to be paid into this
+            // wallet because they appear in this account's income history;
+            // the documentation does not say so. If any of this is wrong the
+            // amounts disagree and recovery stops for reconciliation.
+            // Positions of other symbols are refused above, so no other
+            // symbol's PnL moves this asset's wallet. Not verified against
+            // the live venue.
+            // https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Account-Information-V3
+            // https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Balance-and-Position-Update
+            let mut assets = account["assets"]
+                .as_array()
+                .ok_or("missing account assets")?
+                .iter()
+                .filter(|a| a["asset"].as_str() == Some(&c.identity.settlement_currency));
+            let asset = assets.next().ok_or("settlement asset missing from account")?;
+            if assets.next().is_some() {
+                return Err("duplicate settlement asset in account".into());
+            }
             let rows = positions.as_array().ok_or("missing Binance positions")?;
             let mut matches = rows
                 .iter()
@@ -208,18 +249,13 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
                 return Err("unsupported hedge/margin position mode".into());
             }
             let position = decimal(&row["positionAmt"], c.units().quantity_decimals)?;
-            let wallet = wallet_money(&row["isolatedWallet"], c.money_decimals)?;
-            // Equity and free margin from the rounded-down parts, less one
-            // atom per rounded part: never above the exact values.
+            let wallet = wallet_money(&asset["walletBalance"], c.money_decimals)?;
+            // Equity is the asset's `marginBalance` ("margin balance": the
+            // wallet plus unrealized PnL); free margin its `availableBalance`
+            // ("available balance"), never above equity. Both rounded down.
             let floor = |v: &Value| resource_money(v, c.money_decimals);
-            let equity = floor(&row["isolatedWallet"])?
-                .checked_add(floor(&row["unRealizedProfit"])?)
-                .ok_or("equity overflow")?;
-            let (initial, rounded) = wallet_money(&row["initialMargin"], c.money_decimals)?;
-            let free = equity
-                .checked_sub(initial)
-                .and_then(|f| f.checked_sub(rounded))
-                .ok_or("free margin overflow")?;
+            let equity = floor(&asset["marginBalance"])?;
+            let free = floor(&asset["availableBalance"])?.min(equity);
             (position, row["entryPrice"].clone(), wallet, equity, free)
         }
     };

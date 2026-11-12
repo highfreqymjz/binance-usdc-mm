@@ -104,42 +104,74 @@ fn documented_new_order_reply_is_refused_outside_one_way_mode() {
     assert!(!order.terminal);
 }
 
+/// Position-Information-V3, the documented one-way example with our symbol
+/// and margin asset (BTCUSDC, USDC); amounts as documented.
 fn position_risk(symbol: &str) -> Vec<u8> {
-    // Position-Information-V3 one-way example, symbol and margin asset ours.
-    serde_json::to_vec(&json!([{
-        "symbol": symbol, "positionSide": "BOTH", "positionAmt": "0.030",
-        "entryPrice": "100.0", "breakEvenPrice": "100.0", "markPrice": "101.0",
-        "unRealizedProfit": "0.0300", "liquidationPrice": "0", "isolatedMargin": "0.3300",
-        "notional": "3.0300", "marginAsset": "USDC", "isolatedWallet": "0.3000",
-        "initialMargin": "0.3030", "maintMargin": "0.0300", "positionInitialMargin": "0.3030",
-        "openOrderInitialMargin": "0", "adl": 2, "bidNotional": "0", "askNotional": "0",
-        "updateTime": 1720736417660u64
-    }]))
-    .unwrap()
+    let mut v: Value = serde_json::from_str(fixture!("positionRisk_v3_one_way")).unwrap();
+    v[0]["symbol"] = json!(symbol);
+    v[0]["marginAsset"] = json!("USDC");
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// Account-Information-V3, the documented single-asset example. Its one
+/// position row (BTCUSDT 1.000) becomes ours with the position-risk amount.
+fn account_v3(position: &str) -> Value {
+    let mut v: Value = serde_json::from_str(fixture!("account_v3_single_asset")).unwrap();
+    v["positions"][0]["symbol"] = json!("BTCUSDC");
+    v["positions"][0]["positionAmt"] = json!(position);
+    v
+}
+
+#[test]
+fn account_cash_is_the_settlement_wallet_not_the_isolated_wallet() {
+    let b = binding();
+    let account = serde_json::to_vec(&account_v3("30")).unwrap();
+    let o = exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).unwrap();
+    assert_eq!(o.position, 30_000);
+    // USDC walletBalance 103.12345678 to 4 decimals: 103.1235, one atom off.
+    assert_eq!(o.wallet, 1_031_235);
+    // Minus 30 x 0.385 entry = 11.55; the documented isolatedWallet is "0".
+    assert_eq!(o.equivalent_cash, 1_031_235 - 115_500);
+    assert_eq!(o.equivalent_cash_tolerance, 1 + 2);
+    // marginBalance rounded down; availableBalance (126.72...) capped at it.
+    assert_eq!((o.equity, o.free_margin), (1_031_234, 1_031_234));
+    // No settlement asset, or two rows of it: refused.
+    for assets in [
+        json!([]),
+        json!([{"asset": "USDC", "walletBalance": "1", "marginBalance": "1", "availableBalance": "1"},
+               {"asset": "USDC", "walletBalance": "1", "marginBalance": "1", "availableBalance": "1"}]),
+    ] {
+        let mut a = account_v3("30");
+        a["assets"] = assets;
+        let a = serde_json::to_vec(&a).unwrap();
+        assert!(exchange_connectors::account::decode(&b, &a, &position_risk("BTCUSDC")).is_err());
+    }
 }
 
 #[test]
 fn account_v3_without_mode_fields_is_valued_from_position_risk() {
     let b = binding();
     // Account-Information-V3 has no canTrade/multiAssetsMargin/isolated.
-    let account = serde_json::to_vec(&json!({
-        "totalInitialMargin": "0", "assets": [],
-        "positions": [
-            {"symbol": "BTCUSDC", "positionSide": "BOTH", "positionAmt": "0.030"},
-            {"symbol": "ETHUSDC", "positionSide": "BOTH", "positionAmt": "0"}
-        ]
-    }))
+    let mut account = account_v3("30");
+    account["positions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"symbol": "ETHUSDC", "positionSide": "BOTH", "positionAmt": "0"}));
+    let observation = exchange_connectors::account::decode(
+        &b,
+        &serde_json::to_vec(&account).unwrap(),
+        &position_risk("BTCUSDC"),
+    )
     .unwrap();
-    let observation =
-        exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).unwrap();
-    assert_eq!(observation.position, 30);
-    assert_eq!(observation.wallet, 3000);
+    assert_eq!(observation.position, 30_000);
     // An open position elsewhere, or a hedge-mode row, still refuses.
     for positions in [
         json!([{"symbol": "ETHUSDC", "positionSide": "BOTH", "positionAmt": "1"}]),
-        json!([{"symbol": "BTCUSDC", "positionSide": "LONG", "positionAmt": "0.030"}]),
+        json!([{"symbol": "BTCUSDC", "positionSide": "LONG", "positionAmt": "30"}]),
     ] {
-        let account = serde_json::to_vec(&json!({"positions": positions})).unwrap();
+        let mut account = account_v3("30");
+        account["positions"] = positions;
+        let account = serde_json::to_vec(&account).unwrap();
         assert!(
             exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).is_err()
         );

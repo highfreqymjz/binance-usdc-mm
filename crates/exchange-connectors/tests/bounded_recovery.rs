@@ -206,8 +206,11 @@ impl Io for Venue0 {
                 }
                 info
             }
-            // Shapes of Account-Config, Symbol-Config, Account-Information-V3
-            // and Position-Information-V3 (fields this test needs).
+            // Shapes of Account-Config and Symbol-Config (fields this test
+            // needs). Account-Information-V3 and Position-Information-V3 are
+            // the documented examples (fixtures/binance) with our symbol,
+            // asset and a flat position; the USDC wallet is the cash the
+            // ledger is compared with.
             Query::AccountConfig => json!({
                 "feeTier": 0, "canTrade": true, "canDeposit": true, "canWithdraw": true,
                 "dualSidePosition": false, "updateTime": 0, "multiAssetsMargin": false,
@@ -217,14 +220,32 @@ impl Io for Venue0 {
                 "symbol": "BTCUSDC", "marginType": "ISOLATED", "isAutoAddMargin": false,
                 "leverage": 10, "maxNotionalValue": "1000000"
             }]),
-            Query::Account => json!({
-                "positions": [{"symbol": "BTCUSDC", "positionSide": "BOTH", "positionAmt": "0"}]
-            }),
-            Query::Positions => json!([{
-                "symbol": "BTCUSDC", "positionSide": "BOTH", "marginAsset": "USDC",
-                "positionAmt": "0", "entryPrice": "0",
-                "isolatedWallet": money(self.wallet_atoms), "unRealizedProfit": "0", "initialMargin": "0"
-            }]),
+            Query::Account => {
+                let mut v: Value = serde_json::from_str(include_str!(
+                    "fixtures/binance/account_v3_single_asset.json"
+                ))
+                .unwrap();
+                let usdc = &mut v["assets"][1];
+                assert_eq!(usdc["asset"], "USDC");
+                for field in ["walletBalance", "marginBalance", "availableBalance"] {
+                    usdc[field] = json!(money(self.wallet_atoms));
+                }
+                v["positions"][0]["symbol"] = json!("BTCUSDC");
+                v["positions"][0]["positionAmt"] = json!("0");
+                v
+            }
+            Query::Positions => {
+                let mut v: Value = serde_json::from_str(include_str!(
+                    "fixtures/binance/positionRisk_v3_one_way.json"
+                ))
+                .unwrap();
+                let row = &mut v[0];
+                row["symbol"] = json!("BTCUSDC");
+                row["marginAsset"] = json!("USDC");
+                row["positionAmt"] = json!("0");
+                row["entryPrice"] = json!("0");
+                v
+            }
             Query::OpenOrders => json!([]),
             Query::Mark => json!({"symbol": "BTCUSDC", "markPrice": "100.0"}),
             _ => return Err("unexpected synthetic query".into()),
