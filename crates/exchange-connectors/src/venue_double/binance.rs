@@ -163,6 +163,8 @@ struct Rule {
     inject: Inject,
 }
 
+pub(crate) type WriteHook = Arc<dyn Fn(&Logged) + Send + Sync>;
+
 pub(crate) struct State {
     pub key: String,
     secret: Vec<u8>,
@@ -193,6 +195,9 @@ pub(crate) struct State {
     /// Last public aggregate trade id.
     aggregate_trade: u64,
     rules: VecDeque<Rule>,
+    /// Called on receipt of every verified write (order placement, cancel,
+    /// amendment, countdown), before it is answered or executed.
+    pub on_write: Option<WriteHook>,
     pub log: Vec<Logged>,
     weight: u64,
     order_count: u64,
@@ -242,6 +247,7 @@ impl Binance {
             depth_sequence: 1_000,
             aggregate_trade: 5_933_014,
             rules: VecDeque::new(),
+            on_write: None,
             log: vec![],
             weight: 0,
             order_count: 0,
@@ -347,6 +353,9 @@ impl Binance {
             },
         );
         s.execute(id, quantity, false, false);
+    }
+    pub fn set_on_write(&self, hook: WriteHook) {
+        self.state.lock().unwrap().on_write = Some(hook);
     }
     pub fn verified_all_signed(&self) -> bool {
         self.log().iter().all(|l| l.verified != Some(false))
@@ -696,6 +705,13 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
             if !(timestamp < server + 1_000 && server.saturating_sub(timestamp) <= window) {
                 return error(400, -1021);
             }
+        }
+        let write = matches!(
+            (request.method.as_str(), request.path.as_str()),
+            ("POST" | "PUT" | "DELETE", "/fapi/v1/order") | ("POST", "/fapi/v1/countdownCancelAll")
+        );
+        if write && let Some(hook) = s.on_write.clone() {
+            hook(&entry);
         }
         let rule = s
             .rules
@@ -1128,7 +1144,8 @@ fn route(state: &Arc<Mutex<State>>, path: &str) -> Option<Box<dyn ws::Connection
         return Some(Box::new(Market {
             state: state.clone(),
             public: path.starts_with("/public/"),
-            turns: 0,
+            last_depth: None,
+            last_slow: None,
         }));
     }
     let key = path.strip_prefix("/private/ws/")?;
@@ -1145,16 +1162,31 @@ fn route(state: &Arc<Mutex<State>>, path: &str) -> Option<Box<dyn ws::Connection
     }))
 }
 
-/// A combined market stream: every 50 ms one frame of each of its streams.
+/// A combined market stream. Depth every 50 ms; the book ticker, the
+/// aggregate trade and the mark once a second. Each ticker, trade and mark
+/// ends the kernel's account health (`Engine` clears `health` on them), so
+/// the double sends them at the documented mark rate (`@markPrice@1s`),
+/// far below the live ticker and trade rates: see the known-defect test
+/// in `driver_e2e_tests`.
 struct Market {
     state: Arc<Mutex<State>>,
     public: bool,
-    turns: u64,
+    last_depth: Option<std::time::Instant>,
+    last_slow: Option<std::time::Instant>,
 }
 impl ws::Connection for Market {
     fn poll(&mut self) -> Option<Vec<String>> {
-        self.turns += 1;
-        if self.turns % 10 != 0 {
+        let due = |last: &mut Option<std::time::Instant>, every: u64| {
+            let now = std::time::Instant::now();
+            let due = last.is_none_or(|l| now.duration_since(l) >= Duration::from_millis(every));
+            if due {
+                *last = Some(now);
+            }
+            due
+        };
+        let depth_due = self.public && due(&mut self.last_depth, 50);
+        let slow_due = due(&mut self.last_slow, 1_000);
+        if !depth_due && !slow_due {
             return Some(vec![]);
         }
         let mut s = self.state.lock().unwrap();
@@ -1165,7 +1197,9 @@ impl ws::Connection for Market {
         let bid = decimal(s.bid.into(), PRICE_DECIMALS);
         let ask = decimal(s.ask.into(), PRICE_DECIMALS);
         Some(if self.public {
-            s.depth_sequence += 1;
+            if depth_due {
+                s.depth_sequence += 1;
+            }
             let mut depth = template(fixture!("depthUpdate"));
             depth["E"] = json!(now);
             depth["T"] = json!(now);
@@ -1188,10 +1222,14 @@ impl ws::Connection for Market {
             ticker["B"] = json!("1.000");
             ticker["a"] = json!(ask);
             ticker["A"] = json!("1.000");
-            vec![
-                combined("btcusdc@depth@100ms", depth),
-                combined("btcusdc@bookTicker", ticker),
-            ]
+            let mut frames = vec![];
+            if depth_due {
+                frames.push(combined("btcusdc@depth@100ms", depth));
+            }
+            if slow_due {
+                frames.push(combined("btcusdc@bookTicker", ticker));
+            }
+            frames
         } else {
             let mut trade = template(fixture!("aggTrade"));
             trade["E"] = json!(now);

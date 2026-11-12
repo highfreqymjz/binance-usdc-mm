@@ -165,6 +165,15 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     for kind in ["public_read", "listen_key"] {
         v["core"]["requests"]["command_costs"][kind] = serde_json::json!({"account": 1});
     }
+    // WebSocket connects and messages are not REST request weight: they
+    // are charged to their own window, so recovery reads never starve a
+    // ping (a refused ping ends its connection).
+    v["core"]["requests"]["budget"]["limits"]["ws"] =
+        serde_json::json!({"window_ms": 2_000, "capacity": 1_000});
+    v["execution"]["bootstrap"]["exclusive_scopes"] = serde_json::json!(["account", "ws"]);
+    for kind in ["ws_connect", "ws_message"] {
+        v["core"]["requests"]["command_costs"][kind] = serde_json::json!({"ws": 1});
+    }
     v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
     v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
     v["stop_file"] = dir.join("stop").to_str().unwrap().into();
@@ -181,13 +190,28 @@ pub(crate) struct Run {
     pub dir: tempfile::TempDir,
     pub config: ConfigFile,
     pub stop: Arc<AtomicBool>,
+    /// The core WAL as it was on disk when each write reached the venue.
+    durable: Durable,
     handle: Option<JoinHandle<Result<Report>>>,
 }
+type Durable = Arc<std::sync::Mutex<Vec<(PathBuf, Logged)>>>;
 impl Run {
     pub fn start(venue: Arc<Binance>, dir: tempfile::TempDir, config: ConfigFile) -> Self {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let stop = Arc::new(AtomicBool::new(false));
+        let durable: Durable = Arc::default();
+        {
+            let durable = durable.clone();
+            let wal = config.core_wal.clone();
+            let root = dir.path().join("durable");
+            venue.set_on_write(Arc::new(move |request: &Logged| {
+                let mut seen = durable.lock().unwrap();
+                let copy = root.join(format!("{:04}", seen.len()));
+                copy_wal(&wal, &copy);
+                seen.push((copy, request.clone()));
+            }));
+        }
         let handle = {
             let venue = venue.clone();
             let config = clone_config(&config);
@@ -233,6 +257,7 @@ impl Run {
             dir,
             config,
             stop,
+            durable,
             handle: Some(handle),
         }
     }
@@ -304,6 +329,7 @@ impl Run {
         Finished {
             result,
             diagnostics,
+            durable: self.durable.lock().unwrap().clone(),
             venue: self.venue.clone(),
             config: clone_config(&self.config),
             dir: std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap()),
@@ -326,6 +352,7 @@ impl Run {
         Finished {
             result,
             diagnostics,
+            durable: self.durable.lock().unwrap().clone(),
             venue: self.venue.clone(),
             config: clone_config(&self.config),
             dir: std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap()),
@@ -339,6 +366,7 @@ impl Drop for Run {
 }
 pub(crate) struct Finished {
     pub result: Result<Report>,
+    durable: Vec<(PathBuf, Logged)>,
     pub diagnostics: String,
     pub venue: Arc<Binance>,
     pub config: ConfigFile,
@@ -349,6 +377,50 @@ impl Finished {
         match &self.result {
             Ok(report) => report,
             Err(e) => panic!("service failed: {e}\n{}", self.diagnostics),
+        }
+    }
+    /// Safety invariant: every write the venue received was already in the
+    /// core WAL on disk as an attempt (an order command `Attempted`, a
+    /// deadman service record without evidence) when it arrived. The WAL
+    /// file is copied at receipt and resumed (a torn final frame repaired):
+    /// this checks write-before-send order, not fsync.
+    pub fn assert_durable_before_send(&self) {
+        use mm_core::{engine::CommandStatus, joint::control::Action};
+        for (copy, request) in &self.durable {
+            let resumed = Engine::resume_report(
+                &copy.join("core.wal"),
+                self.config.maximum_record_bytes,
+                mm_core::journal::TailPolicy::RepairTorn,
+            )
+            .unwrap_or_else(|e| panic!("{copy:?}: {e}"));
+            let state = resumed.engine.state();
+            let what = format!(
+                "{} {} {:?}",
+                request.method, request.path, request.parameters
+            );
+            if request.path == "/fapi/v1/countdownCancelAll" {
+                let (_, last) = state.services.iter().next_back().expect(&what);
+                assert_eq!(last.attempt.kind, mm_core::service::Kind::Deadman, "{what}");
+                assert!(last.evidence_hash.is_none() && !last.unknown, "{what}");
+                continue;
+            }
+            let client = request
+                .parameters
+                .get("newClientOrderId")
+                .or_else(|| request.parameters.get("origClientOrderId"))
+                .expect(&what);
+            let id = u64::from_str_radix(&client[18..], 16).unwrap();
+            let attempted = state.commands.iter().any(|(command_id, intent)| {
+                intent.status == CommandStatus::Attempted
+                    && match (&intent.command.action, request.method.as_str()) {
+                        (Action::Post { key, .. }, "POST") => key.id == id,
+                        (Action::Reduce { .. }, "POST") => *command_id == id,
+                        (Action::Cancel { key }, "DELETE") => key.id == id,
+                        (Action::Amend { key, .. }, "PUT") => key.id == id,
+                        _ => false,
+                    }
+            });
+            assert!(attempted, "not durable before send: {what}");
         }
     }
     /// The runlog's reasons, in order.
@@ -466,6 +538,7 @@ fn e2e_binance_emergency_only_startup_recovers_a_flat_account_unverified_live() 
     assert_eq!(engine.state().ledger.position, 0);
     assert!(engine.state().commands.is_empty());
     assert!(engine.state().halted.contains("reconciliation_required"));
+    finished.assert_durable_before_send();
 }
 
 /// A run that meets `fault` on its first recovery reads keeps the account
@@ -513,6 +586,7 @@ fn survives_recovery_fault(method: &str, path: &str, times: u32, inject: Inject,
         finished.diagnostics
     );
     assert!(finished.venue.verified_all_signed());
+    finished.assert_durable_before_send();
 }
 
 #[test]
@@ -562,4 +636,124 @@ fn e2e_fault_slow_recovery_cycle_is_retried_not_fatal_unverified_live() {
         Inject::Late(Duration::from_millis(800)),
         "recovery cycle exceeded declared time bound",
     );
+}
+
+/// Scenario 2: deadman renewals go out, are confirmed and keep the venue
+/// countdown from lapsing; each renewal fits the account and transport
+/// health (none is skipped or lost) and its receipt comes back within the
+/// delivery budget. Loopback, not verified against the live venue.
+#[test]
+fn e2e_binance_deadman_renewals_arm_and_never_lapse_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let policy = config.core.safety_policy.clone();
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.wait("four renewals", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 4
+    });
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let renewals: Vec<Logged> = finished
+        .venue
+        .log()
+        .into_iter()
+        .filter(|l| l.path == "/fapi/v1/countdownCancelAll")
+        .collect();
+    for renewal in &renewals {
+        assert_eq!(renewal.status, 200);
+        assert_eq!(renewal.verified, Some(true));
+        assert_eq!(renewal.parameters["symbol"], "BTCUSDC");
+        assert_eq!(
+            renewal.parameters["countdownTime"],
+            policy.countdown_ms.to_string()
+        );
+    }
+    // The venue's countdown never ran out between two renewals.
+    for pair in renewals.windows(2) {
+        assert!(pair[1].at_ms - pair[0].at_ms < policy.countdown_ms);
+    }
+    assert_eq!(finished.venue.state.lock().unwrap().countdown_fired, 0);
+    let reasons = finished.runlog_reasons();
+    for bad in ["deadman_renewal_lost", "halt_driver_failure"] {
+        assert!(
+            !reasons.iter().any(|r| r == bad),
+            "{bad}\n{}",
+            finished.diagnostics
+        );
+    }
+    let engine = finished.engine();
+    // A resume forgets the armed renewal (another process's countdown);
+    // the retained service records show every renewal confirmed.
+    let deadman: Vec<_> = engine
+        .state()
+        .services
+        .values()
+        .filter(|r| r.attempt.kind == mm_core::service::Kind::Deadman)
+        .collect();
+    assert!(!deadman.is_empty());
+    assert!(
+        deadman
+            .iter()
+            .all(|r| r.evidence_hash.is_some() && !r.unknown),
+        "{deadman:#?}"
+    );
+    finished.assert_durable_before_send();
+}
+
+/// A renewal receipt held past `delivery_budget_ms` (but within the
+/// request timeout) is a lost renewal, not a confirmation and not a fatal
+/// stop; the next renewal on its interval arms. Loopback, unverified live.
+#[test]
+fn e2e_fault_deadman_receipt_after_the_delivery_budget_is_lost_not_armed_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let budget = config.core.safety_policy.delivery_budget_ms;
+    assert!(budget + 200 < config.timeout_ms);
+    venue.inject(
+        "POST",
+        "/fapi/v1/countdownCancelAll",
+        1,
+        Inject::Late(Duration::from_millis(budget + 200)),
+    );
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("deadman_renewal_lost", 1);
+    run.wait("a later renewal", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 2
+    });
+    // Give the second receipt its turn to be confirmed.
+    run.wait("a third renewal", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 3
+    });
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let reasons = finished.runlog_reasons();
+    assert!(!reasons.iter().any(|r| r == "halt_driver_failure"));
+    let engine = finished.engine();
+    let services = &engine.state().services;
+    let deadman: Vec<_> = services
+        .values()
+        .filter(|r| r.attempt.kind == mm_core::service::Kind::Deadman)
+        .collect();
+    // The late one stays unknown, never confirmed; later ones confirm.
+    // Records are retired with their request windows: the late one is
+    // known from the runlog, the later confirmations from the records.
+    let lost: Vec<String> = runlog_lines(finished.dir.path())
+        .iter()
+        .filter(|l| l["reason"] == "deadman_renewal_lost")
+        .filter_map(|l| l["detail"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        lost.iter().any(|d| d == "stale or ambiguous deadman ACK"),
+        "{lost:?}\n{}",
+        finished.diagnostics
+    );
+    assert!(
+        deadman
+            .iter()
+            .any(|r| r.evidence_hash.is_some() && !r.unknown)
+    );
+    finished.assert_durable_before_send();
 }
