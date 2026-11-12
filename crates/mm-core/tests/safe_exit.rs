@@ -3090,3 +3090,61 @@ fn account_health_expires_on_its_own_deadline_despite_market_frames() {
     let account = mm_core::health::account(f.engine.state(), ttl, until).unwrap();
     assert_eq!(account.status, mm_core::health::FeedStatus::Stale);
 }
+
+// ---- Reconciliation of unsent and attempted placements ---------------------
+
+fn issues(engine: &Engine) -> Vec<String> {
+    engine.state().recovery.as_ref().unwrap().issues.clone()
+}
+
+/// A prepared bid that was never sent (no send attempt recorded) cannot be
+/// at the venue: a venue listing without it is not a missing order, and the
+/// reconciliation completes.
+#[test]
+fn a_prepared_never_sent_order_is_not_missing_from_the_venue() {
+    let mut f = posted("unsent-not-missing", config(true, false));
+    let state = f.engine.state();
+    assert_eq!(state.commands[&1].status, CommandStatus::Prepared);
+    assert!(state.commands[&1].request_serial.is_none());
+    f.engine.apply(snapshot(&f.engine, MS, vec![])).unwrap();
+    assert!(issues(&f.engine).is_empty(), "{:?}", issues(&f.engine));
+    let state = f.engine.state();
+    assert!(!state.halted.contains("reconciliation_required"));
+    assert!(state.position_confirmed);
+    // Still prepared, and still sendable once health is fresh again.
+    assert_eq!(state.commands[&1].status, CommandStatus::Prepared);
+}
+
+/// A bid whose send attempt is durable may have reached the venue, whether
+/// its outcome is still awaited or already unknown: a venue listing without
+/// it keeps it as possibly live (missing and unresolved), and reconciliation
+/// stays required.
+#[test]
+fn an_attempted_or_unknown_placement_is_still_taken_as_possibly_live() {
+    for timed_out in [false, true] {
+        let mut f = posted(
+            &format!("attempted-missing-{timed_out}"),
+            config(true, false),
+        );
+        f.engine.take_command(1, MS, TIME).unwrap();
+        assert_eq!(
+            f.engine.state().commands[&1].status,
+            CommandStatus::Attempted
+        );
+        if timed_out {
+            f.engine.apply(Event::Timeout { command_id: 1 }).unwrap();
+            assert_eq!(f.engine.state().commands[&1].status, CommandStatus::Unknown);
+        }
+        f.engine.apply(snapshot(&f.engine, 2 * MS, vec![])).unwrap();
+        let found = issues(&f.engine);
+        assert!(
+            found.contains(&"missing_known_order:1".to_string()),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&"unresolved_command:1".to_string()),
+            "{found:?}"
+        );
+        assert!(f.engine.state().halted.contains("reconciliation_required"));
+    }
+}
