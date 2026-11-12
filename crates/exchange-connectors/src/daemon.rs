@@ -3564,18 +3564,26 @@ mod public_restart_tests {
                 Ok(())
             })),
         );
-        let report = super::run_stoppable(
-            config,
-            false,
-            None,
-            None,
-            Arc::new(registry),
-            None,
-            &super::wall_ns,
-            Some(&SIGNALLED),
-            super::VenueIo::production(),
-        )
-        .unwrap();
+        // On its own thread, so a stop the service ignores fails the test
+        // within a bound instead of hanging it.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(super::run_stoppable(
+                config,
+                false,
+                None,
+                None,
+                Arc::new(registry),
+                None,
+                &super::wall_ns,
+                Some(&SIGNALLED),
+                super::VenueIo::production(),
+            ));
+        });
+        let report = finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the service ignored the stop flag")
+            .unwrap();
         assert!(report.clean_shutdown);
         assert!(
             report

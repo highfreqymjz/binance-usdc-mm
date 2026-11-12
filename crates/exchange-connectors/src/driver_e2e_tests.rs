@@ -348,19 +348,12 @@ impl Run {
         let tail = lines[lines.len().saturating_sub(120)..].join("\n");
         format!("requests:\n{}\nrunlog tail:\n{tail}", log.join("\n"))
     }
-    /// Requests a stop (as SIGTERM does) and waits for the service.
-    pub fn finish(mut self) -> Finished {
+    /// Requests a stop (as SIGTERM does) and waits for the service, within
+    /// the same bound as `join`: a stop the service ignores fails the test
+    /// instead of hanging it.
+    pub fn finish(self) -> Finished {
         self.stop.store(true, Ordering::SeqCst);
-        let result = self.handle.take().unwrap().join().unwrap();
-        let diagnostics = self.diagnostics();
-        Finished {
-            result,
-            diagnostics,
-            durable: self.durable.lock().unwrap().clone(),
-            venue: self.venue.clone(),
-            config: clone_config(&self.config),
-            dir: std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap()),
-        }
+        self.join()
     }
     /// Waits for the service to end on its own.
     pub fn join(mut self) -> Finished {
