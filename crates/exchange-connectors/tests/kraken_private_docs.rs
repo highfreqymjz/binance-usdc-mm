@@ -456,3 +456,84 @@ fn only_a_provably_foreign_client_id_is_external() {
     assert!(session.private(&mut engine, &with_client(own), 10).is_err());
     assert!(halted(&engine, "private_evidence_invalid"));
 }
+
+fn rest_fixture(name: &str) -> serde_json::Value {
+    serde_json::from_slice(
+        &std::fs::read(format!(
+            "{}/tests/fixtures/kraken/rest/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// The documented first open position (short 10000 at the average entry
+/// price 9392.749993345933, "The average price at which the position was
+/// entered into") alone in the positions list, on PF_XBTUSD instead of the
+/// documented inverse PI_XBTUSD (which the linear-only binding refuses), and
+/// the documented flex account with only its USD collateral (the account
+/// adapter refuses other collateral for a USD contract). Derived from the
+/// pinned examples here; amounts unchanged.
+fn documented_position_account() -> (Vec<u8>, Vec<u8>) {
+    let mut positions = rest_fixture("openpositions.json");
+    let mut row = positions["openPositions"][0].clone();
+    assert_eq!(row["symbol"], "PI_XBTUSD");
+    row["symbol"] = "PF_XBTUSD".into();
+    positions["openPositions"] = serde_json::json!([row]);
+    let mut account = rest_fixture("accounts.json");
+    let flex = &mut account["accounts"]["flex"]["currencies"];
+    let usd = flex["USD"].clone();
+    *flex = serde_json::json!({ "USD": usd });
+    (
+        serde_json::to_vec(&account).unwrap(),
+        serde_json::to_vec(&positions).unwrap(),
+    )
+}
+
+/// An average entry price is not on the tick grid and need not fit the
+/// money unit: the entry notional 10000 * 9392.749993345933 =
+/// 93927499.93345933 USD is 939274999334.5933 atoms at 4 decimals. It is
+/// rounded to the nearest atom and the observation states a bound on its
+/// distance from the exact value: 1 atom for that rounding, 1 atom of
+/// margin, plus 2^-40 of the notional for the venue's average being a binary
+/// double (`account::decode`). Before the fix decode failed with "account
+/// entry notional needs finer money units" whenever a position was held.
+#[test]
+fn an_average_entry_price_off_the_money_grid_decodes_with_a_stated_bound() {
+    let b = binding("PF_XBTUSD");
+    let (account, positions) = documented_position_account();
+    let o = exchange_connectors::account::decode(&b, &account, &positions)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(o.position, -10_000_000);
+    // balanceValue 34995.52 is exact at 4 decimals.
+    assert_eq!(o.wallet, 349_955_200);
+    // Short: the economic cash holds the sale proceeds.
+    assert_eq!(o.equivalent_cash, 349_955_200 + 939_274_999_335);
+    assert_eq!(o.equivalent_cash_tolerance, 2);
+}
+
+/// A wallet amount finer than the money unit is rounded to the nearest atom
+/// for the wallet (one more atom of tolerance) and down for equity and free
+/// margin, so the resources the risk checks see are never overstated.
+#[test]
+fn wallet_amounts_finer_than_the_money_unit_are_bounded_not_refused() {
+    let b = binding("PF_XBTUSD");
+    let (account, positions) = documented_position_account();
+    let mut account: serde_json::Value = serde_json::from_slice(&account).unwrap();
+    // The documented XBT collateral value, as a value with 12 decimals.
+    account["accounts"]["flex"]["balanceValue"] =
+        rest_fixture("accounts.json")["accounts"]["flex"]["currencies"]["XBT"]["value"].clone();
+    account["accounts"]["flex"]["marginEquity"] =
+        account["accounts"]["flex"]["balanceValue"].clone();
+    account["accounts"]["flex"]["availableMargin"] =
+        account["accounts"]["flex"]["balanceValue"].clone();
+    let account = serde_json::to_vec(&account).unwrap();
+    let o = exchange_connectors::account::decode(&b, &account, &positions)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // 4998.721054420551
+    assert_eq!(o.wallet, 49_987_211);
+    assert_eq!(o.equity, 49_987_210);
+    assert_eq!(o.free_margin, 49_987_210);
+    assert_eq!(o.equivalent_cash_tolerance, 3);
+}

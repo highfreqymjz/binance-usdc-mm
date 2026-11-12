@@ -16,20 +16,51 @@ pub struct Observation {
     pub free_margin: i128,
     pub evidence_hashes: Vec<String>,
 }
-fn money(v: &Value, scale: u8) -> Result<i128> {
-    let text = match v {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        _ => return Err("missing account money field".into()),
-    };
-    trading_types::wide_atoms(&text, scale)
+fn money_text(v: &Value) -> Result<String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        _ => Err("missing account money field".into()),
+    }
 }
-fn entry_notional(binding: &Binding, position: i64, entry: &Value) -> Result<i128> {
+fn money(v: &Value, scale: u8) -> Result<i128> {
+    trading_types::wide_atoms(&money_text(v)?, scale)
+}
+/// A wallet amount in money atoms, rounded to the nearest atom when the
+/// venue reports more decimals (neither venue documents a precision for
+/// these fields), and the atoms of tolerance that adds: 1 when rounded.
+fn wallet_money(v: &Value, scale: u8) -> Result<(i128, i128)> {
+    let (atoms, residual) = trading_types::rounded_atoms(&money_text(v)?, scale)?;
+    Ok((atoms, i128::from(residual != 0)))
+}
+/// An equity or free-margin amount rounded down to the atom when finer, so
+/// the resources the risk checks see are never overstated.
+fn resource_money(v: &Value, scale: u8) -> Result<i128> {
+    let (atoms, residual) = trading_types::rounded_atoms(&money_text(v)?, scale)?;
+    Ok(if residual < 0 { atoms - 1 } else { atoms })
+}
+/// Relative bound on the venue's average entry price: `2^-AVERAGE_PRICE_BITS`
+/// of the notional. Both venues report the average as a JSON number
+/// (Kraken: `format: double`, "The average price at which the position was
+/// entered into"), so it is at best the double nearest the true average
+/// (2^-53 relative) and may carry the rounding of the venue's own averaging;
+/// 2^-40 leaves room for 2^13 such roundings. An assumption, not documented.
+const AVERAGE_PRICE_BITS: u32 = 40;
+/// The entry notional `position * average entry * multiplier` in money atoms,
+/// rounded to the nearest atom, and a bound in atoms on its distance from
+/// the notional at the true average: 1 atom for the rounding (at most half
+/// an atom, plus the average read to 18 decimals), 1 atom of margin, and
+/// `|notional| / 2^AVERAGE_PRICE_BITS` for the average itself. The account's
+/// equivalent cash (wallet minus this notional) is what reconciliation
+/// compares with the ledger's cash (`Snapshot::equivalent_cash_tolerance`):
+/// the ledger books each fill at its exact price, so wallet minus the
+/// position at the true average entry equals the ledger's cash.
+fn entry_notional(binding: &Binding, position: i64, entry: &Value) -> Result<(i128, i128)> {
     if position == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let c = &binding.contract;
-    let price = money(entry, 18)?;
+    let price = trading_types::nearest_atoms(&money_text(entry)?, 18)?;
     if price <= 0 {
         return Err("invalid average entry price".into());
     }
@@ -67,10 +98,20 @@ fn entry_notional(binding: &Binding, position: i64, entry: &Value) -> Result<i12
     let d = denominator
         .into_iter()
         .try_fold(1i128, |a, b| a.checked_mul(b).ok_or("entry unit overflow"))?;
-    if n % d != 0 {
-        return Err("account entry notional needs finer money units".into());
+    if d <= 0 {
+        return Err("invalid entry valuation unit".into());
     }
-    Ok(n / d)
+    let (q, r) = (n / d, n % d);
+    let notional = if r.unsigned_abs() * 2 >= d.unsigned_abs() {
+        q + r.signum()
+    } else {
+        q
+    };
+    let tolerance = (notional.unsigned_abs() >> AVERAGE_PRICE_BITS)
+        .checked_add(2)
+        .and_then(|t| i128::try_from(t).ok())
+        .ok_or("entry tolerance overflow")?;
+    Ok((notional, tolerance))
 }
 pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Result<Observation> {
     binding.validate()?;
@@ -131,9 +172,9 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
             (
                 position,
                 entry,
-                money(&flex["balanceValue"], c.money_decimals)?,
-                money(&flex["marginEquity"], c.money_decimals)?,
-                money(&flex["availableMargin"], c.money_decimals)?,
+                wallet_money(&flex["balanceValue"], c.money_decimals)?,
+                resource_money(&flex["marginEquity"], c.money_decimals)?,
+                resource_money(&flex["availableMargin"], c.money_decimals)?,
             )
         }
         Venue::Binance => {
@@ -167,26 +208,37 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
                 return Err("unsupported hedge/margin position mode".into());
             }
             let position = decimal(&row["positionAmt"], c.units().quantity_decimals)?;
-            let wallet = money(&row["isolatedWallet"], c.money_decimals)?;
-            let equity = wallet
-                .checked_add(money(&row["unRealizedProfit"], c.money_decimals)?)
+            let wallet = wallet_money(&row["isolatedWallet"], c.money_decimals)?;
+            // Equity and free margin from the rounded-down parts, less one
+            // atom per rounded part: never above the exact values.
+            let floor = |v: &Value| resource_money(v, c.money_decimals);
+            let equity = floor(&row["isolatedWallet"])?
+                .checked_add(floor(&row["unRealizedProfit"])?)
                 .ok_or("equity overflow")?;
-            let initial = money(&row["initialMargin"], c.money_decimals)?;
-            let free = equity.checked_sub(initial).ok_or("free margin overflow")?;
+            let (initial, rounded) = wallet_money(&row["initialMargin"], c.money_decimals)?;
+            let free = equity
+                .checked_sub(initial)
+                .and_then(|f| f.checked_sub(rounded))
+                .ok_or("free margin overflow")?;
             (position, row["entryPrice"].clone(), wallet, equity, free)
         }
     };
+    let ((wallet, wallet_tolerance), equity, free_margin) = (wallet, equity, free_margin);
     if equity < 0 || free_margin < 0 || wallet < 0 {
         return Err("negative or invalid available account resources".into());
     }
+    let (notional, notional_tolerance) = entry_notional(binding, position, &entry)?;
     let equivalent_cash = wallet
-        .checked_sub(entry_notional(binding, position, &entry)?)
+        .checked_sub(notional)
         .ok_or("economic account cash overflow")?;
+    let equivalent_cash_tolerance = wallet_tolerance
+        .checked_add(notional_tolerance)
+        .ok_or("account tolerance overflow")?;
     Ok(Observation {
         position,
         wallet,
         equivalent_cash,
-        equivalent_cash_tolerance: 0,
+        equivalent_cash_tolerance,
         equity,
         free_margin,
         evidence_hashes: vec![hash(account_raw), hash(positions_raw)],
