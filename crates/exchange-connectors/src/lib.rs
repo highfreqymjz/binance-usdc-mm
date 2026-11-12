@@ -166,3 +166,5 @@ pub mod broker;
 pub mod observation_bridge;
 
 pub mod wal_bench;
+
+pub mod evidence_report;

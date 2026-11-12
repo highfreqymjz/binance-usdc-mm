@@ -152,6 +152,16 @@ enum Mode {
         #[arg(long)]
         through: Option<u64>,
     },
+    /// Offline and read-only: data-quality report of an evidence WAL (in
+    /// place, sealed segments and archive/): hash chain, counts, connections
+    /// and disconnect reasons, book sequence continuity, snapshots, receive
+    /// clock, exchange-minus-receive time, silences and rates per data
+    /// category, faults. JSON on stdout, a summary on stderr; exits non-zero
+    /// when the chain is damaged.
+    EvidenceReport {
+        #[arg(long)]
+        wal: PathBuf,
+    },
     /// Offline WAL write benchmark of the disk under --dir: the service's
     /// journal path (evidence plus core WAL, evidence fsync barrier, group
     /// commit, segment rotation) for --records records, then its files are
@@ -447,6 +457,24 @@ fn run() -> Result<()> {
                 *through,
             )?;
             write_json(&mut std::io::stdout().lock(), &written)
+        }
+        Mode::EvidenceReport { wal } => {
+            let report = exchange_connectors::evidence_report::run(
+                &exchange_connectors::evidence_report::Options {
+                    wal: wal.clone(),
+                    venue: cli.venue,
+                    symbol: cli.symbol.clone(),
+                    maximum_record_bytes: cli.maximum_bytes,
+                },
+            )?;
+            write_json(&mut std::io::stdout().lock(), &report)?;
+            for line in report.summary() {
+                eprintln!("{line}");
+            }
+            if !report.verified() {
+                return Err("evidence WAL chain verification failed".into());
+            }
+            Ok(())
         }
         Mode::WalBench {
             dir,

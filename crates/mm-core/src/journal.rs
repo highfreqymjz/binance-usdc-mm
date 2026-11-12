@@ -438,6 +438,163 @@ pub fn prune_archive(path: &Path, limit: ArchiveLimit) -> Result<Vec<Pruned>> {
     }
     Ok(pruned)
 }
+/// What starts one journal file read on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileHeader {
+    /// Segment 0 of the journal (`BMMWAL01`/`BMMWAL02`), not a continuation
+    /// segment (`BMMWALS1`).
+    pub first_file: bool,
+    /// Sequence of the file's first record, and the frame hash it chains to.
+    pub first_sequence: u64,
+    pub previous_hash: [u8; 32],
+}
+/// Read-only validator of one journal file, segment 0 or any continuation
+/// segment, wherever it lies (in place or in `archive/`). Checksums and the
+/// chain inside the file are verified; linking files to each other is the
+/// caller's job (`FileHeader` against the previous file's `head`). A strict
+/// prefix of a final frame ends iteration and is reported by `torn`.
+pub struct FileReader {
+    file: std::io::BufReader<File>,
+    header: FileHeader,
+    format: Format,
+    max_record: usize,
+    offset: u64,
+    end: u64,
+    next: u64,
+    hash: [u8; 32],
+    torn: Option<(u64, u64)>,
+    done: bool,
+}
+impl FileReader {
+    /// `format` is the journal's (from its segment 0); a continuation
+    /// segment does not name it. It is used only to vet an incomplete final
+    /// frame.
+    pub fn open(path: &Path, max_record: usize, format: Option<Format>) -> Result<Self> {
+        check_capacity(max_record)?;
+        let mut file = File::open(path).map_err(err)?;
+        let end = file.metadata().map_err(err)?.len();
+        let mut magic = [0; 8];
+        file.read_exact(&mut magic).map_err(err)?;
+        let (format, header, offset) = if &magic == MAGIC {
+            (
+                Format::V1,
+                FileHeader {
+                    first_file: true,
+                    first_sequence: 1,
+                    previous_hash: [0; 32],
+                },
+                Format::V1.head(),
+            )
+        } else if &magic == MAGIC_V2 || &magic == SEGMENT_MAGIC {
+            if end < SEGMENT_HEADER {
+                return Err("journal header missing".into());
+            }
+            let mut rest = [0; (SEGMENT_HEADER - 8) as usize];
+            file.read_exact(&mut rest).map_err(err)?;
+            let first_file = &magic == MAGIC_V2;
+            (
+                if first_file {
+                    Format::V2
+                } else {
+                    format.unwrap_or(Format::V2)
+                },
+                FileHeader {
+                    first_file,
+                    first_sequence: u64::from_le_bytes(rest[..8].try_into().map_err(err)?),
+                    previous_hash: rest[8..].try_into().map_err(err)?,
+                },
+                SEGMENT_HEADER,
+            )
+        } else {
+            return Err("journal schema mismatch".into());
+        };
+        Ok(Self {
+            file: std::io::BufReader::with_capacity(1 << 20, file),
+            header,
+            format,
+            max_record,
+            offset,
+            end,
+            next: header.first_sequence,
+            hash: header.previous_hash,
+            torn: None,
+            done: false,
+        })
+    }
+    pub fn header(&self) -> FileHeader {
+        self.header
+    }
+    pub fn format(&self) -> Format {
+        self.format
+    }
+    /// Next sequence and last frame hash after the records read so far.
+    pub fn head(&self) -> (u64, [u8; 32]) {
+        (self.next, self.hash)
+    }
+    /// Offset and length of an incomplete final frame, once iteration ended.
+    pub fn torn(&self) -> Option<(u64, u64)> {
+        self.torn
+    }
+    /// File length when opened.
+    pub fn bytes(&self) -> u64 {
+        self.end
+    }
+    fn step(&mut self) -> Result<Option<Record>> {
+        let remaining = self.end - self.offset;
+        if remaining == 0 {
+            return Ok(None);
+        }
+        if remaining < 4 {
+            self.torn = Some((self.offset, remaining));
+            return Ok(None);
+        }
+        let mut len = [0; 4];
+        self.file.read_exact(&mut len).map_err(err)?;
+        let n = u32::from_le_bytes(len) as usize;
+        if n == 0 || n > self.max_record {
+            return Err("journal record bound".into());
+        }
+        let frame = n as u64 + FRAMING;
+        if remaining < frame {
+            let mut partial = vec![0; (remaining - 4) as usize];
+            self.file.read_exact(&mut partial).map_err(err)?;
+            check_torn(self.format, &partial, n, self.next, self.hash)?;
+            self.torn = Some((self.offset, remaining));
+            return Ok(None);
+        }
+        let mut bytes = vec![0; n];
+        self.file.read_exact(&mut bytes).map_err(err)?;
+        let mut hash = [0; 32];
+        self.file.read_exact(&mut hash).map_err(err)?;
+        if hash != <[u8; 32]>::from(Sha256::digest(&bytes)) {
+            return Err(format!(
+                "journal checksum failure at offset {}",
+                self.offset
+            ));
+        }
+        let record: Record = serde_json::from_slice(&bytes).map_err(err)?;
+        if record.sequence != self.next || record.previous_hash != self.hash {
+            return Err(format!("journal chain failure at offset {}", self.offset));
+        }
+        self.next = self.next.checked_add(1).ok_or("sequence overflow")?;
+        self.hash = hash;
+        self.offset += frame;
+        Ok(Some(record))
+    }
+}
+impl Iterator for FileReader {
+    type Item = Result<Record>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let step = self.step();
+        if !matches!(step, Ok(Some(_))) {
+            self.done = true;
+        }
+        step.transpose()
+    }
+}
 /// Sequential validator over the retained segments, each with a length
 /// snapshot taken when it is opened.
 struct Scan {
