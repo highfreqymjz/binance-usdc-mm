@@ -192,6 +192,8 @@ pub(crate) struct State {
     /// Bumped to end every private connection.
     pub private_generation: u64,
     pub depth_sequence: u64,
+    /// Interval of the book ticker, aggregate trade and mark frames.
+    pub ticker_every_ms: u64,
     /// Last public aggregate trade id.
     aggregate_trade: u64,
     rules: VecDeque<Rule>,
@@ -245,6 +247,7 @@ impl Binance {
             private: vec![],
             private_generation: 0,
             depth_sequence: 1_000,
+            ticker_every_ms: 1_000,
             aggregate_trade: 5_933_014,
             rules: VecDeque::new(),
             on_write: None,
@@ -1185,7 +1188,8 @@ impl ws::Connection for Market {
             due
         };
         let depth_due = self.public && due(&mut self.last_depth, 50);
-        let slow_due = due(&mut self.last_slow, 1_000);
+        let every = self.state.lock().unwrap().ticker_every_ms;
+        let slow_due = due(&mut self.last_slow, every);
         if !depth_due && !slow_due {
             return Some(vec![]);
         }

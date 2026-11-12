@@ -757,3 +757,37 @@ fn e2e_fault_deadman_receipt_after_the_delivery_budget_is_lost_not_armed_unverif
     );
     finished.assert_durable_before_send();
 }
+
+/// Known defect, kept failing (ignored) for the coordinator: every public
+/// ticker, aggregate trade and mark clears the kernel's account health
+/// (`Event::Ticker`, `Event::PublicTrade`, `Event::OfficialMark` set
+/// `health = None`), contrary to FINAL_SYSTEM_DESIGN 15.6.1 ("a degraded
+/// feed does not invalidate unrelated feeds"). Without account health the
+/// scheduler offers `RefreshHealth`, not `RenewDeadman`, so a renewal can
+/// only go out between a recovery commit and the next market frame. With
+/// ticker, trade and mark frames every 50 ms (live rates are higher) the
+/// renewals fall far behind `renewal_interval_ms`, silently (no
+/// `deadman_renewal_lost`): the venue countdown then lapses and quoting
+/// stays disarmed. Measured on loopback: 1 to 2 renewals in three
+/// intervals of 3.1 s, where the same test passes with the double's
+/// default 1 s cadence. Changing it changes the kernel's replay semantics,
+/// which needs a decision. Loopback, unverified live.
+#[test]
+#[ignore = "known defect: market frames clear account health; needs a coordinator decision"]
+fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.state.lock().unwrap().ticker_every_ms = 50;
+    let config = config(dir.path());
+    let interval = config.core.safety_policy.renewal_interval_ms();
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    let started = Instant::now();
+    run.wait_with("three renewal intervals", |_| {
+        started.elapsed() >= Duration::from_millis(3 * interval)
+    });
+    let finished = run.finish();
+    let renewals = finished.venue.count("POST", "/fapi/v1/countdownCancelAll");
+    // One at arming, then one per interval.
+    assert!(renewals >= 3, "{renewals} renewals in three intervals");
+}
