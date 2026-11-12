@@ -45,6 +45,10 @@ pub struct Session {
     /// and has not latched the halt itself.
     #[serde(skip)]
     clear_clock_halt_on_reconcile: bool,
+    /// The bound fee schedule expired during this run
+    /// (`expire_fee_schedule`): no quote is decided again until a restart.
+    #[serde(skip)]
+    fee_schedule_expired: Option<String>,
 }
 fn enabled() -> bool {
     true
@@ -95,6 +99,7 @@ impl Session {
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
+            fee_schedule_expired: None,
         })
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
@@ -197,6 +202,10 @@ impl Session {
         };
         if engine.state().model_fault.is_some() {
             return Ok(());
+        }
+        if self.fee_schedule_expired.is_some() {
+            // No decision and no rewarm; resting quotes are withdrawn.
+            return Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns);
         }
         if config.recovery.is_none()
             && let Some(reason) = engine.state().model_unavailable.clone()
@@ -707,6 +716,40 @@ impl Session {
     /// See `clear_shutdown_on_reconcile`.
     pub fn set_clear_shutdown_on_reconcile(&mut self, clear: bool) {
         self.clear_shutdown_on_reconcile = clear;
+    }
+    /// The bound fee schedule is no longer in effect (wall clock, checked by
+    /// the service): the fee gate cannot judge quotes any more. Takes the
+    /// model-outage path once (`Event::ModelUnavailable` with `reason`, which
+    /// abandons unsent posts and amends), then holds every new decision and
+    /// withdraws resting quotes through the cancel lane for the rest of the
+    /// run: model inputs do not rewarm it. A restart refuses to start until
+    /// the configuration carries a schedule in effect. Returns whether this
+    /// call latched it.
+    pub fn expire_fee_schedule(
+        &mut self,
+        engine: &mut Engine,
+        reason: &str,
+        now_ns: u64,
+    ) -> Result<bool> {
+        if self.fee_schedule_expired.is_some() {
+            return Ok(false);
+        }
+        self.fee_schedule_expired = Some(reason.to_owned());
+        let state = engine.state();
+        if state.model_fault.is_none()
+            && state.continuous.is_some()
+            && state.continuous_state.is_some()
+        {
+            engine.apply(Event::ModelUnavailable {
+                reason: reason.to_owned(),
+                now_ns,
+            })?;
+        }
+        Ok(true)
+    }
+    /// See `expire_fee_schedule`.
+    pub fn fee_schedule_expired(&self) -> Option<&str> {
+        self.fee_schedule_expired.as_deref()
     }
     /// See `clear_clock_halt_on_reconcile`.
     pub fn set_clear_clock_halt_on_reconcile(&mut self, clear: bool) {

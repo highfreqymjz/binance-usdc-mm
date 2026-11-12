@@ -1948,6 +1948,33 @@ pub(crate) fn run_with_clock(
                         .map_err(|_| "reactor clock overflow")?,
                 )
                 .ok_or("reactor clock overflow")?;
+            // The fee gate's schedule is valid by the wall clock, which the
+            // kernel cannot see: checked every turn, latched for the run.
+            if let Some(reason) = fee_schedule_lapse(&config.binding, wall() / 1_000_000)
+                && session.expire_fee_schedule(&mut engine, &reason, now)?
+            {
+                commit(&journal, &mut engine)?;
+                runlog.emit(
+                    Log::new(Category::Gate, Reason::FeeScheduleExpired)
+                        .wal_seq(engine.state().sequence)
+                        .value(
+                            "expires_ms",
+                            config
+                                .binding
+                                .contract
+                                .fee_schedule
+                                .as_ref()
+                                .and_then(|f| f.expires_ms)
+                                .unwrap_or(0),
+                        )
+                        .detail(&reason),
+                );
+                alerts.emit(
+                    crate::alerts::Kind::FeeScheduleExpired,
+                    &reason,
+                    Some(engine.state().sequence),
+                );
+            }
             let no_backlog = drained < config.maximum_batch_records && !checkpoint_cut;
             if no_backlog
                 && shutdown_deadline.is_none()
@@ -2216,6 +2243,25 @@ pub fn public_resubscribe_required(state: &mm_core::engine::State, receive_ns: u
             .system_health
             .as_ref()
             .is_none_or(|h| !h.book.is_usable(receive_ns))
+}
+/// Why the bound fee schedule is not in effect at wall time `wall_ms`, if it
+/// is not: expired, or (the wall clock stepped back) not yet effective.
+pub(crate) fn fee_schedule_lapse(binding: &Binding, wall_ms: u64) -> Option<String> {
+    let fees = binding.contract.fee_schedule.as_ref()?;
+    if let Some(expires) = fees.expires_ms.filter(|e| *e <= wall_ms) {
+        return Some(format!(
+            "fee schedule version {} expired at {expires} ms; new quotes are held and \
+             resting quotes withdrawn until a restart with a schedule in effect",
+            fees.version
+        ));
+    }
+    (fees.effective_ms > wall_ms).then(|| {
+        format!(
+            "fee schedule version {} is not in effect before {} ms; new quotes are held \
+             and resting quotes withdrawn until a restart with a schedule in effect",
+            fees.version, fees.effective_ms
+        )
+    })
 }
 /// Operator instructions for `clear_request_cooldown`, printed with its result.
 pub const CLEAR_COOLDOWN_GUIDE: &str = "Releases a persisted rate-limit cooldown so the \
@@ -3354,6 +3400,91 @@ mod public_restart_tests {
     }
 
     static WALL_OFFSET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The fee schedule is checked against the wall clock every turn: when it
+    /// expires mid-run the service latches it once (the session holds new
+    /// quotes and withdraws resting ones), logs and alerts it. A restart
+    /// with the expired schedule refuses to start.
+    #[test]
+    fn a_fee_schedule_expiring_mid_run_is_latched_logged_and_alerted() {
+        use std::sync::atomic::Ordering;
+        let t = tempfile::tempdir().unwrap();
+        let wall_ms = super::wall_ns() / 1_000_000;
+        let expires = wall_ms + 3_600_000;
+        let schedule = serde_json::json!({
+            "venue": "kraken", "instrument": "PF_XBTUSD", "account": "synthetic",
+            "source": "synthetic test schedule", "version": 3,
+            "effective_ms": 1, "expires_ms": expires,
+            "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
+            "fee_currency": "USD", "eligible": true, "rounding_scale": 8
+        });
+        let config = checkpointed(t.path(), |v| {
+            v["alerts"] = serde_json::json!({"file": t.path().join("alerts.jsonl")});
+            v["core_wal_checkpoint"]["enabled"] = false.into();
+            v["binding"]["contract"]["fee_schedule"] = schedule.clone();
+            v["core"]["contract"]["fee_schedule"] = schedule.clone();
+        });
+        static FEE_WALL_OFFSET_NS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let script: Script = |options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            std::thread::sleep(Duration::from_millis(100));
+            // The wall clock passes the expiry (two hours on).
+            FEE_WALL_OFFSET_NS.store(7_200 * 1_000_000_000, Ordering::Relaxed);
+            let until = Instant::now() + Duration::from_secs(10);
+            while !options.stop.load(Ordering::Relaxed) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Scripted(script)));
+        let wall = || super::wall_ns() + FEE_WALL_OFFSET_NS.load(Ordering::Relaxed);
+        super::run_with_clock(
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap(),
+            false,
+            Some(Duration::from_millis(600)),
+            None,
+            Arc::new(registry),
+            None,
+            &wall,
+        )
+        .unwrap();
+        let log = runlog(t.path());
+        let expired: Vec<_> = log
+            .iter()
+            .filter(|r| r["reason"] == "fee_schedule_expired")
+            .collect();
+        assert_eq!(expired.len(), 1, "latched once");
+        assert!(
+            expired[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("fee schedule version 3 expired at"),
+            "{}",
+            expired[0]
+        );
+        assert_eq!(expired[0]["values"]["expires_ms"], expires);
+        let alerts = alert_lines(t.path());
+        assert_eq!(
+            alerts
+                .iter()
+                .filter(|a| a["kind"] == "fee_schedule_expired")
+                .count(),
+            1
+        );
+        // Before the expiry nothing lapsed; at and after it, it has.
+        assert!(super::fee_schedule_lapse(&config.binding, expires - 1).is_none());
+        assert!(super::fee_schedule_lapse(&config.binding, expires).is_some());
+        // Not yet effective (the wall clock stepped back) lapses too.
+        assert!(super::fee_schedule_lapse(&config.binding, 0).is_some());
+        // A restart refuses the expired schedule.
+        let mut later = serde_json::to_value(&config).unwrap();
+        later["binding"]["contract"]["fee_schedule"]["expires_ms"] = (wall_ms - 1).into();
+        later["core"]["contract"]["fee_schedule"]["expires_ms"] = (wall_ms - 1).into();
+        let later: super::ConfigFile = serde_json::from_value(later).unwrap();
+        assert!(later.validate().unwrap_err().contains("fee schedule"));
+    }
 
     /// A host sleep seen through an injected wall clock: the backlog the
     /// old connection still delivers is dropped unjournaled, the book is
