@@ -1,0 +1,21 @@
+{
+  "feed": "balances",
+  "account": "7a641082-55c7-4411-a85f-930ec2e09617",
+  "holding": {},
+  "futures": {
+    "F-XBT:USD": {
+      "name": "F-XBT:USD",
+      "pair": "XBT/USD",
+      "unit": "XBT",
+      "portfolio_value": 0.1219368845,
+      "balance": 0.1219368845,
+      "maintenance_margin": 0.0,
+      "initial_margin": 0.0,
+      "available": 0.1219368845,
+      "unrealized_funding": 0.0,
+      "pnl": 0.0
+    }
+  },
+  "timestamp": 1640995200000,
+  "seq": 2
+}

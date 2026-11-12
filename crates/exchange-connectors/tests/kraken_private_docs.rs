@@ -1,0 +1,243 @@
+//! Kraken private feeds driven with the official documentation examples
+//! (`tests/fixtures/kraken/private`, see its README) through the real
+//! `Session`. Documentation examples, not live or demo frames: these tests
+//! show how the code treats the documented shapes, and are not evidence that
+//! the live feed has them (not verified against a live or demo account).
+
+use exchange_connectors::{
+    Environment, Venue, execution::Binding, reconcile::Coverage, session::Session,
+};
+use mm_core::{
+    contracts::{Capabilities, Contract},
+    engine::{Config, Engine},
+    joint::controller::Identity,
+    request_budget::{Limit, ManagedRequests},
+    risk::RiskMandate,
+    safety::Policy,
+};
+use std::collections::BTreeMap;
+use tempfile::TempDir;
+use trading_types::Units;
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/fixtures/kraken/private/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+/// Units of `examples/kraken-service.json` (PF_XBTUSD), on `instrument`.
+fn binding(instrument: &str) -> Binding {
+    Binding {
+        venue: Venue::Kraken,
+        environment: Environment::Demo,
+        deployment: "synthetic-test-only".into(),
+        contract: Contract {
+            identity: Identity {
+                venue: "kraken".into(),
+                account: "synthetic".into(),
+                instrument: instrument.into(),
+                settlement_currency: "USD".into(),
+                rules_version: 1,
+                model_version: 1,
+                mandate_version: 1,
+            },
+            limits: trading_types::rules::LimitRules {
+                symbol: instrument.into(),
+                version: 1,
+                units: Units {
+                    price_decimals: 1,
+                    quantity_decimals: 3,
+                    tick: 5,
+                    lot: 1,
+                },
+                min_price: 5,
+                max_price: 0,
+                min_quantity: 1,
+                max_quantity: 100000,
+                min_notional_product_atoms: 0,
+            },
+            market_limits: None,
+            multiplier_numerator: 1,
+            multiplier_denominator: 1,
+            money_decimals: 4,
+            capabilities: Capabilities {
+                post_only: true,
+                cancel: true,
+                amend_loses_priority: true,
+                reduce_only_limit: true,
+                reduce_only_market: false,
+            },
+            initial_margin_numerator: 1,
+            initial_margin_denominator: 10,
+            maintenance: vec![mm_core::risk::Bracket {
+                floor: 0,
+                cap: i128::MAX,
+                rate_numerator: 1,
+                rate_denominator: 100,
+                cumulative: 0,
+            }],
+            exit_reserve_numerator: 1,
+            exit_reserve_denominator: 100,
+            fee_schedule: None,
+            price_band: None,
+        },
+    }
+}
+
+fn config(b: &Binding) -> Config {
+    Config {
+        contract: b.contract.clone(),
+        mandate: RiskMandate {
+            capital_product_atoms: 10000000,
+            protected_product_atoms: 0,
+            maximum_loss_product_atoms: 100000,
+            max_absolute_quantity_atoms: 100000,
+            experiment_loss_product_atoms: 0,
+            provenance: "synthetic".into(),
+        },
+        initial_cash: 10000000,
+        maximum_orders: 100,
+        maximum_book_levels: 100,
+        maximum_frame_facts: 100,
+        maximum_sources: 20,
+        maximum_commands: 100,
+        requests: ManagedRequests::new(
+            1,
+            BTreeMap::from([(
+                "account".into(),
+                Limit {
+                    window_ms: 60000,
+                    capacity: 100,
+                },
+            )]),
+            ["place", "cancel", "amend", "reduce"]
+                .into_iter()
+                .map(|s| (s.into(), BTreeMap::from([("account".into(), 1)])))
+                .collect(),
+            100,
+            100,
+        )
+        .unwrap(),
+        safety_policy: Policy {
+            provenance: "synthetic".into(),
+            health_ttl_ms: 1000,
+            countdown_ms: 10000,
+            delivery_budget_ms: 100,
+        },
+        fee_gate: Default::default(),
+        price_band_gate: Default::default(),
+    }
+}
+
+fn setup(instrument: &str) -> (TempDir, Engine, Session) {
+    let binding = binding(instrument);
+    let config = config(&binding);
+    let dir = TempDir::new().unwrap();
+    let engine = Engine::create(&dir.path().join("core.wal"), config, 1 << 20).unwrap();
+    let session = Session::new(binding, &engine, Default::default()).unwrap();
+    (dir, engine, session)
+}
+
+fn halted(engine: &Engine, reason: &str) -> bool {
+    engine.state().halted.contains(reason)
+}
+
+/// The first frame of each of the four subscribed feeds, as documented:
+/// `fills_snapshot`, `open_orders_snapshot`, `balances_snapshot`, and
+/// `open_positions` (whose snapshot has no `_snapshot` suffix). Once all four
+/// have arrived the private stream is ready.
+///
+/// Bound to PF_XRPUSD, an instrument with no fill and no order in the
+/// examples, so only the readiness rule is exercised here. Before the fix
+/// this failed with `private_ready()` false after all four frames: the
+/// session recorded a snapshot only for feeds ending in `_snapshot`.
+#[test]
+fn the_four_documented_first_frames_make_the_private_stream_ready() {
+    let (_dir, mut engine, mut session) = setup("PF_XRPUSD");
+    let frames = [
+        "fills_snapshot.json",
+        "open_orders_snapshot.json",
+        "open_positions.json",
+        "balances_snapshot.json",
+    ];
+    for (i, name) in frames.iter().enumerate() {
+        assert!(!session.private_ready(), "ready before {name}");
+        session
+            .private(&mut engine, &fixture(name), 10 + i as u64)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    assert!(session.private_ready());
+    assert!(!halted(&engine, "private_evidence_invalid"));
+}
+
+/// Readiness needs every feed: three of the four are not enough, whatever
+/// order they come in.
+#[test]
+fn readiness_waits_for_every_feed() {
+    let all = [
+        "fills_snapshot.json",
+        "open_orders_snapshot.json",
+        "open_positions.json",
+        "balances_snapshot.json",
+    ];
+    for missing in all {
+        let (_dir, mut engine, mut session) = setup("PF_XRPUSD");
+        for name in all.iter().filter(|n| **n != missing) {
+            session.private(&mut engine, &fixture(name), 10).unwrap();
+        }
+        assert!(!session.private_ready(), "ready without {missing}");
+    }
+}
+
+/// Deltas do not stand in for a snapshot: the documented balances, open
+/// orders and fills deltas never make the stream ready on their own.
+#[test]
+fn deltas_are_not_snapshots() {
+    let (_dir, mut engine, mut session) = setup("PF_XRPUSD");
+    for name in [
+        "open_orders_new.json",
+        "open_orders_cancelled.json",
+        "balances_holding_wallet_delta.json",
+        "balances_multi_collateral_delta.json",
+        "balances_single_collateral_delta.json",
+    ] {
+        session
+            .private(&mut engine, &fixture(name), 10)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    assert!(!session.private_ready());
+}
+
+/// A feed name the documentation does not have is refused, including the
+/// `open_positions_snapshot` the code once accepted.
+#[test]
+fn an_undocumented_feed_name_is_refused() {
+    let (_dir, mut engine, mut session) = setup("PF_XRPUSD");
+    let mut frame: serde_json::Value =
+        serde_json::from_slice(&fixture("open_positions.json")).unwrap();
+    frame["feed"] = "open_positions_snapshot".into();
+    let raw = serde_json::to_vec(&frame).unwrap();
+    assert!(session.private(&mut engine, &raw, 10).is_err());
+    assert!(halted(&engine, "private_evidence_invalid"));
+}
+
+/// Coverage that matches the fresh engine (flat, initial cash), so a
+/// reconciliation that reports no issue clears the clearable halts.
+#[allow(dead_code)]
+fn clean_coverage(engine: &Engine, watermarks: BTreeMap<String, u64>) -> Coverage {
+    Coverage {
+        started_ns: engine.state().clock_ns,
+        completed_ns: engine.state().clock_ns + 1,
+        private_watermarks: watermarks,
+        fills_complete: true,
+        cash_complete: true,
+        orders_complete: true,
+        equivalent_cash: engine.state().ledger.cash_product_atoms,
+        position: engine.state().ledger.position,
+        evidence_hashes: vec![
+            "0000000000000000000000000000000000000000000000000000000000000000".into(),
+        ],
+    }
+}

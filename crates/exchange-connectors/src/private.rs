@@ -135,9 +135,10 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
                     });
                 }
             }
-            Some(
-                "open_positions" | "open_positions_snapshot" | "balances" | "balances_snapshot",
-            ) => {}
+            // The documented feed names: `open_positions` has no `_snapshot`
+            // variant (its snapshot uses `open_positions` itself).
+            // https://docs.kraken.com/exchange/api-reference/futures-websocket/open_position
+            Some("open_positions" | "balances" | "balances_snapshot") => {}
             _ => return Err("unsupported Kraken private feed".into()),
         }
     } else if v["e"] == "ORDER_TRADE_UPDATE" {

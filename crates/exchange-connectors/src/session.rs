@@ -130,6 +130,8 @@ impl Session {
         });
         Ok(())
     }
+    /// Kraken: the first (snapshot) frame of each subscribed private feed has
+    /// been committed in this connection. Binance: the private transport is up.
     pub fn private_ready(&self) -> bool {
         if self.binding.venue == Venue::Kraken {
             ["fills", "open_orders", "open_positions", "balances"]
@@ -526,7 +528,14 @@ impl Session {
         };
         let source = format!("private/{}", source.trim_end_matches("_snapshot"));
         let mut next = self.clone();
-        if v["feed"].as_str().is_some_and(|s| s.ends_with("_snapshot")) {
+        if v["feed"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("_snapshot") || s == "open_positions")
+        {
+            // Kraken documents `fills_snapshot`, `open_orders_snapshot` and
+            // `balances_snapshot`, but the snapshot of `open_positions` keeps
+            // the feed name itself (the page documents only that full-list
+            // message). Its first frame is therefore the snapshot.
             next.private_snapshots.insert(source.clone());
         }
 
