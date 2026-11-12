@@ -336,10 +336,15 @@ fn run() -> Result<()> {
                 Duration::from_millis(cli.timeout_ms),
                 cli.maximum_bytes,
             )?;
-            let credentials = if matches!(query, Query::Instruments | Query::Book) {
-                None
-            } else {
+            // Public reads (instruments, book, mark, server time) never load
+            // credentials; the wire table says which queries are signed.
+            let credentials = if client
+                .query_wire(*query, &cli.symbol, client_id.as_deref())?
+                .1
+            {
                 Some(Credentials::from_env(cli.venue)?)
+            } else {
+                None
             };
             let r = client.query(
                 *query,
@@ -352,7 +357,7 @@ fn run() -> Result<()> {
                 serde_json::from_slice(&r.body).map_err(|_| "non-JSON REST response")?;
             write_json(
                 &mut std::io::stdout().lock(),
-                &serde_json::json!({"venue":cli.venue,"environment":cli.environment,"status":r.status,"payload":payload}),
+                &serde_json::json!({"venue":cli.venue,"environment":cli.environment,"status":r.status,"counters":r.counters,"payload":payload}),
             )?;
             if !(200..300).contains(&r.status)
                 || payload.get("error").is_some()
