@@ -195,6 +195,7 @@ fn reconciled_engine(b: &Binding, dir: &std::path::Path) -> Engine {
                 complete_cash: true,
                 position: 0,
                 equivalent_cash: engine.state().ledger.cash_product_atoms,
+                equivalent_cash_tolerance: 0,
                 money_decimals: b.contract.money_decimals,
                 orders: vec![],
                 evidence_hash: "f".repeat(64),

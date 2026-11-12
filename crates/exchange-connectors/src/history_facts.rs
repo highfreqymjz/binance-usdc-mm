@@ -32,6 +32,13 @@ pub fn fills(
                 return Err("foreign historical trade".into());
             }
             let order_id = text(&row["orderId"])?;
+            let (fee, fee_residual) = if row["commissionAsset"].as_str()
+                == Some(&binding.contract.identity.settlement_currency)
+            {
+                crate::private::fee(&row["commission"], binding.contract.money_decimals)?
+            } else {
+                (None, 0)
+            };
             Fill {
                 external_id: text(&row["id"])?,
                 client_id: order_clients.get(&order_id).cloned(),
@@ -44,13 +51,8 @@ pub fn fills(
                 },
                 quantity: decimal(&row["qty"], scale.quantity_decimals)?,
                 price: decimal(&row["price"], scale.price_decimals)?,
-                fee: if row["commissionAsset"].as_str()
-                    == Some(&binding.contract.identity.settlement_currency)
-                {
-                    Some(money(&row["commission"], binding.contract.money_decimals)?)
-                } else {
-                    None
-                },
+                fee,
+                fee_residual,
                 fee_currency: row["commissionAsset"].as_str().map(str::to_owned),
                 event_ms: row["time"].as_u64().ok_or("missing trade time")?,
                 evidence_hash: evidence_hash.clone(),
@@ -76,6 +78,7 @@ pub fn fills(
                 quantity: decimal(&e["quantity"], scale.quantity_decimals)?,
                 price: decimal(&e["price"], scale.price_decimals)?,
                 fee: None,
+                fee_residual: 0,
                 fee_currency: None,
                 event_ms: e["timestamp"].as_u64().ok_or("missing execution time")?,
                 evidence_hash: evidence_hash.clone(),
@@ -268,15 +271,18 @@ pub fn enrich_fees(
                 return Err("foreign fee log contract".into());
             }
             let id = text(&row["execution"])?;
-            let fee = money(&row["fee"], binding.contract.money_decimals)?;
+            // Rounded like the private stream's fee, so both report the
+            // same booked fee and residual for one execution.
+            let fee = crate::private::fee(&row["fee"], binding.contract.money_decimals)?;
             if fees.insert(id, fee).is_some() {
                 return Err("ambiguous duplicate fee log execution".into());
             }
         }
     }
     for fill in &mut evidence.fills {
-        if let Some(fee) = fees.get(&fill.external_id) {
-            fill.fee = Some(*fee);
+        if let Some((fee, residual)) = fees.get(&fill.external_id) {
+            fill.fee = *fee;
+            fill.fee_residual = *residual;
             fill.fee_currency = Some(binding.contract.identity.settlement_currency.clone());
         }
     }
@@ -351,6 +357,7 @@ mod order_event_tests {
                 cash_complete: true,
                 orders_complete: true,
                 equivalent_cash: engine.state().ledger.cash_product_atoms,
+                equivalent_cash_tolerance: 0,
                 position: 0,
                 evidence_hashes: vec!["a".repeat(64)],
             },

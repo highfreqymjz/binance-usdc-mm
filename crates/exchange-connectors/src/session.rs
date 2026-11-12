@@ -130,6 +130,8 @@ impl Session {
         });
         Ok(())
     }
+    /// Kraken: the first (snapshot) frame of each subscribed private feed has
+    /// been committed in this connection. Binance: the private transport is up.
     pub fn private_ready(&self) -> bool {
         if self.binding.venue == Venue::Kraken {
             ["fills", "open_orders", "open_positions", "balances"]
@@ -526,47 +528,60 @@ impl Session {
         };
         let source = format!("private/{}", source.trim_end_matches("_snapshot"));
         let mut next = self.clone();
-        if v["feed"].as_str().is_some_and(|s| s.ends_with("_snapshot")) {
+        if v["feed"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("_snapshot") || s == "open_positions")
+        {
+            // Kraken documents `fills_snapshot`, `open_orders_snapshot` and
+            // `balances_snapshot`, but the snapshot of `open_positions` keeps
+            // the feed name itself (the page documents only that full-list
+            // message). Its first frame is therefore the snapshot.
             next.private_snapshots.insert(source.clone());
         }
 
+        // Kraken documents `seq` only as "The subscription message sequence
+        // number" (its snapshot example has 36 then 39), with no promise that
+        // consecutive fills are consecutive numbers. So the only check here is
+        // that every delta fill is above the highest `seq` already seen; a
+        // jump is accepted. This cannot detect a lost delta: that is caught by
+        // the periodic reconciliation, which reads the fill history and the
+        // account position over REST and refuses to clear on any difference.
+        // The snapshot anchors the sequence even when it is empty (a new
+        // account), at 0: documented `seq` values are positive.
         if self.binding.venue == Venue::Kraken && v["feed"] == "fills_snapshot" {
-            let max = v["fills"]
-                .as_array()
-                .ok_or("missing fills snapshot")?
-                .iter()
-                .filter_map(|f| f["seq"].as_u64())
-                .max();
-            if let Some(seq) = max {
-                next.private_sequences.insert(source.clone(), seq);
+            let mut max = 0;
+            for fill in v["fills"].as_array().ok_or("missing fills snapshot")? {
+                let seq = fill["seq"]
+                    .as_u64()
+                    .ok_or("missing private fill sequence")?;
+                max = max.max(seq);
             }
+            next.private_sequences.insert(source.clone(), max);
         } else if self.binding.venue == Venue::Kraken && v["feed"] == "fills" {
+            let Some(&old) = next.private_sequences.get(&source) else {
+                engine.apply(Event::Trip {
+                    reason: "private_sequence_unanchored".into(),
+                })?;
+                return Err("private sequence anchor requires overlapping recovery".into());
+            };
+            let mut highest = old;
             for fill in v["fills"].as_array().ok_or("missing fills")? {
                 let seq = fill["seq"]
                     .as_u64()
                     .ok_or("missing private fill sequence")?;
-                if let Some(old) = next.private_sequences.get(&source) {
-                    if seq > *old && old.checked_add(1) != Some(seq) {
-                        engine.apply(Event::Trip {
-                            reason: "private_stream_gap".into(),
-                        })?;
-                        return Err("private sequence gap requires overlapping recovery".into());
-                    }
-                } else {
+                // Fills of one message may share its sequence number; each
+                // must still be above everything seen before this message.
+                if seq <= old {
                     engine.apply(Event::Trip {
-                        reason: "private_sequence_unanchored".into(),
+                        reason: "private_stream_gap".into(),
                     })?;
-                    return Err("private sequence anchor requires overlapping recovery".into());
+                    return Err("private sequence not increasing; overlapping recovery".into());
                 }
-                let old = next
-                    .private_sequences
-                    .get(&source)
-                    .copied()
-                    .ok_or("private sequence anchor missing")?;
-                next.private_sequences.insert(source.clone(), old.max(seq));
+                highest = highest.max(seq);
             }
+            next.private_sequences.insert(source.clone(), highest);
         }
-        let facts = next.fills.facts(&self.binding, engine.state(), &evidence)?;
+        let (facts, external) = next.fills.facts(&self.binding, engine.state(), &evidence)?;
         let sequence = engine
             .state()
             .source_sequences
@@ -588,7 +603,10 @@ impl Session {
             continuous: None,
         };
         let mut seq = next.canonical(engine, frame, apply_ns)?;
-        if !evidence.orders.is_empty()
+        // A fill of an order this system did not place (`FillRegistry::facts`)
+        // leaves the position unconfirmed: reconcile before any new risk.
+        if external > 0
+            || !evidence.orders.is_empty()
             || matches!(v["feed"].as_str(), Some("open_positions" | "balances"))
             || matches!(v["e"].as_str(), Some("ACCOUNT_UPDATE" | "MARGIN_CALL"))
         {
@@ -687,7 +705,7 @@ impl Session {
         now_ns: u64,
     ) -> Result<u64> {
         let mut registry = self.fills.clone();
-        let mut facts = registry.facts(&self.binding, engine.state(), evidence)?;
+        let (mut facts, external) = registry.facts(&self.binding, engine.state(), evidence)?;
         facts.extend(extra);
         let source = "private/history";
         let sequence = engine
@@ -710,6 +728,15 @@ impl Session {
             delivered: None,
             continuous: None,
         })))?;
+        // As on the stream: the reconciliation that follows decides whether
+        // the account still agrees with the ledger.
+        let sequence = if external > 0 {
+            engine.apply(Event::Trip {
+                reason: "account_refresh_required".into(),
+            })?
+        } else {
+            sequence
+        };
         self.fills = registry;
         Ok(sequence)
     }
@@ -760,6 +787,9 @@ impl Session {
         let mut halts = vec![
             "private_evidence_invalid",
             "private_stream_gap",
+            // A delta before its snapshot: a complete reconciliation covers
+            // whatever the unanchored stream could have missed.
+            "private_sequence_unanchored",
             "private_snapshot_missing",
             "private_connection_lost",
             "account_refresh_required",

@@ -303,10 +303,14 @@ impl Client {
             (Venue::Kraken, Query::OpenOrders) => ("GET", "/derivatives/api/v3/openorders", true),
             (Venue::Kraken, Query::Fills) => ("GET", "/derivatives/api/v3/fills", true),
             (Venue::Kraken, Query::Order) => {
+                // `cliOrdIds` is a query parameter of type array of string
+                // with no `style`/`explode`, so OpenAPI 3.1's defaults apply
+                // (`form`, exploded: one `cliOrdIds=<id>` pair per element).
+                // For one id the non-exploded form gives the same pair. Not
+                // verified against the live venue.
                 params.insert(
                     "cliOrdIds".into(),
-                    serde_json::to_string(&[client_id.ok_or("missing client order id")?])
-                        .map_err(|e| e.to_string())?,
+                    client_id.ok_or("missing client order id")?.to_owned(),
                 );
                 ("POST", "/derivatives/api/v3/orders/status", true)
             }

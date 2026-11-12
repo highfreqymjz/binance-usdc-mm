@@ -28,9 +28,11 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// - 2: `joint::qvi::Decision` carries `advantage` and `epsilon_a`.
 /// - 3: `request_budget::RequestBudget` carries `throttle` and `throttle_streak`.
 /// - 4: `Config` carries `price_band_gate`; `Contract` may carry `price_band`.
-/// - 5: `safety::Safety` carries `confirmed`; `safety::Policy` may carry
+/// - 5: `ledger::Trade` may carry `fee_residual` (the exact rounding of a fee
+///   reported finer than the money unit).
+/// - 6: `safety::Safety` carries `confirmed`; `safety::Policy` may carry
 ///   `renewal_interval_ms`.
-pub const STATE_VERSION: u32 = 5;
+pub const STATE_VERSION: u32 = 6;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 

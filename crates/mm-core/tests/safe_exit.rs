@@ -113,6 +113,7 @@ fn snapshot(engine: &Engine, now: u64, orders: Vec<mm_core::recovery::OrderFact>
         complete_cash: true,
         position: engine.state().ledger.position,
         equivalent_cash: engine.state().ledger.cash_product_atoms,
+        equivalent_cash_tolerance: 0,
         money_decimals: engine.state().config.contract.money_decimals,
         orders,
         evidence_hash: "f".repeat(64),
@@ -343,6 +344,7 @@ fn fill(order_id: u64, id: u64, side: i64, quantity: i64, fee: Option<i128>) -> 
             quantity,
             price: 495,
             fee,
+            fee_residual: 0,
         },
     }
 }
@@ -2237,10 +2239,14 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 5;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v5.ckpt");
-/// The checkpoint pinned for version 4 (before the deadman renewal
+const STATE_FIXTURE_VERSION: u32 = 6;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v6.ckpt");
+/// The checkpoint pinned for version 5 (before the deadman renewal
 /// interval), kept to show it is refused as another structure.
+const STATE_FIXTURE_V5: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v5.ckpt");
+/// The checkpoint pinned for version 4 (before a ledger trade could carry
+/// its fee rounding residual), kept to show it is refused as another
+/// structure.
 const STATE_FIXTURE_V4: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v4.ckpt");
 /// The checkpoint pinned for version 3 (before the kernel configuration
 /// carried the price band gate), kept to show it is refused as another
@@ -2335,12 +2341,13 @@ fn a_version_2_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     }
 }
 
-/// The checkpoints pinned for versions 3 and 4 are refused as of another
+/// The checkpoints pinned for versions 3, 4 and 5 are refused as of another
 /// structure, never as damaged.
 #[test]
-fn a_version_3_or_4_checkpoint_is_refused_as_incompatible_not_as_damaged() {
+fn a_version_3_4_or_5_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     refused_as_incompatible(STATE_FIXTURE_V3, 3);
     refused_as_incompatible(STATE_FIXTURE_V4, 4);
+    refused_as_incompatible(STATE_FIXTURE_V5, 5);
 }
 fn refused_as_incompatible(path: &str, version: u32) {
     let bytes = std::fs::read(path).unwrap();
@@ -2647,4 +2654,77 @@ fn archived_segments_are_pruned_only_while_the_retained_checkpoints_are_valid() 
     let copy = crash_copy(&f, "pruned");
     let r = resumed(&copy.0);
     assert_eq!(r.origin.checkpoint, Some(last.sequence));
+}
+
+/// A fee the venue reports with more decimals than the money unit is booked
+/// rounded to the atom, with the exact difference (`fee_residual`, 1e-18
+/// money units). Reconciliation compares the account's equivalent cash with
+/// the ledger's exact cash (booked minus the residual), within the account's
+/// stated tolerance: so the rounding is neither lost nor allowed to grow
+/// with the number of fills.
+#[test]
+fn reconciliation_uses_the_exact_fee_behind_a_rounded_one() {
+    let mut f = posted("residual", config(false, true));
+    let md = f.engine.state().config.contract.money_decimals;
+    let atom = 10i128.pow(u32::from(18 - md));
+    // The reported fee is 0.4 atom above the booked 2 atoms.
+    let residual = atom * 4 / 10;
+    f.engine.take_command(1, MS, TIME).unwrap();
+    f.engine.apply(receipt(1, 1, 0, false)).unwrap();
+    f.engine
+        .apply(Event::Fill {
+            order_id: 1,
+            trade: Trade {
+                symbol: "BTCUSDC".into(),
+                id: 7,
+                side: 1,
+                quantity: 1,
+                price: 495,
+                fee: Some(2),
+                fee_residual: residual,
+            },
+        })
+        .unwrap();
+    assert_eq!(f.engine.state().ledger.fee_residual(), residual);
+    let booked = f.engine.state().ledger.cash_product_atoms;
+    let reconcile = |f: &mut Fixture, cash: i128, tolerance: i128| {
+        let mut event = snapshot(&f.engine, 2 * MS, vec![filled_fact(&f.engine)]);
+        if let Event::Reconciliation(s) = &mut event {
+            s.equivalent_cash = cash;
+            s.equivalent_cash_tolerance = tolerance;
+        }
+        f.engine.apply(event).unwrap();
+        f.engine.state().recovery.as_ref().unwrap().issues.clone()
+    };
+    // Exact cash is booked - 0.4 atom: an account reporting the booked
+    // atoms exactly (no tolerance) disagrees with it.
+    let issues = reconcile(&mut f, booked, 0);
+    assert!(
+        issues.contains(&"equivalent_cash_difference".to_string()),
+        "{issues:?}"
+    );
+    // Within one atom of tolerance it agrees; two atoms off it does not.
+    assert!(reconcile(&mut f, booked, 1).is_empty());
+    assert!(reconcile(&mut f, booked - 1, 1).is_empty());
+    assert!(!reconcile(&mut f, booked + 2, 1).is_empty());
+    assert!(!reconcile(&mut f, booked, -1).is_empty());
+
+    // The residual survives a round trip (recounted on deserialization).
+    let ledger = &f.engine.state().ledger;
+    let back: mm_core::ledger::Ledger =
+        serde_json::from_str(&serde_json::to_string(ledger).unwrap()).unwrap();
+    assert_eq!(back.fee_residual(), residual);
+
+    // The same execution reported with another residual is a conflict.
+    let mut ledger = back;
+    let conflict = ledger.trade(Trade {
+        symbol: "BTCUSDC".into(),
+        id: 7,
+        side: 1,
+        quantity: 1,
+        price: 495,
+        fee: Some(2),
+        fee_residual: residual - 1,
+    });
+    assert!(conflict.is_err());
 }

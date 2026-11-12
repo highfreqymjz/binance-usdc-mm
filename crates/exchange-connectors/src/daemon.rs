@@ -2676,6 +2676,7 @@ mod stop_tests {
                 cash_complete: true,
                 orders_complete: true,
                 equivalent_cash: engine.state().ledger.cash_product_atoms,
+                equivalent_cash_tolerance: 0,
                 position: 0,
                 evidence_hashes: vec!["0".repeat(64)],
             };
@@ -4546,8 +4547,14 @@ mod overload_tests {
                 v["queue_capacity"] = example["queue_capacity"].clone();
                 v["wal_group_commit"] = example["wal_group_commit"].clone();
                 // Queue capacity is under test, not the backlog age bound of
-                // a slow debug build.
+                // a slow debug build, nor the loop-gap bound that a slow or
+                // busy host can pass while it drains the burst (a clock jump
+                // sheds the backlog, which is not what this test is about).
                 v["public_overload"]["maximum_backlog_ms"] = 600_000.into();
+                v["clock_jump"] = serde_json::json!({
+                    "maximum_skew_ms": 300_000,
+                    "maximum_loop_gap_ms": 600_000
+                });
             },
         );
         let report = run.report.as_ref().unwrap();
