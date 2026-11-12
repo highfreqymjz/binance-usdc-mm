@@ -1814,3 +1814,134 @@ fn e2e_fault_cancel_of_a_filled_order_2011_converges_unverified_live() {
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
+/// Scenario 5: the one placement goes out and its answer never comes (the
+/// connection is reset): the command becomes unknown (`command_unknown`,
+/// sent) and is never placed again.
+fn placement_timeout(executed: bool) -> Run {
+    let mut run = quoting_run(
+        1,
+        |v| {
+            v.inject(
+                "POST",
+                "/fapi/v1/order",
+                1,
+                Inject::Transport {
+                    execute: executed,
+                    fault: Fault::Reset,
+                },
+            )
+        },
+        |_| {},
+        None,
+    );
+    run.wait_with("the unknown placement", |run| {
+        lines_of(run.dir.path(), "command_unknown")
+            .iter()
+            .any(|l| l["command"] == 1 && l["values"]["sent"] == 1)
+    });
+    run
+}
+fn never_placed_again(finished: &Finished) {
+    assert_eq!(
+        finished.venue.count("POST", "/fapi/v1/order"),
+        1,
+        "placed again\n{}",
+        finished.diagnostics
+    );
+    assert_no(finished, &["halt_driver_failure"]);
+    quoting_invariants(finished);
+}
+/// Scenario 5a: the placement reached the venue and rests; only its answer
+/// was lost. The kernel's exit cancels that client id while the placement
+/// is unknown; the cancel's answer and the next full reconciliation
+/// resolve it: the order is cancelled at the venue and terminal in the
+/// kernel, no command is left unknown, the account flat and reconciled.
+/// Loopback, not verified against the live venue.
+#[test]
+fn e2e_fault_placement_answer_lost_after_execution_is_resolved_not_resent_unverified_live() {
+    let mut run = placement_timeout(true);
+    let lines = runlog_lines(run.dir.path()).len();
+    run.wait_with("the order resolved and reconciled", |run| {
+        peek(run).is_some_and(|e| {
+            let s = e.state();
+            s.orders.get(&1).is_some_and(|o| o.order.terminal)
+                && s.commands.values().all(|c| {
+                    !matches!(
+                        c.status,
+                        mm_core::engine::CommandStatus::Unknown
+                            | mm_core::engine::CommandStatus::Attempted
+                    )
+                })
+        }) && completions(&runlog_lines(run.dir.path()))
+            .iter()
+            .any(|(light, i)| !light && *i >= lines)
+    });
+    let finished = run.finish();
+    let post = first(&finished, "POST", "/fapi/v1/order");
+    let cancel = first(&finished, "DELETE", "/fapi/v1/order");
+    assert_eq!(
+        cancel.parameters["origClientOrderId"],
+        post.parameters["newClientOrderId"]
+    );
+    let at_venue = venue_orders(&finished);
+    assert_eq!(at_venue.len(), 1, "{}", finished.diagnostics);
+    assert_eq!(at_venue[0].status, "CANCELED", "{}", finished.diagnostics);
+    let engine = finished.engine();
+    assert!(engine.state().orders[&1].order.terminal);
+    assert_eq!(engine.state().orders[&1].order.filled, 0);
+    assert_eq!(engine.state().ledger.position, 0);
+    never_placed_again(&finished);
+}
+/// Scenario 5b: the placement never reached the matching engine (reset
+/// before execution). Each full cycle queries that client id and the venue
+/// answers -2013 (no such order). A not-found answer is no evidence either
+/// way (FINAL_SYSTEM_DESIGN 15.2, `auto_recovery` Lookups): the command
+/// stays unknown, every cycle reports it, the account stays locked and
+/// nothing is placed again. Safe direction; the account then needs an
+/// operator (no automatic proof that the write was never executed).
+/// Loopback, not verified against the live venue.
+#[test]
+fn e2e_fault_placement_lost_before_execution_stays_unknown_not_resent_unverified_live() {
+    let mut run = placement_timeout(false);
+    let lines = runlog_lines(run.dir.path()).len();
+    run.wait_with("two full cycles that find it unresolved", |run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .skip(lines)
+            .filter(|l| {
+                l["reason"] == "recovery_mismatch"
+                    && l["detail"]
+                        .as_str()
+                        .is_some_and(|d| d.contains("missing_known_order:1"))
+            })
+            .count()
+            >= 2
+    });
+    let finished = run.finish();
+    let post = first(&finished, "POST", "/fapi/v1/order");
+    let queries: Vec<Logged> = finished
+        .venue
+        .log()
+        .into_iter()
+        .filter(|l| l.method == "GET" && l.path == "/fapi/v1/order")
+        .collect();
+    assert!(queries.len() >= 2, "{}", finished.diagnostics);
+    for query in &queries {
+        assert_eq!(
+            query.parameters["origClientOrderId"],
+            post.parameters["newClientOrderId"]
+        );
+        assert_eq!(query.status, 400);
+        assert!(query.at_ms >= post.at_ms);
+    }
+    assert!(venue_orders(&finished).is_empty());
+    let engine = finished.engine();
+    assert!(!engine.state().orders[&1].order.terminal);
+    assert_eq!(
+        engine.state().commands[&1].status,
+        mm_core::engine::CommandStatus::Unknown
+    );
+    assert_eq!(finished.venue.count("DELETE", "/fapi/v1/order"), 0);
+    assert!(!finished.report().clean_shutdown);
+    never_placed_again(&finished);
+}
