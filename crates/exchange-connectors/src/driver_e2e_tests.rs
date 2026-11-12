@@ -891,22 +891,17 @@ const BID_TICKS: i64 = 199;
 /// Unblocked by review 7 defects A (market frames cleared account health)
 /// and B (a prepared, never-sent bid failed reconciliation), and by the
 /// write-before-send check now accepting the unknown status a resume gives
-/// an attempt in flight. Still ignored in debug builds: the synthetic
-/// release asks for a review every 10 ms and a debug-build decision takes
-/// 25 to 40 ms, so the reactor is saturated and recovery cannot finish
-/// within `maximum_cycle_ms` (1400 ms) or keep the health fresh (measured;
-/// a throughput problem reported for a decision). Run it with
-/// `cargo test --release`, where a decision takes about 7 ms.
+/// an attempt in flight. Runs in debug builds too: the synthetic release
+/// reviews at most every 200 ms (not every 10 ms), and the double sends its
+/// stream frames in bursts 200 ms apart (`Binance::quiet_bursts`), so a
+/// debug-build decision (25 to 40 ms, most of it fingerprinting the value
+/// artifact twice) is neither starved nor revoked by the next frame.
 #[test]
-#[cfg_attr(
-    debug_assertions,
-    ignore = "debug-build decisions saturate the reactor; run with --release"
-)]
 fn e2e_binance_release_posts_fills_and_reconciles_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
     venue.state.lock().unwrap().fill_on_accept = true;
-    venue.state.lock().unwrap().ticker_every_ms = 2_000;
+    venue.quiet_bursts(200);
     let config = quoting_config(dir.path(), BID_TICKS);
     let mut run = Run::start(venue, dir, config);
     run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);

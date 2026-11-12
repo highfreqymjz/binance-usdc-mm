@@ -13,7 +13,10 @@ use rustls::{
 };
 use std::{
     net::{SocketAddr, TcpListener},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tungstenite::{Message, handshake::server};
@@ -33,6 +36,11 @@ pub(crate) struct WsEdge {
     pub client: Arc<ClientConfig>,
     /// Paths of every accepted handshake, in order.
     pub paths: Arc<Mutex<Vec<String>>>,
+    /// When non-zero, every connection reads (answering pings) and writes
+    /// only at wall-clock multiples of this many milliseconds, so all
+    /// inbound frames of all connections arrive in bursts with quiet gaps
+    /// between them (see `Binance::quiet_bursts`).
+    pub grid_ms: Arc<AtomicU64>,
 }
 impl WsEdge {
     pub fn start(host: &'static str, router: Router) -> Self {
@@ -63,13 +71,16 @@ impl WsEdge {
         let address = listener.local_addr().unwrap();
         let paths = Arc::new(Mutex::new(Vec::new()));
         let seen = paths.clone();
+        let grid_ms = Arc::new(AtomicU64::new(0));
+        let grid = grid_ms.clone();
         std::thread::spawn(move || {
             for socket in listener.incoming() {
                 let Ok(socket) = socket else { break };
                 let config = config.clone();
                 let router = router.clone();
                 let seen = seen.clone();
-                std::thread::spawn(move || serve(socket, config, &router, &seen));
+                let grid = grid.clone();
+                std::thread::spawn(move || serve(socket, config, &router, &seen, &grid));
             }
         });
         Self {
@@ -77,6 +88,7 @@ impl WsEdge {
             address,
             client,
             paths,
+            grid_ms,
         }
     }
     /// The production dialer's loopback counterpart: same host name (TLS
@@ -107,6 +119,7 @@ fn serve(
     config: Arc<ServerConfig>,
     router: &Router,
     seen: &Mutex<Vec<String>>,
+    grid: &AtomicU64,
 ) {
     let _ = socket.set_nodelay(true);
     let stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
@@ -138,6 +151,7 @@ fn serve(
         .sock
         .set_read_timeout(Some(Duration::from_millis(5)));
     loop {
+        wait_for_grid(grid.load(Ordering::SeqCst));
         match ws.read() {
             Ok(Message::Close(_)) => return,
             Ok(_) => {}
@@ -166,4 +180,18 @@ fn serve(
             Err(_) => return,
         }
     }
+}
+
+/// Sleeps until the next wall-clock multiple of `grid` ms (no wait at 0).
+fn wait_for_grid(grid: u64) {
+    if grid == 0 {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let grid = u128::from(grid);
+    let wait = grid - now % grid;
+    std::thread::sleep(Duration::from_millis(u64::try_from(wait).unwrap()));
 }

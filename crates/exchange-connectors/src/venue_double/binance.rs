@@ -309,6 +309,18 @@ impl Binance {
     pub fn verified_all_signed(&self) -> bool {
         self.log().iter().all(|l| l.verified != Some(false))
     }
+    /// Every stream connection reads and writes only at wall-clock
+    /// multiples of `ms` (`ws::WsEdge::grid_ms`): inbound frames arrive in
+    /// bursts with quiet gaps. The service revokes an order write that has
+    /// not reached the socket when any record arrives after it started
+    /// (`Driver::invalidate_pending`), so a quote decided on one burst is
+    /// sent before the next instead of racing a frame every 50 ms. Records
+    /// are not dropped, only bunched.
+    pub fn quiet_bursts(&self, ms: u64) {
+        self.ws
+            .grid_ms
+            .store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl State {
