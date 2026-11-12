@@ -11,7 +11,7 @@
 
 ## 准备
 
-1. 在有访问权限的地区和机器上操作。本机所在地区访问 Binance 返回过 451。程序收到 451 或 403 会写 `compliance_halt.json` 并拒绝之后的一切请求，**不要设代理或 VPN 绕过**。
+1. 在能直接连到 Binance 的机器上操作。程序收到 451 或 403 会写 `compliance_halt.json` 并拒绝之后的一切请求，不重试。
 2. 用 `--state-dir` 指一个专门的空目录，便于检查有没有生成 `compliance_halt.json`。
 3. 第一部分不设置任何 Binance key 环境变量。`query instruments | book | mark | server-time` 和公开 `capture` 都不读凭据。
 4. 构建：`cargo build --locked --release -p exchange-connectors`，下面的 `BIN` 指 `target/release/exchange-connectors`。
