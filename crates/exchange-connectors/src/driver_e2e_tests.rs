@@ -1002,6 +1002,101 @@ fn e2e_fault_418_with_retry_after_sends_nothing_during_the_ban_unverified_live()
     throttled(418, -1003, 3);
 }
 
+/// Review 7: recovery that keeps failing latches `recovery_not_converging`
+/// after `MAXIMUM_UNCONVERGED_CYCLES` failed cycles in a row (no new risk,
+/// no fatal stop), keeps retrying at the growing delay, and the first clean
+/// reconciliation clears the halt. `refresh_ms` is shortened (and the test
+/// request window widened to match) so the doubling delays fit the wait
+/// bound; test configuration only. Loopback, not verified live.
+#[test]
+fn e2e_fault_unconverged_recovery_latches_a_bounded_halt_then_clears_unverified_live() {
+    use crate::driver::{MAXIMUM_UNCONVERGED_CYCLES, RECOVERY_NOT_CONVERGING_HALT};
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.inject(
+        "GET",
+        "/fapi/v1/openOrders",
+        MAXIMUM_UNCONVERGED_CYCLES,
+        Inject::Status(500),
+    );
+    let mut config = config(dir.path());
+    config.execution.as_mut().unwrap().recovery.refresh_ms = 100;
+    config
+        .core
+        .requests
+        .budget
+        .limits
+        .get_mut("account")
+        .unwrap()
+        .capacity = 1_000;
+    config.validate().unwrap();
+    let mut run = Run::start(venue, dir, config);
+    let halt = |run: &Run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .any(|l| l["reason"] == "halt_other" && l["detail"] == RECOVERY_NOT_CONVERGING_HALT)
+    };
+    run.wait_with("the unconverged halt", halt);
+    run.wait_runlog("recovery_completed", 1);
+    let finished = run.finish();
+    let lines = runlog_lines(finished.dir.path());
+    let abandoned = lines
+        .iter()
+        .filter(|l| l["reason"] == "recovery_abandoned")
+        .count();
+    assert!(
+        abandoned >= MAXIMUM_UNCONVERGED_CYCLES as usize,
+        "{abandoned}\n{}",
+        finished.diagnostics
+    );
+    // Each retry waits at least the doubled delay (lower bounds only).
+    let at: Vec<u64> = lines
+        .iter()
+        .filter(|l| l["reason"] == "recovery_abandoned")
+        .map(|l| l["wall_ms"].as_u64().unwrap())
+        .collect();
+    for (k, pair) in at.windows(2).enumerate() {
+        assert!(
+            pair[1] - pair[0] >= 100 << k,
+            "retry {k} after {} ms\n{}",
+            pair[1] - pair[0],
+            finished.diagnostics
+        );
+    }
+    // Latched before the first clean cycle, cleared by it.
+    let latched = lines
+        .iter()
+        .position(|l| l["reason"] == "halt_other" && l["detail"] == RECOVERY_NOT_CONVERGING_HALT)
+        .unwrap();
+    let completed = lines
+        .iter()
+        .position(|l| l["reason"] == "recovery_completed")
+        .unwrap();
+    assert!(latched < completed, "{}", finished.diagnostics);
+    assert!(
+        !finished
+            .engine()
+            .state()
+            .halted
+            .contains(RECOVERY_NOT_CONVERGING_HALT)
+    );
+    assert!(
+        !finished
+            .runlog_reasons()
+            .iter()
+            .any(|r| r == "halt_driver_failure"),
+        "{}",
+        finished.diagnostics
+    );
+    assert!(
+        finished.venue.count("GET", "/fapi/v1/openOrders") as u32 > MAXIMUM_UNCONVERGED_CYCLES,
+        "each failed read, then a clean one\n{}",
+        finished.diagnostics
+    );
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    finished.assert_durable_before_send();
+}
+
 /// -1021 (timestamp outside recvWindow) on a recovery read: the read is
 /// refused, the cycle retried, the account recovered. Loopback, unverified.
 #[test]
