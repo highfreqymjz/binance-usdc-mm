@@ -142,6 +142,8 @@ fn documented_commission_rate_is_exact_millibp_and_checks_the_schedule() {
     check_schedule(&schedule, (0, 4_000)).unwrap();
     // The documented account pays 2 bp maker: the 0 bp schedule is too cheap.
     assert!(check_schedule(&schedule, (2_000, 4_000)).is_err());
+    // A taker rate above the schedule's is refused as well.
+    assert!(check_schedule(&schedule, (0, 4_500)).is_err());
     // Market-maker rebate tiers are negative maker rates, -0.1 .. -0.5 bp.
     for (rate, millibp) in [("-0.00001", -100), ("-0.00005", -500), ("0", 0)] {
         let raw = json!({"symbol":"BTCUSDC","makerCommissionRate":rate,
