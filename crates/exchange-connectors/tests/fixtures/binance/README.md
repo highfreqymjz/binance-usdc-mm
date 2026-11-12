@@ -101,6 +101,15 @@ The double (`src/venue_double/binance.rs`, test builds only) substitutes
 ids, quantities, prices, times, the symbol and the margin asset per request.
 Documentation samples, NOT live traffic; not verified against the real venue.
 
+Further uses by the double (added 2026-11-12, no new fixture file):
+TRADE_LITE.json and MARGIN_CALL.json are its event templates, with the same
+substitutions (MARGIN_CALL also gets position side BOTH and margin type
+ISOLATED, as the binding requires). Self-made, not documentation examples:
+the zero TRANSFER rows that pad an income page to the requested `limit`
+(income.json's TRANSFER example with `income` "0.00000000" and synthetic
+`tranId`s), and the `X-MBX-ORDER-COUNT-10S` values the double reports in
+one fault test (the header name is documented, the values are not).
+
 - listenKey.json: user-data-streams/Start-User-Data-Stream.
 - listenKeyKeepalive.json: user-data-streams/Keepalive-User-Data-Stream.
 - cancelOrder.json: trade/rest-api/Cancel-Order.
