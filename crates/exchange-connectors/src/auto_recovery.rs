@@ -109,6 +109,8 @@ enum Stage {
     /// type, before any balance is read.
     AccountConfig,
     SymbolConfig,
+    /// Binance with a bound fee schedule: the account's actual commission.
+    Commission,
     AccountBefore,
     PositionsBefore,
     ActiveOrders,
@@ -229,6 +231,25 @@ impl Recovery {
                     &account.body,
                     &symbol.body,
                 )?);
+                // Without a schedule the fee gate already withholds quotes.
+                self.stage = if binding.contract.fee_schedule.is_some() {
+                    Stage::Commission
+                } else {
+                    Stage::AccountBefore
+                };
+            }
+            Stage::Commission => {
+                let r = io.query(engine, binding, Query::Commission, None)?;
+                let schedule = binding
+                    .contract
+                    .fee_schedule
+                    .as_ref()
+                    .ok_or("fee schedule absent")?;
+                crate::fees::check_schedule(
+                    schedule,
+                    crate::fees::binance_commission(binding, &r.body)?,
+                )?;
+                self.hashes.push(crate::hash(&r.body));
                 self.stage = Stage::AccountBefore;
             }
             Stage::AccountBefore => {

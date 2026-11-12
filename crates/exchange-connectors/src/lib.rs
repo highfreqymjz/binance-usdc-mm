@@ -10,6 +10,7 @@ pub mod alerts;
 pub mod auth;
 pub mod capability;
 pub mod execution;
+pub mod fees;
 pub mod instrument;
 pub mod market;
 pub mod network;

@@ -576,6 +576,28 @@ impl ConfigFile {
             ..Self::default_stream_tuning()
         }
     }
+    /// Rules checked against the wall clock `now_ms` at start: the bound fee
+    /// schedule is in effect (the fee gate decides on it, and the engine's
+    /// logical clock cannot tell its expiry), and budget dimensions named
+    /// after a Binance usage header have that header's window.
+    fn validate_venue_rules(&self, now_ms: u128) -> Result<()> {
+        if let Some(fees) = &self.binding.contract.fee_schedule
+            && (u128::from(fees.effective_ms) > now_ms
+                || fees.expires_ms.is_some_and(|e| u128::from(e) <= now_ms))
+        {
+            return Err("fee schedule not in effect now; refresh it before starting".into());
+        }
+        for (name, limit) in &self.core.requests.budget.limits {
+            if name.starts_with("x-mbx-")
+                && crate::rest::counter_window_ms(name) != Some(limit.window_ms)
+            {
+                return Err(format!(
+                    "request budget dimension {name} must have its header's window"
+                ));
+            }
+        }
+        Ok(())
+    }
     /// Feed health TTL against the longest normal gap between public frames.
     fn validate_liveness(&self) -> Result<()> {
         let ping = self.ping_interval_ms;
@@ -614,6 +636,12 @@ impl ConfigFile {
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
         self.validate_liveness()?;
+        self.validate_venue_rules(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| "invalid UTC clock")?
+                .as_millis(),
+        )?;
         if self.public_overload.window_ms == 0 || self.public_overload.maximum_backlog_ms == 0 {
             return Err("public_overload window_ms and maximum_backlog_ms must be positive".into());
         }
@@ -2371,6 +2399,45 @@ mod stream_config_tests {
             config.validate().unwrap();
             assert!(config.core.safety_policy.health_ttl_ms > config.ping_interval_ms);
         }
+    }
+
+    #[test]
+    fn an_expired_fee_schedule_or_misnamed_usage_window_refuses_to_start() {
+        let load = || -> super::ConfigFile {
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap()
+        };
+        load().validate_venue_rules(1_000).unwrap();
+        let mut expired = load();
+        let fees = expired.binding.contract.fee_schedule.as_mut().unwrap();
+        fees.expires_ms = Some(500);
+        assert!(expired.validate_venue_rules(1_000).is_err());
+        let mut future = load();
+        future
+            .binding
+            .contract
+            .fee_schedule
+            .as_mut()
+            .unwrap()
+            .effective_ms = 2_000;
+        assert!(future.validate_venue_rules(1_000).is_err());
+        let mut window = load();
+        window.core.requests.budget.limits.insert(
+            "x-mbx-order-count-10s".into(),
+            mm_core::request_budget::Limit {
+                window_ms: 60_000,
+                capacity: 300,
+            },
+        );
+        assert!(window.validate_venue_rules(1_000).is_err());
+        window
+            .core
+            .requests
+            .budget
+            .limits
+            .get_mut("x-mbx-order-count-10s")
+            .unwrap()
+            .window_ms = 10_000;
+        window.validate_venue_rules(1_000).unwrap();
     }
 
     /// The checked-in service examples spell out every ingress, WAL storage,

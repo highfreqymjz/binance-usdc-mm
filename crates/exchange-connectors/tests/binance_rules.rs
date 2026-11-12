@@ -114,3 +114,64 @@ fn market_reduce_requires_the_documented_market_lot_size() {
         .is_err()
     );
 }
+
+fn service_binding() -> Binding {
+    let v: Value =
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    serde_json::from_value(v["binding"].clone()).unwrap()
+}
+
+/// User-Commission-Rate example: maker 0.0002, taker 0.0004 (2 / 4 bp).
+#[test]
+fn documented_commission_rate_is_exact_millibp_and_checks_the_schedule() {
+    use exchange_connectors::fees::{binance_commission, check_schedule};
+    let b = service_binding();
+    let raw = fixture!("commissionRate").replace("BTCUSDT", "BTCUSDC");
+    assert_eq!(
+        binance_commission(&b, raw.as_bytes()).unwrap(),
+        (2_000, 4_000)
+    );
+    assert!(binance_commission(&b, fixture!("commissionRate").as_bytes()).is_err());
+    // The example schedule: maker 0, taker 4 bp (promotional, variable).
+    let schedule = b.contract.fee_schedule.clone().unwrap();
+    assert_eq!(
+        (schedule.maker_fee_millibp, schedule.taker_fee_millibp),
+        (0, 4_000)
+    );
+    assert!(schedule.source.contains("commissionRate"));
+    check_schedule(&schedule, (0, 4_000)).unwrap();
+    // The documented account pays 2 bp maker: the 0 bp schedule is too cheap.
+    assert!(check_schedule(&schedule, (2_000, 4_000)).is_err());
+    // Market-maker rebate tiers are negative maker rates, -0.1 .. -0.5 bp.
+    for (rate, millibp) in [("-0.00001", -100), ("-0.00005", -500), ("0", 0)] {
+        let raw = json!({"symbol":"BTCUSDC","makerCommissionRate":rate,
+            "takerCommissionRate":"0.0004","rpiCommissionRate":"0.00005"});
+        let actual = binance_commission(&b, raw.to_string().as_bytes()).unwrap();
+        assert_eq!(actual, (millibp, 4_000));
+        check_schedule(&schedule, actual).unwrap();
+    }
+    // A rate finer than 1/1000 bp cannot be held exactly: refused.
+    let fine = json!({"symbol":"BTCUSDC","makerCommissionRate":"0.000000015",
+        "takerCommissionRate":"0.0004"});
+    assert!(binance_commission(&b, fine.to_string().as_bytes()).is_err());
+}
+
+/// The fee gate with the example's 0 maker fee and a -0.5 bp rebate.
+#[test]
+fn zero_and_rebate_maker_fees_pass_the_spread_gate_exactly() {
+    use mm_core::contracts::{
+        half_spread_covers_maker_fee, minimum_profitable_passive_spread_ticks,
+    };
+    // 0 maker + 100 millibp margin on a 100000.0 bid with a 0.1 tick.
+    let tick = 1;
+    let bid = 1_000_000;
+    assert_eq!(
+        minimum_profitable_passive_spread_ticks(-500, tick, bid).unwrap(),
+        1
+    );
+    assert!(half_spread_covers_maker_fee(-500, tick, bid, 1).unwrap());
+    let with_margin = minimum_profitable_passive_spread_ticks(100, tick, bid).unwrap();
+    assert!(with_margin > 1);
+    assert!(!half_spread_covers_maker_fee(100, tick, bid, with_margin - 1).unwrap());
+    assert!(half_spread_covers_maker_fee(100, tick, bid, with_margin).unwrap());
+}
