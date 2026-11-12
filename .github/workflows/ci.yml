@@ -95,6 +95,20 @@ jobs:
       - name: CLI smoke
         run: ./scripts/smoke.sh target/release/exchange-connectors
 
+  census:
+    name: market-census offline tests
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Standard library only: the runner's own python3 is enough. Never touches the network.
+      - name: Unit tests
+        working-directory: tools/market-census
+        run: python3 -m unittest discover -s tests -v
+
   audit:
     name: Dependency advisories (cargo audit)
     runs-on: ubuntu-latest

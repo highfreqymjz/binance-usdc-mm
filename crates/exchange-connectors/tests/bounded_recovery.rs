@@ -161,6 +161,7 @@ fn ok(body: Value) -> Response {
         status: 200,
         body: serde_json::to_vec(&body).unwrap(),
         retry_after_seconds: None,
+        counters: Default::default(),
     }
 }
 
@@ -184,20 +185,31 @@ impl Io for Venue0 {
             Query::Instruments => json!({"symbols": [{
                 "symbol": "BTCUSDC", "contractType": "PERPETUAL", "status": "TRADING",
                 "baseAsset": "BTC", "quoteAsset": "USDC", "marginAsset": "USDC",
-                "underlyingType": "COIN", "timeInForce": ["GTX"],
+                "underlyingType": "COIN", "timeInForce": ["GTC", "IOC", "FOK", "GTX"],
+                "orderTypes": ["LIMIT", "MARKET"],
                 "filters": [
                     {"filterType": "PRICE_FILTER", "tickSize": "0.5", "minPrice": "0.5", "maxPrice": "0"},
                     {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "100"},
                     {"filterType": "MIN_NOTIONAL", "notional": "0"}
                 ]
             }]}),
+            // Shapes of Account-Config, Symbol-Config, Account-Information-V3
+            // and Position-Information-V3 (fields this test needs).
+            Query::AccountConfig => json!({
+                "feeTier": 0, "canTrade": true, "canDeposit": true, "canWithdraw": true,
+                "dualSidePosition": false, "updateTime": 0, "multiAssetsMargin": false,
+                "tradeGroupId": -1
+            }),
+            Query::SymbolConfig => json!([{
+                "symbol": "BTCUSDC", "marginType": "ISOLATED", "isAutoAddMargin": false,
+                "leverage": 10, "maxNotionalValue": "1000000"
+            }]),
             Query::Account => json!({
-                "multiAssetsMargin": false, "canTrade": true,
-                "positions": [{"symbol": "BTCUSDC", "positionAmt": "0", "isolated": true, "positionSide": "BOTH"}]
+                "positions": [{"symbol": "BTCUSDC", "positionSide": "BOTH", "positionAmt": "0"}]
             }),
             Query::Positions => json!([{
                 "symbol": "BTCUSDC", "positionSide": "BOTH", "marginAsset": "USDC",
-                "isAutoAddMargin": "false", "positionAmt": "0", "entryPrice": "0",
+                "positionAmt": "0", "entryPrice": "0",
                 "isolatedWallet": money(self.wallet_atoms), "unRealizedProfit": "0", "initialMargin": "0"
             }]),
             Query::OpenOrders => json!([]),

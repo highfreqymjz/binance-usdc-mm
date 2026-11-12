@@ -109,6 +109,220 @@ pub struct ConfigFile {
     /// What a public ingress overload does (`OverloadConfig`).
     #[serde(default)]
     pub public_overload: OverloadConfig,
+    /// When the monotonic clock is taken to have missed time (`ClockJumpConfig`).
+    #[serde(default)]
+    pub clock_jump: ClockJumpConfig,
+    /// Optional local command run on each newly archived segment
+    /// (`ArchiveCompression`). None (default): off.
+    #[serde(default)]
+    pub archive_compression: Option<ArchiveCompression>,
+}
+/// Offline compression of archived WAL segments by a local command, run as
+/// argv (absolute program path first, no shell, only `PATH` in its
+/// environment) with the archived segment's path appended, one segment at
+/// a time on a worker thread, killed after `timeout_ms`. The command owns
+/// the result: it may write `<segment>.<ext>` and remove the original.
+/// Archive retention counts every `<segment>[.<suffix>]` file of a segment
+/// together. A failure is logged and leaves the segment as it was; the
+/// running service never reads archived segments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveCompression {
+    pub command: Vec<String>,
+    #[serde(default = "default_compression_timeout_ms")]
+    pub timeout_ms: u64,
+}
+fn default_compression_timeout_ms() -> u64 {
+    120_000
+}
+pub const MAXIMUM_COMPRESSION_TIMEOUT_MS: u64 = 600_000;
+impl ArchiveCompression {
+    fn validate(&self) -> Result<()> {
+        let Some(program) = self.command.first() else {
+            return Err("archive_compression.command needs a program".into());
+        };
+        if !Path::new(program).is_absolute() {
+            return Err("archive_compression program must be an absolute path".into());
+        }
+        if self
+            .command
+            .iter()
+            .any(|a| a.is_empty() || a.contains('\0'))
+        {
+            return Err("archive_compression arguments must be non-empty, without NUL".into());
+        }
+        if self.timeout_ms == 0 || self.timeout_ms > MAXIMUM_COMPRESSION_TIMEOUT_MS {
+            return Err(format!(
+                "archive_compression.timeout_ms must be within 1..={MAXIMUM_COMPRESSION_TIMEOUT_MS}"
+            ));
+        }
+        Ok(())
+    }
+}
+/// The worker running `ArchiveCompression` jobs.
+struct Compressor {
+    jobs: Option<mpsc::SyncSender<PathBuf>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    timeout: Duration,
+}
+impl Compressor {
+    fn start(config: Option<&ArchiveCompression>, runlog: &crate::runlog::RunLog) -> Self {
+        let Some(config) = config.cloned() else {
+            return Self {
+                jobs: None,
+                stop: Arc::new(AtomicBool::new(true)),
+                worker: None,
+                timeout: Duration::ZERO,
+            };
+        };
+        let (tx, rx) = mpsc::sync_channel::<PathBuf>(1024);
+        let stop = Arc::new(AtomicBool::new(false));
+        let timeout = Duration::from_millis(config.timeout_ms);
+        let (flag, runlog) = (stop.clone(), runlog.clone());
+        let worker = std::thread::spawn(move || {
+            use crate::runlog::{Category, Event as Log, Reason};
+            while let Ok(segment) = rx.recv() {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut argv = config.command.clone();
+                argv.push(segment.to_string_lossy().into_owned());
+                let started = Instant::now();
+                let event = match crate::alerts::run_command(&argv, b"", timeout) {
+                    Ok(()) => Log::new(Category::Wal, Reason::ArchiveCompressed)
+                        .detail(&file_name(&segment)),
+                    Err(reason) => Log::new(Category::Wal, Reason::ArchiveCompressFailed)
+                        .detail(&format!("{}: {reason}", file_name(&segment))),
+                };
+                runlog.emit(event.value("elapsed_ms", started.elapsed().as_millis() as u64));
+            }
+        });
+        Self {
+            jobs: Some(tx),
+            stop,
+            worker: Some(worker),
+            timeout,
+        }
+    }
+    fn submit(&self, runlog: &crate::runlog::RunLog, segments: &[PathBuf]) {
+        use crate::runlog::{Category, Event as Log, Reason};
+        let Some(jobs) = &self.jobs else {
+            return;
+        };
+        for segment in segments {
+            if jobs.try_send(segment.clone()).is_err() {
+                runlog.emit(
+                    Log::new(Category::Wal, Reason::ArchiveCompressFailed)
+                        .detail(&format!("{}: compression queue full", file_name(segment))),
+                );
+            }
+        }
+    }
+    /// Lets the job in progress finish (bounded by its timeout), skips the
+    /// rest: they stay uncompressed, as archived.
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        drop(self.jobs.take());
+        if let Some(worker) = self.worker.take() {
+            let deadline = Instant::now() + self.timeout + Duration::from_secs(1);
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+/// The service clock is monotonic and, on macOS and Linux, stops while the
+/// host sleeps: a backlog read after waking would look fresh. Each loop turn
+/// compares it with the wall clock. When their advances differ by more than
+/// `maximum_skew_ms`, or one turn took longer than `maximum_loop_gap_ms`,
+/// every feed is taken as stale: the queued public backlog is dropped, the
+/// book is invalid and resubscribed from a snapshot, the private connection
+/// is replaced and the account reconciled, and the venue deadman is taken
+/// as possibly expired. Logged and alerted; not counted as an overload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClockJumpConfig {
+    pub maximum_skew_ms: u64,
+    pub maximum_loop_gap_ms: u64,
+}
+impl Default for ClockJumpConfig {
+    fn default() -> Self {
+        Self {
+            maximum_skew_ms: 2_000,
+            maximum_loop_gap_ms: 10_000,
+        }
+    }
+}
+/// A monotonic/wall clock divergence between two loop turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClockJump {
+    pub mono_gap_ns: u64,
+    pub wall_gap_ns: i64,
+}
+/// Compares successive (monotonic, wall) samples.
+pub(crate) struct ClockWatch {
+    last: Option<(u64, u64)>,
+    skew_ns: u64,
+    gap_ns: u64,
+    /// A jump seen right before a tick, handled at the next turn's start.
+    pending: Option<ClockJump>,
+}
+impl ClockWatch {
+    pub(crate) fn new(config: ClockJumpConfig) -> Self {
+        Self {
+            last: None,
+            skew_ns: config.maximum_skew_ms.saturating_mul(1_000_000),
+            gap_ns: config.maximum_loop_gap_ms.saturating_mul(1_000_000),
+            pending: None,
+        }
+    }
+    /// At a turn's start: the jump to handle now, if any.
+    pub(crate) fn turn(&mut self, mono_ns: u64, wall_ns: u64) -> Option<ClockJump> {
+        self.pending
+            .take()
+            .or_else(|| self.sample(mono_ns, wall_ns))
+    }
+    /// Right before the model and driver tick: false when the host slept
+    /// (or the process stalled) since the last sample. The tick must then
+    /// not run on what was drained before the jump; `turn` returns it next.
+    pub(crate) fn before_tick(&mut self, mono_ns: u64, wall_ns: u64) -> bool {
+        match self.sample(mono_ns, wall_ns) {
+            Some(jump) => {
+                self.pending = Some(jump);
+                false
+            }
+            None => true,
+        }
+    }
+    /// The jump since the previous sample, if any. Wall time moving back
+    /// counts as a divergence too.
+    pub(crate) fn sample(&mut self, mono_ns: u64, wall_ns: u64) -> Option<ClockJump> {
+        let previous = self.last.replace((mono_ns, wall_ns));
+        let (mono, wall) = previous?;
+        let mono_gap_ns = mono_ns.saturating_sub(mono);
+        let wall_gap = i128::from(wall_ns) - i128::from(wall);
+        let skew = (wall_gap - i128::from(mono_gap_ns)).unsigned_abs();
+        (skew > u128::from(self.skew_ns) || mono_gap_ns > self.gap_ns).then(|| ClockJump {
+            mono_gap_ns,
+            wall_gap_ns: i64::try_from(wall_gap).unwrap_or(if wall_gap < 0 {
+                i64::MIN
+            } else {
+                i64::MAX
+            }),
+        })
+    }
+}
+/// Book invalidation reason after a clock jump.
+pub const CLOCK_JUMP: &str = "clock_jump";
+/// Wall clock in nanoseconds since the epoch (0 before it).
+fn wall_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 /// A public connection whose records cannot be queued, or wait longer than
 /// the backlog bound, is overloaded: its queued backlog is dropped, the book
@@ -175,6 +389,9 @@ pub struct CheckpointConfig {
     /// exist, and only those the oldest kept one covers, so every kept
     /// checkpoint can still be resumed from.
     pub retained: usize,
+    /// Largest checkpoint file; a larger state is not checkpointed. The
+    /// checkpoint files count against `maximum_core_wal_bytes`.
+    pub maximum_bytes: u64,
 }
 impl Default for CheckpointConfig {
     fn default() -> Self {
@@ -183,6 +400,7 @@ impl Default for CheckpointConfig {
             every_records: 200_000,
             every_bytes: 64 << 20,
             retained: 2,
+            maximum_bytes: mm_core::engine::DEFAULT_CHECKPOINT_BYTES,
         }
     }
 }
@@ -192,6 +410,7 @@ impl CheckpointConfig {
             every_records: self.every_records,
             every_bytes: self.every_bytes,
             retained: self.retained,
+            maximum_bytes: self.maximum_bytes,
         })
     }
 }
@@ -350,6 +569,8 @@ pub struct Report {
     /// connections, and every public record once the core WAL reached its
     /// safety reserve.
     pub shed_records: u64,
+    /// Clock jumps seen (`ClockJumpConfig`).
+    pub clock_jumps: u64,
     pub core_sequence: u64,
     pub position: i64,
     pub halted: Vec<String>,
@@ -375,6 +596,28 @@ impl ConfigFile {
             silence_timeout: Duration::from_millis(self.silence_timeout_ms),
             ..Self::default_stream_tuning()
         }
+    }
+    /// Rules checked against the wall clock `now_ms` at start: the bound fee
+    /// schedule is in effect (the fee gate decides on it, and the engine's
+    /// logical clock cannot tell its expiry), and budget dimensions named
+    /// after a Binance usage header have that header's window.
+    fn validate_venue_rules(&self, now_ms: u128) -> Result<()> {
+        if let Some(fees) = &self.binding.contract.fee_schedule
+            && (u128::from(fees.effective_ms) > now_ms
+                || fees.expires_ms.is_some_and(|e| u128::from(e) <= now_ms))
+        {
+            return Err("fee schedule not in effect now; refresh it before starting".into());
+        }
+        for (name, limit) in &self.core.requests.budget.limits {
+            if name.starts_with("x-mbx-")
+                && crate::rest::counter_window_ms(name) != Some(limit.window_ms)
+            {
+                return Err(format!(
+                    "request budget dimension {name} must have its header's window"
+                ));
+            }
+        }
+        Ok(())
     }
     /// Feed health TTL against the longest normal gap between public frames.
     fn validate_liveness(&self) -> Result<()> {
@@ -414,8 +657,22 @@ impl ConfigFile {
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
         self.validate_liveness()?;
+        self.validate_venue_rules(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| "invalid UTC clock")?
+                .as_millis(),
+        )?;
         if self.public_overload.window_ms == 0 || self.public_overload.maximum_backlog_ms == 0 {
             return Err("public_overload window_ms and maximum_backlog_ms must be positive".into());
+        }
+        if self.clock_jump.maximum_skew_ms < 100
+            || self.clock_jump.maximum_loop_gap_ms <= self.clock_jump.maximum_skew_ms
+        {
+            return Err(
+                "clock_jump.maximum_skew_ms must be at least 100 and below maximum_loop_gap_ms"
+                    .into(),
+            );
         }
         let (soft, reserved) = self.core_wal_reserves();
         if reserved > soft || soft > self.maximum_core_wal_bytes {
@@ -445,12 +702,14 @@ impl ConfigFile {
         if let Some(policy) = self.core_wal_checkpoint.policy() {
             policy.validate()?;
             // Steady state with archiving: segment 0, the segments since the
-            // oldest kept checkpoint and the active one stay in place. They
-            // must fit below the soft watermark, or the budget still halts.
+            // oldest kept checkpoint and the active one stay in place, with
+            // the checkpoint files. They must fit below the soft watermark,
+            // or the budget still halts.
             if let Some(segment) = self.core_wal_segment_bytes {
                 let resident = (policy.retained as u64)
                     .saturating_mul(policy.every_bytes)
-                    .saturating_add(segment.saturating_mul(3));
+                    .saturating_add(segment.saturating_mul(3))
+                    .saturating_add(policy.resident_bytes());
                 if resident > self.maximum_core_wal_bytes - soft {
                     return Err(format!(
                         "core WAL checkpoints keep up to {resident} bytes in place, above the \
@@ -487,6 +746,9 @@ impl ConfigFile {
             || self.stop_file == self.evidence_wal
         {
             return Err("invalid service identity/resources/paths".into());
+        }
+        if let Some(compression) = &self.archive_compression {
+            compression.validate()?;
         }
         if let Some(alerts) = &self.alerts {
             alerts.validate()?;
@@ -667,7 +929,27 @@ pub(crate) fn run_with_exit(
     duration: Option<Duration>,
     claimed: Option<u64>,
     registry: Arc<crate::registry::AdapterRegistry>,
+    injected_exit: Option<Box<dyn StopExit>>,
+) -> Result<Report> {
+    run_with_clock(
+        config,
+        resume,
+        duration,
+        claimed,
+        registry,
+        injected_exit,
+        &wall_ns,
+    )
+}
+/// `run_with_exit`, with an injected wall clock (tests).
+pub(crate) fn run_with_clock(
+    config: ConfigFile,
+    resume: bool,
+    duration: Option<Duration>,
+    claimed: Option<u64>,
+    registry: Arc<crate::registry::AdapterRegistry>,
     mut injected_exit: Option<Box<dyn StopExit>>,
+    wall: &dyn Fn() -> u64,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
@@ -713,6 +995,9 @@ pub(crate) fn run_with_exit(
     engine.set_journal_reserves(soft, reserved)?;
     config.binding.bind_engine(&mut engine)?;
     let hash = mm_core::joint::controller::fingerprint(&config.binding)?;
+    // The final evidence record of the previous run: its stop record, when
+    // it got as far as writing one.
+    let mut last_stop: Option<(u64, bool)> = None;
     let mut journal = if resume {
         let mut first = true;
         let (journal, repaired) = Journal::resume_with_policy(
@@ -732,6 +1017,12 @@ pub(crate) fn run_with_exit(
                     }
                     first = false;
                 }
+                last_stop = row
+                    .payload
+                    .get("Stopped")
+                    .and_then(|s| s.get("clean"))
+                    .and_then(serde_json::Value::as_bool)
+                    .map(|clean| (row.sequence, clean));
                 Ok(())
             },
         )?;
@@ -793,6 +1084,17 @@ pub(crate) fn run_with_exit(
             ("execution", i128::from(config.execution.is_some())),
         ],
     );
+    if resume {
+        resume_after_stop(
+            &config,
+            last_stop,
+            &mut engine,
+            &mut session,
+            &runlog,
+            &alerts,
+            &mut alert_watch,
+        )?;
+    }
     let mut watch = crate::runlog::Watch::default();
     let mut connections = crate::runlog::Connections::default();
     let mut latency = crate::runlog::Latency::new(
@@ -808,6 +1110,13 @@ pub(crate) fn run_with_exit(
             runlog.emit(Log::new(Category::Wal, Reason::CheckpointRejected).detail(reason));
             eprintln!("core checkpoint rejected: {reason}");
         }
+        for path in &origin.quarantined {
+            runlog.emit(
+                Log::new(Category::Wal, Reason::CheckpointQuarantined)
+                    .detail(&path.file_name().unwrap_or_default().to_string_lossy()),
+            );
+        }
+        log_removed_temporaries(&runlog, &origin.removed_temporaries);
         let mut event = Log::new(Category::Wal, Reason::ResumeCheckpoint)
             .wal_seq(engine.state().sequence)
             .value("replayed", origin.replayed)
@@ -818,11 +1127,20 @@ pub(crate) fn run_with_exit(
         runlog.emit(event);
     }
     // Deletions beyond the archive bounds, each one logged.
-    let retire = |runlog: &crate::runlog::RunLog, wal: &Path| match mm_core::journal::prune_archive(
-        wal,
-        config.archive_retention,
-    ) {
-        Ok(pruned) => {
+    let compressor = Compressor::start(config.archive_compression.as_ref(), &runlog);
+    // Deletions beyond the archive bounds, each one logged. The core's go
+    // through the engine, which keeps its archive while fewer than the
+    // retained checkpoints covering it are valid on disk.
+    let retire = |runlog: &crate::runlog::RunLog, wal: &Path, core: Option<&Engine>| match core
+        .map_or_else(
+            || mm_core::journal::prune_archive(wal, config.archive_retention).map(Ok),
+            |engine| engine.prune_archive(config.archive_retention),
+        ) {
+        Ok(Err(withheld)) => runlog.emit(
+            Log::new(Category::Wal, Reason::ArchivePruneWithheld)
+                .detail(&format!("{}: {withheld}", file_name(wal))),
+        ),
+        Ok(Ok(pruned)) => {
             for segment in pruned {
                 runlog.emit(
                     Log::new(Category::Wal, Reason::ArchivePruned)
@@ -842,6 +1160,15 @@ pub(crate) fn run_with_exit(
         .as_ref()
         .map(|p| crate::control::Server::bind(p, config.maximum_record_bytes))
         .transpose()?;
+    // Nothing may reach the venue during a persisted rate-limit cooldown,
+    // and the driver's startup requests are outside the request budget.
+    if let Some(execution) = &config.execution {
+        crate::driver::refuse_while_cooling_down(
+            engine.state().requests.budget.blocked_until_ms,
+            wall() / 1_000_000,
+            execution.server_uncertainty_ms,
+        )?;
+    }
     let mut driver = config
         .execution
         .clone()
@@ -982,6 +1309,11 @@ pub(crate) fn run_with_exit(
         };
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
+    let mut clock = ClockWatch::new(config.clock_jump);
+    let mut clock_jumps = 0u64;
+    // Latest connections a record came from.
+    let mut public_connection: Option<u32> = None;
+    let mut private_connection: Option<u32> = None;
     let mut overloads = OverloadWindow::new(
         config.public_overload.maximum,
         Duration::from_millis(config.public_overload.window_ms),
@@ -1073,8 +1405,10 @@ pub(crate) fn run_with_exit(
                         )
                         .ok_or("shutdown clock overflow")?,
                 );
+                // Only a halt the previous run left may be cleared that way.
+                session.set_clear_shutdown_on_reconcile(false);
                 engine.apply(Event::Trip {
-                    reason: "shutdown_requested".into(),
+                    reason: mm_core::engine::SHUTDOWN_HALT.into(),
                 })?;
                 if let Some(driver) = &mut driver {
                     driver.begin_shutdown(&mut engine)?;
@@ -1100,6 +1434,57 @@ pub(crate) fn run_with_exit(
                 if clean_shutdown || Instant::now() >= deadline {
                     break;
                 }
+            }
+            let mono =
+                u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?;
+            if let Some(jump) = clock.turn(mono, wall()) {
+                clock_jumps = clock_jumps.saturating_add(1);
+                commit(&journal, &mut engine)?;
+                let detail = format!(
+                    "monotonic clock advanced {} ms while the wall clock advanced {} ms",
+                    jump.mono_gap_ns / 1_000_000,
+                    jump.wall_gap_ns / 1_000_000
+                );
+                runlog.emit(
+                    Log::new(Category::Process, Reason::ClockJump)
+                        .wal_seq(engine.state().sequence)
+                        .value("mono_gap_ms", jump.mono_gap_ns / 1_000_000)
+                        .value("wall_gap_ms", jump.wall_gap_ns / 1_000_000)
+                        .detail(&detail),
+                );
+                alerts.emit(
+                    crate::alerts::Kind::ClockJump,
+                    &detail,
+                    Some(engine.state().sequence),
+                );
+                journal.append(&Evidence::Fault {
+                    private: false,
+                    reason: format!("{CLOCK_JUMP}: {detail}"),
+                })?;
+                // Everything queued was read before the jump was seen: the
+                // public backlog is dropped (as shed records, not as an
+                // overload), the book resubscribed from a snapshot.
+                if let Some(connection) = public_connection {
+                    shed_public = Some(shed_public.map_or(connection, |s| s.max(connection)));
+                    restart_public.request(connection);
+                }
+                session.disconnect_public(&mut engine, CLOCK_JUMP)?;
+                engine.apply(Event::ClockDiscontinuity {
+                    mono_gap_ns: jump.mono_gap_ns,
+                    wall_gap_ns: jump.wall_gap_ns,
+                })?;
+                // Private evidence is never shed; the connection is replaced
+                // and the account reconciled before anything is sent again.
+                if config.private {
+                    session.disconnect(&mut engine, true)?;
+                    if let Some(connection) = private_connection {
+                        restart_private.request(connection);
+                    }
+                }
+                if let Some(driver) = &mut driver {
+                    driver.reset_recovery(&mut engine)?;
+                }
+                commit(&journal, &mut engine)?;
             }
             for _ in 0..config.maximum_batch_records {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
@@ -1223,6 +1608,14 @@ pub(crate) fn run_with_exit(
                     }
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
+                if let Ok(record) = &received {
+                    let latest = if record.kind.starts_with("private") {
+                        &mut private_connection
+                    } else {
+                        &mut public_connection
+                    };
+                    *latest = Some(latest.map_or(record.connection, |c| c.max(record.connection)));
+                }
                 // The shed connection's queued records are dropped unjournaled:
                 // they never entered the service. Private records are kept.
                 if let Ok(record) = &received
@@ -1470,14 +1863,18 @@ pub(crate) fn run_with_exit(
             commit(&journal, &mut engine)?;
             latency.record_since(Stage::WalCommit, committing);
             if let Some(keep) = config.evidence_wal_retained_segments {
-                let archived = journal.with(|j| {
+                let (archived, notes) = journal.with(|j| {
                     if j.sealed_segments() > keep + 1 {
-                        return j.archive_sealed(keep);
+                        let archived = j.archive_sealed(keep);
+                        return Ok((archived, j.take_archive_notes()));
                     }
-                    Ok(Vec::new())
+                    Ok((Ok(Vec::new()), Vec::new()))
                 })?;
+                log_archive_notes(&runlog, &notes);
+                let archived = archived?;
+                compressor.submit(&runlog, &archived);
                 if !archived.is_empty() {
-                    retire(&runlog, &config.evidence_wal);
+                    retire(&runlog, &config.evidence_wal, None);
                 }
             }
             if engine.checkpoint_due() {
@@ -1497,8 +1894,11 @@ pub(crate) fn run_with_exit(
                                         .unwrap_or(u64::MAX),
                                 ),
                         );
+                        log_removed_temporaries(&runlog, &report.removed_temporaries);
+                        log_archive_notes(&runlog, &report.archive_notes);
+                        compressor.submit(&runlog, &report.archived);
                         if !report.archived.is_empty() {
-                            retire(&runlog, &config.core_wal);
+                            retire(&runlog, &config.core_wal, Some(&engine));
                         }
                     }
                     // A missing checkpoint only leaves the WAL to grow toward
@@ -1510,6 +1910,15 @@ pub(crate) fn run_with_exit(
                             .detail(&reason),
                     ),
                 }
+            }
+            // The host may have slept while this turn drained its batch: the
+            // model and the driver must not act on what was read before the
+            // jump. The jump is handled at the start of the next turn.
+            if !clock.before_tick(
+                u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
+                wall(),
+            ) {
+                continue;
             }
             let now = base_ns
                 .checked_add(
@@ -1607,11 +2016,13 @@ pub(crate) fn run_with_exit(
             records,
             failures,
             shed_records: dropped,
+            clock_jumps,
             core_sequence: engine.state().sequence,
             position: engine.state().ledger.position,
             halted: engine.state().halted.iter().cloned().collect(),
         })
     })();
+    compressor.finish();
     latency.flush(&runlog);
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);
     alert_watch.observe(&alerts, engine.state());
@@ -1644,6 +2055,98 @@ pub(crate) fn run_with_exit(
         engine.state(),
     );
     report
+}
+/// How the previous run ended, from the final record of the evidence WAL.
+/// After a clean stop its `shutdown_requested` halt is expected, not an
+/// incident: a service without account access (no `private`, no
+/// `execution`) clears it at once, since the kernel holds no exposure; any
+/// other service keeps it until its first complete reconciliation. After
+/// any other ending the halt stays latched and an alert says so.
+fn resume_after_stop(
+    config: &ConfigFile,
+    last_stop: Option<(u64, bool)>,
+    engine: &mut Engine,
+    session: &mut Session,
+    runlog: &crate::runlog::RunLog,
+    alerts: &crate::alerts::Alerts,
+    alert_watch: &mut crate::alerts::Watch,
+) -> Result<()> {
+    use crate::runlog::{Category, Event as Log, Reason};
+    use mm_core::engine::SHUTDOWN_HALT;
+    let latched = engine.state().halted.contains(SHUTDOWN_HALT);
+    let sequence = engine.state().sequence;
+    match last_stop {
+        Some((evidence_sequence, true)) => {
+            let public_only = !config.private && config.execution.is_none();
+            let mut event = Log::new(Category::Process, Reason::ResumeAfterCleanStop)
+                .wal_seq(sequence)
+                .value("evidence_seq", evidence_sequence);
+            if latched && public_only {
+                match engine.apply(Event::ClearCleanShutdown { evidence_sequence }) {
+                    Ok(_) => event = event.value("cleared", 1),
+                    Err(reason) => event = event.value("cleared", 0).detail(&reason),
+                }
+            } else if latched {
+                session.set_clear_shutdown_on_reconcile(true);
+                alert_watch.expect_initial(SHUTDOWN_HALT);
+                event = event
+                    .value("cleared", 0)
+                    .detail("cleared by the first complete reconciliation");
+            }
+            runlog.emit(event);
+        }
+        ending => {
+            let reason = match ending {
+                Some((evidence_sequence, _)) => format!(
+                    "previous run stopped without settling (evidence record {evidence_sequence})"
+                ),
+                None => "previous run ended without a stop record (crash, kill or error)".into(),
+            };
+            let reason = if latched {
+                format!("{reason}; {SHUTDOWN_HALT} stays latched")
+            } else {
+                reason
+            };
+            runlog.emit(
+                Log::new(Category::Process, Reason::ResumeAfterUncleanStop)
+                    .wal_seq(sequence)
+                    .detail(&reason),
+            );
+            alerts.emit(crate::alerts::Kind::UncleanRestart, &reason, Some(sequence));
+        }
+    }
+    Ok(())
+}
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+fn log_removed_temporaries(runlog: &crate::runlog::RunLog, removed: &[PathBuf]) {
+    use crate::runlog::{Category, Event as Log, Reason};
+    for path in removed {
+        runlog.emit(
+            Log::new(Category::Wal, Reason::CheckpointTemporaryRemoved).detail(&file_name(path)),
+        );
+    }
+}
+/// A segment whose archive name was taken: already archived, or kept
+/// beside another chain's segment under a suffixed name.
+fn log_archive_notes(runlog: &crate::runlog::RunLog, notes: &[mm_core::journal::ArchiveNote]) {
+    use crate::runlog::{Category, Event as Log, Reason};
+    for note in notes {
+        let event = match &note.stored {
+            None => Log::new(Category::Wal, Reason::ArchiveAlreadyArchived)
+                .detail(&file_name(&note.existing)),
+            Some(stored) => Log::new(Category::Wal, Reason::ArchiveNameConflict).detail(&format!(
+                "{} kept as {}",
+                file_name(&note.existing),
+                file_name(stored)
+            )),
+        };
+        runlog.emit(event.value("segment", note.index));
+    }
 }
 /// Raw evidence is durable before any core record derived from it, and so
 /// before every send that follows a durable core record: every core fsync,
@@ -1937,6 +2440,45 @@ mod stream_config_tests {
         }
     }
 
+    #[test]
+    fn an_expired_fee_schedule_or_misnamed_usage_window_refuses_to_start() {
+        let load = || -> super::ConfigFile {
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap()
+        };
+        load().validate_venue_rules(1_000).unwrap();
+        let mut expired = load();
+        let fees = expired.binding.contract.fee_schedule.as_mut().unwrap();
+        fees.expires_ms = Some(500);
+        assert!(expired.validate_venue_rules(1_000).is_err());
+        let mut future = load();
+        future
+            .binding
+            .contract
+            .fee_schedule
+            .as_mut()
+            .unwrap()
+            .effective_ms = 2_000;
+        assert!(future.validate_venue_rules(1_000).is_err());
+        let mut window = load();
+        window.core.requests.budget.limits.insert(
+            "x-mbx-order-count-10s".into(),
+            mm_core::request_budget::Limit {
+                window_ms: 60_000,
+                capacity: 300,
+            },
+        );
+        assert!(window.validate_venue_rules(1_000).is_err());
+        window
+            .core
+            .requests
+            .budget
+            .limits
+            .get_mut("x-mbx-order-count-10s")
+            .unwrap()
+            .window_ms = 10_000;
+        window.validate_venue_rules(1_000).unwrap();
+    }
+
     /// The checked-in service examples spell out every ingress, WAL storage,
     /// run log and alert setting, and the shadow example observes live
     /// public data only: no private stream, execution, model or control.
@@ -1955,11 +2497,13 @@ mod stream_config_tests {
                 "silence_timeout_ms",
                 "wal_group_commit",
                 "public_overload",
+                "clock_jump",
                 "core_wal_segment_bytes",
                 "core_wal_checkpoint",
                 "evidence_wal_segment_bytes",
                 "evidence_wal_retained_segments",
                 "archive_retention",
+                "archive_compression",
                 "runlog",
                 "alerts",
             ] {
@@ -2385,6 +2929,380 @@ mod public_restart_tests {
             serde_json::to_value(resumed.engine.state()).unwrap(),
             serde_json::to_value(replay.engine.state()).unwrap()
         );
+    }
+
+    /// An `archive/` that already holds a segment's name (a WAL rebuilt
+    /// beside an old archive) does not stall archiving: the segment is kept
+    /// under a suffixed name, logged, and later segments still move.
+    #[test]
+    fn a_taken_archive_name_is_logged_and_archiving_continues() {
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["evidence_wal_segment_bytes"] = (16u64 << 10).into();
+            v["evidence_wal_retained_segments"] = 1.into();
+        });
+        let archive = t.path().join("archive");
+        std::fs::create_dir(&archive).unwrap();
+        std::fs::write(archive.join("core.wal.seg000001"), b"old chain").unwrap();
+        std::fs::write(archive.join("raw.wal.seg000001"), b"old chain").unwrap();
+        let report = run_on(&config, false, flood);
+        assert_eq!((report.records, report.failures), (451, 0));
+        let log = runlog(t.path());
+        let conflicts: Vec<_> = log
+            .iter()
+            .filter(|r| r["reason"] == "archive_name_conflict")
+            .collect();
+        assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+        assert!(
+            log.iter().all(|r| r["reason"] != "core_checkpoint_failed"),
+            "no checkpoint failed"
+        );
+        assert_eq!(
+            std::fs::read(archive.join("core.wal.seg000001")).unwrap(),
+            b"old chain"
+        );
+        assert!(archive.join("core.wal.seg000001.conflict1").exists());
+        assert!(names(&archive, "core.wal.seg000002").len() == 1);
+        assert!(archive.join("raw.wal.seg000001.conflict1").exists());
+    }
+
+    fn alert_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(dir.join("alerts.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+    fn core_has(dir: &std::path::Path, tag: &str) -> bool {
+        mm_core::journal::Journal::read(&dir.join("core.wal"), 1 << 22)
+            .unwrap()
+            .iter()
+            .any(|r| r.payload.get(tag).is_some())
+    }
+
+    /// A restart after a clean stop of a public-only service clears the
+    /// stop's `shutdown_requested` halt at once and does not alert it; a
+    /// restart after a run that ended without its stop record keeps the
+    /// halt and alerts the unclean ending.
+    #[test]
+    fn a_clean_stop_is_not_an_incident_on_restart_and_an_unclean_one_is() {
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["alerts"] = serde_json::json!({"file": t.path().join("alerts.jsonl")});
+        });
+        // One snapshot, then a live connection until the service stops it
+        // at the end of its duration: a stop, not a lost stream.
+        let one = |options: &Options, emit: &mut Emit<'_>| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            let until = Instant::now() + Duration::from_secs(10);
+            while !options.stop.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        let run_on = |config: &super::ConfigFile, resume: bool, script: Script| {
+            let mut registry = crate::registry::AdapterRegistry::new();
+            registry.register("kraken".into(), Box::new(Scripted(script)));
+            let config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+            super::run_with(
+                config,
+                resume,
+                Some(Duration::from_millis(200)),
+                None,
+                Arc::new(registry),
+            )
+            .unwrap()
+        };
+        let first = run_on(&config, false, one);
+        assert!(first.clean_shutdown);
+        assert!(first.halted.iter().any(|h| h == "shutdown_requested"));
+        let initial_shutdown_alerts = |alerts: &[serde_json::Value]| {
+            alerts
+                .iter()
+                .filter(|a| a["reason"] == "shutdown_requested" && a["initial"] == true)
+                .count()
+        };
+        let before = alert_lines(t.path()).len();
+        run_on(&config, true, one);
+        let alerts = alert_lines(t.path());
+        assert_eq!(initial_shutdown_alerts(&alerts[before..]), 0, "{alerts:?}");
+        assert!(
+            alerts[before..]
+                .iter()
+                .all(|a| a["kind"] != "unclean_restart")
+        );
+        assert!(core_has(t.path(), "ClearCleanShutdown"));
+        let resumed = runlog(t.path())
+            .into_iter()
+            .find(|r| r["reason"] == "resume_after_clean_stop")
+            .expect("clean stop logged");
+        assert_eq!(resumed["values"]["cleared"], 1);
+        // A run that ends without its stop record: the evidence WAL's last
+        // record is not a clean stop.
+        {
+            let (mut journal, _) = mm_core::journal::Journal::resume_with_policy(
+                &t.path().join("raw.wal"),
+                config.maximum_record_bytes,
+                mm_core::journal::TailPolicy::Strict,
+                |_| Ok(()),
+            )
+            .unwrap();
+            journal
+                .append(&super::Evidence::Fault {
+                    private: false,
+                    reason: "killed".into(),
+                })
+                .unwrap();
+        }
+        let before = alert_lines(t.path()).len();
+        let clears = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22)
+            .unwrap()
+            .iter()
+            .filter(|r| r.payload.get("ClearCleanShutdown").is_some())
+            .count();
+        run_on(&config, true, one);
+        let alerts = alert_lines(t.path());
+        assert_eq!(initial_shutdown_alerts(&alerts[before..]), 1, "{alerts:?}");
+        assert!(
+            alerts[before..]
+                .iter()
+                .any(|a| a["kind"] == "unclean_restart"
+                    && a["reason"].as_str().unwrap().contains("stays latched")),
+            "{alerts:?}"
+        );
+        let after = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22)
+            .unwrap()
+            .iter()
+            .filter(|r| r.payload.get("ClearCleanShutdown").is_some())
+            .count();
+        assert_eq!(after, clears, "an unclean ending clears nothing");
+        assert!(
+            runlog(t.path())
+                .iter()
+                .any(|r| r["reason"] == "resume_after_unclean_stop")
+        );
+        // A stop that could not settle in time is not a clean one either.
+        {
+            let (mut journal, _) = mm_core::journal::Journal::resume_with_policy(
+                &t.path().join("raw.wal"),
+                config.maximum_record_bytes,
+                mm_core::journal::TailPolicy::Strict,
+                |_| Ok(()),
+            )
+            .unwrap();
+            journal
+                .append(&super::Evidence::Stopped { clean: false })
+                .unwrap();
+        }
+        let before = alert_lines(t.path()).len();
+        run_on(&config, true, one);
+        let alerts = alert_lines(t.path());
+        assert_eq!(initial_shutdown_alerts(&alerts[before..]), 1, "{alerts:?}");
+        assert!(
+            alerts[before..]
+                .iter()
+                .any(|a| a["kind"] == "unclean_restart"
+                    && a["reason"].as_str().unwrap().contains("without settling")),
+            "{alerts:?}"
+        );
+        let last = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22)
+            .unwrap()
+            .iter()
+            .filter(|r| r.payload.get("ClearCleanShutdown").is_some())
+            .count();
+        assert_eq!(last, clears);
+    }
+
+    /// The host can sleep while a turn drains its batch: the jump is then
+    /// seen again right before the model and driver tick, which must not
+    /// run on the stale book; the jump is handled at the next turn's start.
+    #[test]
+    fn a_jump_seen_before_the_tick_skips_it_and_is_handled_next_turn() {
+        let config = super::ClockJumpConfig {
+            maximum_skew_ms: 2_000,
+            maximum_loop_gap_ms: 10_000,
+        };
+        let mut watch = super::ClockWatch::new(config);
+        let ms = 1_000_000u64;
+        let wall0 = 1_700_000_000_000 * ms;
+        assert_eq!(watch.turn(0, wall0), None);
+        assert!(watch.before_tick(ms, wall0 + ms));
+        assert_eq!(watch.turn(2 * ms, wall0 + 2 * ms), None);
+        // The host sleeps an hour during the drain.
+        assert!(!watch.before_tick(3 * ms, wall0 + 3_600_000 * ms));
+        let jump = watch.turn(4 * ms, wall0 + 3_600_001 * ms).unwrap();
+        assert_eq!(jump.mono_gap_ns, ms);
+        assert_eq!(watch.turn(5 * ms, wall0 + 3_600_002 * ms), None);
+        assert!(watch.before_tick(6 * ms, wall0 + 3_600_003 * ms));
+    }
+
+    #[test]
+    fn the_clock_watch_flags_skew_and_long_turns_only() {
+        let config = super::ClockJumpConfig {
+            maximum_skew_ms: 2_000,
+            maximum_loop_gap_ms: 10_000,
+        };
+        let mut watch = super::ClockWatch::new(config);
+        let ms = 1_000_000u64;
+        let wall0 = 1_700_000_000_000 * ms;
+        assert_eq!(watch.sample(0, wall0), None, "first sample");
+        assert_eq!(watch.sample(5 * ms, wall0 + 5 * ms), None);
+        // Ordinary jitter and a slow turn below both bounds.
+        assert_eq!(watch.sample(1_505 * ms, wall0 + 3_000 * ms), None);
+        // Host slept an hour: monotonic +1 ms, wall +1 h.
+        let jump = watch
+            .sample(1_506 * ms, wall0 + 3_000 * ms + 3_600_000 * ms)
+            .unwrap();
+        assert_eq!(jump.mono_gap_ns, ms);
+        assert_eq!(jump.wall_gap_ns, 3_600_000 * ms as i64);
+        // Wall clock stepped back.
+        assert!(watch.sample(1_507 * ms, wall0).is_some());
+        // A stalled turn: both clocks agree, but 11 s passed.
+        assert!(watch.sample(12_507 * ms, wall0 + 11_000 * ms).is_some());
+        assert_eq!(watch.sample(12_508 * ms, wall0 + 11_001 * ms), None);
+    }
+
+    static WALL_OFFSET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// A host sleep seen through an injected wall clock: the backlog the
+    /// old connection still delivers is dropped unjournaled, the book is
+    /// invalid and resubscribed, the deadman and health are dropped in the
+    /// kernel, and it is logged and alerted but never counted as overload.
+    #[test]
+    fn a_clock_jump_drops_the_backlog_and_resubscribes_without_an_overload() {
+        use std::sync::atomic::Ordering;
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["alerts"] = serde_json::json!({"file": t.path().join("alerts.jsonl")});
+            v["core_wal_checkpoint"]["enabled"] = false.into();
+        });
+        let script: Script = |options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            for i in 1..=5 {
+                emit(0, "public", Some(delta(i)), now(options));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            // The host sleeps: the wall clock moves an hour, monotonic not.
+            WALL_OFFSET_NS.store(3_600 * 1_000_000_000, Ordering::Relaxed);
+            assert!(wait_for_restart(options, 0, Duration::from_secs(10)));
+            // What the socket buffered across the sleep arrives now.
+            for i in 6..=40 {
+                emit(0, "public", Some(delta(i)), now(options));
+            }
+            emit(1, "public", Some(SNAPSHOT.into()), now(options));
+            let until = Instant::now() + Duration::from_secs(10);
+            while !options.stop.load(Ordering::Relaxed) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Scripted(script)));
+        let wall = || super::wall_ns() + WALL_OFFSET_NS.load(Ordering::Relaxed);
+        let report = super::run_with_clock(
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap(),
+            false,
+            Some(Duration::from_millis(600)),
+            None,
+            Arc::new(registry),
+            None,
+            &wall,
+        )
+        .unwrap();
+        assert_eq!(report.clock_jumps, 1);
+        assert_eq!(report.shed_records, 35, "the stale backlog is dropped");
+        assert_eq!(report.records, 7, "6 before the jump, 1 fresh snapshot");
+        assert!(
+            !report
+                .halted
+                .iter()
+                .any(|h| h == super::PUBLIC_OVERLOAD_HALT)
+        );
+        let rows = mm_core::journal::Journal::read(&t.path().join("core.wal"), 1 << 22).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.payload.get("ClockDiscontinuity").is_some())
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.payload["BookInvalid"]["reason"] == super::CLOCK_JUMP)
+        );
+        let log = runlog(t.path());
+        assert_eq!(
+            log.iter().filter(|r| r["reason"] == "clock_jump").count(),
+            1
+        );
+        assert!(
+            log.iter()
+                .all(|r| r["reason"] != "reconnect_ingress_overload")
+        );
+        let alerts = alert_lines(t.path());
+        assert_eq!(
+            alerts.iter().filter(|a| a["kind"] == "clock_jump").count(),
+            1
+        );
+        assert!(alerts.iter().all(|a| a["kind"] != "overload"));
+    }
+
+    /// The optional compression hook runs its local command on every newly
+    /// archived segment, logs the outcome, and retention counts the
+    /// compressed files; a failing command leaves the segment as archived.
+    #[test]
+    fn archived_segments_go_through_the_compression_hook() {
+        let gzip = "/usr/bin/gzip";
+        if !std::path::Path::new(gzip).exists() {
+            eprintln!("skipped: {gzip} not present");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["evidence_wal_segment_bytes"] = (16u64 << 10).into();
+            v["evidence_wal_retained_segments"] = 1.into();
+            v["archive_compression"] =
+                serde_json::json!({"command": [gzip, "-f"], "timeout_ms": 10_000});
+        });
+        let report = run_on(&config, false, flood);
+        assert_eq!((report.records, report.failures), (451, 0));
+        let archive = t.path().join("archive");
+        let log = runlog(t.path());
+        let compressed = log
+            .iter()
+            .filter(|r| r["reason"] == "archive_compressed")
+            .count();
+        assert!(compressed >= 3, "{compressed}");
+        assert!(log.iter().all(|r| r["reason"] != "archive_compress_failed"));
+        // Jobs still queued at the stop are skipped and stay uncompressed.
+        let gz = names(&archive, "")
+            .iter()
+            .filter(|n| n.ends_with(".gz"))
+            .count();
+        assert_eq!(gz, compressed);
+        // A segment needed for a full replay is reported as compressed.
+        let gap = mm_core::journal::gap(&t.path().join("core.wal"))
+            .unwrap()
+            .unwrap();
+        assert!(!gap.transformed.is_empty(), "{gap:?}");
+        assert!(gap.missing().is_empty());
+        // A failing command: logged, the segment stays as archived.
+        let t = tempfile::tempdir().unwrap();
+        let config = checkpointed(t.path(), |v| {
+            v["archive_compression"] = serde_json::json!({"command": ["/usr/bin/false"]});
+        });
+        run_on(&config, false, flood);
+        let log = runlog(t.path());
+        assert!(log.iter().any(|r| r["reason"] == "archive_compress_failed"));
+        assert!(!names(&t.path().join("archive"), "core.wal.seg").is_empty());
+        assert!(
+            names(&t.path().join("archive"), "core.wal.seg")
+                .iter()
+                .all(|n| !n.ends_with(".gz"))
+        );
+        // A relative program is refused at startup.
+        let mut v = serde_json::to_value(&config).unwrap();
+        v["archive_compression"] = serde_json::json!({"command": ["gzip"]});
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        assert!(config.validate().unwrap_err().contains("absolute"));
     }
 
     /// Archive retention deletes the oldest archived segments, logs each,

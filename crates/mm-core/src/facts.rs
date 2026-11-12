@@ -2,7 +2,7 @@
 //! venue-specific sequence/checksum evidence; it cannot silently change epochs.
 use crate::{Result, Units};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfficialMark {
@@ -55,6 +55,68 @@ pub struct Delta {
     pub bids: Vec<Level>,
     pub asks: Vec<Level>,
 }
+/// Price -> quantity of one side of a book, ascending by price: the subset
+/// of the `BTreeMap` API the kernel uses, over a persistent map. Serialized
+/// exactly as a `BTreeMap<i64, i64>` (a JSON object in price order).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Levels(imbl::OrdMap<i64, i64>);
+impl Levels {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn get(&self, price: &i64) -> Option<&i64> {
+        self.0.get(price)
+    }
+    pub fn insert(&mut self, price: i64, quantity: i64) -> Option<i64> {
+        self.0.insert(price, quantity)
+    }
+    pub fn remove(&mut self, price: &i64) -> Option<i64> {
+        self.0.remove(price)
+    }
+    pub fn clear(&mut self) {
+        self.0.clear()
+    }
+    pub fn first_key_value(&self) -> Option<(&i64, &i64)> {
+        self.0.get_min().map(|(k, v)| (k, v))
+    }
+    pub fn last_key_value(&self) -> Option<(&i64, &i64)> {
+        self.0.get_max().map(|(k, v)| (k, v))
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&i64, &i64)> {
+        self.0.iter()
+    }
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &i64> {
+        self.0.keys()
+    }
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &i64> {
+        self.0.values()
+    }
+}
+impl<'a> IntoIterator for &'a Levels {
+    type Item = (&'a i64, &'a i64);
+    type IntoIter = imbl::ordmap::Iter<'a, i64, i64, imbl::shared_ptr::DefaultSharedPtr>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+impl std::ops::Index<&i64> for Levels {
+    type Output = i64;
+    fn index(&self, price: &i64) -> &i64 {
+        self.0.get(price).expect("no book level at this price")
+    }
+}
+impl FromIterator<(i64, i64)> for Levels {
+    fn from_iter<I: IntoIterator<Item = (i64, i64)>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Book {
     pub units: Units,
@@ -62,8 +124,12 @@ pub struct Book {
     pub epoch: u64,
     pub sequence: u64,
     pub receive_ns: u64,
-    pub bids: BTreeMap<i64, i64>,
-    pub asks: BTreeMap<i64, i64>,
+    /// Persistent maps: a book (and the kernel state holding it) is copied
+    /// in O(1) and shares structure with the copy, so rolling back a refused
+    /// record never copies thousands of levels. Same order and serialized
+    /// form as a `BTreeMap`.
+    pub bids: Levels,
+    pub asks: Levels,
     pub coverage: Option<Coverage>,
     pub invalid: Option<String>,
 }
@@ -85,13 +151,13 @@ impl Book {
             epoch: 0,
             sequence: 0,
             receive_ns: 0,
-            bids: BTreeMap::new(),
-            asks: BTreeMap::new(),
+            bids: Levels::new(),
+            asks: Levels::new(),
             coverage: None,
             invalid: Some("bootstrap_required".into()),
         })
     }
-    fn apply_levels(&self, book: &mut BTreeMap<i64, i64>, levels: &[Level]) -> Result<()> {
+    fn apply_levels(&self, book: &mut Levels, levels: &[Level]) -> Result<()> {
         let mut seen = BTreeSet::new();
         for l in levels {
             if l.price <= 0
@@ -151,8 +217,8 @@ impl Book {
         next.receive_ns = snapshot.receive_ns;
         next.coverage = Some(snapshot.coverage.clone());
         next.invalid = None;
-        let mut bids = BTreeMap::new();
-        let mut asks = BTreeMap::new();
+        let mut bids = Levels::new();
+        let mut asks = Levels::new();
         next.apply_levels(&mut bids, &snapshot.bids)?;
         next.apply_levels(&mut asks, &snapshot.asks)?;
         next.bids = bids;
@@ -171,41 +237,96 @@ impl Book {
             self.invalid = Some("canonical_depth_discontinuity".into());
             return Err("canonical depth continuity lost".into());
         }
-        let mut next = self.clone();
-        let mut bids = next.bids.clone();
-        let mut asks = next.asks.clone();
+        // Applied in place, with the previous quantity of every touched
+        // level kept to undo a refused delta: a delta touches a few levels of
+        // a book of thousands, which copying per record made the dominant
+        // cost of a live stream. Outcome identical to applying it to a copy.
+        let mut undo = Vec::with_capacity(delta.bids.len() + delta.asks.len());
         let update = (|| {
-            next.apply_levels(&mut bids, &delta.bids)?;
-            next.apply_levels(&mut asks, &delta.asks)?;
-            next.bids = bids;
-            next.asks = asks;
-            next.validate_state()
+            Self::apply_levels_logged(&self.units, &mut self.bids, &delta.bids, &mut undo, 1)?;
+            Self::apply_levels_logged(&self.units, &mut self.asks, &delta.asks, &mut undo, -1)?;
+            self.validate_state()
         })();
         if let Err(error) = update {
+            self.undo(undo);
             self.invalid = Some(error.clone());
             return Err(error);
         }
-        next.sequence = delta.sequence;
-        next.receive_ns = delta.receive_ns;
-        // Recalculate coverage from the live book so deltas that remove the
-        // best bid/ask tighten the known-depth range instead of leaving a
-        // stale floor/ceiling. Delta range is not itself known-depth coverage.
-        let bid_floor = next.bids.iter().map(|l| l.0).min();
-        let ask_ceiling = next.asks.iter().map(|l| l.0).max();
+        // Known depth only narrows: deltas that remove the deepest levels
+        // tighten the floor/ceiling to what is still held, while a level a
+        // delta adds beyond them does not make the unseen gap known. A
+        // partial snapshot (Binance REST depth, at most 1000 levels) is
+        // therefore never widened by later deltas.
+        let old = self.coverage.as_ref().map(|c| (c.bid_floor, c.ask_ceiling));
+        let bid_floor = self
+            .bids
+            .keys()
+            .next()
+            .copied()
+            .map(|b| old.map_or(b, |(floor, _)| b.max(floor)));
+        let ask_ceiling = self
+            .asks
+            .keys()
+            .next_back()
+            .copied()
+            .map(|a| old.map_or(a, |(_, ceiling)| a.min(ceiling)));
         match (bid_floor, ask_ceiling) {
-            (Some(bf), Some(ac)) if *bf < *ac => {
-                next.coverage = Some(Coverage {
-                    bid_floor: *bf,
-                    ask_ceiling: *ac,
+            (Some(bf), Some(ac)) if bf < ac => {
+                self.sequence = delta.sequence;
+                self.receive_ns = delta.receive_ns;
+                self.coverage = Some(Coverage {
+                    bid_floor: bf,
+                    ask_ceiling: ac,
                 });
             }
             _ => {
-                next.coverage = None;
+                self.undo(undo);
                 return Err("delta leaves empty or crossed canonical book".into());
             }
         }
-        *self = next;
         Ok(())
+    }
+    /// `apply_levels` on one side, logging each level's previous quantity
+    /// (side 1: bids, -1: asks) for `undo`.
+    fn apply_levels_logged(
+        units: &Units,
+        book: &mut Levels,
+        levels: &[Level],
+        undo: &mut Vec<(i8, i64, Option<i64>)>,
+        side: i8,
+    ) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for l in levels {
+            if l.price <= 0
+                || l.price % units.tick != 0
+                || l.quantity < 0
+                || l.quantity % units.lot != 0
+                || !seen.insert(l.price)
+            {
+                return Err("invalid/duplicate canonical depth level".into());
+            }
+            let previous = if l.quantity == 0 {
+                book.remove(&l.price)
+            } else {
+                book.insert(l.price, l.quantity)
+            };
+            undo.push((side, l.price, previous));
+        }
+        Ok(())
+    }
+    /// Restore the levels `undo` logged, newest first.
+    fn undo(&mut self, undo: Vec<(i8, i64, Option<i64>)>) {
+        for (side, price, previous) in undo.into_iter().rev() {
+            let book = if side > 0 {
+                &mut self.bids
+            } else {
+                &mut self.asks
+            };
+            match previous {
+                Some(quantity) => book.insert(price, quantity),
+                None => book.remove(&price),
+            };
+        }
     }
     pub fn sweep(&self, side: i8, quantity: i64) -> Result<Sweep> {
         if self.invalid.is_some() || ![-1, 1].contains(&side) || quantity <= 0 {
@@ -237,5 +358,173 @@ impl Book {
             gross_product_atoms: notional,
             uncovered: remaining != 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod delta_equivalence_tests {
+    use super::*;
+
+    /// The delta as it was before it was applied in place: on a copy.
+    fn reference(book: &mut Book, delta: &Delta) -> Result<()> {
+        if book.invalid.is_some()
+            || delta.epoch != book.epoch
+            || delta.parent_sequence != book.sequence
+            || delta.sequence <= book.sequence
+            || delta.receive_ns < book.receive_ns
+        {
+            book.invalid = Some("canonical_depth_discontinuity".into());
+            return Err("canonical depth continuity lost".into());
+        }
+        let mut next = book.clone();
+        let mut bids = next.bids.clone();
+        let mut asks = next.asks.clone();
+        let update = (|| {
+            next.apply_levels(&mut bids, &delta.bids)?;
+            next.apply_levels(&mut asks, &delta.asks)?;
+            next.bids = bids;
+            next.asks = asks;
+            next.validate_state()
+        })();
+        if let Err(error) = update {
+            book.invalid = Some(error.clone());
+            return Err(error);
+        }
+        next.sequence = delta.sequence;
+        next.receive_ns = delta.receive_ns;
+        let old = book.coverage.as_ref().map(|c| (c.bid_floor, c.ask_ceiling));
+        let bid_floor = next
+            .bids
+            .iter()
+            .map(|l| *l.0)
+            .min()
+            .map(|b| old.map_or(b, |(f, _)| b.max(f)));
+        let ask_ceiling = next
+            .asks
+            .iter()
+            .map(|l| *l.0)
+            .max()
+            .map(|a| old.map_or(a, |(_, c)| a.min(c)));
+        match (bid_floor, ask_ceiling) {
+            (Some(bf), Some(ac)) if bf < ac => {
+                next.coverage = Some(Coverage {
+                    bid_floor: bf,
+                    ask_ceiling: ac,
+                });
+            }
+            _ => {
+                next.coverage = None;
+                return Err("delta leaves empty or crossed canonical book".into());
+            }
+        }
+        *book = next;
+        Ok(())
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn snapshot(book: &mut Book, epoch: u64, rng: &mut Rng) {
+        let levels = |rng: &mut Rng, from: i64, step: i64| -> Vec<Level> {
+            (0..20 + rng.below(30) as i64)
+                .map(|i| Level {
+                    price: from + step * i * 5,
+                    quantity: 1 + rng.below(9) as i64,
+                })
+                .collect()
+        };
+        let bids = levels(rng, 995, -1);
+        let asks = levels(rng, 1005, 1);
+        let coverage = Coverage {
+            bid_floor: bids.last().unwrap().price,
+            ask_ceiling: asks.last().unwrap().price,
+        };
+        book.snapshot(&Snapshot {
+            epoch,
+            sequence: 1,
+            receive_ns: book.receive_ns,
+            bids,
+            asks,
+            coverage,
+        })
+        .unwrap();
+    }
+
+    /// Random deltas, valid and invalid (crossing, off-tick, duplicate,
+    /// negative, discontinuous, beyond capacity): the in-place delta leaves
+    /// exactly the book, and returns exactly the outcome, of the copy-based
+    /// one, record after record, so replay is unchanged.
+    #[test]
+    fn in_place_deltas_equal_deltas_on_a_copy() {
+        let units = Units {
+            price_decimals: 0,
+            quantity_decimals: 0,
+            tick: 5,
+            lot: 1,
+        };
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut errors = 0;
+        for epoch in 1..=40u64 {
+            let mut a = Book::new(units.clone(), 120).unwrap();
+            snapshot(&mut a, epoch, &mut rng);
+            let mut b = a.clone();
+            for _ in 0..400 {
+                let side = |rng: &mut Rng, mid: i64, dir: i64| -> Vec<Level> {
+                    (0..rng.below(4))
+                        .map(|_| {
+                            let mut price = mid + dir * 5 * rng.below(40) as i64;
+                            if rng.below(50) == 0 {
+                                price += 1; // off tick
+                            }
+                            if rng.below(60) == 0 {
+                                price = mid - dir * 5 * (1 + rng.below(3) as i64); // crossing
+                            }
+                            let quantity = match rng.below(40) {
+                                0 => -1,
+                                n if n < 15 => 0,
+                                n => n as i64,
+                            };
+                            Level { price, quantity }
+                        })
+                        .collect()
+                };
+                let mut bids = side(&mut rng, 995, -1);
+                let asks = side(&mut rng, 1005, 1);
+                if rng.below(80) == 0 && !bids.is_empty() {
+                    bids.push(bids[0].clone()); // duplicate
+                }
+                let gap = u64::from(rng.below(200) == 0);
+                let delta = Delta {
+                    epoch: a.epoch,
+                    parent_sequence: a.sequence + gap,
+                    sequence: a.sequence + 1 + gap,
+                    receive_ns: a.receive_ns + rng.below(3),
+                    bids,
+                    asks,
+                };
+                let x = a.delta(&delta);
+                let y = reference(&mut b, &delta);
+                assert_eq!(x, y);
+                errors += usize::from(x.is_err());
+                assert_eq!(
+                    serde_json::to_value(&a).unwrap(),
+                    serde_json::to_value(&b).unwrap()
+                );
+                if a.invalid.is_some() {
+                    break;
+                }
+            }
+        }
+        assert!(errors > 10, "invalid deltas exercised: {errors}");
     }
 }

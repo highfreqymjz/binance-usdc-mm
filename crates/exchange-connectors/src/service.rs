@@ -212,19 +212,7 @@ pub(crate) fn dispatch_service(
                         .map_err(|_| "non-UTF8 service response")?,
                 })?;
             }
-            let throttled = matches!(response.status, 418 | 429)
-                || serde_json::from_slice::<serde_json::Value>(&response.body)
-                    .ok()
-                    .is_some_and(|v| v["error"] == "apiLimitExceeded");
-            if throttled {
-                engine.apply(Event::RequestCooldown {
-                    until_server_ms: response
-                        .retry_after_seconds
-                        .and_then(|s| s.checked_mul(1000))
-                        .and_then(|d| options.accounting_time.upper_ms.checked_add(d))
-                        .unwrap_or(u64::MAX),
-                })?;
-            }
+            crate::execution::record_usage(engine, &response, options.accounting_time)?;
             Ok(response)
         }
         Err(error) => {
@@ -434,19 +422,14 @@ impl AsyncReads {
                                 .map_err(|_| "non-UTF8 service response")?,
                         })?;
                     }
-                    if matches!(response.status, 418 | 429)
-                        || serde_json::from_slice::<serde_json::Value>(&response.body)
-                            .ok()
-                            .is_some_and(|v| v["error"] == "apiLimitExceeded")
-                    {
-                        engine.apply(Event::RequestCooldown {
-                            until_server_ms: response
-                                .retry_after_seconds
-                                .and_then(|s| s.checked_mul(1000))
-                                .and_then(|d| pending.accounting_upper_ms.checked_add(d))
-                                .unwrap_or(u64::MAX),
-                        })?;
-                    }
+                    crate::execution::record_usage(
+                        engine,
+                        &response,
+                        mm_core::request_budget::TimeRange {
+                            lower_ms: pending.accounting_upper_ms,
+                            upper_ms: pending.accounting_upper_ms,
+                        },
+                    )?;
                     let complete = response.complete
                         && (200..300).contains(&response.status)
                         && serde_json::from_slice::<serde_json::Value>(&response.body)

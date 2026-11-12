@@ -697,7 +697,7 @@ pub fn delivered(
     {
         return Err("canonical observation outside released support".into());
     }
-    let levels = |book: &BTreeMap<i64, i64>| -> Result<BTreeMap<i64, i64>> {
+    let levels = |book: &crate::facts::Levels| -> Result<BTreeMap<i64, i64>> {
         book.iter()
             .map(|(p, q)| {
                 if p % tick != 0 || q % lot != 0 {

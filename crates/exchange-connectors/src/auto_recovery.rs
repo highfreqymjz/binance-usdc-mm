@@ -105,6 +105,12 @@ pub enum Progress {
 #[derive(Clone, Copy)]
 enum Stage {
     Instrument,
+    /// Binance only: account permission and modes, then the symbol's margin
+    /// type, before any balance is read.
+    AccountConfig,
+    SymbolConfig,
+    /// Binance with a bound fee schedule: the account's actual commission.
+    Commission,
     AccountBefore,
     PositionsBefore,
     ActiveOrders,
@@ -121,6 +127,7 @@ pub struct Recovery {
     stage: Stage,
     started_ns: u64,
     end_ms: u64,
+    account_config: Option<Response>,
     account_before: Option<Response>,
     positions_before: Option<Response>,
     active_orders: Vec<crate::private::Order>,
@@ -150,6 +157,7 @@ impl Recovery {
             stage: Stage::Instrument,
             started_ns,
             end_ms,
+            account_config: None,
             account_before: None,
             positions_before: None,
             active_orders: vec![],
@@ -200,6 +208,47 @@ impl Recovery {
                 }
                 let r = io.query(engine, binding, Query::Instruments, None)?;
                 crate::instrument::validate(binding, &r.body)?;
+                self.hashes.push(crate::hash(&r.body));
+                self.stage = if binding.venue == Venue::Binance {
+                    Stage::AccountConfig
+                } else {
+                    Stage::AccountBefore
+                };
+            }
+            Stage::AccountConfig => {
+                self.account_config =
+                    Some(io.query(engine, binding, Query::AccountConfig, None)?);
+                self.stage = Stage::SymbolConfig;
+            }
+            Stage::SymbolConfig => {
+                let symbol = io.query(engine, binding, Query::SymbolConfig, None)?;
+                let account = self
+                    .account_config
+                    .as_ref()
+                    .ok_or("account config absent")?;
+                self.hashes.extend(crate::account::binance_mode(
+                    binding,
+                    &account.body,
+                    &symbol.body,
+                )?);
+                // Without a schedule the fee gate already withholds quotes.
+                self.stage = if binding.contract.fee_schedule.is_some() {
+                    Stage::Commission
+                } else {
+                    Stage::AccountBefore
+                };
+            }
+            Stage::Commission => {
+                let r = io.query(engine, binding, Query::Commission, None)?;
+                let schedule = binding
+                    .contract
+                    .fee_schedule
+                    .as_ref()
+                    .ok_or("fee schedule absent")?;
+                crate::fees::check_schedule(
+                    schedule,
+                    crate::fees::binance_commission(binding, &r.body)?,
+                )?;
                 self.hashes.push(crate::hash(&r.body));
                 self.stage = Stage::AccountBefore;
             }

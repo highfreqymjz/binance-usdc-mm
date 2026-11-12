@@ -313,6 +313,7 @@ mod tests {
                 status: *status,
                 body: serde_json::to_vec(body).unwrap(),
                 retry_after_seconds: None,
+                counters: Default::default(),
             };
             let got = match classify(&b, *op, &response) {
                 Verdict::Accepted(_) => Accepted,
@@ -724,6 +725,58 @@ mod tests {
                     json!({"code":"-5022","msg":""}),
                     Unknown,
                 ),
+                (
+                    // New-Order example: positionSide SHORT is a hedge-mode
+                    // order. The bound one-way contract never sends one, so
+                    // the reply does not prove this command.
+                    "hedge-mode position side",
+                    Place,
+                    200,
+                    {
+                        let mut o = b_order("NEW", "49.5");
+                        o["positionSide"] = json!("SHORT");
+                        o
+                    },
+                    Unknown,
+                ),
+                (
+                    "-1006 unexpected response on 4xx",
+                    Place,
+                    400,
+                    b_error(
+                        -1006,
+                        "An unexpected response was received from the message bus. Execution status unknown.",
+                    ),
+                    Unknown,
+                ),
+                (
+                    "-1007 timeout on 4xx",
+                    Place,
+                    400,
+                    b_error(
+                        -1007,
+                        "Timeout waiting for response from backend server. Send status unknown; execution status unknown.",
+                    ),
+                    Unknown,
+                ),
+                (
+                    "-5028 matching-engine recvWindow",
+                    Place,
+                    400,
+                    b_error(
+                        -5028,
+                        "Timestamp for this request is outside of the ME recvWindow.",
+                    ),
+                    Unknown,
+                ),
+                (
+                    "-2013 on cancel is not absence",
+                    Cancel,
+                    400,
+                    b_error(-2013, "Order does not exist."),
+                    Unknown,
+                ),
+                ("bare 502", Place, 502, json!({}), Unknown),
                 (
                     "foreign symbol",
                     Place,

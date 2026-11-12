@@ -7,6 +7,11 @@
 //!
 //! `BMMCKP01 | u32 LE header length | header JSON | state JSON | SHA-256 of all before`
 //!
+//! The header names `engine::STATE_VERSION`, the structure of the state it
+//! holds (absent: version 1). A checkpoint of another structure version is
+//! refused as incompatible, never read: resuming then needs a full replay
+//! (or a checkpoint written by a binary of this version).
+//!
 //! The header names the state's byte length and SHA-256. A checkpoint is
 //! written under a temporary name, fsynced, renamed and its directory
 //! fsynced, so a retained checkpoint name always has complete content. A
@@ -52,6 +57,51 @@ pub struct Header {
     /// The field is never deserialized (a configuration cannot claim
     /// readiness), so the checkpoint carries it beside the state.
     pub requests_ready: [bool; 2],
+    /// `engine::STATE_VERSION` of the stored state. Left out at version 1,
+    /// so version 1 checkpoints stay readable by binaries that predate it.
+    #[serde(
+        default = "first_state_version",
+        skip_serializing_if = "is_first_state_version"
+    )]
+    pub state_version: u32,
+}
+fn first_state_version() -> u32 {
+    1
+}
+fn is_first_state_version(version: &u32) -> bool {
+    *version == 1
+}
+
+/// Why a checkpoint cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Intact, but of another state structure version than this binary's:
+    /// not damage, so it is never quarantined (an older or newer binary may
+    /// still read it).
+    Incompatible {
+        sequence: u64,
+        found: u32,
+        expected: u32,
+    },
+    /// Damaged, foreign or inconsistent.
+    Invalid(String),
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Incompatible {
+                sequence,
+                found,
+                expected,
+            } => write!(
+                f,
+                "checkpoint at record {sequence} holds state version {found}; this binary reads \
+                 state version {expected} only (a full replay, or a checkpoint written by a \
+                 version {expected} binary, is required)"
+            ),
+            Self::Invalid(reason) => f.write_str(reason),
+        }
+    }
 }
 
 /// A verified checkpoint.
@@ -104,12 +154,7 @@ fn sync_directory(path: &Path) -> Result<()> {
 /// Checkpoints of `journal` by name, newest first. Temporary files are not
 /// checkpoints.
 pub fn list(journal: &Path) -> Result<Vec<(u64, PathBuf)>> {
-    let name = journal
-        .file_name()
-        .ok_or("journal path has no file name")?
-        .to_string_lossy()
-        .into_owned();
-    let prefix = format!("{name}.ckpt");
+    let prefix = prefix(journal)?;
     let mut found = Vec::new();
     for entry in std::fs::read_dir(directory(journal)).map_err(err)? {
         let file = entry
@@ -117,11 +162,7 @@ pub fn list(journal: &Path) -> Result<Vec<(u64, PathBuf)>> {
             .file_name()
             .to_string_lossy()
             .into_owned();
-        if let Some(digits) = file.strip_prefix(&prefix)
-            && digits.len() == 20
-            && digits.bytes().all(|b| b.is_ascii_digit())
-        {
-            let sequence: u64 = digits.parse().map_err(err)?;
+        if let Some(sequence) = named_sequence(&file, &prefix, "") {
             found.push((sequence, path(journal, sequence)));
         }
     }
@@ -141,6 +182,7 @@ pub fn encode(state: &State, sequence: u64, chain_hash: [u8; 32]) -> Result<Vec<
         state_bytes: body.len() as u64,
         state_sha256: hex(&Sha256::digest(&body)),
         requests_ready: ready(state),
+        state_version: crate::engine::STATE_VERSION,
     };
     let head = serde_json::to_vec(&header).map_err(err)?;
     let mut bytes = Vec::with_capacity(body.len() + head.len() + 44);
@@ -160,53 +202,81 @@ pub fn encode(state: &State, sequence: u64, chain_hash: [u8; 32]) -> Result<Vec<
 
 /// Verify and parse checkpoint bytes.
 pub fn decode(bytes: &[u8]) -> Result<(Header, State)> {
+    decode_checked(bytes).map_err(|refusal| refusal.to_string())
+}
+
+/// As `decode`, telling an intact checkpoint of another state structure
+/// version apart from a damaged one.
+pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refusal> {
+    let invalid = |reason: &str| Refusal::Invalid(reason.into());
     if bytes.len() < 44 || &bytes[..8] != MAGIC {
-        return Err("checkpoint schema mismatch".into());
+        return Err(invalid("checkpoint schema mismatch"));
     }
     let (content, checksum) = bytes.split_at(bytes.len() - 32);
     if Sha256::digest(content)[..] != *checksum {
-        return Err("checkpoint checksum failure".into());
+        return Err(invalid("checkpoint checksum failure"));
     }
-    let length = u32::from_le_bytes(content[8..12].try_into().map_err(err)?) as usize;
+    let length =
+        u32::from_le_bytes(content[8..12].try_into().map_err(|e| invalid(&err(e)))?) as usize;
     let head = content
         .get(12..12 + length)
-        .ok_or("checkpoint header length out of bounds")?;
-    let header: Header = serde_json::from_slice(head).map_err(err)?;
+        .ok_or_else(|| invalid("checkpoint header length out of bounds"))?;
+    let header: Header = serde_json::from_slice(head).map_err(|e| invalid(&err(e)))?;
     let body = &content[12 + length..];
     if header.version != VERSION
         || header.state_bytes != body.len() as u64
         || parse_hex(&header.chain_hash).is_none()
         || header.state_sha256 != hex(&Sha256::digest(body))
     {
-        return Err("checkpoint header disagrees with its state".into());
+        return Err(invalid("checkpoint header disagrees with its state"));
     }
-    let mut state: State = serde_json::from_slice(body).map_err(err)?;
+    // Intact (checksummed) but of another structure: never parsed.
+    if header.state_version != crate::engine::STATE_VERSION {
+        return Err(Refusal::Incompatible {
+            sequence: header.sequence,
+            found: header.state_version,
+            expected: crate::engine::STATE_VERSION,
+        });
+    }
+    let mut state: State = serde_json::from_slice(body).map_err(|e| invalid(&err(e)))?;
     [
         state.requests.budget.ready,
         state.config.requests.budget.ready,
     ] = header.requests_ready;
     // Anything the state does not deserialize faithfully shows up here.
-    if serde_json::to_vec(&state).map_err(err)? != body || state.sequence != header.state_sequence {
-        return Err("checkpoint state does not reproduce its stored bytes".into());
+    if serde_json::to_vec(&state).map_err(|e| invalid(&err(e)))? != body
+        || state.sequence != header.state_sequence
+    {
+        return Err(invalid(
+            "checkpoint state does not reproduce its stored bytes",
+        ));
     }
     Ok((header, state))
 }
 
 /// Read and verify the checkpoint at `path`, whose name must agree with it.
 pub fn load(path: &Path) -> Result<Checkpoint> {
-    let length = std::fs::metadata(path).map_err(err)?.len();
+    load_checked(path).map_err(|refusal| refusal.to_string())
+}
+
+/// As `load`, telling an incompatible checkpoint apart from a damaged one.
+pub fn load_checked(path: &Path) -> std::result::Result<Checkpoint, Refusal> {
+    let invalid = |reason: String| Refusal::Invalid(reason);
+    let length = std::fs::metadata(path).map_err(|e| invalid(err(e)))?.len();
     if length > MAXIMUM_BYTES {
-        return Err("checkpoint exceeds its size bound".into());
+        return Err(invalid("checkpoint exceeds its size bound".into()));
     }
-    let bytes = std::fs::read(path).map_err(err)?;
-    let (header, state) = decode(&bytes)?;
+    let bytes = std::fs::read(path).map_err(|e| invalid(err(e)))?;
+    let (header, state) = decode_checked(&bytes)?;
     let named = path
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(|n| n.rsplit_once(".ckpt"))
         .and_then(|(_, digits)| digits.parse::<u64>().ok());
     if named != Some(header.sequence) {
-        return Err("checkpoint name disagrees with its sequence".into());
+        return Err(invalid(
+            "checkpoint name disagrees with its sequence".into(),
+        ));
     }
     Ok(Checkpoint {
         header,
@@ -236,9 +306,17 @@ pub enum Step {
     Archived,
 }
 
+fn temporary(target: &Path) -> PathBuf {
+    let mut temporary = target.to_path_buf().into_os_string();
+    temporary.push(".tmp");
+    PathBuf::from(temporary)
+}
+
 /// Write `bytes` as the checkpoint of `journal` at `sequence`. `step` runs
 /// after each step; an error from it stops the write there, as a crash
-/// would. A stale temporary file from an earlier attempt is replaced.
+/// would. A stale temporary file from an earlier attempt is replaced. The
+/// temporary file is locked while it is written, so a concurrent offline
+/// writer and `remove_stale_temporaries` never take each other's file.
 pub fn write_with(
     journal: &Path,
     sequence: u64,
@@ -246,17 +324,20 @@ pub fn write_with(
     step: &mut dyn FnMut(Step) -> Result<()>,
 ) -> Result<PathBuf> {
     let target = path(journal, sequence);
-    let mut temporary = target.clone().into_os_string();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
+    let temporary = temporary(&target);
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // Truncated only once the lock is held: the file may be another
+    // writer's, in progress.
+    options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(&temporary).map_err(err)?;
+    file.try_lock()
+        .map_err(|e| format!("checkpoint temporary file held by another writer: {e}"))?;
+    file.set_len(0).map_err(err)?;
     step(Step::Created)?;
     let half = bytes.len() / 2;
     file.write_all(&bytes[..half]).map_err(err)?;
@@ -270,6 +351,124 @@ pub fn write_with(
     sync_directory(directory(&target))?;
     step(Step::DirectorySynced)?;
     Ok(target)
+}
+
+/// The sequence of a checkpoint file name of `journal` followed by `suffix`
+/// (`""`: a checkpoint, `".tmp"`: its temporary file).
+fn named_sequence(file: &str, prefix: &str, suffix: &str) -> Option<u64> {
+    let digits = file.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    (digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+fn prefix(journal: &Path) -> Result<String> {
+    Ok(format!(
+        "{}.ckpt",
+        journal
+            .file_name()
+            .ok_or("journal path has no file name")?
+            .to_string_lossy()
+    ))
+}
+
+/// Delete the temporary files a checkpoint write of `journal` left behind
+/// when it was interrupted. Only this journal's own temporaries
+/// (`<journal>.ckpt<20 digits>.tmp`) are considered, and one whose lock is
+/// held (a write in progress, such as an offline writer's) is left alone.
+/// The caller holds the journal's writer lock, so no service checkpoint of
+/// this journal is in progress either.
+pub fn remove_stale_temporaries(journal: &Path) -> Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for path in temporaries(journal)? {
+        let Ok(handle) = OpenOptions::new().write(true).open(&path) else {
+            continue;
+        };
+        match handle.try_lock() {
+            Ok(()) => {
+                std::fs::remove_file(&path).map_err(err)?;
+                removed.push(path);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(err(e)),
+        }
+    }
+    if !removed.is_empty() {
+        sync_directory(directory(journal))?;
+    }
+    Ok(removed)
+}
+
+/// Temporary checkpoint files of `journal` (`<journal>.ckpt<20 digits>.tmp`).
+pub fn temporaries(journal: &Path) -> Result<Vec<PathBuf>> {
+    let prefix = prefix(journal)?;
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory(journal)).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if named_sequence(&file, &prefix, ".tmp").is_some()
+            && entry.file_type().map_err(err)?.is_file()
+        {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Quarantine a checkpoint resume refused: rename it to `<name>.rejected`
+/// (`.rejected.<n>` when that exists), so later resumes do not try it again
+/// and an operator can still inspect it. Returns the new name.
+pub fn quarantine(checkpoint: &Path) -> Result<PathBuf> {
+    let mut base = checkpoint.to_path_buf().into_os_string();
+    base.push(".rejected");
+    let mut target = PathBuf::from(&base);
+    let mut n = 0u32;
+    while target.symlink_metadata().is_ok() {
+        n = n.checked_add(1).ok_or("too many quarantined checkpoints")?;
+        let mut name = base.clone();
+        name.push(format!(".{n}"));
+        target = PathBuf::from(name);
+    }
+    std::fs::rename(checkpoint, &target).map_err(err)?;
+    sync_directory(directory(checkpoint))?;
+    Ok(target)
+}
+
+/// Quarantined checkpoints of `journal` and their sizes.
+pub fn quarantined(journal: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    let prefix = prefix(journal)?;
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory(journal)).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some((checkpoint, _)) = file.split_once(".rejected") else {
+            continue;
+        };
+        if named_sequence(checkpoint, &prefix, "").is_some() {
+            found.push((entry.path(), entry.metadata().map_err(err)?.len()));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Bytes the checkpoints of `journal` hold on disk beside it: every
+/// checkpoint and quarantined checkpoint, plus the newest one's size again
+/// for the temporary file of the next write. Counted against the journal's
+/// byte budget (`Journal::set_companion_bytes`).
+pub fn companion_bytes(journal: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    let mut newest = None;
+    for (_, path) in list(journal)? {
+        let bytes = std::fs::metadata(&path).map_err(err)?.len();
+        newest.get_or_insert(bytes);
+        total = total.saturating_add(bytes);
+    }
+    for (_, bytes) in quarantined(journal)? {
+        total = total.saturating_add(bytes);
+    }
+    Ok(total.saturating_add(newest.unwrap_or(0)))
 }
 
 /// Remove checkpoint files, then make the removal durable.

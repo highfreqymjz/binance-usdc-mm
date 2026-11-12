@@ -36,20 +36,29 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 | `maximum_batch_records` | 4096 | 服务每轮最多处理的记录数，处理完再服务模型、driver 和控制口。这样深队列不会拖延 deadman 和撤单。 |
 | `ping_interval_ms` / `silence_timeout_ms` | 15000 / 45000 | 客户端 ping 间隔，以及连接无任何入站帧多久判为已断开。`core.safety_policy.health_ttl_ms` 必须大于 ping 间隔。 |
 | `public_overload.maximum` / `window_ms` | 3 / 300000 | 公开流过载时：丢掉积压，盘口失效，从快照重订阅。窗口内超过 `maximum` 次就停机。 |
+| `clock_jump.maximum_skew_ms` / `maximum_loop_gap_ms` | 2000 / 10000 | 服务时钟是单调钟，主机睡眠时（macOS、Linux）不走。每轮比较单调钟和墙钟：两者推进相差超过 `maximum_skew_ms`，或一轮超过 `maximum_loop_gap_ms`，就视为时钟跳变：丢弃排队的公开积压（计入 `shed_records`，不算过载），盘口失效并从快照重订阅，私有连接重建并重新对账，内核丢弃健康状态和已确认的 deadman（视为交易所侧可能已过期，发单前必须重新续期）。写 runlog `clock_jump` 和告警 `clock_jump`。 |
 | `public_overload.maximum_backlog_ms` | 5000 | 公开记录排队超过这个时长也算过载。有 `execution` 时改用 `execution.recovery.health_ttl_ms`。 |
 
 ### WAL
 
 | 配置项 | 默认 | 含义 |
 |---|---|---|
-| `wal_group_commit` | 开，1024 条 / 5 ms | 公开行情记录按批 fsync。订单、撤单、deadman、查询之前的记录仍然立即 fsync。 |
+| `wal_group_commit` | 开，1024 条 / 5 ms | 公开行情记录按批 fsync。订单、撤单、deadman、查询之前的记录仍然立即 fsync。积压时 5 ms 的年龄上限让 fsync 成为主要开销：离线基准（20 万条 PF_XBTUSD 实录帧，本机 macOS）默认配置约 2.0 万条/秒，`maximum_age_ms` 设为 50 约 4.3 万条/秒；代价是崩溃时最多丢失约 50 ms 尚未 fsync 的公开行情记录（任何发送都不依赖它们）。 |
 | `core_wal_segment_bytes` / `evidence_wal_segment_bytes` | 不分段 | 按这个大小把 WAL 分段。不分段就无法归档。 |
 | `core_wal_checkpoint.enabled` | 开 | 写内核状态检查点。恢复时从最新一个验证通过的检查点开始，只重放它之后的记录。 |
 | `core_wal_checkpoint.every_records` / `every_bytes` | 200000 / 64 MiB | 达到任一条件就写一个检查点。 |
 | `core_wal_checkpoint.retained` | 2 | 保留的检查点数。只有最旧的保留检查点已覆盖的封存段才会移入 `archive/`。 |
+| `core_wal_checkpoint.maximum_bytes` | 16 MiB | 单个检查点文件的上限，超过就不写（记 `core_checkpoint_failed`，WAL 继续增长直到预算，失败安全）。检查点文件计入 `maximum_core_wal_bytes`：保留的、被隔离的，再加一个写入中的临时文件。配置校验按 `(retained + 2) × maximum_bytes` 估算。 |
 | `evidence_wal_retained_segments` | 全部保留 | 除段 0 和当前段之外，原位保留的封存 evidence 段数。更旧的移入 `archive/`。 |
-| `archive_retention.maximum_bytes` / `maximum_segments` | 不限 | 每个 WAL 的归档上限，超过后删除最旧的段，每次删除都写入 runlog。 |
+| `archive_retention.maximum_bytes` / `maximum_segments` | 不限 | 每个 WAL 的归档上限，超过后删除最旧的段，每次删除都写入 runlog。同一段的所有文件（原段、压缩后的 `.seg000003.gz` 之类、`.conflict<n>` 副本）一起计数、一起删除。core 段删除前，内核核对至少 `retained` 个已对本链验证过、覆盖全部已归档记录的检查点仍在磁盘上且能通过校验；不满足就不删（runlog `archive_prune_withheld`）。 |
+| `archive_compression` | 关（`null`） | 可选：每个新归档的段交给本地命令离线压缩，例如 `{"command": ["/usr/bin/gzip", "-f"], "timeout_ms": 120000}`。argv 直接执行，不经 shell，程序必须是绝对路径，环境变量只保留 `PATH`，段路径追加为最后一个参数；单独线程逐个执行，超时 kill（上限 600000 ms）。结果写 runlog `archive_compressed` / `archive_compress_failed`；失败时段保持原样。停机时只等正在执行的那一个，排队的跳过。全量重放前压缩过的段要先解压回原名。 |
 | `maximum_core_wal_bytes` / `maximum_evidence_wal_bytes` | 1 GiB | 原位 WAL 的字节预算。core 到软水位时锁存 `wal_budget`，不再增加风险；到保留区时停止公开观测。 |
+
+### 检查点与归档的自动清理
+
+- 写到一半被 kill 留下的 `<wal>.ckpt<序号>.tmp`：持有 WAL 写锁的服务在 resume 和每次写检查点前删除。只删本 WAL 的；正被别的写入者（如离线 `wal-checkpoint`）加锁的临时文件不删。删除写 runlog `checkpoint_temporary_removed`。
+- resume 时校验失败的检查点改名为 `*.rejected`（已存在则 `.rejected.<n>`），以后不再尝试，写 runlog `checkpoint_quarantined`。状态结构版本不同的检查点不隔离（见下文“升级”）。
+- 归档时 `archive/` 已有同名段：内容相同视为已归档，删除原位副本（`archive_already_archived`）；内容不同则以 `.conflict<n>` 后缀另存，两份都保留（`archive_name_conflict`）。不再因此反复失败。
 
 ### 诊断和告警
 
@@ -57,7 +66,7 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 |---|---|---|
 | `runlog` | 关（`null`） | 诊断日志目录及其上限。 |
 | `alerts` | 关（`null`） | 本地告警出口，见下文。 |
-| `alerts.file` | — | 告警文件，每行一个 JSON，字段有 `kind`、`reason`、`wal_seq`、`venue`、`symbol`、`initial`。`kind` 取 `halt`、`fault`、`overload`、`wal_budget`、`reconciliation`、`stop_exit`、`service_error`。启动时打不开这个文件就拒绝启动。 |
+| `alerts.file` | — | 告警文件，每行一个 JSON，字段有 `kind`、`reason`、`wal_seq`、`venue`、`symbol`、`initial`。`kind` 取 `halt`、`fault`、`overload`、`wal_budget`、`reconciliation`、`stop_exit`、`service_error`、`unclean_restart`、`clock_jump`。启动时打不开这个文件就拒绝启动。 |
 | `alerts.command` | 不执行 | 可选的本地命令，写成 argv 数组，第一个元素必须是绝对路径。不经过 shell，环境变量只保留 `PATH`，每条告警写到它的 stdin。命令失败不影响主流程。 |
 | `alerts.command_timeout_ms` | 5000 | 命令超时，超时后 kill。上限 60000。 |
 | `alerts.queue_capacity` | 1024 | 待写告警数，满了就丢弃并计数。 |
@@ -67,7 +76,43 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 | 配置项 | 默认 | 含义 |
 |---|---|---|
 | `core.fee_gate.enabled` / `safety_margin_millibp` | 开 / 100 | 半价差必须盖住 maker 费加安全边际，单位是 1/1000 bp。激活报价时检查，发送前再查一次。发送前不满足就撤回，不发送。 |
+| `binding.contract.fee_schedule`（`binance-service.json`） | maker 0 / taker 4000 millibp | 只是示例：USDC 永续当前促销费率（maker 0、taker 4 bp），交易所随时可改；做市返佣档是负的 maker 费（−0.1 到 −0.5 bp，即 −100 到 −500 millibp）。实盘必须换成该账户 `GET /fapi/v1/commissionRate` 的实际费率：恢复时若配置的 maker 或 taker 低于账户实际值就拒绝；启动时费率表不在有效期内也拒绝。`binding` 与 `core` 两处必须一致。 |
+| `core.requests.budget.limits` 中以 `x-mbx-` 开头的维度 | 示例未配置 | Binance 响应头 `X-MBX-USED-WEIGHT-1M`、`X-MBX-ORDER-COUNT-10S`、`X-MBX-ORDER-COUNT-1M` 按同名（小写）维度计入预算，只会抬高已用量。维度的 `window_ms` 必须等于头里的窗口（10s = 10000、1m = 60000），否则拒绝启动。 |
 | `core.safety_policy.health_ttl_ms` | 示例 20000 | 只表示 feed 活性：连接在最近这段时间内证明过自己活着。它不代表行情新鲜。 |
+
+## 停机后重启（`--resume`）
+
+停机时内核锁存 `shutdown_requested`。重启时按 evidence WAL 的最后一条记录区分上次怎么结束：
+
+- **上次干净停机**（最后一条是 `Stopped{clean:true}`）：
+  - 纯公开模式（`private=false` 且没有 `execution`）：启动时立即清除该 halt（内核事件 `ClearCleanShutdown`，内核再核对一次无仓位、无未终结订单、无未决命令，否则拒绝），不告警。
+  - 其它模式：启动时不告警该 halt，等第一次完整对账（无 issue）后与其它私有 halt 一起清除；对账不通过则保持锁存。
+  - runlog 记 `resume_after_clean_stop`（`cleared` = 1/0）。
+- **其它情况**（没有停机记录：崩溃、`kill -9`、出错退出；或 `Stopped{clean:false}`：到期仍未平）：halt 保持锁存，照常告警，另发一条 `unclean_restart` 告警，runlog 记 `resume_after_unclean_stop`。
+
+注意：`ClearCleanShutdown` 是新的 core WAL 事件，本版本之前的二进制不认识它。回退到旧二进制时，只有在含该事件的记录已被检查点覆盖的情况下才能 resume。
+
+## 升级与离线 WAL 工具
+
+检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 2）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 1 的检查点对本版本是“不兼容”。
+
+- 新二进制的 `STATE_VERSION` 与检查点不同时，该检查点被判为“不兼容”：不读取、不隔离（回退到旧二进制时仍可用），runlog 记 `checkpoint_rejected`。
+- 所有检查点都不可用时只能全量重放，这需要从 `seg000001` 起的每个段都在原位。缺段时拒绝启动，错误信息列出需要的段、`archive/` 里有哪些、哪些只有压缩/改名形式、哪些已经不存在。
+- 因此升级（`STATE_VERSION` 变化）前：
+  1. 用旧二进制停服务（干净停机）；
+  2. 确认 `archive/` 里从 `seg000001` 起的段齐全（`archive_retention` 删过的段无法恢复：那样只能继续用旧二进制，或接受从新 WAL 开始）；
+  3. 把这些段移回 WAL 旁边（压缩过的先解压成原名）；
+  4. 用新二进制离线补写检查点（一次全量重放），再校验：
+
+```sh
+BIN=target/release/exchange-connectors
+$BIN --venue kraken --environment live --symbol PF_XBTUSD wal-checkpoint --wal /tmp/kraken-shadow/core.wal
+$BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/kraken-shadow/core.wal
+```
+
+  5. `serve --resume` 启动；之后新检查点写成新版本，已覆盖的段照常归档。
+- `wal-verify`：只读。逐个检查点校验并重放到链头，报告 `verified` / `incompatible` / `invalid` / `not_in_chain`、缺段、隔离文件和遗留临时文件；`--full-replay` 再从第 1 条全量重放，逐个比较检查点所在序号和链头的状态摘要（需要所有段在原位，长 WAL 很慢）。无法恢复或摘要不一致时退出码非零。
+- `wal-checkpoint`：在 `--through`（默认最后一条记录）处写检查点，从不晚于它的最新可用检查点重放，没有就从第 1 条重放。不修改 WAL；服务运行中也可以执行（临时文件加锁，服务不会删它）。命令行的 `--symbol` 必须与 WAL 一致。
 
 ## 配了 execution 才有的约束
 
