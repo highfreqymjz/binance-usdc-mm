@@ -145,5 +145,5 @@ python3 analyze.py --legacy-kraken ~/Projects/kraken-census/data --until 1794430
 
 ## 对 Binance USDC 永续的含义
 
-- 要回答的问题相同：在实际的 maker 费或返佣档位下，平均被动成交是否为正。`tools/market-census` 已经可以采集并分析 Binance USDⓈ-M 数据，但 **Binance 适配器未经实网验证**。之前记录过本机访问 Binance 会返回 451；本次任务没有向任何 Binance API 主机发请求，只用官方文档示例做了离线测试。
-- 需要在可合法访问的机器上连续采集至少 3–5 天，并用实际费率（含负值）运行 `analyze.py`。本文的 Kraken 数字不能直接搬到 Binance。
+- 要回答的问题相同：在实际的 maker 费或返佣档位下，平均被动成交是否为正。`tools/market-census` 已经可以采集并分析 Binance USDⓈ-M 数据，但 **Binance 适配器未经实网验证**。本次没有向任何 Binance API 主机发请求，只用官方文档示例做了离线测试。
+- 需要在能直接连到 Binance 的机器上连续采集至少 3–5 天，并用实际费率（含负值）运行 `analyze.py`。本文的 Kraken 数字不能直接搬到 Binance。

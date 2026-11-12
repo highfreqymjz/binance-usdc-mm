@@ -10,7 +10,7 @@
 
 ## 在一台新机器上从零运行
 
-1. 确认这台机器**合法、直接**可访问目标交易所。Binance 对受限地区返回 HTTP 451，采集器会打印原因并以退出码 3 退出。不要用代理或 VPN 绕过。
+1. 确认这台机器能直接连到目标交易所。Binance 返回 HTTP 451（拒绝为这个 IP 提供服务）时，采集器会打印原因并以退出码 3 退出，不重试。
 2. 需要 Python ≥ 3.9（`python3 --version`），不需要安装任何包。
 3. 取代码，然后进入目录：`cd tools/market-census`
 4. 跑离线测试，约 0.1 秒，不联网：
@@ -114,7 +114,7 @@ python3 analyze.py --legacy-kraken ~/Projects/kraken-census/data --until 1794412
 
 ## 已执行的验证（2026-11-11）
 
-- 离线单元测试：`python3 -m unittest discover -s tests -v`，在 Python 3.9.6 上 34 个测试全部通过。覆盖内容：两个适配器的解析、aggTrades 翻页不漏不重与续跑、id 缺口记录、418/429/451/403/5xx 退避、权重预算，以及 analyze 在手工小数据集上的每个数（可以手算核对）。
+- 离线单元测试：`python3 -m unittest discover -s tests -v`，在 Python 3.9.6 上 36 个测试全部通过。覆盖内容：两个适配器的解析、aggTrades 翻页不漏不重与续跑、id 缺口记录、418/429/451/403/5xx 退避、权重预算，以及 analyze 在手工小数据集上的每个数（可以手算核对）。
 - Kraken 实网冒烟（只访问 futures.kraken.com 公开接口）：
   - 60 秒、10 个合约：56 次请求，0 错误，1185 笔成交，id 无缺口。
   - 4.5 分钟、6 个合约：99 次请求，0 错误，1489 笔成交。期间 PF_XBTUSD 出现 1 个 5 笔的 sequence 缺口，已从 executions 接口回补 5 笔；`analyze.py` 在新格式数据上出了报告。

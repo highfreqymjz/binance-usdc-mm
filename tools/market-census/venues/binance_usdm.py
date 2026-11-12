@@ -16,7 +16,7 @@ REQUEST_WEIGHT limit comes from exchangeInfo.rateLimits (2400/min in the doc exa
 Completeness: trades are paged by aggregate id with ``fromId = last_id + 1`` so nothing is
 skipped as long as the collector is never more than ~48 h behind; any hole in the
 aggregate-id sequence is written to gaps-*.ndjson.gz and counted by analyze.py.
-HTTP 451 (restricted location) raises VenueBlocked and the collector exits.
+HTTP 451 (the venue refuses this IP) raises VenueBlocked and the collector exits.
 """
 import time
 import urllib.parse
@@ -33,9 +33,8 @@ W_PREM_ONE, W_PREM_ALL = 1, 10
 W_AGG = 20
 AGG_LIMIT = 1000
 RETENTION_S = 48 * 3600
-BLOCKED_MSG = ("HTTP 451 from Binance: service unavailable from a restricted location. "
-               "This machine's IP is in a jurisdiction Binance does not serve. "
-               "Run the collector from an eligible location; do NOT use a proxy/VPN to evade it.")
+BLOCKED_MSG = ("HTTP 451 from Binance: the venue refuses service to this IP. "
+               "The collector stops here and does not retry.")
 
 
 def usdc_perpetuals(exchange_info):

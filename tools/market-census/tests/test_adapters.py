@@ -260,7 +260,7 @@ class Backoffs(TmpDir):
         with self.assertRaises(VenueBlocked) as cm:
             ad.request("/fapi/v1/exchangeInfo", None, 1)
         self.assertIn("451", str(cm.exception))
-        self.assertIn("restricted location", str(cm.exception))
+        self.assertIn("HTTP 451", str(cm.exception))
         self.assertEqual(len(fake.calls), 1, "must not retry a 451")
 
     def test_governor_local_budget(self):
