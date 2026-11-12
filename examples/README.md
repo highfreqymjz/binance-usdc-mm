@@ -54,6 +54,7 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 | `queue_capacity` | 65536 | stream worker 可以排在服务前面的记录数。按 Kraken 突发量设定（几百毫秒内 3600+ 条）。所有槽位启动时就分配：约 9 MiB，队列满时约 25 MiB。 |
 | `maximum_batch_records` | 4096 | 服务每轮最多处理的记录数，处理完再服务模型、driver 和控制口。这样深队列不会拖延 deadman 和撤单。 |
 | `ping_interval_ms` / `silence_timeout_ms` | 15000 / 45000 | 客户端 ping 间隔，以及连接无任何入站帧多久判为已断开。`core.safety_policy.health_ttl_ms` 必须大于 ping 间隔。 |
+| `reconnects` / `reconnect_reset_after_ms` | 示例 100 / 300000 | `reconnects` 是“连续不稳定连接”的上限，不是进程生命周期内的总次数。一条连接拿到快照（私有流：订阅就绪）后稳定运行至少 `reconnect_reset_after_ms`（必须大于 0），计数清零；不足这个时长就断开的连接（包括立即失败的连接）各计 1 次，超过 `reconnects` 时 worker 以错误退出（runlog `stream_worker_exhausted`、fault 告警），服务停止。Binance 23 小时 30 分的主动轮换不计数、不退避，立即重连，runlog 记 `connection_rotated`。公开流过载后的重订阅也不计数，由 `public_overload` 的窗口限制；其它原因的重订阅（盘口失效、时钟跳变、私有 apply 失败、投递超时）照常计数。连接编号单调递增，与这个计数无关。 |
 | `public_overload.maximum` / `window_ms` | 3 / 300000 | 公开流过载时：丢掉积压，盘口失效，从快照重订阅。窗口内超过 `maximum` 次就停机。 |
 | `clock_jump.maximum_skew_ms` / `maximum_loop_gap_ms` | 2000 / 10000 | 服务时钟是单调钟，主机睡眠时（macOS、Linux）不走。每轮比较单调钟和墙钟：两者推进相差超过 `maximum_skew_ms`，或一轮超过 `maximum_loop_gap_ms`，就视为时钟跳变：丢弃排队的公开积压（计入 `shed_records`，不算过载），盘口失效并从快照重订阅，私有连接重建并重新对账，内核丢弃健康状态和已确认的 deadman（视为交易所侧可能已过期，发单前必须重新续期）。写 runlog `clock_jump` 和告警 `clock_jump`。 |
 | `public_overload.maximum_backlog_ms` | 5000 | 公开记录排队超过这个时长也算过载。有 `execution` 时改用 `execution.recovery.health_ttl_ms`。 |

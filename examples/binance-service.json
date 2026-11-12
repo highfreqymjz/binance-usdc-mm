@@ -206,6 +206,7 @@
   "maximum_record_bytes": 4194304,
   "timeout_ms": 10000,
   "reconnects": 100,
+  "reconnect_reset_after_ms": 300000,
   "private": false,
   "ping_interval_ms": 15000,
   "silence_timeout_ms": 45000,

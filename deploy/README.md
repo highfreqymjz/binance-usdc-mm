@@ -299,7 +299,7 @@ mm-install 发现有正在运行的实例时会提醒：它们在重启前一直
 | 告警 `clock_jump`，runlog `clock_jump`（带 `mono_gap_ms`、`wall_gap_ms`） | 单调钟和墙钟的推进相差超过 2 秒，或一轮超过 10 秒：主机或虚拟机被暂停、挂起，或 NTP 做了大的步进 | 积压被丢弃（计入 `shed_records`），盘口失效后自动重订阅，不需要手动处理。经常出现时查 `chronyc tracking`、虚拟机是否被暂停或超卖、`makestep` 设置 |
 | 告警 `unclean_restart`，runlog `resume_after_unclean_stop` | 上次是崩溃、`kill -9`、OOM、或停机超时被 systemd 终止 | 看 `journalctl -u mm-shadow@<实例>` 里上次退出前的日志和 `dmesg`（OOM）。服务会继续运行，halt 保持锁存（影子模式不交易）。这段数据在 `evidence-report` 里会显示一次断开 |
 | 启动失败：`journal torn tail … strict tail policy refuses to resume` | 上次写到一半被杀，WAL 最后一条记录不完整 | 在 `/etc/mm/<实例>.env` 里临时加 `TAIL_POLICY=repair-torn`，`systemctl reset-failed` 后启动一次：不完整的那条先复制到 `quarantine/`，再截掉。**启动成功后删掉这一行**。中间位置的损坏任何策略都拒绝，交统筹 |
-| runlog `stream_worker_exhausted`，服务出错退出 | 重连次数用完：`reconnects`（示例 100）是一个进程生命周期内的总数，Binance 23 小时 30 分的主动轮换也算一次 | 失败安全：服务停止，systemd 重启后计数从头开始。频繁出现说明网络不稳，看断连原因 |
+| runlog `stream_worker_exhausted`，服务出错退出 | 连续不稳定连接超过 `reconnects`（示例 100）：每条连接就绪后不足 `reconnect_reset_after_ms`（默认 300000）就断开，各计 1 次；稳定够这个时长清零。主动轮换（runlog `connection_rotated`）和公开流过载重订阅不计数 | 失败安全：服务停止，systemd 重启后计数从头开始。出现说明连接反复建立又很快断开，看 runlog 里的断连原因 |
 | 单元 failed，`Start request repeated too quickly` | 30 分钟内启动超过 5 次 | 先按日志找根因，再 `systemctl reset-failed mm-shadow@<实例>` |
 | 启动失败，退出码 78 | 配置缺失，或不是公开只读配置，或与 `/etc/mm/<实例>.env` 不一致，或路径不在实例目录 | 按日志里的原因用 mm-mkconfig 重新生成；不要手改成非公开配置 |
 | `mm-census@binance` failed，退出码 3 | 普查采集收到 HTTP 451 | 不会自动重启。原因解决之前不要启动 |

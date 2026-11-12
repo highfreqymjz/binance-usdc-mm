@@ -70,6 +70,10 @@ pub struct Options {
     pub origin: Instant,
     pub base_ns: u64,
     pub restart: Restart,
+    /// Connections the service resubscribes after an ingress overload. Those
+    /// resubscriptions are bounded by the service's own overload window
+    /// (`daemon::OverloadConfig`) and never consume `reconnects`.
+    pub overload: Restart,
     pub stop: Arc<AtomicBool>,
     /// Liveness bounds used by `run`.
     pub tuning: Tuning,
@@ -89,7 +93,13 @@ pub struct Tuning {
     /// Planned end of every connection, ahead of the venue's own limit;
     /// `None` uses the venue default (`venue_connection_lifetime`).
     pub connection_lifetime: Option<Duration>,
+    /// A connection that was ready (snapshot or private subscription in hand)
+    /// for at least this long clears the count of consecutive unstable
+    /// connections that `Options::reconnects` bounds.
+    pub reconnect_reset_after: Duration,
 }
+/// Default `Tuning::reconnect_reset_after`.
+pub const DEFAULT_RECONNECT_RESET_AFTER: Duration = Duration::from_secs(300);
 impl Default for Tuning {
     fn default() -> Self {
         Self {
@@ -97,7 +107,27 @@ impl Default for Tuning {
             silence_timeout: Duration::from_secs(45),
             read_batch: 256,
             connection_lifetime: None,
+            reconnect_reset_after: DEFAULT_RECONNECT_RESET_AFTER,
         }
+    }
+}
+/// Time source of a stream worker: liveness, lifetime, stability and
+/// back-off are measured on it, so a test can run days of connections
+/// without waiting. Socket readiness waits stay real.
+pub trait Clock: Sync {
+    fn now(&self) -> Instant;
+    /// Waits about `duration` (the worker re-checks its stop flag between
+    /// waits of at most 100 ms).
+    fn wait(&self, duration: Duration);
+}
+/// The process's monotonic clock.
+pub struct SystemClock;
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration);
     }
 }
 /// Binance USDⓈ-M: "A single connection is only valid for 24 hours; expect to
@@ -177,6 +207,32 @@ pub fn run_with_transport(
 pub fn run_with_io(
     options: Options,
     tuning: Tuning,
+    dial: impl FnMut(
+        &str,
+        &str,
+        Duration,
+        usize,
+    ) -> std::result::Result<network::Feed, network::ConnectError>,
+    snapshot: impl FnMut(&Client, &str) -> Result<crate::rest::Response>,
+    callback: impl FnMut(Record) -> Result<()>,
+) -> Result<()> {
+    run_with_clock(options, tuning, &SystemClock, dial, snapshot, callback)
+}
+/// `run_with_io` on an injectable clock.
+///
+/// Connections are numbered from 0 and the number only grows: it names the
+/// connection in every record and in `Restart` requests. `reconnects` is a
+/// separate budget: the number of consecutive unstable connections tolerated
+/// before the worker gives up with an error. A connection ends unstable unless
+/// it was ready for at least `Tuning::reconnect_reset_after`, which clears the
+/// count. A planned rotation of a ready connection, and a resubscription
+/// after an ingress overload (`Options::overload`), neither add to the count
+/// nor clear it; a rotation also reconnects at once, without failure
+/// back-off.
+pub fn run_with_clock(
+    options: Options,
+    tuning: Tuning,
+    time: &dyn Clock,
     mut dial: impl FnMut(
         &str,
         &str,
@@ -190,6 +246,7 @@ pub fn run_with_io(
         || tuning.silence_timeout.is_zero()
         || tuning.read_batch == 0
         || tuning.connection_lifetime.is_some_and(|l| l.is_zero())
+        || tuning.reconnect_reset_after.is_zero()
     {
         return Err("invalid stream tuning".into());
     }
@@ -218,7 +275,8 @@ pub fn run_with_io(
         let now = cli
             .base_ns
             .checked_add(
-                u64::try_from(started.elapsed().as_nanos()).map_err(|_| "stream clock overflow")?,
+                u64::try_from(time.now().saturating_duration_since(started).as_nanos())
+                    .map_err(|_| "stream clock overflow")?,
             )
             .ok_or("stream clock overflow")?;
         let ns = now.max(
@@ -252,6 +310,7 @@ pub fn run_with_io(
             raw,
         })
     };
+    let elapsed = || time.now().saturating_duration_since(started);
     let mut poll = mio::Poll::new().map_err(|e| e.to_string())?;
     // Wait for the gate to open, event-driven: bounded kernel wait instead of a
     // fixed-interval busy sleep. The gate AtomicBool cannot be registered with
@@ -261,7 +320,7 @@ pub fn run_with_io(
         .as_ref()
         .is_some_and(|gate| !gate.load(Ordering::Relaxed))
     {
-        if options.stop.load(Ordering::Relaxed) || started.elapsed() >= deadline {
+        if options.stop.load(Ordering::Relaxed) || elapsed() >= deadline {
             return Ok(());
         }
         let _ = poll.poll(
@@ -269,12 +328,19 @@ pub fn run_with_io(
             Some(Duration::from_millis(50)),
         );
     }
-    for attempt in 0..=options.reconnects {
-        if started.elapsed() >= deadline || options.stop.load(Ordering::Relaxed) {
+    // Consecutive unstable connections, bounded by `reconnects`.
+    let mut unstable = 0u32;
+    let mut attempt = 0u32;
+    loop {
+        if elapsed() >= deadline || options.stop.load(Ordering::Relaxed) {
             break;
         }
         // Typed cause of this attempt's failure, when it decides the retry policy.
         let mut failure: Option<network::ConnectError> = None;
+        // When the connection became ready: snapshot (or private subscription) in hand.
+        let mut ready_at: Option<Instant> = None;
+        // The connection ended at its planned rotation.
+        let mut rotated = false;
         let session = (|| -> Result<()> {
             let mut listen_key = None;
             let routes = if private {
@@ -341,11 +407,13 @@ pub fn run_with_io(
                 network::register(&poll, &mut feed, mio::Token(index + 1))?;
                 links.push(Link {
                     feed,
-                    last_message: Instant::now(),
-                    last_ping: Instant::now(),
+                    last_message: time.now(),
+                    last_ping: time.now(),
                     pending_since: None,
                 });
             }
+            // The venue's lifetime runs from the connect, not the snapshot.
+            let connected = time.now();
             if cli.venue == Venue::Kraken {
                 let feed = &mut links.first_mut().ok_or("no Kraken connection")?.feed;
                 if let Some(c) = &credentials {
@@ -386,6 +454,7 @@ pub fn run_with_io(
                 if snapshot.status != 200 || !snapshot.complete {
                     return Err("Binance snapshot unavailable".into());
                 }
+                ready_at = Some(time.now());
                 emit(
                     attempt,
                     "public",
@@ -395,6 +464,7 @@ pub fn run_with_io(
                 )?;
             }
             if private && cli.venue == Venue::Binance {
+                ready_at = Some(time.now());
                 emit(
                     attempt,
                     "private_ready",
@@ -406,13 +476,12 @@ pub fn run_with_io(
             let mut subscriptions = BTreeSet::new();
             // Only a Kraken public connection waits for an in-band snapshot.
             let mut book_ready = private || cli.venue != Venue::Kraken;
-            let connected = Instant::now();
-            let mut last_renew = Instant::now();
+            let mut last_renew = time.now();
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
             let mut backlog = true;
-            while started.elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
-                let now = Instant::now();
+            while elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
+                let now = time.now();
                 let mut wake = connected + lifetime.unwrap_or(Duration::MAX / 4);
                 for link in &links {
                     wake = wake
@@ -439,11 +508,14 @@ pub fn run_with_io(
                 }
                 // The venue ends every connection at its lifetime; end it first,
                 // at a moment of our choosing, and resubscribe from a snapshot.
-                if lifetime.is_some_and(|life| connected.elapsed() >= life) {
+                if lifetime
+                    .is_some_and(|life| time.now().saturating_duration_since(connected) >= life)
+                {
+                    rotated = true;
                     return Err(CONNECTION_LIFETIME.into());
                 }
                 if let Some(key) = &listen_key
-                    && last_renew.elapsed() > LISTEN_KEY_RENEWAL
+                    && time.now().saturating_duration_since(last_renew) > LISTEN_KEY_RENEWAL
                 {
                     let ticket =
                         crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
@@ -462,7 +534,7 @@ pub fn run_with_io(
                     // connection: the next attempt creates a new key and the
                     // private disconnect forces account reconciliation.
                     result?;
-                    last_renew = Instant::now();
+                    last_renew = time.now();
                 }
                 // Each socket is edge-triggered: read until WouldBlock, or the
                 // rest of a burst waits for an unrelated later event.
@@ -482,7 +554,7 @@ pub fn run_with_io(
                         };
                         let receive_ns = clock()?;
                         read += 1;
-                        link.last_message = Instant::now();
+                        link.last_message = time.now();
                         match message {
                             tungstenite::Message::Text(raw) => {
                                 let v: serde_json::Value = serde_json::from_str(raw.as_str())
@@ -523,6 +595,7 @@ pub fn run_with_io(
                                             .iter()
                                             .all(|name| subscriptions.contains(*name))
                                             {
+                                                ready_at.get_or_insert_with(|| time.now());
                                                 emit(
                                                     attempt,
                                                     "private_ready",
@@ -560,6 +633,7 @@ pub fn run_with_io(
                                     }
                                     if !book_ready && v["feed"] == "book_snapshot" {
                                         book_ready = true;
+                                        ready_at = Some(time.now());
                                         for name in ["trade", "ticker"] {
                                             let request = serde_json::json!({"event":"subscribe","feed":name,"product_ids":[cli.symbol]});
                                             send(
@@ -615,18 +689,20 @@ pub fn run_with_io(
                         }
                     }
                 }
+                let now = time.now();
                 for link in &mut links {
-                    if link.last_message.elapsed() > tuning.silence_timeout {
+                    if now.saturating_duration_since(link.last_message) > tuning.silence_timeout {
                         return Err("websocket heartbeat timeout".into());
                     }
                 }
                 // Acknowledgements and heartbeats do not restart the connection,
                 // so a snapshot that never comes must.
-                if !book_ready && connected.elapsed() > tuning.silence_timeout {
+                if !book_ready && now.saturating_duration_since(connected) > tuning.silence_timeout
+                {
                     return Err("Kraken book snapshot timeout".into());
                 }
                 for link in &mut links {
-                    if link.last_ping.elapsed() > tuning.ping_interval {
+                    if now.saturating_duration_since(link.last_ping) > tuning.ping_interval {
                         match send(
                             &mut link.feed,
                             tungstenite::Message::Ping(Vec::new().into()),
@@ -635,19 +711,20 @@ pub fn run_with_io(
                             Ok(()) => {}
                             Err(_) => return Err("websocket ping failed".into()),
                         }
-                        link.last_ping = Instant::now();
+                        link.last_ping = time.now();
                     }
                     match link.feed.flush() {
                         Ok(()) => {
                             link.pending_since = None;
                         }
                         Err(e) if network::pending(&e) => {
-                            link.pending_since.get_or_insert_with(Instant::now);
+                            link.pending_since.get_or_insert_with(|| time.now());
                         }
                         Err(_) => return Err("websocket flush failed".into()),
                     }
                     if let Some(since) = link.pending_since
-                        && since.elapsed() >= Duration::from_millis(options.timeout_ms)
+                        && time.now().saturating_duration_since(since)
+                            >= Duration::from_millis(options.timeout_ms)
                     {
                         return Err("pending socket write deadline exceeded".into());
                     }
@@ -666,25 +743,50 @@ pub fn run_with_io(
                     None,
                     clock()?,
                 )?;
-                // A compliance halt (WebSocket or REST) ends the worker at once;
-                // 418 stops it and 429 waits out the venue's cool-down.
-                let delay = network::reconnect_delay(failure.as_ref(), attempt)
-                    .filter(|_| network::halt_notice().is_none());
-                let Some(delay) = delay.filter(|_| attempt != options.reconnects) else {
+                // A compliance halt (WebSocket or REST) ends the worker at once.
+                if network::halt_notice().is_some() {
+                    return Err(reason);
+                }
+                let ended = time.now();
+                let stable = ready_at.is_some_and(|ready| {
+                    ended.saturating_duration_since(ready) >= tuning.reconnect_reset_after
+                });
+                // A planned rotation of a ready connection is no failure: no
+                // budget, no back-off. One that never became ready counts.
+                let planned = rotated && ready_at.is_some();
+                // Bounded by the service's overload window instead.
+                let overloaded = options.overload.requested(attempt);
+                if stable {
+                    unstable = 0;
+                } else if !planned && !overloaded {
+                    unstable = unstable.saturating_add(1);
+                }
+                if unstable > options.reconnects {
+                    return Err(format!(
+                        "{reason}; {unstable} consecutive unstable connections exceed the \
+                         reconnect budget of {}",
+                        options.reconnects
+                    ));
+                }
+                attempt = attempt
+                    .checked_add(1)
+                    .ok_or("stream connection number overflow")?;
+                if planned {
+                    continue;
+                }
+                // 418 stops the worker and 429 waits out the venue's cool-down.
+                let Some(delay) = network::reconnect_delay(failure.as_ref(), unstable) else {
                     return Err(reason);
                 };
-                let until = Instant::now() + delay;
-                while Instant::now() < until
-                    && started.elapsed() < deadline
+                let until = time.now() + delay;
+                while time.now() < until
+                    && elapsed() < deadline
                     && !options.stop.load(Ordering::Relaxed)
                 {
-                    let _ = poll.poll(
-                        &mut mio::Events::with_capacity(1),
-                        Some(
-                            until
-                                .saturating_duration_since(Instant::now())
-                                .min(Duration::from_millis(100)),
-                        ),
+                    time.wait(
+                        until
+                            .saturating_duration_since(time.now())
+                            .min(Duration::from_millis(100)),
                     );
                 }
             }

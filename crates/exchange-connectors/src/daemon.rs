@@ -96,7 +96,13 @@ pub struct ConfigFile {
     pub maximum_batch_records: usize,
     pub maximum_record_bytes: usize,
     pub timeout_ms: u64,
+    /// Consecutive unstable connections a stream worker tolerates before it
+    /// gives up and the service stops. Planned rotations and overload
+    /// resubscriptions do not count (`stream::run_with_clock`).
     pub reconnects: u32,
+    /// A connection ready for at least this long clears that count.
+    #[serde(default = "default_reconnect_reset_after_ms")]
+    pub reconnect_reset_after_ms: u64,
     pub private: bool,
     /// Interval between client WebSocket pings; on a quiet market the pong is
     /// the only evidence that the connection is alive, so the feed health TTL
@@ -438,6 +444,9 @@ fn default_ping_interval_ms() -> u64 {
         .ping_interval
         .as_millis() as u64
 }
+fn default_reconnect_reset_after_ms() -> u64 {
+    stream::DEFAULT_RECONNECT_RESET_AFTER.as_millis() as u64
+}
 fn default_silence_timeout_ms() -> u64 {
     ConfigFile::default_stream_tuning()
         .silence_timeout
@@ -594,6 +603,7 @@ impl ConfigFile {
         stream::Tuning {
             ping_interval: Duration::from_millis(self.ping_interval_ms),
             silence_timeout: Duration::from_millis(self.silence_timeout_ms),
+            reconnect_reset_after: Duration::from_millis(self.reconnect_reset_after_ms),
             ..Self::default_stream_tuning()
         }
     }
@@ -626,6 +636,9 @@ impl ConfigFile {
         let ttl = self.core.safety_policy.health_ttl_ms;
         if ping == 0 {
             return Err("ping_interval_ms must be positive".into());
+        }
+        if self.reconnect_reset_after_ms == 0 {
+            return Err("reconnect_reset_after_ms must be positive".into());
         }
         if silence <= ping {
             return Err(format!(
@@ -1230,14 +1243,15 @@ pub(crate) fn run_with_clock(
             } else {
                 restart_public.clone()
             },
+            overload: if private {
+                overload_private.clone()
+            } else {
+                overload_public.clone()
+            },
             stop: stop.clone(),
             tuning: config.stream_tuning(),
         };
-        let overload = if private {
-            overload_private.clone()
-        } else {
-            overload_public.clone()
-        };
+        let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {
             let result = registry
                 .get(options.venue.name())
@@ -2496,6 +2510,7 @@ mod stream_config_tests {
                 "maximum_batch_records",
                 "ping_interval_ms",
                 "silence_timeout_ms",
+                "reconnect_reset_after_ms",
                 "wal_group_commit",
                 "public_overload",
                 "clock_jump",
@@ -2608,6 +2623,32 @@ mod stream_config_tests {
         v["silence_timeout_ms"] = 180_000.into();
         v["core"]["safety_policy"]["health_ttl_ms"] = 90_000.into();
         refused(v, "Kraken");
+    }
+
+    #[test]
+    fn the_reconnect_reset_bound_is_a_positive_service_setting() {
+        let mut v = example();
+        v["reconnect_reset_after_ms"] = 0.into();
+        refused(v, "reconnect_reset_after_ms");
+        let mut v = example();
+        v["reconnect_reset_after_ms"] = 60_000.into();
+        let tuning = config(v).stream_tuning();
+        assert_eq!(
+            tuning.reconnect_reset_after,
+            std::time::Duration::from_secs(60)
+        );
+        let mut v = example();
+        v.as_object_mut()
+            .unwrap()
+            .remove("reconnect_reset_after_ms");
+        assert_eq!(
+            config(v).stream_tuning().reconnect_reset_after,
+            crate::stream::DEFAULT_RECONNECT_RESET_AFTER
+        );
+        assert_eq!(
+            crate::stream::DEFAULT_RECONNECT_RESET_AFTER,
+            std::time::Duration::from_millis(300_000)
+        );
     }
 }
 

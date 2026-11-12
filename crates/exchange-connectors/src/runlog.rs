@@ -226,6 +226,8 @@ pub enum Reason {
     ArchivePruneWithheld,
     ArchiveCompressed,
     ArchiveCompressFailed,
+    // Added with the consecutive-instability reconnect budget.
+    ConnectionRotated,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -238,8 +240,11 @@ impl Reason {
     pub fn from_disconnect(reason: &str) -> Self {
         let r = reason.to_ascii_lowercase();
         let has = |s: &str| r.contains(s);
+        // A planned rotation is no failure; its text names the connection.
+        if reason == crate::stream::CONNECTION_LIFETIME {
+            Self::ConnectionRotated
         // Typed egress outcomes first: their text also names the handshake.
-        if has("compliance halt") {
+        } else if has("compliance halt") {
             Self::WsComplianceRefused
         } else if has("throttled") {
             Self::WsThrottled
@@ -436,6 +441,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ArchivePruneWithheld, "archive_prune_withheld"),
     (Reason::ArchiveCompressed, "archive_compressed"),
     (Reason::ArchiveCompressFailed, "archive_compress_failed"),
+    (Reason::ConnectionRotated, "connection_rotated"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

@@ -32,6 +32,7 @@ fn options() -> Options {
         origin: Instant::now(),
         base_ns: 1,
         restart: Default::default(),
+        overload: Default::default(),
         stop: Arc::new(AtomicBool::new(false)),
         tuning: Default::default(),
     }
@@ -373,6 +374,7 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
         origin: Instant::now(),
         base_ns: 1,
         restart: Default::default(),
+        overload: Default::default(),
         stop: Arc::new(AtomicBool::new(false)),
         tuning: Default::default(),
     };
