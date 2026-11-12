@@ -1160,6 +1160,15 @@ pub(crate) fn run_with_clock(
         .as_ref()
         .map(|p| crate::control::Server::bind(p, config.maximum_record_bytes))
         .transpose()?;
+    // Nothing may reach the venue during a persisted rate-limit cooldown,
+    // and the driver's startup requests are outside the request budget.
+    if let Some(execution) = &config.execution {
+        crate::driver::refuse_while_cooling_down(
+            engine.state().requests.budget.blocked_until_ms,
+            wall() / 1_000_000,
+            execution.server_uncertainty_ms,
+        )?;
+    }
     let mut driver = config
         .execution
         .clone()

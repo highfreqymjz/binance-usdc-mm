@@ -1043,6 +1043,31 @@ fn recovery_book_usable(state: &mm_core::engine::State, now: u64) -> bool {
             .as_ref()
             .is_some_and(|h| h.book.is_usable(now))
 }
+/// Refuses to start while a recorded rate-limit cooldown may still hold.
+/// The cooldown is in venue server time; the local wall clock is trusted to
+/// `uncertainty_ms` of it, so the cooldown counts as ended only once it has
+/// passed even for a server that far behind. Startup sends requests outside
+/// the request budget (the Binance server-time query), so this is checked
+/// before any of them: requests during a ban lengthen it.
+pub(crate) fn refuse_while_cooling_down(
+    blocked_until_server_ms: u64,
+    wall_ms: u64,
+    uncertainty_ms: u64,
+) -> Result<()> {
+    if blocked_until_server_ms.saturating_add(uncertainty_ms) >= wall_ms
+        && blocked_until_server_ms > 0
+    {
+        return Err(if blocked_until_server_ms == u64::MAX {
+            "a rate-limit cooldown without Retry-After is recorded; no request is sent until an operator resolves it".into()
+        } else {
+            format!(
+                "a rate-limit cooldown is recorded until server time {blocked_until_server_ms} ms; \
+                 no request is sent before it ends"
+            )
+        });
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod readiness_tests {
     #[test]
@@ -1068,5 +1093,24 @@ mod readiness_tests {
         assert!(!super::recovery_book_usable(&state, 20));
         state.book.invalid = Some("canonical gap".into());
         assert!(!super::recovery_book_usable(&state, 10));
+    }
+}
+#[cfg(test)]
+mod startup_cooldown_tests {
+    /// A persisted rate-limit cooldown forbids every request, including the
+    /// unsigned server-time query sent before the driver takes authority.
+    #[test]
+    fn no_startup_request_while_a_cooldown_may_still_hold() {
+        use super::refuse_while_cooling_down as refuse;
+        let wall = 1_700_000_000_000u64;
+        // No cooldown ever recorded.
+        refuse(0, wall, 500).unwrap();
+        // Ended, even if the server clock is 500 ms behind ours.
+        refuse(wall - 501, wall, 500).unwrap();
+        // Possibly still in force once the clock bound is allowed for.
+        assert!(refuse(wall - 500, wall, 500).is_err());
+        assert!(refuse(wall + 60_000, wall, 500).is_err());
+        // Without Retry-After the cooldown has no end.
+        assert!(refuse(u64::MAX, wall, 500).is_err());
     }
 }
