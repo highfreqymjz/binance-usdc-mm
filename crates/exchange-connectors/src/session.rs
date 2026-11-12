@@ -50,6 +50,16 @@ pub struct Session {
     #[serde(skip)]
     fee_schedule_expired: Option<String>,
 }
+/// Halt of a Binance MARGIN_CALL. Not cleared by reconciliation.
+pub const MARGIN_CALL_HALT: &str = "margin_call";
+/// Halt of a Binance ACCOUNT_CONFIG_UPDATE: account modes unproven.
+pub const ACCOUNT_MODE_HALT: &str = "account_mode_unproven";
+/// Halt of a Binance ALGO_UPDATE, STRATEGY_UPDATE, GRID_UPDATE or
+/// CONDITIONAL_ORDER_TRIGGER_REJECT: orders this system never places, which
+/// the open-order reads cannot see. Not cleared by reconciliation.
+pub const EXTERNAL_ALGO_HALT: &str = "external_algo_order";
+/// Private source of Binance ACCOUNT_CONFIG_UPDATE frames.
+pub const ACCOUNT_CONFIG_SOURCE: &str = "private/ACCOUNT_CONFIG_UPDATE";
 fn enabled() -> bool {
     true
 }
@@ -608,11 +618,46 @@ impl Session {
         if external > 0
             || !evidence.orders.is_empty()
             || matches!(v["feed"].as_str(), Some("open_positions" | "balances"))
-            || matches!(v["e"].as_str(), Some("ACCOUNT_UPDATE" | "MARGIN_CALL"))
+            || matches!(
+                v["e"].as_str(),
+                Some("ACCOUNT_UPDATE" | "MARGIN_CALL" | "ACCOUNT_CONFIG_UPDATE")
+            )
         {
             seq = engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
+        }
+        if self.binding.venue == Venue::Binance {
+            let halt = match v["e"].as_str() {
+                // "When the user's position risk ratio is too high": no new
+                // risk, and an alert, until an operator clears it after a
+                // complete reconciliation. Not cleared automatically.
+                Some("MARGIN_CALL") => Some(MARGIN_CALL_HALT),
+                // A leverage or multi-assets change: the modes recovery
+                // proved (one-way, single-asset, isolated) are no longer
+                // proven until a recovery reads them again after it.
+                Some("ACCOUNT_CONFIG_UPDATE") => Some(ACCOUNT_MODE_HALT),
+                // Normally ends the connection before it reaches here.
+                Some("listenKeyExpired") => Some("private_connection_lost"),
+                // Algo (conditional), strategy and grid orders: this system
+                // places none. A NEW algo order waits in the Algo Service,
+                // outside the open-order reads recovery compares, so a
+                // reconciliation cannot prove it gone: no new risk until an
+                // operator clears this after checking the account. Its
+                // executions, if any, also arrive as ORDER_TRADE_UPDATE.
+                Some(
+                    "ALGO_UPDATE"
+                    | "STRATEGY_UPDATE"
+                    | "GRID_UPDATE"
+                    | "CONDITIONAL_ORDER_TRIGGER_REJECT",
+                ) => Some(EXTERNAL_ALGO_HALT),
+                _ => None,
+            };
+            if let Some(reason) = halt {
+                seq = engine.apply(Event::Trip {
+                    reason: reason.into(),
+                })?;
+            }
         }
         next.last_private_transport_ns = receive_ns;
         *self = next;
@@ -793,6 +838,9 @@ impl Session {
             "private_snapshot_missing",
             "private_connection_lost",
             "account_refresh_required",
+            // Recovery reads accountConfig and symbolConfig again, and does
+            // not commit if a config update arrived after that read.
+            ACCOUNT_MODE_HALT,
         ];
         if self.clear_shutdown_on_reconcile {
             halts.push(mm_core::engine::SHUTDOWN_HALT);
@@ -1119,5 +1167,222 @@ mod reconcile_clear_tests {
                 .reconcile_clears()
                 .contains(&"private_connection_lost")
         );
+    }
+}
+
+#[cfg(test)]
+mod binance_private_event_tests {
+    //! Every documented Binance user-data event, from the official examples
+    //! (tests/fixtures/binance/README.md), through `Session::private`.
+    //! Offline; documentation samples, not live traffic.
+    use super::*;
+    use crate::execution::outcome_tests::{POST, attempted_bound, post};
+    use serde_json::{Value, json};
+
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!("../tests/fixtures/binance/", $name, ".json"))
+        };
+    }
+
+    fn session() -> (tempfile::TempDir, Engine, Session) {
+        let (dir, engine, b) = attempted_bound(Venue::Binance, post);
+        let session = Session::new(b, &engine, Default::default()).unwrap();
+        (dir, engine, session)
+    }
+
+    fn halts(engine: &Engine) -> Vec<String> {
+        engine.state().halted.iter().cloned().collect()
+    }
+
+    /// Applies one frame; returns the halts it added.
+    fn apply(engine: &mut Engine, session: &mut Session, v: &Value) -> Result<Vec<String>> {
+        let before = halts(engine);
+        let receive_ns = engine.state().clock_ns.max(1) + 1;
+        session.private(engine, &serde_json::to_vec(v).unwrap(), receive_ns)?;
+        Ok(halts(engine)
+            .into_iter()
+            .filter(|h| !before.contains(h))
+            .collect())
+    }
+
+    /// ALGO_UPDATE is pushed "When new algo order created, order status
+    /// changed"; a NEW algo order is held by the Algo Service until it
+    /// triggers, so the open-order reads recovery compares never list it.
+    /// This system places no algo, strategy or grid order, so any of these
+    /// events (or a conditional trigger reject) means orders it does not
+    /// control in its dedicated account, which reconciliation cannot see:
+    /// no new risk until an operator clears the halt. Before the review fix
+    /// they were recorded and latched nothing.
+    #[test]
+    fn algo_strategy_and_grid_events_halt_until_an_operator_clears_them() {
+        for raw in [
+            fixture!("CONDITIONAL_ORDER_TRIGGER_REJECT"),
+            fixture!("STRATEGY_UPDATE"),
+            fixture!("GRID_UPDATE"),
+            fixture!("ALGO_UPDATE"),
+        ] {
+            let (_dir, mut engine, mut session) = session();
+            let v: Value = serde_json::from_str(raw).unwrap();
+            let source = format!("private/{}", v["e"].as_str().unwrap());
+            let added = apply(&mut engine, &mut session, &v).unwrap();
+            assert_eq!(added, vec![EXTERNAL_ALGO_HALT.to_string()], "{raw}");
+            // Recorded: the kernel holds the frame's source sequence.
+            assert_eq!(engine.state().source_sequences[&source].0, 1);
+            // Not evidence trouble, and not cleared by a reconciliation.
+            assert!(!engine.state().halted.contains("private_evidence_invalid"));
+            assert!(!session.reconcile_clears().contains(&EXTERNAL_ALGO_HALT));
+        }
+    }
+
+    #[test]
+    fn margin_call_halts_new_risk_until_an_operator_clears_it() {
+        let (_dir, mut engine, mut session) = session();
+        let v: Value = serde_json::from_str(fixture!("MARGIN_CALL")).unwrap();
+        let added = apply(&mut engine, &mut session, &v).unwrap();
+        assert!(added.contains(&MARGIN_CALL_HALT.to_string()), "{added:?}");
+        assert!(!added.contains(&"private_evidence_invalid".to_string()));
+        assert!(engine.state().safety.emergency_reason.is_some());
+        // A clean reconciliation does not clear it by itself.
+        assert!(!session.reconcile_clears().contains(&MARGIN_CALL_HALT));
+    }
+
+    #[test]
+    fn account_config_update_leaves_the_account_modes_unproven() {
+        for raw in [
+            fixture!("ACCOUNT_CONFIG_UPDATE_leverage"),
+            fixture!("ACCOUNT_CONFIG_UPDATE_multi_assets"),
+        ] {
+            let (_dir, mut engine, mut session) = session();
+            let v: Value = serde_json::from_str(raw).unwrap();
+            let added = apply(&mut engine, &mut session, &v).unwrap();
+            assert!(added.contains(&ACCOUNT_MODE_HALT.to_string()), "{added:?}");
+            assert!(!added.contains(&"private_evidence_invalid".to_string()));
+            assert_eq!(engine.state().source_sequences[ACCOUNT_CONFIG_SOURCE].0, 1);
+            // Recovery proves the modes again (and refuses to commit on a
+            // proof older than the update), so reconciliation may clear it.
+            assert!(session.reconcile_clears().contains(&ACCOUNT_MODE_HALT));
+        }
+    }
+
+    #[test]
+    fn account_update_and_listen_key_expiry_are_known_events() {
+        let (_dir, mut engine, mut session) = session();
+        let mut v: Value = serde_json::from_str(fixture!("ACCOUNT_UPDATE")).unwrap();
+        v["a"]["B"][0]["a"] = json!("USDC");
+        let added = apply(&mut engine, &mut session, &v).unwrap();
+        assert_eq!(added, vec!["account_refresh_required".to_string()]);
+        let v: Value = serde_json::from_str(fixture!("listenKeyExpired")).unwrap();
+        let added = apply(&mut engine, &mut session, &v).unwrap();
+        assert_eq!(added, vec!["private_connection_lost".to_string()]);
+    }
+
+    #[test]
+    fn an_undocumented_event_is_still_invalid_evidence() {
+        let (_dir, mut engine, mut session) = session();
+        let v = json!({"e": "UNDOCUMENTED_EVENT", "E": 1, "T": 1});
+        assert!(apply(&mut engine, &mut session, &v).is_err());
+        assert!(engine.state().halted.contains("private_evidence_invalid"));
+    }
+
+    /// The documented TRADE_LITE as an execution of our resting buy.
+    fn trade_lite(session: &Session) -> Value {
+        let mut v: Value = serde_json::from_str(fixture!("TRADE_LITE")).unwrap();
+        v["s"] = json!("BTCUSDC");
+        v["c"] = json!(session.binding.client_id(POST).unwrap());
+        v["l"] = json!("0.001");
+        v["L"] = json!("49.5");
+        v
+    }
+    /// The documented ORDER_TRADE_UPDATE as the full event of that execution.
+    fn order_trade_update(session: &Session, lite: &Value) -> Value {
+        let mut v: Value = serde_json::from_str(fixture!("ORDER_TRADE_UPDATE")).unwrap();
+        let o = &mut v["o"];
+        o["s"] = json!("BTCUSDC");
+        o["c"] = lite["c"].clone();
+        o["S"] = json!("BUY");
+        o["o"] = json!("LIMIT");
+        o["ps"] = json!("BOTH");
+        o["p"] = json!("49.5");
+        o["x"] = json!("TRADE");
+        o["X"] = json!("FILLED");
+        o["i"] = lite["i"].clone();
+        o["l"] = json!("0.001");
+        o["z"] = json!("0.001");
+        o["L"] = json!("49.5");
+        o["t"] = lite["t"].clone();
+        o["N"] = json!("USDC");
+        o["n"] = json!("0.0010");
+        let _ = session;
+        v
+    }
+
+    #[test]
+    fn trade_lite_and_the_full_update_book_one_execution_once() {
+        for lite_first in [true, false] {
+            let (_dir, mut engine, mut session) = session();
+            let cash = engine.state().ledger.cash_product_atoms;
+            let lite = trade_lite(&session);
+            let full = order_trade_update(&session, &lite);
+            let frames = if lite_first {
+                [lite.clone(), full.clone()]
+            } else {
+                [full.clone(), lite.clone()]
+            };
+            for (i, v) in frames.iter().enumerate() {
+                let added = apply(&mut engine, &mut session, v).unwrap();
+                assert!(!added.contains(&"private_evidence_invalid".to_string()));
+                if lite_first && i == 0 {
+                    // Booked at once, fee still unknown.
+                    assert_eq!(engine.state().ledger.position, 1);
+                    assert_eq!(engine.state().ledger.missing_fees(), 1);
+                }
+            }
+            let ledger = &engine.state().ledger;
+            assert_eq!(ledger.position, 1, "lite first: {lite_first}");
+            assert_eq!(ledger.missing_fees(), 0);
+            // 0.001 x 49.5 = 0.0495 USDC plus the 0.0010 fee, once.
+            assert_eq!(ledger.cash_product_atoms, cash - 495 - 10);
+        }
+    }
+
+    #[test]
+    fn closeout_and_manual_executions_on_the_stream_are_unreconciled_not_invalid() {
+        // The documented special client ids, and the example's own "TEST".
+        for client in [
+            "autoclose-XXX",
+            "adl_autoclose",
+            "settlement_autoclose-XXX",
+            "TEST",
+        ] {
+            let (_dir, mut engine, mut session) = session();
+            let lite = trade_lite(&session);
+            let mut v = order_trade_update(&session, &lite);
+            v["o"]["c"] = json!(client);
+            v["o"]["S"] = json!("SELL");
+            v["o"]["o"] = json!("LIQUIDATION");
+            let added = apply(&mut engine, &mut session, &v).unwrap();
+            assert_eq!(
+                added,
+                vec!["account_refresh_required".to_string()],
+                "{client}"
+            );
+            assert_eq!(engine.state().ledger.position, 0, "{client}: not booked");
+            let mut lite = lite;
+            lite["c"] = json!(client);
+            apply(&mut engine, &mut session, &lite).unwrap();
+            assert!(!engine.state().halted.contains("private_evidence_invalid"));
+        }
+    }
+
+    #[test]
+    fn trade_lite_of_an_order_this_system_did_not_place_is_unreconciled() {
+        let (_dir, mut engine, mut session) = session();
+        // As documented: client id z8hc..., an order this system never sent.
+        let mut v: Value = serde_json::from_str(fixture!("TRADE_LITE")).unwrap();
+        v["s"] = json!("BTCUSDC");
+        let added = apply(&mut engine, &mut session, &v).unwrap();
+        assert_eq!(added, vec!["account_refresh_required".to_string()]);
+        assert_eq!(engine.state().ledger.position, 0);
     }
 }

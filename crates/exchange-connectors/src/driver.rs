@@ -242,6 +242,14 @@ impl Driver {
         }
         self.runlog.emit(event);
     }
+    fn note_renewal_lost(&self, engine: &Engine, reason: &str) {
+        use crate::runlog::{Category, Event, Reason};
+        self.runlog.emit(
+            Event::new(Category::Gate, Reason::DeadmanRenewalLost)
+                .wal_seq(engine.state().sequence)
+                .detail(reason),
+        );
+    }
     fn note_emergency(
         &self,
         engine: &Engine,
@@ -751,6 +759,7 @@ impl Driver {
                 term: self.term,
                 timestamp_ms: timestamp,
             };
+            let before = self.protection.completed_id();
             match self.protection.poll(
                 engine,
                 &session.binding,
@@ -777,15 +786,29 @@ impl Driver {
                     // No other mutation can run while protection is in flight;
                     // its service id is retained independently of read work.
                     let id = self.protection.completed_id().ok_or("deadman id missing")?;
-                    engine.apply(mm_core::engine::Event::ServiceRenewed {
+                    let renewed = engine.apply(mm_core::engine::Event::ServiceRenewed {
                         id,
                         now_ns: self.clock.now_ns()?,
                         countdown_ms: countdown,
                         evidence_hash: crate::hash(&response.body),
-                    })?;
+                    });
+                    if let Err(reason) = renewed {
+                        // A matching receipt that came back after its
+                        // delivery budget is not a confirmation: lost.
+                        engine.apply(mm_core::engine::Event::ServiceResult {
+                            id,
+                            evidence_hash: None,
+                        })?;
+                        self.note_renewal_lost(engine, &reason);
+                    }
                 }
                 Err(reason) if reason == crate::service::READ_PENDING => {}
-                Err(reason) => return Err(reason),
+                Err(reason) => {
+                    if !renewal_lost(engine, before, self.protection.completed_id()) {
+                        return Err(reason);
+                    }
+                    self.note_renewal_lost(engine, &reason);
+                }
             }
             return Ok(crate::session::Step::Progress);
         }
@@ -979,6 +1002,24 @@ impl Driver {
             other => Ok(crate::session::Step::NeedsEvidence(other)),
         }
     }
+}
+
+/// A deadman renewal that completed in this poll (`after` differs from
+/// `before`) and was recorded as unknown: sent, or possibly sent, without
+/// a confirmation (transport error, timeout, non-2xx, late receipt). The
+/// kernel retries it on its renewal interval, which is sized to absorb
+/// `mm_core::safety::RENEWALS_MAY_BE_LOST` of them; quotes stop being sent
+/// once the last confirmed countdown nears its end. Anything else (lost
+/// authority, a receipt for another countdown or scope) stays fatal.
+pub(crate) fn renewal_lost(engine: &Engine, before: Option<u64>, after: Option<u64>) -> bool {
+    after.is_some_and(|id| {
+        Some(id) != before
+            && engine
+                .state()
+                .services
+                .get(&id)
+                .is_some_and(|r| r.unknown && r.deadman_generation.is_some())
+    })
 }
 
 struct RecoveryTransport<'a> {

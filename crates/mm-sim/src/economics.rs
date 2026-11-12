@@ -174,7 +174,7 @@ pub struct CalibrationReport {
 /// Layer 5: statistical test of net incremental wealth.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WealthTest {
-    /// H0: E[net_increment] <= 0.
+    /// H0: `E[net_increment] <= 0`.
     pub mean: f64,
     pub standard_error: f64,
     pub n_eff: usize,

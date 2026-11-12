@@ -11,7 +11,16 @@ pub struct Policy {
     pub health_ttl_ms: u64,
     pub countdown_ms: u64,
     pub delivery_budget_ms: u64,
+    /// How often the deadman is renewed: a renewal is due this long after
+    /// the previous attempt, confirmed or lost. Absent: `default_interval_ms`.
+    /// It must leave `RENEWALS_MAY_BE_LOST` consecutive lost renewals and
+    /// one more delivered within the countdown of the last confirmed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_interval_ms: Option<u64>,
 }
+/// Consecutive lost deadman renewals the renewal interval must absorb
+/// before the venue's countdown can expire.
+pub const RENEWALS_MAY_BE_LOST: u64 = 2;
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         if self.provenance.trim().is_empty()
@@ -22,7 +31,36 @@ impl Policy {
         {
             return Err("invalid execution safety policy".into());
         }
+        // The renewal after the last confirmed one (sent at 0) is due at one
+        // interval, and each lost one delays the next by another: the last
+        // that may still save the countdown is sent at (lost + 1) intervals
+        // and, to be confirmed, is delivered within its budget. Confirmed by
+        // then, it reached the venue before the countdown that the request
+        // at 0 started (no earlier than 0) ran out.
+        let interval = self.renewal_interval_ms();
+        if interval == 0
+            || interval
+                .checked_mul(RENEWALS_MAY_BE_LOST + 1)
+                .and_then(|t| t.checked_add(self.delivery_budget_ms))
+                .is_none_or(|t| t > self.countdown_ms)
+        {
+            return Err(format!(
+                "deadman renewal interval {interval} ms does not survive {RENEWALS_MAY_BE_LOST} \
+                 lost renewals within the {} ms countdown",
+                self.countdown_ms
+            ));
+        }
         Ok(())
+    }
+    /// The longest interval that survives `RENEWALS_MAY_BE_LOST` lost
+    /// renewals: what the countdown leaves after one delivery budget,
+    /// divided by one more than that.
+    pub fn default_interval_ms(&self) -> u64 {
+        self.countdown_ms.saturating_sub(self.delivery_budget_ms) / (RENEWALS_MAY_BE_LOST + 1)
+    }
+    pub fn renewal_interval_ms(&self) -> u64 {
+        self.renewal_interval_ms
+            .unwrap_or_else(|| self.default_interval_ms())
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,7 +120,13 @@ pub struct Safety {
     pub policy: Policy,
     pub clock_ms: u64,
     pub health: Option<Health>,
+    /// The latest renewal attempt: confirmed, in flight, or lost (never
+    /// confirmed within its delivery budget).
     pub renewal: Option<Renewal>,
+    /// The latest confirmed renewal; `armed` is measured from it, so a
+    /// lost later attempt never shortens or extends the armed window.
+    #[serde(default)]
+    pub confirmed: Option<Renewal>,
     pub renewal_generation: u64,
     pub reservations: OrdMap<String, Reservation>,
     /// Loss already consumed cannot be replenished by a health tick or profits.
@@ -99,6 +143,7 @@ impl Safety {
             clock_ms: 0,
             health: None,
             renewal: None,
+            confirmed: None,
             renewal_generation: 0,
             reservations: OrdMap::new(),
             consumed_loss: 0,
@@ -119,6 +164,7 @@ impl Safety {
         self.clock_ms = 0;
         self.health = None;
         self.renewal = None;
+        self.confirmed = None;
     }
     pub fn healthy(&self, rules: u64) -> bool {
         self.emergency_reason.is_none()
@@ -127,29 +173,41 @@ impl Safety {
                 .as_ref()
                 .is_some_and(|h| h.valid(self.clock_ms, &self.policy, rules))
     }
+    /// An attempt that is unconfirmed and still inside its delivery budget:
+    /// its acknowledgement may yet be accepted.
+    pub fn renewal_in_flight(&self) -> bool {
+        self.renewal.as_ref().is_some_and(|r| {
+            r.confirmed_at_ms.is_none()
+                && self.clock_ms.saturating_sub(r.requested_at_ms) < self.policy.delivery_budget_ms
+        })
+    }
+    /// When the next renewal may be requested: right after an attempt in
+    /// flight runs out of its delivery budget, else one interval after the
+    /// latest attempt (confirmed or lost); now when there has been none.
+    pub fn renewal_due_at_ms(&self) -> u64 {
+        match &self.renewal {
+            None => self.clock_ms,
+            Some(r) if self.renewal_in_flight() => r
+                .requested_at_ms
+                .saturating_add(self.policy.delivery_budget_ms),
+            Some(r) => r
+                .requested_at_ms
+                .saturating_add(self.policy.renewal_interval_ms()),
+        }
+    }
+    pub fn renewal_due(&self) -> bool {
+        !self.renewal_in_flight() && self.clock_ms >= self.renewal_due_at_ms()
+    }
     pub fn request_renewal(&mut self, rules: u64) -> Result<u64> {
         if !self.healthy(rules) {
             return Err("unhealthy process cannot renew deadman".into());
         }
-        if self.renewal.as_ref().is_some_and(|r| {
-            r.confirmed_at_ms.is_none()
-                && self.clock_ms.saturating_sub(r.requested_at_ms)
-                    >= self
-                        .policy
-                        .countdown_ms
-                        .saturating_add(self.policy.delivery_budget_ms)
-        }) {
-            // A fresh healthy permit may arm a new generation after the entire
-            // old countdown/write horizon expired. It does not confirm the old
-            // renewal, refund its debit, or authorize retrying an order.
-            self.renewal = None;
-        }
-        if self
-            .renewal
-            .as_ref()
-            .is_some_and(|r| r.confirmed_at_ms.is_none())
-        {
-            return Err("unknown deadman renewal must be reconciled".into());
+        // An attempt past its delivery budget can no longer be confirmed
+        // (`confirm_renewal`), so it is lost and a new one may be sent. It
+        // never counts as armed: if it did reach the venue, it only moved
+        // the venue's countdown later than the one `armed` assumes.
+        if self.renewal_in_flight() {
+            return Err("deadman renewal in flight".into());
         }
         self.renewal_generation = self
             .renewal_generation
@@ -174,10 +232,14 @@ impl Safety {
         if r.confirmed_at_ms.is_none() {
             r.confirmed_at_ms = Some(self.clock_ms);
         }
+        self.confirmed = Some(r.clone());
         Ok(())
     }
+    /// The venue's countdown, started no earlier than the request of the
+    /// latest confirmed renewal, still has more than one delivery budget
+    /// left.
     pub fn armed(&self) -> bool {
-        self.renewal.as_ref().is_some_and(|r| {
+        self.confirmed.as_ref().is_some_and(|r| {
             r.confirmed_at_ms.is_some()
                 && self.clock_ms >= r.requested_at_ms
                 && self.clock_ms - r.requested_at_ms

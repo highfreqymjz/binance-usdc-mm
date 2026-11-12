@@ -1,7 +1,7 @@
 //! Binance USDⓈ-M user-data and account examples from the official
 //! documentation (fixtures/binance/README.md). Offline: no network, no
 //! credentials. Documentation samples only; not verified against the venue.
-use exchange_connectors::{execution::Binding, private, reconcile, stream};
+use exchange_connectors::{execution::Binding, history_facts, private, reconcile, stream};
 use serde_json::{Value, json};
 
 macro_rules! fixture {
@@ -104,42 +104,99 @@ fn documented_new_order_reply_is_refused_outside_one_way_mode() {
     assert!(!order.terminal);
 }
 
+/// Position-Information-V3, the documented one-way example with our symbol
+/// and margin asset (BTCUSDC, USDC); amounts as documented.
 fn position_risk(symbol: &str) -> Vec<u8> {
-    // Position-Information-V3 one-way example, symbol and margin asset ours.
-    serde_json::to_vec(&json!([{
-        "symbol": symbol, "positionSide": "BOTH", "positionAmt": "0.030",
-        "entryPrice": "100.0", "breakEvenPrice": "100.0", "markPrice": "101.0",
-        "unRealizedProfit": "0.0300", "liquidationPrice": "0", "isolatedMargin": "0.3300",
-        "notional": "3.0300", "marginAsset": "USDC", "isolatedWallet": "0.3000",
-        "initialMargin": "0.3030", "maintMargin": "0.0300", "positionInitialMargin": "0.3030",
-        "openOrderInitialMargin": "0", "adl": 2, "bidNotional": "0", "askNotional": "0",
-        "updateTime": 1720736417660u64
-    }]))
-    .unwrap()
+    let mut v: Value = serde_json::from_str(fixture!("positionRisk_v3_one_way")).unwrap();
+    v[0]["symbol"] = json!(symbol);
+    v[0]["marginAsset"] = json!("USDC");
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// Account-Information-V3, the documented single-asset example. Its one
+/// position row (BTCUSDT 1.000) becomes ours with the position-risk amount.
+fn account_v3(position: &str) -> Value {
+    let mut v: Value = serde_json::from_str(fixture!("account_v3_single_asset")).unwrap();
+    v["positions"][0]["symbol"] = json!("BTCUSDC");
+    v["positions"][0]["positionAmt"] = json!(position);
+    v
+}
+
+#[test]
+fn account_cash_is_the_settlement_wallet_not_the_isolated_wallet() {
+    let b = binding();
+    let account = serde_json::to_vec(&account_v3("30")).unwrap();
+    let o = exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).unwrap();
+    assert_eq!(o.position, 30_000);
+    // USDC walletBalance 103.12345678 to 4 decimals: 103.1235, one atom off.
+    assert_eq!(o.wallet, 1_031_235);
+    // Minus 30 x 0.385 entry = 11.55; the documented isolatedWallet is "0".
+    assert_eq!(o.equivalent_cash, 1_031_235 - 115_500);
+    assert_eq!(o.equivalent_cash_tolerance, 1 + 2);
+    // marginBalance rounded down; availableBalance (126.72...) capped at it.
+    assert_eq!((o.equity, o.free_margin), (1_031_234, 1_031_234));
+    // No settlement asset, or two rows of it: refused.
+    for assets in [
+        json!([]),
+        json!([{"asset": "USDC", "walletBalance": "1", "marginBalance": "1", "availableBalance": "1"},
+               {"asset": "USDC", "walletBalance": "1", "marginBalance": "1", "availableBalance": "1"}]),
+    ] {
+        let mut a = account_v3("30");
+        a["assets"] = assets;
+        let a = serde_json::to_vec(&a).unwrap();
+        assert!(exchange_connectors::account::decode(&b, &a, &position_risk("BTCUSDC")).is_err());
+    }
+}
+
+#[test]
+fn an_idle_account_with_no_position_rows_is_flat() {
+    let b = binding();
+    // Both v3 endpoints list only symbols with a position or open orders, so
+    // a fresh, idle account has no row for the bound symbol in either. The
+    // documentation shows no empty example; `[]` is that documented case.
+    let mut account = account_v3("0");
+    account["positions"] = json!([]);
+    let account = serde_json::to_vec(&account).unwrap();
+    let o = exchange_connectors::account::decode(&b, &account, b"[]").unwrap();
+    assert_eq!(
+        (o.position, o.wallet, o.equivalent_cash),
+        (0, 1_031_235, 1_031_235)
+    );
+    assert_eq!(o.equivalent_cash_tolerance, 1);
+    // A flat row (open orders only) is the same flat position.
+    let mut flat: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+    flat[0]["positionAmt"] = json!("0");
+    let flat = serde_json::to_vec(&flat).unwrap();
+    let f = exchange_connectors::account::decode(&b, &account, &flat).unwrap();
+    assert_eq!((f.position, f.equivalent_cash), (0, 1_031_235));
+    // A position on another symbol is still refused.
+    assert!(exchange_connectors::account::decode(&b, &account, &position_risk("ETHUSDC")).is_err());
 }
 
 #[test]
 fn account_v3_without_mode_fields_is_valued_from_position_risk() {
     let b = binding();
     // Account-Information-V3 has no canTrade/multiAssetsMargin/isolated.
-    let account = serde_json::to_vec(&json!({
-        "totalInitialMargin": "0", "assets": [],
-        "positions": [
-            {"symbol": "BTCUSDC", "positionSide": "BOTH", "positionAmt": "0.030"},
-            {"symbol": "ETHUSDC", "positionSide": "BOTH", "positionAmt": "0"}
-        ]
-    }))
+    let mut account = account_v3("30");
+    account["positions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"symbol": "ETHUSDC", "positionSide": "BOTH", "positionAmt": "0"}));
+    let observation = exchange_connectors::account::decode(
+        &b,
+        &serde_json::to_vec(&account).unwrap(),
+        &position_risk("BTCUSDC"),
+    )
     .unwrap();
-    let observation =
-        exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).unwrap();
-    assert_eq!(observation.position, 30);
-    assert_eq!(observation.wallet, 3000);
+    assert_eq!(observation.position, 30_000);
     // An open position elsewhere, or a hedge-mode row, still refuses.
     for positions in [
         json!([{"symbol": "ETHUSDC", "positionSide": "BOTH", "positionAmt": "1"}]),
-        json!([{"symbol": "BTCUSDC", "positionSide": "LONG", "positionAmt": "0.030"}]),
+        json!([{"symbol": "BTCUSDC", "positionSide": "LONG", "positionAmt": "30"}]),
     ] {
-        let account = serde_json::to_vec(&json!({"positions": positions})).unwrap();
+        let mut account = account_v3("30");
+        account["positions"] = positions;
+        let account = serde_json::to_vec(&account).unwrap();
         assert!(
             exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).is_err()
         );
@@ -190,4 +247,246 @@ fn documented_account_and_symbol_config_are_checked_for_supported_modes() {
     ] {
         assert!(mode(&account, &symbol).is_err());
     }
+}
+
+// ----- GET /fapi/v1/income (Get-Income-History) -----
+
+fn income() -> Vec<Value> {
+    serde_json::from_str(fixture!("income")).unwrap()
+}
+
+/// The documented TRANSFER row as a USDC row of `kind`, `amount`, `symbol`.
+fn income_row(kind: &str, amount: &str, symbol: &str) -> Value {
+    let mut row = income()[0].clone();
+    row["incomeType"] = json!(kind);
+    row["info"] = json!(kind);
+    row["income"] = json!(amount);
+    row["asset"] = json!("USDC");
+    row["symbol"] = json!(symbol);
+    row
+}
+
+fn cash_facts(rows: &[Value]) -> exchange_connectors::Result<Vec<(String, i128, i128)>> {
+    use mm_core::input::Fact;
+    Ok(history_facts::cash(&binding(), rows)?
+        .into_iter()
+        .map(|f| match f {
+            Fact::Cash {
+                id,
+                delta,
+                residual,
+            } => (id, delta, residual),
+            _ => panic!("not a cash fact"),
+        })
+        .collect())
+}
+
+#[test]
+fn the_documented_income_example_moves_no_usdc_wallet() {
+    // As documented both rows are USDT: another asset's wallet.
+    assert!(cash_facts(&income()).unwrap().is_empty());
+}
+
+#[test]
+fn every_documented_income_type_is_classified() {
+    use history_facts::{BINANCE_INCOME_TYPES, IncomeClass};
+    assert_eq!(BINANCE_INCOME_TYPES.len(), 23);
+    for (kind, class) in BINANCE_INCOME_TYPES {
+        let facts = cash_facts(&[income_row(kind, "-0.37500000", "BTCUSDC")]).unwrap();
+        match class {
+            IncomeClass::FromTrades => assert!(facts.is_empty(), "{kind}"),
+            _ => assert_eq!(
+                facts,
+                vec![(format!("binance:income:{kind}:9689322392"), -3750, 0)],
+                "{kind}"
+            ),
+        }
+        // Without a symbol (as the documented TRANSFER row).
+        let empty = cash_facts(&[income_row(kind, "-0.37500000", "")]).unwrap();
+        assert_eq!(empty.len(), usize::from(*class != IncomeClass::FromTrades));
+        // Of another symbol: a wallet flow is still booked; a position's or
+        // an execution's means activity elsewhere in a dedicated account.
+        let other = cash_facts(&[income_row(kind, "-0.37500000", "ETHUSDC")]);
+        match class {
+            IncomeClass::WalletCash => assert_eq!(other.unwrap().len(), 1, "{kind}"),
+            _ => assert!(other.is_err(), "{kind}"),
+        }
+    }
+}
+
+#[test]
+fn a_first_maker_rebate_is_booked_exactly_not_refused() {
+    for kind in ["COMMISSION_REBATE", "API_REBATE"] {
+        // Eight decimals, finer than the 4-decimal money unit.
+        let facts = cash_facts(&[income_row(kind, "0.01234567", "BTCUSDC")]).unwrap();
+        assert_eq!(
+            facts,
+            vec![(
+                format!("binance:income:{kind}:9689322392"),
+                123,
+                4_567 * 10i128.pow(10)
+            )],
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn an_undocumented_income_type_still_stops_recovery() {
+    assert!(cash_facts(&[income_row("NEW_KIND", "1", "")]).is_err());
+    // Whatever its asset.
+    let mut row = income_row("NEW_KIND", "1", "");
+    row["asset"] = json!("USDT");
+    assert!(cash_facts(&[row]).is_err());
+}
+
+#[test]
+fn income_history_is_read_for_every_symbol() {
+    let pager = exchange_connectors::history::Pager::new(
+        binding(),
+        exchange_connectors::history::Kind::Cash,
+        1,
+        2,
+        3,
+    )
+    .unwrap();
+    let request = pager.request().unwrap();
+    assert_eq!(request.path, "/fapi/v1/income");
+    assert!(!request.parameters.contains_key("symbol"));
+}
+
+/// Equivalent cash (`walletBalance - positionAmt * entryPrice`) against the
+/// ledger through a position's life: two buys (average entry), a partial
+/// close with realized PnL and a maker rebate, a fee finer than the money
+/// unit, a reduce through zero (the entry resets to the flip price), a
+/// funding fee and a first API rebate finer than the money unit, the last
+/// two booked through `history_facts::cash` from income rows.
+///
+/// The venue side is our model of the documented fields, not a documented
+/// example: Account-Information-V3 / ACCOUNT_UPDATE say the wallet balance
+/// moves with realized PnL and commission (`bc` is the "Balance Change
+/// except PnL and Commission") and with funding; `entryPrice` is taken to
+/// be the average cost, unchanged by a reduce. The documentation has no
+/// worked example to check these numbers against. Not verified against the
+/// live venue.
+#[test]
+fn equivalent_cash_tracks_the_ledger_through_pnl_funding_and_rebates() {
+    use mm_core::ledger::{Ledger, Trade};
+    let b = binding();
+    let mut ledger = Ledger::with_contract(&b.contract, 10_000_000).unwrap();
+    let mut id = 0;
+    let mut fill = |ledger: &mut Ledger, side: i64, quantity: i64, price: i64, fee: &str| {
+        let (fee, fee_residual) = trading_types::rounded_atoms(fee, 4).unwrap();
+        id += 1;
+        ledger
+            .trade(Trade {
+                symbol: "BTCUSDC".into(),
+                id,
+                side,
+                quantity,
+                price,
+                fee: Some(fee),
+                fee_residual,
+            })
+            .unwrap();
+    };
+    // (ledger state, walletBalance, positionAmt, entryPrice) after each step.
+    let check = |ledger: &Ledger, wallet: &str, amount: &str, entry: &str| {
+        let mut account = account_v3(amount);
+        for field in ["walletBalance", "marginBalance", "availableBalance"] {
+            account["assets"][1][field] = json!(wallet);
+        }
+        let mut risk: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+        risk[0]["positionAmt"] = json!(amount);
+        risk[0]["entryPrice"] = json!(entry);
+        let o = exchange_connectors::account::decode(
+            &b,
+            &serde_json::to_vec(&account).unwrap(),
+            &serde_json::to_vec(&risk).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(o.position, ledger.position, "{wallet}");
+        // `recovery::cash_agrees`: exact ledger cash is the booked atoms
+        // minus the accumulated residual (1e-18 units).
+        let factor = 10i128.pow(14);
+        let difference =
+            (o.equivalent_cash - ledger.cash_product_atoms) * factor + ledger.fee_residual();
+        assert!(
+            difference.abs() <= o.equivalent_cash_tolerance * factor,
+            "{wallet}: off by {difference}e-18, tolerance {}",
+            o.equivalent_cash_tolerance
+        );
+        difference
+    };
+    // 1000 USDC, flat.
+    assert_eq!(check(&ledger, "1000.00000000", "0", "0"), 0);
+    // Buy 0.010 at 60000.0, taker fee 0.24.
+    fill(&mut ledger, 1, 10, 600_000, "0.24");
+    assert_eq!(check(&ledger, "999.76000000", "0.010", "60000"), 0);
+    // Buy 0.010 at 62000.0, fee 0.248: average entry 61000.
+    fill(&mut ledger, 1, 10, 620_000, "0.248");
+    assert_eq!(check(&ledger, "999.51200000", "0.020", "61000"), 0);
+    // Sell 0.015 at 63000.0, maker rebate 0.0945: realized 30.
+    fill(&mut ledger, -1, 15, 630_000, "-0.0945");
+    assert_eq!(check(&ledger, "1029.60650000", "0.005", "61000"), 0);
+    // Sell 0.001 at 62500.0, fee 0.00625 (finer than 4 decimals): realized 1.5.
+    fill(&mut ledger, -1, 1, 625_000, "0.00625");
+    // The wallet 1031.10025 is read as 1031.1003 (half an atom up); the
+    // ledger keeps the fee's exact half atom: they agree within 1 atom.
+    assert_eq!(
+        check(&ledger, "1031.10025000", "0.004", "61000"),
+        5 * 10i128.pow(13)
+    );
+    // Sell 0.010 at 64000.0 through zero: realized 0.004 * 3000 = 12, short
+    // 0.006 entered at 64000.
+    fill(&mut ledger, -1, 10, 640_000, "0");
+    assert_eq!(
+        check(&ledger, "1043.10025000", "-0.006", "64000"),
+        5 * 10i128.pow(13)
+    );
+    // A funding fee and a first API rebate, from income rows.
+    for (id, delta, residual) in cash_facts(&[
+        income_row("FUNDING_FEE", "-0.12340000", "BTCUSDC"),
+        {
+            let mut row = income_row("API_REBATE", "0.00012345", "");
+            row["tranId"] = json!(9689322393u64);
+            row
+        },
+        // Realized PnL and commission rows are booked through the fills.
+        income_row("REALIZED_PNL", "12.00000000", "BTCUSDC"),
+        income_row("COMMISSION", "-0.00625000", "BTCUSDC"),
+    ])
+    .unwrap()
+    {
+        ledger.cash_event(id, delta, residual).unwrap();
+    }
+    // 1042.97697345 is read as 1042.9770: 0.2655 atom from the exact cash.
+    assert_eq!(
+        check(&ledger, "1042.97697345", "-0.006", "64000"),
+        2_655 * 10i128.pow(10)
+    );
+    // The tolerance here is 3 atoms (1 for the rounded wallet, 2 for the
+    // entry notional): a wallet 0.0004 higher than the ledger's cash no
+    // longer agrees, so a difference above 0.0003 USDC is never absorbed.
+    let account = {
+        let mut a = account_v3("-0.006");
+        for field in ["walletBalance", "marginBalance", "availableBalance"] {
+            a["assets"][1][field] = json!("1042.97737345");
+        }
+        a
+    };
+    let mut risk: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+    risk[0]["positionAmt"] = json!("-0.006");
+    risk[0]["entryPrice"] = json!("64000");
+    let o = exchange_connectors::account::decode(
+        &b,
+        &serde_json::to_vec(&account).unwrap(),
+        &serde_json::to_vec(&risk).unwrap(),
+    )
+    .unwrap();
+    let factor = 10i128.pow(14);
+    let difference =
+        (o.equivalent_cash - ledger.cash_product_atoms) * factor + ledger.fee_residual();
+    assert_eq!(o.equivalent_cash_tolerance, 3);
+    assert!(difference.abs() > o.equivalent_cash_tolerance * factor);
 }

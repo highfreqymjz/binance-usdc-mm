@@ -236,6 +236,8 @@ pub enum Reason {
     HaltServerClockOffset,
     // Added with the run-time fee schedule expiry.
     FeeScheduleExpired,
+    // Added with the deadman renewal interval.
+    DeadmanRenewalLost,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -456,6 +458,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ServerClockCheckFailed, "server_clock_check_failed"),
     (Reason::HaltServerClockOffset, "halt_server_clock_offset"),
     (Reason::FeeScheduleExpired, "fee_schedule_expired"),
+    (Reason::DeadmanRenewalLost, "deadman_renewal_lost"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

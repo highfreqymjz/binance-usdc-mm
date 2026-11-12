@@ -1138,6 +1138,291 @@ fn quoting_config() -> Config {
     config(false, true)
 }
 
+// ---- Deadman renewal interval -------------------------------------------------
+// The venue cancels every order once its countdown, restarted by each
+// renewal it receives, runs out. Example policy: countdown 10 s, delivery
+// budget 100 ms, so renewals are due (10000 − 100) / 3 = 3300 ms after the
+// latest attempt, confirmed or lost. Driven on an injected clock.
+
+const COUNTDOWN_MS: u64 = 10_000;
+const STEP_MS: u64 = 100;
+
+/// Reconciled, healthy engine without a model or a deadman renewal.
+fn unrenewed(name: &str) -> Fixture {
+    let directory = std::env::temp_dir().join(format!(
+        "safe-exit-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let mut config = quoting_config();
+    config.contract.price_band = None;
+    let mut engine = Engine::create(&directory.join("state.wal"), config, RECORD).unwrap();
+    engine
+        .apply(Event::BookSnapshot(mm_core::facts::Snapshot {
+            epoch: 1,
+            sequence: 1,
+            receive_ns: 0,
+            bids: vec![mm_core::facts::Level {
+                price: 495,
+                quantity: 1,
+            }],
+            asks: vec![mm_core::facts::Level {
+                price: 505,
+                quantity: 1,
+            }],
+            coverage: mm_core::facts::Coverage {
+                bid_floor: 495,
+                ask_ceiling: 505,
+            },
+        }))
+        .unwrap();
+    engine
+        .apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+            run_id: "test".into(),
+            identity: engine.state().config.contract.identity.clone(),
+            source: "private/test".into(),
+            sequence: 1,
+            receive_ns: 0,
+            wall_time_ns: 0,
+            exchange_time_ns: None,
+            evidence_hash: "e".repeat(64),
+            facts: vec![],
+            delivered: None,
+            continuous: None,
+        })))
+        .unwrap();
+    engine
+        .apply(Event::RequestCounters {
+            time: TIME,
+            counters: vec![CounterSnapshot {
+                dimension: "account".into(),
+                window_start_ms: 0,
+                used: 0,
+            }],
+        })
+        .unwrap();
+    engine.apply(snapshot(&engine, 0, vec![])).unwrap();
+    Fixture { engine, directory }
+}
+
+/// The venue's side: its countdown ends `COUNTDOWN_MS` after the latest
+/// renewal it received (taken as received when requested, the earliest).
+#[derive(Default)]
+struct Venue {
+    expires_ms: Option<u64>,
+    cancelled_at_ms: Option<u64>,
+    attempts: Vec<u64>,
+    /// Times at which a prepared quote could not have been sent.
+    unarmed_ms: Vec<u64>,
+}
+
+/// Runs the scheduler every `STEP_MS` over [from_ms, until_ms): account
+/// health refreshed, a due renewal requested and, unless its attempt
+/// number (1-based) is in `lost`, confirmed at once.
+fn drive(f: &mut Fixture, venue: &mut Venue, from_ms: u64, until_ms: u64, lost: &[usize]) {
+    for t in (from_ms..until_ms).step_by(STEP_MS as usize) {
+        let now = t * MS;
+        if venue.cancelled_at_ms.is_none() && venue.expires_ms.is_some_and(|e| t >= e) {
+            venue.cancelled_at_ms = Some(t);
+        }
+        f.engine
+            .apply(Event::Health(health(&f.engine, now)))
+            .unwrap();
+        let work = f.engine.next_work(now, 1).unwrap();
+        if matches!(work, mm_core::engine::Work::RenewDeadman) {
+            venue.attempts.push(t);
+            f.engine
+                .apply(Event::DeadmanRequested { now_ns: now })
+                .unwrap();
+            if !lost.contains(&venue.attempts.len()) {
+                let generation = f.engine.state().safety.renewal_generation;
+                f.engine
+                    .apply(Event::DeadmanConfirmed {
+                        now_ns: now,
+                        generation,
+                        countdown_ms: COUNTDOWN_MS,
+                    })
+                    .unwrap();
+                venue.expires_ms = Some(t + COUNTDOWN_MS);
+            }
+        } else {
+            assert!(
+                matches!(work, mm_core::engine::Work::WaitUntil { .. }),
+                "{work:?}"
+            );
+        }
+        if !f.engine.state().safety.armed() {
+            venue.unarmed_ms.push(t);
+        }
+    }
+}
+
+#[test]
+fn renewals_are_due_one_interval_after_the_latest_attempt() {
+    let mut f = unrenewed("dm-normal");
+    let policy = &f.engine.state().safety.policy;
+    // The example spells out the default.
+    assert_eq!(
+        policy.renewal_interval_ms,
+        Some(policy.default_interval_ms())
+    );
+    assert_eq!(policy.renewal_interval_ms(), 3_300);
+    let mut venue = Venue::default();
+    drive(&mut f, &mut venue, 0, 30_000, &[]);
+    assert_eq!(venue.cancelled_at_ms, None);
+    let expected: Vec<u64> = (0..30_000).step_by(3_300).collect();
+    assert_eq!(venue.attempts, expected);
+    // Armed from the first confirmation on.
+    assert!(venue.unarmed_ms.is_empty(), "{:?}", venue.unarmed_ms);
+}
+
+#[test]
+fn one_or_two_lost_renewals_do_not_let_the_countdown_run_out() {
+    for lost in [&[2][..], &[2, 3], &[5, 6], &[2, 4, 6, 8]] {
+        let mut f = unrenewed("dm-lost");
+        let mut venue = Venue::default();
+        drive(&mut f, &mut venue, 0, 40_000, lost);
+        assert_eq!(venue.cancelled_at_ms, None, "lost {lost:?}");
+        assert!(
+            venue.unarmed_ms.is_empty(),
+            "lost {lost:?}: {:?}",
+            venue.unarmed_ms
+        );
+        // A lost attempt is retried on the interval, not hammered.
+        assert!(
+            venue.attempts.windows(2).all(|w| w[1] - w[0] == 3_300),
+            "{:?}",
+            venue.attempts
+        );
+    }
+}
+
+// Three lost in a row: the third retry would be sent at 13200, after the
+// countdown of the renewal at 0 ran out at 10000. From 9900 (one delivery
+// budget before its end) nothing that adds risk may be sent, exactly as
+// when a confirmed countdown simply runs out unrenewed; the next confirmed
+// renewal arms again.
+#[test]
+fn three_lost_renewals_expire_like_an_unrenewed_countdown() {
+    let mut f = unrenewed("dm-three");
+    let mut venue = Venue::default();
+    drive(&mut f, &mut venue, 0, 20_000, &[2, 3, 4]);
+    assert_eq!(
+        venue.attempts,
+        [0, 3_300, 6_600, 9_900, 13_200, 16_500, 19_800]
+    );
+    assert_eq!(venue.cancelled_at_ms, Some(10_000));
+    let unarmed: Vec<u64> = (9_900..13_200).step_by(STEP_MS as usize).collect();
+    assert_eq!(venue.unarmed_ms, unarmed);
+
+    // The same countdown left unrenewed after 0.
+    let mut reference = unrenewed("dm-unrenewed");
+    reference
+        .engine
+        .apply(Event::Health(health(&reference.engine, 0)))
+        .unwrap();
+    reference
+        .engine
+        .apply(Event::DeadmanRequested { now_ns: 0 })
+        .unwrap();
+    reference
+        .engine
+        .apply(Event::DeadmanConfirmed {
+            now_ns: 0,
+            generation: 1,
+            countdown_ms: COUNTDOWN_MS,
+        })
+        .unwrap();
+    for t in [9_899, 9_900, 10_000, 13_199] {
+        let mut a = f.engine.state().safety.clone();
+        let mut b = reference.engine.state().safety.clone();
+        a.clock_ms = t;
+        b.clock_ms = t;
+        // `f` was renewed again at 13200; its armed window as of before then.
+        a.confirmed = Some(mm_core::safety::Renewal {
+            generation: 1,
+            requested_at_ms: 0,
+            confirmed_at_ms: Some(0),
+        });
+        assert_eq!(a.armed(), b.armed(), "t={t}");
+        assert_eq!(a.armed(), t < 9_900, "t={t}");
+    }
+}
+
+// While an attempt is in flight (inside its delivery budget) no other is
+// requested; once past it, the attempt is lost and the next is due one
+// interval after it.
+#[test]
+fn a_renewal_in_flight_is_not_repeated() {
+    let mut f = unrenewed("dm-flight");
+    f.engine.apply(Event::Health(health(&f.engine, 0))).unwrap();
+    f.engine
+        .apply(Event::DeadmanRequested { now_ns: 0 })
+        .unwrap();
+    let mut safety = f.engine.state().safety.clone();
+    assert!(safety.renewal_in_flight() && !safety.renewal_due());
+    assert!(matches!(
+        f.engine.next_work(50 * MS, 1).unwrap(),
+        mm_core::engine::Work::WaitUntil { at_ns } if at_ns == 100 * MS
+    ));
+    f.engine
+        .apply(Event::Health(health(&f.engine, 50 * MS)))
+        .unwrap();
+    assert!(
+        f.engine
+            .apply(Event::DeadmanRequested { now_ns: 50 * MS })
+            .unwrap_err()
+            .contains("in flight")
+    );
+    // A late ACK is refused: the attempt is lost.
+    assert!(
+        f.engine
+            .apply(Event::DeadmanConfirmed {
+                now_ns: 100 * MS,
+                generation: 1,
+                countdown_ms: COUNTDOWN_MS,
+            })
+            .is_err()
+    );
+    safety.clock_ms = 100;
+    assert!(!safety.renewal_in_flight() && !safety.renewal_due());
+    assert_eq!(safety.renewal_due_at_ms(), 3_300);
+    f.engine
+        .apply(Event::Health(health(&f.engine, 3_300 * MS)))
+        .unwrap();
+    assert!(matches!(
+        f.engine.next_work(3_300 * MS, 1).unwrap(),
+        mm_core::engine::Work::RenewDeadman
+    ));
+}
+
+#[test]
+fn the_renewal_interval_must_survive_two_lost_renewals() {
+    let policy = |interval: Option<u64>| mm_core::safety::Policy {
+        provenance: "synthetic".into(),
+        health_ttl_ms: 1_000,
+        countdown_ms: COUNTDOWN_MS,
+        delivery_budget_ms: 100,
+        renewal_interval_ms: interval,
+    };
+    // 3 × 3300 + 100 = 10000: the third retry is confirmed by the end.
+    policy(Some(3_300)).validate().unwrap();
+    assert!(policy(Some(3_301)).validate().is_err());
+    assert!(policy(Some(0)).validate().is_err());
+    policy(None).validate().unwrap();
+    assert_eq!(policy(None).renewal_interval_ms(), 3_300);
+    // Kraken's whole-second countdowns: 60 s with a 1 s budget.
+    let mut kraken = policy(None);
+    kraken.countdown_ms = 60_000;
+    kraken.delivery_budget_ms = 1_000;
+    assert_eq!(kraken.renewal_interval_ms(), 19_666);
+    kraken.validate().unwrap();
+}
+
 // ---- Venue price band (Binance PERCENT_PRICE) ---------------------------------
 // The controller's bid is at 495 atoms (tick 99 of 5 atoms). With a band, a
 // post or amend is admitted and sent only inside mark × [down, up], narrowed
@@ -1954,8 +2239,15 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 5;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v5.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 7;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v7.ckpt");
+/// The checkpoint pinned for version 6 (before the ledger could carry a cash
+/// event's rounding residual), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V6: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v6.ckpt");
+/// The checkpoint pinned for version 5 (before the deadman renewal
+/// interval), kept to show it is refused as another structure.
+const STATE_FIXTURE_V5: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v5.ckpt");
 /// The checkpoint pinned for version 4 (before a ledger trade could carry
 /// its fee rounding residual), kept to show it is refused as another
 /// structure.
@@ -2053,41 +2345,28 @@ fn a_version_2_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     }
 }
 
-/// The checkpoint pinned for version 4 is refused as of another structure,
-/// never as damaged.
+/// The checkpoints pinned for versions 3 to 6 are refused as of another
+/// structure, never as damaged.
 #[test]
-fn a_version_4_checkpoint_is_refused_as_incompatible_not_as_damaged() {
-    let bytes = std::fs::read(STATE_FIXTURE_V4).unwrap();
-    match mm_core::checkpoint::decode_checked(&bytes) {
-        Err(mm_core::checkpoint::Refusal::Incompatible {
-            found, expected, ..
-        }) => {
-            assert_eq!(found, 4);
-            assert_eq!(expected, mm_core::engine::STATE_VERSION);
-        }
-        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => {
-            panic!("a version 4 checkpoint was refused as damaged: {reason}")
-        }
-        Ok(_) => panic!("a version 4 checkpoint was read as the current version"),
-    }
+fn a_version_3_to_6_checkpoint_is_refused_as_incompatible_not_as_damaged() {
+    refused_as_incompatible(STATE_FIXTURE_V3, 3);
+    refused_as_incompatible(STATE_FIXTURE_V4, 4);
+    refused_as_incompatible(STATE_FIXTURE_V5, 5);
+    refused_as_incompatible(STATE_FIXTURE_V6, 6);
 }
-
-/// The checkpoint pinned for version 3 is refused as of another structure,
-/// never as damaged.
-#[test]
-fn a_version_3_checkpoint_is_refused_as_incompatible_not_as_damaged() {
-    let bytes = std::fs::read(STATE_FIXTURE_V3).unwrap();
+fn refused_as_incompatible(path: &str, version: u32) {
+    let bytes = std::fs::read(path).unwrap();
     match mm_core::checkpoint::decode_checked(&bytes) {
         Err(mm_core::checkpoint::Refusal::Incompatible {
             found, expected, ..
         }) => {
-            assert_eq!(found, 3);
+            assert_eq!(found, version);
             assert_eq!(expected, mm_core::engine::STATE_VERSION);
         }
         Err(mm_core::checkpoint::Refusal::Invalid(reason)) => {
-            panic!("a version 3 checkpoint was refused as damaged: {reason}")
+            panic!("a version {version} checkpoint was refused as damaged: {reason}")
         }
-        Ok(_) => panic!("a version 3 checkpoint was read as the current version"),
+        Ok(_) => panic!("a version {version} checkpoint was read as the current version"),
     }
 }
 

@@ -90,6 +90,34 @@ class KrakenTest(unittest.TestCase):
             self.assertFalse(c["private"])
             self.assertIn("sha256", c["core"]["mandate"]["provenance"])
 
+    def test_the_money_scale_covers_price_times_quantity_decimals(self):
+        # The service refuses a contract whose money scale cannot represent
+        # price x quantity exactly (money_decimals < price + quantity
+        # decimals). More than half of the live Kraken perpetuals have a
+        # finer grid than the example's 4 money decimals (for example tick
+        # 0.00001 with whole contracts), so the scale is raised to fit, and
+        # initial_cash is rescaled so the cash amount stays the same.
+        example = read_json(KRAKEN_EXAMPLE)
+        cash = example["core"]["initial_cash"]
+        base = example["core"]["contract"]["money_decimals"]
+        for tick, precision, money in [(1, 4, base), (0.5, 4, 5), (0.00001, 0, 5), (0.0001, 4, 8), (1, 1, base)]:
+            run = Run(self)
+            body = read_json(KRAKEN)
+            i = next(i for i in body["instruments"] if i["symbol"] == "PF_XBTUSD")
+            i.update(tickSize=tick, contractValueTradePrecision=precision, maxPositionSize=1000)
+            p, c, _ = run("kraken", "PF_XBTUSD", run.write("i.json", body), KRAKEN_EXAMPLE)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            for contract in (c["binding"]["contract"], c["core"]["contract"]):
+                self.assertEqual(contract["money_decimals"], money, (tick, precision))
+            self.assertEqual(c["core"]["initial_cash"], cash * 10 ** (money - base), (tick, precision))
+        run = Run(self)
+        body = read_json(KRAKEN)
+        i = next(i for i in body["instruments"] if i["symbol"] == "PF_XBTUSD")
+        i.update(tickSize=1e-11, contractValueTradePrecision=8, maxPositionSize=1)
+        p, _, _ = run("kraken", "PF_XBTUSD", run.write("i.json", body), KRAKEN_EXAMPLE)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("money", p.stderr)
+
     def test_the_query_cli_envelope_is_accepted(self):
         run = Run(self)
         body = read_json(KRAKEN)
@@ -119,6 +147,19 @@ class KrakenTest(unittest.TestCase):
         self.refused(lambda i, b: i.update(suspended=True), "not trading")
         self.refused(lambda i, b: i.update(isExpired=True), "not trading")
         self.refused(lambda i, b: i.update(type="futures_inverse"), "not trading")
+
+    def test_fixed_date_flexible_futures_are_refused(self):
+        # Kraken lists dated futures (FF_*) with type flexible_futures as well;
+        # the service binds only PF_ perpetuals and would refuse to start.
+        run = Run(self)
+        body = read_json(KRAKEN)
+        i = dict(next(i for i in body["instruments"] if i["symbol"] == "PF_XBTUSD"))
+        i.update(symbol="FF_XBTUSD_261127", lastTradingTime="2026-11-27T08:00:00Z")
+        body["instruments"].append(i)
+        p, _, out = run("kraken", "FF_XBTUSD_261127", run.write("i.json", body), KRAKEN_EXAMPLE)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("perpetual", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(out, "config.json")))
 
     def test_values_that_are_not_exact_on_the_grid_are_refused(self):
         self.refused(lambda i, b: i.update(maxPositionSize=1200.00001), "not a whole number")

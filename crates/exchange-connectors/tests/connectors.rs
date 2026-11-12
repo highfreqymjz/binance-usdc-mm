@@ -122,6 +122,7 @@ fn config(b: &Binding) -> Config {
             health_ttl_ms: 1000,
             countdown_ms: 10000,
             delivery_budget_ms: 100,
+            renewal_interval_ms: None,
         },
         fee_gate: Default::default(),
         price_band_gate: Default::default(),
@@ -892,6 +893,7 @@ fn watchdog_fork_preserves_source_and_old_owner_is_fenced() {
         .apply(Event::Cash {
             id: "proof".into(),
             delta: -7,
+            residual: 0,
         })
         .unwrap();
     let before = std::fs::read(&source).unwrap();

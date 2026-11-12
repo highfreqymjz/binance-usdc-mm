@@ -61,7 +61,9 @@ pub struct Pager {
     pub evidence_hashes: Vec<String>,
     next_id: Option<u64>,
     next_token: Option<String>,
-    page: u64,
+    /// Binance income: inclusive [startTime, endTime] ranges still to read,
+    /// the next one last. The endpoint has no page cursor.
+    cash_ranges: Vec<(u64, u64)>,
     seen_tokens: BTreeSet<String>,
     seen: BTreeMap<String, String>,
     account_uid: Option<String>,
@@ -93,7 +95,7 @@ impl Pager {
             evidence_hashes: vec![],
             next_id: None,
             next_token: None,
-            page: 1,
+            cash_ranges: vec![(since_ms, before_ms - 1)],
             seen_tokens: BTreeSet::new(),
             seen: BTreeMap::new(),
             account_uid: None,
@@ -162,14 +164,18 @@ impl Pager {
                 "/fapi/v1/allOrders"
             }
             (Venue::Binance, Kind::Cash) => {
-                p.insert(
-                    "symbol".into(),
-                    self.binding.contract.identity.instrument.clone(),
-                );
-                p.insert("startTime".into(), self.since_ms.to_string());
-                p.insert("endTime".into(), (self.before_ms - 1).to_string());
+                // No `symbol`: the page does not say whether a symbol filter
+                // keeps rows without a symbol (TRANSFER has `"symbol": ""`
+                // in its example), and every row of the settlement asset
+                // moves the wallet reconciled with the ledger.
+                // `history_facts::cash` classifies each row.
+                // Get Income History has symbol, incomeType, startTime,
+                // endTime (inclusive), limit (max 1000), recvWindow and
+                // timestamp; no page cursor.
+                let (start, end) = *self.cash_ranges.last().ok_or("history complete")?;
+                p.insert("startTime".into(), start.to_string());
+                p.insert("endTime".into(), end.to_string());
                 p.insert("limit".into(), "1000".into());
-                p.insert("page".into(), self.page.to_string());
                 "/fapi/v1/income"
             }
         };
@@ -235,6 +241,12 @@ impl Pager {
             };
             if self.binding.venue == Venue::Binance {
                 let t = row["time"].as_u64().ok_or("missing history time")?;
+                if matches!(self.kind, Kind::Cash) {
+                    let (start, end) = *self.cash_ranges.last().ok_or("history complete")?;
+                    if t < start || t > end {
+                        return Err("history outside requested range".into());
+                    }
+                }
                 if t >= self.before_ms {
                     reached_end = true;
                     continue;
@@ -284,8 +296,22 @@ impl Pager {
                 }
             }
             (Venue::Binance, Kind::Cash) => {
-                next.complete = rows.len() < 1000;
-                next.page = next.page.checked_add(1).ok_or("history page overflow")?;
+                // Fewer rows than `limit`: this range is complete. A full
+                // page proves nothing about the rest of the range (the page
+                // documents no row order), so read both halves of it again;
+                // rows already seen are deduplicated by `seen`.
+                let (start, end) = next.cash_ranges.pop().ok_or("history complete")?;
+                if rows.len() >= 1000 {
+                    if start == end {
+                        return Err(
+                            "1000 or more income rows in one millisecond; cannot page".into()
+                        );
+                    }
+                    let middle = start + (end - start) / 2;
+                    next.cash_ranges.push((middle + 1, end));
+                    next.cash_ranges.push((start, middle));
+                }
+                next.complete = next.cash_ranges.is_empty();
             }
             _ => {
                 next.complete = rows.len() < 1000 || reached_end;
@@ -299,7 +325,9 @@ impl Pager {
                 }
             }
         }
-        if !next.complete && out.is_empty() {
+        // Binance income progresses by narrowing its range, not by new rows.
+        let narrowing = self.binding.venue == Venue::Binance && matches!(self.kind, Kind::Cash);
+        if !next.complete && out.is_empty() && !narrowing {
             return Err("history pagination made no progress".into());
         }
         next.pages += 1;
@@ -374,6 +402,83 @@ mod tests {
                 .accept(&page(serde_json::json!([{"id": 1, "time": since - 1}])))
                 .is_err()
         );
+    }
+
+    fn income(kind: &str, id: u64, time: u64) -> Value {
+        serde_json::json!({"symbol": "", "incomeType": kind, "income": "1",
+            "asset": "USDC", "info": "", "time": time, "tranId": id, "tradeId": ""})
+    }
+
+    /// Get Income History lists symbol, incomeType, startTime, endTime
+    /// (both inclusive, ms), limit (default 100, max 1000), recvWindow and
+    /// timestamp; it has no `page` parameter.
+    /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Get-Income-History>
+    #[test]
+    fn binance_income_sends_only_documented_parameters_and_bisects_full_pages() {
+        let b = binance_binding();
+        let since = 1_000_000;
+        let mut pager = Pager::new(b, Kind::Cash, since, since + 1000, 10).unwrap();
+        let first = pager.request().unwrap();
+        assert_eq!(
+            first.parameters,
+            BTreeMap::from([
+                ("endTime".to_owned(), (since + 999).to_string()),
+                ("limit".to_owned(), "1000".to_owned()),
+                ("startTime".to_owned(), since.to_string()),
+            ])
+        );
+        // A full page says nothing about the rest of the range, whatever
+        // order the venue returns rows in: split the range and read both
+        // halves, keeping the rows already seen.
+        let full: Vec<Value> = (0..1000)
+            .map(|i| income("COMMISSION", i, since + 400 + (i % 10)))
+            .collect();
+        assert_eq!(pager.accept(&page(Value::Array(full))).unwrap().len(), 1000);
+        assert!(!pager.complete);
+        let range = |w: &WireRequest| {
+            (
+                w.parameters["startTime"].parse::<u64>().unwrap(),
+                w.parameters["endTime"].parse::<u64>().unwrap(),
+            )
+        };
+        let left = pager.request().unwrap();
+        assert_eq!(range(&left), (since, since + 499));
+        assert!(!left.parameters.contains_key("page"));
+        // Rows outside the range asked for are refused.
+        let mut stray = pager.clone();
+        assert!(
+            stray
+                .accept(&page(serde_json::json!([income(
+                    "FUNDING_FEE",
+                    5000,
+                    since + 600
+                )])))
+                .is_err()
+        );
+        let rows = pager
+            .accept(&page(serde_json::json!([income(
+                "FUNDING_FEE",
+                1,
+                since + 3
+            )])))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!pager.complete);
+        let right = pager.request().unwrap();
+        assert_eq!(range(&right), (since + 500, since + 999));
+        assert!(
+            pager
+                .accept(&page(serde_json::json!([])))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(pager.complete);
+        assert!(pager.request().is_err());
+
+        // A millisecond holding a full page cannot be split: stop, do not guess.
+        let mut pager = Pager::new(binance_binding(), Kind::Cash, since, since + 1, 10).unwrap();
+        let full: Vec<Value> = (0..1000).map(|i| income("COMMISSION", i, since)).collect();
+        assert!(pager.accept(&page(Value::Array(full))).is_err());
     }
 
     fn json_order(symbol: &str, id: u64, time: u64, update: u64) -> Value {

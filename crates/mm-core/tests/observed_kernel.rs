@@ -319,6 +319,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
             health_ttl_ms: 1000,
             countdown_ms: 10_000,
             delivery_budget_ms: 100,
+            renewal_interval_ms: None,
         },
         fee_gate: Default::default(),
         price_band_gate: Default::default(),
@@ -531,6 +532,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
         facts: vec![mm_core::input::Fact::Cash {
             id: "actual-deposit".into(),
             delta: 1000,
+            residual: 0,
         }],
         delivered: Some(factual),
         continuous: Some(mm_core::input::ContinuousObservation {

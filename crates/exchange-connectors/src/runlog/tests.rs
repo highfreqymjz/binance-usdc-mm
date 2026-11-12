@@ -137,6 +137,7 @@ fn reason_and_category_codes_are_stable() {
         "server_clock_check_failed",
         "halt_server_clock_offset",
         "fee_schedule_expired",
+        "deadman_renewal_lost",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);
