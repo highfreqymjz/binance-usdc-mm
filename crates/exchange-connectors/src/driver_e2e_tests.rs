@@ -433,15 +433,19 @@ impl Finished {
                 .or_else(|| request.parameters.get("origClientOrderId"))
                 .expect(&what);
             let id = u64::from_str_radix(&client[18..], 16).unwrap();
+            // A resume (`Event::Restart`) turns an attempt still in flight
+            // into an unknown one; either way the attempt was on disk.
             let attempted = state.commands.iter().any(|(command_id, intent)| {
-                intent.status == CommandStatus::Attempted
-                    && match (&intent.command.action, request.method.as_str()) {
-                        (Action::Post { key, .. }, "POST") => key.id == id,
-                        (Action::Reduce { .. }, "POST") => *command_id == id,
-                        (Action::Cancel { key }, "DELETE") => key.id == id,
-                        (Action::Amend { key, .. }, "PUT") => key.id == id,
-                        _ => false,
-                    }
+                matches!(
+                    intent.status,
+                    CommandStatus::Attempted | CommandStatus::Unknown
+                ) && match (&intent.command.action, request.method.as_str()) {
+                    (Action::Post { key, .. }, "POST") => key.id == id,
+                    (Action::Reduce { .. }, "POST") => *command_id == id,
+                    (Action::Cancel { key }, "DELETE") => key.id == id,
+                    (Action::Amend { key, .. }, "PUT") => key.id == id,
+                    _ => false,
+                }
             });
             assert!(attempted, "not durable before send: {what}");
         }
@@ -861,19 +865,23 @@ const BID_TICKS: i64 = 199;
 
 /// Scenario 3: the synthetic release's bid goes out post-only, the venue
 /// accepts it, a maker fill arrives on the user data stream, the fill is
-/// booked and the next recovery reconciles the position and the cash.
+/// booked and the next recoveries reconcile the position and the cash.
 /// Loopback, not verified against the live venue.
 ///
-/// Blocked, kept failing (ignored) for the coordinator. The release decides
-/// and the kernel prepares the bid, but it is never sent: a prepared quote
-/// waits for account health, every ticker, trade and mark clears that
-/// health (see the known-defect test above), and the recovery that would
-/// restore it reports the prepared, never-sent order as
-/// `missing_known_order:1` (`mm_core::recovery`, which compares every
-/// non-terminal kernel order with the venue's), latching
-/// `reconciliation_required` cycle after cycle until the quote expires.
+/// Unblocked by review 7 defects A (market frames cleared account health)
+/// and B (a prepared, never-sent bid failed reconciliation), and by the
+/// write-before-send check now accepting the unknown status a resume gives
+/// an attempt in flight. Still ignored in debug builds: the synthetic
+/// release asks for a review every 10 ms and a debug-build decision takes
+/// 25 to 40 ms, so the reactor is saturated and recovery cannot finish
+/// within `maximum_cycle_ms` (1400 ms) or keep the health fresh (measured;
+/// a throughput problem reported for a decision). Run it with
+/// `cargo test --release`, where a decision takes about 7 ms.
 #[test]
-#[ignore = "blocked: a prepared unsent quote fails reconciliation; needs a coordinator decision"]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "debug-build decisions saturate the reactor; run with --release"
+)]
 fn e2e_binance_release_posts_fills_and_reconciles_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
@@ -913,6 +921,18 @@ fn e2e_binance_release_posts_fills_and_reconciles_unverified_live() {
     let state = engine.state();
     eprintln!("{}\n{}", summary(report), finished.diagnostics);
     assert_eq!(state.orders[&1].order.filled, 1);
+    assert!(state.orders[&1].order.terminal);
+    assert_eq!(state.ledger.position, 1);
+    // Recoveries after the fill agreed with the venue (position, cash,
+    // orders); a resume drops the report itself.
+    let reasons = finished.runlog_reasons();
+    for bad in ["halt_driver_failure", "recovery_mismatch"] {
+        assert!(
+            !reasons.iter().any(|r| r == bad),
+            "{bad}\n{}",
+            finished.diagnostics
+        );
+    }
     finished.assert_durable_before_send();
 }
 
