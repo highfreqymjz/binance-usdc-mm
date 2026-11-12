@@ -43,6 +43,8 @@ fn combined(raw: &str, stream: &str) -> String {
 
 /// Accepts connections forever; each one streams the frames of its route
 /// every 20 ms until the client goes away. Returns the paths it was asked for.
+// The handshake callback's error type is tungstenite's own.
+#[allow(clippy::result_large_err)]
 fn serve() -> (SocketAddr, Arc<ClientConfig>, Arc<Mutex<Vec<String>>>) {
     let certificate =
         CertificateDer::from(include_bytes!("fixtures/tls/localhost.cert.der").to_vec());
