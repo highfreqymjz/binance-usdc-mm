@@ -103,3 +103,91 @@ fn documented_new_order_reply_is_refused_outside_one_way_mode() {
     assert_eq!((order.side, order.total, order.filled), (1, 10, 0));
     assert!(!order.terminal);
 }
+
+fn position_risk(symbol: &str) -> Vec<u8> {
+    // Position-Information-V3 one-way example, symbol and margin asset ours.
+    serde_json::to_vec(&json!([{
+        "symbol": symbol, "positionSide": "BOTH", "positionAmt": "0.030",
+        "entryPrice": "100.0", "breakEvenPrice": "100.0", "markPrice": "101.0",
+        "unRealizedProfit": "0.0300", "liquidationPrice": "0", "isolatedMargin": "0.3300",
+        "notional": "3.0300", "marginAsset": "USDC", "isolatedWallet": "0.3000",
+        "initialMargin": "0.3030", "maintMargin": "0.0300", "positionInitialMargin": "0.3030",
+        "openOrderInitialMargin": "0", "adl": 2, "bidNotional": "0", "askNotional": "0",
+        "updateTime": 1720736417660u64
+    }]))
+    .unwrap()
+}
+
+#[test]
+fn account_v3_without_mode_fields_is_valued_from_position_risk() {
+    let b = binding();
+    // Account-Information-V3 has no canTrade/multiAssetsMargin/isolated.
+    let account = serde_json::to_vec(&json!({
+        "totalInitialMargin": "0", "assets": [],
+        "positions": [
+            {"symbol": "BTCUSDC", "positionSide": "BOTH", "positionAmt": "0.030"},
+            {"symbol": "ETHUSDC", "positionSide": "BOTH", "positionAmt": "0"}
+        ]
+    }))
+    .unwrap();
+    let observation =
+        exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).unwrap();
+    assert_eq!(observation.position, 30);
+    assert_eq!(observation.wallet, 3000);
+    // An open position elsewhere, or a hedge-mode row, still refuses.
+    for positions in [
+        json!([{"symbol": "ETHUSDC", "positionSide": "BOTH", "positionAmt": "1"}]),
+        json!([{"symbol": "BTCUSDC", "positionSide": "LONG", "positionAmt": "0.030"}]),
+    ] {
+        let account = serde_json::to_vec(&json!({"positions": positions})).unwrap();
+        assert!(
+            exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).is_err()
+        );
+    }
+}
+
+#[test]
+fn documented_account_and_symbol_config_are_checked_for_supported_modes() {
+    let b = binding();
+    let one_way = |patch: Value| {
+        let mut v: Value = serde_json::from_str(fixture!("accountConfig")).unwrap();
+        for (k, x) in patch.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::to_vec(&v).unwrap()
+    };
+    let symbol = |margin: &str, auto: bool| {
+        let mut v: Value = serde_json::from_str(fixture!("symbolConfig")).unwrap();
+        v[0]["symbol"] = json!("BTCUSDC");
+        v[0]["marginType"] = json!(margin);
+        v[0]["isAutoAddMargin"] = json!(auto);
+        serde_json::to_vec(&v).unwrap()
+    };
+    let mode = |a: &[u8], s: &[u8]| exchange_connectors::account::binance_mode(&b, a, s);
+    // As documented: dualSidePosition true (hedge mode) and CROSSED margin.
+    assert!(
+        mode(
+            fixture!("accountConfig").as_bytes(),
+            fixture!("symbolConfig").as_bytes()
+        )
+        .is_err()
+    );
+    let good = one_way(json!({"dualSidePosition": false}));
+    assert_eq!(mode(&good, &symbol("ISOLATED", false)).unwrap().len(), 2);
+    for (account, symbol) in [
+        (one_way(json!({})), symbol("ISOLATED", false)),
+        (
+            one_way(json!({"dualSidePosition": false, "multiAssetsMargin": true})),
+            symbol("ISOLATED", false),
+        ),
+        (
+            one_way(json!({"dualSidePosition": false, "canTrade": false})),
+            symbol("ISOLATED", false),
+        ),
+        (good.clone(), symbol("CROSSED", false)),
+        (good.clone(), symbol("ISOLATED", true)),
+        (good.clone(), fixture!("symbolConfig").as_bytes().to_vec()),
+    ] {
+        assert!(mode(&account, &symbol).is_err());
+    }
+}

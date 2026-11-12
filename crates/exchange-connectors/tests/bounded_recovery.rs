@@ -192,13 +192,23 @@ impl Io for Venue0 {
                     {"filterType": "MIN_NOTIONAL", "notional": "0"}
                 ]
             }]}),
+            // Shapes of Account-Config, Symbol-Config, Account-Information-V3
+            // and Position-Information-V3 (fields this test needs).
+            Query::AccountConfig => json!({
+                "feeTier": 0, "canTrade": true, "canDeposit": true, "canWithdraw": true,
+                "dualSidePosition": false, "updateTime": 0, "multiAssetsMargin": false,
+                "tradeGroupId": -1
+            }),
+            Query::SymbolConfig => json!([{
+                "symbol": "BTCUSDC", "marginType": "ISOLATED", "isAutoAddMargin": false,
+                "leverage": 10, "maxNotionalValue": "1000000"
+            }]),
             Query::Account => json!({
-                "multiAssetsMargin": false, "canTrade": true,
-                "positions": [{"symbol": "BTCUSDC", "positionAmt": "0", "isolated": true, "positionSide": "BOTH"}]
+                "positions": [{"symbol": "BTCUSDC", "positionSide": "BOTH", "positionAmt": "0"}]
             }),
             Query::Positions => json!([{
                 "symbol": "BTCUSDC", "positionSide": "BOTH", "marginAsset": "USDC",
-                "isAutoAddMargin": "false", "positionAmt": "0", "entryPrice": "0",
+                "positionAmt": "0", "entryPrice": "0",
                 "isolatedWallet": money(self.wallet_atoms), "unRealizedProfit": "0", "initialMargin": "0"
             }]),
             Query::OpenOrders => json!([]),

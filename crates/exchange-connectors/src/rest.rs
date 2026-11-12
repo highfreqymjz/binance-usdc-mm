@@ -81,6 +81,16 @@ pub enum Query {
     Fills,
     Order,
     Mark,
+    /// Binance `GET /fapi/v1/accountConfig`: trading permission, position
+    /// mode (`dualSidePosition`) and `multiAssetsMargin`, which
+    /// `/fapi/v3/account` no longer returns.
+    AccountConfig,
+    /// Binance `GET /fapi/v1/symbolConfig`: margin type and auto-add margin.
+    SymbolConfig,
+    /// Binance `GET /fapi/v1/commissionRate`: the account's actual rates.
+    Commission,
+    /// Binance `GET /fapi/v1/time`.
+    ServerTime,
 }
 #[derive(Clone)]
 pub struct Client {
@@ -242,6 +252,20 @@ impl Client {
                 params.insert("limit".into(), "1000".into());
                 ("GET", "/fapi/v1/userTrades", true)
             }
+            (Venue::Binance, Query::AccountConfig) => ("GET", "/fapi/v1/accountConfig", true),
+            (Venue::Binance, Query::SymbolConfig) => {
+                params.insert("symbol".into(), symbol.into());
+                ("GET", "/fapi/v1/symbolConfig", true)
+            }
+            (Venue::Binance, Query::Commission) => {
+                params.insert("symbol".into(), symbol.into());
+                ("GET", "/fapi/v1/commissionRate", true)
+            }
+            (Venue::Binance, Query::ServerTime) => ("GET", "/fapi/v1/time", false),
+            (
+                Venue::Kraken,
+                Query::AccountConfig | Query::SymbolConfig | Query::Commission | Query::ServerTime,
+            ) => return Err("query not supported by this venue".into()),
             (Venue::Binance, Query::Order) => {
                 params.insert("symbol".into(), symbol.into());
                 params.insert(
