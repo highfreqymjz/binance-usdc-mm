@@ -23,7 +23,10 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// removed, renamed or retyped, anywhere inside it): a checkpoint of
 /// another version is refused as incompatible instead of failing its
 /// round-trip check. Pinned by `tests/fixtures/state-v<N>.ckpt`.
-pub const STATE_VERSION: u32 = 1;
+///
+/// - 1: the state as first checkpointed.
+/// - 2: `joint::qvi::Decision` carries `advantage` and `epsilon_a`.
+pub const STATE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {

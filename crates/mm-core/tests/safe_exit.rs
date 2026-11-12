@@ -1731,10 +1731,15 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
     out
 }
 
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v1.ckpt");
+/// The pinned checkpoint of the state structure this source was written for.
+const STATE_FIXTURE_VERSION: u32 = 2;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v2.ckpt");
+/// The checkpoint pinned for version 1, kept to show how an older one is refused.
+const STATE_FIXTURE_V1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v1.ckpt");
 
 /// Writes the pinned checkpoint of the exercised fixture. Run it only when
-/// `STATE_VERSION` is bumped, as `state-v<N>.ckpt` for the new version.
+/// `STATE_VERSION` is bumped, as `state-v<N>.ckpt` for the new version
+/// (`STATE_FIXTURE` and `STATE_FIXTURE_VERSION` then name it).
 #[test]
 #[ignore]
 fn write_state_fixture() {
@@ -1744,31 +1749,52 @@ fn write_state_fixture() {
 }
 
 /// A checkpoint of the exercised fixture (orders, commands, ledger,
-/// posterior, request accounting) written by a `STATE_VERSION` 1 binary.
-/// It must decode as long as `STATE_VERSION` is 1: a change to what
-/// `State` serializes makes the round-trip check fail here, and then
-/// `STATE_VERSION` must be bumped (old checkpoints are then refused as
-/// incompatible, with a clear error, instead of as damaged).
+/// posterior, request accounting) written by a binary of
+/// `STATE_FIXTURE_VERSION`. It must decode as long as `STATE_VERSION` is
+/// that version: a change to what `State` serializes makes the round-trip
+/// check fail here, and then `STATE_VERSION` must be bumped (old checkpoints
+/// are then refused as incompatible, with a clear error, instead of as
+/// damaged) and a new fixture pinned.
 #[test]
 fn the_pinned_state_checkpoint_decodes_or_the_state_version_was_bumped() {
     let bytes = std::fs::read(STATE_FIXTURE).unwrap();
     match mm_core::checkpoint::decode_checked(&bytes) {
         Ok((header, _)) => {
-            assert_eq!(header.state_version, 1);
-            assert_eq!(mm_core::engine::STATE_VERSION, 1);
+            assert_eq!(header.state_version, STATE_FIXTURE_VERSION);
+            assert_eq!(mm_core::engine::STATE_VERSION, STATE_FIXTURE_VERSION);
         }
         Err(mm_core::checkpoint::Refusal::Incompatible {
             found, expected, ..
         }) => {
-            assert_eq!(found, 1);
-            assert!(expected > 1);
+            assert_eq!(found, STATE_FIXTURE_VERSION);
+            assert!(expected > STATE_FIXTURE_VERSION);
         }
         Err(mm_core::checkpoint::Refusal::Invalid(reason)) => panic!(
-            "State no longer reads its version 1 checkpoints ({reason}): bump \
-             engine::STATE_VERSION and pin a new fixture"
+            "State no longer reads its version {STATE_FIXTURE_VERSION} checkpoints ({reason}): \
+             bump engine::STATE_VERSION and pin a new fixture"
         ),
     }
-    // Version 1 leaves the field out, so binaries older than it read it.
+}
+
+/// The checkpoint pinned for version 1 (before `qvi::Decision` carried
+/// `advantage` and `epsilon_a`) is refused as of another structure, never
+/// as damaged.
+#[test]
+fn a_version_1_checkpoint_is_refused_as_incompatible_not_as_damaged() {
+    let bytes = std::fs::read(STATE_FIXTURE_V1).unwrap();
+    match mm_core::checkpoint::decode_checked(&bytes) {
+        Err(mm_core::checkpoint::Refusal::Incompatible {
+            found, expected, ..
+        }) => {
+            assert_eq!(found, 1);
+            assert_eq!(expected, mm_core::engine::STATE_VERSION);
+        }
+        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => {
+            panic!("a version 1 checkpoint was refused as damaged: {reason}")
+        }
+        Ok(_) => panic!("a version 1 checkpoint was read as the current version"),
+    }
+    // Version 1 left the field out, so binaries older than it read it.
     let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let header: serde_json::Value = serde_json::from_slice(&bytes[12..12 + length]).unwrap();
     assert!(header.get("state_version").is_none(), "{header}");
@@ -1791,14 +1817,22 @@ fn an_incompatible_checkpoint_names_the_full_replay_and_its_segments() {
     let expected = full_replay_with_archive(&f);
     let dir = crash_copy(&f, "version");
     let wal = dir.0.join("state.wal");
+    // A structure version this binary does not read.
+    let other = mm_core::engine::STATE_VERSION + 1;
     for (_, path) in mm_core::checkpoint::list(&wal).unwrap() {
         let bytes = std::fs::read(&path).unwrap();
-        std::fs::write(&path, with_header(&bytes, "state_version", 2.into())).unwrap();
+        std::fs::write(&path, with_header(&bytes, "state_version", other.into())).unwrap();
     }
     let refused = Engine::resume(&wal, RECORD).err().unwrap();
-    assert!(refused.contains("state version 2"), "{refused}");
     assert!(
-        refused.contains("this binary reads state version 1"),
+        refused.contains(&format!("state version {other}")),
+        "{refused}"
+    );
+    assert!(
+        refused.contains(&format!(
+            "this binary reads state version {}",
+            mm_core::engine::STATE_VERSION
+        )),
         "{refused}"
     );
     assert!(
@@ -1822,7 +1856,7 @@ fn an_incompatible_checkpoint_names_the_full_replay_and_its_segments() {
     assert!(r.origin.quarantined.is_empty());
     assert!(
         r.origin.rejected[0].contains("incompatible")
-            || r.origin.rejected[0].contains("state version 2")
+            || r.origin.rejected[0].contains(&format!("state version {other}"))
     );
     assert_eq!(digest(&r.engine), expected);
 }
