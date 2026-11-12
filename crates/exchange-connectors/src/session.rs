@@ -1201,7 +1201,11 @@ mod binance_private_event_tests {
             let (_dir, mut engine, mut session) = session();
             let v: Value = serde_json::from_str(raw).unwrap();
             let source = format!("private/{}", v["e"].as_str().unwrap());
-            assert_eq!(apply(&mut engine, &mut session, &v).unwrap(), Vec::<String>::new(), "{raw}");
+            assert_eq!(
+                apply(&mut engine, &mut session, &v).unwrap(),
+                Vec::<String>::new(),
+                "{raw}"
+            );
             // Recorded: the kernel holds the frame's source sequence.
             assert_eq!(engine.state().source_sequences[&source].0, 1);
         }
@@ -1315,6 +1319,35 @@ mod binance_private_event_tests {
             assert_eq!(ledger.missing_fees(), 0);
             // 0.001 x 49.5 = 0.0495 USDC plus the 0.0010 fee, once.
             assert_eq!(ledger.cash_product_atoms, cash - 495 - 10);
+        }
+    }
+
+    #[test]
+    fn closeout_and_manual_executions_on_the_stream_are_unreconciled_not_invalid() {
+        // The documented special client ids, and the example's own "TEST".
+        for client in [
+            "autoclose-XXX",
+            "adl_autoclose",
+            "settlement_autoclose-XXX",
+            "TEST",
+        ] {
+            let (_dir, mut engine, mut session) = session();
+            let lite = trade_lite(&session);
+            let mut v = order_trade_update(&session, &lite);
+            v["o"]["c"] = json!(client);
+            v["o"]["S"] = json!("SELL");
+            v["o"]["o"] = json!("LIQUIDATION");
+            let added = apply(&mut engine, &mut session, &v).unwrap();
+            assert_eq!(
+                added,
+                vec!["account_refresh_required".to_string()],
+                "{client}"
+            );
+            assert_eq!(engine.state().ledger.position, 0, "{client}: not booked");
+            let mut lite = lite;
+            lite["c"] = json!(client);
+            apply(&mut engine, &mut session, &lite).unwrap();
+            assert!(!engine.state().halted.contains("private_evidence_invalid"));
         }
     }
 

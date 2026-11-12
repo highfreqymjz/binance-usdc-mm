@@ -441,6 +441,22 @@ impl Recovery {
                             .map(|c| (o.exchange_order_id.clone(), c.clone()))
                     })
                     .collect();
+                // Orders this system did not place: no client id, or one
+                // outside this deployment's namespace. Binance documents
+                // liquidation ("autoclose-"), ADL ("adl_autoclose") and
+                // delivery/delisting settlement ("settlement_autoclose-")
+                // client ids; a manual order has the venue's own. They are
+                // not order evidence of the kernel's orders and never order
+                // facts. Their fills, if any, are external fills (the session
+                // latches account_refresh_required) and show as a position or
+                // cash difference. One still open means activity this
+                // system does not control in its dedicated account: the
+                // cycle does not commit and the account stays unreconciled.
+                let (orders, external): (Vec<_>, Vec<_>) = orders.into_iter().partition(|o| {
+                    o.client_id
+                        .as_deref()
+                        .is_some_and(|c| binding.order_id(c).is_ok())
+                });
                 let mut fills = history_facts::fills(binding, &self.fill_rows, &clients)?;
                 attribute_known_trades(binding, engine.state(), &mut fills)?;
                 history_facts::enrich_fees(binding, &mut fills, &self.cash_rows)?;
@@ -486,6 +502,13 @@ impl Recovery {
                             break;
                         }
                     }
+                }
+                if external.iter().any(|o| !o.terminal) {
+                    engine.apply(Event::Trip {
+                        reason: "account_refresh_required".into(),
+                    })?;
+                    self.stage = Stage::Done;
+                    return Ok(Progress::AccountChanged);
                 }
                 let watermarks: BTreeMap<_, _> = engine
                     .state()
@@ -695,10 +718,6 @@ fn lookup_candidates(
     Ok(out)
 }
 
-/// Binance trade history names only the exchange order id. A re-read trade
-/// whose order predates the window is attributed through the core order that
-/// already recorded that execution identity; anything else stays unattributed
-/// and fails closed in the fill registry.
 /// ACCOUNT_CONFIG_UPDATE frames the kernel has applied (their source's
 /// sequence; 0 before the first).
 fn config_updates(state: &mm_core::engine::State) -> u64 {
@@ -707,6 +726,10 @@ fn config_updates(state: &mm_core::engine::State) -> u64 {
         .get(crate::session::ACCOUNT_CONFIG_SOURCE)
         .map_or(0, |s| s.0)
 }
+/// Binance trade history names only the exchange order id. A re-read trade
+/// whose order predates the window is attributed through the core order that
+/// already recorded that execution identity; anything else stays unattributed
+/// and fails closed in the fill registry.
 fn attribute_known_trades(
     binding: &Binding,
     state: &mm_core::engine::State,

@@ -231,7 +231,9 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
                 .ok_or("missing account assets")?
                 .iter()
                 .filter(|a| a["asset"].as_str() == Some(&c.identity.settlement_currency));
-            let asset = assets.next().ok_or("settlement asset missing from account")?;
+            let asset = assets
+                .next()
+                .ok_or("settlement asset missing from account")?;
             if assets.next().is_some() {
                 return Err("duplicate settlement asset in account".into());
             }

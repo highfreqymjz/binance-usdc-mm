@@ -158,7 +158,10 @@ fn an_idle_account_with_no_position_rows_is_flat() {
     account["positions"] = json!([]);
     let account = serde_json::to_vec(&account).unwrap();
     let o = exchange_connectors::account::decode(&b, &account, b"[]").unwrap();
-    assert_eq!((o.position, o.wallet, o.equivalent_cash), (0, 1_031_235, 1_031_235));
+    assert_eq!(
+        (o.position, o.wallet, o.equivalent_cash),
+        (0, 1_031_235, 1_031_235)
+    );
     assert_eq!(o.equivalent_cash_tolerance, 1);
     // A flat row (open orders only) is the same flat position.
     let mut flat: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();

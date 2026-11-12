@@ -82,3 +82,9 @@ the real venue.
     comma (U+FF0C) between the first two position objects replaced by `,`
     (syntax only).
   listenKeyExpired and ORDER_TRADE_UPDATE are the files listed above.
+- allOrders.json: https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/All-Orders
+- userTrades.json: https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Account-Trade-List
+- The special client order ids ("autoclose-" liquidation, "adl_autoclose" ADL,
+  "settlement_autoclose-" delivery/delisting settlement) are quoted from the
+  ORDER_TRADE_UPDATE and TRADE_LITE pages; the Order-Update page adds that a
+  liquidated user sees `c` as "autoclose-XXX" and an ADL as "adl_autoclose".

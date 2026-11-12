@@ -160,6 +160,12 @@ struct Venue0 {
     /// Deliver an ACCOUNT_CONFIG_UPDATE (as the session would record it)
     /// while the account is read, after the modes were proven.
     config_update_during_account_read: bool,
+    /// allOrders, userTrades and openOrders rows; the position-risk row
+    /// (`positionAmt`, `entryPrice`) when not flat.
+    orders: Vec<Value>,
+    trades: Vec<Value>,
+    open_orders: Vec<Value>,
+    position: Option<(&'static str, &'static str)>,
 }
 
 fn ok(body: Value) -> Response {
@@ -266,8 +272,22 @@ impl Io for Venue0 {
             // Flat and without open orders, the documented v3 answer has no
             // row for the symbol: "only symbol that has position or open
             // orders will be returned" (and `positions` of the account alike).
-            Query::Positions => json!([]),
-            Query::OpenOrders => json!([]),
+            Query::Positions => match self.position {
+                None => json!([]),
+                Some((amount, entry)) => {
+                    let mut v: Value = serde_json::from_str(include_str!(
+                        "fixtures/binance/positionRisk_v3_one_way.json"
+                    ))
+                    .unwrap();
+                    let row = &mut v[0];
+                    row["symbol"] = json!("BTCUSDC");
+                    row["marginAsset"] = json!("USDC");
+                    row["positionAmt"] = json!(amount);
+                    row["entryPrice"] = json!(entry);
+                    v
+                }
+            },
+            Query::OpenOrders => Value::Array(self.open_orders.clone()),
             Query::Mark => json!({"symbol": "BTCUSDC", "markPrice": "100.0"}),
             _ => return Err("unexpected synthetic query".into()),
         }))
@@ -285,15 +305,17 @@ impl Io for Venue0 {
         });
         let start: u64 = wire.parameters["startTime"].parse().unwrap();
         let end: u64 = wire.parameters["endTime"].parse().unwrap();
-        let rows: Vec<Value> = if wire.path == "/fapi/v1/income" {
-            self.income
-                .iter()
-                .filter(|r| (start..=end).contains(&r["time"].as_u64().unwrap()))
-                .cloned()
-                .collect()
-        } else {
-            vec![]
+        let rows = match wire.path.as_str() {
+            "/fapi/v1/income" => &self.income,
+            "/fapi/v1/allOrders" => &self.orders,
+            "/fapi/v1/userTrades" => &self.trades,
+            _ => &vec![],
         };
+        let rows: Vec<Value> = rows
+            .iter()
+            .filter(|r| (start..=end).contains(&r["time"].as_u64().unwrap()))
+            .cloned()
+            .collect();
         pager.accept(&ok(Value::Array(rows)))
     }
     fn now_ns(&mut self) -> Result<u64> {
@@ -310,6 +332,10 @@ fn venue() -> Venue0 {
         log: vec![],
         max_num_orders: None,
         config_update_during_account_read: false,
+        orders: vec![],
+        trades: vec![],
+        open_orders: vec![],
+        position: None,
     }
 }
 
@@ -505,4 +531,99 @@ fn a_config_update_after_the_mode_proof_blocks_the_commit() {
     // The next cycle reads the modes after the update and may clear it.
     round(&mut engine, &mut session, &mut io, T0 + 2 * HOUR).unwrap();
     assert!(!engine.state().halted.contains(session::ACCOUNT_MODE_HALT));
+}
+
+/// The documented All-Orders row as an order of `client` on our symbol in
+/// one-way mode: a market sell of 0.001 at `status`, inside the first hour.
+fn external_order(client: &str, status: &str, executed: &str) -> Value {
+    let mut v: Value =
+        serde_json::from_str(include_str!("fixtures/binance/allOrders.json")).unwrap();
+    let o = &mut v[0];
+    o["clientOrderId"] = json!(client);
+    o["symbol"] = json!("BTCUSDC");
+    o["pair"] = json!("BTCUSDC");
+    o["positionSide"] = json!("BOTH");
+    o["side"] = json!("SELL");
+    o["type"] = json!("MARKET");
+    o["origType"] = json!("MARKET");
+    o["origQty"] = json!("0.001");
+    o["executedQty"] = json!(executed);
+    o["status"] = json!(status);
+    o["time"] = json!(T0 + 60_000);
+    o["updateTime"] = json!(T0 + 60_000);
+    v[0].take()
+}
+
+/// The documented Account-Trade-List row as the execution of that order.
+fn external_trade() -> Value {
+    let mut v: Value =
+        serde_json::from_str(include_str!("fixtures/binance/userTrades.json")).unwrap();
+    let r = &mut v[0];
+    r["orderId"] = json!(1917641);
+    r["symbol"] = json!("BTCUSDC");
+    r["pair"] = json!("BTCUSDC");
+    r["positionSide"] = json!("BOTH");
+    r["marginAsset"] = json!("USDC");
+    r["commissionAsset"] = json!("USDC");
+    r["commission"] = json!("0.0001");
+    r["price"] = json!("100.0");
+    r["qty"] = json!("0.001");
+    r["time"] = json!(T0 + 60_000);
+    v[0].take()
+}
+
+#[test]
+fn venue_closeouts_and_manual_fills_leave_the_account_unreconciled_not_invalid() {
+    // Client ids documented for liquidation ("autoclose-XXX"), ADL
+    // ("adl_autoclose") and delivery/delisting settlement
+    // ("settlement_autoclose-"), and the example's own "abc" (a manual order).
+    for client in [
+        "autoclose-1917641",
+        "adl_autoclose",
+        "settlement_autoclose-1917641",
+        "abc",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (mut engine, mut session) = setup(&dir);
+        let mut io = venue();
+        io.orders = vec![external_order(client, "FILLED", "0.001")];
+        io.trades = vec![external_trade()];
+        io.position = Some(("-0.001", "100.0"));
+        let error = round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap_err();
+        assert_eq!(error, "synthetic account changed", "{client}");
+        let state = engine.state();
+        assert!(
+            state.halted.contains("account_refresh_required"),
+            "{client}"
+        );
+        assert_eq!(state.ledger.position, 0, "{client}: not booked");
+        let issues = &state.recovery.as_ref().unwrap().issues;
+        assert!(
+            issues.contains(&"position_difference".to_string()),
+            "{issues:?}"
+        );
+    }
+}
+
+#[test]
+fn a_cancelled_manual_order_without_fills_does_not_block_recovery() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    io.orders = vec![external_order("abc", "CANCELED", "0")];
+    round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+    let state = engine.state();
+    assert!(!state.halted.contains("account_refresh_required"));
+    assert!(state.recovery.as_ref().unwrap().issues.is_empty());
+}
+
+#[test]
+fn an_open_order_this_system_did_not_place_keeps_the_account_unreconciled() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    io.open_orders = vec![external_order("abc", "NEW", "0")];
+    let error = round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap_err();
+    assert_eq!(error, "synthetic account changed");
+    assert!(engine.state().halted.contains("account_refresh_required"));
 }
