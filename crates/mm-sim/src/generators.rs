@@ -382,21 +382,22 @@ impl MarketGenerator for AdversarialGenerator {
         // Structural regime change: widen spread / thin depth.
         if let Some(at) = self.regime_change_at
             && now.0 >= at.0
-            && self.regime_change_at.is_some() {
+            && self.regime_change_at.is_some()
+        {
             // Thin the book by cancelling some external liquidity.
             let to_cancel: Vec<_> = self
-                    .inner
-                    .world
-                    .all_orders()
-                    .iter()
-                    .filter(|((_, _), o)| o.owner == Owner::External)
-                    .take(3)
-                    .map(|((id, r#gen), _)| (*id, *r#gen))
-                    .collect();
-                for (id, r#gen) in to_cancel {
-                    let _ = self.inner.world.cancel(id, r#gen);
-                }
-                self.regime_change_at = None;
+                .inner
+                .world
+                .all_orders()
+                .iter()
+                .filter(|((_, _), o)| o.owner == Owner::External)
+                .take(3)
+                .map(|((id, r#gen), _)| (*id, *r#gen))
+                .collect();
+            for (id, r#gen) in to_cancel {
+                let _ = self.inner.world.cancel(id, r#gen);
+            }
+            self.regime_change_at = None;
         }
 
         // Hidden liquidity: add own-sized orders not visible in public view.
@@ -411,7 +412,8 @@ impl MarketGenerator for AdversarialGenerator {
 
         // Latency race: duplicate/cancel events near each other.
         if self.unit_interval() < 0.05
-            && let Some(((id, _gen), _)) = self.inner.world.all_orders().iter().next() {
+            && let Some(((id, _gen), _)) = self.inner.world.all_orders().iter().next()
+        {
             events.push(GenEvent {
                 t: now,
                 kind: EventKind::Cancel,
