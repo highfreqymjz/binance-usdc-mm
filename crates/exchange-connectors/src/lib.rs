@@ -172,4 +172,6 @@ pub mod wal_bench;
 pub mod evidence_report;
 
 #[cfg(test)]
+mod production_entry_tests;
+#[cfg(test)]
 mod venue_double;

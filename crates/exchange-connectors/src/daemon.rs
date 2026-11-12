@@ -1021,7 +1021,54 @@ pub(crate) fn run_claimed(
         None,
         &wall_ns,
         Some(crate::signals::requested()),
+        VenueIo::production(),
     )
+}
+/// How the execution driver reaches the venue: its REST client, account
+/// credentials and clock probe (`driver::Link`). Outside tests
+/// `VenueIo::production` is the only constructor, and only the production
+/// entry (`run_claimed`) and the test-only wrappers pass one: the
+/// production client (`Client::new`: public DNS, webpki roots, no proxy),
+/// `Credentials::from_env` and the system wall clock. Stream workers reach
+/// the venue through the adapter registry (`stream::run`).
+pub(crate) struct VenueIo {
+    link: Box<dyn Fn(&Binding, Duration, usize) -> Result<crate::driver::Link>>,
+}
+impl VenueIo {
+    pub(crate) fn production() -> Self {
+        Self {
+            link: Box::new(|binding, timeout, maximum_bytes| {
+                Ok(crate::driver::Link {
+                    client: crate::rest::Client::new(
+                        binding.venue,
+                        binding.environment,
+                        timeout,
+                        maximum_bytes,
+                    )?,
+                    credentials: crate::auth::Credentials::from_env(binding.venue)?,
+                    probe: crate::driver::ClockProbe::system(),
+                })
+            }),
+        }
+    }
+    /// A link built by the test (a loopback venue double, fake
+    /// credentials, a scripted clock). Test builds only.
+    #[cfg(test)]
+    pub(crate) fn injected(
+        link: impl Fn(&Binding, Duration, usize) -> Result<crate::driver::Link> + 'static,
+    ) -> Self {
+        Self {
+            link: Box::new(link),
+        }
+    }
+    fn link(
+        &self,
+        binding: &Binding,
+        timeout: Duration,
+        maximum_bytes: usize,
+    ) -> Result<crate::driver::Link> {
+        (self.link)(binding, timeout, maximum_bytes)
+    }
 }
 /// Same service with an injected adapter registry (fixture streams in tests).
 #[cfg(test)]
@@ -1147,6 +1194,7 @@ pub(crate) fn run_with_clock(
         injected_exit,
         wall,
         None,
+        VenueIo::production(),
     )
 }
 /// `run_with_clock`, with a stop request besides the stop file and the
@@ -1162,6 +1210,7 @@ pub(crate) fn run_stoppable(
     mut injected_exit: Option<Box<dyn StopExit>>,
     wall: &dyn Fn() -> u64,
     stop_requested: Option<&AtomicBool>,
+    io: VenueIo,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
@@ -1385,16 +1434,11 @@ pub(crate) fn run_stoppable(
         .execution
         .clone()
         .map(|c| {
-            let link = crate::driver::Link {
-                client: crate::rest::Client::new(
-                    config.binding.venue,
-                    config.binding.environment,
-                    Duration::from_millis(config.timeout_ms),
-                    config.maximum_record_bytes,
-                )?,
-                credentials: crate::auth::Credentials::from_env(config.binding.venue)?,
-                probe: crate::driver::ClockProbe::system(),
-            };
+            let link = io.link(
+                &config.binding,
+                Duration::from_millis(config.timeout_ms),
+                config.maximum_record_bytes,
+            )?;
             crate::driver::Driver::with_claim(
                 c,
                 &config.binding,
@@ -3478,6 +3522,7 @@ mod public_restart_tests {
             None,
             &super::wall_ns,
             Some(&SIGNALLED),
+            super::VenueIo::production(),
         )
         .unwrap();
         assert!(report.clean_shutdown);
@@ -5328,3 +5373,5 @@ mod cooldown_clear_tests {
         assert_eq!(recorded(&config), (until, 1));
     }
 }
+#[cfg(test)]
+mod venue_io_tests;
