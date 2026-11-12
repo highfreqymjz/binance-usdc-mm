@@ -1997,3 +1997,101 @@ fn e2e_binance_loss_limit_exits_with_a_reduce_only_order_unverified_live() {
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
+/// Scenario 7b: the stop arrives while the bid is at the venue (the stop
+/// is requested as the placement reaches the double, before it is
+/// answered). The order is cancelled before the clean `Stopped` record.
+fn stops_with_a_resting_bid(by_file: bool) {
+    let requested = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let hook: PostHook = {
+        let requested = requested.clone();
+        Arc::new(move |request: &Logged, stop: &AtomicBool, file: &Path| {
+            if request.method == "POST" && request.path == "/fapi/v1/order" {
+                requested.store(request.at_ms, Ordering::SeqCst);
+                if by_file {
+                    std::fs::write(file, b"").unwrap();
+                } else {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    let run = quoting_run(1, |_| {}, |_| {}, Some(hook));
+    let finished = run.join();
+    let report = finished.report();
+    assert!(
+        report.clean_shutdown,
+        "{}\n{}",
+        summary(report),
+        finished.diagnostics
+    );
+    let last = evidence(&finished).pop().unwrap();
+    assert_eq!(last["Stopped"]["clean"], true, "{last}");
+    let cancel = first(&finished, "DELETE", "/fapi/v1/order");
+    assert_eq!(cancel.status, 200);
+    assert!(cancel.at_ms >= requested.load(Ordering::SeqCst));
+    let at_venue = venue_orders(&finished);
+    assert_eq!(at_venue.len(), 1);
+    assert_eq!(at_venue[0].status, "CANCELED");
+    assert_eq!(report.position, 0);
+    let reasons = finished.runlog_reasons();
+    assert!(reasons.iter().any(|r| r == "halt_shutdown_requested"));
+    assert!(reasons.iter().any(|r| r == "process_exit_clean"));
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    quoting_invariants(&finished);
+}
+#[test]
+fn e2e_binance_stop_file_with_a_resting_bid_cancels_then_stops_clean_unverified_live() {
+    stops_with_a_resting_bid(true);
+}
+#[test]
+fn e2e_binance_stop_signal_with_a_resting_bid_cancels_then_stops_clean_unverified_live() {
+    stops_with_a_resting_bid(false);
+}
+
+/// Scenario 7b, cancel failing: every cancel is refused (HTTP 400, -1008),
+/// so the stop ends at its deadline with the bid still resting: the
+/// `Stopped` record is unclean and the report keeps the open order and the
+/// unreconciled account; nothing is placed again. Loopback, not verified
+/// live.
+#[test]
+fn e2e_fault_stop_with_a_failing_cancel_records_an_unclean_stop_unverified_live() {
+    let hook: PostHook = Arc::new(|request: &Logged, stop: &AtomicBool, _: &Path| {
+        if request.method == "POST" && request.path == "/fapi/v1/order" {
+            stop.store(true, Ordering::SeqCst);
+        }
+    });
+    let run = quoting_run(
+        1,
+        |v| {
+            v.inject(
+                "DELETE",
+                "/fapi/v1/order",
+                1_000,
+                Inject::Error {
+                    status: 400,
+                    code: -1008,
+                    retry_after: None,
+                },
+            )
+        },
+        |_| {},
+        Some(hook),
+    );
+    let finished = run.join();
+    let report = finished.report();
+    assert!(!report.clean_shutdown, "{}", finished.diagnostics);
+    let last = evidence(&finished).pop().unwrap();
+    assert_eq!(last["Stopped"]["clean"], false, "{last}");
+    assert!(finished.venue.count("DELETE", "/fapi/v1/order") >= 1);
+    let at_venue = venue_orders(&finished);
+    assert_eq!(at_venue.len(), 1);
+    assert_eq!(at_venue[0].status, "NEW", "{}", finished.diagnostics);
+    // The residual exposure is kept: the order is still open in the kernel.
+    let engine = finished.engine();
+    assert!(!engine.state().orders[&1].order.terminal);
+    assert!(!crate::daemon::shutdown_is_flat(engine.state()));
+    let reasons = finished.runlog_reasons();
+    assert!(reasons.iter().any(|r| r == "process_exit_unclean"));
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    quoting_invariants(&finished);
+}
