@@ -1049,7 +1049,9 @@ fn e2e_fault_unconverged_recovery_latches_a_bounded_halt_then_clears_unverified_
         "{abandoned}\n{}",
         finished.diagnostics
     );
-    // Each retry waits at least the doubled delay (lower bounds only).
+    // Each retry waits at least the doubled delay (lower bounds only). The
+    // delay runs on the monotonic clock and the runlog stamps truncated wall
+    // milliseconds, so the two can disagree by a little: allow 5% plus 2 ms.
     let at: Vec<u64> = lines
         .iter()
         .filter(|l| l["reason"] == "recovery_abandoned")
@@ -1057,7 +1059,7 @@ fn e2e_fault_unconverged_recovery_latches_a_bounded_halt_then_clears_unverified_
         .collect();
     for (k, pair) in at.windows(2).enumerate() {
         assert!(
-            pair[1] - pair[0] >= 100 << k,
+            pair[1] - pair[0] + (100 << k) / 20 + 2 >= 100 << k,
             "retry {k} after {} ms\n{}",
             pair[1] - pair[0],
             finished.diagnostics
