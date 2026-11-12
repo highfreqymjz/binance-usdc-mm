@@ -98,7 +98,39 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 | `core.fee_gate.enabled` / `safety_margin_millibp` | 开 / 100 | 半价差必须盖住 maker 费加安全边际，单位是 1/1000 bp。激活报价时检查，发送前再查一次。发送前不满足就撤回，不发送。 |
 | `binding.contract.fee_schedule`（`binance-service.json`） | maker 0 / taker 4000 millibp | 只是示例：USDC 永续当前促销费率（maker 0、taker 4 bp），交易所随时可改；做市返佣档是负的 maker 费（−0.1 到 −0.5 bp，即 −100 到 −500 millibp）。实盘必须换成该账户 `GET /fapi/v1/commissionRate` 的实际费率：恢复时若配置的 maker 或 taker 低于账户实际值就拒绝；启动时费率表不在有效期内也拒绝。`binding` 与 `core` 两处必须一致。 |
 | `core.requests.budget.limits` 中以 `x-mbx-` 开头的维度 | 示例未配置 | Binance 响应头 `X-MBX-USED-WEIGHT-1M`、`X-MBX-ORDER-COUNT-10S`、`X-MBX-ORDER-COUNT-1M` 按同名（小写）维度计入预算，只会抬高已用量。维度的 `window_ms` 必须等于头里的窗口（10s = 10000、1m = 60000），否则拒绝启动。 |
+| `core.requests.budget.throttle.margin_ms` / `maximum_ms` | 5000 / 259200000（3 天） | 限速响应（HTTP 429、418，Kraken `apiLimitExceeded`，Binance -1003/-1015）的冷却，见下文“限速冷却”。`maximum_ms` 必须不小于最长预算窗口加 `margin_ms`，否则拒绝启动。 |
 | `core.safety_policy.health_ttl_ms` | 示例 20000 | 只表示 feed 活性：连接在最近这段时间内证明过自己活着。它不代表行情新鲜。 |
+
+## 限速冷却
+
+收到限速响应后，冷却结束前不发任何请求，包括启动时的 `GET /fapi/v1/time`（配了 `execution` 时，冷却期内拒绝启动）。冷却记在 core WAL（内核事件 `RequestThrottled`），重启后仍然有效。
+
+- 有 `Retry-After`：冷却到它给出的时间，不会更早结束。
+- 429（以及 Kraken `apiLimitExceeded`、Binance -1003/-1015）没有 `Retry-After`：冷却到最长预算窗口结束再加 `margin_ms`。示例里最长窗口是 60000 ms，所以第一次是 65 秒。连续发生时每次翻倍，最长 `maximum_ms`。冷却结束后第一个成功响应把连续计数清零（内核事件 `RequestThrottleSettled`）。
+- 418 没有 `Retry-After`：直接冷却 `maximum_ms`。
+- `maximum_ms` 默认 3 天，取自 Binance USDⓈ-M 文档 general-info 页：IP 封禁时长对重复违规者从 2 分钟递增到 3 天。Kraken 的文档没有给出封禁时长，用同一个保守默认值。
+
+### 人工清除冷却（`clear-request-cooldown`）
+
+只在确认交易所限速已经解除后使用（例如冷却对应的封禁已到期，或交易所已确认解除）。封禁期间发请求会延长封禁。离线执行，不发任何请求：
+
+```sh
+BIN=target/release/exchange-connectors
+# 1. 停服务（这个命令要拿 core WAL 的写锁，服务在跑时会失败）。
+# 2. 从服务的拒绝信息里读出冷却结束时间：
+#    "a rate-limit cooldown is recorded until server time <ms> ms; ..."
+$BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown \
+  --config /var/lib/mm/binance-BTCUSDC/config.json \
+  --blocked-until-ms <ms> --note "为什么确认已解除"
+```
+
+- `--blocked-until-ms` 必须等于 WAL 里记录的结束时间；没有冷却或数值不符时拒绝，什么也不改。
+- `--note` 必填，1 到 1000 个可打印字符，原样写进 core WAL。
+- 存在 `compliance_halt.json` 时拒绝（合规停机有自己的清除命令 `clear-compliance-halt`）。
+- 成功时：core WAL 写入内核事件 `ClearRequestCooldown`（带 note），runlog 记 `request_cooldown_cleared`，告警 `cooldown_cleared`。连续计数一并清零。stdout 打印结果和这段操作说明。
+- 打开 WAL 本身会写一条普通的 `Restart` 记录（和每次 `--resume` 一样），即使随后被拒绝。
+
+注意：`RequestThrottled`、`RequestThrottleSettled`、`ClearRequestCooldown` 是新的 core WAL 事件，本版本之前的二进制不认识。
 
 ## 停机后重启（`--resume`）
 
@@ -114,7 +146,7 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 
 ## 升级与离线 WAL 工具
 
-检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 2）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 1 的检查点对本版本是“不兼容”。
+检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 3）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`。版本 1、2 的检查点对本版本是“不兼容”。
 
 - 新二进制的 `STATE_VERSION` 与检查点不同时，该检查点被判为“不兼容”：不读取、不隔离（回退到旧二进制时仍可用），runlog 记 `checkpoint_rejected`。
 - 所有检查点都不可用时只能全量重放，这需要从 `seg000001` 起的每个段都在原位。缺段时拒绝启动，错误信息列出需要的段、`archive/` 里有哪些、哪些只有压缩/改名形式、哪些已经不存在。

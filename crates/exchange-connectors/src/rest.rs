@@ -21,6 +21,12 @@ pub struct Response {
     #[serde(default)]
     pub counters: BTreeMap<String, u64>,
 }
+/// A rate-limited response (`Response::throttle`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Throttle {
+    pub retry_after_ms: Option<u64>,
+    pub ban: bool,
+}
 /// Binance error codes that mean a request rate limit was hit, whatever the
 /// HTTP status: -1003 TOO_MANY_REQUESTS (also "IP banned until"), -1015
 /// TOO_MANY_ORDERS. <https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code>
@@ -42,15 +48,13 @@ impl Response {
                 .as_i64()
                 .is_some_and(|code| BINANCE_RATE_LIMIT_CODES.contains(&code))
     }
-    /// Server time before which nothing may be sent after a rate-limited
-    /// response, from the request's latest possible server time. Without a
-    /// `Retry-After` the venue gave no end: block until an operator acts.
-    pub fn cooldown_until(&self, upper_server_ms: u64) -> Option<u64> {
-        self.rate_limited().then(|| {
-            self.retry_after_seconds
-                .and_then(|s| s.checked_mul(1000))
-                .and_then(|ms| upper_server_ms.checked_add(ms))
-                .unwrap_or(u64::MAX)
+    /// What a rate-limited response asks for: its `Retry-After` in ms, and
+    /// whether it is an IP ban (HTTP 418). The cooldown itself is the
+    /// kernel's (`Event::RequestThrottled`, `request_budget::ThrottlePolicy`).
+    pub fn throttle(&self) -> Option<Throttle> {
+        self.rate_limited().then(|| Throttle {
+            retry_after_ms: self.retry_after_seconds.map(|s| s.saturating_mul(1000)),
+            ban: self.status == 418,
         })
     }
 }
@@ -756,30 +760,30 @@ mod egress_tests {
     /// are rate limits whatever HTTP status carries them.
     #[test]
     fn binance_rate_limit_codes_cool_down_whatever_the_status() {
-        for (status, body, retry, until) in [
+        for (status, body, retry, expected) in [
             (
                 429,
                 r#"{"code":-1003,"msg":"Too many requests"}"#,
                 Some(7),
-                Some(17_000),
+                Some((Some(7_000), false)),
             ),
             (
                 418,
                 r#"{"code":-1003,"msg":"Way too many requests; IP banned until 1."}"#,
                 None,
-                Some(u64::MAX),
+                Some((None, true)),
             ),
             (
                 400,
                 r#"{"code":-1015,"msg":"Too many new orders."}"#,
                 None,
-                Some(u64::MAX),
+                Some((None, false)),
             ),
             (
                 400,
                 r#"{"code":-1003,"msg":"Too many requests"}"#,
                 Some(1),
-                Some(11_000),
+                Some((Some(1_000), false)),
             ),
             (
                 400,
@@ -796,8 +800,9 @@ mod egress_tests {
             (200, r#"{"orderId":1}"#, None, None),
         ] {
             let r = reply(status, body, retry);
-            assert_eq!(r.cooldown_until(10_000), until, "{status} {body}");
-            assert_eq!(r.rate_limited(), until.is_some(), "{status} {body}");
+            let throttle = r.throttle().map(|t| (t.retry_after_ms, t.ban));
+            assert_eq!(throttle, expected, "{status} {body}");
+            assert_eq!(r.rate_limited(), expected.is_some(), "{status} {body}");
         }
     }
 

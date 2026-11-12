@@ -118,6 +118,20 @@ enum Mode {
         #[arg(long)]
         sha256: String,
     },
+    /// Offline operator release of a persisted rate-limit cooldown, after the
+    /// venue limit is known to be lifted. The service must be stopped.
+    /// --blocked-until-ms must be the recorded end the service reported;
+    /// --note says why the limit is known to be lifted. Refused while
+    /// compliance_halt.json exists. Writes a core WAL record, a runlog event
+    /// and an alert; sends nothing.
+    ClearRequestCooldown {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        blocked_until_ms: u64,
+        #[arg(long)]
+        note: String,
+    },
     /// Collect bounded public or private WebSocket evidence, with bounded reconnects.
     Capture {
         #[arg(long)]
@@ -429,6 +443,25 @@ fn run() -> Result<()> {
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({"cleared":true,"archived_to":archive}),
             )
+        }
+        Mode::ClearRequestCooldown {
+            config,
+            blocked_until_ms,
+            note,
+        } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("CLI/config identity mismatch".into());
+            }
+            let cleared = exchange_connectors::daemon::clear_request_cooldown(
+                &config,
+                *blocked_until_ms,
+                note,
+            )?;
+            write_json(&mut std::io::stdout().lock(), &cleared)
         }
         Mode::WalVerify { wal, full_replay } => {
             let report =

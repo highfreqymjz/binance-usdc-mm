@@ -93,6 +93,8 @@ pub enum Kind {
     /// The monotonic and wall clocks diverged (host sleep, suspension):
     /// every feed was dropped and resubscribed.
     ClockJump,
+    /// An operator released a persisted rate-limit cooldown offline.
+    CooldownCleared,
 }
 
 /// One alert line.

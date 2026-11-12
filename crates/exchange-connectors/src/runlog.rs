@@ -228,6 +228,8 @@ pub enum Reason {
     ArchiveCompressFailed,
     // Added with the consecutive-instability reconnect budget.
     ConnectionRotated,
+    // Added with the bounded rate-limit cooldown and its operator release.
+    RequestCooldownCleared,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -442,6 +444,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ArchiveCompressed, "archive_compressed"),
     (Reason::ArchiveCompressFailed, "archive_compress_failed"),
     (Reason::ConnectionRotated, "connection_rotated"),
+    (Reason::RequestCooldownCleared, "request_cooldown_cleared"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

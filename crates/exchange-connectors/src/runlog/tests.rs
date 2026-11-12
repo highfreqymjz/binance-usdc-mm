@@ -132,6 +132,7 @@ fn reason_and_category_codes_are_stable() {
         "archive_compressed",
         "archive_compress_failed",
         "connection_rotated",
+        "request_cooldown_cleared",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);

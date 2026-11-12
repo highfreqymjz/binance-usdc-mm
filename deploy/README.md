@@ -294,7 +294,7 @@ mm-install 发现有正在运行的实例时会提醒：它们在重启前一直
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 单元停在 failed，日志有 `compliance_halt.json exists`，退出码 3；实例目录里有 `compliance_halt.json` | 交易所对 REST 或 WebSocket 握手回了 451 或 403。程序写下这个文件，之后拒绝一切请求，不重试；包装脚本不再启动 | 看文件内容（状态码、时间、请求）。原因解决之前不要启动。确认可以继续后，用 `exchange-connectors --venue … --symbol … clear-compliance-halt --state-dir <实例目录> --sha256 <该文件的 sha256>` 把它归档，再 `systemctl reset-failed` 并启动 |
-| runlog `ws_throttled`，断连原因含 418 或 429 | 交易所限速。429：按 `Retry-After`（没有时至少 60 秒，超过 1 小时不等）等待后重连；418：worker 结束，服务出错退出，systemd 按退避重启 | 同一出口 IP 上是否还有别的程序（普查采集也算）在用同一交易所；`systemctl stop` 等过封禁期再启动。不要用改 IP、代理之类的办法绕开 |
+| runlog `ws_throttled`，断连原因含 418 或 429 | 交易所限速。429：按 `Retry-After`（没有时至少 60 秒，超过 1 小时不等）等待后重连；418：worker 结束，服务出错退出，systemd 按退避重启。配了 `execution` 时，冷却记在 core WAL，冷却结束前服务拒绝启动；没有 `Retry-After` 的冷却有上限（见 `examples/README.md`“限速冷却”），确认已解除后可以停服务，用 `clear-request-cooldown` 提前清除 | 同一出口 IP 上是否还有别的程序（普查采集也算）在用同一交易所；`systemctl stop` 等过封禁期再启动。不要用改 IP、代理之类的办法绕开 |
 | 告警 `wal_budget`，`report.json` 里 `shed_records` 增长 | core WAL 原位字节到了软水位（锁存 `wal_budget`），再往后到保留区就停止记录公开行情 | 看 runlog 有没有 `core_checkpoint_failed`、`archive_prune_withheld`：检查点写不出就没有段能归档。检查 `core_wal_segment_bytes` 和检查点设置；必要时调大 `maximum_core_wal_bytes`（盘要够）。干净停机后修改配置再启动。`wal_budget` 是 halt，会锁存；影子模式不交易，实际影响是公开观测停止 |
 | 告警 `clock_jump`，runlog `clock_jump`（带 `mono_gap_ms`、`wall_gap_ms`） | 单调钟和墙钟的推进相差超过 2 秒，或一轮超过 10 秒：主机或虚拟机被暂停、挂起，或 NTP 做了大的步进 | 积压被丢弃（计入 `shed_records`），盘口失效后自动重订阅，不需要手动处理。经常出现时查 `chronyc tracking`、虚拟机是否被暂停或超卖、`makestep` 设置 |
 | 告警 `unclean_restart`，runlog `resume_after_unclean_stop` | 上次是崩溃、`kill -9`、OOM、或停机超时被 systemd 终止 | 看 `journalctl -u mm-shadow@<实例>` 里上次退出前的日志和 `dmesg`（OOM）。服务会继续运行，halt 保持锁存（影子模式不交易）。这段数据在 `evidence-report` 里会显示一次断开 |

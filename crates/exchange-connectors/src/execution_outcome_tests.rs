@@ -509,7 +509,87 @@ fn binance_usage_counters_and_order_rate_limit_reach_the_request_budget() {
     let body = json!({"code":-1015,"msg":"Too many new orders; current limit is 300 orders per 10 SECOND."});
     poll(&mut engine, &b, http(400, body), true);
     assert_eq!(status(&engine), CommandStatus::Rejected);
-    assert_eq!(engine.state().requests.budget.blocked_until_ms, u64::MAX);
+    // No Retry-After: the longest budget window (1 minute) plus the margin.
+    assert_eq!(
+        engine.state().requests.budget.blocked_until_ms,
+        TIME.upper_ms + 65_000
+    );
+}
+
+/// general-info: "IP bans are tracked and scale in duration for repeat
+/// offenders, from 2 minutes to 3 days." A 429 without Retry-After cools
+/// down for the longest budget window plus a margin, doubling while the
+/// throttles repeat; a 418 without it for the longest documented ban. Both
+/// are bounded, kept in the core WAL across a restart, and the startup
+/// refuses every request until they end.
+#[test]
+fn rate_limits_without_retry_after_cool_down_for_a_bounded_persisted_time() {
+    let ban = mm_core::request_budget::DOCUMENTED_MAXIMUM_BAN_MS;
+    for (status, until) in [(429, TIME.upper_ms + 65_000), (418, TIME.upper_ms + ban)] {
+        let body = json!({"code":-1003,"msg":"Too many requests"});
+        // On the order path.
+        let (_dir, mut engine, b) = attempted(Venue::Binance, post);
+        poll(&mut engine, &b, http(status, body.clone()), true);
+        let budget = &engine.state().requests.budget;
+        assert_eq!(budget.blocked_until_ms, until, "{status}");
+        assert_eq!(budget.throttle_streak, 1);
+        // Through the core WAL and a restart.
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("core.wal");
+        let mut engine = Engine::create(&wal, config(&b), 1 << 20).unwrap();
+        record_usage(&mut engine, &http(status, body).unwrap(), TIME).unwrap();
+        engine.commit_pending().unwrap();
+        drop(engine);
+        let resumed = Engine::resume(&wal, 1 << 20).unwrap();
+        let budget = &resumed.state().requests.budget;
+        assert_eq!(budget.blocked_until_ms, until, "{status} after restart");
+        assert_eq!(budget.throttle_streak, 1);
+        assert!(crate::driver::refuse_while_cooling_down(until, until, 0).is_err());
+        crate::driver::refuse_while_cooling_down(until, until + 1, 0).unwrap();
+    }
+}
+
+/// A Retry-After is honoured as given, never shortened.
+#[test]
+fn a_retry_after_is_never_shortened() {
+    let (_dir, mut engine, b) = attempted(Venue::Binance, post);
+    let mut response = http(429, json!({"code":-1003,"msg":"Too many requests"})).unwrap();
+    response.retry_after_seconds = Some(7);
+    poll(&mut engine, &b, Ok(response), true);
+    assert_eq!(
+        engine.state().requests.budget.blocked_until_ms,
+        TIME.upper_ms + 7_000
+    );
+}
+
+/// Repeated throttles double the cooldown; the first success once it has
+/// ended starts the next one from the first step again. A success seen
+/// before the end does not.
+#[test]
+fn the_first_success_after_a_cooldown_resets_the_doubling() {
+    let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
+    let limited = || http(200, json!({"result":"error","error":"apiLimitExceeded"})).unwrap();
+    poll(&mut engine, &b, Ok(limited()), true);
+    let first = engine.state().requests.budget.blocked_until_ms;
+    assert_eq!(first, TIME.upper_ms + 65_000);
+    let at = |ms| TimeRange {
+        lower_ms: ms,
+        upper_ms: ms,
+    };
+    record_usage(&mut engine, &limited(), at(first)).unwrap();
+    let second = engine.state().requests.budget.blocked_until_ms;
+    assert_eq!(second, first + 130_000);
+    assert_eq!(engine.state().requests.budget.throttle_streak, 2);
+    let ok = http(200, json!({"result":"success"})).unwrap();
+    record_usage(&mut engine, &ok, at(second - 1)).unwrap();
+    assert_eq!(engine.state().requests.budget.throttle_streak, 2);
+    record_usage(&mut engine, &ok, at(second)).unwrap();
+    assert_eq!(engine.state().requests.budget.throttle_streak, 0);
+    record_usage(&mut engine, &limited(), at(second)).unwrap();
+    assert_eq!(
+        engine.state().requests.budget.blocked_until_ms,
+        second + 65_000
+    );
 }
 
 #[test]

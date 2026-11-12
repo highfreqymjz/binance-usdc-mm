@@ -676,6 +676,7 @@ impl ConfigFile {
                 .map_err(|_| "invalid UTC clock")?
                 .as_millis(),
         )?;
+        self.core.requests.budget.validate_throttle()?;
         if self.public_overload.window_ms == 0 || self.public_overload.maximum_backlog_ms == 0 {
             return Err("public_overload window_ms and maximum_backlog_ms must be positive".into());
         }
@@ -2209,6 +2210,96 @@ pub fn public_resubscribe_required(state: &mm_core::engine::State, receive_ns: u
             .as_ref()
             .is_none_or(|h| !h.book.is_usable(receive_ns))
 }
+/// Operator instructions for `clear_request_cooldown`, printed with its result.
+pub const CLEAR_COOLDOWN_GUIDE: &str = "Releases a persisted rate-limit cooldown so the \
+service may send requests again. Use it only when the venue limit is known to be lifted: the \
+cooldown's end has passed at the venue, or the venue confirmed the IP ban is over. Requests \
+during a ban lengthen it. Stop the service first (this command needs the core WAL's writer \
+lock). Read the recorded end from the service's refusal (`cooldown is recorded until server \
+time <ms>`) and pass exactly that value with --blocked-until-ms, with a --note saying why the \
+limit is known to be lifted. Refused while compliance_halt.json exists. The release is a core \
+WAL record (ClearRequestCooldown, with the note), a runlog event request_cooldown_cleared and a \
+cooldown_cleared alert. The next throttle starts its cooldown from the first step again.";
+/// What `clear_request_cooldown` released.
+#[derive(Debug, Serialize)]
+pub struct CooldownCleared {
+    pub cleared: bool,
+    pub blocked_until_ms: u64,
+    pub wal_seq: u64,
+    pub note: String,
+    pub guide: &'static str,
+}
+/// Offline operator release of a persisted rate-limit cooldown (see
+/// `CLEAR_COOLDOWN_GUIDE`). The service must be stopped: the core WAL is
+/// resumed under its writer lock, strictly (a torn tail is refused, not
+/// repaired), and the release appended as `Event::ClearRequestCooldown`.
+/// Nothing is sent to any venue.
+pub fn clear_request_cooldown(
+    config: &ConfigFile,
+    blocked_until_ms: u64,
+    note: &str,
+) -> Result<CooldownCleared> {
+    use crate::runlog::{Category, Event as Log, Reason};
+    config.binding.validate()?;
+    // A compliance halt is not a rate limit; it has its own release.
+    crate::network::halt_file_refusal(&state_dir(config))?;
+    if let Some(sink) = &config.alerts {
+        sink.validate()?;
+    }
+    let mut engine = Engine::resume_report(
+        &config.core_wal,
+        config.maximum_record_bytes,
+        mm_core::journal::TailPolicy::Strict,
+    )?
+    .engine;
+    config.binding.check_state(engine.state())?;
+    engine.apply(Event::ClearRequestCooldown {
+        blocked_until_ms,
+        note: note.to_owned(),
+    })?;
+    engine.commit_pending()?;
+    let wal_seq = engine.state().sequence;
+    let detail = format!("cleared cooldown until {blocked_until_ms} ms: {note}");
+    if let Some(runlog) = &config.runlog {
+        match crate::runlog::start(
+            runlog,
+            Instant::now(),
+            wall_ns(),
+            crate::runlog::Meta {
+                version: env!("CARGO_PKG_VERSION"),
+                config_hash: crate::hash(&serde_json::to_vec(config).unwrap_or_default()),
+                pid: std::process::id(),
+            },
+        ) {
+            Ok((log, guard)) => {
+                log.emit(
+                    Log::new(Category::Gate, Reason::RequestCooldownCleared)
+                        .wal_seq(wal_seq)
+                        .value("blocked_until_ms", blocked_until_ms)
+                        .detail(&detail),
+                );
+                let _ = guard.finish(Duration::from_secs(2));
+            }
+            Err(reason) => eprintln!("run log unavailable: {reason}"),
+        }
+    }
+    if let Some(sink) = &config.alerts {
+        let (alerts, guard) = crate::alerts::start(
+            sink,
+            config.binding.venue.name(),
+            &config.binding.contract.identity.instrument,
+        )?;
+        alerts.emit(crate::alerts::Kind::CooldownCleared, &detail, Some(wal_seq));
+        let _ = guard.finish(Duration::from_secs(2));
+    }
+    Ok(CooldownCleared {
+        cleared: true,
+        blocked_until_ms,
+        wal_seq,
+        note: note.to_owned(),
+        guide: CLEAR_COOLDOWN_GUIDE,
+    })
+}
 /// Directory holding `compliance_halt.json`: next to the core WAL.
 pub fn state_dir(config: &ConfigFile) -> PathBuf {
     match config.core_wal.parent() {
@@ -2630,6 +2721,10 @@ mod stream_config_tests {
         let mut v = example();
         v["reconnect_reset_after_ms"] = 0.into();
         refused(v, "reconnect_reset_after_ms");
+        // The throttle policy must outlast the longest budget window.
+        let mut v = example();
+        v["core"]["requests"]["budget"]["throttle"]["maximum_ms"] = 60_000.into();
+        refused(v, "throttle policy");
         let mut v = example();
         v["reconnect_reset_after_ms"] = 60_000.into();
         let tuning = config(v).stream_tuning();
@@ -4286,3 +4381,119 @@ mod overload_tests {
 #[cfg(test)]
 #[path = "daemon_throughput.rs"]
 mod throughput_tests;
+
+#[cfg(test)]
+mod cooldown_clear_tests {
+    //! The offline operator release of a persisted rate-limit cooldown.
+    use super::{ConfigFile, clear_request_cooldown};
+    use mm_core::engine::{Engine, Event};
+
+    fn config(dir: &std::path::Path) -> ConfigFile {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.join("stop").to_str().unwrap().into();
+        v["runlog"] = serde_json::json!({"directory": dir.join("runlog")});
+        v["alerts"] = serde_json::json!({"file": dir.join("alerts.jsonl")});
+        serde_json::from_value(v).unwrap()
+    }
+    /// A core WAL whose last run recorded an IP ban without Retry-After.
+    fn banned(config: &ConfigFile) -> u64 {
+        let mut engine = Engine::create(
+            &config.core_wal,
+            config.core.clone(),
+            config.maximum_record_bytes,
+        )
+        .unwrap();
+        config.binding.bind_engine(&mut engine).unwrap();
+        engine
+            .apply(Event::RequestThrottled {
+                upper_server_ms: 1_000,
+                retry_after_ms: None,
+                ban: true,
+            })
+            .unwrap();
+        engine.commit_pending().unwrap();
+        engine.state().requests.budget.blocked_until_ms
+    }
+    fn recorded(config: &ConfigFile) -> (u64, u32) {
+        let engine = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+        let budget = &engine.state().requests.budget;
+        (budget.blocked_until_ms, budget.throttle_streak)
+    }
+    fn read(path: &std::path::Path) -> String {
+        let mut text = String::new();
+        for entry in std::fs::read_dir(path).unwrap() {
+            text += &std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
+        }
+        text
+    }
+
+    #[test]
+    fn an_operator_release_is_a_core_wal_record_a_runlog_event_and_an_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let until = banned(&config);
+        assert_eq!(
+            until,
+            1_000 + mm_core::request_budget::DOCUMENTED_MAXIMUM_BAN_MS
+        );
+        let cleared = clear_request_cooldown(&config, until, "venue support confirmed").unwrap();
+        assert_eq!(cleared.blocked_until_ms, until);
+        assert!(cleared.guide.contains("--blocked-until-ms"));
+        assert_eq!(recorded(&config), (0, 0));
+        // The record itself, with its note, survives replay.
+        let core = std::fs::read(&config.core_wal).unwrap();
+        let text = String::from_utf8_lossy(&core);
+        assert!(text.contains("ClearRequestCooldown"));
+        assert!(text.contains("venue support confirmed"));
+        let alerts = std::fs::read_to_string(dir.path().join("alerts.jsonl")).unwrap();
+        assert!(alerts.contains("\"cooldown_cleared\""), "{alerts}");
+        assert!(alerts.contains("venue support confirmed"), "{alerts}");
+        let runlog = read(&dir.path().join("runlog"));
+        assert!(runlog.contains("request_cooldown_cleared"), "{runlog}");
+        // Nothing left to clear.
+        let error = clear_request_cooldown(&config, until, "again").unwrap_err();
+        assert!(error.contains("nothing was cleared"), "{error}");
+    }
+
+    #[test]
+    fn a_release_is_refused_unless_it_names_the_recorded_cooldown_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let until = banned(&config);
+        let error = clear_request_cooldown(&config, until - 1, "checked").unwrap_err();
+        assert!(error.contains("nothing was cleared"), "{error}");
+        for note in ["", "   ", "line\nbreak"] {
+            let error = clear_request_cooldown(&config, until, note).unwrap_err();
+            assert!(error.contains("operator note"), "{error}");
+        }
+        let long = "x".repeat(mm_core::engine::MAXIMUM_OPERATOR_NOTE_CHARS + 1);
+        assert!(clear_request_cooldown(&config, until, &long).is_err());
+        assert_eq!(recorded(&config), (until, 1));
+        assert!(!dir.path().join("alerts.jsonl").exists());
+    }
+
+    #[test]
+    fn a_release_is_refused_during_a_compliance_halt() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let until = banned(&config);
+        std::fs::write(dir.path().join(crate::network::HALT_FILE), b"{}").unwrap();
+        let error = clear_request_cooldown(&config, until, "checked").unwrap_err();
+        assert!(error.contains("compliance halt"), "{error}");
+        assert_eq!(recorded(&config), (until, 1));
+    }
+
+    #[test]
+    fn a_release_is_refused_while_the_service_holds_the_core_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let until = banned(&config);
+        let running = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+        assert!(clear_request_cooldown(&config, until, "checked").is_err());
+        drop(running);
+        assert_eq!(recorded(&config), (until, 1));
+    }
+}

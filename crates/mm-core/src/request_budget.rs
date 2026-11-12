@@ -78,6 +78,34 @@ pub struct TokenState {
     pub credit_units: u128,
     pub updated_ms: u64,
 }
+/// Longest IP ban Binance documents for USDⓈ-M futures: "IP bans are
+/// tracked and scale in duration for repeat offenders, from 2 minutes to 3
+/// days." <https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info>
+pub const DOCUMENTED_MAXIMUM_BAN_MS: u64 = 3 * 24 * 3600 * 1000;
+/// Cooldown of a rate-limited response that names no end (`Retry-After`).
+///
+/// A throttle (HTTP 429, Kraken `apiLimitExceeded`, Binance -1003/-1015)
+/// cools down until the longest budget window has passed plus `margin_ms`,
+/// doubled for each throttle since the last success after a cooldown, at
+/// most `maximum_ms`. An IP ban (HTTP 418) without `Retry-After` cools down
+/// for `maximum_ms` at once. A `Retry-After` is always honoured as given: the
+/// cooldown never ends before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ThrottlePolicy {
+    pub margin_ms: u64,
+    pub maximum_ms: u64,
+}
+impl Default for ThrottlePolicy {
+    fn default() -> Self {
+        Self {
+            margin_ms: 5_000,
+            maximum_ms: DOCUMENTED_MAXIMUM_BAN_MS,
+        }
+    }
+}
+/// Doublings stop here; the ceiling is reached long before.
+const MAXIMUM_THROTTLE_DOUBLINGS: u32 = 32;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestBudget {
     #[serde(default)]
@@ -92,6 +120,12 @@ pub struct RequestBudget {
     pub reservations: BTreeMap<String, Reservation>,
     pub latest_server_lower_ms: u64,
     pub blocked_until_ms: u64,
+    /// Cooldown of a rate limit without `Retry-After` (`ThrottlePolicy`).
+    #[serde(default)]
+    pub throttle: ThrottlePolicy,
+    /// Rate-limited responses since the last successful one after a cooldown.
+    #[serde(default)]
+    pub throttle_streak: u32,
     #[serde(skip_deserializing)]
     pub ready: bool,
     pub maximum_reservations: usize,
@@ -130,6 +164,8 @@ impl RequestBudget {
             reservations: BTreeMap::new(),
             latest_server_lower_ms: 0,
             blocked_until_ms: 0,
+            throttle: ThrottlePolicy::default(),
+            throttle_streak: 0,
             ready: false,
             maximum_reservations,
             maximum_windows,
@@ -137,6 +173,7 @@ impl RequestBudget {
     }
     fn validate_accounting(&self) -> Result<()> {
         validate_limits(self.version, &self.limits)?;
+        self.validate_throttle()?;
         for (key, rule) in &self.token_buckets {
             if !self.limits.contains_key(key)
                 || rule.capacity == 0
@@ -718,6 +755,82 @@ impl RequestBudget {
     pub fn cooldown(&mut self, until_server_ms: u64) {
         self.blocked_until_ms = self.blocked_until_ms.max(until_server_ms);
     }
+    /// The cooldown policy must outlast the longest window it waits out.
+    pub fn validate_throttle(&self) -> Result<()> {
+        let longest = self.longest_window_ms();
+        if self.throttle.margin_ms == 0
+            || longest
+                .checked_add(self.throttle.margin_ms)
+                .is_none_or(|first| first > self.throttle.maximum_ms)
+        {
+            return Err(
+                "invalid throttle policy: margin_ms must be positive and maximum_ms at least \
+                 the longest budget window plus margin_ms"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    fn longest_window_ms(&self) -> u64 {
+        self.limits.values().map(|l| l.window_ms).max().unwrap_or(0)
+    }
+    /// The cooldown end `throttled` would set, without setting it.
+    pub fn throttle_until(
+        &self,
+        upper_server_ms: u64,
+        retry_after_ms: Option<u64>,
+        ban: bool,
+    ) -> Result<u64> {
+        self.validate_throttle()?;
+        let wait = match retry_after_ms {
+            Some(ms) => ms,
+            None if ban => self.throttle.maximum_ms,
+            None => {
+                let first = self.longest_window_ms() + self.throttle.margin_ms;
+                let doublings = self.throttle_streak.min(MAXIMUM_THROTTLE_DOUBLINGS);
+                first
+                    .checked_mul(1u64 << doublings)
+                    .unwrap_or(u64::MAX)
+                    .min(self.throttle.maximum_ms)
+            }
+        };
+        Ok(upper_server_ms.saturating_add(wait))
+    }
+    /// A rate-limited response produced no later than `upper_server_ms`:
+    /// nothing may be sent before the returned server time.
+    pub fn throttled(
+        &mut self,
+        upper_server_ms: u64,
+        retry_after_ms: Option<u64>,
+        ban: bool,
+    ) -> Result<u64> {
+        let until = self.throttle_until(upper_server_ms, retry_after_ms, ban)?;
+        self.cooldown(until);
+        self.throttle_streak = self.throttle_streak.saturating_add(1);
+        Ok(until)
+    }
+    /// A successful response produced no earlier than `lower_server_ms`,
+    /// after the cooldown ended: the next throttle starts from the first step.
+    pub fn throttle_settled(&mut self, lower_server_ms: u64) -> Result<()> {
+        if self.throttle_streak == 0 || lower_server_ms < self.blocked_until_ms {
+            return Err("no ended throttle cooldown to settle".into());
+        }
+        self.throttle_streak = 0;
+        Ok(())
+    }
+    /// Operator release of a cooldown that ends at `blocked_until_ms`, as the
+    /// operator read it: a stale or absent cooldown is refused.
+    pub fn clear_cooldown(&mut self, blocked_until_ms: u64) -> Result<()> {
+        if self.blocked_until_ms == 0 || self.blocked_until_ms != blocked_until_ms {
+            return Err(format!(
+                "the recorded cooldown ends at {} ms, not {blocked_until_ms}; nothing was cleared",
+                self.blocked_until_ms
+            ));
+        }
+        self.blocked_until_ms = 0;
+        self.throttle_streak = 0;
+        Ok(())
+    }
     pub fn after_restart(&mut self) {
         self.ready = false;
         for r in self.reservations.values_mut() {
@@ -836,5 +949,96 @@ mod observe_tests {
         // The minute window holding them is still open: it is raised.
         b.observe(late, &used("x-mbx-used-weight-1m", 40)).unwrap();
         assert_eq!(b.usage["x-mbx-used-weight-1m"][&0].observed, 40);
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+    fn budget() -> RequestBudget {
+        let limits = BTreeMap::from([
+            (
+                "x-mbx-order-count-10s".to_owned(),
+                Limit {
+                    window_ms: 10_000,
+                    capacity: 300,
+                },
+            ),
+            (
+                "x-mbx-used-weight-1m".to_owned(),
+                Limit {
+                    window_ms: 60_000,
+                    capacity: 2400,
+                },
+            ),
+        ]);
+        RequestBudget::new(1, limits, 10, 10).unwrap()
+    }
+    #[test]
+    fn a_throttle_without_retry_after_waits_out_the_longest_window_and_doubles_to_the_ban_ceiling()
+    {
+        let mut b = budget();
+        assert_eq!(b.throttle.maximum_ms, 259_200_000);
+        // Longest window (1 minute) plus the 5 s margin.
+        assert_eq!(b.throttled(1_000, None, false).unwrap(), 66_000);
+        assert_eq!(b.blocked_until_ms, 66_000);
+        assert_eq!(b.throttled(66_000, None, false).unwrap(), 66_000 + 130_000);
+        assert_eq!(b.throttle_streak, 2);
+        for _ in 0..40 {
+            b.throttled(1_000, None, false).unwrap();
+        }
+        assert_eq!(b.blocked_until_ms, 1_000 + DOCUMENTED_MAXIMUM_BAN_MS);
+        assert_eq!(b.throttle_streak, 42);
+    }
+    #[test]
+    fn a_ban_without_retry_after_takes_the_longest_documented_ban() {
+        let mut b = budget();
+        assert_eq!(
+            b.throttled(5, None, true).unwrap(),
+            5 + DOCUMENTED_MAXIMUM_BAN_MS
+        );
+    }
+    #[test]
+    fn retry_after_is_honoured_and_a_cooldown_never_shrinks() {
+        let mut b = budget();
+        assert_eq!(b.throttled(1_000, Some(2_000), false).unwrap(), 3_000);
+        assert_eq!(b.blocked_until_ms, 3_000);
+        b.throttled(1_000, None, true).unwrap();
+        // A shorter Retry-After afterwards does not end the ban early.
+        b.throttled(2_000, Some(1), true).unwrap();
+        assert_eq!(b.blocked_until_ms, 1_000 + DOCUMENTED_MAXIMUM_BAN_MS);
+    }
+    #[test]
+    fn the_first_success_after_the_cooldown_restarts_the_doubling() {
+        let mut b = budget();
+        b.throttled(0, None, false).unwrap();
+        b.throttled(0, None, false).unwrap();
+        // Not during the cooldown, and not without a throttle.
+        assert!(b.throttle_settled(b.blocked_until_ms - 1).is_err());
+        b.throttle_settled(b.blocked_until_ms).unwrap();
+        assert_eq!(b.throttle_streak, 0);
+        assert!(b.throttle_settled(u64::MAX).is_err());
+        assert_eq!(b.throttled(200_000, None, false).unwrap(), 265_000);
+    }
+    #[test]
+    fn an_operator_clears_only_the_cooldown_they_read() {
+        let mut b = budget();
+        assert!(b.clear_cooldown(0).is_err());
+        let until = b.throttled(0, None, true).unwrap();
+        assert!(b.clear_cooldown(until - 1).is_err());
+        assert_eq!(b.blocked_until_ms, until);
+        b.clear_cooldown(until).unwrap();
+        assert_eq!((b.blocked_until_ms, b.throttle_streak), (0, 0));
+    }
+    #[test]
+    fn the_policy_must_outlast_the_longest_window() {
+        let mut b = budget();
+        b.throttle.margin_ms = 0;
+        assert!(b.throttled(0, None, false).is_err());
+        let mut b = budget();
+        b.throttle.maximum_ms = 60_000;
+        assert!(b.validate_throttle().is_err());
+        b.throttle.maximum_ms = 65_000;
+        b.validate_throttle().unwrap();
     }
 }

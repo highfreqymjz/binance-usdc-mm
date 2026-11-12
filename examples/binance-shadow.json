@@ -142,6 +142,10 @@
         "reservations": {},
         "latest_server_lower_ms": 0,
         "blocked_until_ms": 0,
+        "throttle": {
+          "margin_ms": 5000,
+          "maximum_ms": 259200000
+        },
         "ready": false,
         "maximum_reservations": 1000,
         "maximum_windows": 100

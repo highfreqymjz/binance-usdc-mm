@@ -334,21 +334,26 @@ impl Driver {
             id,
             evidence_hash: evidence,
         })?;
-        if matches!(status, Some(418 | 429)) {
-            let now = u64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| "invalid UTC")?
-                    .as_millis(),
-            )
-            .map_err(|_| "UTC overflow")?;
-            let until = retry
-                .and_then(|r| r.checked_mul(1000))
-                .and_then(|d| now.checked_add(d))
-                .unwrap_or(u64::MAX);
-            engine.apply(mm_core::engine::Event::RequestCooldown {
-                until_server_ms: until,
+        let Some(status) = status else {
+            return Ok(());
+        };
+        let now = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "invalid UTC")?
+                .as_millis(),
+        )
+        .map_err(|_| "UTC overflow")?;
+        // The venue's clock is within `server_uncertainty_ms` of ours.
+        let uncertainty = self.config.server_uncertainty_ms;
+        if matches!(status, 418 | 429) {
+            engine.apply(mm_core::engine::Event::RequestThrottled {
+                upper_server_ms: now.saturating_add(uncertainty),
+                retry_after_ms: retry.map(|r| r.saturating_mul(1000)),
+                ban: status == 418,
             })?;
+        } else if (200..300).contains(&status) {
+            crate::execution::settle_throttle(engine, now.saturating_sub(uncertainty))?;
         }
         Ok(())
     }
@@ -1057,14 +1062,12 @@ pub(crate) fn refuse_while_cooling_down(
     if blocked_until_server_ms.saturating_add(uncertainty_ms) >= wall_ms
         && blocked_until_server_ms > 0
     {
-        return Err(if blocked_until_server_ms == u64::MAX {
-            "a rate-limit cooldown without Retry-After is recorded; no request is sent until an operator resolves it".into()
-        } else {
-            format!(
-                "a rate-limit cooldown is recorded until server time {blocked_until_server_ms} ms; \
-                 no request is sent before it ends"
-            )
-        });
+        return Err(format!(
+            "a rate-limit cooldown is recorded until server time {blocked_until_server_ms} ms; \
+             no request is sent before it ends. Once the venue limit is known to be lifted, an \
+             operator may release it offline: clear-request-cooldown --config <config> \
+             --blocked-until-ms {blocked_until_server_ms} --note <text>"
+        ));
     }
     Ok(())
 }
