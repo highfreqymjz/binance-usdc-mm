@@ -537,3 +537,136 @@ fn wallet_amounts_finer_than_the_money_unit_are_bounded_not_refused() {
     assert_eq!(o.free_margin, 49_987_210);
     assert_eq!(o.equivalent_cash_tolerance, 3);
 }
+
+/// `POST /orders/status` takes `cliOrdIds` as a query parameter of type
+/// "array of string", without `style`/`explode`, so OpenAPI 3.1's defaults
+/// for a query parameter apply (`style: form`, `explode: true`: one
+/// `cliOrdIds=<id>` pair per element). For the single id this system asks
+/// about, the non-exploded form style gives the same pair; only a JSON
+/// array text, which is no OpenAPI style, differs. Before the fix the value
+/// was the JSON text `["mm…"]`. How the live venue parses it is not verified.
+#[test]
+fn the_order_status_query_sends_the_client_id_as_a_form_array_element() {
+    let client = exchange_connectors::rest::Client::new(
+        Venue::Kraken,
+        Environment::Demo,
+        std::time::Duration::from_secs(1),
+        4096,
+    )
+    .unwrap();
+    let b = binding("PF_XBTUSD");
+    let id = b.client_id(7).unwrap();
+    let (wire, private) = client
+        .query_wire(
+            exchange_connectors::rest::Query::Order,
+            "PF_XBTUSD",
+            Some(&id),
+        )
+        .unwrap();
+    assert!(private);
+    assert_eq!(wire.method, "POST");
+    assert_eq!(wire.path, "/derivatives/api/v3/orders/status");
+    assert_eq!(wire.parameters.len(), 1);
+    assert_eq!(wire.parameters["cliOrdIds"], id);
+}
+
+/// One `orders/status` row in the documented schema (`OrderStatusDetailsJson`
+/// with a `CachedOrderJson`). The page has no response example, so these
+/// rows are built from the schema, not pinned as a fixture.
+fn status_row(
+    status: &str,
+    quantity: serde_json::Value,
+    filled: serde_json::Value,
+) -> serde_json::Value {
+    let b = binding("PF_XBTUSD");
+    serde_json::json!({
+        "order": {
+            "type": "ORDER",
+            "orderId": "2ce038ae-c144-4de7-a0f1-82f7f4fca864",
+            "cliOrdId": b.client_id(7).unwrap(),
+            "symbol": "PF_XBTUSD",
+            "side": "buy",
+            "quantity": quantity,
+            "filled": filled,
+            "limitPrice": 10640.0,
+            "reduceOnly": false,
+            "timestamp": "2026-11-11T00:00:00.000Z",
+            "lastUpdateTimestamp": "2026-11-11T00:00:00.000Z",
+            "algoId": null,
+            "priceTriggerOptions": null,
+            "triggerTime": null
+        },
+        "status": status,
+        "updateReason": null,
+        "error": null
+    })
+}
+
+fn statuses(rows: Vec<serde_json::Value>) -> Vec<exchange_connectors::private::Order> {
+    let body = serde_json::json!({
+        "result": "success",
+        "orders": rows,
+        "serverTime": "2026-11-11T00:00:00.000Z"
+    });
+    exchange_connectors::reconcile::order_status(
+        &binding("PF_XBTUSD"),
+        &serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The documented status values: ENTERED_BOOK is open; FULLY_EXECUTED,
+/// CANCELLED and REJECTED are final. TRIGGER_PLACED and
+/// TRIGGER_ACTIVATION_FAILURE concern trigger orders, which this system
+/// never places, and any other text (including PARTIALLY_FILLED, CANCELED
+/// and FILLED, which the documentation does not have) is unknown: the row is
+/// no evidence and an UNKNOWN command stays unknown. Before the fix
+/// PARTIALLY_FILLED, CANCELED and FILLED were read as evidence and REJECTED
+/// was ignored.
+#[test]
+fn only_documented_order_statuses_are_evidence() {
+    let q = || serde_json::json!(0.5);
+    let f = || serde_json::json!(0.0);
+    let one = |status: &str| statuses(vec![status_row(status, q(), f())]);
+    assert!(!one("ENTERED_BOOK")[0].terminal);
+    for status in ["FULLY_EXECUTED", "CANCELLED", "REJECTED"] {
+        let orders = one(status);
+        assert_eq!(orders.len(), 1, "{status}");
+        assert!(orders[0].terminal, "{status}");
+    }
+    for status in [
+        "TRIGGER_PLACED",
+        "TRIGGER_ACTIVATION_FAILURE",
+        "PARTIALLY_FILLED",
+        "CANCELED",
+        "FILLED",
+        "SOMETHING_NEW",
+    ] {
+        assert!(one(status).is_empty(), "{status}");
+    }
+}
+
+/// `quantity` and `filled` are documented as `number | null`. A row without
+/// them proves nothing about the order and is left out; the other rows of
+/// the same response still count. Before the fix one such row failed the
+/// whole query.
+#[test]
+fn a_status_row_without_quantities_is_no_evidence_but_does_not_fail_the_query() {
+    let mut second = status_row(
+        "ENTERED_BOOK",
+        serde_json::json!(0.5),
+        serde_json::json!(0.0),
+    );
+    second["order"]["orderId"] = "b1aa44b2-4f2a-4031-999c-ae1175c91580".into();
+    second["order"]["cliOrdId"] = binding("PF_XBTUSD").client_id(8).unwrap().into();
+    let orders = statuses(vec![
+        status_row("REJECTED", serde_json::Value::Null, serde_json::Value::Null),
+        status_row("CANCELLED", serde_json::json!(0.5), serde_json::Value::Null),
+        second,
+    ]);
+    assert_eq!(orders.len(), 1);
+    assert_eq!(
+        orders[0].client_id,
+        Some(binding("PF_XBTUSD").client_id(8).unwrap())
+    );
+}
