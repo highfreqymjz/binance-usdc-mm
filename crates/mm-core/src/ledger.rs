@@ -9,7 +9,18 @@ pub struct Trade {
     pub side: i64,
     pub quantity: i64,
     pub price: i64,
+    /// Fee in money atoms: positive a cost, negative a rebate; `None` unknown.
     pub fee: Option<i128>,
+    /// The fee as the venue reported it minus `fee`, exactly, in `10^-18`
+    /// money units, when the venue reports more decimals than the money
+    /// unit (`trading_types::rounded_atoms`). Cash is booked in whole atoms;
+    /// reconciliation subtracts the accumulated residual so the comparison
+    /// stays exact. Left out when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fee_residual: i128,
+}
+fn is_zero(v: &i128) -> bool {
+    *v == 0
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "LedgerWire")]
@@ -25,6 +36,10 @@ pub struct Ledger {
     /// never serialized, recounted from `trades` on deserialization.
     #[serde(skip)]
     missing_fee_count: usize,
+    /// Sum of `fee_residual` over the recorded trades whose fee is known;
+    /// derived like `missing_fee_count`, recounted on deserialization.
+    #[serde(skip)]
+    fee_residual_total: i128,
 }
 #[derive(Deserialize)]
 struct LedgerWire {
@@ -38,6 +53,12 @@ struct LedgerWire {
 impl From<LedgerWire> for Ledger {
     fn from(w: LedgerWire) -> Self {
         let missing_fee_count = w.trades.values().filter(|t| t.fee.is_none()).count();
+        // A sum that overflows cannot come from trades this ledger accepted.
+        let fee_residual_total = w
+            .trades
+            .values()
+            .filter(|t| t.fee.is_some())
+            .fold(0i128, |a, t| a.saturating_add(t.fee_residual));
         Self {
             symbol: w.symbol,
             position: w.position,
@@ -46,6 +67,7 @@ impl From<LedgerWire> for Ledger {
             trades: w.trades,
             cash_events: w.cash_events,
             missing_fee_count,
+            fee_residual_total,
         }
     }
 }
@@ -59,6 +81,7 @@ impl Ledger {
             trades: OrdMap::new(),
             cash_events: OrdMap::new(),
             missing_fee_count: 0,
+            fee_residual_total: 0,
         }
     }
     /// Construct an exact ledger whose cash and fees use the declared money scale.
@@ -94,12 +117,15 @@ impl Ledger {
         {
             return Err("invalid trade".into());
         }
+        if t.fee.is_none() && t.fee_residual != 0 {
+            return Err("fee residual without a fee".into());
+        }
         if let Some(old) = self.trades.get(&t.id) {
             if old.side != t.side || old.quantity != t.quantity || old.price != t.price {
                 return Err("conflicting trade ID".into());
             }
             if let (Some(a), Some(b)) = (old.fee, t.fee)
-                && a != b
+                && (a != b || old.fee_residual != t.fee_residual)
             {
                 return Err("conflicting fee".into());
             }
@@ -114,8 +140,13 @@ impl Ledger {
                     .missing_fee_count
                     .checked_sub(1)
                     .ok_or("missing-fee count out of sync")?;
+                let residual = self
+                    .fee_residual_total
+                    .checked_add(t.fee_residual)
+                    .ok_or("fee residual overflow")?;
                 self.cash_product_atoms = cash;
                 self.missing_fee_count = missing;
+                self.fee_residual_total = residual;
                 self.trades.insert(t.id, t);
             }
             return Ok(0);
@@ -138,9 +169,14 @@ impl Ledger {
             .checked_sub(flow)
             .and_then(|v| v.checked_sub(t.fee.unwrap_or(0)))
             .ok_or("cash overflow")?;
+        let residual = self
+            .fee_residual_total
+            .checked_add(t.fee_residual)
+            .ok_or("fee residual overflow")?;
         self.position = position;
         self.cash_product_atoms = cash;
         self.missing_fee_count = missing;
+        self.fee_residual_total = residual;
         self.trades.insert(t.id, t);
         Ok(signed)
     }
@@ -177,5 +213,10 @@ impl Ledger {
     }
     pub fn missing_fees(&self) -> usize {
         self.missing_fee_count
+    }
+    /// Accumulated `Trade::fee_residual`, in `10^-18` money units: the exact
+    /// cash is `cash_product_atoms` (in money atoms) minus this.
+    pub fn fee_residual(&self) -> i128 {
+        self.fee_residual_total
     }
 }

@@ -72,6 +72,7 @@ fn kraken_binding() -> Binding {
             exit_reserve_numerator: 1,
             exit_reserve_denominator: 100,
             fee_schedule: None,
+            price_band: None,
         },
     }
 }
@@ -117,6 +118,7 @@ fn kraken_config(b: &Binding) -> Config {
             delivery_budget_ms: 100,
         },
         fee_gate: Default::default(),
+        price_band_gate: Default::default(),
     }
 }
 
@@ -188,8 +190,9 @@ fn private_fills_gap_trips_engine() {
             .contains_key("private/fills")
     );
 
-    // Skip a sequence: the gap check trips before facts() is reached.
-    let result = session.private(&mut engine, &fills_matching(103), 12);
+    // A jump (100 to 103) is accepted: Kraken does not document `seq` as
+    // consecutive. A sequence not above the anchor trips before facts().
+    let result = session.private(&mut engine, &fills_matching(100), 12);
     assert!(result.is_err());
     assert!(engine.state().halted.contains("private_stream_gap"));
     assert!(engine.state().halted.contains("private_evidence_invalid"));
@@ -215,11 +218,11 @@ fn private_fills_unanchored_trips_engine() {
 fn recover_clears_private_trips() {
     let (_dir, mut engine, mut session) = setup();
 
-    // Anchor then gap.
+    // Anchor, then a sequence that does not increase.
     session
         .private(&mut engine, &fills_snapshot_other(100), 10)
         .unwrap();
-    let _ = session.private(&mut engine, &fills_matching(103), 12);
+    let _ = session.private(&mut engine, &fills_matching(99), 12);
     assert!(engine.state().halted.contains("private_stream_gap"));
 
     // Reconciliation with valid coverage clears the trips.
@@ -231,6 +234,7 @@ fn recover_clears_private_trips() {
         cash_complete: true,
         orders_complete: true,
         equivalent_cash: 10000000,
+        equivalent_cash_tolerance: 0,
         position: 0,
         evidence_hashes: vec![EVIDENCE_HASH.into()],
     };
@@ -315,6 +319,7 @@ fn a_clean_stop_halt_is_cleared_only_by_a_complete_reconciliation_when_expected(
         cash_complete: true,
         orders_complete: true,
         equivalent_cash: 10000000,
+        equivalent_cash_tolerance: 0,
         position: 0,
         evidence_hashes: vec![EVIDENCE_HASH.into()],
     };

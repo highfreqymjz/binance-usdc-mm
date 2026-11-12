@@ -1,0 +1,39 @@
+{
+  "feed": "balances",
+  "account": "7a641082-55c7-4411-a85f-930ec2e09617",
+  "flex_futures": {
+    "currencies": {
+      "USD": { "quantity": 5000.0, "value": 5000.0, "collateral_value": 5000.0, "available": 5000.0, "haircut": 0.0, "conversion_spread": 0.0 }
+    },
+    "balance_value": 5000.0,
+    "portfolio_value": 5000.0,
+    "collateral_value": 5000.0,
+    "initial_margin": 0.0,
+    "initial_margin_without_orders": 0.0,
+    "maintenance_margin": 0.0,
+    "pnl": 0.0,
+    "unrealized_funding": 0.0,
+    "total_unrealized": 0.0,
+    "total_unrealized_as_margin": 0.0,
+    "margin_equity": 5000.0,
+    "available_margin": 5000.0,
+    "isolated": {},
+    "cross": {
+      "balance": 0.0,
+      "portfolio_value": 0.0,
+      "collateral_value": 0.0,
+      "initial_margin": 0.0,
+      "initial_margin_without_orders": 0.0,
+      "maintenance_margin": 0.0,
+      "pnl": 0.0,
+      "unrealized_funding": 0,
+      "total_unrealized": 0.0,
+      "total_unrealized_as_margin": 0.0,
+      "margin_equity": 0.0,
+      "available_margin": 0.0,
+      "effective_leverage": 0.0
+    }
+  },
+  "timestamp": 1640995200000,
+  "seq": 1
+}

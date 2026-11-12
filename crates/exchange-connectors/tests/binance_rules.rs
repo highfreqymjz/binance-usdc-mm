@@ -64,13 +64,92 @@ fn documented_filters_compile_to_the_bound_grid() {
     assert!(spec.order_types.iter().any(|t| t == "LIMIT"));
     let market = spec.market_rules.unwrap();
     assert_eq!((market.min_quantity, market.max_quantity), (1, 590_119));
-    // PERCENT_PRICE and MAX_NUM_ORDERS are kept, not enforced here.
+    // PERCENT_PRICE: multiplierUp "1.1500", multiplierDown "0.8500",
+    // multiplierDecimal 4 (fixtures/binance/README.md, Filters).
+    assert_eq!(
+        spec.percent_price,
+        Some(mm_core::PriceBand {
+            multiplier_up: 11_500,
+            multiplier_down: 8_500,
+            multiplier_decimals: 4,
+        })
+    );
     assert!(
-        spec.additional_filters
+        !spec
+            .additional_filters
             .iter()
             .any(|f| f["filterType"] == "PERCENT_PRICE")
     );
     check(&binding(caps(true, true, false), None), &exchange_info()).unwrap();
+}
+
+/// MAX_NUM_ORDERS (documentation example: limit 200) bounds the configured
+/// `maximum_orders`; without the filter nothing is compared.
+#[test]
+fn maximum_orders_may_not_exceed_the_documented_max_num_orders() {
+    let info = exchange_info();
+    let spec =
+        binance_protocol::metadata::compile(&serde_json::to_vec(&info).unwrap(), "BTCUSDC", 1)
+            .unwrap();
+    assert_eq!(spec.max_num_orders, Some(200));
+    assert!(
+        !spec
+            .additional_filters
+            .iter()
+            .any(|f| f["filterType"] == "MAX_NUM_ORDERS")
+    );
+    let b = binding(caps(true, true, false), None);
+    let raw = serde_json::to_vec(&info).unwrap();
+    instrument::validate_orders(&b, &raw, 200).unwrap();
+    let refused = instrument::validate_orders(&b, &raw, 201).unwrap_err();
+    assert!(refused.contains("MAX_NUM_ORDERS"), "{refused}");
+    let mut unlisted = info.clone();
+    unlisted["symbols"][0]["filters"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|f| f["filterType"] != "MAX_NUM_ORDERS");
+    instrument::validate_orders(&b, &serde_json::to_vec(&unlisted).unwrap(), 10_000).unwrap();
+    for bad in [json!(0), json!("200"), json!(-1), json!(1.5)] {
+        let mut v = info.clone();
+        v["symbols"][0]["filters"][3]["limit"] = bad;
+        assert!(check(&b, &v).is_err());
+    }
+}
+
+/// The bound price band must be the venue's PERCENT_PRICE exactly: another
+/// band, none, or one the venue does not list refuses to start.
+#[test]
+fn the_bound_price_band_must_be_the_documented_percent_price() {
+    let info = exchange_info();
+    let bound = binding(caps(true, true, false), None);
+    check(&bound, &info).unwrap();
+    let mut other = bound.clone();
+    other.contract.price_band.as_mut().unwrap().multiplier_up = 11_000;
+    assert!(check(&other, &info).is_err());
+    let mut none = bound.clone();
+    none.contract.price_band = None;
+    assert!(check(&none, &info).is_err());
+    let mut unlisted = info.clone();
+    unlisted["symbols"][0]["filters"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|f| f["filterType"] != "PERCENT_PRICE");
+    assert!(check(&bound, &unlisted).is_err());
+    check(&none, &unlisted).unwrap();
+    // The decimal must hold the multipliers exactly, and appear once.
+    let mut finer = info.clone();
+    finer["symbols"][0]["filters"][5]["multiplierDecimal"] = json!(1);
+    assert!(check(&bound, &finer).is_err());
+    let mut twice = info.clone();
+    let band = twice["symbols"][0]["filters"][5].clone();
+    twice["symbols"][0]["filters"]
+        .as_array_mut()
+        .unwrap()
+        .push(band);
+    assert!(check(&bound, &twice).is_err());
+    let mut string_decimal = info.clone();
+    string_decimal["symbols"][0]["filters"][5]["multiplierDecimal"] = json!("4");
+    check(&bound, &string_decimal).unwrap();
 }
 
 #[test]

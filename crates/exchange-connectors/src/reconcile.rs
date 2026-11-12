@@ -19,16 +19,30 @@ pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
         if v["result"] != "success" {
             return Err("order status query rejected".into());
         }
+        // `POST /orders/status` (getOrderStatus): "Returns information on
+        // specified orders which are open or were filled/cancelled in the last
+        // 5 seconds", so an absent order proves nothing. `status` is one of
+        // ENTERED_BOOK, FULLY_EXECUTED, REJECTED, CANCELLED, TRIGGER_PLACED,
+        // TRIGGER_ACTIVATION_FAILURE; `quantity` and `filled` are
+        // `number | null`.
+        // https://docs.kraken.com/api-reference/order-management/get-specific-orders-status
+        // A row is evidence only with a status of an order (not a trigger,
+        // which this system never places) and both quantities; any other row,
+        // including a status the documentation does not list, is unknown and
+        // left out, so the command it concerns stays UNKNOWN.
         for row in v["orders"].as_array().ok_or("missing status orders")? {
             if row.get("error").is_some_and(|e| !e.is_null()) {
                 continue;
             }
             let o = &row["order"];
             let terminal = match row["status"].as_str() {
-                Some("ENTERED_BOOK" | "PARTIALLY_FILLED") => false,
-                Some("FULLY_EXECUTED" | "CANCELLED" | "CANCELED" | "FILLED") => true,
+                Some("ENTERED_BOOK") => false,
+                Some("FULLY_EXECUTED" | "CANCELLED" | "REJECTED") => true,
                 _ => continue,
             };
+            if o["quantity"].is_null() || o["filled"].is_null() {
+                continue;
+            }
             if o["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
                 return Err("foreign status instrument".into());
             }
@@ -179,6 +193,10 @@ pub struct Coverage {
     pub orders_complete: bool,
     /// Independent account valuation in the contract money unit; not a copy of core cash.
     pub equivalent_cash: i128,
+    /// `mm_core::recovery::Snapshot::equivalent_cash_tolerance`, from the
+    /// account adapter (`account::Observation`).
+    #[serde(default)]
+    pub equivalent_cash_tolerance: i128,
     pub position: i64,
     pub evidence_hashes: Vec<String>,
 }
@@ -196,6 +214,7 @@ pub fn snapshot(
             .evidence_hashes
             .iter()
             .any(|s| s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit()))
+        || coverage.equivalent_cash_tolerance < 0
     {
         return Err("missing recovery coverage or evidence".into());
     }
@@ -233,6 +252,7 @@ pub fn snapshot(
         complete_cash: coverage.cash_complete,
         position: coverage.position,
         equivalent_cash: coverage.equivalent_cash,
+        equivalent_cash_tolerance: coverage.equivalent_cash_tolerance,
         money_decimals: binding.contract.money_decimals,
         orders: facts,
         evidence_hash: hash(

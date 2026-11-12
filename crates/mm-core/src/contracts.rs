@@ -40,6 +40,13 @@ pub struct Contract {
     pub exit_reserve_denominator: i128,
     /// 版本化费率表，绑定产品/账户、来源、有效期与费用舍入。
     pub fee_schedule: Option<FeeSchedule>,
+    /// The venue's price band around the official mark (Binance
+    /// `PERCENT_PRICE`), checked by the kernel before a post or amend is
+    /// sent (`engine::PriceBandGate`). `None` where the venue has none
+    /// (Kraken); then it is not serialized, so contracts without it keep
+    /// their fingerprints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_band: Option<trading_types::rules::PriceBand>,
 }
 impl Contract {
     pub fn validate(&self) -> Result<()> {
@@ -71,6 +78,9 @@ impl Contract {
             return Err("missing market-order constraints".into());
         }
         self.notional_multiplier()?;
+        if let Some(band) = &self.price_band {
+            band.validate()?;
+        }
         crate::risk::maintenance(0, &self.maintenance)?;
         if let Some(fees) = &self.fee_schedule {
             fees.validate()?;

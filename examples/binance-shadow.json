@@ -29,6 +29,11 @@
         "min_notional_product_atoms": 0
       },
       "market_limits": null,
+      "price_band": {
+        "multiplier_up": 11500,
+        "multiplier_down": 8500,
+        "multiplier_decimals": 4
+      },
       "multiplier_numerator": 1,
       "multiplier_denominator": 1,
       "money_decimals": 4,
@@ -81,6 +86,11 @@
         "min_notional_product_atoms": 0
       },
       "market_limits": null,
+      "price_band": {
+        "multiplier_up": 11500,
+        "multiplier_down": 8500,
+        "multiplier_decimals": 4
+      },
       "multiplier_numerator": 1,
       "multiplier_denominator": 1,
       "money_decimals": 4,
@@ -183,6 +193,10 @@
     "fee_gate": {
       "enabled": true,
       "safety_margin_millibp": 100
+    },
+    "price_band_gate": {
+      "safety_margin_bp": 10,
+      "maximum_mark_age_ms": 3000
     }
   },
   "core_wal": "/tmp/binance-shadow/core.wal",

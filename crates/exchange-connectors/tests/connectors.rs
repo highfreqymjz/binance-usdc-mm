@@ -79,6 +79,7 @@ fn binding(venue: Venue) -> Binding {
             exit_reserve_numerator: 1,
             exit_reserve_denominator: 100,
             fee_schedule: None,
+            price_band: None,
         },
     }
 }
@@ -123,6 +124,7 @@ fn config(b: &Binding) -> Config {
             delivery_budget_ms: 100,
         },
         fee_gate: Default::default(),
+        price_band_gate: Default::default(),
     }
 }
 fn state_command(b: &Binding, action: Action) -> (State, Command) {
@@ -443,6 +445,14 @@ fn kraken_instrument_rules_reject_inverse_and_grid_mismatch() {
     let b = binding(Venue::Kraken);
     let mut v = json!({"instruments":[{"symbol":"PF_XBTUSD","type":"flexible_futures","tradeable":true,"tickSize":0.5,"contractSize":1,"contractValueTradePrecision":3}]});
     instrument::validate(&b, &serde_json::to_vec(&v).unwrap()).unwrap();
+    // Kraken lists no PERCENT_PRICE band; a bound one is refused.
+    let mut banded = b.clone();
+    banded.contract.price_band = Some(mm_core::PriceBand {
+        multiplier_up: 11_500,
+        multiplier_down: 8_500,
+        multiplier_decimals: 4,
+    });
+    assert!(instrument::validate(&banded, &serde_json::to_vec(&v).unwrap()).is_err());
     v["instruments"][0]["type"] = json!("futures_inverse");
     assert!(instrument::validate(&b, &serde_json::to_vec(&v).unwrap()).is_err());
 }
@@ -515,10 +525,11 @@ fn repeated_fills_have_stable_ids_and_unknown_fees_are_not_zero() {
     let raw = serde_json::to_vec(&json!({"feed":"fills","fills":[{"instrument":"PF_XBTUSD","fill_id":"uuid-1","order_id":"order-1","cli_ord_id":b.client_id(1).unwrap(),"time":1,"buy":true,"qty":0.125,"price":100}]})).unwrap();
     let e = private::decode(&b, &raw).unwrap();
     let mut registry = private::FillRegistry::default();
-    let a = registry.facts(&b, &state, &e).unwrap();
+    let (a, external) = registry.facts(&b, &state, &e).unwrap();
+    assert_eq!(external, 0);
     let mut restored: private::FillRegistry =
         serde_json::from_value(serde_json::to_value(registry).unwrap()).unwrap();
-    let second = restored.facts(&b, &state, &e).unwrap();
+    let (second, _) = restored.facts(&b, &state, &e).unwrap();
     assert_eq!(
         serde_json::to_value(&a).unwrap(),
         serde_json::to_value(second).unwrap()
@@ -1232,6 +1243,7 @@ fn recovery_requires_observed_private_watermark_even_on_fresh_session() {
         complete_cash: true,
         position: state.ledger.position,
         equivalent_cash: state.ledger.cash_product_atoms,
+        equivalent_cash_tolerance: 0,
         money_decimals: b.contract.money_decimals,
         orders: vec![],
         evidence_hash: "a".repeat(64),

@@ -207,7 +207,11 @@ impl Recovery {
                     self.plan = Some(plan);
                 }
                 let r = io.query(engine, binding, Query::Instruments, None)?;
-                crate::instrument::validate(binding, &r.body)?;
+                crate::instrument::validate_orders(
+                    binding,
+                    &r.body,
+                    engine.state().config.maximum_orders,
+                )?;
                 self.hashes.push(crate::hash(&r.body));
                 self.stage = if binding.venue == Venue::Binance {
                     Stage::AccountConfig
@@ -497,6 +501,7 @@ impl Recovery {
                         cash_complete: true,
                         orders_complete: true,
                         equivalent_cash: after.equivalent_cash,
+                        equivalent_cash_tolerance: after.equivalent_cash_tolerance,
                         position: after.position,
                         evidence_hashes: hashes,
                     },
@@ -797,6 +802,7 @@ mod tests {
             quantity: 10,
             price: 1000,
             fee: None,
+            fee_residual: 0,
             fee_currency: None,
             event_ms: 1,
             evidence_hash: crate::hash(b"f"),

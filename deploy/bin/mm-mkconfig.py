@@ -14,7 +14,9 @@ exactly from the venue's rules, the same way the service checks them
   Kraken   tickSize -> price grid; contractValueTradePrecision -> quantity
            decimals (lot 1); maxPositionSize -> max_quantity; contractSize -> multiplier.
   Binance  PRICE_FILTER / LOT_SIZE / MIN_NOTIONAL (MARKET_LOT_SIZE stepSize must
-           equal LOT_SIZE's); rateLimits -> capacities of the x-mbx-* budget dimensions.
+           equal LOT_SIZE's); PERCENT_PRICE -> price_band (removed when the symbol
+           lists none; Kraken contracts never carry one); rateLimits -> capacities
+           of the x-mbx-* budget dimensions.
 Refused: the contract is absent, listed twice, not trading, or a value is not an
 exact decimal on the grid. Refused as well, before and after: anything that is not a
 public shadow (private, execution, control_socket, model_release, fee_schedule, or any
@@ -143,7 +145,7 @@ def kraken(body, symbol):
         "max_quantity": atoms(max_q_d, qd, "maxPositionSize"),
         "min_notional_product_atoms": 0,
     }
-    return rules, (multiplier.numerator, multiplier.denominator), None
+    return rules, (multiplier.numerator, multiplier.denominator), None, None
 
 
 def binance(body, symbol):
@@ -188,13 +190,36 @@ def binance(body, symbol):
         binance_decimal(market.get("stepSize"), "MARKET_LOT_SIZE stepSize")
         if D(market["stepSize"]) != D(lot["stepSize"]):
             raise Refused("MARKET_LOT_SIZE stepSize %s differs from LOT_SIZE stepSize %s" % (market["stepSize"], lot["stepSize"]))
+    band = get("PERCENT_PRICE", False)
+    if band is not None:
+        band = percent_price(band)
     capacities = {}
     for r in body.get("rateLimits") or []:
         unit = {"SECOND": "s", "MINUTE": "m"}.get(r.get("interval"))
         kind = {"REQUEST_WEIGHT": "x-mbx-used-weight-", "ORDERS": "x-mbx-order-count-"}.get(r.get("rateLimitType"))
         if unit and kind and isinstance(r.get("intervalNum"), int) and isinstance(r.get("limit"), int):
             capacities["%s%d%s" % (kind, r["intervalNum"], unit)] = r["limit"]
-    return rules, (1, 1), capacities
+    return rules, (1, 1), capacities, band
+
+
+def percent_price(f):
+    """Mirror of binance_protocol::metadata::percent_price: the multipliers as
+    exact integers at multiplierDecimal, never rounded."""
+    n = f.get("multiplierDecimal")
+    if isinstance(n, str) and n.isdigit():
+        n = int(n)
+    if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 18:
+        raise Refused("PERCENT_PRICE multiplierDecimal %r is not a whole number in 0..18" % (n,))
+    band = {}
+    for key, out in (("multiplierUp", "multiplier_up"), ("multiplierDown", "multiplier_down")):
+        if binance_decimal(f.get(key), "PERCENT_PRICE " + key) > n:
+            raise Refused("PERCENT_PRICE %s %s is finer than multiplierDecimal %d" % (key, f.get(key), n))
+        band[out] = atoms(f[key], n, "PERCENT_PRICE " + key)
+    one = 10 ** n
+    if not 0 < band["multiplier_down"] <= one <= band["multiplier_up"]:
+        raise Refused("PERCENT_PRICE multipliers %s / %s do not bracket 1" % (f.get("multiplierDown"), f.get("multiplierUp")))
+    band["multiplier_decimals"] = n
+    return band
 
 
 def public_only(c, where):
@@ -232,7 +257,7 @@ def main(argv=None):
         public_only(example, a.example)
         if example.get("binding", {}).get("venue") != a.venue:
             raise Refused("the example is for venue %s, not %s" % (example.get("binding", {}).get("venue"), a.venue))
-        rules, (num, den), capacities = (kraken if a.venue == "kraken" else binance)(body, a.symbol)
+        rules, (num, den), capacities, band = (kraken if a.venue == "kraken" else binance)(body, a.symbol)
         check_rules(rules)
         out = os.path.abspath(a.out)
         target = os.path.join(out, "config.json")
@@ -245,6 +270,10 @@ def main(argv=None):
             version = contract["limits"].get("version", contract["identity"].get("rules_version", 1))
             contract["limits"] = dict(rules, version=version)
             contract["multiplier_numerator"], contract["multiplier_denominator"] = num, den
+            if band is None:
+                contract.pop("price_band", None)
+            else:
+                contract["price_band"] = dict(band)
         c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
             a.venue, os.path.basename(a.instruments), digest)
         notes = []

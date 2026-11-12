@@ -87,6 +87,7 @@ pub(crate) fn binding(venue: Venue) -> Binding {
             exit_reserve_numerator: 1,
             exit_reserve_denominator: 100,
             fee_schedule: None,
+            price_band: None,
         },
     }
 }
@@ -137,6 +138,7 @@ fn config(b: &Binding) -> Config {
             enabled: false,
             ..Default::default()
         },
+        price_band_gate: Default::default(),
     }
 }
 
@@ -189,6 +191,7 @@ fn reconciled(b: &Binding, dir: &std::path::Path) -> State {
                 complete_cash: true,
                 position: 0,
                 equivalent_cash: engine.state().ledger.cash_product_atoms,
+                equivalent_cash_tolerance: 0,
                 money_decimals: b.contract.money_decimals,
                 orders: vec![],
                 evidence_hash: "f".repeat(64),
