@@ -614,7 +614,14 @@ impl Driver {
             .checked_mul(1_000_000)
             .ok_or("write bound overflow")?;
         let health = engine.state().health.as_ref();
-        if deadman_write_fits(health, now, admission_ns)? {
+        // The kernel refuses a renewal request while its feeds are not
+        // usable for risk; that is a skipped renewal, not a fatal stop.
+        let feeds = engine
+            .state()
+            .system_health
+            .as_ref()
+            .is_none_or(|h| h.risk_usable(now));
+        if feeds && deadman_write_fits(health, now, admission_ns)? {
             return Ok(true);
         }
         let observed = health.map(|h| h.observed_ns);
@@ -773,6 +780,13 @@ impl Driver {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("command id overflow")?;
+        // Feed health is derived from committed facts when a frame is
+        // applied; a recovery committed between frames leaves it describing
+        // the account before it. Derive it now, so the scheduler and the
+        // kernel's own checks judge the same health.
+        if !self.protection.write_pending() {
+            session.refresh_health(engine, now)?;
+        }
         let renew = self.protection.write_pending()
             || (matches!(
                 engine.next_work(now, next_id)?,
