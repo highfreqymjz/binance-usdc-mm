@@ -62,6 +62,26 @@ pub(crate) fn fee(v: &Value, scale: u8) -> Result<(Option<i128>, i128)> {
     let (atoms, residual) = trading_types::rounded_atoms(&s, scale)?;
     Ok((Some(atoms), residual))
 }
+/// Documented Binance user-data events that carry no fill: recorded as
+/// evidence with no facts; `Session::private` decides what each one latches
+/// (ACCOUNT_UPDATE: account refresh; MARGIN_CALL: a margin-call halt;
+/// ACCOUNT_CONFIG_UPDATE: the account modes are no longer proven;
+/// listenKeyExpired: the private connection is lost). The algo, strategy and
+/// grid events concern order kinds this system never places; any execution
+/// they lead to arrives as ORDER_TRADE_UPDATE / ACCOUNT_UPDATE and is handled
+/// there, so they latch nothing. An event not listed here, or not documented,
+/// is still invalid evidence.
+/// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams>
+pub const BINANCE_RECORDED_EVENTS: &[&str] = &[
+    "ACCOUNT_UPDATE",
+    "MARGIN_CALL",
+    "ACCOUNT_CONFIG_UPDATE",
+    "listenKeyExpired",
+    "CONDITIONAL_ORDER_TRIGGER_REJECT",
+    "STRATEGY_UPDATE",
+    "GRID_UPDATE",
+    "ALGO_UPDATE",
+];
 pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     binding.validate()?;
     let root: Value = serde_json::from_slice(raw).map_err(|_| "invalid private JSON")?;
@@ -214,7 +234,41 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
                 evidence_hash: h.clone(),
             });
         }
-    } else if v["e"] != "ACCOUNT_UPDATE" && v["e"] != "MARGIN_CALL" {
+    } else if v["e"] == "TRADE_LITE" {
+        // "Fast trade stream ... only pushes TRADE Execution Type, and fewer
+        // data fields": the execution without the fee and without the
+        // order's cumulative quantity. It is booked under the same trade id
+        // `t` as the ORDER_TRADE_UPDATE of that execution, so whichever comes
+        // first books the position and the full event adds the fee once
+        // (`Ledger::trade`: same id, side, quantity and price; fee filled in
+        // once). It proves nothing about the order's state.
+        // https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Trade-Lite
+        let symbol = text(&v["s"])?;
+        if symbol != binding.contract.identity.instrument {
+            return Err("foreign private symbol".into());
+        }
+        fills.push(Fill {
+            external_id: text(&v["t"])?,
+            client_id: v["c"].as_str().map(str::to_owned),
+            exchange_order_id: text(&v["i"])?,
+            symbol,
+            side: match v["S"].as_str() {
+                Some("BUY") => 1,
+                Some("SELL") => -1,
+                _ => return Err("invalid fill side".into()),
+            },
+            quantity: decimal(&v["l"], u.quantity_decimals)?,
+            price: decimal(&v["L"], u.price_decimals)?,
+            fee: None,
+            fee_residual: 0,
+            fee_currency: None,
+            event_ms: v["T"].as_u64().ok_or("missing fill clock")?,
+            evidence_hash: h.clone(),
+        });
+    } else if !v["e"]
+        .as_str()
+        .is_some_and(|e| BINANCE_RECORDED_EVENTS.contains(&e))
+    {
         return Err("unsupported Binance private event".into());
     }
     for f in &fills {

@@ -269,6 +269,22 @@ pub(crate) fn attempted(
     assert_eq!(status(&engine), CommandStatus::Attempted);
     (dir, engine, b)
 }
+/// `attempted`, with the engine bound to the adapter first (as a session
+/// does), so the attempted state can then be driven through a `Session`.
+pub(crate) fn attempted_bound(
+    venue: Venue,
+    shape: impl FnOnce(&mut State),
+) -> (tempfile::TempDir, Engine, Binding) {
+    let b = binding(venue);
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = reconciled(&b, dir.path());
+    shape(&mut state);
+    let mut engine = Engine::from_state(&dir.path().join("wal"), state, 1 << 20).unwrap();
+    b.bind_engine(&mut engine).unwrap();
+    engine.take_command(POST, 1, TIME).unwrap();
+    assert_eq!(status(&engine), CommandStatus::Attempted);
+    (dir, engine, b)
+}
 pub(crate) fn post(state: &mut State) {
     state.orders.insert(
         POST,

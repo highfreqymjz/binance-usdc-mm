@@ -64,3 +64,21 @@ the real venue.
   each asset's `"crossUnPnl"`; the trailing comma after the last asset
   removed; non-breaking spaces and one NUL character from the page markup
   (between the two asset objects) removed.
+- User-data events listed under
+  https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams
+  (page names below are under `user-data-streams/`):
+  - TRADE_LITE.json: Event-Trade-Lite. The trailing comma after `"i"`
+    removed (syntax only).
+  - MARGIN_CALL.json: Event-Margin-Call.
+  - ACCOUNT_CONFIG_UPDATE_leverage.json, ACCOUNT_CONFIG_UPDATE_multi_assets.json:
+    the two payloads of
+    Event-Account-Configuration-Update-previous-Leverage-Update.
+  - CONDITIONAL_ORDER_TRIGGER_REJECT.json: Event-Conditional-Order-Trigger-Reject.
+    The trailing comma after `"r"` removed (syntax only).
+  - STRATEGY_UPDATE.json: Event-STRATEGY-UPDATE.
+  - GRID_UPDATE.json: Event-GRID-UPDATE (the page marks it deprecated).
+  - ALGO_UPDATE.json: Event-Algo-Order-Update.
+  - ACCOUNT_UPDATE.json: Event-Balance-and-Position-Update. A full-width
+    comma (U+FF0C) between the first two position objects replaced by `,`
+    (syntax only).
+  listenKeyExpired and ORDER_TRADE_UPDATE are the files listed above.

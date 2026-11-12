@@ -144,6 +144,10 @@ pub struct Recovery {
     cash_rows: Vec<Value>,
     hashes: Vec<String>,
     mark: Option<i64>,
+    /// Binance: how many ACCOUNT_CONFIG_UPDATE frames the kernel had applied
+    /// when this cycle began reading the account modes. A later one means
+    /// the modes it proved may be stale: the cycle does not commit.
+    config_updates_at_proof: Option<u64>,
 }
 impl Recovery {
     pub fn new(binding: Binding, policy: Policy, started_ns: u64, end_ms: u64) -> Result<Self> {
@@ -172,6 +176,7 @@ impl Recovery {
             cash_rows: vec![],
             hashes: vec![],
             mark: None,
+            config_updates_at_proof: None,
         })
     }
     pub fn step(
@@ -220,6 +225,7 @@ impl Recovery {
                 };
             }
             Stage::AccountConfig => {
+                self.config_updates_at_proof = Some(config_updates(engine.state()));
                 self.account_config =
                     Some(io.query(engine, binding, Query::AccountConfig, None)?);
                 self.stage = Stage::SymbolConfig;
@@ -410,6 +416,9 @@ impl Recovery {
                 )?;
                 if before.position != after.position
                     || before.equivalent_cash != after.equivalent_cash
+                    || self
+                        .config_updates_at_proof
+                        .is_some_and(|n| n != config_updates(engine.state()))
                 {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
@@ -690,6 +699,14 @@ fn lookup_candidates(
 /// whose order predates the window is attributed through the core order that
 /// already recorded that execution identity; anything else stays unattributed
 /// and fails closed in the fill registry.
+/// ACCOUNT_CONFIG_UPDATE frames the kernel has applied (their source's
+/// sequence; 0 before the first).
+fn config_updates(state: &mm_core::engine::State) -> u64 {
+    state
+        .source_sequences
+        .get(crate::session::ACCOUNT_CONFIG_SOURCE)
+        .map_or(0, |s| s.0)
+}
 fn attribute_known_trades(
     binding: &Binding,
     state: &mm_core::engine::State,

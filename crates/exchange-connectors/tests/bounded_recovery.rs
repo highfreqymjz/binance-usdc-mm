@@ -7,11 +7,12 @@ use exchange_connectors::{
     execution::Binding,
     history::Pager,
     rest::{Query, Response},
-    session::Session,
+    session::{self, Session},
 };
 use mm_core::{
     contracts::{Capabilities, Contract},
-    engine::{Config, Engine},
+    engine::{Config, Engine, Event},
+    input::Frame,
     joint::controller::Identity,
     request_budget::{Limit, ManagedRequests},
     risk::RiskMandate,
@@ -156,6 +157,9 @@ struct Venue0 {
     log: Vec<Logged>,
     /// MAX_NUM_ORDERS `limit` listed in exchangeInfo, if any.
     max_num_orders: Option<u64>,
+    /// Deliver an ACCOUNT_CONFIG_UPDATE (as the session would record it)
+    /// while the account is read, after the modes were proven.
+    config_update_during_account_read: bool,
 }
 
 fn ok(body: Value) -> Response {
@@ -176,8 +180,8 @@ fn money(atoms: i128) -> String {
 impl Io for Venue0 {
     fn query(
         &mut self,
-        _engine: &mut Engine,
-        _binding: &Binding,
+        engine: &mut Engine,
+        binding: &Binding,
         query: Query,
         _client_id: Option<&str>,
     ) -> Result<Response> {
@@ -220,6 +224,33 @@ impl Io for Venue0 {
                 "leverage": 10, "maxNotionalValue": "1000000"
             }]),
             Query::Account => {
+                if std::mem::take(&mut self.config_update_during_account_read) {
+                    let sequence = engine
+                        .state()
+                        .source_sequences
+                        .get(session::ACCOUNT_CONFIG_SOURCE)
+                        .map_or(1, |s| s.0 + 1);
+                    engine
+                        .apply(Event::EvidenceFrame(Box::new(Frame {
+                            run_id: binding.deployment.clone(),
+                            identity: binding.contract.identity.clone(),
+                            source: session::ACCOUNT_CONFIG_SOURCE.into(),
+                            sequence,
+                            receive_ns: self.now_ns,
+                            wall_time_ns: self.now_ns,
+                            exchange_time_ns: None,
+                            evidence_hash: "c".repeat(64),
+                            facts: vec![],
+                            delivered: None,
+                            continuous: None,
+                        })))
+                        .unwrap();
+                    engine
+                        .apply(Event::Trip {
+                            reason: session::ACCOUNT_MODE_HALT.into(),
+                        })
+                        .unwrap();
+                }
                 let mut v: Value = serde_json::from_str(include_str!(
                     "fixtures/binance/account_v3_single_asset.json"
                 ))
@@ -278,6 +309,7 @@ fn venue() -> Venue0 {
         income: vec![],
         log: vec![],
         max_num_orders: None,
+        config_update_during_account_read: false,
     }
 }
 
@@ -459,4 +491,18 @@ fn recovery_refuses_more_orders_than_max_num_orders_allows() {
     assert!(refused.contains("MAX_NUM_ORDERS"), "{refused}");
     io.max_num_orders = Some(100);
     round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+}
+
+#[test]
+fn a_config_update_after_the_mode_proof_blocks_the_commit() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    io.config_update_during_account_read = true;
+    let error = round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap_err();
+    assert_eq!(error, "synthetic account changed");
+    assert!(engine.state().halted.contains(session::ACCOUNT_MODE_HALT));
+    // The next cycle reads the modes after the update and may clear it.
+    round(&mut engine, &mut session, &mut io, T0 + 2 * HOUR).unwrap();
+    assert!(!engine.state().halted.contains(session::ACCOUNT_MODE_HALT));
 }
