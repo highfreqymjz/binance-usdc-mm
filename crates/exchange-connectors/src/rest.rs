@@ -527,15 +527,15 @@ mod egress_tests {
         }
     }
 
-    struct Edge {
-        client: Client,
+    pub(super) struct Edge {
+        pub(super) client: Client,
         egress: Arc<Egress>,
-        requests: Arc<AtomicUsize>,
-        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        pub(super) requests: Arc<AtomicUsize>,
+        pub(super) seen: Arc<std::sync::Mutex<Vec<String>>>,
         state: tempfile::TempDir,
     }
     /// Every request is answered with `status`; request heads are recorded.
-    fn edge(venue: Venue, status: u16, extra_header: &'static str) -> Edge {
+    pub(super) fn edge(venue: Venue, status: u16, extra_header: &'static str) -> Edge {
         let host = venue.rest_host(Environment::Demo);
         let keys = rcgen::generate_simple_self_signed(vec![host.into()]).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -857,5 +857,7 @@ mod egress_tests {
     }
 }
 
+#[cfg(test)]
+mod loopback_writes;
 #[cfg(test)]
 mod wire_golden;
