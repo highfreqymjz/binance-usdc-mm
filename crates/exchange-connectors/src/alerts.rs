@@ -93,6 +93,11 @@ pub enum Kind {
     /// The monotonic and wall clocks diverged (host sleep, suspension):
     /// every feed was dropped and resubscribed.
     ClockJump,
+    /// An operator released a persisted rate-limit cooldown offline.
+    CooldownCleared,
+    /// The bound fee schedule expired while the service ran: new quotes are
+    /// held and resting ones withdrawn until a restart.
+    FeeScheduleExpired,
 }
 
 /// One alert line.

@@ -142,6 +142,7 @@ fn run(tuning: Tuning, reconnects: u32, done: impl Fn(&[Record]) -> bool) -> (Ru
         origin: Instant::now(),
         base_ns: 1_000_000_000,
         restart: Default::default(),
+        overload: Default::default(),
         stop: stop.clone(),
         tuning: Default::default(),
     };

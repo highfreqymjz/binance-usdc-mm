@@ -226,6 +226,16 @@ pub enum Reason {
     ArchivePruneWithheld,
     ArchiveCompressed,
     ArchiveCompressFailed,
+    // Added with the consecutive-instability reconnect budget.
+    ConnectionRotated,
+    // Added with the bounded rate-limit cooldown and its operator release.
+    RequestCooldownCleared,
+    // Added with the periodic venue clock check.
+    ServerClockOutOfBounds,
+    ServerClockCheckFailed,
+    HaltServerClockOffset,
+    // Added with the run-time fee schedule expiry.
+    FeeScheduleExpired,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -238,8 +248,11 @@ impl Reason {
     pub fn from_disconnect(reason: &str) -> Self {
         let r = reason.to_ascii_lowercase();
         let has = |s: &str| r.contains(s);
+        // A planned rotation is no failure; its text names the connection.
+        if reason == crate::stream::CONNECTION_LIFETIME {
+            Self::ConnectionRotated
         // Typed egress outcomes first: their text also names the handshake.
-        if has("compliance halt") {
+        } else if has("compliance halt") {
             Self::WsComplianceRefused
         } else if has("throttled") {
             Self::WsThrottled
@@ -288,6 +301,7 @@ impl Reason {
             h if h == mm_core::engine::WAL_BUDGET_HALT => Self::HaltWalBudget,
             h if h == crate::daemon::PUBLIC_OVERLOAD_HALT => Self::HaltPublicIngressOverload,
             h if h == mm_core::engine::REDUCE_REFUSED_HALT => Self::HaltReduceRefusedRepeatedly,
+            h if h == crate::clock_check::SERVER_CLOCK_HALT => Self::HaltServerClockOffset,
             _ => Self::HaltOther,
         }
     }
@@ -436,6 +450,12 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ArchivePruneWithheld, "archive_prune_withheld"),
     (Reason::ArchiveCompressed, "archive_compressed"),
     (Reason::ArchiveCompressFailed, "archive_compress_failed"),
+    (Reason::ConnectionRotated, "connection_rotated"),
+    (Reason::RequestCooldownCleared, "request_cooldown_cleared"),
+    (Reason::ServerClockOutOfBounds, "server_clock_out_of_bounds"),
+    (Reason::ServerClockCheckFailed, "server_clock_check_failed"),
+    (Reason::HaltServerClockOffset, "halt_server_clock_offset"),
+    (Reason::FeeScheduleExpired, "fee_schedule_expired"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

@@ -131,6 +131,12 @@ fn reason_and_category_codes_are_stable() {
         "archive_prune_withheld",
         "archive_compressed",
         "archive_compress_failed",
+        "connection_rotated",
+        "request_cooldown_cleared",
+        "server_clock_out_of_bounds",
+        "server_clock_check_failed",
+        "halt_server_clock_offset",
+        "fee_schedule_expired",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);
@@ -196,6 +202,10 @@ fn worker_disconnect_and_halt_reasons_map_to_codes() {
             Reason::ProtocolResubscribe,
         ),
         ("listen-key HTTP 400", Reason::ListenKeyFailed),
+        (
+            crate::stream::CONNECTION_LIFETIME,
+            Reason::ConnectionRotated,
+        ),
         ("something new", Reason::TransportOther),
     ] {
         assert_eq!(Reason::from_disconnect(text), code, "{text}");

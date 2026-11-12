@@ -1,6 +1,6 @@
 # 示例配置说明
 
-`kraken-service.json`、`binance-service.json` 是 demo 环境、合成规则的服务示例。`kraken-shadow.json` 是 PF_XBTUSD 真实公开行情的影子观测配置。三者都是纯公开模式：`private=false`，没有 `execution`、`model_release` 和 `control_socket`，交易能力全部关闭。所以它们不读凭据，也不可能发单。
+`kraken-service.json`、`binance-service.json` 是 demo 环境、合成规则的服务示例。`kraken-shadow.json` 是 PF_XBTUSD 真实公开行情的影子观测配置，`binance-shadow.json` 是 BTCUSDC 的对应配置（见下文“Binance 影子配置”）。四者都是纯公开模式：`private=false`，没有 `execution`、`model_release` 和 `control_socket`，交易能力全部关闭。所以它们不读凭据，也不可能发单。
 
 ## 纯公开影子模式怎么跑
 
@@ -15,7 +15,8 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 - 不加 `--seconds` 会一直运行。要停机，在另一个终端执行 `touch /tmp/kraken-shadow/stop`。
 - 再次启动前先删掉 stop 文件，然后加 `--resume`，沿用原来的两个 WAL。
 - 只连接 `futures.kraken.com` 的公开 WebSocket。
-- 合约单位（价格 0 位小数、数量 4 位小数、tick 1、lot 1）取自试运行时 Kraken 公开的 instruments 接口。使用前可以用 `query instruments` 核对一次。
+- 合约单位（价格 0 位小数、数量 4 位小数、tick 1、lot 1）取自试运行时 Kraken 公开的 instruments 接口。换合约或长期运行时，用 `deploy/bin/mm-mkconfig.py` 从 `query instruments` 的输出重新生成配置（见 `deploy/README.md`），不要手填。
+- 在 Linux 服务器上用 systemd 长期运行，按 `deploy/README.md` 操作。
 - 输出位置：
   - 退出时，stdout 打印运行报告（records、failures、shed_records、halted 等）；
   - `/tmp/kraken-shadow/runlog/`：诊断日志，可以丢弃，恢复时不读；
@@ -26,6 +27,24 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
   - 留在原位的部分受检查点和预算约束；
   - `archive/` 会一直增长，直到每个 WAL 达到 `archive_retention.maximum_bytes`（32 GiB），之后删除最旧的段。
 
+## Binance 影子配置（`binance-shadow.json`）
+
+**未经实网验证。** 这份配置从未连过 Binance，只用官方文档示例离线测过。第一次使用前按 `BINANCE_FIRST_CONNECT_CHECKLIST.md` 第一部分逐项核对。
+
+- 与 `kraken-shadow.json` 相同：`environment=live`、`private=false`，没有 `execution`、`model_release`、`control_socket`，所有 capabilities 都是 false，也没有 `fee_schedule`。不读凭据，不可能发单。
+- **网格是占位值**（价格 1 位小数、tick 1、数量 3 位小数、lot 1，`mandate.provenance` 里也写明了）。必须先用 `query instruments` 存下 exchangeInfo，再用 `deploy/bin/mm-mkconfig.py` 按 `PRICE_FILTER`、`LOT_SIZE`、`MIN_NOTIONAL` 重写 `binding` 和 `core` 两处的 `limits`：
+
+```sh
+B="target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC"
+$B query instruments --state-dir /var/lib/mm/binance-BTCUSDC > info.json
+python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments info.json \
+  --example examples/binance-shadow.json --out /var/lib/mm/binance-BTCUSDC
+```
+
+- 请求预算的维度直接用 Binance 响应头的名字（小写）：`x-mbx-used-weight-1m`（60000 ms，容量 2400）、`x-mbx-order-count-10s`（10000 ms，300）、`x-mbx-order-count-1m`（60000 ms，1200）。名字里的窗口和 `window_ms` 不一致时拒绝启动。容量取文档示例的 `rateLimits`，以实网 exchangeInfo 的 `rateLimits` 为准。`command_costs` 只是示例：影子模式不发任何下单、撤单或查询命令，这些成本不会被用到。
+- 公开流按文档分两条连接（`/public`：depth、bookTicker；`/market`：aggTrade、markPrice），不读凭据。
+- 收到 HTTP 451 或 403 时写 `compliance_halt.json` 并拒绝之后的一切请求，不重试。
+
 ## 配置项
 
 ### 入口
@@ -35,6 +54,7 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 | `queue_capacity` | 65536 | stream worker 可以排在服务前面的记录数。按 Kraken 突发量设定（几百毫秒内 3600+ 条）。所有槽位启动时就分配：约 9 MiB，队列满时约 25 MiB。 |
 | `maximum_batch_records` | 4096 | 服务每轮最多处理的记录数，处理完再服务模型、driver 和控制口。这样深队列不会拖延 deadman 和撤单。 |
 | `ping_interval_ms` / `silence_timeout_ms` | 15000 / 45000 | 客户端 ping 间隔，以及连接无任何入站帧多久判为已断开。`core.safety_policy.health_ttl_ms` 必须大于 ping 间隔。 |
+| `reconnects` / `reconnect_reset_after_ms` | 示例 100 / 300000 | `reconnects` 是“连续不稳定连接”的上限，不是进程生命周期内的总次数。一条连接拿到快照（私有流：订阅就绪）后稳定运行至少 `reconnect_reset_after_ms`（必须大于 0），计数清零；不足这个时长就断开的连接（包括立即失败的连接）各计 1 次，超过 `reconnects` 时 worker 以错误退出（runlog `stream_worker_exhausted`、fault 告警），服务停止。Binance 23 小时 30 分的主动轮换不计数、不退避，立即重连，runlog 记 `connection_rotated`。公开流过载后的重订阅也不计数，由 `public_overload` 的窗口限制；其它原因的重订阅（盘口失效、时钟跳变、私有 apply 失败、投递超时）照常计数。连接编号单调递增，与这个计数无关。 |
 | `public_overload.maximum` / `window_ms` | 3 / 300000 | 公开流过载时：丢掉积压，盘口失效，从快照重订阅。窗口内超过 `maximum` 次就停机。 |
 | `clock_jump.maximum_skew_ms` / `maximum_loop_gap_ms` | 2000 / 10000 | 服务时钟是单调钟，主机睡眠时（macOS、Linux）不走。每轮比较单调钟和墙钟：两者推进相差超过 `maximum_skew_ms`，或一轮超过 `maximum_loop_gap_ms`，就视为时钟跳变：丢弃排队的公开积压（计入 `shed_records`，不算过载），盘口失效并从快照重订阅，私有连接重建并重新对账，内核丢弃健康状态和已确认的 deadman（视为交易所侧可能已过期，发单前必须重新续期）。写 runlog `clock_jump` 和告警 `clock_jump`。 |
 | `public_overload.maximum_backlog_ms` | 5000 | 公开记录排队超过这个时长也算过载。有 `execution` 时改用 `execution.recovery.health_ttl_ms`。 |
@@ -66,7 +86,7 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 |---|---|---|
 | `runlog` | 关（`null`） | 诊断日志目录及其上限。 |
 | `alerts` | 关（`null`） | 本地告警出口，见下文。 |
-| `alerts.file` | — | 告警文件，每行一个 JSON，字段有 `kind`、`reason`、`wal_seq`、`venue`、`symbol`、`initial`。`kind` 取 `halt`、`fault`、`overload`、`wal_budget`、`reconciliation`、`stop_exit`、`service_error`、`unclean_restart`、`clock_jump`。启动时打不开这个文件就拒绝启动。 |
+| `alerts.file` | — | 告警文件，每行一个 JSON，字段有 `kind`、`reason`、`wal_seq`、`venue`、`symbol`、`initial`。`kind` 取 `halt`、`fault`、`overload`、`wal_budget`、`reconciliation`、`stop_exit`、`service_error`、`unclean_restart`、`clock_jump`、`cooldown_cleared`、`fee_schedule_expired`（服务器时钟偏移走 `halt`，原因 `server_clock_offset`）。启动时打不开这个文件就拒绝启动。 |
 | `alerts.command` | 不执行 | 可选的本地命令，写成 argv 数组，第一个元素必须是绝对路径。不经过 shell，环境变量只保留 `PATH`，每条告警写到它的 stdin。命令失败不影响主流程。 |
 | `alerts.command_timeout_ms` | 5000 | 命令超时，超时后 kill。上限 60000。 |
 | `alerts.queue_capacity` | 1024 | 待写告警数，满了就丢弃并计数。 |
@@ -76,9 +96,41 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 | 配置项 | 默认 | 含义 |
 |---|---|---|
 | `core.fee_gate.enabled` / `safety_margin_millibp` | 开 / 100 | 半价差必须盖住 maker 费加安全边际，单位是 1/1000 bp。激活报价时检查，发送前再查一次。发送前不满足就撤回，不发送。 |
-| `binding.contract.fee_schedule`（`binance-service.json`） | maker 0 / taker 4000 millibp | 只是示例：USDC 永续当前促销费率（maker 0、taker 4 bp），交易所随时可改；做市返佣档是负的 maker 费（−0.1 到 −0.5 bp，即 −100 到 −500 millibp）。实盘必须换成该账户 `GET /fapi/v1/commissionRate` 的实际费率：恢复时若配置的 maker 或 taker 低于账户实际值就拒绝；启动时费率表不在有效期内也拒绝。`binding` 与 `core` 两处必须一致。 |
+| `binding.contract.fee_schedule`（`binance-service.json`） | maker 0 / taker 4000 millibp | 只是示例：USDC 永续当前促销费率（maker 0、taker 4 bp），交易所随时可改；做市返佣档是负的 maker 费（−0.1 到 −0.5 bp，即 −100 到 −500 millibp）。实盘必须换成该账户 `GET /fapi/v1/commissionRate` 的实际费率：恢复时若配置的 maker 或 taker 低于账户实际值就拒绝；启动时费率表不在有效期内也拒绝。运行中服务每轮按墙钟检查一次：过了 `expires_ms`（或墙钟回退到 `effective_ms` 之前）时，新报价被扣住（走模型不可用的路径：未发送的报价和改价作废），已挂的报价经撤单通道撤掉（只撤单，不减仓，不锁存 halt），runlog 记 `fee_schedule_expired`，告警 `fee_schedule_expired`。本次运行内不再恢复，模型输入恢复也不重新预热；换上有效的费率表重启后才恢复。`binding` 与 `core` 两处必须一致。 |
 | `core.requests.budget.limits` 中以 `x-mbx-` 开头的维度 | 示例未配置 | Binance 响应头 `X-MBX-USED-WEIGHT-1M`、`X-MBX-ORDER-COUNT-10S`、`X-MBX-ORDER-COUNT-1M` 按同名（小写）维度计入预算，只会抬高已用量。维度的 `window_ms` 必须等于头里的窗口（10s = 10000、1m = 60000），否则拒绝启动。 |
+| `core.requests.budget.throttle.margin_ms` / `maximum_ms` | 5000 / 259200000（3 天） | 限速响应（HTTP 429、418，Kraken `apiLimitExceeded`，Binance -1003/-1015）的冷却，见下文“限速冷却”。`maximum_ms` 必须不小于最长预算窗口加 `margin_ms`，否则拒绝启动。 |
 | `core.safety_policy.health_ttl_ms` | 示例 20000 | 只表示 feed 活性：连接在最近这段时间内证明过自己活着。它不代表行情新鲜。 |
+
+## 限速冷却
+
+收到限速响应后，冷却结束前不发任何请求，包括启动时的 `GET /fapi/v1/time`（配了 `execution` 时，冷却期内拒绝启动）。冷却记在 core WAL（内核事件 `RequestThrottled`），重启后仍然有效。
+
+- 有 `Retry-After`：冷却到它给出的时间，不会更早结束。
+- 429（以及 Kraken `apiLimitExceeded`、Binance -1003/-1015）没有 `Retry-After`：冷却到最长预算窗口结束再加 `margin_ms`。示例里最长窗口是 60000 ms，所以第一次是 65 秒。连续发生时每次翻倍，最长 `maximum_ms`。冷却结束后第一个成功响应把连续计数清零（内核事件 `RequestThrottleSettled`）。
+- 418 没有 `Retry-After`：直接冷却 `maximum_ms`。
+- `maximum_ms` 默认 3 天，取自 Binance USDⓈ-M 文档 general-info 页：IP 封禁时长对重复违规者从 2 分钟递增到 3 天。Kraken 的文档没有给出封禁时长，用同一个保守默认值。
+
+### 人工清除冷却（`clear-request-cooldown`）
+
+只在确认交易所限速已经解除后使用（例如冷却对应的封禁已到期，或交易所已确认解除）。封禁期间发请求会延长封禁。离线执行，不发任何请求：
+
+```sh
+BIN=target/release/exchange-connectors
+# 1. 停服务（这个命令要拿 core WAL 的写锁，服务在跑时会失败）。
+# 2. 从服务的拒绝信息里读出冷却结束时间：
+#    "a rate-limit cooldown is recorded until server time <ms> ms; ..."
+$BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown \
+  --config /var/lib/mm/binance-BTCUSDC/config.json \
+  --blocked-until-ms <ms> --note "为什么确认已解除"
+```
+
+- `--blocked-until-ms` 必须等于 WAL 里记录的结束时间；没有冷却或数值不符时拒绝，什么也不改。
+- `--note` 必填，1 到 1000 个可打印字符，原样写进 core WAL。
+- 存在 `compliance_halt.json` 时拒绝（合规停机有自己的清除命令 `clear-compliance-halt`）。
+- 成功时：core WAL 写入内核事件 `ClearRequestCooldown`（带 note），runlog 记 `request_cooldown_cleared`，告警 `cooldown_cleared`。连续计数一并清零。stdout 打印结果和这段操作说明。
+- 打开 WAL 本身会写一条普通的 `Restart` 记录（和每次 `--resume` 一样），即使随后被拒绝。
+
+注意：`RequestThrottled`、`RequestThrottleSettled`、`ClearRequestCooldown` 是新的 core WAL 事件，本版本之前的二进制不认识。
 
 ## 停机后重启（`--resume`）
 
@@ -94,7 +146,7 @@ target/release/exchange-connectors --venue kraken --environment live --symbol PF
 
 ## 升级与离线 WAL 工具
 
-检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 2）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 1 的检查点对本版本是“不兼容”。
+检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 3）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`。版本 1、2 的检查点对本版本是“不兼容”。
 
 - 新二进制的 `STATE_VERSION` 与检查点不同时，该检查点被判为“不兼容”：不读取、不隔离（回退到旧二进制时仍可用），runlog 记 `checkpoint_rejected`。
 - 所有检查点都不可用时只能全量重放，这需要从 `seg000001` 起的每个段都在原位。缺段时拒绝启动，错误信息列出需要的段、`archive/` 里有哪些、哪些只有压缩/改名形式、哪些已经不存在。
@@ -112,6 +164,8 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 
   5. `serve --resume` 启动；之后新检查点写成新版本，已覆盖的段照常归档。
 - `wal-verify`：只读。逐个检查点校验并重放到链头，报告 `verified` / `incompatible` / `invalid` / `not_in_chain`、缺段、隔离文件和遗留临时文件；`--full-replay` 再从第 1 条全量重放，逐个比较检查点所在序号和链头的状态摘要（需要所有段在原位，长 WAL 很慢）。无法恢复或摘要不一致时退出码非零。
+- `wal-bench`：离线测一块盘的 WAL 写入能力（服务自己的写入路径和组提交参数），见 `deploy/README.md` 第 3 节。
+- `evidence-report`：离线、只读的 evidence WAL 数据质量报告（哈希链含 `archive/`、计数、断连原因、盘口序号缺口、静默与速率、交易所时间差），见 `deploy/README.md` 第 13 节。
 - `wal-checkpoint`：在 `--through`（默认最后一条记录）处写检查点，从不晚于它的最新可用检查点重放，没有就从第 1 条重放。不修改 WAL；服务运行中也可以执行（临时文件加锁，服务不会删它）。命令行的 `--symbol` 必须与 WAL 一致。
 
 ## 配了 execution 才有的约束
@@ -121,7 +175,18 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 - `private=true`。
 - 除非 `emergency_only`，必须有 `model_release`，而且 `model_release.maximum_market_age_ns` 不超过 3 秒。
 - `execution.recovery.health_ttl_ms` 不超过 5000 ms。
+- `execution.clock_check_interval_ms`（默认 300000）大于 0。
 
 否则拒绝启动。
+
+### 运行中复测交易所时钟（Binance）
+
+driver 启动时测一次服务器时钟偏移（`GET /fapi/v1/time`），偏移超出 `execution.server_uncertainty_ms`，或签名请求会落到 `recvWindow`（5000 ms）之外时拒绝启动。运行中每隔 `execution.clock_check_interval_ms` 再测一次：
+
+- 请求经请求预算准入（`public_read` 成本），和其它服务读取一样记账；限速冷却期内不测。测量在单独线程上执行，不阻塞主循环。
+- 偏移超出上述范围：内核锁存 halt `server_clock_offset`（`Trip`）。不再新增风险，已挂的单按紧急计划撤掉，发 `halt` 告警，runlog 记 `server_clock_out_of_bounds`。
+- 连续 3 次测量失败（传输错误、非 200、预算不准入）也按偏移未经核实处理，同样锁存。单次失败只记 runlog `server_clock_check_failed`。
+- 恢复：锁存后，本次运行内不会解除，之后测量正常也不解除。重启后 driver 启动时重新测量（不合格就拒绝启动），通过后，该次运行的第一次完整对账清除这个 halt。
+- Kraken 不做这项复测（启动时也不测）。
 
 私有流过载，或者公开流连续过载导致停机时，先按内核的紧急计划尽力撤单，再停机。撤单走 driver 已有的路径：发送前落盘、请求预算、fencing，总时长不超过一个 `timeout_ms`。没撤完的，交给交易所的 deadman。

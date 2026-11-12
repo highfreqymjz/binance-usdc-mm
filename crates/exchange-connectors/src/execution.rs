@@ -424,8 +424,14 @@ pub(crate) fn record_usage(
     response: &Response,
     time: TimeRange,
 ) -> Result<()> {
-    if let Some(until_server_ms) = response.cooldown_until(time.upper_ms) {
-        engine.apply(Event::RequestCooldown { until_server_ms })?;
+    if let Some(throttle) = response.throttle() {
+        engine.apply(Event::RequestThrottled {
+            upper_server_ms: time.upper_ms,
+            retry_after_ms: throttle.retry_after_ms,
+            ban: throttle.ban,
+        })?;
+    } else if (200..300).contains(&response.status) {
+        settle_throttle(engine, time.lower_ms)?;
     }
     let limits = &engine.state().requests.budget.limits;
     let used: BTreeMap<String, u64> = response
@@ -438,6 +444,15 @@ pub(crate) fn record_usage(
         .collect();
     if !used.is_empty() {
         engine.apply(Event::RequestObserved { time, used })?;
+    }
+    Ok(())
+}
+/// A successful response produced no earlier than `lower_server_ms`: once
+/// the cooldown of a throttle has ended, the throttle streak is over.
+pub(crate) fn settle_throttle(engine: &mut Engine, lower_server_ms: u64) -> Result<()> {
+    let budget = &engine.state().requests.budget;
+    if budget.throttle_streak > 0 && lower_server_ms >= budget.blocked_until_ms {
+        engine.apply(Event::RequestThrottleSettled { lower_server_ms })?;
     }
     Ok(())
 }

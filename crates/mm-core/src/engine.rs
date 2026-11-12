@@ -26,7 +26,10 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///
 /// - 1: the state as first checkpointed.
 /// - 2: `joint::qvi::Decision` carries `advantage` and `epsilon_a`.
-pub const STATE_VERSION: u32 = 2;
+/// - 3: `request_budget::RequestBudget` carries `throttle` and `throttle_streak`.
+pub const STATE_VERSION: u32 = 3;
+/// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
+pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -310,6 +313,28 @@ pub enum Event {
     },
     RequestCooldown {
         until_server_ms: u64,
+    },
+    /// A rate-limited response produced no later than `upper_server_ms`
+    /// (`ban`: an IP ban, HTTP 418). The cooldown follows
+    /// `request_budget::ThrottlePolicy`; a `Retry-After` is honoured as given.
+    RequestThrottled {
+        upper_server_ms: u64,
+        retry_after_ms: Option<u64>,
+        ban: bool,
+    },
+    /// The first successful response after a throttle cooldown ended,
+    /// produced no earlier than `lower_server_ms`: the next throttle's
+    /// cooldown starts from the first step again.
+    RequestThrottleSettled {
+        lower_server_ms: u64,
+    },
+    /// Operator release of the persisted request cooldown that ends at
+    /// `blocked_until_ms` (as read by the operator), with the operator's
+    /// note on why the venue limit is known to be lifted. Refused when no
+    /// cooldown, or another one, is recorded.
+    ClearRequestCooldown {
+        blocked_until_ms: u64,
+        note: String,
     },
     CompleteSession,
     ExpireUnsent {
@@ -2270,6 +2295,33 @@ impl State {
             Event::ProtectRequests { costs } => self.requests.budget.protect(costs.clone())?,
             Event::RequestCooldown { until_server_ms } => {
                 self.requests.budget.cooldown(*until_server_ms)
+            }
+            Event::RequestThrottled {
+                upper_server_ms,
+                retry_after_ms,
+                ban,
+            } => {
+                self.requests
+                    .budget
+                    .throttled(*upper_server_ms, *retry_after_ms, *ban)?;
+            }
+            Event::RequestThrottleSettled { lower_server_ms } => {
+                self.requests.budget.throttle_settled(*lower_server_ms)?
+            }
+            Event::ClearRequestCooldown {
+                blocked_until_ms,
+                note,
+            } => {
+                if note.trim().is_empty()
+                    || note.chars().count() > MAXIMUM_OPERATOR_NOTE_CHARS
+                    || note.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "cooldown clear needs an operator note of 1 to \
+                         {MAXIMUM_OPERATOR_NOTE_CHARS} printable characters"
+                    ));
+                }
+                self.requests.budget.clear_cooldown(*blocked_until_ms)?
             }
             Event::ExpireUnsent { now_ns } => {
                 self.clock(*now_ns)?;

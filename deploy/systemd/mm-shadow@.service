@@ -1,0 +1,71 @@
+# PUBLIC READ-ONLY shadow service: public market data only.
+# The config must have private=false and no execution, control_socket or
+# model_release (mm-shadow-run refuses anything else), so this unit reads no
+# credentials and cannot send an order. It is not for any deployment that
+# needs an account; do not adapt it for one.
+#
+# Instance name = run directory under /var/lib/mm, e.g.
+#   mm-shadow@kraken-PF_XBTUSD.service -> /var/lib/mm/kraken-PF_XBTUSD/config.json
+# with VENUE, SYMBOL, ENVIRONMENT in /etc/mm/kraken-PF_XBTUSD.env.
+# See deploy/README.md.
+[Unit]
+Description=Public read-only market shadow %i (no account, no orders)
+Documentation=file:///opt/mm/share/deploy/README.md
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+# At most 5 starts in 30 minutes, then the unit stays failed until
+# `systemctl reset-failed`.
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mm
+Group=mm
+EnvironmentFile=/etc/mm/%i.env
+Environment=MM_BIN=/opt/mm/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90
+ExecStart=/opt/mm/bin/mm-shadow-run %i
+# Clean stop: write the stop file and wait for the service to exit by itself.
+ExecStop=/opt/mm/bin/mm-shadow-stop %i
+TimeoutStopSec=120
+KillMode=control-group
+# Restart after a crash or error exit, with back-off (30 s growing to 10 min;
+# RestartSteps/RestartMaxDelaySec need systemd 254+, older versions ignore
+# them and keep 30 s). A clean stop exits 0 and is not restarted.
+Restart=on-failure
+RestartSec=30
+RestartSteps=5
+RestartMaxDelaySec=600
+# 3: the venue refused service (compliance_halt.json). 78: config refused.
+RestartPreventExitStatus=3 78
+LimitNOFILE=65536
+UMask=0027
+
+# Hardening. Writable: this run directory only.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mm/%i
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# IPv4/IPv6 for the venue; AF_UNIX for the local resolver; AF_NETLINK for
+# glibc address lookup.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -150,6 +150,7 @@ pub mod stream;
 
 pub mod daemon;
 
+pub(crate) mod clock_check;
 pub mod control;
 pub mod driver;
 
@@ -164,3 +165,7 @@ pub mod watchdog;
 pub mod broker;
 
 pub mod observation_bridge;
+
+pub mod wal_bench;
+
+pub mod evidence_report;

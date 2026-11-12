@@ -134,6 +134,10 @@
         "reservations": {},
         "latest_server_lower_ms": 0,
         "blocked_until_ms": 0,
+        "throttle": {
+          "margin_ms": 5000,
+          "maximum_ms": 259200000
+        },
         "ready": false,
         "maximum_reservations": 1000,
         "maximum_windows": 100
@@ -178,6 +182,7 @@
   "maximum_record_bytes": 4194304,
   "timeout_ms": 10000,
   "reconnects": 100,
+  "reconnect_reset_after_ms": 300000,
   "private": false,
   "ping_interval_ms": 15000,
   "silence_timeout_ms": 45000,

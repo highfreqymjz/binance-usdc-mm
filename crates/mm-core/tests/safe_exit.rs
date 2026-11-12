@@ -1732,8 +1732,12 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 2;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v2.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 3;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v3.ckpt");
+/// The checkpoint pinned for version 2 (before the request budget carried
+/// its throttle policy and streak), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V2: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v2.ckpt");
 /// The checkpoint pinned for version 1, kept to show how an older one is refused.
 const STATE_FIXTURE_V1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v1.ckpt");
 
@@ -1798,6 +1802,25 @@ fn a_version_1_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let header: serde_json::Value = serde_json::from_slice(&bytes[12..12 + length]).unwrap();
     assert!(header.get("state_version").is_none(), "{header}");
+}
+
+/// The checkpoint pinned for version 2 is refused as of another structure,
+/// never as damaged.
+#[test]
+fn a_version_2_checkpoint_is_refused_as_incompatible_not_as_damaged() {
+    let bytes = std::fs::read(STATE_FIXTURE_V2).unwrap();
+    match mm_core::checkpoint::decode_checked(&bytes) {
+        Err(mm_core::checkpoint::Refusal::Incompatible {
+            found, expected, ..
+        }) => {
+            assert_eq!(found, 2);
+            assert_eq!(expected, mm_core::engine::STATE_VERSION);
+        }
+        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => {
+            panic!("a version 2 checkpoint was refused as damaged: {reason}")
+        }
+        Ok(_) => panic!("a version 2 checkpoint was read as the current version"),
+    }
 }
 
 /// A checkpoint of another state structure version is refused as

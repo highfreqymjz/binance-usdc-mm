@@ -869,3 +869,76 @@ fn lost_public_connection_withdraws_the_quote() {
     session.tick_model(&mut engine, 1_200_000).unwrap();
     assert_one_cancel_of_the_quote(&engine);
 }
+
+// The fee schedule's validity is checked against the wall clock while the
+// service runs. Once it has expired, new quotes are held and the resting one
+// is withdrawn through the model-outage cancel lane (cancels only, no halt).
+// Nothing brings quoting back in this run: neither a recovered model input
+// nor time; only a restart with a schedule in effect.
+#[test]
+fn an_expired_fee_schedule_holds_new_quotes_and_withdraws_the_resting_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, mut session) = resting_quote(dir.path(), 1000);
+    assert!(engine.state().continuous_state.is_some());
+    let reason = "fee schedule expired at 1700000000000 ms";
+    assert!(
+        session
+            .expire_fee_schedule(&mut engine, reason, 1_100_000)
+            .unwrap()
+    );
+    assert!(
+        !session
+            .expire_fee_schedule(&mut engine, reason, 1_100_001)
+            .unwrap(),
+        "latched once"
+    );
+    assert_eq!(engine.state().model_unavailable.as_deref(), Some(reason));
+    assert!(engine.state().continuous_state.is_none());
+    session.tick_model(&mut engine, 1_200_000).unwrap();
+    assert_one_cancel_of_the_quote(&engine);
+    // Model inputs in support again would rewarm an ordinary outage.
+    session
+        .public_at(&mut engine, &mark("100.5"), 1_300_000, 1_300_001)
+        .unwrap();
+    session.tick_model(&mut engine, 5_000_000).unwrap();
+    assert_live(&engine);
+    assert_eq!(engine.state().model_unavailable.as_deref(), Some(reason));
+    assert!(engine.state().continuous_state.is_none());
+    assert!(engine.state().last_continuous.is_none());
+    assert!(
+        prepared(&engine)
+            .iter()
+            .all(|a| matches!(a, Action::Cancel { .. }))
+    );
+}
+
+// Where an ordinary outage rewarms (`out_of_support_stops_new_risk_then_
+// rewarms_in_support`), an expired fee schedule keeps the model held.
+#[test]
+fn an_expired_fee_schedule_is_not_rewarmed_by_model_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, mut session) = engine_at(dir.path());
+    let signatures = vec![mode_signature(engine.state()).unwrap()];
+    let release = release(
+        program(&engine, 1, conditioned(), &signatures),
+        Some(recovery(3)),
+    );
+    start(&mut engine, &mut session, release);
+    session.tick_model(&mut engine, 1_000_100).unwrap();
+    assert!(engine.state().last_continuous.is_some());
+    let reason = "fee schedule expired";
+    session
+        .expire_fee_schedule(&mut engine, reason, 1_100_000)
+        .unwrap();
+    session
+        .public_at(&mut engine, &mark("100.5"), 1_300_000, 1_300_001)
+        .unwrap();
+    revalue(&mut engine, &mut session, 1_300_001);
+    session.tick_model(&mut engine, 2_400_000).unwrap();
+    session.tick_model(&mut engine, 4_000_000).unwrap();
+    assert_live(&engine);
+    assert_eq!(engine.state().model_unavailable.as_deref(), Some(reason));
+    assert!(engine.state().continuous_state.is_none());
+    assert!(engine.state().last_continuous.is_none());
+    assert!(engine.state().commands.is_empty());
+}

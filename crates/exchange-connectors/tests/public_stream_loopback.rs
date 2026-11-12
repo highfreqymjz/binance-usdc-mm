@@ -118,6 +118,7 @@ fn run(
         origin,
         base_ns: BASE_NS,
         restart: Default::default(),
+        overload: Default::default(),
         stop: stop.clone(),
         tuning: Default::default(),
     };
@@ -308,7 +309,8 @@ fn heartbeats_keep_a_quiet_connection_and_real_silence_ends_it() {
     let quiet = quiet_rx.recv().unwrap();
     done_tx.send(()).unwrap();
     server.join().unwrap();
-    assert_eq!(run.result.unwrap_err(), "websocket heartbeat timeout");
+    let error = run.result.unwrap_err();
+    assert!(error.starts_with("websocket heartbeat timeout"), "{error}");
     let records = run.records;
     // Acknowledgement plus every heartbeat, then exactly one disconnect, last.
     assert_eq!(count(&records, "public_heartbeat"), BEATS + 1);
@@ -353,7 +355,8 @@ fn acknowledged_but_missing_snapshot_ends_the_connection() {
     let elapsed = started.elapsed();
     done_tx.send(()).unwrap();
     server.join().unwrap();
-    assert_eq!(run.result.unwrap_err(), "Kraken book snapshot timeout");
+    let error = run.result.unwrap_err();
+    assert!(error.starts_with("Kraken book snapshot timeout"), "{error}");
     assert_eq!(count(&run.records, "public"), 0);
     assert_eq!(count(&run.records, "disconnect"), 1);
     assert!(elapsed >= SILENCE && elapsed < SILENCE + Duration::from_secs(3));

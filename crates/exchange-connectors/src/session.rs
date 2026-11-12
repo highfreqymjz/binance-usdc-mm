@@ -39,6 +39,16 @@ pub struct Session {
     /// and dropped when this run's own shutdown begins.
     #[serde(skip)]
     clear_shutdown_on_reconcile: bool,
+    /// Whether a complete reconciliation also clears the server clock halt
+    /// (`clock_check::SERVER_CLOCK_HALT`). Off by default; the driver turns
+    /// it on only in a run that measured the clock in bounds at its start
+    /// and has not latched the halt itself.
+    #[serde(skip)]
+    clear_clock_halt_on_reconcile: bool,
+    /// The bound fee schedule expired during this run
+    /// (`expire_fee_schedule`): no quote is decided again until a restart.
+    #[serde(skip)]
+    fee_schedule_expired: Option<String>,
 }
 fn enabled() -> bool {
     true
@@ -88,6 +98,8 @@ impl Session {
             model: None,
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
+            clear_clock_halt_on_reconcile: false,
+            fee_schedule_expired: None,
         })
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
@@ -190,6 +202,10 @@ impl Session {
         };
         if engine.state().model_fault.is_some() {
             return Ok(());
+        }
+        if self.fee_schedule_expired.is_some() {
+            // No decision and no rewarm; resting quotes are withdrawn.
+            return Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns);
         }
         if config.recovery.is_none()
             && let Some(reason) = engine.state().model_unavailable.clone()
@@ -701,6 +717,61 @@ impl Session {
     pub fn set_clear_shutdown_on_reconcile(&mut self, clear: bool) {
         self.clear_shutdown_on_reconcile = clear;
     }
+    /// The bound fee schedule is no longer in effect (wall clock, checked by
+    /// the service): the fee gate cannot judge quotes any more. Takes the
+    /// model-outage path once (`Event::ModelUnavailable` with `reason`, which
+    /// abandons unsent posts and amends), then holds every new decision and
+    /// withdraws resting quotes through the cancel lane for the rest of the
+    /// run: model inputs do not rewarm it. A restart refuses to start until
+    /// the configuration carries a schedule in effect. Returns whether this
+    /// call latched it.
+    pub fn expire_fee_schedule(
+        &mut self,
+        engine: &mut Engine,
+        reason: &str,
+        now_ns: u64,
+    ) -> Result<bool> {
+        if self.fee_schedule_expired.is_some() {
+            return Ok(false);
+        }
+        self.fee_schedule_expired = Some(reason.to_owned());
+        let state = engine.state();
+        if state.model_fault.is_none()
+            && state.continuous.is_some()
+            && state.continuous_state.is_some()
+        {
+            engine.apply(Event::ModelUnavailable {
+                reason: reason.to_owned(),
+                now_ns,
+            })?;
+        }
+        Ok(true)
+    }
+    /// See `expire_fee_schedule`.
+    pub fn fee_schedule_expired(&self) -> Option<&str> {
+        self.fee_schedule_expired.as_deref()
+    }
+    /// See `clear_clock_halt_on_reconcile`.
+    pub fn set_clear_clock_halt_on_reconcile(&mut self, clear: bool) {
+        self.clear_clock_halt_on_reconcile = clear;
+    }
+    /// Halts a complete reconciliation clears.
+    pub(crate) fn reconcile_clears(&self) -> Vec<&'static str> {
+        let mut halts = vec![
+            "private_evidence_invalid",
+            "private_stream_gap",
+            "private_snapshot_missing",
+            "private_connection_lost",
+            "account_refresh_required",
+        ];
+        if self.clear_shutdown_on_reconcile {
+            halts.push(mm_core::engine::SHUTDOWN_HALT);
+        }
+        if self.clear_clock_halt_on_reconcile {
+            halts.push(crate::clock_check::SERVER_CLOCK_HALT);
+        }
+        halts
+    }
     pub fn recover(
         &self,
         engine: &mut Engine,
@@ -715,17 +786,7 @@ impl Session {
             .clone()
             .ok_or("recovery report missing")?;
         if report.issues.is_empty() {
-            for reason in [
-                "private_evidence_invalid",
-                "private_stream_gap",
-                "private_snapshot_missing",
-                "private_connection_lost",
-                "account_refresh_required",
-                mm_core::engine::SHUTDOWN_HALT,
-            ] {
-                if reason == mm_core::engine::SHUTDOWN_HALT && !self.clear_shutdown_on_reconcile {
-                    continue;
-                }
+            for reason in self.reconcile_clears() {
                 if engine.state().halted.contains(reason) {
                     engine.apply(Event::ClearTrip {
                         reason: reason.into(),
@@ -986,6 +1047,47 @@ mod health_replay_tests {
         assert_eq!(
             replayed.state().system_health,
             serde_json::from_value(states.last().unwrap()["system_health"].clone()).unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod reconcile_clear_tests {
+    use super::*;
+    use crate::daemon::ConfigFile;
+
+    /// The server clock halt is cleared by a complete reconciliation only
+    /// in a run that turned the clearing on (one whose startup measurement
+    /// passed and that did not latch the halt itself); never by default.
+    #[test]
+    fn the_clock_halt_is_cleared_only_where_the_driver_allows_it() {
+        let config: ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::create(
+            &dir.path().join("core.wal"),
+            config.core.clone(),
+            config.maximum_record_bytes,
+        )
+        .unwrap();
+        config.binding.bind_engine(&mut engine).unwrap();
+        let mut session =
+            Session::new(config.binding.clone(), &engine, SupportDomain::default()).unwrap();
+        let clock = crate::clock_check::SERVER_CLOCK_HALT;
+        assert!(!session.reconcile_clears().contains(&clock));
+        assert!(
+            !session
+                .reconcile_clears()
+                .contains(&mm_core::engine::SHUTDOWN_HALT)
+        );
+        session.set_clear_clock_halt_on_reconcile(true);
+        assert!(session.reconcile_clears().contains(&clock));
+        session.set_clear_clock_halt_on_reconcile(false);
+        assert!(!session.reconcile_clears().contains(&clock));
+        assert!(
+            session
+                .reconcile_clears()
+                .contains(&"private_connection_lost")
         );
     }
 }

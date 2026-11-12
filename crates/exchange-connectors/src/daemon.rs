@@ -96,7 +96,13 @@ pub struct ConfigFile {
     pub maximum_batch_records: usize,
     pub maximum_record_bytes: usize,
     pub timeout_ms: u64,
+    /// Consecutive unstable connections a stream worker tolerates before it
+    /// gives up and the service stops. Planned rotations and overload
+    /// resubscriptions do not count (`stream::run_with_clock`).
     pub reconnects: u32,
+    /// A connection ready for at least this long clears that count.
+    #[serde(default = "default_reconnect_reset_after_ms")]
+    pub reconnect_reset_after_ms: u64,
     pub private: bool,
     /// Interval between client WebSocket pings; on a quiet market the pong is
     /// the only evidence that the connection is alive, so the feed health TTL
@@ -438,6 +444,9 @@ fn default_ping_interval_ms() -> u64 {
         .ping_interval
         .as_millis() as u64
 }
+fn default_reconnect_reset_after_ms() -> u64 {
+    stream::DEFAULT_RECONNECT_RESET_AFTER.as_millis() as u64
+}
 fn default_silence_timeout_ms() -> u64 {
     ConfigFile::default_stream_tuning()
         .silence_timeout
@@ -594,6 +603,7 @@ impl ConfigFile {
         stream::Tuning {
             ping_interval: Duration::from_millis(self.ping_interval_ms),
             silence_timeout: Duration::from_millis(self.silence_timeout_ms),
+            reconnect_reset_after: Duration::from_millis(self.reconnect_reset_after_ms),
             ..Self::default_stream_tuning()
         }
     }
@@ -626,6 +636,9 @@ impl ConfigFile {
         let ttl = self.core.safety_policy.health_ttl_ms;
         if ping == 0 {
             return Err("ping_interval_ms must be positive".into());
+        }
+        if self.reconnect_reset_after_ms == 0 {
+            return Err("reconnect_reset_after_ms must be positive".into());
         }
         if silence <= ping {
             return Err(format!(
@@ -663,6 +676,14 @@ impl ConfigFile {
                 .map_err(|_| "invalid UTC clock")?
                 .as_millis(),
         )?;
+        self.core.requests.budget.validate_throttle()?;
+        if self
+            .execution
+            .as_ref()
+            .is_some_and(|e| e.clock_check_interval_ms == 0)
+        {
+            return Err("execution.clock_check_interval_ms must be positive".into());
+        }
         if self.public_overload.window_ms == 0 || self.public_overload.maximum_backlog_ms == 0 {
             return Err("public_overload window_ms and maximum_backlog_ms must be positive".into());
         }
@@ -1230,14 +1251,15 @@ pub(crate) fn run_with_clock(
             } else {
                 restart_public.clone()
             },
+            overload: if private {
+                overload_private.clone()
+            } else {
+                overload_public.clone()
+            },
             stop: stop.clone(),
             tuning: config.stream_tuning(),
         };
-        let overload = if private {
-            overload_private.clone()
-        } else {
-            overload_public.clone()
-        };
+        let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {
             let result = registry
                 .get(options.venue.name())
@@ -1926,6 +1948,33 @@ pub(crate) fn run_with_clock(
                         .map_err(|_| "reactor clock overflow")?,
                 )
                 .ok_or("reactor clock overflow")?;
+            // The fee gate's schedule is valid by the wall clock, which the
+            // kernel cannot see: checked every turn, latched for the run.
+            if let Some(reason) = fee_schedule_lapse(&config.binding, wall() / 1_000_000)
+                && session.expire_fee_schedule(&mut engine, &reason, now)?
+            {
+                commit(&journal, &mut engine)?;
+                runlog.emit(
+                    Log::new(Category::Gate, Reason::FeeScheduleExpired)
+                        .wal_seq(engine.state().sequence)
+                        .value(
+                            "expires_ms",
+                            config
+                                .binding
+                                .contract
+                                .fee_schedule
+                                .as_ref()
+                                .and_then(|f| f.expires_ms)
+                                .unwrap_or(0),
+                        )
+                        .detail(&reason),
+                );
+                alerts.emit(
+                    crate::alerts::Kind::FeeScheduleExpired,
+                    &reason,
+                    Some(engine.state().sequence),
+                );
+            }
             let no_backlog = drained < config.maximum_batch_records && !checkpoint_cut;
             if no_backlog
                 && shutdown_deadline.is_none()
@@ -2195,6 +2244,115 @@ pub fn public_resubscribe_required(state: &mm_core::engine::State, receive_ns: u
             .as_ref()
             .is_none_or(|h| !h.book.is_usable(receive_ns))
 }
+/// Why the bound fee schedule is not in effect at wall time `wall_ms`, if it
+/// is not: expired, or (the wall clock stepped back) not yet effective.
+pub(crate) fn fee_schedule_lapse(binding: &Binding, wall_ms: u64) -> Option<String> {
+    let fees = binding.contract.fee_schedule.as_ref()?;
+    if let Some(expires) = fees.expires_ms.filter(|e| *e <= wall_ms) {
+        return Some(format!(
+            "fee schedule version {} expired at {expires} ms; new quotes are held and \
+             resting quotes withdrawn until a restart with a schedule in effect",
+            fees.version
+        ));
+    }
+    (fees.effective_ms > wall_ms).then(|| {
+        format!(
+            "fee schedule version {} is not in effect before {} ms; new quotes are held \
+             and resting quotes withdrawn until a restart with a schedule in effect",
+            fees.version, fees.effective_ms
+        )
+    })
+}
+/// Operator instructions for `clear_request_cooldown`, printed with its result.
+pub const CLEAR_COOLDOWN_GUIDE: &str = "Releases a persisted rate-limit cooldown so the \
+service may send requests again. Use it only when the venue limit is known to be lifted: the \
+cooldown's end has passed at the venue, or the venue confirmed the IP ban is over. Requests \
+during a ban lengthen it. Stop the service first (this command needs the core WAL's writer \
+lock). Read the recorded end from the service's refusal (`cooldown is recorded until server \
+time <ms>`) and pass exactly that value with --blocked-until-ms, with a --note saying why the \
+limit is known to be lifted. Refused while compliance_halt.json exists. The release is a core \
+WAL record (ClearRequestCooldown, with the note), a runlog event request_cooldown_cleared and a \
+cooldown_cleared alert. The next throttle starts its cooldown from the first step again.";
+/// What `clear_request_cooldown` released.
+#[derive(Debug, Serialize)]
+pub struct CooldownCleared {
+    pub cleared: bool,
+    pub blocked_until_ms: u64,
+    pub wal_seq: u64,
+    pub note: String,
+    pub guide: &'static str,
+}
+/// Offline operator release of a persisted rate-limit cooldown (see
+/// `CLEAR_COOLDOWN_GUIDE`). The service must be stopped: the core WAL is
+/// resumed under its writer lock, strictly (a torn tail is refused, not
+/// repaired), and the release appended as `Event::ClearRequestCooldown`.
+/// Nothing is sent to any venue.
+pub fn clear_request_cooldown(
+    config: &ConfigFile,
+    blocked_until_ms: u64,
+    note: &str,
+) -> Result<CooldownCleared> {
+    use crate::runlog::{Category, Event as Log, Reason};
+    config.binding.validate()?;
+    // A compliance halt is not a rate limit; it has its own release.
+    crate::network::halt_file_refusal(&state_dir(config))?;
+    if let Some(sink) = &config.alerts {
+        sink.validate()?;
+    }
+    let mut engine = Engine::resume_report(
+        &config.core_wal,
+        config.maximum_record_bytes,
+        mm_core::journal::TailPolicy::Strict,
+    )?
+    .engine;
+    config.binding.check_state(engine.state())?;
+    engine.apply(Event::ClearRequestCooldown {
+        blocked_until_ms,
+        note: note.to_owned(),
+    })?;
+    engine.commit_pending()?;
+    let wal_seq = engine.state().sequence;
+    let detail = format!("cleared cooldown until {blocked_until_ms} ms: {note}");
+    if let Some(runlog) = &config.runlog {
+        match crate::runlog::start(
+            runlog,
+            Instant::now(),
+            wall_ns(),
+            crate::runlog::Meta {
+                version: env!("CARGO_PKG_VERSION"),
+                config_hash: crate::hash(&serde_json::to_vec(config).unwrap_or_default()),
+                pid: std::process::id(),
+            },
+        ) {
+            Ok((log, guard)) => {
+                log.emit(
+                    Log::new(Category::Gate, Reason::RequestCooldownCleared)
+                        .wal_seq(wal_seq)
+                        .value("blocked_until_ms", blocked_until_ms)
+                        .detail(&detail),
+                );
+                let _ = guard.finish(Duration::from_secs(2));
+            }
+            Err(reason) => eprintln!("run log unavailable: {reason}"),
+        }
+    }
+    if let Some(sink) = &config.alerts {
+        let (alerts, guard) = crate::alerts::start(
+            sink,
+            config.binding.venue.name(),
+            &config.binding.contract.identity.instrument,
+        )?;
+        alerts.emit(crate::alerts::Kind::CooldownCleared, &detail, Some(wal_seq));
+        let _ = guard.finish(Duration::from_secs(2));
+    }
+    Ok(CooldownCleared {
+        cleared: true,
+        blocked_until_ms,
+        wal_seq,
+        note: note.to_owned(),
+        guide: CLEAR_COOLDOWN_GUIDE,
+    })
+}
 /// Directory holding `compliance_halt.json`: next to the core WAL.
 pub fn state_dir(config: &ConfigFile) -> PathBuf {
     match config.core_wal.parent() {
@@ -2360,6 +2518,18 @@ mod safe_exit_tests {
         let age = build["maximum_market_age_ns"].as_u64().unwrap();
         assert!(super::validate_execution_freshness(execution, Some(age)).is_err());
     }
+
+    #[test]
+    fn the_clock_check_interval_defaults_to_five_minutes_and_must_be_positive() {
+        let mut config = execution(2_000, true);
+        assert_eq!(
+            config.execution.as_ref().unwrap().clock_check_interval_ms,
+            300_000
+        );
+        config.execution.as_mut().unwrap().clock_check_interval_ms = 0;
+        let refused = config.validate().unwrap_err();
+        assert!(refused.contains("clock_check_interval_ms"), "{refused}");
+    }
 }
 
 #[cfg(test)]
@@ -2488,6 +2658,7 @@ mod stream_config_tests {
             include_str!("../../../examples/kraken-service.json"),
             include_str!("../../../examples/binance-service.json"),
             include_str!("../../../examples/kraken-shadow.json"),
+            include_str!("../../../examples/binance-shadow.json"),
         ] {
             let v: serde_json::Value = serde_json::from_str(text).unwrap();
             for key in [
@@ -2495,6 +2666,7 @@ mod stream_config_tests {
                 "maximum_batch_records",
                 "ping_interval_ms",
                 "silence_timeout_ms",
+                "reconnect_reset_after_ms",
                 "wal_group_commit",
                 "public_overload",
                 "clock_jump",
@@ -2513,17 +2685,51 @@ mod stream_config_tests {
             config.validate().unwrap();
             assert_eq!(config.queue_capacity, super::DEFAULT_QUEUE_CAPACITY);
         }
+        for text in [
+            include_str!("../../../examples/kraken-shadow.json"),
+            include_str!("../../../examples/binance-shadow.json"),
+        ] {
+            let shadow: super::ConfigFile = serde_json::from_str(text).unwrap();
+            assert_eq!(shadow.binding.environment, crate::Environment::Live);
+            assert!(!shadow.private);
+            assert!(shadow.execution.is_none() && shadow.model_release.is_none());
+            assert!(shadow.control_socket.is_none());
+            assert!(shadow.runlog.is_some());
+            let alerts = shadow.alerts.as_ref().unwrap();
+            assert!(alerts.command.is_none());
+            let caps = &shadow.binding.contract.capabilities;
+            assert!(
+                !(caps.post_only
+                    || caps.cancel
+                    || caps.reduce_only_limit
+                    || caps.reduce_only_market
+                    || caps.amend_loses_priority)
+            );
+            assert!(shadow.binding.contract.fee_schedule.is_none());
+            shadow.validate_venue_rules(1_000).unwrap();
+        }
+    }
+
+    /// The Binance shadow budgets by the venue's own usage headers, each
+    /// dimension with the window its name states.
+    #[test]
+    fn the_binance_shadow_budgets_by_the_venue_usage_headers() {
         let shadow: super::ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/kraken-shadow.json")).unwrap();
-        assert_eq!(shadow.binding.environment, crate::Environment::Live);
-        assert!(!shadow.private);
-        assert!(shadow.execution.is_none() && shadow.model_release.is_none());
-        assert!(shadow.control_socket.is_none());
-        assert!(shadow.runlog.is_some());
-        let alerts = shadow.alerts.as_ref().unwrap();
-        assert!(alerts.command.is_none());
-        let caps = &shadow.binding.contract.capabilities;
-        assert!(!(caps.post_only || caps.cancel || caps.reduce_only_limit));
+            serde_json::from_str(include_str!("../../../examples/binance-shadow.json")).unwrap();
+        assert_eq!(shadow.binding.venue, crate::Venue::Binance);
+        let limits = &shadow.core.requests.budget.limits;
+        for (name, window) in [
+            ("x-mbx-used-weight-1m", 60_000),
+            ("x-mbx-order-count-10s", 10_000),
+            ("x-mbx-order-count-1m", 60_000),
+        ] {
+            assert_eq!(limits[name].window_ms, window, "{name}");
+            assert_eq!(crate::rest::counter_window_ms(name), Some(window));
+        }
+        assert!(limits.keys().all(|k| k.starts_with("x-mbx-")));
+        for costs in shadow.core.requests.command_costs.values() {
+            assert!(costs.keys().all(|k| limits.contains_key(k)));
+        }
     }
 
     #[test]
@@ -2573,6 +2779,36 @@ mod stream_config_tests {
         v["silence_timeout_ms"] = 180_000.into();
         v["core"]["safety_policy"]["health_ttl_ms"] = 90_000.into();
         refused(v, "Kraken");
+    }
+
+    #[test]
+    fn the_reconnect_reset_bound_is_a_positive_service_setting() {
+        let mut v = example();
+        v["reconnect_reset_after_ms"] = 0.into();
+        refused(v, "reconnect_reset_after_ms");
+        // The throttle policy must outlast the longest budget window.
+        let mut v = example();
+        v["core"]["requests"]["budget"]["throttle"]["maximum_ms"] = 60_000.into();
+        refused(v, "throttle policy");
+        let mut v = example();
+        v["reconnect_reset_after_ms"] = 60_000.into();
+        let tuning = config(v).stream_tuning();
+        assert_eq!(
+            tuning.reconnect_reset_after,
+            std::time::Duration::from_secs(60)
+        );
+        let mut v = example();
+        v.as_object_mut()
+            .unwrap()
+            .remove("reconnect_reset_after_ms");
+        assert_eq!(
+            config(v).stream_tuning().reconnect_reset_after,
+            crate::stream::DEFAULT_RECONNECT_RESET_AFTER
+        );
+        assert_eq!(
+            crate::stream::DEFAULT_RECONNECT_RESET_AFTER,
+            std::time::Duration::from_millis(300_000)
+        );
     }
 }
 
@@ -3164,6 +3400,91 @@ mod public_restart_tests {
     }
 
     static WALL_OFFSET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The fee schedule is checked against the wall clock every turn: when it
+    /// expires mid-run the service latches it once (the session holds new
+    /// quotes and withdraws resting ones), logs and alerts it. A restart
+    /// with the expired schedule refuses to start.
+    #[test]
+    fn a_fee_schedule_expiring_mid_run_is_latched_logged_and_alerted() {
+        use std::sync::atomic::Ordering;
+        let t = tempfile::tempdir().unwrap();
+        let wall_ms = super::wall_ns() / 1_000_000;
+        let expires = wall_ms + 3_600_000;
+        let schedule = serde_json::json!({
+            "venue": "kraken", "instrument": "PF_XBTUSD", "account": "synthetic",
+            "source": "synthetic test schedule", "version": 3,
+            "effective_ms": 1, "expires_ms": expires,
+            "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
+            "fee_currency": "USD", "eligible": true, "rounding_scale": 8
+        });
+        let config = checkpointed(t.path(), |v| {
+            v["alerts"] = serde_json::json!({"file": t.path().join("alerts.jsonl")});
+            v["core_wal_checkpoint"]["enabled"] = false.into();
+            v["binding"]["contract"]["fee_schedule"] = schedule.clone();
+            v["core"]["contract"]["fee_schedule"] = schedule.clone();
+        });
+        static FEE_WALL_OFFSET_NS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let script: Script = |options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            std::thread::sleep(Duration::from_millis(100));
+            // The wall clock passes the expiry (two hours on).
+            FEE_WALL_OFFSET_NS.store(7_200 * 1_000_000_000, Ordering::Relaxed);
+            let until = Instant::now() + Duration::from_secs(10);
+            while !options.stop.load(Ordering::Relaxed) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register("kraken".into(), Box::new(Scripted(script)));
+        let wall = || super::wall_ns() + FEE_WALL_OFFSET_NS.load(Ordering::Relaxed);
+        super::run_with_clock(
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap(),
+            false,
+            Some(Duration::from_millis(600)),
+            None,
+            Arc::new(registry),
+            None,
+            &wall,
+        )
+        .unwrap();
+        let log = runlog(t.path());
+        let expired: Vec<_> = log
+            .iter()
+            .filter(|r| r["reason"] == "fee_schedule_expired")
+            .collect();
+        assert_eq!(expired.len(), 1, "latched once");
+        assert!(
+            expired[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("fee schedule version 3 expired at"),
+            "{}",
+            expired[0]
+        );
+        assert_eq!(expired[0]["values"]["expires_ms"], expires);
+        let alerts = alert_lines(t.path());
+        assert_eq!(
+            alerts
+                .iter()
+                .filter(|a| a["kind"] == "fee_schedule_expired")
+                .count(),
+            1
+        );
+        // Before the expiry nothing lapsed; at and after it, it has.
+        assert!(super::fee_schedule_lapse(&config.binding, expires - 1).is_none());
+        assert!(super::fee_schedule_lapse(&config.binding, expires).is_some());
+        // Not yet effective (the wall clock stepped back) lapses too.
+        assert!(super::fee_schedule_lapse(&config.binding, 0).is_some());
+        // A restart refuses the expired schedule.
+        let mut later = serde_json::to_value(&config).unwrap();
+        later["binding"]["contract"]["fee_schedule"]["expires_ms"] = (wall_ms - 1).into();
+        later["core"]["contract"]["fee_schedule"]["expires_ms"] = (wall_ms - 1).into();
+        let later: super::ConfigFile = serde_json::from_value(later).unwrap();
+        assert!(later.validate().unwrap_err().contains("fee schedule"));
+    }
 
     /// A host sleep seen through an injected wall clock: the backlog the
     /// old connection still delivers is dropped unjournaled, the book is
@@ -4210,3 +4531,119 @@ mod overload_tests {
 #[cfg(test)]
 #[path = "daemon_throughput.rs"]
 mod throughput_tests;
+
+#[cfg(test)]
+mod cooldown_clear_tests {
+    //! The offline operator release of a persisted rate-limit cooldown.
+    use super::{ConfigFile, clear_request_cooldown};
+    use mm_core::engine::{Engine, Event};
+
+    fn config(dir: &std::path::Path) -> ConfigFile {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.join("stop").to_str().unwrap().into();
+        v["runlog"] = serde_json::json!({"directory": dir.join("runlog")});
+        v["alerts"] = serde_json::json!({"file": dir.join("alerts.jsonl")});
+        serde_json::from_value(v).unwrap()
+    }
+    /// A core WAL whose last run recorded an IP ban without Retry-After.
+    fn banned(config: &ConfigFile) -> u64 {
+        let mut engine = Engine::create(
+            &config.core_wal,
+            config.core.clone(),
+            config.maximum_record_bytes,
+        )
+        .unwrap();
+        config.binding.bind_engine(&mut engine).unwrap();
+        engine
+            .apply(Event::RequestThrottled {
+                upper_server_ms: 1_000,
+                retry_after_ms: None,
+                ban: true,
+            })
+            .unwrap();
+        engine.commit_pending().unwrap();
+        engine.state().requests.budget.blocked_until_ms
+    }
+    fn recorded(config: &ConfigFile) -> (u64, u32) {
+        let engine = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+        let budget = &engine.state().requests.budget;
+        (budget.blocked_until_ms, budget.throttle_streak)
+    }
+    fn read(path: &std::path::Path) -> String {
+        let mut text = String::new();
+        for entry in std::fs::read_dir(path).unwrap() {
+            text += &std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
+        }
+        text
+    }
+
+    #[test]
+    fn an_operator_release_is_a_core_wal_record_a_runlog_event_and_an_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let until = banned(&config);
+        assert_eq!(
+            until,
+            1_000 + mm_core::request_budget::DOCUMENTED_MAXIMUM_BAN_MS
+        );
+        let cleared = clear_request_cooldown(&config, until, "venue support confirmed").unwrap();
+        assert_eq!(cleared.blocked_until_ms, until);
+        assert!(cleared.guide.contains("--blocked-until-ms"));
+        assert_eq!(recorded(&config), (0, 0));
+        // The record itself, with its note, survives replay.
+        let core = std::fs::read(&config.core_wal).unwrap();
+        let text = String::from_utf8_lossy(&core);
+        assert!(text.contains("ClearRequestCooldown"));
+        assert!(text.contains("venue support confirmed"));
+        let alerts = std::fs::read_to_string(dir.path().join("alerts.jsonl")).unwrap();
+        assert!(alerts.contains("\"cooldown_cleared\""), "{alerts}");
+        assert!(alerts.contains("venue support confirmed"), "{alerts}");
+        let runlog = read(&dir.path().join("runlog"));
+        assert!(runlog.contains("request_cooldown_cleared"), "{runlog}");
+        // Nothing left to clear.
+        let error = clear_request_cooldown(&config, until, "again").unwrap_err();
+        assert!(error.contains("nothing was cleared"), "{error}");
+    }
+
+    #[test]
+    fn a_release_is_refused_unless_it_names_the_recorded_cooldown_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let until = banned(&config);
+        let error = clear_request_cooldown(&config, until - 1, "checked").unwrap_err();
+        assert!(error.contains("nothing was cleared"), "{error}");
+        for note in ["", "   ", "line\nbreak"] {
+            let error = clear_request_cooldown(&config, until, note).unwrap_err();
+            assert!(error.contains("operator note"), "{error}");
+        }
+        let long = "x".repeat(mm_core::engine::MAXIMUM_OPERATOR_NOTE_CHARS + 1);
+        assert!(clear_request_cooldown(&config, until, &long).is_err());
+        assert_eq!(recorded(&config), (until, 1));
+        assert!(!dir.path().join("alerts.jsonl").exists());
+    }
+
+    #[test]
+    fn a_release_is_refused_during_a_compliance_halt() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let until = banned(&config);
+        std::fs::write(dir.path().join(crate::network::HALT_FILE), b"{}").unwrap();
+        let error = clear_request_cooldown(&config, until, "checked").unwrap_err();
+        assert!(error.contains("compliance halt"), "{error}");
+        assert_eq!(recorded(&config), (until, 1));
+    }
+
+    #[test]
+    fn a_release_is_refused_while_the_service_holds_the_core_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let until = banned(&config);
+        let running = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+        assert!(clear_request_cooldown(&config, until, "checked").is_err());
+        drop(running);
+        assert_eq!(recorded(&config), (until, 1));
+    }
+}
