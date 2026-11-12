@@ -147,6 +147,13 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     }
     v["execution"] = demo["execution"].clone();
     v["execution"]["authority"] = dir.join("authority").to_str().unwrap().into();
+    // A lease of 20 s instead of the example's 4 s. The service stops on a
+    // lapsed lease, correctly; when the whole workspace's tests run in
+    // parallel the service a test runs can be starved of CPU for longer
+    // than 4 s (observed: "writer no longer owns an active lease" and
+    // "stale writer or insufficient fenced write window" in parallel
+    // runs, never in serial runs of this module). Test configuration only.
+    v["execution"]["lease_ms"] = 20_000.into();
     // health_ttl_ms (5000) must exceed refresh + cycle + ping (500) + 2 ×
     // admission (1000): 1000 + 1400 + 500 + 2000 = 4900.
     v["execution"]["recovery"]["refresh_ms"] = 1_000.into();
