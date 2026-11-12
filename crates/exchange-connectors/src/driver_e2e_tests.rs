@@ -1945,3 +1945,55 @@ fn e2e_fault_placement_lost_before_execution_stays_unknown_not_resent_unverified
     assert!(!finished.report().clean_shutdown);
     never_placed_again(&finished);
 }
+/// Scenario 6: one lot long, the mark falls until the loss passes the
+/// mandate's loss limit: `mark_loss_limit` latches the reduce tier and the
+/// kernel's exit plan sends one reduce-only sell, which the venue fills at
+/// the touch. After it only exit commands go out (no placement without
+/// reduce-only); the account ends flat and reconciled. The loss limit is
+/// lowered for the test (0.01 USDC). Loopback, not verified live.
+#[test]
+fn e2e_binance_loss_limit_exits_with_a_reduce_only_order_unverified_live() {
+    let mut run = quoting_run(
+        1,
+        |v| v.state.lock().unwrap().fill_on_accept = true,
+        |config| config.core.mandate.maximum_loss_product_atoms = 100,
+        None,
+    );
+    run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
+    let lines = runlog_lines(run.dir.path()).len();
+    wait_halt_cleared(&mut run, "account_refresh_required", lines);
+    // 99.5 to 80.0 on 0.001 BTC: 0.0195 USDC of loss.
+    run.venue.state.lock().unwrap().mark = 800;
+    run.wait("the reduce-only exit", |v| {
+        v.count("POST", "/fapi/v1/order") >= 2
+    });
+    run.wait("flat at the venue", |v| {
+        v.state.lock().unwrap().position == 0
+    });
+    let lines = runlog_lines(run.dir.path()).len();
+    wait_halt_cleared(&mut run, "account_refresh_required", lines);
+    let finished = run.finish();
+    let posts: Vec<Logged> = finished
+        .venue
+        .log()
+        .into_iter()
+        .filter(|l| l.method == "POST" && l.path == "/fapi/v1/order")
+        .collect();
+    assert_eq!(posts.len(), 2, "{}", finished.diagnostics);
+    let reduce = &posts[1];
+    assert_eq!(reduce.parameters["side"], "SELL");
+    assert_eq!(reduce.parameters["reduceOnly"], "true");
+    assert_eq!(reduce.parameters["quantity"], "0.001");
+    assert_eq!(reduce.status, 200);
+    assert!(
+        lines_of(finished.dir.path(), "halt_mark_loss_limit").len() == 1,
+        "{}",
+        finished.diagnostics
+    );
+    let engine = finished.engine();
+    assert!(engine.state().halted.contains("mark_loss_limit"));
+    assert_eq!(engine.state().ledger.position, 0);
+    assert_eq!(kernel_trades(&engine).len(), 2);
+    assert_no(&finished, &["halt_driver_failure"]);
+    quoting_invariants(&finished);
+}
