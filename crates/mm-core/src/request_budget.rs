@@ -681,6 +681,40 @@ impl RequestBudget {
             Ok(())
         })
     }
+    /// A venue usage counter reported on one response (Binance
+    /// `X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-10S`, ...). It is the
+    /// server's count for the window holding the response, somewhere in
+    /// `time`: every window `time` touches is raised to at least `used`, a
+    /// conservative upper bound that never lowers a debit. Windows already
+    /// retired are left alone, and an older `time` than the latest seen is
+    /// accepted: responses of concurrent requests arrive in any order.
+    pub fn observe(&mut self, time: TimeRange, used: &BTreeMap<String, u64>) -> Result<()> {
+        self.transact(|next| {
+            for (dimension, count) in used {
+                let width = next
+                    .limits
+                    .get(dimension)
+                    .ok_or("unknown counter dimension")?
+                    .window_ms;
+                for start in next.windows(dimension, time)? {
+                    if start
+                        .checked_add(width)
+                        .is_some_and(|end| end <= next.latest_server_lower_ms)
+                    {
+                        continue;
+                    }
+                    let usage = next
+                        .usage
+                        .entry(dimension.clone())
+                        .or_default()
+                        .entry(start)
+                        .or_default();
+                    usage.observed = usage.observed.max(*count);
+                }
+            }
+            Ok(())
+        })
+    }
     pub fn cooldown(&mut self, until_server_ms: u64) {
         self.blocked_until_ms = self.blocked_until_ms.max(until_server_ms);
     }
@@ -742,5 +776,65 @@ impl ManagedRequests {
             budget,
             command_costs,
         })
+    }
+}
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+    fn budget() -> RequestBudget {
+        let limits = BTreeMap::from([
+            (
+                "x-mbx-order-count-10s".to_owned(),
+                Limit {
+                    window_ms: 10_000,
+                    capacity: 300,
+                },
+            ),
+            (
+                "x-mbx-used-weight-1m".to_owned(),
+                Limit {
+                    window_ms: 60_000,
+                    capacity: 2400,
+                },
+            ),
+        ]);
+        RequestBudget::new(1, limits, 10, 10).unwrap()
+    }
+    fn used(name: &str, n: u64) -> BTreeMap<String, u64> {
+        BTreeMap::from([(name.to_owned(), n)])
+    }
+    #[test]
+    fn a_reported_counter_raises_every_window_the_response_may_fall_in() {
+        let mut b = budget();
+        let time = TimeRange {
+            lower_ms: 9_000,
+            upper_ms: 11_000,
+        };
+        b.observe(time, &used("x-mbx-order-count-10s", 7)).unwrap();
+        let windows = &b.usage["x-mbx-order-count-10s"];
+        assert_eq!(windows[&0].observed, 7);
+        assert_eq!(windows[&10_000].observed, 7);
+        // Never lowered by a later, smaller report.
+        b.observe(time, &used("x-mbx-order-count-10s", 3)).unwrap();
+        assert_eq!(b.usage["x-mbx-order-count-10s"][&10_000].observed, 7);
+        // An unconfigured counter is refused, the budget unchanged.
+        let before = serde_json::to_string(&b).unwrap();
+        assert!(b.observe(time, &used("x-mbx-order-count-1m", 1)).is_err());
+        assert_eq!(serde_json::to_string(&b).unwrap(), before);
+    }
+    #[test]
+    fn a_late_report_for_retired_windows_changes_nothing_and_does_not_fail() {
+        let mut b = budget();
+        b.latest_server_lower_ms = 30_000;
+        let late = TimeRange {
+            lower_ms: 1_000,
+            upper_ms: 2_000,
+        };
+        b.observe(late, &used("x-mbx-order-count-10s", 9)).unwrap();
+        assert!(!b.usage.contains_key("x-mbx-order-count-10s"));
+        // The minute window holding them is still open: it is raised.
+        b.observe(late, &used("x-mbx-used-weight-1m", 40)).unwrap();
+        assert_eq!(b.usage["x-mbx-used-weight-1m"][&0].observed, 40);
     }
 }

@@ -367,6 +367,7 @@ fn http(status: u16, body: Value) -> Result<Response> {
         status,
         body: serde_json::to_vec(&body).unwrap(),
         retry_after_seconds: None,
+        counters: Default::default(),
     })
 }
 pub(crate) fn poll(
@@ -476,6 +477,41 @@ fn binance_new_order_response_confirms_and_gtx_reject_releases() {
     assert!(!needs_recovery(&engine));
 }
 
+/// general-info: every response carries X-MBX-USED-WEIGHT-*, order responses
+/// X-MBX-ORDER-COUNT-*. A counter named like a budget dimension raises it;
+/// -1015 TOO_MANY_ORDERS refuses the order and blocks every further send.
+#[test]
+fn binance_usage_counters_and_order_rate_limit_reach_the_request_budget() {
+    let dimension = "x-mbx-order-count-10s";
+    let (_dir, mut engine, b) = attempted(Venue::Binance, |state| {
+        post(state);
+        state.requests.budget.limits.insert(
+            dimension.into(),
+            mm_core::request_budget::Limit {
+                window_ms: 10_000,
+                capacity: 300,
+            },
+        );
+    });
+    let mut response = http(200, binance_order(&b, POST, "NEW", "BUY")).unwrap();
+    response.counters = BTreeMap::from([
+        (dimension.to_owned(), 3),
+        ("x-mbx-used-weight-1m".to_owned(), 9),
+    ]);
+    poll(&mut engine, &b, Ok(response), true);
+    assert_eq!(status(&engine), CommandStatus::Confirmed);
+    let budget = &engine.state().requests.budget;
+    assert_eq!(budget.usage[dimension][&0].observed, 3);
+    assert!(!budget.usage.contains_key("x-mbx-used-weight-1m"));
+    assert_eq!(budget.blocked_until_ms, 0);
+
+    let (_dir, mut engine, b) = attempted(Venue::Binance, post);
+    let body = json!({"code":-1015,"msg":"Too many new orders; current limit is 300 orders per 10 SECOND."});
+    poll(&mut engine, &b, http(400, body), true);
+    assert_eq!(status(&engine), CommandStatus::Rejected);
+    assert_eq!(engine.state().requests.budget.blocked_until_ms, u64::MAX);
+}
+
 #[test]
 fn unproven_results_stay_unknown_and_keep_the_reservation() {
     let b = binding(Venue::Kraken);
@@ -516,6 +552,7 @@ fn unproven_results_stay_unknown_and_keep_the_reservation() {
                 status: 200,
                 body: b"<html>".to_vec(),
                 retry_after_seconds: None,
+                counters: Default::default(),
             }),
         ),
         (
@@ -526,6 +563,7 @@ fn unproven_results_stay_unknown_and_keep_the_reservation() {
                 status: 200,
                 body: vec![],
                 retry_after_seconds: None,
+                counters: Default::default(),
             }),
         ),
         ("acceptance of another order", http(200, foreign)),

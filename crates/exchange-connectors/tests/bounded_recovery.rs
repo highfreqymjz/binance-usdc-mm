@@ -161,6 +161,7 @@ fn ok(body: Value) -> Response {
         status: 200,
         body: serde_json::to_vec(&body).unwrap(),
         retry_after_seconds: None,
+        counters: Default::default(),
     }
 }
 

@@ -13,6 +13,62 @@ pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
     pub retry_after_seconds: Option<u64>,
+    /// Venue usage counters reported on this response, by lower-case header
+    /// name: Binance `x-mbx-used-weight-<n><unit>` (IP request weight, on
+    /// every response) and `x-mbx-order-count-<n><unit>` (account order
+    /// count, on order responses; not guaranteed on rejected ones).
+    /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info>
+    #[serde(default)]
+    pub counters: BTreeMap<String, u64>,
+}
+/// Binance error codes that mean a request rate limit was hit, whatever the
+/// HTTP status: -1003 TOO_MANY_REQUESTS (also "IP banned until"), -1015
+/// TOO_MANY_ORDERS. <https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code>
+const BINANCE_RATE_LIMIT_CODES: &[i64] = &[-1003, -1015];
+impl Response {
+    /// Whether this response says a venue request limit was hit: HTTP 429
+    /// (limit) or 418 (IP ban after ignoring 429s), Kraken `apiLimitExceeded`,
+    /// or a Binance rate-limit error code. Every request path then applies
+    /// one cooldown before anything else may be sent.
+    pub fn rate_limited(&self) -> bool {
+        if matches!(self.status, 418 | 429) {
+            return true;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&self.body) else {
+            return false;
+        };
+        v["error"] == "apiLimitExceeded"
+            || v["code"]
+                .as_i64()
+                .is_some_and(|code| BINANCE_RATE_LIMIT_CODES.contains(&code))
+    }
+    /// Server time before which nothing may be sent after a rate-limited
+    /// response, from the request's latest possible server time. Without a
+    /// `Retry-After` the venue gave no end: block until an operator acts.
+    pub fn cooldown_until(&self, upper_server_ms: u64) -> Option<u64> {
+        self.rate_limited().then(|| {
+            self.retry_after_seconds
+                .and_then(|s| s.checked_mul(1000))
+                .and_then(|ms| upper_server_ms.checked_add(ms))
+                .unwrap_or(u64::MAX)
+        })
+    }
+}
+/// Window length of a Binance counter header suffix such as `1m` or `10s`.
+pub fn counter_window_ms(header: &str) -> Option<u64> {
+    let suffix = header
+        .strip_prefix("x-mbx-used-weight-")
+        .or_else(|| header.strip_prefix("x-mbx-order-count-"))?;
+    let unit = suffix.chars().last()?;
+    let count: u64 = suffix[..suffix.len() - unit.len_utf8()].parse().ok()?;
+    let unit_ms = match unit {
+        's' => 1_000,
+        'm' => 60_000,
+        'h' => 3_600_000,
+        'd' => 86_400_000,
+        _ => return None,
+    };
+    count.checked_mul(unit_ms).filter(|ms| *ms > 0)
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -297,6 +353,15 @@ impl Client {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse().ok());
+        let counters = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                let name = name.as_str().to_ascii_lowercase();
+                counter_window_ms(&name)?;
+                Some((name, value.to_str().ok()?.trim().parse::<u64>().ok()?))
+            })
+            .collect();
         let body = response
             .body_mut()
             .with_config()
@@ -309,6 +374,7 @@ impl Client {
             status,
             body: body.unwrap_or_default(),
             retry_after_seconds,
+            counters,
         })
     }
 }
@@ -552,6 +618,94 @@ mod egress_tests {
             }
             assert!(edge.egress.check().is_ok());
             assert!(!edge.state.path().join(HALT_FILE).exists());
+        }
+    }
+
+    /// Header names from general-info ("X-MBX-USED-WEIGHT-(intervalNum)
+    /// (intervalLetter)", "X-MBX-ORDER-COUNT-(intervalNum)(intervalLetter)");
+    /// header case is not significant.
+    #[test]
+    fn binance_usage_headers_are_kept_by_name_and_window() {
+        let edge = edge(
+            Venue::Binance,
+            200,
+            "X-MBX-USED-WEIGHT-1M: 37\r\nx-mbx-order-count-10s: 2\r\nX-MBX-ORDER-COUNT-1M: 5\r\nx-mbx-other: 9\r\n",
+        );
+        let response = edge
+            .client
+            .query(Query::Instruments, "BTCUSDC", None, 0, None)
+            .unwrap();
+        assert_eq!(
+            response.counters,
+            BTreeMap::from([
+                ("x-mbx-order-count-10s".to_owned(), 2),
+                ("x-mbx-order-count-1m".to_owned(), 5),
+                ("x-mbx-used-weight-1m".to_owned(), 37),
+            ])
+        );
+        assert_eq!(counter_window_ms("x-mbx-order-count-10s"), Some(10_000));
+        assert_eq!(counter_window_ms("x-mbx-used-weight-1m"), Some(60_000));
+        assert_eq!(counter_window_ms("x-mbx-used-weight-1x"), None);
+        assert_eq!(counter_window_ms("x-mbx-used-weight-0m"), None);
+    }
+
+    fn reply(status: u16, body: &str, retry: Option<u64>) -> Response {
+        Response {
+            continuation_token: None,
+            complete: true,
+            status,
+            body: body.as_bytes().to_vec(),
+            retry_after_seconds: retry,
+            counters: BTreeMap::new(),
+        }
+    }
+
+    /// -1003 TOO_MANY_REQUESTS and -1015 TOO_MANY_ORDERS (error-code page)
+    /// are rate limits whatever HTTP status carries them.
+    #[test]
+    fn binance_rate_limit_codes_cool_down_whatever_the_status() {
+        for (status, body, retry, until) in [
+            (
+                429,
+                r#"{"code":-1003,"msg":"Too many requests"}"#,
+                Some(7),
+                Some(17_000),
+            ),
+            (
+                418,
+                r#"{"code":-1003,"msg":"Way too many requests; IP banned until 1."}"#,
+                None,
+                Some(u64::MAX),
+            ),
+            (
+                400,
+                r#"{"code":-1015,"msg":"Too many new orders."}"#,
+                None,
+                Some(u64::MAX),
+            ),
+            (
+                400,
+                r#"{"code":-1003,"msg":"Too many requests"}"#,
+                Some(1),
+                Some(11_000),
+            ),
+            (
+                400,
+                r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+                None,
+                None,
+            ),
+            (
+                503,
+                r#"{"code":-1008,"msg":"Request throttled by system-level protection."}"#,
+                None,
+                None,
+            ),
+            (200, r#"{"orderId":1}"#, None, None),
+        ] {
+            let r = reply(status, body, retry);
+            assert_eq!(r.cooldown_until(10_000), until, "{status} {body}");
+            assert_eq!(r.rate_limited(), until.is_some(), "{status} {body}");
         }
     }
 }

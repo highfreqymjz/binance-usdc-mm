@@ -297,6 +297,11 @@ pub enum Event {
         time: crate::request_budget::TimeRange,
         counters: Vec<crate::request_budget::CounterSnapshot>,
     },
+    /// Venue usage counters reported on one response, by budget dimension.
+    RequestObserved {
+        time: crate::request_budget::TimeRange,
+        used: std::collections::BTreeMap<String, u64>,
+    },
     ProtectRequests {
         costs: crate::request_budget::Costs,
     },
@@ -2258,6 +2263,7 @@ impl State {
             Event::RequestCounters { time, counters } => {
                 self.requests.budget.reconcile(*time, counters)?
             }
+            Event::RequestObserved { time, used } => self.requests.budget.observe(*time, used)?,
             Event::ProtectRequests { costs } => self.requests.budget.protect(costs.clone())?,
             Event::RequestCooldown { until_server_ms } => {
                 self.requests.budget.cooldown(*until_server_ms)

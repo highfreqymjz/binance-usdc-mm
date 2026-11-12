@@ -313,6 +313,7 @@ mod tests {
                 status: *status,
                 body: serde_json::to_vec(body).unwrap(),
                 retry_after_seconds: None,
+                counters: Default::default(),
             };
             let got = match classify(&b, *op, &response) {
                 Verdict::Accepted(_) => Accepted,

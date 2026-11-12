@@ -169,6 +169,7 @@ fn run(tuning: Tuning, reconnects: u32, done: impl Fn(&[Record]) -> bool) -> (Ru
                 .to_string()
                 .into_bytes(),
                 retry_after_seconds: None,
+                counters: Default::default(),
             })
         },
         |record| {
