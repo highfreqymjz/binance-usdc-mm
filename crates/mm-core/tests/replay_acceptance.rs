@@ -89,17 +89,15 @@ fn wal_replay_reproduces_identical_canonical_state() {
     let live = {
         let mut engine = Engine::create(&path, config(), 1 << 20).unwrap();
 
-        let mut epoch: u64 = 1;
         let mut receive_ns: u64 = 1_000_000_000;
-        let mut seq: u64 = 1;
         for i in 0..50u64 {
+            // The book epoch and the frame sequence both count from 1.
+            let (epoch, seq) = (i + 1, i + 1);
             let i = i as i64;
             let frame =
                 book_snapshot_frame(seq, epoch, receive_ns, 100_000 + i * 5, 100_010 + i * 5);
             engine.process(frame, seq).unwrap();
-            epoch += 1;
             receive_ns += 500_000_000;
-            seq += 1;
         }
         engine.state().clone()
     };
@@ -502,8 +500,9 @@ fn engine_next_work_is_deterministic_on_replay() {
             (Work::DecideContinuous { at_ns: x }, Work::DecideContinuous { at_ns: y }) => x == y,
             (Work::Submit { command_id: x }, Work::Submit { command_id: y }) => x == y,
             (Work::WaitUntil { at_ns: x }, Work::WaitUntil { at_ns: y }) => x == y,
-            (Work::Emergency { plan: px }, Work::Emergency { plan: py }) => {
-                px.commands.len() == py.commands.len()
+            (Work::Emergency { plan: px, exit: ex }, Work::Emergency { plan: py, exit: ey }) => {
+                ex == ey
+                    && px.commands.len() == py.commands.len()
                     && px.commands.iter().zip(py.commands.iter()).all(|(cx, cy)| {
                         cx.id == cy.id
                             && cx.after_ack == cy.after_ack
