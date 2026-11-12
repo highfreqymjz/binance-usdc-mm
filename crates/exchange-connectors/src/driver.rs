@@ -34,6 +34,13 @@ pub struct Config {
     /// (Binance; `clock_check`). Must be positive.
     #[serde(default = "default_clock_check_interval_ms")]
     pub clock_check_interval_ms: u64,
+    /// Test builds only: skip the venue request-load check
+    /// (`request_load::check`) for a test that runs on a scaled clock. The
+    /// field does not exist outside tests, so a production configuration
+    /// naming it is refused (`deny_unknown_fields`).
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unchecked_venue_load: bool,
 }
 fn default_clock_check_interval_ms() -> u64 {
     crate::clock_check::DEFAULT_CLOCK_CHECK_INTERVAL_MS
@@ -82,6 +89,20 @@ pub struct Driver {
     bootstrap_proof: Option<crate::bootstrap::Proof>,
     bootstrapped: bool,
     recovery: Option<crate::auto_recovery::Recovery>,
+    /// The light refresh in progress (`recovery.light`).
+    refresh: Option<crate::auto_recovery::Refresh>,
+    /// With light refreshes: a full cycle is needed before the next light
+    /// refresh (start of the run, a light refresh's escalation, a failed or
+    /// unconverged cycle). Cleared by a recovered full cycle.
+    full_required: bool,
+    /// Start of the last full cycle: full cycles start at most once per
+    /// `full_spacing_ms`.
+    last_full_started_ns: Option<u64>,
+    /// When a full cycle last proved the commission rate.
+    last_commission_ns: Option<u64>,
+    /// Start of the last light refresh: light refreshes start at most once
+    /// per `refresh_ms`, even when health is cleared in between.
+    last_light_started_ns: Option<u64>,
     last_recovery_ns: u64,
     /// The health observation (`observed_ns`) for which a skipped deadman
     /// renewal last forced a recovery cycle (`renewal_fits_health`).
@@ -238,6 +259,11 @@ impl Driver {
             bootstrap_proof: None,
             bootstrapped: false,
             recovery: None,
+            refresh: None,
+            full_required: true,
+            last_full_started_ns: None,
+            last_commission_ns: None,
+            last_light_started_ns: None,
             last_recovery_ns: 0,
             refresh_forced_for: None,
             renewal_deferred_until_ns: 0,
@@ -498,10 +524,12 @@ impl Driver {
         Ok(())
     }
     pub fn reset_recovery(&mut self, engine: &mut Engine) -> Result<()> {
-        self.note_recovery(engine, crate::runlog::Reason::RecoveryAbandoned);
+        self.note_abandoned_in_flight(engine, "recovery reset");
         self.reads.abandon(engine)?;
         self.protection.abandon(engine)?;
         self.recovery = None;
+        self.refresh = None;
+        self.full_required = true;
         self.last_recovery_ns = 0;
         self.invalidate_pending();
         Ok(())
@@ -512,10 +540,16 @@ impl Driver {
         }
     }
     pub fn begin_shutdown(&mut self, engine: &mut Engine) -> Result<()> {
-        self.note_recovery(engine, crate::runlog::Reason::RecoveryAbandoned);
+        self.note_abandoned_in_flight(engine, STOP_ABANDONED);
         self.invalidate_pending();
         self.reads.abandon(engine)?;
         self.recovery = None;
+        self.refresh = None;
+        // A clean stop needs a full reconciliation after it began
+        // (`daemon::shutdown_is_clean`): the next cycle is a full one, once,
+        // without waiting for `full_spacing_ms`.
+        self.full_required = true;
+        self.last_full_started_ns = None;
         self.last_recovery_ns = 0;
         self.config.emergency_only = true;
         Ok(())
@@ -659,6 +693,109 @@ impl Driver {
             );
         }
         Ok(false)
+    }
+    /// Which cycle to start now, if any. Without light refreshes: a full
+    /// cycle when `due` and the backoff allows, as before. With them: a light
+    /// refresh when `due` and `auto_recovery::refresh_refusal` allows one;
+    /// otherwise a full cycle, once the backoff and `full_spacing_ms` allow.
+    /// A full cycle that is needed but not yet allowed waits: meanwhile
+    /// health is not renewed and runs out, the safe direction.
+    fn next_cycle(
+        &self,
+        engine: &Engine,
+        session: &Session,
+        now: u64,
+        due: bool,
+    ) -> Result<Option<Cycle>> {
+        let Some(light) = &self.config.recovery.light else {
+            return Ok((due && self.backoff.ready(now)).then_some(Cycle::Full));
+        };
+        if !self.full_required
+            && crate::auto_recovery::refresh_refusal(
+                engine.state(),
+                session,
+                &self.config.recovery,
+                now,
+            )
+            .is_ok()
+        {
+            // At most one per `refresh_ms` (the request budget is sized on
+            // it), whatever cleared health in between.
+            let refresh = self
+                .config
+                .recovery
+                .refresh_ms
+                .checked_mul(1_000_000)
+                .ok_or("refresh interval overflow")?;
+            let spaced = self
+                .last_light_started_ns
+                .is_none_or(|started| now.saturating_sub(started) >= refresh);
+            return Ok((due && spaced).then_some(Cycle::Light));
+        }
+        let spacing = light
+            .full_spacing_ms
+            .checked_mul(1_000_000)
+            .ok_or("full spacing overflow")?;
+        let spaced = self
+            .last_full_started_ns
+            .is_none_or(|started| now.saturating_sub(started) >= spacing);
+        Ok((spaced && self.backoff.ready(now)).then_some(Cycle::Full))
+    }
+    /// Whether the next full cycle reads the commission rate: always without
+    /// light refreshes; with them, when no full cycle of this run proved it
+    /// within `commission_refresh_ms`.
+    fn commission_due(&self, now: u64) -> Result<bool> {
+        let Some(light) = &self.config.recovery.light else {
+            return Ok(true);
+        };
+        let period = light
+            .commission_refresh_ms
+            .checked_mul(1_000_000)
+            .ok_or("commission refresh overflow")?;
+        Ok(self
+            .last_commission_ns
+            .is_none_or(|at| now.saturating_sub(at) >= period))
+    }
+    /// The cycle in flight, if any, is given up (`detail` says why): its
+    /// runlog record, marked `light` for a light refresh.
+    fn note_abandoned_in_flight(&mut self, engine: &Engine, detail: &str) {
+        if self.refresh.is_some() {
+            self.note_refresh(
+                engine,
+                crate::runlog::Reason::RecoveryAbandoned,
+                Some(detail),
+            );
+        } else if self.recovery_round.is_some() {
+            self.note_recovery_failed(engine, detail);
+        }
+    }
+    /// A light refresh's runlog record: the recovery reasons, marked
+    /// `light` = 1.
+    fn note_refresh(
+        &mut self,
+        engine: &Engine,
+        reason: crate::runlog::Reason,
+        detail: Option<&str>,
+    ) {
+        use crate::runlog::{Category, Event};
+        let service = engine.state().last_service_id;
+        let mut event = Event::new(Category::Recovery, reason)
+            .wal_seq(engine.state().sequence)
+            .value("light", 1u64);
+        if reason == crate::runlog::Reason::RecoveryStarted {
+            self.recovery_round = Some((Instant::now(), service));
+        } else if let Some((started, first)) = self.recovery_round.take() {
+            event = event
+                .value(
+                    "duration_ns",
+                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                )
+                .value("requests", service.saturating_sub(first));
+        }
+        if let Some(detail) = detail {
+            event = event.detail(detail);
+        }
+        self.runlog.emit(event);
     }
     pub fn mutation_inflight(&self) -> bool {
         self.dispatch.is_some() || self.protection.write_pending()
@@ -920,19 +1057,37 @@ impl Driver {
             // Trip already invalidates health. Persistent operational halts
             // (shutdown/takeover) must not cause an endless recovery loop after
             // a successful account check and starve the safety continuation.
-            let needs_recovery = self.backoff.ready(now)
-                && (engine.state().health.is_none()
-                    || now.saturating_sub(self.last_recovery_ns) >= interval);
-            if needs_recovery && self.recovery.is_none() {
-                self.recovery = Some(crate::auto_recovery::Recovery::new(
-                    session.binding.clone(),
-                    self.config.recovery.clone(),
-                    now,
-                    timestamp,
-                )?);
-                self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
+            let due = engine.state().health.is_none()
+                || now.saturating_sub(self.last_recovery_ns) >= interval;
+            if self.recovery.is_none() && self.refresh.is_none() {
+                match self.next_cycle(engine, session, now, due)? {
+                    Some(Cycle::Full) => {
+                        let mut recovery = crate::auto_recovery::Recovery::new(
+                            session.binding.clone(),
+                            self.config.recovery.clone(),
+                            now,
+                            timestamp,
+                        )?;
+                        if !self.commission_due(now)? {
+                            recovery = recovery.without_commission();
+                        }
+                        self.recovery = Some(recovery);
+                        self.last_full_started_ns = Some(now);
+                        self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
+                    }
+                    Some(Cycle::Light) => {
+                        self.refresh = Some(crate::auto_recovery::Refresh::new(
+                            &session.binding,
+                            self.config.recovery.clone(),
+                            now,
+                        )?);
+                        self.last_light_started_ns = Some(now);
+                        self.note_refresh(engine, crate::runlog::Reason::RecoveryStarted, None);
+                    }
+                    None => {}
+                }
             }
-            if let Some(mut recovery) = self.recovery.take() {
+            if self.recovery.is_some() || self.refresh.is_some() {
                 let strategy = if self.config.emergency_only {
                     Some(
                         now.checked_add(
@@ -963,6 +1118,57 @@ impl Driver {
                     proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
                     reads: Some(&mut self.reads),
                 };
+                if let Some(mut refresh) = self.refresh.take() {
+                    let progress = match refresh.step(engine, session, &mut io, strategy) {
+                        Ok(progress) => progress,
+                        Err(reason)
+                            if reason == crate::service::READ_PENDING
+                                || budget_refused(&reason) =>
+                        {
+                            self.refresh = Some(refresh);
+                            return Ok(crate::session::Step::NeedsEvidence(
+                                mm_core::engine::Work::Reconcile,
+                            ));
+                        }
+                        Err(reason) if recovery_cycle_failed(&reason) => {
+                            // Nothing was renewed; a full cycle is next.
+                            self.reads.abandon(engine)?;
+                            self.full_required = true;
+                            self.last_recovery_ns = 0;
+                            self.note_refresh(
+                                engine,
+                                crate::runlog::Reason::RecoveryAbandoned,
+                                Some(&reason),
+                            );
+                            return Ok(crate::session::Step::Progress);
+                        }
+                        Err(reason) => return Err(reason),
+                    };
+                    match progress {
+                        crate::auto_recovery::RefreshProgress::Pending => {
+                            self.refresh = Some(refresh)
+                        }
+                        crate::auto_recovery::RefreshProgress::Renewed => {
+                            self.last_recovery_ns = now;
+                            self.note_refresh(
+                                engine,
+                                crate::runlog::Reason::RecoveryCompleted,
+                                None,
+                            );
+                        }
+                        crate::auto_recovery::RefreshProgress::Escalate(reason) => {
+                            self.full_required = true;
+                            self.last_recovery_ns = 0;
+                            self.note_refresh(
+                                engine,
+                                crate::runlog::Reason::RecoveryAccountChanged,
+                                Some(&reason),
+                            );
+                        }
+                    }
+                    return Ok(crate::session::Step::Progress);
+                }
+                let mut recovery = self.recovery.take().ok_or("recovery absent")?;
                 let progress = match recovery.step(engine, session, &mut io, strategy) {
                     Ok(progress) => progress,
                     Err(reason)
@@ -983,6 +1189,7 @@ impl Driver {
                         // resting orders to the venue countdown.
                         self.reads.abandon(engine)?;
                         self.last_recovery_ns = 0;
+                        self.full_required = true;
                         let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
                         self.note_recovery_failed(engine, &reason);
                         if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
@@ -999,6 +1206,10 @@ impl Driver {
                     crate::auto_recovery::Progress::Recovered => {
                         self.last_recovery_ns = now;
                         self.backoff.recovered();
+                        self.full_required = false;
+                        if recovery.reads_commission() {
+                            self.last_commission_ns = Some(now);
+                        }
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
                     }
                     crate::auto_recovery::Progress::AccountChanged => {
@@ -1007,6 +1218,7 @@ impl Driver {
                         // closed without a record recovery can read) would
                         // otherwise rerun every cycle without pause.
                         self.last_recovery_ns = 0;
+                        self.full_required = true;
                         let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryAccountChanged);
                         if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
@@ -1175,6 +1387,14 @@ pub(crate) fn recovery_cycle_failed(reason: &str) -> bool {
     )
 }
 
+/// Detail of the `recovery_abandoned` record of a cycle the stop gave up.
+pub const STOP_ABANDONED: &str = "service stopping";
+/// The kind of recovery cycle `Driver::next_cycle` starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cycle {
+    Full,
+    Light,
+}
 /// Halt latched once `MAXIMUM_UNCONVERGED_CYCLES` recovery cycles in a row
 /// ended in `AccountChanged`: the account could not be verified for that
 /// long. Like any halt it stops new risk and the kernel's exit cancels

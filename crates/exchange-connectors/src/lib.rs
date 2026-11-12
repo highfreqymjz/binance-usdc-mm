@@ -161,6 +161,8 @@ pub mod history_facts;
 
 pub mod auto_recovery;
 
+pub mod request_load;
+
 pub mod watchdog;
 
 pub mod broker;

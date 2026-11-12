@@ -546,12 +546,20 @@ pub fn validate_execution_freshness(
 ///   `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms`
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
-/// - Recovery cycles start at most once per `refresh_ms`, each sending at
-///   least `auto_recovery::minimum_queries_per_cycle` queries. With the
-///   deadman renewals they may take at most three quarters of every budget
-///   dimension they are charged to, leaving the rest to orders and cancels;
-///   a cycle that waits for budget runs past `maximum_cycle_ms` and stops
-///   the service.
+/// - Without `recovery.light`, recovery cycles start at most once per
+///   `refresh_ms`, each sending at least
+///   `auto_recovery::minimum_queries_per_cycle` queries. With it, a light
+///   refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
+///   most once per `refresh_ms`, a full cycle (without the commission read)
+///   at most once per `full_spacing_ms` and the commission read at most
+///   once per `commission_refresh_ms`. With the deadman renewals they may
+///   take at most three quarters of every configured budget dimension they
+///   are charged to, leaving the rest to orders and cancels; a cycle that
+///   waits for budget runs past `maximum_cycle_ms` and is abandoned.
+/// - The same load, at the venue's documented per-endpoint costs, fits in
+///   three quarters of every venue rate-limit pool (`request_load::check`):
+///   the configured budget charges every read the same `query` cost, the
+///   venue does not.
 pub fn validate_execution_timing(
     config: &ConfigFile,
     execution: &crate::driver::Config,
@@ -632,7 +640,30 @@ pub fn validate_execution_timing(
         }
     }
     let interval = core.safety_policy.renewal_interval_ms();
-    let queries = crate::auto_recovery::minimum_queries_per_cycle(&config.binding);
+    #[cfg(test)]
+    let unchecked = execution.unchecked_venue_load;
+    #[cfg(not(test))]
+    let unchecked = false;
+    if !unchecked {
+        crate::request_load::check(&config.binding, recovery, interval)?;
+    }
+    // (what, queries each, period): the cycles that start at most once per
+    // period.
+    let binding = &config.binding;
+    let full = crate::auto_recovery::full_queries_without_commission(binding);
+    let commission = u64::from(crate::auto_recovery::reads_commission(binding));
+    let cycles: Vec<(&str, u64, u64)> = match &recovery.light {
+        None => vec![("recovery cycles", full + commission, recovery.refresh_ms)],
+        Some(light) => vec![
+            (
+                "light refreshes",
+                crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH,
+                recovery.refresh_ms,
+            ),
+            ("full cycles", full, light.full_spacing_ms),
+            ("commission reads", commission, light.commission_refresh_ms),
+        ],
+    };
     let query_costs = core
         .requests
         .command_costs
@@ -644,14 +675,18 @@ pub fn validate_execution_timing(
         .get(mm_core::service::Kind::Deadman.cost_key())
         .ok_or("missing deadman request costs")?;
     for (dimension, limit) in &core.requests.budget.limits {
-        let cycles = (limit.window_ms / recovery.refresh_ms.max(1)).saturating_add(1);
+        let query = query_costs.get(dimension).copied().unwrap_or(0);
+        let mut parts = Vec::new();
+        let mut reads = 0u64;
+        for (what, queries, period) in &cycles {
+            let count = (limit.window_ms / period.max(&1)).saturating_add(1);
+            let cost = query.saturating_mul(*queries).saturating_mul(count);
+            reads = reads.saturating_add(cost);
+            parts.push(format!(
+                "{count} {what} of at least {queries} queries ({cost})"
+            ));
+        }
         let renewals = (limit.window_ms / interval.max(1)).saturating_add(1);
-        let reads = query_costs
-            .get(dimension)
-            .copied()
-            .unwrap_or(0)
-            .saturating_mul(queries)
-            .saturating_mul(cycles);
         let deadman = deadman_costs
             .get(dimension)
             .copied()
@@ -661,9 +696,12 @@ pub fn validate_execution_timing(
         if load > limit.capacity / 4 * 3 {
             return Err(format!(
                 "execution.recovery.refresh_ms ({}) against budget {dimension} ({} per {} ms): \
-                 {cycles} recovery cycles of at least {queries} queries ({reads}) and {renewals} \
-                 deadman renewals ({deadman}) take {load}, more than three quarters",
-                recovery.refresh_ms, limit.capacity, limit.window_ms
+                 {} and {renewals} deadman renewals ({deadman}) take {load}, more than three \
+                 quarters",
+                recovery.refresh_ms,
+                limit.capacity,
+                limit.window_ms,
+                parts.join(", ")
             ));
         }
     }
@@ -3038,6 +3076,55 @@ mod execution_timing_tests {
             &config,
             &["maximum_cycle_ms (2000)", "ping_interval_ms (2000)"],
         );
+    }
+
+    /// Review 7 (C1): the Binance execution example (demo, emergency_only,
+    /// light refreshes between spaced full cycles) passes every check, at
+    /// the documented venue weights too. Not verified live.
+    #[test]
+    fn the_binance_demo_execution_example_passes_every_check() {
+        let config: super::ConfigFile = serde_json::from_str(include_str!(
+            "../../../examples/binance-demo-execution.json"
+        ))
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.binding.venue, crate::Venue::Binance);
+        assert_eq!(config.binding.environment, crate::Environment::Demo);
+        let execution = config.execution.as_ref().unwrap();
+        assert!(execution.emergency_only);
+        let loads = crate::request_load::loads(
+            &config.binding,
+            &execution.recovery,
+            config.core.safety_policy.renewal_interval_ms(),
+        );
+        // 61 × 12 + 7 × 73 + 1 × 20 + 20 × 10 = 1463 of the allowed 1800.
+        assert_eq!(loads[0].total, 1_463, "{}", loads[0].describe());
+        // Without light refreshes the same timing is far above the limit.
+        let mut legacy: super::ConfigFile = serde_json::from_str(include_str!(
+            "../../../examples/binance-demo-execution.json"
+        ))
+        .unwrap();
+        legacy.execution.as_mut().unwrap().recovery.light = None;
+        let error = legacy.validate().unwrap_err();
+        assert!(error.contains("61 Full × 73"), "{error}");
+        assert!(error.contains("allowed 1800"), "{error}");
+    }
+
+    /// Review 7 (C1): the Kraken example's previous recovery (a full cycle
+    /// every 400 ms) is refused by the /history pool; with light refreshes
+    /// and full cycles 45 s apart it fits.
+    #[test]
+    fn the_kraken_demo_needs_light_refreshes_for_its_history_pool() {
+        let config = demo_execution();
+        config.validate().unwrap();
+        let mut legacy = demo_execution();
+        legacy.execution.as_mut().unwrap().recovery.light = None;
+        let error = legacy.validate().unwrap_err();
+        assert!(
+            error.contains("kraken /history (100 per 600000 ms)"),
+            "{error}"
+        );
+        assert!(error.contains("1501 Full × 5 = 7505"), "{error}");
     }
 
     #[test]

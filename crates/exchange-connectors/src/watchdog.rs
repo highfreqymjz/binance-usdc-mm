@@ -39,8 +39,8 @@ pub fn run(
 }
 /// `run`, stopped while it waits for the primary's lease by `stop` (the
 /// flag the signal handler sets; tests pass their own). Once the lease is
-/// taken the takeover runs as the service, which reads the handler's flag
-/// itself (`daemon::run_claimed`).
+/// taken the takeover runs as the service, whose production entry reads the
+/// handler's flag itself.
 fn run_until(
     mut config: ConfigFile,
     emergency_wal: PathBuf,

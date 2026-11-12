@@ -146,6 +146,15 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     // admission (1000): 1000 + 1400 + 500 + 2000 = 4900.
     v["execution"]["recovery"]["refresh_ms"] = 1_000.into();
     v["execution"]["recovery"]["maximum_cycle_ms"] = 1_400.into();
+    // Light refreshes every second, full cycles at most every 6 s: at the
+    // documented Binance weights 61 × 12 + 11 × 73 + 1 × 20 + 20 × 10 =
+    // 1755 of the allowed 1800 per minute (`request_load`).
+    v["execution"]["recovery"]["light"] = serde_json::json!({
+        "full_refresh_ms": 6_000,
+        "full_spacing_ms": 6_000,
+        "full_valid_ms": 11_000,
+        "commission_refresh_ms": 600_000
+    });
     for key in [
         "private",
         "timeout_ms",
@@ -831,7 +840,6 @@ fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
     let reasons = finished.runlog_reasons();
     for bad in [
         "deadman_renewal_lost",
-        "recovery_abandoned",
         "recovery_mismatch",
         "halt_driver_failure",
     ] {
@@ -841,6 +849,18 @@ fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
             finished.diagnostics
         );
     }
+    // A cycle is given up only by the stop (the one in flight then).
+    let abandoned: Vec<_> = runlog_lines(finished.dir.path())
+        .into_iter()
+        .filter(|l| l["reason"] == "recovery_abandoned")
+        .collect();
+    assert!(
+        abandoned
+            .iter()
+            .all(|l| l["detail"] == crate::driver::STOP_ABANDONED),
+        "{abandoned:?}\n{}",
+        finished.diagnostics
+    );
     // Market frames no longer restart recovery: one at start, then one per
     // `refresh_ms` at most (plus the one in flight at the stop).
     let refresh = finished
@@ -1093,7 +1113,18 @@ fn e2e_fault_unconverged_recovery_latches_a_bounded_halt_then_clears_unverified_
         Inject::Status(500),
     );
     let mut config = config(dir.path());
-    config.execution.as_mut().unwrap().recovery.refresh_ms = 100;
+    let execution = config.execution.as_mut().unwrap();
+    execution.recovery.refresh_ms = 100;
+    // Full cycles 1.5 s apart: eight failures fit the wait bound. At the
+    // documented Binance weights this is far above the venue limit, so the
+    // venue load check is skipped (test builds only).
+    execution.recovery.light = Some(crate::auto_recovery::LightPolicy {
+        full_refresh_ms: 1_500,
+        full_spacing_ms: 1_500,
+        full_valid_ms: 6_500,
+        commission_refresh_ms: 600_000,
+    });
+    execution.unchecked_venue_load = true;
     config
         .core
         .requests
@@ -1254,4 +1285,218 @@ fn e2e_fault_listen_key_failure_is_retried_unverified_live() {
         .position(|l| l.path == "/fapi/v1/listenKey" && l.status == 200);
     assert!(first_signed > second_key, "{}", finished.diagnostics);
     finished.assert_durable_before_send();
+}
+
+/// Runlog recovery completions: `(light, line index)`.
+fn completions(lines: &[serde_json::Value]) -> Vec<(bool, usize)> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l["reason"] == "recovery_completed")
+        .map(|(i, l)| (l["values"]["light"] == 1, i))
+        .collect()
+}
+fn light_completions(run: &Run) -> usize {
+    completions(&runlog_lines(run.dir.path()))
+        .iter()
+        .filter(|(light, _)| *light)
+        .count()
+}
+
+/// Review 7 (C1): between full reconciliations (at most one per
+/// `full_spacing_ms`) light refreshes renew account health: they read the
+/// account, positions, open orders and mark only, and the deadman keeps
+/// being renewed on that health. History, income and the commission rate
+/// are read by full cycles only (the commission once per
+/// `commission_refresh_ms`). Loopback, not verified live.
+#[test]
+fn e2e_light_refreshes_renew_health_between_full_cycles_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let light = config
+        .execution
+        .as_ref()
+        .unwrap()
+        .recovery
+        .light
+        .clone()
+        .unwrap();
+    let mut run = Run::start(venue, dir, config);
+    run.wait_with("two full cycles and three light refreshes", |run| {
+        let done = completions(&runlog_lines(run.dir.path()));
+        done.iter().filter(|(l, _)| !*l).count() >= 2
+            && done.iter().filter(|(l, _)| *l).count() >= 3
+    });
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let lines = runlog_lines(finished.dir.path());
+    let done = completions(&lines);
+    let full = done.iter().filter(|(l, _)| !*l).count();
+    let lights = done.iter().filter(|(l, _)| *l).count();
+    assert!(
+        lights >= 3 && full >= 2,
+        "{done:?}\n{}",
+        finished.diagnostics
+    );
+    let venue = &finished.venue;
+    // Each full cycle reads history once; light refreshes never do. The
+    // stop's own full cycle may add one.
+    let income = venue.count("GET", "/fapi/v1/income");
+    assert!(income >= full && income <= full + 1, "{income} vs {full}");
+    assert_eq!(venue.count("GET", "/fapi/v1/commissionRate"), 1);
+    assert!(venue.count("GET", "/fapi/v3/account") >= 2 * full + lights);
+    // Full cycles at least full_spacing_ms apart (lower bound, measured),
+    // until the stop: a clean stop runs one full cycle at once.
+    let stop_ms = lines
+        .iter()
+        .find(|l| l["reason"] == "halt_shutdown_requested")
+        .and_then(|l| l["wall_ms"].as_u64())
+        .unwrap();
+    let starts: Vec<u64> = venue
+        .log()
+        .into_iter()
+        .filter(|l| l.path == "/fapi/v1/accountConfig" && l.at_ms < stop_ms)
+        .map(|l| l.at_ms)
+        .collect();
+    for pair in starts.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= light.full_spacing_ms - 50,
+            "{starts:?}\n{}",
+            finished.diagnostics
+        );
+    }
+    // Health from light refreshes kept the deadman renewed.
+    assert!(venue.count("POST", "/fapi/v1/countdownCancelAll") >= 2);
+    assert_eq!(venue.state.lock().unwrap().countdown_fired, 0);
+    assert!(
+        !finished
+            .runlog_reasons()
+            .iter()
+            .any(|r| r == "halt_driver_failure"),
+        "{}",
+        finished.diagnostics
+    );
+    finished.assert_durable_before_send();
+}
+
+/// Review 7 (C1): a private stream drop is never renewed by a light
+/// refresh: from the latched `private_connection_lost` until the full
+/// reconciliation that clears it, no light refresh completes. Loopback,
+/// not verified live.
+#[test]
+fn e2e_a_private_drop_waits_for_a_full_reconciliation_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_with("a light refresh", |run| light_completions(run) >= 1);
+    run.venue.drop_private();
+    run.wait_runlog("halt_private_connection_lost", 1);
+    let cleared = |run: &Run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .any(|l| l["reason"] == "halt_cleared" && l["detail"] == "private_connection_lost")
+    };
+    run.wait_with("the latch cleared by a full reconciliation", cleared);
+    let finished = run.finish();
+    let lines = runlog_lines(finished.dir.path());
+    let latched = lines
+        .iter()
+        .position(|l| l["reason"] == "halt_private_connection_lost")
+        .unwrap();
+    let clear = lines
+        .iter()
+        .position(|l| l["reason"] == "halt_cleared" && l["detail"] == "private_connection_lost")
+        .unwrap();
+    let between: Vec<_> = completions(&lines)
+        .into_iter()
+        .filter(|(_, i)| *i > latched && *i < clear)
+        .collect();
+    assert!(
+        between.iter().all(|(light, _)| !light),
+        "a light refresh completed while the private stream was not covered: \
+         {between:?}\n{}",
+        finished.diagnostics
+    );
+    // The clear follows a full cycle's completion.
+    assert!(
+        completions(&lines)
+            .iter()
+            .any(|(light, i)| !light && *i > latched && *i <= clear + 1),
+        "{}",
+        finished.diagnostics
+    );
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    finished.assert_durable_before_send();
+}
+
+/// Review 7 (C1): the venue's wallet changes with no private event (cash
+/// this system cannot explain). The next light refresh finds the
+/// difference, latches `account_refresh_required` (no new risk) and
+/// escalates; no light refresh completes after that, and the full cycles
+/// keep finding the difference (the account stays unreconciled). Loopback,
+/// not verified live.
+#[test]
+fn e2e_a_light_refresh_difference_latches_and_escalates_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_with("a light refresh", |run| light_completions(run) >= 1);
+    run.venue.state.lock().unwrap().wallet += 1_000_000;
+    let escalated = |run: &Run| {
+        runlog_lines(run.dir.path()).iter().any(|l| {
+            l["reason"] == "recovery_account_changed"
+                && l["values"]["light"] == 1
+                && l["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("equivalent_cash_difference"))
+        })
+    };
+    run.wait_with("the light refresh escalation", escalated);
+    run.wait_runlog("halt_account_refresh_required", 1);
+    let lights = light_completions(&run);
+    // At least one full cycle after the escalation, which does not reconcile.
+    run.wait_with("a full cycle after the escalation", |run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .filter(|l| l["reason"] == "recovery_account_changed" && l["values"]["light"] != 1)
+            .count()
+            >= 1
+    });
+    let finished = run.finish();
+    let lines = runlog_lines(finished.dir.path());
+    let at = lines
+        .iter()
+        .position(|l| l["reason"] == "recovery_account_changed" && l["values"]["light"] == 1)
+        .unwrap();
+    assert!(
+        completions(&lines).iter().all(|(_, i)| *i < at),
+        "nothing completed after the difference\n{}",
+        finished.diagnostics
+    );
+    assert_eq!(lights, light_completions_in(&lines));
+    assert!(
+        finished
+            .engine()
+            .state()
+            .halted
+            .contains("account_refresh_required")
+            || finished
+                .engine()
+                .state()
+                .halted
+                .contains("reconciliation_required")
+    );
+    assert!(
+        !finished.report().clean_shutdown,
+        "the account never reconciled"
+    );
+}
+fn light_completions_in(lines: &[serde_json::Value]) -> usize {
+    completions(lines)
+        .iter()
+        .filter(|(light, _)| *light)
+        .count()
 }

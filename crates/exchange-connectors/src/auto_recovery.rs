@@ -63,10 +63,46 @@ pub struct Policy {
     pub inception_ms: u64,
     pub retained_since_ms: u64,
     pub maximum_pages: usize,
+    /// Without `light`: the period of full recovery cycles. With it: the
+    /// period of light refreshes (`Refresh`), which renew account health.
     pub refresh_ms: u64,
     pub health_ttl_ms: u64,
     pub maximum_cycle_ms: u64,
+    /// Split recovery: light refreshes every `refresh_ms`, full
+    /// reconciliations on their own, longer cadence. Absent: every cycle is
+    /// a full one, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<LightPolicy>,
 }
+/// Cadence of full reconciliations when light refreshes renew health
+/// between them. A light refresh reads only the current state (account,
+/// positions, open orders, mark) and renews health only while the last
+/// clean full reconciliation is younger than `full_valid_ms`, no halt a
+/// full reconciliation clears is latched (private stream gap or loss,
+/// account_refresh_required, ...) and the private stream showed no
+/// account event during its reads. Anything else is a full one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightPolicy {
+    /// A full reconciliation is due this long after the last clean one
+    /// completed; light refreshes stop renewing health from then on.
+    pub full_refresh_ms: u64,
+    /// Full cycles start at most once per this period, whatever triggers
+    /// them (schedule, account event, a light refresh's difference, a
+    /// failed cycle): the request budget is sized on it.
+    pub full_spacing_ms: u64,
+    /// The longest age of the last clean full reconciliation at which
+    /// health is still granted; a light refresh's health never outlasts it.
+    pub full_valid_ms: u64,
+    /// Binance with a bound fee schedule: a full reconciliation reads the
+    /// account's commission rate only when the last read is this old.
+    pub commission_refresh_ms: u64,
+}
+/// The longest `LightPolicy::full_valid_ms`: account history, fees and
+/// funding are re-read at least every 15 minutes.
+pub const MAXIMUM_FULL_VALID_MS: u64 = 15 * 60_000;
+/// The longest `LightPolicy::commission_refresh_ms`.
+pub const MAXIMUM_COMMISSION_REFRESH_MS: u64 = 24 * 3_600_000;
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         if self.inception_ms < self.retained_since_ms
@@ -76,6 +112,50 @@ impl Policy {
             || self.maximum_cycle_ms == 0
         {
             return Err("invalid recovery coverage/freshness policy".into());
+        }
+        if let Some(light) = &self.light {
+            light.validate(self)?;
+        }
+        Ok(())
+    }
+}
+impl LightPolicy {
+    fn validate(&self, policy: &Policy) -> Result<()> {
+        let LightPolicy {
+            full_refresh_ms: full,
+            full_spacing_ms: spacing,
+            full_valid_ms: valid,
+            commission_refresh_ms: commission,
+        } = *self;
+        let refresh = policy.refresh_ms;
+        if spacing <= refresh || spacing <= policy.maximum_cycle_ms {
+            return Err(format!(
+                "recovery.light.full_spacing_ms ({spacing}) must exceed recovery.refresh_ms \
+                 ({refresh}) and recovery.maximum_cycle_ms ({})",
+                policy.maximum_cycle_ms
+            ));
+        }
+        if full < spacing {
+            return Err(format!(
+                "recovery.light.full_refresh_ms ({full}) is below full_spacing_ms ({spacing})"
+            ));
+        }
+        // The last light refresh before a full one is due may grant health
+        // for health_ttl_ms; it must not be cut short by the cap.
+        let needed = full.saturating_add(policy.health_ttl_ms);
+        if valid < needed || valid > MAXIMUM_FULL_VALID_MS {
+            return Err(format!(
+                "recovery.light.full_valid_ms ({valid}) must be at least full_refresh_ms \
+                 ({full}) + recovery.health_ttl_ms ({}) = {needed} and at most \
+                 {MAXIMUM_FULL_VALID_MS}",
+                policy.health_ttl_ms
+            ));
+        }
+        if commission < spacing || commission > MAXIMUM_COMMISSION_REFRESH_MS {
+            return Err(format!(
+                "recovery.light.commission_refresh_ms ({commission}) must be at least \
+                 full_spacing_ms ({spacing}) and at most {MAXIMUM_COMMISSION_REFRESH_MS}"
+            ));
         }
         Ok(())
     }
@@ -87,13 +167,24 @@ impl Policy {
 /// rate when a fee schedule is bound. Order lookups and further history
 /// pages come on top.
 pub fn minimum_queries_per_cycle(binding: &Binding) -> u64 {
-    let common = 10;
+    full_queries_without_commission(binding) + u64::from(reads_commission(binding))
+}
+/// `minimum_queries_per_cycle` without the commission read.
+pub fn full_queries_without_commission(binding: &Binding) -> u64 {
     if binding.venue == Venue::Binance {
-        common + 2 + u64::from(binding.contract.fee_schedule.is_some())
+        12
     } else {
-        common
+        10
     }
 }
+/// Whether full cycles read the account's commission rate (Binance with a
+/// bound fee schedule).
+pub fn reads_commission(binding: &Binding) -> bool {
+    binding.venue == Venue::Binance && binding.contract.fee_schedule.is_some()
+}
+/// The `query` requests one light refresh sends (`Refresh::step`): account,
+/// positions, open orders and the mark.
+pub const LIGHT_QUERIES_PER_REFRESH: u64 = 4;
 pub trait Io {
     fn query(
         &mut self,
@@ -172,6 +263,9 @@ pub struct Recovery {
     /// History kinds whose shards were not all read to their end (the page
     /// budget ran out): reported to the kernel as not complete.
     incomplete: BTreeSet<&'static str>,
+    /// Whether this cycle reads the commission rate (when a fee schedule is
+    /// bound); `without_commission` turns it off.
+    read_commission: bool,
 }
 /// Private source cursors (kernel frame counts) of `state`, excluding the
 /// recovery's own history source.
@@ -237,7 +331,18 @@ impl Recovery {
             watermarks_before: None,
             transport_after_reads: None,
             incomplete: BTreeSet::new(),
+            read_commission: true,
         })
+    }
+    /// This cycle does not read the commission rate: a recent one proved the
+    /// bound fee schedule (`LightPolicy::commission_refresh_ms`).
+    pub fn without_commission(mut self) -> Self {
+        self.read_commission = false;
+        self
+    }
+    /// Whether this cycle reads the commission rate.
+    pub fn reads_commission(&self) -> bool {
+        self.read_commission
     }
     pub fn step(
         &mut self,
@@ -302,7 +407,7 @@ impl Recovery {
                     &symbol.body,
                 )?);
                 // Without a schedule the fee gate already withholds quotes.
-                self.stage = if binding.contract.fee_schedule.is_some() {
+                self.stage = if binding.contract.fee_schedule.is_some() && self.read_commission {
                     Stage::Commission
                 } else {
                     Stage::AccountBefore
@@ -421,32 +526,7 @@ impl Recovery {
             Stage::Mark => {
                 let r = io.query(engine, binding, Query::Mark, None)?;
                 self.hashes.push(crate::hash(&r.body));
-                let v: Value =
-                    serde_json::from_slice(&r.body).map_err(|_| "invalid mark response")?;
-                let value = if binding.venue == Venue::Kraken {
-                    let mut it = v["tickers"]
-                        .as_array()
-                        .ok_or("missing tickers")?
-                        .iter()
-                        .filter(|t| {
-                            t["symbol"].as_str() == Some(&binding.contract.identity.instrument)
-                        });
-                    let t = it.next().ok_or("mark instrument missing")?;
-                    if it.next().is_some() {
-                        return Err("duplicate mark instrument".into());
-                    }
-                    &t["markPrice"]
-                } else {
-                    if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
-                        return Err("foreign mark instrument".into());
-                    }
-                    &v["markPrice"]
-                };
-                let mark = crate::decimal(value, binding.contract.units().price_decimals)?;
-                if mark <= 0 {
-                    return Err("invalid mark price".into());
-                }
-                self.mark = Some(mark);
+                self.mark = Some(decode_mark(binding, &r.body)?);
                 self.stage = Stage::Commit;
             }
             Stage::Commit => {
@@ -607,7 +687,7 @@ impl Recovery {
                 }
                 let mut hashes = self.hashes.clone();
                 hashes.extend(before.evidence_hashes);
-                hashes.extend(after.evidence_hashes);
+                hashes.extend(after.evidence_hashes.iter().cloned());
                 let report = session.recover(
                     engine,
                     Coverage {
@@ -661,35 +741,18 @@ impl Recovery {
                                 .ok_or("health TTL overflow")?,
                         )
                         .ok_or("health TTL overflow")?;
-                    let last_private = engine
-                        .state()
-                        .source_sequences
-                        .get("private/transport")
-                        .ok_or("private transport absent")?;
-                    let _ = last_private; // Transport freshness is verified by the service driver.
-                    if strategy_until <= now {
-                        return Err("model/policy permit expired during recovery".into());
-                    }
-                    let version = engine
-                        .state()
-                        .sequence
-                        .checked_add(1)
-                        .ok_or("account fact version overflow")?;
-                    engine.apply(Event::Health(AccountHealth {
-                        observed_ns: now,
-                        valid_until_ns: until,
-                        mark_price: self.mark.ok_or("mark absent")?,
-                        equity: after.equity,
-                        free_margin: after.free_margin,
-                        reconciled_position: after.position,
-                        facts_version: version,
-                        public_valid_until_ns: public_until,
-                        private_valid_until_ns: private_until,
-                        strategy_valid_until_ns: until.min(strategy_until),
-                        transport_valid_until_ns: public_until.min(private_until),
-                        book_epoch: engine.state().book.epoch,
-                        book_sequence: engine.state().book.sequence,
-                    }))?;
+                    grant_health(
+                        engine,
+                        Grant {
+                            now,
+                            until,
+                            mark: self.mark.ok_or("mark absent")?,
+                            account: &after,
+                            public_until,
+                            private_until,
+                            strategy_until,
+                        },
+                    )?;
                 }
                 self.stage = Stage::Done;
                 return Ok(Progress::Recovered);
@@ -697,6 +760,418 @@ impl Recovery {
             Stage::Done => return Ok(Progress::Recovered),
         }
         Ok(Progress::Pending)
+    }
+}
+
+fn decode_mark(binding: &Binding, body: &[u8]) -> Result<i64> {
+    let v: Value = serde_json::from_slice(body).map_err(|_| "invalid mark response")?;
+    let value = if binding.venue == Venue::Kraken {
+        let mut it = v["tickers"]
+            .as_array()
+            .ok_or("missing tickers")?
+            .iter()
+            .filter(|t| t["symbol"].as_str() == Some(&binding.contract.identity.instrument));
+        let t = it.next().ok_or("mark instrument missing")?;
+        if it.next().is_some() {
+            return Err("duplicate mark instrument".into());
+        }
+        &t["markPrice"]
+    } else {
+        if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
+            return Err("foreign mark instrument".into());
+        }
+        &v["markPrice"]
+    };
+    let mark = crate::decimal(value, binding.contract.units().price_decimals)?;
+    if mark <= 0 {
+        return Err("invalid mark price".into());
+    }
+    Ok(mark)
+}
+/// The account health a clean cycle grants.
+struct Grant<'a> {
+    now: u64,
+    /// End of the account health itself.
+    until: u64,
+    mark: i64,
+    account: &'a account::Observation,
+    public_until: u64,
+    private_until: u64,
+    strategy_until: u64,
+}
+fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
+    let Grant {
+        now,
+        until,
+        mark,
+        account,
+        public_until,
+        private_until,
+        strategy_until,
+    } = grant;
+    // Transport freshness is verified by the service driver.
+    engine
+        .state()
+        .source_sequences
+        .get("private/transport")
+        .ok_or("private transport absent")?;
+    if strategy_until <= now {
+        return Err("model/policy permit expired during recovery".into());
+    }
+    let version = engine
+        .state()
+        .sequence
+        .checked_add(1)
+        .ok_or("account fact version overflow")?;
+    engine.apply(Event::Health(AccountHealth {
+        observed_ns: now,
+        valid_until_ns: until,
+        mark_price: mark,
+        equity: account.equity,
+        free_margin: account.free_margin,
+        reconciled_position: account.position,
+        facts_version: version,
+        public_valid_until_ns: public_until,
+        private_valid_until_ns: private_until,
+        strategy_valid_until_ns: until.min(strategy_until),
+        transport_valid_until_ns: public_until.min(private_until),
+        book_epoch: engine.state().book.epoch,
+        book_sequence: engine.state().book.sequence,
+    }))?;
+    Ok(())
+}
+
+/// Why a light refresh cannot renew account health now: a full
+/// reconciliation is needed instead. `Ok` when it can.
+///
+/// A light refresh proves only the current state. It renews health only
+/// while: light refreshes are configured; the kernel's last reconciliation
+/// was a full one without issues, completed less than `full_refresh_ms`
+/// ago and, with one cycle to spare, less than `full_valid_ms` ago; no
+/// halt a full reconciliation clears is latched (`reconciliation_required`,
+/// `account_refresh_required`, private stream gap, loss, unanchored or
+/// missing snapshot, account modes unproven, recovery not converging, and
+/// the restart halts `Session::reconcile_clears` names); and the private
+/// stream is ready. A private stream gap therefore never renews health by
+/// a light refresh: every gap latches one of those halts until a full
+/// reconciliation clears it.
+pub fn refresh_refusal(
+    state: &mm_core::engine::State,
+    session: &Session,
+    policy: &Policy,
+    now_ns: u64,
+) -> std::result::Result<(), String> {
+    let light = policy
+        .light
+        .as_ref()
+        .ok_or("light refreshes are not configured")?;
+    for halt in std::iter::once("reconciliation_required").chain(session.reconcile_clears()) {
+        if state.halted.contains(halt) {
+            return Err(format!("halt {halt} needs a full reconciliation"));
+        }
+    }
+    let report = state
+        .recovery
+        .as_ref()
+        .filter(|r| r.issues.is_empty())
+        .ok_or("no clean full reconciliation")?;
+    let ms = |v: u64| v.saturating_mul(1_000_000);
+    let age = now_ns.saturating_sub(report.completed_ns);
+    if now_ns < report.completed_ns || age >= ms(light.full_refresh_ms) {
+        return Err("a full reconciliation is due".into());
+    }
+    if age.saturating_add(ms(policy.maximum_cycle_ms)) >= ms(light.full_valid_ms) {
+        return Err("the last full reconciliation is too old for a light refresh".into());
+    }
+    if !session.private_ready() {
+        return Err("private stream not ready".into());
+    }
+    Ok(())
+}
+/// End of a light refresh's account health: `health_ttl_ms` from `now_ns`,
+/// but never past `full_valid_ms` after the last clean full reconciliation
+/// completed (`full_completed_ns`).
+pub fn light_health_until(now_ns: u64, policy: &Policy, full_completed_ns: u64) -> Result<u64> {
+    let light = policy
+        .light
+        .as_ref()
+        .ok_or("light refreshes are not configured")?;
+    let ttl = now_ns
+        .checked_add(
+            policy
+                .health_ttl_ms
+                .checked_mul(1_000_000)
+                .ok_or("health TTL overflow")?,
+        )
+        .ok_or("health TTL overflow")?;
+    let cap = full_completed_ns
+        .checked_add(
+            light
+                .full_valid_ms
+                .checked_mul(1_000_000)
+                .ok_or("full validity overflow")?,
+        )
+        .ok_or("full validity overflow")?;
+    Ok(ttl.min(cap))
+}
+/// Private account cursors (kernel frame counts) of `state`: the private
+/// sources that carry account, order and fill events, not the transport
+/// heartbeat and not the recovery's own history.
+fn account_cursors(state: &mm_core::engine::State) -> BTreeMap<String, u64> {
+    let mut cursors = private_cursors(state);
+    cursors.remove("private/transport");
+    cursors
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshProgress {
+    Pending,
+    /// The current state agrees with the kernel; health was renewed (when
+    /// a strategy permit was given).
+    Renewed,
+    /// A full reconciliation is needed. When the refresh found a
+    /// difference with the kernel (or account activity during its reads)
+    /// it latched `account_refresh_required` first, so no new risk follows
+    /// before the full reconciliation.
+    Escalate(String),
+}
+#[derive(Clone, Copy)]
+enum RefreshStage {
+    Account,
+    Positions,
+    ActiveOrders,
+    Mark,
+    Commit,
+    Done,
+}
+/// One light refresh: the current-state reads only (account, positions,
+/// open orders, mark; `LIGHT_QUERIES_PER_REFRESH`), compared with the
+/// kernel. No history, fees, funding, account modes or rules are read, and
+/// nothing is applied to the kernel but the renewed health or the latch.
+/// The invariants: a difference latches `account_refresh_required` and
+/// escalates; any private account event between the first read and the
+/// commit escalates the same way; the commit waits for a private frame
+/// after the reads, as a full cycle does; nothing is renewed while a full
+/// reconciliation is needed (`refresh_refusal`); and the renewed health
+/// ends no later than `full_valid_ms` after the last full reconciliation
+/// (`light_health_until`).
+pub struct Refresh {
+    policy: Policy,
+    stage: RefreshStage,
+    started_ns: u64,
+    account: Option<Response>,
+    positions: Option<Response>,
+    active_orders: Vec<crate::private::Order>,
+    hashes: Vec<String>,
+    mark: Option<i64>,
+    cursors_before: Option<BTreeMap<String, u64>>,
+    transport_after_reads: Option<u64>,
+}
+impl Refresh {
+    pub fn new(binding: &Binding, policy: Policy, started_ns: u64) -> Result<Self> {
+        policy.validate()?;
+        binding.validate()?;
+        if policy.light.is_none() {
+            return Err("light refreshes are not configured".into());
+        }
+        Ok(Self {
+            policy,
+            stage: RefreshStage::Account,
+            started_ns,
+            account: None,
+            positions: None,
+            active_orders: vec![],
+            hashes: vec![],
+            mark: None,
+            cursors_before: None,
+            transport_after_reads: None,
+        })
+    }
+    fn escalate(engine: &mut Engine, reason: String) -> Result<RefreshProgress> {
+        engine.apply(Event::Trip {
+            reason: "account_refresh_required".into(),
+        })?;
+        Ok(RefreshProgress::Escalate(reason))
+    }
+    pub fn step(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        io: &mut impl Io,
+        strategy_valid_until_ns: Option<u64>,
+    ) -> Result<RefreshProgress> {
+        let now = io.now_ns()?;
+        if now < self.started_ns
+            || now - self.started_ns
+                > self
+                    .policy
+                    .maximum_cycle_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("recovery deadline overflow")?
+        {
+            return Err("recovery cycle exceeded declared time bound".into());
+        }
+        let binding = &session.binding.clone();
+        match self.stage {
+            RefreshStage::Account => {
+                if self.cursors_before.is_none() {
+                    if let Err(reason) = refresh_refusal(engine.state(), session, &self.policy, now)
+                    {
+                        self.stage = RefreshStage::Done;
+                        return Ok(RefreshProgress::Escalate(reason));
+                    }
+                    self.cursors_before = Some(account_cursors(engine.state()));
+                }
+                self.account = Some(io.query(engine, binding, Query::Account, None)?);
+                self.stage = RefreshStage::Positions;
+            }
+            RefreshStage::Positions => {
+                self.positions = Some(io.query(engine, binding, Query::Positions, None)?);
+                self.stage = RefreshStage::ActiveOrders;
+            }
+            RefreshStage::ActiveOrders => {
+                let response = io.query(engine, binding, Query::OpenOrders, None)?;
+                self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
+                self.hashes.push(crate::hash(&response.body));
+                self.transport_after_reads = Some(
+                    engine
+                        .state()
+                        .source_sequences
+                        .get("private/transport")
+                        .map_or(0, |(n, _)| *n),
+                );
+                self.stage = RefreshStage::Mark;
+            }
+            RefreshStage::Mark => {
+                let r = io.query(engine, binding, Query::Mark, None)?;
+                self.hashes.push(crate::hash(&r.body));
+                self.mark = Some(decode_mark(binding, &r.body)?);
+                self.stage = RefreshStage::Commit;
+            }
+            RefreshStage::Commit => {
+                if !session.private_ready() {
+                    return Ok(RefreshProgress::Pending);
+                }
+                // A halt latched during the reads (a private gap, an
+                // account event) needs the full reconciliation it names.
+                if let Err(reason) = refresh_refusal(engine.state(), session, &self.policy, now) {
+                    self.stage = RefreshStage::Done;
+                    return Ok(RefreshProgress::Escalate(reason));
+                }
+                let before = self
+                    .cursors_before
+                    .as_ref()
+                    .ok_or("pre-read cursors absent")?;
+                if account_cursors(engine.state()) != *before {
+                    self.stage = RefreshStage::Done;
+                    return Self::escalate(
+                        engine,
+                        "private account event during the light refresh".into(),
+                    );
+                }
+                let transport_after = self
+                    .transport_after_reads
+                    .ok_or("post-read transport cursor absent")?;
+                let watermarks = overlap_watermarks(before, transport_after)?;
+                if engine
+                    .state()
+                    .source_sequences
+                    .get("private/transport")
+                    .is_none_or(|(n, _)| *n < watermarks["private/transport"])
+                {
+                    return Ok(RefreshProgress::Pending);
+                }
+                let ttl = self
+                    .policy
+                    .health_ttl_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("transport TTL overflow")?;
+                let Some((public_until, private_until)) = session.transport_deadlines(ttl) else {
+                    return Ok(RefreshProgress::Pending);
+                };
+                if now >= public_until || now >= private_until {
+                    return Ok(RefreshProgress::Pending);
+                }
+                let observed = account::decode(
+                    binding,
+                    &self.account.as_ref().ok_or("account absent")?.body,
+                    &self.positions.as_ref().ok_or("positions absent")?.body,
+                )?;
+                let (own, external): (Vec<_>, Vec<_>) =
+                    self.active_orders.iter().cloned().partition(|o| {
+                        o.client_id
+                            .as_deref()
+                            .is_some_and(|c| binding.order_id(c).is_ok())
+                    });
+                self.stage = RefreshStage::Done;
+                if !external.is_empty() {
+                    return Self::escalate(
+                        engine,
+                        "an open order this system did not place".into(),
+                    );
+                }
+                let mut hashes = self.hashes.clone();
+                hashes.extend(observed.evidence_hashes.iter().cloned());
+                // A comparison only: the snapshot is never applied, so it
+                // claims no history coverage in the WAL. The completeness
+                // flags are set so that only state differences are reported.
+                let snapshot = crate::reconcile::snapshot(
+                    binding,
+                    engine.state(),
+                    Coverage {
+                        started_ns: self.started_ns,
+                        completed_ns: now,
+                        private_watermarks: watermarks,
+                        fills_complete: true,
+                        cash_complete: true,
+                        orders_complete: true,
+                        equivalent_cash: observed.equivalent_cash,
+                        equivalent_cash_tolerance: observed.equivalent_cash_tolerance,
+                        position: observed.position,
+                        evidence_hashes: hashes,
+                    },
+                    &own,
+                );
+                let issues =
+                    match snapshot.and_then(|s| mm_core::recovery::reconcile(engine.state(), &s)) {
+                        Ok(report) => report.issues,
+                        Err(reason) => vec![reason],
+                    };
+                if !issues.is_empty() {
+                    return Self::escalate(
+                        engine,
+                        format!(
+                            "light refresh differs from the kernel: {}",
+                            issues.join(", ")
+                        ),
+                    );
+                }
+                if let Some(strategy_until) = strategy_valid_until_ns {
+                    let full = engine
+                        .state()
+                        .recovery
+                        .as_ref()
+                        .ok_or("no full reconciliation")?
+                        .completed_ns;
+                    grant_health(
+                        engine,
+                        Grant {
+                            now,
+                            until: light_health_until(now, &self.policy, full)?,
+                            mark: self.mark.ok_or("mark absent")?,
+                            account: &observed,
+                            public_until,
+                            private_until,
+                            strategy_until,
+                        },
+                    )?;
+                }
+                return Ok(RefreshProgress::Renewed);
+            }
+            RefreshStage::Done => {
+                return Err("light refresh already finished".into());
+            }
+        }
+        Ok(RefreshProgress::Pending)
     }
 }
 
@@ -1005,6 +1480,7 @@ mod tests {
             refresh_ms: 1,
             health_ttl_ms: 2,
             maximum_cycle_ms: 1,
+            light: None,
         };
         let end = 1_010 * day;
         assert_eq!(
@@ -1031,7 +1507,7 @@ mod tests {
         let late = Policy {
             retained_since_ms: 1_100 * day,
             inception_ms: 1_100 * day,
-            ..policy
+            ..policy.clone()
         };
         // A watermark older than a re-baselined inception clamps to inception.
         assert_eq!(
@@ -1122,5 +1598,161 @@ mod venue_close_tests {
                 "{pending:?} {records:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    //! Review 7 (C1): the full-reconciliation interval bounds light
+    //! refreshes. In-process state only; not verified live.
+    use super::*;
+    use mm_core::engine::State;
+
+    const S: u64 = 1_000_000_000;
+
+    fn policy() -> Policy {
+        Policy {
+            inception_ms: 0,
+            retained_since_ms: 0,
+            maximum_pages: 10,
+            refresh_ms: 1_000,
+            health_ttl_ms: 5_000,
+            maximum_cycle_ms: 1_400,
+            light: Some(LightPolicy {
+                full_refresh_ms: 30_000,
+                full_spacing_ms: 10_000,
+                full_valid_ms: 35_000,
+                commission_refresh_ms: 600_000,
+            }),
+        }
+    }
+    /// A kernel whose last full reconciliation completed cleanly at
+    /// `completed_ns`, and a session with its private stream up.
+    fn reconciled(dir: &std::path::Path, completed_ns: u64) -> (Engine, Session) {
+        let v: Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
+        let mut state = State::new(serde_json::from_value(v["core"].clone()).unwrap()).unwrap();
+        state.halted.clear();
+        state.recovery = Some(mm_core::recovery::Report {
+            snapshot_hash: "a".repeat(64),
+            completed_ns,
+            issues: vec![],
+        });
+        state.clock_ns = completed_ns;
+        let mut engine = Engine::from_state(&dir.join("core.wal"), state, 1 << 20).unwrap();
+        binding.bind_engine(&mut engine).unwrap();
+        let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+        session.transport(&mut engine, true, completed_ns).unwrap();
+        (engine, session)
+    }
+
+    /// Light refreshes stop once the full reconciliation is due
+    /// (`full_refresh_ms`) or too old to finish one more cycle within
+    /// `full_valid_ms`; their health never outlasts `full_valid_ms` after it.
+    #[test]
+    fn the_full_interval_bounds_light_refreshes_and_their_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = 100 * S;
+        let (engine, session) = reconciled(dir.path(), full);
+        let mut p = policy();
+        p.validate().unwrap();
+        let state = engine.state();
+        assert!(refresh_refusal(state, &session, &p, full + S).is_ok());
+        assert!(refresh_refusal(state, &session, &p, full + 29 * S).is_ok());
+        let due = refresh_refusal(state, &session, &p, full + 30 * S).unwrap_err();
+        assert!(due.contains("full reconciliation is due"), "{due}");
+        // Health of a refresh: five seconds, then capped at 35 s after it.
+        assert_eq!(
+            light_health_until(full + S, &p, full).unwrap(),
+            full + 6 * S
+        );
+        assert_eq!(
+            light_health_until(full + 29 * S, &p, full).unwrap(),
+            full + 34 * S
+        );
+        assert_eq!(
+            light_health_until(full + 31 * S, &p, full).unwrap(),
+            full + 35 * S
+        );
+        // Too old to fit one more cycle before the cap.
+        p.light.as_mut().unwrap().full_refresh_ms = 40_000;
+        let old = refresh_refusal(state, &session, &p, full + 33_700_000_000).unwrap_err();
+        assert!(old.contains("too old"), "{old}");
+        assert!(refresh_refusal(state, &session, &p, full + 33_500_000_000).is_ok());
+        // No clean full reconciliation, or none configured.
+        assert!(
+            refresh_refusal(
+                state,
+                &session,
+                &Policy {
+                    light: None,
+                    ..policy()
+                },
+                full + S
+            )
+            .is_err()
+        );
+    }
+
+    /// The halts a full reconciliation clears refuse a light refresh;
+    /// operator halts it cannot clear (margin_call) do not.
+    #[test]
+    fn halts_a_full_reconciliation_clears_refuse_a_light_refresh() {
+        for halt in [
+            "reconciliation_required",
+            "account_refresh_required",
+            "private_stream_gap",
+            "private_connection_lost",
+            "private_sequence_unanchored",
+            "private_snapshot_missing",
+            "private_evidence_invalid",
+            crate::session::ACCOUNT_MODE_HALT,
+            crate::driver::RECOVERY_NOT_CONVERGING_HALT,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut engine, session) = reconciled(dir.path(), 100 * S);
+            engine
+                .apply(Event::Trip {
+                    reason: halt.into(),
+                })
+                .unwrap();
+            let refused =
+                refresh_refusal(engine.state(), &session, &policy(), 101 * S).unwrap_err();
+            assert!(refused.contains(halt), "{refused}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, session) = reconciled(dir.path(), 100 * S);
+        engine
+            .apply(Event::Trip {
+                reason: crate::session::MARGIN_CALL_HALT.into(),
+            })
+            .unwrap();
+        assert!(refresh_refusal(engine.state(), &session, &policy(), 101 * S).is_ok());
+    }
+
+    /// The light policy's own bounds, each named when broken.
+    #[test]
+    fn light_policy_bounds_are_checked() {
+        let mut p = policy();
+        p.validate().unwrap();
+        let light = p.light.as_mut().unwrap();
+        light.full_valid_ms = 34_999;
+        let error = p.validate().unwrap_err();
+        assert!(error.contains("full_valid_ms (34999)"), "{error}");
+        let mut p = policy();
+        p.light.as_mut().unwrap().full_spacing_ms = 1_000;
+        assert!(p.validate().unwrap_err().contains("full_spacing_ms (1000)"));
+        let mut p = policy();
+        p.light.as_mut().unwrap().full_refresh_ms = 9_999;
+        assert!(p.validate().unwrap_err().contains("full_refresh_ms (9999)"));
+        let mut p = policy();
+        p.light.as_mut().unwrap().commission_refresh_ms = 9_999;
+        assert!(p.validate().unwrap_err().contains("commission_refresh_ms"));
+        let mut p = policy();
+        let light = p.light.as_mut().unwrap();
+        light.full_refresh_ms = MAXIMUM_FULL_VALID_MS;
+        light.full_valid_ms = MAXIMUM_FULL_VALID_MS + 5_000;
+        assert!(p.validate().is_err());
     }
 }

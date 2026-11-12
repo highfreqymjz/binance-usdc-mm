@@ -228,7 +228,7 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
 
 ## 配了 execution 才有的约束
 
-上面四个服务和影子示例都没有 `execution`。`kraken-demo-execution.json` 是唯一带 `execution` 的示例：demo 环境、合成规则、`emergency_only=true`（只做保护：撤单、减仓、deadman、对账，从不报价），它会读凭据。它能通过下面全部校验（有测试固定），**未经实网验证**；里面的 `inception_ms` / `retained_since_ms` 是占位值，要改成账户开始由本系统管理的时刻（离启动越近，首轮恢复读的历史越少，越不容易超过 `maximum_cycle_ms`）；`account` 预算容量 2400/分钟也是合成值，要换成交易所实际限额。
+上面四个服务和影子示例都没有 `execution`。带 `execution` 的示例有两个：`kraken-demo-execution.json` 和 `binance-demo-execution.json`。两者都是 demo 环境、合成规则、`emergency_only=true`（只做保护：撤单、减仓、deadman、对账，从不报价），都会读凭据。两者都能通过下面全部校验，包括按交易所文档权重的请求负载核算（有测试固定），**未经实网验证**；`binance-demo-execution.json` 的请求预算用交易所的真实维度名（`x-mbx-used-weight-1m` 2400/分钟、`x-mbx-order-count-10s` 300、`x-mbx-order-count-1m` 1200，另加 `ws-messages-1s` 10/秒，依据文档“WebSocket connections have a limit of 10 incoming messages per second”），统一的 `query` 成本记为 4（本地预算只能按种类计费，见下文“恢复的请求负载”），depth 快照（`public_read`，`limit=1000`，文档权重 20）记 20，listenKey 记 1，deadman 记 10。里面的 `inception_ms` / `retained_since_ms` 是占位值，要改成账户开始由本系统管理的时刻（离启动越近，首轮恢复读的历史越少，越不容易超过 `maximum_cycle_ms`）；`account` 预算容量 2400/分钟也是合成值，要换成交易所实际限额。
 
 配了 `execution` 时，启动前必须满足：
 
@@ -241,10 +241,57 @@ $BIN --venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal /tmp/
   - `maximum_admission_ms` 和 `ping_interval_ms` 都小于 `execution.recovery.health_ttl_ms`；
   - `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms < health_ttl_ms`。原因：deadman 续期只有在“现在准入、最晚 `maximum_admission_ms` 后结束”仍早于所有健康截止时间时才发送。账户健康从一次恢复提交起持续 `health_ttl_ms`；它带的传输健康从提交前最后一次心跳算起，安静连接上最多早一个 `ping_interval_ms`；下一次提交最晚在 `refresh_ms` 之后，再加一个在途写入推迟的开始（`maximum_admission_ms`），再加整轮恢复（`maximum_cycle_ms`）。示例：400 + 2000 + 500 + 2 × 1000 = 4900 < 5000。
   - `maximum_cycle_ms` 大于 `ping_interval_ms`：恢复提交前要等账户读完之后私有流的下一个帧（见下文“恢复的覆盖水位线”），安静连接上最多等一个 ping 间隔。
-  - 恢复每 `refresh_ms` 最多开始一轮，每轮至少发 `auto_recovery::minimum_queries_per_cycle` 个查询（Kraken 10 个，Binance 12 个，绑定费率表时 13 个）；它们和 deadman 续期合计，在 `command_costs` 计费的每个预算维度里最多占四分之三容量，其余留给下单和撤单。超出时恢复会等预算、超过 `maximum_cycle_ms`，这一轮作废重来，账户一直锁着，所以启动前就拒绝。
+  - 恢复的读取和 deadman 续期合计，在 `command_costs` 计费的每个预算维度里最多占四分之三容量，其余留给下单和撤单。没有 `recovery.light` 时：每 `refresh_ms` 最多一轮完整恢复，每轮至少 `auto_recovery::minimum_queries_per_cycle` 个查询（Kraken 10 个，Binance 12 个，绑定费率表时 13 个）。有 `recovery.light` 时：每 `refresh_ms` 最多一次轻量刷新（4 个查询），每 `full_spacing_ms` 最多一轮完整恢复（Kraken 10 个、Binance 12 个查询），每 `commission_refresh_ms` 最多一次费率读取。超出时恢复会等预算、超过 `maximum_cycle_ms`，这一轮作废重来，账户一直锁着，所以启动前就拒绝。
+  - 同样的负载按交易所文档里每个端点的权重核算，在交易所每个限速池里最多占四分之三（`request_load::check`，报错时列出每一项的次数和权重）。见下一节。
 - 运行中如果续期仍然赶上健康快到期（例如心跳比 `ping_interval_ms` 晚到），driver 跳过这一轮续期并立即开始一轮恢复来刷新健康（每次健康观测最多一次），runlog 记 `deadman_renewal_lost`（detail 写明“renewal skipped”），不再停机。少续一次是安全方向：交易所的倒计时更早到期，距上次确认超过 `countdown_ms − delivery_budget_ms` 后也不再发新挂单。
 
 否则拒绝启动。
+
+### 恢复的请求负载：轻量刷新与完整对账（`recovery.light`）
+
+以前每个 `refresh_ms` 都做一整轮恢复来续账户健康，按交易所文档的端点权重核算撑不住（下表数字取自官方文档，2026-11-12 读取，未经实网验证）：
+
+| 端点（Binance USDⓈ-M，权重池 REQUEST_WEIGHT 2400/分钟） | 权重 | 轻量 | 完整 |
+|---|---|---|---|
+| `GET /fapi/v1/exchangeInfo` | 1 | | 1 次 |
+| `GET /fapi/v1/accountConfig` | 5 | | 1 次 |
+| `GET /fapi/v1/symbolConfig` | 5 | | 1 次 |
+| `GET /fapi/v1/commissionRate` | 20 | | 每 `commission_refresh_ms` 最多 1 次 |
+| `GET /fapi/v3/account` | 5 | 1 次 | 2 次（前后各一） |
+| `GET /fapi/v3/positionRisk` | 5 | 1 次 | 2 次 |
+| `GET /fapi/v1/openOrders`（带 symbol） | 1 | 1 次 | 1 次 |
+| `GET /fapi/v1/allOrders` | 5 | | 至少 1 页 |
+| `GET /fapi/v1/userTrades` | 5 | | 至少 1 页 |
+| `GET /fapi/v1/income` | 30 | | 至少 1 页 |
+| `GET /fapi/v1/premiumIndex`（带 symbol） | 1 | 1 次 | 1 次 |
+| `POST /fapi/v1/countdownCancelAll`（deadman） | 10 | | |
+| 合计 | | 12 | 73（另加费率 20） |
+
+来源：`https://developers.binance.com/legacy-docs/derivatives/usds-margined-futures/` 下的 `market-data/rest-api/Exchange-Information`（`rateLimits`）、`account/rest-api/Account-Config`、`account/rest-api/Symbol-Config`、`account/rest-api/User-Commission-Rate`、`account/rest-api/Account-Information-V3`、`trade/rest-api/Position-Information-V3`、`trade/rest-api/Current-All-Open-Orders`、`trade/rest-api/All-Orders`、`trade/rest-api/Account-Trade-List`、`account/rest-api/Get-Income-History`、`market-data/rest-api/Mark-Price`、`trade/rest-api/Auto-Cancel-All-Open-Orders`。
+
+Kraken（`https://docs.kraken.com/exchange/guides/futures/ratelimits.md`）：`/derivatives` 池 500/10 秒，`accounts`、`openpositions`、`openorders` 各 2，`cancelallordersafter` 25，公开端点（`instruments`、`tickers`）不计；`/history` 池最多 100 个令牌、每 10 分钟补 100，`historicalorders` 1、`historicalexecutions` 1、`accountlog`（count 51–1000）3。这里把 `/history` 池按“任意 10 分钟内最多 100”核算，比令牌桶更严。轻量刷新 6（`/derivatives`），完整恢复 10（`/derivatives`）+ 5（`/history`）。
+
+旧配置的核算（每窗口次数 = 窗口 / 周期 + 1）：Binance 每 400 ms 一轮完整恢复（含费率）是 151 × 93 + 20 × 10 = 14243，每 1000 ms 一轮是 61 × 93 + 200 = 5873，都远超 1800（2400 的四分之三）；健康期限不超过 5000 ms 的时序规则下 `refresh_ms` 最大约 1100 ms，所以没有可行的旧配置。Kraken 每 400 ms 一轮：`/derivatives` 26 × 10 + 4 × 25 = 360，可以；`/history` 1501 × 5 = 7505，对 75 的上限超出 100 倍。
+
+现在的做法（配 `execution.recovery.light`）：
+
+- **轻量刷新**，每 `refresh_ms` 一次：只读决定“当前状态”的端点（账户、持仓、活动挂单、标记价），与内核比对（仓位、等价现金、每张挂单），并要求私有流在读取期间没有任何账户/订单/成交事件、读取之后又来过至少一帧。一致时只续账户健康，不写对账记录、不推进水位线。
+- **完整对账**（历史成交、订单历史、收入/资金流水、账户模式、规则、标记价，按 `commission_refresh_ms` 读费率），在以下情况触发：距上次干净的完整对账满 `full_refresh_ms`；锁存了任何一个完整对账才能清除的 halt（`reconciliation_required`、`account_refresh_required`、私有流断开/缺口/未锚定/缺快照、账户模式未证实、`recovery_not_converging` 等）；轻量刷新发现差异或读取失败；运行开始和停机时。两轮完整对账的开始至少相隔 `full_spacing_ms`（停机时那一轮除外），失败后还按原来的退避推迟。
+- 不变量：
+  - 轻量刷新发现任何差异（仓位、等价现金、挂单、不是本系统下的挂单、未决命令），或读取期间私有流出现账户事件，立即锁存 `account_refresh_required`：内核停止新增、健康作废，下一轮必须是完整对账。
+  - 私有流有缺口时不靠轻量刷新续命：每种缺口都锁存一个只有完整对账能清除的 halt，锁存期间轻量刷新在读取之前就拒绝。
+  - 完整对账过期：轻量刷新给的健康最晚到上一次干净完整对账之后 `full_valid_ms`；距那次对账满 `full_refresh_ms` 后不再做轻量刷新；完整对账一直做不成时健康就此过期，不再报价，deadman 不再续期。
+- runlog：轻量刷新沿用 `recovery_started` / `recovery_completed` / `recovery_account_changed`（升级，detail 写原因）/ `recovery_abandoned`，`values.light` = 1。
+- 配置校验（`auto_recovery::LightPolicy`）：`refresh_ms` 和 `maximum_cycle_ms` < `full_spacing_ms` ≤ `full_refresh_ms`；`full_refresh_ms + health_ttl_ms` ≤ `full_valid_ms` ≤ 900000；`full_spacing_ms` ≤ `commission_refresh_ms` ≤ 86400000。负载按上表核算，任何池超过四分之三就拒绝启动并列出数字。
+
+示例的核算：`binance-demo-execution.json`（`refresh_ms` 1000，`full_spacing_ms` 10000，费率每 600000 ms，续期每 3100 ms）为 61 × 12 + 7 × 73 + 1 × 20 + 20 × 10 = 1463 ≤ 1800；`kraken-demo-execution.json`（`refresh_ms` 400，`full_spacing_ms` 45000）为 `/derivatives` 26 × 6 + 1 × 10 + 4 × 25 = 266 ≤ 375，`/history` 14 × 5 = 70 ≤ 75。Kraken 的 `/history` 池决定了完整对账至少相隔约 43 秒。
+
+限制（如实说明）：
+
+- 每轮只按最少的读取核算：每类历史 1 页、没有逐单查询。更多的页和逐单查询（Binance `GET /fapi/v1/order` 权重 1）占用剩下的四分之一；不够时这一轮等预算，可能超时作废，账户保持锁定。
+- 本地请求预算（`core.requests`）只能按请求种类计费，所有读取都记同一个 `query` 成本；Binance 每个响应带 `X-MBX-USED-WEIGHT-1M`，内核会把它并入本地预算，Kraken 没有这个头，本地计数只能近似。交易所的真实上限由上面的文档核算保证。
+- Binance 的 `ORDER_TRADE_UPDATE`、`ACCOUNT_UPDATE` 以及 Kraken 的 `open_orders`、`balances`、`open_positions` 推送都会锁存 `account_refresh_required`，所以每次下单、成交之后都要等一轮完整对账（最多 `full_spacing_ms`）才会再报价；如果交易所频繁推送 `balances`/`open_positions`，轻量刷新几乎用不上。是否允许轻量刷新吸收内核自己能解释的订单事件，需要统筹另行设计。
+- 以上全部只在回环和替身测试里验证过，未经实网验证。
 
 ### 交易所侧终止的订单与恢复退避
 
