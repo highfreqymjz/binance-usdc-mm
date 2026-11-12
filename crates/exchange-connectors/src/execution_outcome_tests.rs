@@ -117,7 +117,7 @@ fn config(b: &Binding) -> Config {
                     capacity: 100,
                 },
             )]),
-            ["place", "cancel", "amend", "reduce"]
+            ["place", "cancel", "amend", "reduce", "deadman", "query"]
                 .into_iter()
                 .map(|s| (s.into(), BTreeMap::from([("account".into(), 1)])))
                 .collect(),
@@ -130,6 +130,7 @@ fn config(b: &Binding) -> Config {
             health_ttl_ms: 1000,
             countdown_ms: 10000,
             delivery_budget_ms: 100,
+            renewal_interval_ms: None,
         },
         // The contract has no fee schedule and the posts below are placed in
         // the state directly; the fee gate (also checked at the send) has
@@ -144,6 +145,9 @@ fn config(b: &Binding) -> Config {
 
 /// A reconciled, healthy, armed core, built with real events.
 fn reconciled(b: &Binding, dir: &std::path::Path) -> State {
+    reconciled_engine(b, dir).state().clone()
+}
+fn reconciled_engine(b: &Binding, dir: &std::path::Path) -> Engine {
     let mut engine = Engine::create(&dir.join("base.wal"), config(b), 1 << 20).unwrap();
     engine
         .apply(Event::BookSnapshot(mm_core::facts::Snapshot {
@@ -234,7 +238,7 @@ fn reconciled(b: &Binding, dir: &std::path::Path) -> State {
         })
         .unwrap();
     assert!(engine.state().halted.is_empty());
-    engine.state().clone()
+    engine
 }
 fn intent(action: Action) -> Intent {
     Intent {
@@ -1060,4 +1064,62 @@ fn a_fatal_stop_waits_for_the_emergency_cancel_to_be_attempted() {
     let rows = mm_core::journal::Journal::read(&path, 1 << 20).unwrap();
     assert!(rows.last().unwrap().payload.get("Attempt").is_some());
     assert!(!crate::daemon::exit_work_pending(engine.state(), 1).unwrap());
+}
+
+/// The driver keeps running after a deadman renewal that completed in this
+/// poll unconfirmed (recorded unknown); any other failure stays fatal.
+#[test]
+fn only_an_unconfirmed_renewal_completed_now_counts_as_lost() {
+    use mm_core::service::{Attempt, Kind};
+    let dir = tempfile::tempdir().unwrap();
+    for venue in [Venue::Binance, Venue::Kraken] {
+        let b = binding(venue);
+        let path = dir.path().join(venue.name());
+        std::fs::create_dir(&path).unwrap();
+        let mut engine = reconciled_engine(&b, &path);
+        let attempt = |id, kind, now_ns| {
+            Event::ServiceAttempt(Attempt {
+                id,
+                kind,
+                request_hash: "a".repeat(64),
+                now_ns,
+                accounting_time: TIME,
+            })
+        };
+        engine.apply(attempt(1, Kind::Deadman, 1_000_000)).unwrap();
+        // In flight: not completed, so not lost.
+        assert!(!crate::driver::renewal_lost(&engine, None, None));
+        engine
+            .apply(Event::ServiceResult {
+                id: 1,
+                evidence_hash: None,
+            })
+            .unwrap();
+        assert!(crate::driver::renewal_lost(&engine, None, Some(1)));
+        // Completed in an earlier poll: a failure now is something else.
+        assert!(!crate::driver::renewal_lost(&engine, Some(1), Some(1)));
+        // A read recorded unknown is not a renewal.
+        engine.apply(attempt(2, Kind::Query, 1_000_000)).unwrap();
+        engine
+            .apply(Event::ServiceResult {
+                id: 2,
+                evidence_hash: None,
+            })
+            .unwrap();
+        assert!(!crate::driver::renewal_lost(&engine, Some(1), Some(2)));
+        // A confirmed renewal is not lost.
+        // Past the first attempt's delivery budget.
+        engine
+            .apply(attempt(3, Kind::Deadman, 200_000_000))
+            .unwrap();
+        engine
+            .apply(Event::ServiceRenewed {
+                id: 3,
+                now_ns: 200_000_000,
+                countdown_ms: 10_000,
+                evidence_hash: "b".repeat(64),
+            })
+            .unwrap();
+        assert!(!crate::driver::renewal_lost(&engine, Some(2), Some(3)));
+    }
 }

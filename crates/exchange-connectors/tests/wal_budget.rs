@@ -307,11 +307,23 @@ fn soft_watermark_latches_halt_refuses_risk_and_keeps_reserve_for_safety() {
     assert_eq!(length(&path), size);
     drop(engine);
 
-    // The halt is durable. Resuming needs a larger budget: the same one is
-    // refused explicitly rather than silently re-opened.
+    // The halt is durable. Resuming appends its own record before any
+    // budget is set, and a budget the journal already exceeds is refused
+    // explicitly rather than silently re-opened. Whether the old budget is
+    // the one refused depends on whether that record still fitted in the few
+    // bytes the last refused record left, so the check is on the bytes.
     let mut engine = Engine::resume(&path, RECORD).unwrap();
     assert!(engine.state().halted.contains(WAL_BUDGET_HALT));
-    assert!(engine.set_journal_maximum_bytes(MAXIMUM).is_err());
+    let held = length(&path);
+    assert!(held > size, "resume appended nothing");
+    assert_eq!(
+        engine.set_journal_maximum_bytes(MAXIMUM).is_err(),
+        held > MAXIMUM
+    );
+    assert_eq!(
+        engine.set_journal_maximum_bytes(held - 1).unwrap_err(),
+        "journal already exceeds byte budget"
+    );
     engine
         .set_journal_maximum_bytes(MAXIMUM + RESERVED)
         .unwrap();

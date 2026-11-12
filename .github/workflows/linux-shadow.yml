@@ -1,0 +1,178 @@
+name: Linux shadow smoke
+
+# Runs the deploy kit the way deploy/README.md says, on a real Linux host with
+# real systemd: install, pre-launch checks, config from the venue's own contract
+# rules, a few minutes of the public read-only shadow service and of the census
+# collector under their units, a clean stop, a resume, and the result bundle.
+#
+# Public market data only (futures.kraken.com). No credentials exist in this
+# job; the unit and its wrapper refuse any config that is not public read-only.
+# It talks to a live venue, so it does not run on every push: only when the
+# kit itself changes, or by hand.
+on:
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "examples/kraken-shadow.json"
+      - ".github/workflows/linux-shadow.yml"
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: Kraken Futures perpetual to shadow
+        default: PF_XBTUSD
+      seconds:
+        description: Seconds to run the shadow service
+        default: "240"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-shadow-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  SYMBOL: ${{ inputs.symbol || 'PF_XBTUSD' }}
+  RUN_SECONDS: ${{ inputs.seconds || '240' }}
+
+jobs:
+  shadow:
+    name: install, preflight and run under systemd
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-16)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Validate inputs
+        run: |
+          [[ $SYMBOL =~ ^PF_[A-Z0-9]{2,12}USD$ ]] || { echo "::error::symbol must look like PF_XBTUSD"; exit 1; }
+          [[ $RUN_SECONDS =~ ^[0-9]{2,4}$ ]] && (( RUN_SECONDS >= 60 && RUN_SECONDS <= 1800 )) || { echo "::error::seconds must be 60..1800"; exit 1; }
+          echo "INSTANCE=kraken-$SYMBOL" >> "$GITHUB_ENV"
+
+      - name: Build (as the runbook says, not as root)
+        run: cargo build --locked --release --workspace
+
+      - name: Install
+        run: |
+          sudo useradd --system --home-dir /var/lib/mm --shell /usr/sbin/nologin mm
+          sudo deploy/bin/mm-install.sh --dry-run --no-build | tee /tmp/install-dry-run.txt
+          sudo deploy/bin/mm-install.sh --no-build
+          sudo systemctl daemon-reload
+          cat /opt/mm/share/VERSION
+
+      - name: Pre-launch checks
+        run: |
+          # The runner's disk is far smaller than a server's: check a 4 GB instance.
+          sudo deploy/bin/mm-preflight.sh --state-root /var/lib/mm --instances 1 \
+            --gb-per-instance 4 --census-gb 1 2>&1 | tee /tmp/preflight.txt
+
+      - name: Config from the venue's own contract rules
+        run: |
+          sudo -u mm mkdir -m 0750 "/var/lib/mm/$INSTANCE"
+          sudo -u mm /opt/mm/bin/exchange-connectors --venue kraken --environment live --symbol "$SYMBOL" \
+            query instruments --state-dir "/var/lib/mm/$INSTANCE" > /tmp/kraken-instruments.json
+          sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue kraken --symbol "$SYMBOL" \
+            --instruments /tmp/kraken-instruments.json \
+            --example /opt/mm/share/examples/kraken-shadow.json --out "/var/lib/mm/$INSTANCE"
+          printf 'VENUE=kraken\nSYMBOL=%s\nENVIRONMENT=live\n' "$SYMBOL" | sudo tee "/etc/mm/$INSTANCE.env"
+
+      - name: Verify the unit files
+        run: |
+          systemd --version | head -1
+          sudo systemd-analyze verify --recursive-errors=no "mm-shadow@$INSTANCE.service" mm-census@kraken.service 2>&1 | tee /tmp/unit-verify.txt
+          # Any complaint about our own units fails the job.
+          if grep -E "mm-(shadow|census)@" /tmp/unit-verify.txt; then
+            echo "::error::systemd-analyze verify complains about the kit's units"
+            exit 1
+          fi
+          sudo systemd-analyze security --no-pager "mm-shadow@$INSTANCE.service" | tail -3
+
+      - name: Shadow service under systemd
+        run: |
+          unit="mm-shadow@$INSTANCE"
+          sudo systemctl start "$unit"
+          sleep 10
+          systemctl is-active "$unit"
+          sleep "$RUN_SECONDS"
+          systemctl is-active "$unit"
+          sudo systemctl stop "$unit"
+          systemctl show "$unit" -p ActiveState -p Result -p ExecMainStatus -p NRestarts | tee /tmp/first-run.txt
+          grep -qx "Result=success" /tmp/first-run.txt
+          grep -qx "ExecMainStatus=0" /tmp/first-run.txt
+          grep -qx "NRestarts=0" /tmp/first-run.txt
+
+      - name: Resume after the clean stop
+        run: |
+          unit="mm-shadow@$INSTANCE"
+          sudo systemctl start "$unit"
+          sleep 30
+          systemctl is-active "$unit"
+          sudo systemctl stop "$unit"
+          systemctl show "$unit" -p Result -p ExecMainStatus | tee /tmp/second-run.txt
+          grep -qx "Result=success" /tmp/second-run.txt
+          grep -qx "ExecMainStatus=0" /tmp/second-run.txt
+          sudo journalctl -u "$unit" --no-pager > /tmp/shadow-journal.txt
+          grep -q "resuming" /tmp/shadow-journal.txt
+
+      - name: Census collector under systemd
+        run: |
+          printf 'CENSUS_HOURS=1\nCENSUS_ARGS=--top 5\n' | sudo tee /etc/mm/census-kraken.env
+          sudo systemctl start mm-census@kraken
+          sleep 75
+          systemctl is-active mm-census@kraken
+          sudo systemctl stop mm-census@kraken
+          systemctl show mm-census@kraken -p Result -p ExecMainStatus | tee /tmp/census-run.txt
+          grep -qx "Result=success" /tmp/census-run.txt
+          sudo journalctl -u mm-census@kraken --no-pager > /tmp/census-journal.txt
+          sudo find /var/lib/mm/census -type f | sort | tee /tmp/census-files.txt
+          grep -q "state.json" /tmp/census-files.txt
+
+      - name: Report and checks
+        run: |
+          sudo -u mm /opt/mm/bin/mm-report.py "/var/lib/mm/$INSTANCE" \
+            --bin /opt/mm/bin/exchange-connectors --pack --out /tmp/report-shadow
+          sudo chmod -R a+rX /tmp/report-shadow /tmp/report-shadow.tar.gz
+          tee -a "$GITHUB_STEP_SUMMARY" < /tmp/report-shadow/summary.md | head -60
+          # The bundle must not carry WAL bytes.
+          if tar tzf /tmp/report-shadow.tar.gz | grep -E "\.wal|\.ckpt|/archive/|config\.json"; then
+            echo "::error::the result bundle contains WAL, checkpoint, archive or config files"
+            exit 1
+          fi
+          sudo python3 -I .github/scripts/check-shadow-report.py /tmp/report-shadow/summary.json "/var/lib/mm/$INSTANCE"
+          {
+            echo; echo '### Pre-launch checks'; echo '```'; cat /tmp/preflight.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: What systemd saw (on failure)
+        if: failure()
+        run: |
+          for unit in "mm-shadow@$INSTANCE" mm-census@kraken; do
+            systemctl status "$unit" --no-pager -l || true
+            sudo journalctl -u "$unit" --no-pager -n 200 || true
+          done
+          sudo ls -la "/var/lib/mm/$INSTANCE" /var/lib/mm/census || true
+          sudo tail -n 20 "/var/lib/mm/$INSTANCE/alerts.jsonl" || true
+
+      - name: Keep the result bundle
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-shadow-${{ github.run_id }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            /tmp/report-shadow.tar.gz
+            /tmp/preflight.txt
+            /tmp/unit-verify.txt
+            /tmp/install-dry-run.txt
+            /tmp/shadow-journal.txt
+            /tmp/census-journal.txt
+            /tmp/census-files.txt

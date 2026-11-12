@@ -269,7 +269,14 @@ fn main() {
         if let Some(notice) = exchange_connectors::network::halt_notice().filter(|n| *n != e) {
             eprintln!("{notice}");
         }
-        std::process::exit(1)
+        if let Some(throttle) = exchange_connectors::network::throttle_stop() {
+            eprintln!(
+                "stopped on a venue throttle ({throttle}); exit {}: not to be restarted \
+                 automatically before the venue limit has lifted",
+                exchange_connectors::network::THROTTLE_STOP_EXIT
+            );
+        }
+        std::process::exit(exchange_connectors::network::exit_code())
     }
 }
 fn run() -> Result<()> {

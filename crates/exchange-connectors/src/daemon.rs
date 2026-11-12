@@ -469,6 +469,39 @@ pub const MAXIMUM_EXECUTION_MARKET_AGE_NS: u64 =
 pub const MAXIMUM_EXECUTION_DELIVERY_MS: u64 = 5_000;
 /// Market freshness of a service that can hold orders: the delivery deadline
 /// is bounded, and a released model's market age is bounded.
+/// Deadman renewals, one per `renewal_interval_ms` whether confirmed or
+/// lost, may take at most half of every budget dimension they are charged
+/// to (`command_costs.deadman`): a window of `window_ms` holds up to
+/// `window_ms / interval + 1` of them. The other half is left to orders,
+/// cancels and reads.
+pub fn deadman_request_load(core: &mm_core::engine::Config) -> Result<()> {
+    core.safety_policy.validate()?;
+    let interval = core.safety_policy.renewal_interval_ms();
+    let costs = core
+        .requests
+        .command_costs
+        .get(mm_core::service::Kind::Deadman.cost_key())
+        .ok_or("missing deadman request costs")?;
+    for (dimension, cost) in costs {
+        let limit = core
+            .requests
+            .budget
+            .limits
+            .get(dimension)
+            .ok_or("deadman cost charged to an unknown budget dimension")?;
+        let renewals = (limit.window_ms / interval).saturating_add(1);
+        if cost.saturating_mul(renewals) > limit.capacity / 2 {
+            return Err(format!(
+                "deadman renewals every {interval} ms cost up to {} of {dimension}'s {} per \
+                 {} ms, more than half",
+                cost.saturating_mul(renewals),
+                limit.capacity,
+                limit.window_ms
+            ));
+        }
+    }
+    Ok(())
+}
 pub fn validate_execution_freshness(
     execution: &crate::driver::Config,
     maximum_market_age_ns: Option<u64>,
@@ -744,6 +777,7 @@ impl ConfigFile {
         // start rather than discover the missing capability in an emergency.
         if let Some(execution) = &self.execution {
             self.core.contract.validate_safe_exit()?;
+            deadman_request_load(&self.core)?;
             if !self.private {
                 return Err("execution requires private evidence".into());
             }
@@ -1427,14 +1461,7 @@ pub(crate) fn run_with_clock(
                         )
                         .ok_or("shutdown clock overflow")?,
                 );
-                // Only a halt the previous run left may be cleared that way.
-                session.set_clear_shutdown_on_reconcile(false);
-                engine.apply(Event::Trip {
-                    reason: mm_core::engine::SHUTDOWN_HALT.into(),
-                })?;
-                if let Some(driver) = &mut driver {
-                    driver.begin_shutdown(&mut engine)?;
-                }
+                begin_stop(&mut engine, &mut session, driver.as_mut())?;
                 shutdown_deadline = Some(
                     Instant::now()
                         .checked_add(Duration::from_millis(
@@ -1935,10 +1962,12 @@ pub(crate) fn run_with_clock(
             }
             // The host may have slept while this turn drained its batch: the
             // model and the driver must not act on what was read before the
-            // jump. The jump is handled at the start of the next turn.
+            // jump. The jump is handled at the start of the next turn. The
+            // rest of the turn uses this same wall reading.
+            let wall_now = wall();
             if !clock.before_tick(
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
-                wall(),
+                wall_now,
             ) {
                 continue;
             }
@@ -1950,7 +1979,7 @@ pub(crate) fn run_with_clock(
                 .ok_or("reactor clock overflow")?;
             // The fee gate's schedule is valid by the wall clock, which the
             // kernel cannot see: checked every turn, latched for the run.
-            if let Some(reason) = fee_schedule_lapse(&config.binding, wall() / 1_000_000)
+            if let Some(reason) = fee_schedule_lapse(&config.binding, wall_now / 1_000_000)
                 && session.expire_fee_schedule(&mut engine, &reason, now)?
             {
                 commit(&journal, &mut engine)?;
@@ -2104,6 +2133,24 @@ pub(crate) fn run_with_clock(
         engine.state(),
     );
     report
+}
+/// The start of a stop (stop file or duration): this run's own
+/// `shutdown_requested` halt, which no reconciliation of this run may clear
+/// (only the halt the previous run left may be cleared that way), and the
+/// driver switched to the exit.
+fn begin_stop(
+    engine: &mut Engine,
+    session: &mut Session,
+    driver: Option<&mut crate::driver::Driver>,
+) -> Result<()> {
+    session.set_clear_shutdown_on_reconcile(false);
+    engine.apply(Event::Trip {
+        reason: mm_core::engine::SHUTDOWN_HALT.into(),
+    })?;
+    if let Some(driver) = driver {
+        driver.begin_shutdown(engine)?;
+    }
+    Ok(())
 }
 /// How the previous run ended, from the final record of the evidence WAL.
 /// After a clean stop its `shutdown_requested` halt is expected, not an
@@ -2529,6 +2576,121 @@ mod safe_exit_tests {
         config.execution.as_mut().unwrap().clock_check_interval_ms = 0;
         let refused = config.validate().unwrap_err();
         assert!(refused.contains("clock_check_interval_ms"), "{refused}");
+    }
+
+    /// Renewals every 3300 ms are at most 60000 / 3300 + 1 = 19 per minute:
+    /// at a cost of 1 they fit half of the example's 100 per minute, at 3
+    /// (57) they do not. Binance: countdownCancelAll weighs 10 of 2400 per
+    /// minute (190). An interval that cannot absorb two lost renewals is
+    /// refused as well.
+    #[test]
+    fn deadman_renewals_must_fit_half_the_request_budget() {
+        let mut config = execution(2_000, true);
+        assert_eq!(config.core.safety_policy.renewal_interval_ms, Some(3_300));
+        config.validate().unwrap();
+        let costs = config
+            .core
+            .requests
+            .command_costs
+            .get_mut("deadman")
+            .unwrap();
+        costs.insert("account".into(), 3);
+        let refused = config.validate().unwrap_err();
+        assert!(refused.contains("deadman renewals"), "{refused}");
+        let mut binance = execution(2_000, true).core;
+        binance.requests.budget.limits.insert(
+            "x-mbx-used-weight-1m".into(),
+            mm_core::request_budget::Limit {
+                window_ms: 60_000,
+                capacity: 2_400,
+            },
+        );
+        binance
+            .requests
+            .command_costs
+            .get_mut("deadman")
+            .unwrap()
+            .insert("x-mbx-used-weight-1m".into(), 10);
+        super::deadman_request_load(&binance).unwrap();
+        let mut config = execution(2_000, true);
+        config.core.safety_policy.renewal_interval_ms = Some(3_301);
+        assert!(config.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::{ConfigFile, Event, Session};
+    use mm_core::{contracts::SupportDomain, engine::Engine};
+    use std::collections::BTreeMap;
+
+    /// Review: no test failed with the clearing flag left on at the start
+    /// of a stop. After a clean stop of a service with account access, the
+    /// previous run's `shutdown_requested` halt is cleared by its first
+    /// complete reconciliation; once this run begins its own stop, a
+    /// reconciliation during the stop must leave this run's halt latched.
+    #[test]
+    fn a_stop_keeps_its_own_shutdown_halt_through_a_reconciliation() {
+        for stopping in [false, true] {
+            let config: ConfigFile =
+                serde_json::from_str(include_str!("../../../examples/kraken-service.json"))
+                    .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut engine = Engine::create(
+                &dir.path().join("core.wal"),
+                config.core.clone(),
+                config.maximum_record_bytes,
+            )
+            .unwrap();
+            config.binding.bind_engine(&mut engine).unwrap();
+            let mut session =
+                Session::new(config.binding.clone(), &engine, SupportDomain::default()).unwrap();
+            // As `resume_after_stop` leaves it after a clean stop.
+            engine
+                .apply(Event::Trip {
+                    reason: mm_core::engine::SHUTDOWN_HALT.into(),
+                })
+                .unwrap();
+            engine.apply(Event::Restart).unwrap();
+            session.set_clear_shutdown_on_reconcile(true);
+            if stopping {
+                super::begin_stop(&mut engine, &mut session, None).unwrap();
+            }
+            let fills = serde_json::json!({
+                "feed": "fills_snapshot",
+                "fills": [{
+                    "seq": 100, "fill_id": "f1", "order_id": "o1",
+                    "instrument": "OTHER_SYMBOL", "buy": true, "qty": "1.000",
+                    "price": "100.000", "fee_paid": "1.00", "fee_currency": "USD",
+                    "time": 1000
+                }]
+            });
+            session
+                .private(&mut engine, &serde_json::to_vec(&fills).unwrap(), 10)
+                .unwrap();
+            let coverage = crate::reconcile::Coverage {
+                started_ns: 10,
+                completed_ns: 12,
+                private_watermarks: BTreeMap::from([("private/fills".into(), 1)]),
+                fills_complete: true,
+                cash_complete: true,
+                orders_complete: true,
+                equivalent_cash: engine.state().ledger.cash_product_atoms,
+                equivalent_cash_tolerance: 0,
+                position: 0,
+                evidence_hashes: vec!["0".repeat(64)],
+            };
+            let report = session.recover(&mut engine, coverage, &[]).unwrap();
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert_eq!(
+                engine
+                    .state()
+                    .halted
+                    .contains(mm_core::engine::SHUTDOWN_HALT),
+                stopping,
+                "stopping={stopping}"
+            );
+        }
     }
 }
 
@@ -3486,6 +3648,140 @@ mod public_restart_tests {
         assert!(later.validate().unwrap_err().contains("fee schedule"));
     }
 
+    /// Review: the clock check right before the model and driver tick had
+    /// no daemon-level test. The injected wall clock jumps two hours, past
+    /// the fee schedule's expiry, at its K-th reading, whichever check
+    /// takes that reading: the turn's start, or the one before the tick. In
+    /// every case the jump is handled (`clock_jump`) before anything in the
+    /// tick acts on the new wall time (`fee_schedule_expired`). Without the
+    /// check before the tick, the reading that sees the jump first would be
+    /// the tick's, and the expiry would come first.
+    #[test]
+    fn nothing_in_the_tick_acts_on_a_wall_reading_before_its_jump_is_handled() {
+        let wall_ms = super::wall_ns() / 1_000_000;
+        let schedule = serde_json::json!({
+            "venue": "kraken", "instrument": "PF_XBTUSD", "account": "synthetic",
+            "source": "synthetic test schedule", "version": 3,
+            "effective_ms": 1, "expires_ms": wall_ms + 3_600_000,
+            "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
+            "fee_currency": "USD", "eligible": true, "rounding_scale": 8
+        });
+        let script: Script = |options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            let until = Instant::now() + Duration::from_secs(10);
+            while !options.stop.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        // Reading 1 is the first turn's, the first sample: nothing to
+        // compare it with. From reading 2 on every check site is reached.
+        for k in 2..=9u64 {
+            let t = tempfile::tempdir().unwrap();
+            let config = checkpointed(t.path(), |v| {
+                v["core_wal_checkpoint"]["enabled"] = false.into();
+                v["binding"]["contract"]["fee_schedule"] = schedule.clone();
+                v["core"]["contract"]["fee_schedule"] = schedule.clone();
+            });
+            let mut registry = crate::registry::AdapterRegistry::new();
+            registry.register("kraken".into(), Box::new(Scripted(script)));
+            let readings = std::cell::Cell::new(0u64);
+            let wall = || {
+                readings.set(readings.get() + 1);
+                super::wall_ns()
+                    + if readings.get() >= k {
+                        7_200 * 1_000_000_000
+                    } else {
+                        0
+                    }
+            };
+            let report = super::run_with_clock(
+                serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap(),
+                false,
+                // Long enough for the K-th reading on a loaded test host:
+                // the stop starts when the duration has passed.
+                Some(Duration::from_millis(1_000)),
+                None,
+                Arc::new(registry),
+                None,
+                &wall,
+            )
+            .unwrap();
+            assert!(readings.get() > k, "k={k}: {} readings", readings.get());
+            assert_eq!(report.clock_jumps, 1, "k={k}");
+            let reasons: Vec<String> = runlog(t.path())
+                .iter()
+                .map(|r| r["reason"].as_str().unwrap().to_owned())
+                .collect();
+            let at = |reason: &str| reasons.iter().position(|r| r == reason);
+            let jump = at("clock_jump").unwrap_or_else(|| panic!("k={k}: {reasons:?}"));
+            let expiry = at("fee_schedule_expired").unwrap_or_else(|| panic!("k={k}: {reasons:?}"));
+            assert!(jump < expiry, "k={k}: {reasons:?}");
+        }
+    }
+
+    /// Review: no daemon-level test failed with the core archive pruned
+    /// past `Engine::prune_archive` (straight through the journal). The
+    /// first checkpoint is damaged on disk once written; at the next one,
+    /// which archives segments, only one of the two retained checkpoints is
+    /// valid, so the engine keeps the archive (and says so) until two valid
+    /// checkpoints cover it again.
+    #[test]
+    fn the_daemon_prunes_the_core_archive_only_through_the_engine_guard() {
+        static DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+        let t = tempfile::tempdir().unwrap();
+        *DIR.lock().unwrap() = Some(t.path().to_path_buf());
+        let config = checkpointed(t.path(), |v| {
+            v["archive_retention"] = serde_json::json!({"maximum_segments": 0});
+        });
+        let report = run_on(&config, false, |options, emit| {
+            emit(0, "public", Some(SNAPSHOT.into()), now(options));
+            // Up to the first checkpoint (record 51) and not to the second.
+            for i in 1..=60 {
+                emit(0, "public", Some(delta(i)), now(options));
+            }
+            let dir = DIR.lock().unwrap().clone().unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            let first = loop {
+                if let Some(name) = names(&dir, "core.wal.ckpt")
+                    .into_iter()
+                    .find(|n| !n.contains("tmp"))
+                {
+                    break name;
+                }
+                assert!(Instant::now() < until, "no checkpoint written");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            std::fs::write(dir.join(first), b"BMMCKP01 damaged").unwrap();
+            for i in 61..=200 {
+                emit(0, "public", Some(delta(i)), now(options));
+            }
+            Ok(())
+        });
+        assert_eq!((report.records, report.failures), (201, 0));
+        let core: Vec<_> = runlog(t.path())
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r["reason"].as_str(),
+                    Some("archive_prune_withheld" | "archive_pruned")
+                ) && r["detail"].as_str().unwrap().starts_with("core.wal")
+            })
+            .collect();
+        assert_eq!(core[0]["reason"], "archive_prune_withheld", "{core:?}");
+        assert!(
+            core[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("1 of 2 retained checkpoints"),
+            "{}",
+            core[0]
+        );
+        // Pruned once two valid checkpoints cover the archive again.
+        assert!(core.iter().any(|r| r["reason"] == "archive_pruned"));
+    }
+
     /// A host sleep seen through an injected wall clock: the backlog the
     /// old connection still delivers is dropped unjournaled, the book is
     /// invalid and resubscribed, the deadman and health are dropped in the
@@ -4251,8 +4547,14 @@ mod overload_tests {
                 v["queue_capacity"] = example["queue_capacity"].clone();
                 v["wal_group_commit"] = example["wal_group_commit"].clone();
                 // Queue capacity is under test, not the backlog age bound of
-                // a slow debug build.
+                // a slow debug build, nor the loop-gap bound that a slow or
+                // busy host can pass while it drains the burst (a clock jump
+                // sheds the backlog, which is not what this test is about).
                 v["public_overload"]["maximum_backlog_ms"] = 600_000.into();
+                v["clock_jump"] = serde_json::json!({
+                    "maximum_skew_ms": 300_000,
+                    "maximum_loop_gap_ms": 600_000
+                });
             },
         );
         let report = run.report.as_ref().unwrap();

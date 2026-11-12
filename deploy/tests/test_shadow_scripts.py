@@ -76,6 +76,19 @@ exit "${FAKE_RC:-0}"
         p = self.start(FAKE_RC="1")
         self.assertEqual(p.returncode, 1)
 
+    def test_a_throttle_stop_is_passed_on_and_never_restarted(self):
+        # 75: the service stopped on a venue throttle it does not wait out
+        # in-process (418, or Retry-After past its ceiling). A restart would
+        # connect again before the limit lifts, so the unit must not restart.
+        p = self.start(FAKE_RC="75")
+        self.assertEqual(p.returncode, 75)
+        with open(os.path.join(ROOT, "deploy", "systemd", "mm-shadow@.service")) as f:
+            lines = [l.strip() for l in f if l.startswith("RestartPreventExitStatus=")]
+        self.assertEqual(len(lines), 1)
+        statuses = lines[0].split("=", 1)[1].split()
+        for status in ("3", "75", "78"):
+            self.assertIn(status, statuses)
+
     def rewrite(self, mutate):
         path = os.path.join(self.run_dir, "config.json")
         with open(path) as f:

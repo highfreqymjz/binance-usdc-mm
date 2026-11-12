@@ -117,7 +117,8 @@ impl NetworkSimulator {
 
         // Fault: reordering buffer.
         if let NetworkFault::Reorder { window } = self.fault
-            && window > 1 {
+            && window > 1
+        {
             let buf = self.buffers.entry(path).or_default();
             buf.push(Queued {
                 available_at,
