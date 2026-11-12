@@ -3528,6 +3528,13 @@ mod stream_config_tests {
         let tuning = self::config(example()).stream_tuning();
         assert_eq!(tuning.ping_interval, default.ping_interval);
         assert_eq!(tuning.silence_timeout, default.silence_timeout);
+        // The listen-key keepalive interval is not a service setting: the
+        // service always keeps the key alive every 30 minutes.
+        assert_eq!(tuning.listen_key_renewal, crate::stream::LISTEN_KEY_RENEWAL);
+        assert_eq!(
+            tuning.listen_key_renewal,
+            std::time::Duration::from_secs(30 * 60)
+        );
     }
 
     #[test]

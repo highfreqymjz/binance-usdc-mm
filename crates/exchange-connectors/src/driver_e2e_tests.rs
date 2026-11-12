@@ -66,7 +66,12 @@ impl ExecutionAdapter for LoopbackBinance {
             options.maximum_bytes,
         );
         let credentials = options.private.then(|| venue.credentials());
-        let tuning = options.tuning;
+        let mut tuning = options.tuning;
+        // Test only: a shorter listen-key keepalive interval (the service's
+        // is always 30 minutes, `daemon` tests).
+        if let Some(ms) = venue.state.lock().unwrap().listen_key_renewal_ms {
+            tuning.listen_key_renewal = Duration::from_millis(ms);
+        }
         stream::run_with_clock(
             options,
             tuning,
@@ -2491,6 +2496,77 @@ fn e2e_fault_deadman_renewal_refused_by_the_budget_is_skipped_not_fatal_unverifi
         "a refused renewal reached the venue\n{}",
         finished.diagnostics
     );
+    assert_no(&finished, &["halt_driver_failure"]);
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    finished.assert_durable_before_send();
+}
+/// Review 7 (uncovered): a failed listen-key keepalive (-1125, the key is
+/// unknown) ends the private connection: the latch is set, a new key is
+/// created, the stream reconnects and a full reconciliation clears the
+/// latch; no failure. The keepalive interval is shortened to 2 s for the
+/// test (`Tuning::listen_key_renewal`; the service keeps 30 minutes).
+/// Loopback, not verified against the live venue.
+#[test]
+fn e2e_fault_listen_key_keepalive_failure_reconnects_with_a_new_key_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.state.lock().unwrap().listen_key_renewal_ms = Some(2_000);
+    venue.inject(
+        "PUT",
+        "/fapi/v1/listenKey",
+        1,
+        Inject::Error {
+            status: 400,
+            code: -1125,
+            retry_after: None,
+        },
+    );
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.wait("the failed keepalive", |v| {
+        v.count("PUT", "/fapi/v1/listenKey") >= 1
+    });
+    run.wait_runlog("halt_private_connection_lost", 1);
+    run.wait("a new listen key", |v| {
+        v.count("POST", "/fapi/v1/listenKey") >= 2
+    });
+    let cleared = |run: &Run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .any(|l| l["reason"] == "halt_cleared" && l["detail"] == "private_connection_lost")
+    };
+    run.wait_with("the latch cleared by a full reconciliation", cleared);
+    run.wait("a keepalive of the new key", |v| {
+        v.log()
+            .iter()
+            .any(|l| l.method == "PUT" && l.path == "/fapi/v1/listenKey" && l.status == 200)
+    });
+    let finished = run.finish();
+    let log = finished.venue.log();
+    let keepalives: Vec<&Logged> = log
+        .iter()
+        .filter(|l| l.method == "PUT" && l.path == "/fapi/v1/listenKey")
+        .collect();
+    assert_eq!(keepalives[0].status, 400);
+    let failed = keepalives[0].at_ms;
+    // A new key only after the failed keepalive, and a fresh connection.
+    assert!(
+        log.iter()
+            .any(|l| l.method == "POST" && l.path == "/fapi/v1/listenKey" && l.at_ms >= failed)
+    );
+    let private: Vec<_> = finished
+        .venue
+        .ws
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.starts_with("/private/ws/"))
+        .cloned()
+        .collect();
+    assert!(private.len() >= 2, "{private:?}");
+    assert_ne!(private[0], private[1]);
     assert_no(&finished, &["halt_driver_failure"]);
     assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
     finished.assert_durable_before_send();

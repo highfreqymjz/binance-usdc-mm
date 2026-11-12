@@ -97,6 +97,10 @@ pub struct Tuning {
     /// for at least this long clears the count of consecutive unstable
     /// connections that `Options::reconnects` bounds.
     pub reconnect_reset_after: Duration,
+    /// Interval between Binance listen-key keepalives; at most
+    /// `LISTEN_KEY_RENEWAL` (the service always uses that default; a
+    /// shorter interval only renews more often).
+    pub listen_key_renewal: Duration,
 }
 /// Default `Tuning::reconnect_reset_after`.
 pub const DEFAULT_RECONNECT_RESET_AFTER: Duration = Duration::from_secs(300);
@@ -108,6 +112,7 @@ impl Default for Tuning {
             read_batch: 256,
             connection_lifetime: None,
             reconnect_reset_after: DEFAULT_RECONNECT_RESET_AFTER,
+            listen_key_renewal: LISTEN_KEY_RENEWAL,
         }
     }
 }
@@ -296,6 +301,8 @@ pub fn run_with_clock(
         || tuning.read_batch == 0
         || tuning.connection_lifetime.is_some_and(|l| l.is_zero())
         || tuning.reconnect_reset_after.is_zero()
+        || tuning.listen_key_renewal.is_zero()
+        || tuning.listen_key_renewal > LISTEN_KEY_RENEWAL
     {
         return Err("invalid stream tuning".into());
     }
@@ -532,7 +539,7 @@ pub fn run_with_clock(
                         .min(link.last_message + tuning.silence_timeout);
                 }
                 if listen_key.is_some() {
-                    wake = wake.min(last_renew + LISTEN_KEY_RENEWAL);
+                    wake = wake.min(last_renew + tuning.listen_key_renewal);
                 }
                 if !book_ready {
                     wake = wake.min(connected + tuning.silence_timeout);
@@ -558,7 +565,7 @@ pub fn run_with_clock(
                     return Err(CONNECTION_LIFETIME.into());
                 }
                 if let Some(key) = &listen_key
-                    && time.now().saturating_duration_since(last_renew) > LISTEN_KEY_RENEWAL
+                    && time.now().saturating_duration_since(last_renew) > tuning.listen_key_renewal
                 {
                     let ticket =
                         crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;

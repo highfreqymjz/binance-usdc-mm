@@ -209,6 +209,9 @@ pub(crate) struct State {
     /// Income history answers are padded with zero TRANSFER rows to exactly
     /// the requested `limit`: every page is a full page.
     pub full_income_pages: bool,
+    /// Listen-key keepalive interval the test's stream worker uses
+    /// (`Tuning::listen_key_renewal`); None keeps the service's.
+    pub listen_key_renewal_ms: Option<u64>,
     /// When set, every answer carries `X-MBX-ORDER-COUNT-10S` with this
     /// value: the venue reports the account's ten-second order count.
     pub order_count_10s: Option<u64>,
@@ -273,6 +276,7 @@ impl Binance {
             drop_fill_events: 0,
             trade_lite: false,
             full_income_pages: false,
+            listen_key_renewal_ms: None,
             order_count_10s: None,
             aggregate_trade: 5_933_014,
             rules: VecDeque::new(),
