@@ -116,6 +116,16 @@ pub fn venue_connection_lifetime(venue: Venue) -> Option<Duration> {
         Venue::Kraken => None,
     }
 }
+/// Whether a frame ends its subscription: a rejected subscription, or the
+/// Binance `listenKeyExpired` event, after which "no more user data event
+/// will be updated ... until a new valid listenKey used". The connection is
+/// then replaced; its `private_disconnect` forces account reconciliation.
+/// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-User-Data-Stream-Expired>
+pub fn subscription_ended(v: &serde_json::Value) -> bool {
+    let data = v.get("data").unwrap_or(v);
+    data["e"] == "listenKeyExpired"
+        || matches!(v["event"].as_str(), Some("error" | "subscribed_failed"))
+}
 /// One WebSocket of a worker session and its liveness clocks.
 struct Link {
     feed: network::Feed,
@@ -531,15 +541,7 @@ pub fn run_with_io(
                                         continue;
                                     }
                                 }
-                                // Binance user data: after listenKeyExpired no
-                                // further event arrives until a new key is used.
-                                if v["e"] == "listenKeyExpired"
-                                    || v["data"]["e"] == "listenKeyExpired"
-                                    || matches!(
-                                        v["event"].as_str(),
-                                        Some("error" | "subscribed_failed")
-                                    )
-                                {
+                                if subscription_ended(&v) {
                                     return Err("subscription expired or rejected".into());
                                 }
                                 if !private && cli.venue == Venue::Kraken {

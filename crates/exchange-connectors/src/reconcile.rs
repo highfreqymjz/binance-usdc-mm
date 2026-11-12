@@ -62,6 +62,11 @@ pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
         if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
             return Err("foreign status instrument".into());
         }
+        // One-way mode only: `BOTH` is the position side of every order this
+        // system sends; LONG/SHORT is a hedge-mode order it never placed.
+        if v["positionSide"].as_str() != Some("BOTH") {
+            return Err("order outside one-way position mode".into());
+        }
         let terminal = match v["status"].as_str() {
             Some("NEW" | "PARTIALLY_FILLED") => false,
             Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH") => true,

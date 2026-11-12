@@ -146,6 +146,9 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
         if symbol != binding.contract.identity.instrument {
             return Err("foreign private symbol".into());
         }
+        if o["ps"].as_str() != Some("BOTH") {
+            return Err("private order outside one-way position mode".into());
+        }
         let client_id = o["c"].as_str().map(str::to_owned);
         let exchange_order_id = text(&o["i"])?;
         orders.push(Order {
