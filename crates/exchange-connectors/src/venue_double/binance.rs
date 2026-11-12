@@ -190,6 +190,8 @@ pub(crate) struct State {
     /// Bumped to end every private connection.
     pub private_generation: u64,
     pub depth_sequence: u64,
+    /// Last public aggregate trade id.
+    aggregate_trade: u64,
     rules: VecDeque<Rule>,
     pub log: Vec<Logged>,
     weight: u64,
@@ -238,6 +240,7 @@ impl Binance {
             private: vec![],
             private_generation: 0,
             depth_sequence: 1_000,
+            aggregate_trade: 5_933_014,
             rules: VecDeque::new(),
             log: vec![],
             weight: 0,
@@ -1194,7 +1197,8 @@ impl ws::Connection for Market {
             trade["E"] = json!(now);
             trade["T"] = json!(now);
             trade["s"] = json!(SYMBOL);
-            trade["a"] = json!(s.depth_sequence);
+            s.aggregate_trade += 1;
+            trade["a"] = json!(s.aggregate_trade);
             trade["p"] = json!(bid);
             trade["q"] = json!("0.001");
             trade["nq"] = json!("0.001");

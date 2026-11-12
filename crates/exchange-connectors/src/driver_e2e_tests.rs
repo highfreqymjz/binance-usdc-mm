@@ -21,7 +21,10 @@ use crate::{
     execution::WireRequest,
     rest::{Client, Query},
     stream::{self, Options, Record},
-    venue_double::binance::{Binance, Logged},
+    venue_double::{
+        Fault,
+        binance::{Binance, Inject, Logged},
+    },
 };
 use mm_core::{contracts::Capabilities, engine::Engine, joint::control::Command};
 use std::{
@@ -228,10 +231,23 @@ impl Run {
     /// Polls `condition` until it holds; panics with the request log when
     /// the run ends first or `bound` passes (a bound, not a schedule).
     pub fn wait(&mut self, what: &str, condition: impl Fn(&Binance) -> bool) {
+        self.wait_with(what, |run| condition(&run.venue));
+    }
+    /// `wait` until the runlog holds `count` events of `reason`.
+    pub fn wait_runlog(&mut self, reason: &str, count: usize) {
+        self.wait_with(reason, |run| {
+            runlog_lines(run.dir.path())
+                .iter()
+                .filter(|l| l["reason"] == reason)
+                .count()
+                >= count
+        });
+    }
+    pub fn wait_with(&mut self, what: &str, condition: impl Fn(&Self) -> bool) {
         let bound = Duration::from_secs(60);
         let started = Instant::now();
         loop {
-            if condition(&self.venue) {
+            if condition(self) {
                 return;
             }
             if self.handle.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -327,12 +343,36 @@ impl Finished {
             Err(e) => panic!("service failed: {e}\n{}", self.diagnostics),
         }
     }
+    /// The runlog's reasons, in order.
+    pub fn runlog_reasons(&self) -> Vec<String> {
+        runlog_lines(self.dir.path())
+            .iter()
+            .filter_map(|l| l["reason"].as_str().map(str::to_owned))
+            .collect()
+    }
     /// The core state the run left on disk.
     pub fn engine(&self) -> Engine {
         let copy = self.dir.path().join("inspect");
         copy_wal(&self.config.core_wal, &copy);
         Engine::resume(&copy.join("core.wal"), self.config.maximum_record_bytes).unwrap()
     }
+}
+fn runlog_lines(dir: &Path) -> Vec<serde_json::Value> {
+    let mut files: Vec<_> = std::fs::read_dir(dir.join("runlog"))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    files
+        .iter()
+        .filter(|f| !f.to_string_lossy().contains("incident"))
+        .flat_map(|f| {
+            std::fs::read_to_string(f)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 fn clone_config(config: &ConfigFile) -> ConfigFile {
     serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap()
@@ -409,11 +449,89 @@ fn e2e_binance_emergency_only_startup_recovers_a_flat_account_unverified_live() 
         log.iter()
             .all(|l| l.path != "/fapi/v1/order" || l.method == "GET")
     );
+    // The first recovery completed and cleared the startup lock; the stop
+    // latches it again for the next run.
+    let reasons = finished.runlog_reasons();
+    assert!(reasons.iter().any(|r| r == "recovery_completed"));
+    assert!(!reasons.iter().any(|r| r == "halt_driver_failure"));
     let engine = finished.engine();
     assert_eq!(engine.state().ledger.position, 0);
+    assert!(engine.state().commands.is_empty());
+    assert!(engine.state().halted.contains("reconciliation_required"));
+}
+
+/// A run that meets `fault` on its first recovery reads keeps the account
+/// locked, retries, completes a later recovery and arms the deadman,
+/// instead of stopping. Loopback, not verified against the live venue.
+fn survives_recovery_fault(method: &str, path: &str, times: u32, inject: Inject) {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.inject(method, path, times, inject);
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.wait("the deadman armed", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 1
+    });
+    let finished = run.finish();
+    let report = finished.report();
     assert!(
-        engine.state().health.is_some(),
-        "{:?}",
-        engine.state().halted
+        report.clean_shutdown,
+        "{}\n{}",
+        summary(report),
+        finished.diagnostics
+    );
+    let reasons = finished.runlog_reasons();
+    assert!(
+        !reasons.iter().any(|r| r == "halt_driver_failure"),
+        "{}",
+        finished.diagnostics
+    );
+    // The faulted read and its retry both reached the venue.
+    assert!(
+        finished.venue.count(method, path) >= 2,
+        "{}",
+        finished.diagnostics
+    );
+    assert!(finished.venue.verified_all_signed());
+}
+
+#[test]
+fn e2e_fault_recovery_read_5xx_is_retried_not_fatal_unverified_live() {
+    survives_recovery_fault("GET", "/fapi/v1/openOrders", 1, Inject::Status(500));
+}
+#[test]
+fn e2e_fault_recovery_read_half_response_is_retried_not_fatal_unverified_live() {
+    survives_recovery_fault(
+        "GET",
+        "/fapi/v3/account",
+        1,
+        Inject::Transport {
+            execute: true,
+            fault: Fault::Truncated,
+        },
+    );
+}
+#[test]
+fn e2e_fault_recovery_read_connection_reset_is_retried_not_fatal_unverified_live() {
+    survives_recovery_fault(
+        "GET",
+        "/fapi/v1/allOrders",
+        1,
+        Inject::Transport {
+            execute: false,
+            fault: Fault::Reset,
+        },
+    );
+}
+/// Two reads each answered after 600 ms (within the 1000 ms request
+/// timeout) push the cycle past maximum_cycle_ms (1000 ms).
+#[test]
+fn e2e_fault_slow_recovery_cycle_is_retried_not_fatal_unverified_live() {
+    survives_recovery_fault(
+        "GET",
+        "/fapi/v1/userTrades",
+        2,
+        Inject::Late(Duration::from_millis(600)),
     );
 }
