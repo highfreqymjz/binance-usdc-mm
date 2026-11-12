@@ -86,6 +86,9 @@ pub struct Tuning {
     pub silence_timeout: Duration,
     /// Frames read per wake-up before timers and the stop flag are re-checked.
     pub read_batch: usize,
+    /// Planned end of every connection, ahead of the venue's own limit;
+    /// `None` uses the venue default (`venue_connection_lifetime`).
+    pub connection_lifetime: Option<Duration>,
 }
 impl Default for Tuning {
     fn default() -> Self {
@@ -93,8 +96,42 @@ impl Default for Tuning {
             ping_interval: Duration::from_secs(15),
             silence_timeout: Duration::from_secs(45),
             read_batch: 256,
+            connection_lifetime: None,
         }
     }
+}
+/// Binance USDⓈ-M: "A single connection is only valid for 24 hours; expect to
+/// be disconnected at the 24 hour mark" (websocket-market-streams and
+/// user-data-streams/Connect). The worker rotates 30 minutes earlier, so the
+/// reconnect and snapshot happen at a moment it chose, not mid-burst.
+pub const BINANCE_CONNECTION_LIFETIME: Duration = Duration::from_secs(23 * 3600 + 30 * 60);
+/// A listen key is valid for 60 minutes after creation or its last keepalive
+/// (user-data-streams/Connect); keep it alive at half that.
+pub const LISTEN_KEY_RENEWAL: Duration = Duration::from_secs(30 * 60);
+/// Disconnect reason of a planned rotation.
+pub const CONNECTION_LIFETIME: &str = "planned rotation before the venue connection lifetime";
+pub fn venue_connection_lifetime(venue: Venue) -> Option<Duration> {
+    match venue {
+        Venue::Binance => Some(BINANCE_CONNECTION_LIFETIME),
+        Venue::Kraken => None,
+    }
+}
+/// Whether a frame ends its subscription: a rejected subscription, or the
+/// Binance `listenKeyExpired` event, after which "no more user data event
+/// will be updated ... until a new valid listenKey used". The connection is
+/// then replaced; its `private_disconnect` forces account reconciliation.
+/// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-User-Data-Stream-Expired>
+pub fn subscription_ended(v: &serde_json::Value) -> bool {
+    let data = v.get("data").unwrap_or(v);
+    data["e"] == "listenKeyExpired"
+        || matches!(v["event"].as_str(), Some("error" | "subscribed_failed"))
+}
+/// One WebSocket of a worker session and its liveness clocks.
+struct Link {
+    feed: network::Feed,
+    last_message: Instant,
+    last_ping: Instant,
+    pending_since: Option<Instant>,
 }
 fn now_ms() -> Result<u64> {
     u64::try_from(
@@ -119,18 +156,46 @@ pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Resu
 pub fn run_with_transport(
     options: Options,
     tuning: Tuning,
+    dial: impl FnMut(
+        &str,
+        &str,
+        Duration,
+        usize,
+    ) -> std::result::Result<network::Feed, network::ConnectError>,
+    callback: impl FnMut(Record) -> Result<()>,
+) -> Result<()> {
+    run_with_io(
+        options,
+        tuning,
+        dial,
+        |client: &Client, symbol: &str| client.query(Query::Book, symbol, None, now_ms()?, None),
+        callback,
+    )
+}
+/// `run_with_transport` with an injectable REST depth snapshot as well
+/// (Binance public sessions), so a whole session can run against loopback.
+pub fn run_with_io(
+    options: Options,
+    tuning: Tuning,
     mut dial: impl FnMut(
         &str,
         &str,
         Duration,
         usize,
     ) -> std::result::Result<network::Feed, network::ConnectError>,
+    mut snapshot: impl FnMut(&Client, &str) -> Result<crate::rest::Response>,
     mut callback: impl FnMut(Record) -> Result<()>,
 ) -> Result<()> {
-    if tuning.ping_interval.is_zero() || tuning.silence_timeout.is_zero() || tuning.read_batch == 0
+    if tuning.ping_interval.is_zero()
+        || tuning.silence_timeout.is_zero()
+        || tuning.read_batch == 0
+        || tuning.connection_lifetime.is_some_and(|l| l.is_zero())
     {
         return Err("invalid stream tuning".into());
     }
+    let lifetime = tuning
+        .connection_lifetime
+        .or(venue_connection_lifetime(options.venue));
     let cli = &options;
     let private = options.private;
     let client = Client::new(
@@ -191,7 +256,6 @@ pub fn run_with_transport(
     // Wait for the gate to open, event-driven: bounded kernel wait instead of a
     // fixed-interval busy sleep. The gate AtomicBool cannot be registered with
     // mio, so we poll with a bounded timeout and re-check.
-    let gate_token = mio::Token(0);
     while options
         .gate
         .as_ref()
@@ -212,57 +276,81 @@ pub fn run_with_transport(
         // Typed cause of this attempt's failure, when it decides the retry policy.
         let mut failure: Option<network::ConnectError> = None;
         let session = (|| -> Result<()> {
-            let (host, mut path) = cli.venue.websocket(cli.environment, &cli.symbol)?;
             let mut listen_key = None;
-            if private && cli.venue == Venue::Binance {
-                let ticket =
-                    crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
-                let result = client
-                    .binance_listen_key(credentials.as_ref().ok_or("missing credentials")?, None);
-                let status = result
-                    .as_ref()
-                    .err()
-                    .and_then(|e| e.strip_prefix("listen-key HTTP "))
-                    .and_then(|e| e.split_whitespace().next())
-                    .and_then(|e| e.parse::<u16>().ok());
-                crate::broker::finish(ticket, result.is_ok(), status, None);
-                if let Some(status @ (418 | 429)) = status {
-                    failure = Some(network::ConnectError::Throttled {
-                        status,
-                        retry_after_seconds: None,
-                    });
+            let routes = if private {
+                if cli.venue == Venue::Binance {
+                    let ticket =
+                        crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
+                    let result = client.binance_listen_key(
+                        credentials.as_ref().ok_or("missing credentials")?,
+                        None,
+                    );
+                    let status = result
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.strip_prefix("listen-key HTTP "))
+                        .and_then(|e| e.split_whitespace().next())
+                        .and_then(|e| e.parse::<u16>().ok());
+                    crate::broker::finish(ticket, result.is_ok(), status, None);
+                    if let Some(status @ (418 | 429)) = status {
+                        failure = Some(network::ConnectError::Throttled {
+                            status,
+                            retry_after_seconds: None,
+                        });
+                    }
+                    let key = result?;
+                    let route = cli
+                        .venue
+                        .private_websocket_route(cli.environment, Some(&key))?;
+                    listen_key = Some(key);
+                    vec![route]
+                } else {
+                    vec![cli.venue.private_websocket_route(cli.environment, None)?]
                 }
-                let key = result?;
-                path = format!("/private/ws/{key}");
-                listen_key = Some(key);
-            }
-            let ticket = crate::broker::permit(&options.broker, mm_core::service::Kind::WsConnect)?;
-            let result = dial(
-                host,
-                &path,
-                Duration::from_millis(cli.timeout_ms),
-                cli.maximum_bytes,
-            );
-            let throttle = result.as_ref().err().and_then(|e| e.throttle());
-            crate::broker::finish(
-                ticket,
-                result.is_ok(),
-                throttle.map(|t| t.0),
-                throttle.and_then(|t| t.1),
-            );
-            let mut feed = match result {
-                Ok(feed) => feed,
-                Err(e) => {
-                    let reason = e.to_string();
-                    failure = Some(e);
-                    return Err(reason);
-                }
+            } else {
+                cli.venue
+                    .public_websocket_routes(cli.environment, &cli.symbol)?
             };
-            network::register(&poll, &mut feed, gate_token)?;
+            // One session is every route of this worker: any route failing
+            // ends them all, and the next attempt starts from a fresh snapshot.
+            let mut links = Vec::with_capacity(routes.len());
+            for (index, (host, path)) in routes.iter().enumerate() {
+                let ticket =
+                    crate::broker::permit(&options.broker, mm_core::service::Kind::WsConnect)?;
+                let result = dial(
+                    host,
+                    path,
+                    Duration::from_millis(cli.timeout_ms),
+                    cli.maximum_bytes,
+                );
+                let throttle = result.as_ref().err().and_then(|e| e.throttle());
+                crate::broker::finish(
+                    ticket,
+                    result.is_ok(),
+                    throttle.map(|t| t.0),
+                    throttle.and_then(|t| t.1),
+                );
+                let mut feed = match result {
+                    Ok(feed) => feed,
+                    Err(e) => {
+                        let reason = e.to_string();
+                        failure = Some(e);
+                        return Err(reason);
+                    }
+                };
+                network::register(&poll, &mut feed, mio::Token(index + 1))?;
+                links.push(Link {
+                    feed,
+                    last_message: Instant::now(),
+                    last_ping: Instant::now(),
+                    pending_since: None,
+                });
+            }
             if cli.venue == Venue::Kraken {
+                let feed = &mut links.first_mut().ok_or("no Kraken connection")?.feed;
                 if let Some(c) = &credentials {
                     send(
-                        &mut feed,
+                        feed,
                         tungstenite::Message::Text(c.challenge_request().to_string().into()),
                         &options.broker,
                     )?;
@@ -271,16 +359,17 @@ pub fn run_with_transport(
                     // book snapshot arrived, so no market frame precedes it.
                     let request = serde_json::json!({"event":"subscribe","feed":"book","product_ids":[cli.symbol]});
                     send(
-                        &mut feed,
+                        feed,
                         tungstenite::Message::Text(request.to_string().into()),
                         &options.broker,
                     )?;
                 }
             } else if !private {
-                // Socket established before REST snapshot: subsequent reads include buffered updates.
+                // Sockets established before the REST snapshot: subsequent
+                // reads include the updates buffered since.
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::PublicRead)?;
-                let result = client.query(Query::Book, &cli.symbol, None, now_ms()?, None);
+                let result = snapshot(&client, &cli.symbol);
                 crate::broker::finish(
                     ticket,
                     result.as_ref().is_ok_and(|r| r.complete),
@@ -318,22 +407,21 @@ pub fn run_with_transport(
             // Only a Kraken public connection waits for an in-band snapshot.
             let mut book_ready = private || cli.venue != Venue::Kraken;
             let connected = Instant::now();
-            let mut last_message = Instant::now();
-            let mut last_ping = Instant::now();
             let mut last_renew = Instant::now();
-            let mut pending_since: Option<Instant> = None;
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
             let mut backlog = true;
             while started.elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
-                let next_ping = last_ping + tuning.ping_interval;
-                let next_renew = listen_key
-                    .as_ref()
-                    .map(|_| last_renew + Duration::from_secs(1800));
-                let mut wake = next_ping
-                    .min(next_renew.unwrap_or(next_ping))
-                    .min(last_message + tuning.silence_timeout);
+                let mut wake = connected + lifetime.unwrap_or(Duration::MAX / 4);
+                for link in &links {
+                    wake = wake
+                        .min(link.last_ping + tuning.ping_interval)
+                        .min(link.last_message + tuning.silence_timeout);
+                }
+                if listen_key.is_some() {
+                    wake = wake.min(last_renew + LISTEN_KEY_RENEWAL);
+                }
                 if !book_ready {
                     wake = wake.min(connected + tuning.silence_timeout);
                 }
@@ -349,8 +437,13 @@ pub fn run_with_transport(
                 if options.restart.requested(attempt) {
                     return Err("protocol recovery requested; fresh subscription required".into());
                 }
+                // The venue ends every connection at its lifetime; end it first,
+                // at a moment of our choosing, and resubscribe from a snapshot.
+                if lifetime.is_some_and(|life| connected.elapsed() >= life) {
+                    return Err(CONNECTION_LIFETIME.into());
+                }
                 if let Some(key) = &listen_key
-                    && last_renew.elapsed() > Duration::from_secs(1800)
+                    && last_renew.elapsed() > LISTEN_KEY_RENEWAL
                 {
                     let ticket =
                         crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
@@ -365,184 +458,202 @@ pub fn run_with_transport(
                         .and_then(|e| e.split_whitespace().next())
                         .and_then(|e| e.parse::<u16>().ok());
                     crate::broker::finish(ticket, result.is_ok(), status, None);
+                    // A failed keepalive (e.g. -1125, key unknown) ends the
+                    // connection: the next attempt creates a new key and the
+                    // private disconnect forces account reconciliation.
                     result?;
                     last_renew = Instant::now();
                 }
-                // The socket is edge-triggered: read until WouldBlock, or the
+                // Each socket is edge-triggered: read until WouldBlock, or the
                 // rest of a burst waits for an unrelated later event.
                 backlog = false;
-                let mut read = 0usize;
-                loop {
-                    if read == tuning.read_batch {
-                        backlog = true;
-                        break;
-                    }
-                    let message = match feed.read() {
-                        Ok(message) => message,
-                        Err(e) if network::pending(&e) => break,
-                        Err(_) => return Err("websocket read failed".into()),
-                    };
-                    let receive_ns = clock()?;
-                    read += 1;
-                    last_message = Instant::now();
-                    match message {
-                        tungstenite::Message::Text(raw) => {
-                            let v: serde_json::Value = serde_json::from_str(raw.as_str())
-                                .map_err(|_| "invalid websocket JSON")?;
-                            if private && cli.venue == Venue::Kraken {
-                                if v["event"] == "challenge" {
-                                    let challenge =
-                                        v["message"].as_str().ok_or("missing challenge")?;
-                                    for name in
-                                        ["fills", "open_orders", "open_positions", "balances"]
-                                    {
-                                        let request = credentials
-                                            .as_ref()
-                                            .ok_or("missing credentials")?
-                                            .kraken_subscription(name, challenge)?;
-                                        send(
-                                            &mut feed,
-                                            tungstenite::Message::Text(request.to_string().into()),
-                                            &options.broker,
-                                        )?;
-                                    }
-                                    continue;
-                                }
-                                // Auth acknowledgements can echo keys and signatures: never archive them.
-                                if v.get("event").is_some() {
-                                    if v["event"] == "subscribed" {
-                                        if let Some(name) = v["feed"].as_str() {
-                                            subscriptions.insert(name.to_owned());
+                for link in &mut links {
+                    let feed = &mut link.feed;
+                    let mut read = 0usize;
+                    loop {
+                        if read == tuning.read_batch {
+                            backlog = true;
+                            break;
+                        }
+                        let message = match feed.read() {
+                            Ok(message) => message,
+                            Err(e) if network::pending(&e) => break,
+                            Err(_) => return Err("websocket read failed".into()),
+                        };
+                        let receive_ns = clock()?;
+                        read += 1;
+                        link.last_message = Instant::now();
+                        match message {
+                            tungstenite::Message::Text(raw) => {
+                                let v: serde_json::Value = serde_json::from_str(raw.as_str())
+                                    .map_err(|_| "invalid websocket JSON")?;
+                                if private && cli.venue == Venue::Kraken {
+                                    if v["event"] == "challenge" {
+                                        let challenge =
+                                            v["message"].as_str().ok_or("missing challenge")?;
+                                        for name in
+                                            ["fills", "open_orders", "open_positions", "balances"]
+                                        {
+                                            let request = credentials
+                                                .as_ref()
+                                                .ok_or("missing credentials")?
+                                                .kraken_subscription(name, challenge)?;
+                                            send(
+                                                feed,
+                                                tungstenite::Message::Text(
+                                                    request.to_string().into(),
+                                                ),
+                                                &options.broker,
+                                            )?;
                                         }
-                                        if ["fills", "open_orders", "open_positions", "balances"]
+                                        continue;
+                                    }
+                                    // Auth acknowledgements can echo keys and signatures: never archive them.
+                                    if v.get("event").is_some() {
+                                        if v["event"] == "subscribed" {
+                                            if let Some(name) = v["feed"].as_str() {
+                                                subscriptions.insert(name.to_owned());
+                                            }
+                                            if [
+                                                "fills",
+                                                "open_orders",
+                                                "open_positions",
+                                                "balances",
+                                            ]
                                             .iter()
                                             .all(|name| subscriptions.contains(*name))
-                                        {
-                                            emit(
-                                                attempt,
-                                                "private_ready",
-                                                serde_json::json!({"authenticated":true}),
-                                                None,
-                                                receive_ns,
+                                            {
+                                                emit(
+                                                    attempt,
+                                                    "private_ready",
+                                                    serde_json::json!({"authenticated":true}),
+                                                    None,
+                                                    receive_ns,
+                                                )?;
+                                            }
+                                        }
+                                        if matches!(
+                                            v["event"].as_str(),
+                                            Some("error" | "subscribed_failed")
+                                        ) {
+                                            return Err("private subscription rejected".into());
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if subscription_ended(&v) {
+                                    return Err("subscription expired or rejected".into());
+                                }
+                                if !private && cli.venue == Venue::Kraken {
+                                    if matches!(
+                                        v["event"].as_str(),
+                                        Some("unsubscribed" | "unsubscribed_failed")
+                                    ) {
+                                        return Err("public subscription withdrawn".into());
+                                    }
+                                    // Acknowledgements, notices and the heartbeat feed
+                                    // prove the connection alive and say nothing about
+                                    // the book: they are transport evidence only.
+                                    if v.get("event").is_some() || v["feed"] == "heartbeat" {
+                                        emit(attempt, "public_heartbeat", v, None, receive_ns)?;
+                                        continue;
+                                    }
+                                    if !book_ready && v["feed"] == "book_snapshot" {
+                                        book_ready = true;
+                                        for name in ["trade", "ticker"] {
+                                            let request = serde_json::json!({"event":"subscribe","feed":name,"product_ids":[cli.symbol]});
+                                            send(
+                                                feed,
+                                                tungstenite::Message::Text(
+                                                    request.to_string().into(),
+                                                ),
+                                                &options.broker,
                                             )?;
                                         }
                                     }
-                                    if matches!(
-                                        v["event"].as_str(),
-                                        Some("error" | "subscribed_failed")
-                                    ) {
-                                        return Err("private subscription rejected".into());
-                                    }
-                                    continue;
+                                }
+                                emit(
+                                    attempt,
+                                    if private { "private" } else { "public" },
+                                    v,
+                                    Some(raw.to_string()),
+                                    receive_ns,
+                                )?;
+                            }
+                            tungstenite::Message::Close(_) => {
+                                return Err("websocket closed".into());
+                            }
+                            tungstenite::Message::Ping(_) => {
+                                // tungstenite queued the pong while reading;
+                                // write it now (Binance: within 10 minutes).
+                                let ticket = crate::broker::permit(
+                                    &options.broker,
+                                    mm_core::service::Kind::WsMessage,
+                                )?;
+                                let result = feed.flush();
+                                crate::broker::finish(ticket, result.is_ok(), None, None);
+                                if let Err(e) = result
+                                    && !network::pending(&e)
+                                {
+                                    return Err("pong write failed".into());
                                 }
                             }
-                            if v["e"] == "listenKeyExpired"
-                                || matches!(
-                                    v["event"].as_str(),
-                                    Some("error" | "subscribed_failed")
-                                )
-                            {
-                                return Err("subscription expired or rejected".into());
+                            tungstenite::Message::Pong(_) => {
+                                emit(
+                                    attempt,
+                                    if private {
+                                        "private_heartbeat"
+                                    } else {
+                                        "public_heartbeat"
+                                    },
+                                    serde_json::json!({"alive":true}),
+                                    None,
+                                    receive_ns,
+                                )?;
                             }
-                            if !private && cli.venue == Venue::Kraken {
-                                if matches!(
-                                    v["event"].as_str(),
-                                    Some("unsubscribed" | "unsubscribed_failed")
-                                ) {
-                                    return Err("public subscription withdrawn".into());
-                                }
-                                // Acknowledgements, notices and the heartbeat feed
-                                // prove the connection alive and say nothing about
-                                // the book: they are transport evidence only.
-                                if v.get("event").is_some() || v["feed"] == "heartbeat" {
-                                    emit(attempt, "public_heartbeat", v, None, receive_ns)?;
-                                    continue;
-                                }
-                                if !book_ready && v["feed"] == "book_snapshot" {
-                                    book_ready = true;
-                                    for name in ["trade", "ticker"] {
-                                        let request = serde_json::json!({"event":"subscribe","feed":name,"product_ids":[cli.symbol]});
-                                        send(
-                                            &mut feed,
-                                            tungstenite::Message::Text(request.to_string().into()),
-                                            &options.broker,
-                                        )?;
-                                    }
-                                }
-                            }
-                            emit(
-                                attempt,
-                                if private { "private" } else { "public" },
-                                v,
-                                Some(raw.to_string()),
-                                receive_ns,
-                            )?;
+                            _ => {}
                         }
-                        tungstenite::Message::Close(_) => return Err("websocket closed".into()),
-                        tungstenite::Message::Ping(_) => {
-                            let ticket = crate::broker::permit(
-                                &options.broker,
-                                mm_core::service::Kind::WsMessage,
-                            )?;
-                            let result = feed.flush();
-                            crate::broker::finish(ticket, result.is_ok(), None, None);
-                            if let Err(e) = result
-                                && !network::pending(&e)
-                            {
-                                return Err("pong write failed".into());
-                            }
-                        }
-                        tungstenite::Message::Pong(_) => {
-                            emit(
-                                attempt,
-                                if private {
-                                    "private_heartbeat"
-                                } else {
-                                    "public_heartbeat"
-                                },
-                                serde_json::json!({"alive":true}),
-                                None,
-                                receive_ns,
-                            )?;
-                        }
-                        _ => {}
                     }
                 }
-                if last_message.elapsed() > tuning.silence_timeout {
-                    return Err("websocket heartbeat timeout".into());
+                for link in &mut links {
+                    if link.last_message.elapsed() > tuning.silence_timeout {
+                        return Err("websocket heartbeat timeout".into());
+                    }
                 }
                 // Acknowledgements and heartbeats do not restart the connection,
                 // so a snapshot that never comes must.
                 if !book_ready && connected.elapsed() > tuning.silence_timeout {
                     return Err("Kraken book snapshot timeout".into());
                 }
-                if last_ping.elapsed() > tuning.ping_interval {
-                    match send(
-                        &mut feed,
-                        tungstenite::Message::Ping(Vec::new().into()),
-                        &options.broker,
-                    ) {
-                        Ok(()) => {}
-                        Err(_) => return Err("websocket ping failed".into()),
+                for link in &mut links {
+                    if link.last_ping.elapsed() > tuning.ping_interval {
+                        match send(
+                            &mut link.feed,
+                            tungstenite::Message::Ping(Vec::new().into()),
+                            &options.broker,
+                        ) {
+                            Ok(()) => {}
+                            Err(_) => return Err("websocket ping failed".into()),
+                        }
+                        link.last_ping = Instant::now();
                     }
-                    last_ping = Instant::now();
-                }
-                match feed.flush() {
-                    Ok(()) => {
-                        pending_since = None;
+                    match link.feed.flush() {
+                        Ok(()) => {
+                            link.pending_since = None;
+                        }
+                        Err(e) if network::pending(&e) => {
+                            link.pending_since.get_or_insert_with(Instant::now);
+                        }
+                        Err(_) => return Err("websocket flush failed".into()),
                     }
-                    Err(e) if network::pending(&e) => {
-                        pending_since.get_or_insert_with(Instant::now);
+                    if let Some(since) = link.pending_since
+                        && since.elapsed() >= Duration::from_millis(options.timeout_ms)
+                    {
+                        return Err("pending socket write deadline exceeded".into());
                     }
-                    Err(_) => return Err("websocket flush failed".into()),
-                }
-                if let Some(since) = pending_since
-                    && since.elapsed() >= Duration::from_millis(options.timeout_ms)
-                {
-                    return Err("pending socket write deadline exceeded".into());
                 }
             }
-            drop(feed);
+            drop(links);
             Ok(())
         })();
         match session {

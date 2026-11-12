@@ -384,7 +384,6 @@ pub fn dispatch(
         timestamp_ms: options.timestamp_ms,
         response: None,
     };
-    let upper = options.accounting_time.upper_ms;
     let mut outcome = handoff::dispatch(
         engine,
         id,
@@ -402,19 +401,7 @@ pub fn dispatch(
         &mut sender,
     )?;
     if let Some(response) = sender.response {
-        let rate_limited = matches!(response.status, 418 | 429)
-            || serde_json::from_slice::<serde_json::Value>(&response.body)
-                .ok()
-                .is_some_and(|v| v["error"] == "apiLimitExceeded");
-        if rate_limited {
-            engine.apply(Event::RequestCooldown {
-                until_server_ms: response
-                    .retry_after_seconds
-                    .and_then(|s| s.checked_mul(1000))
-                    .and_then(|ms| upper.checked_add(ms))
-                    .unwrap_or(u64::MAX),
-            })?;
-        }
+        record_usage(engine, &response, options.accounting_time)?;
         if let Some(evidence) = &outcome.response
             && awaiting_response(engine, id)
         {
@@ -425,6 +412,34 @@ pub fn dispatch(
         }
     }
     Ok(outcome)
+}
+/// What a response says about the venue's request limits, booked before
+/// anything else: a rate-limit answer blocks every further request until its
+/// cooldown ends, and reported usage counters (Binance `X-MBX-*` headers)
+/// raise the budget dimensions named after them. `time` bounds the server
+/// time at which the response was produced. Counters with no budget
+/// dimension of that name and window are not booked.
+pub(crate) fn record_usage(
+    engine: &mut Engine,
+    response: &Response,
+    time: TimeRange,
+) -> Result<()> {
+    if let Some(until_server_ms) = response.cooldown_until(time.upper_ms) {
+        engine.apply(Event::RequestCooldown { until_server_ms })?;
+    }
+    let limits = &engine.state().requests.budget.limits;
+    let used: BTreeMap<String, u64> = response
+        .counters
+        .iter()
+        .filter(|(name, _)| {
+            limits.get(*name).map(|l| l.window_ms) == crate::rest::counter_window_ms(name)
+        })
+        .map(|(name, used)| (name.clone(), *used))
+        .collect();
+    if !used.is_empty() {
+        engine.apply(Event::RequestObserved { time, used })?;
+    }
+    Ok(())
 }
 fn awaiting_response(engine: &Engine, id: u64) -> bool {
     engine
@@ -662,19 +677,14 @@ impl AsyncDispatch {
         let mut response = None;
         let uncertainty = match result {
             Ok(raw) => {
-                if matches!(raw.status, 418 | 429)
-                    || serde_json::from_slice::<serde_json::Value>(&raw.body)
-                        .ok()
-                        .is_some_and(|v| v["error"] == "apiLimitExceeded")
-                {
-                    engine.apply(Event::RequestCooldown {
-                        until_server_ms: raw
-                            .retry_after_seconds
-                            .and_then(|s| s.checked_mul(1000))
-                            .and_then(|ms| self.upper_server_ms.checked_add(ms))
-                            .unwrap_or(u64::MAX),
-                    })?;
-                }
+                record_usage(
+                    engine,
+                    &raw,
+                    TimeRange {
+                        lower_ms: self.upper_server_ms,
+                        upper_ms: self.upper_server_ms,
+                    },
+                )?;
                 let payload = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
                 if payload.len() <= self.maximum_response_bytes && raw.complete {
                     let evidence_hash = hash(&payload);

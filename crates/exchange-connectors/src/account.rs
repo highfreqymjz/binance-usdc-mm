@@ -134,20 +134,23 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
             )
         }
         Venue::Binance => {
-            if account["multiAssetsMargin"] != false || account["canTrade"] != true {
-                return Err("Binance account mode/permission unverified".into());
-            }
-            let rows = positions.as_array().ok_or("missing Binance positions")?;
+            // `/fapi/v3/account` (Account-Information-V3) has no permission,
+            // position-mode or margin-type fields; those are proven by
+            // `binance_mode` from accountConfig and symbolConfig.
             for other in account["positions"]
                 .as_array()
                 .ok_or("missing account positions")?
             {
-                if other["symbol"].as_str() != Some(&c.identity.instrument)
-                    && decimal(&other["positionAmt"], c.units().quantity_decimals)? != 0
-                {
-                    return Err("external position in dedicated Binance account".into());
+                let quantity = decimal(&other["positionAmt"], c.units().quantity_decimals)?;
+                if other["symbol"].as_str() != Some(&c.identity.instrument) {
+                    if quantity != 0 {
+                        return Err("external position in dedicated Binance account".into());
+                    }
+                } else if other["positionSide"] != "BOTH" {
+                    return Err("unsupported hedge position mode".into());
                 }
             }
+            let rows = positions.as_array().ok_or("missing Binance positions")?;
             let mut matches = rows
                 .iter()
                 .filter(|p| p["symbol"].as_str() == Some(&c.identity.instrument));
@@ -159,25 +162,6 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
                 || row["marginAsset"].as_str() != Some(&c.identity.settlement_currency)
             {
                 return Err("unsupported hedge/margin position mode".into());
-            }
-            // v3 positionRisk identifies isolated accounts with isolatedMargin/Wallet;
-            // isolated flag and auto-add are verified via the account position row.
-            let matching: Vec<_> = account["positions"]
-                .as_array()
-                .ok_or("missing account position rules")?
-                .iter()
-                .filter(|p| p["symbol"].as_str() == Some(&c.identity.instrument))
-                .collect();
-            if matching.len() != 1
-                || matching[0]["isolated"] != true
-                || matching[0]["positionSide"] != "BOTH"
-            {
-                return Err("isolated one-way account rules unverified".into());
-            }
-            if !matches!(row["isAutoAddMargin"].as_str(), Some("false"))
-                && row["isAutoAddMargin"] != false
-            {
-                return Err("auto-add margin must be explicitly disabled".into());
             }
             let position = decimal(&row["positionAmt"], c.units().quantity_decimals)?;
             let wallet = money(&row["isolatedWallet"], c.money_decimals)?;
@@ -203,4 +187,54 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         free_margin,
         evidence_hashes: vec![hash(account_raw), hash(positions_raw)],
     })
+}
+
+/// The Binance account modes this accounting supports, from
+/// `GET /fapi/v1/accountConfig` and `GET /fapi/v1/symbolConfig?symbol=`:
+/// trading allowed, one-way position mode, single-asset margin, and the bound
+/// symbol isolated with auto-add margin off. Anything else, or a missing
+/// field, refuses. Returns the evidence hashes.
+/// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Account-Config>,
+/// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Symbol-Config>
+pub fn binance_mode(
+    binding: &Binding,
+    account_config_raw: &[u8],
+    symbol_config_raw: &[u8],
+) -> Result<Vec<String>> {
+    binding.validate()?;
+    if binding.venue != Venue::Binance {
+        return Err("Binance account mode on another venue".into());
+    }
+    let account: Value =
+        serde_json::from_slice(account_config_raw).map_err(|_| "invalid account config JSON")?;
+    if account["canTrade"] != true {
+        return Err("Binance account cannot trade".into());
+    }
+    if account["dualSidePosition"] != false {
+        return Err("Binance hedge (dual-side) position mode unsupported".into());
+    }
+    if account["multiAssetsMargin"] != false {
+        return Err("Binance multi-assets margin mode unsupported".into());
+    }
+    let symbols: Value =
+        serde_json::from_slice(symbol_config_raw).map_err(|_| "invalid symbol config JSON")?;
+    let instrument = &binding.contract.identity.instrument;
+    let mut rows = symbols
+        .as_array()
+        .ok_or("missing symbol config array")?
+        .iter()
+        .filter(|r| r["symbol"].as_str() == Some(instrument));
+    let row = rows
+        .next()
+        .ok_or("bound symbol missing from symbol config")?;
+    if rows.next().is_some() {
+        return Err("duplicate symbol config".into());
+    }
+    if row["marginType"] != "ISOLATED" {
+        return Err("bound symbol must use isolated margin".into());
+    }
+    if row["isAutoAddMargin"] != false {
+        return Err("auto-add margin must be explicitly disabled".into());
+    }
+    Ok(vec![hash(account_config_raw), hash(symbol_config_raw)])
 }

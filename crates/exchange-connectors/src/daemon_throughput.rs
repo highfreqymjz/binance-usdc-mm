@@ -235,3 +235,164 @@ fn throughput_public_book_stream() {
     print("checkpoint every 8 MiB, 4 MiB segments", &m);
     assert!(m.core_active_bytes < 2 * (8 << 20) + 3 * (4 << 20) + (1 << 20));
 }
+
+/// Replays recorded public frames (an evidence WAL of a live run) at full
+/// speed through the production service path.
+#[derive(Debug)]
+struct Recorded {
+    frames: Arc<Vec<(String, String)>>,
+}
+impl crate::ExecutionAdapter for Recorded {
+    fn key(&self) -> &str {
+        "kraken"
+    }
+    fn run_stream(
+        &self,
+        options: Options,
+        callback: &mut dyn FnMut(Record) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        let now = || options.base_ns + u64::try_from(options.origin.elapsed().as_nanos()).unwrap();
+        for (kind, raw) in self.frames.iter() {
+            loop {
+                let record = Record {
+                    venue: options.venue,
+                    environment: options.environment,
+                    symbol: options.symbol.clone(),
+                    connection: 0,
+                    receive_ns: now(),
+                    kind: kind.clone(),
+                    payload: serde_json::Value::Null,
+                    raw: Some(raw.clone()),
+                };
+                match callback(record) {
+                    Ok(()) => break,
+                    Err(_) if options.stop.load(Ordering::Relaxed) => return Ok(()),
+                    Err(_) => std::thread::sleep(Duration::from_micros(50)),
+                }
+            }
+        }
+        Ok(())
+    }
+    fn prepare(
+        &self,
+        _: &crate::ProtocolBinding,
+        _: &mm_core::engine::State,
+        _: &mm_core::joint::control::Command,
+    ) -> crate::Result<crate::execution::WireRequest> {
+        Err("fixture".into())
+    }
+    fn query_request(
+        &self,
+        _: &crate::ProtocolBinding,
+        _: &crate::rest::Client,
+        _: crate::rest::Query,
+        _: Option<&str>,
+    ) -> crate::Result<(crate::execution::WireRequest, bool)> {
+        Err("fixture".into())
+    }
+    fn capabilities(
+        &self,
+        _: &crate::ProtocolBinding,
+    ) -> crate::Result<mm_core::contracts::Capabilities> {
+        Err("fixture".into())
+    }
+}
+
+/// Public frames of the evidence WAL at `dir/evidence.wal` (with its
+/// continuation segments in place), from the first book snapshot on.
+fn recorded_frames(dir: &Path, limit: usize) -> Vec<(String, String)> {
+    let mut frames = Vec::new();
+    let mut started = false;
+    for row in mm_core::journal::Journal::reader(&dir.join("evidence.wal"), 1 << 22).unwrap() {
+        let row = row.unwrap();
+        let Ok(super::Evidence::Input(record)) = serde_json::from_value(row.payload) else {
+            continue;
+        };
+        let Some(raw) = record.raw else { continue };
+        if record.kind != "public" {
+            continue;
+        }
+        started |= raw.contains("\"book_snapshot\"");
+        if started {
+            frames.push((record.kind, raw));
+        }
+        if frames.len() >= limit {
+            break;
+        }
+    }
+    frames
+}
+
+/// Benchmark on recorded live frames: THROUGHPUT_EVIDENCE_DIR holds a live
+/// run's `evidence.wal` and its first continuation segments; the service
+/// configuration is that run's (THROUGHPUT_CONFIG), with its paths moved
+/// to a temporary directory. Prints records/s and the run log's per-stage
+/// averages.
+#[test]
+#[ignore = "benchmark on recorded frames; run with --ignored --nocapture"]
+fn throughput_recorded_frames() {
+    let (Ok(dir), Ok(config)) = (
+        std::env::var("THROUGHPUT_EVIDENCE_DIR"),
+        std::env::var("THROUGHPUT_CONFIG"),
+    ) else {
+        eprintln!("set THROUGHPUT_EVIDENCE_DIR and THROUGHPUT_CONFIG");
+        return;
+    };
+    let limit = std::env::var("THROUGHPUT_RECORDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200_000);
+    let frames = Arc::new(recorded_frames(Path::new(&dir), limit));
+    let records = frames.len() as u64;
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
+    v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
+    v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
+    v["runlog"] =
+        serde_json::json!({"directory": t.path().join("runlog"), "latency_window_ms": 1000});
+    v["alerts"] = serde_json::Value::Null;
+    v["binding"]["environment"] = "demo".into();
+    v["queue_capacity"] = (records + 16).into();
+    v["public_overload"] = serde_json::json!({"maximum_backlog_ms": 3_600_000u64});
+    if let Ok(group) = std::env::var("THROUGHPUT_GROUP_COMMIT") {
+        v["wal_group_commit"] = serde_json::from_str(&group).unwrap();
+    }
+    let mut registry = crate::registry::AdapterRegistry::new();
+    registry.register("kraken".into(), Box::new(Recorded { frames }));
+    let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+    let started = Instant::now();
+    let report = super::run_with(config, false, None, None, Arc::new(registry)).unwrap();
+    let seconds = started.elapsed().as_secs_f64();
+    assert_eq!(report.records, records);
+    let mut totals: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+    for entry in std::fs::read_dir(t.path().join("runlog")).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.to_string_lossy().ends_with(".ndjson") {
+            continue;
+        }
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let r: serde_json::Value = serde_json::from_str(line).unwrap();
+            if r["category"] == "latency" && r["values"]["sum_ns"].is_number() {
+                let e = totals
+                    .entry(r["reason"].as_str().unwrap().into())
+                    .or_default();
+                e.0 += r["values"]["sum_ns"].as_f64().unwrap();
+                e.1 += r["values"]["count"].as_f64().unwrap();
+            }
+        }
+    }
+    eprintln!(
+        "recorded frames: {records} records in {seconds:.2} s = {:.0} records/s, failures {}",
+        records as f64 / seconds,
+        report.failures
+    );
+    for (stage, (sum, count)) in totals {
+        eprintln!(
+            "  {stage}: {count:.0} x {:.1} us = {:.2} s",
+            sum / count.max(1.0) / 1e3,
+            sum / 1e9
+        );
+    }
+}

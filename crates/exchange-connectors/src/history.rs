@@ -345,6 +345,7 @@ mod tests {
             status: 200,
             body: serde_json::to_vec(&rows).unwrap(),
             retry_after_seconds: None,
+            counters: Default::default(),
         }
     }
 

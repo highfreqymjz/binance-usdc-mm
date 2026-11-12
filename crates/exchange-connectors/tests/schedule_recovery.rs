@@ -301,3 +301,41 @@ fn resume_preserves_position_and_locks_safety() {
     // Sequence advances due to the Restart event applied on resume.
     assert!(resumed.state().sequence > seq_after_trip);
 }
+
+/// After a clean stop of a service with account access, its
+/// `shutdown_requested` halt is cleared by the first complete
+/// reconciliation, and only when the service says the stop was clean.
+#[test]
+fn a_clean_stop_halt_is_cleared_only_by_a_complete_reconciliation_when_expected() {
+    let coverage = || Coverage {
+        started_ns: 10,
+        completed_ns: 12,
+        private_watermarks: BTreeMap::from([("private/fills".into(), 1)]),
+        fills_complete: true,
+        cash_complete: true,
+        orders_complete: true,
+        equivalent_cash: 10000000,
+        position: 0,
+        evidence_hashes: vec![EVIDENCE_HASH.into()],
+    };
+    for expected in [false, true] {
+        let (_dir, mut engine, mut session) = setup();
+        engine
+            .apply(Event::Trip {
+                reason: "shutdown_requested".into(),
+            })
+            .unwrap();
+        engine.apply(Event::Restart).unwrap();
+        session.set_clear_shutdown_on_reconcile(expected);
+        session
+            .private(&mut engine, &fills_snapshot_other(100), 10)
+            .unwrap();
+        let report = session.recover(&mut engine, coverage(), &[]).unwrap();
+        assert!(report.issues.is_empty());
+        assert_eq!(
+            engine.state().halted.contains("shutdown_requested"),
+            !expected,
+            "expected={expected}"
+        );
+    }
+}

@@ -34,6 +34,11 @@ pub struct Session {
     /// `HealthSystem` is logged only when the derivation here differs.
     #[serde(skip, default = "enabled")]
     pub(crate) kernel_health: bool,
+    /// The previous run stopped cleanly: a complete reconciliation also
+    /// clears the `shutdown_requested` halt it left. Set at startup only,
+    /// and dropped when this run's own shutdown begins.
+    #[serde(skip)]
+    clear_shutdown_on_reconcile: bool,
 }
 fn enabled() -> bool {
     true
@@ -82,6 +87,7 @@ impl Session {
             private_sequences: BTreeMap::new(),
             model: None,
             kernel_health: true,
+            clear_shutdown_on_reconcile: false,
         })
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
@@ -691,6 +697,10 @@ impl Session {
         self.fills = registry;
         Ok(sequence)
     }
+    /// See `clear_shutdown_on_reconcile`.
+    pub fn set_clear_shutdown_on_reconcile(&mut self, clear: bool) {
+        self.clear_shutdown_on_reconcile = clear;
+    }
     pub fn recover(
         &self,
         engine: &mut Engine,
@@ -711,7 +721,11 @@ impl Session {
                 "private_snapshot_missing",
                 "private_connection_lost",
                 "account_refresh_required",
+                mm_core::engine::SHUTDOWN_HALT,
             ] {
+                if reason == mm_core::engine::SHUTDOWN_HALT && !self.clear_shutdown_on_reconcile {
+                    continue;
+                }
                 if engine.state().halted.contains(reason) {
                     engine.apply(Event::ClearTrip {
                         reason: reason.into(),

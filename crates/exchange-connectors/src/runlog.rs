@@ -212,6 +212,20 @@ pub enum Reason {
     StopExitSettled,
     StopExitTimedOut,
     StopExitFailed,
+    // Added with checkpoint hygiene.
+    CheckpointQuarantined,
+    CheckpointTemporaryRemoved,
+    ArchiveAlreadyArchived,
+    ArchiveNameConflict,
+    // Added with the clean-stop handling of a resume.
+    ResumeAfterCleanStop,
+    ResumeAfterUncleanStop,
+    // Added with clock jump detection.
+    ClockJump,
+    // Added with the archive retention guard and compression hook.
+    ArchivePruneWithheld,
+    ArchiveCompressed,
+    ArchiveCompressFailed,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -409,6 +423,19 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::StopExitSettled, "stop_exit_settled"),
     (Reason::StopExitTimedOut, "stop_exit_timed_out"),
     (Reason::StopExitFailed, "stop_exit_failed"),
+    (Reason::CheckpointQuarantined, "checkpoint_quarantined"),
+    (
+        Reason::CheckpointTemporaryRemoved,
+        "checkpoint_temporary_removed",
+    ),
+    (Reason::ArchiveAlreadyArchived, "archive_already_archived"),
+    (Reason::ArchiveNameConflict, "archive_name_conflict"),
+    (Reason::ResumeAfterCleanStop, "resume_after_clean_stop"),
+    (Reason::ResumeAfterUncleanStop, "resume_after_unclean_stop"),
+    (Reason::ClockJump, "clock_jump"),
+    (Reason::ArchivePruneWithheld, "archive_prune_withheld"),
+    (Reason::ArchiveCompressed, "archive_compressed"),
+    (Reason::ArchiveCompressFailed, "archive_compress_failed"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

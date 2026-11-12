@@ -17,8 +17,10 @@ fn config() -> Config {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
     let mut config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
-    // The byte arithmetic below was laid out on this record size.
+    // The byte arithmetic below was laid out on this record size, and on a
+    // genesis record without the example's fee schedule.
     config.safety_policy.health_ttl_ms = 1000;
+    config.contract.fee_schedule = None;
     config
 }
 

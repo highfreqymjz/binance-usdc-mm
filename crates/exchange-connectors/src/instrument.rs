@@ -19,6 +19,28 @@ pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
         {
             return Err("Binance discovered rules differ from bound contract".into());
         }
+        // Every order the bound capabilities can send must be one the symbol
+        // accepts: GTX (post only) quotes, IOC reduce-only limits, MARKET
+        // reduce-only orders within MARKET_LOT_SIZE.
+        let caps = &c.capabilities;
+        let tif = |t: &str| spec.time_in_force.iter().any(|x| x == t);
+        let kind = |t: &str| spec.order_types.iter().any(|x| x == t);
+        if ((caps.post_only || caps.amend_loses_priority) && !(tif("GTX") && kind("LIMIT")))
+            || (caps.reduce_only_limit && !(tif("IOC") && kind("LIMIT")))
+            || (caps.reduce_only_market && !kind("MARKET"))
+        {
+            return Err("Binance symbol does not accept the bound order types".into());
+        }
+        if let Some(market) = &c.market_limits
+            && spec
+                .market_rules
+                .as_ref()
+                .map(mm_core::joint::controller::fingerprint)
+                .transpose()?
+                != Some(mm_core::joint::controller::fingerprint(market)?)
+        {
+            return Err("Binance MARKET_LOT_SIZE differs from bound market rules".into());
+        }
         return Ok(());
     }
     let v: Value = serde_json::from_slice(raw).map_err(|_| "invalid instrument response")?;

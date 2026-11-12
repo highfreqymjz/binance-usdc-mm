@@ -51,7 +51,21 @@
         }
       ],
       "exit_reserve_numerator": 1,
-      "exit_reserve_denominator": 100
+      "exit_reserve_denominator": 100,
+      "fee_schedule": {
+        "venue": "binance",
+        "instrument": "BTCUSDC",
+        "account": "synthetic",
+        "source": "EXAMPLE ONLY, not an account rate: USDC perpetual promotional maker 0 bp / taker 4 bp, which Binance may change. Replace with the trading account's GET /fapi/v1/commissionRate; recovery refuses a schedule cheaper than that.",
+        "version": 1,
+        "effective_ms": 1,
+        "expires_ms": null,
+        "maker_fee_millibp": 0,
+        "taker_fee_millibp": 4000,
+        "fee_currency": "USDC",
+        "eligible": true,
+        "rounding_scale": 8
+      }
     }
   },
   "core": {
@@ -103,7 +117,21 @@
         }
       ],
       "exit_reserve_numerator": 1,
-      "exit_reserve_denominator": 100
+      "exit_reserve_denominator": 100,
+      "fee_schedule": {
+        "venue": "binance",
+        "instrument": "BTCUSDC",
+        "account": "synthetic",
+        "source": "EXAMPLE ONLY, not an account rate: USDC perpetual promotional maker 0 bp / taker 4 bp, which Binance may change. Replace with the trading account's GET /fapi/v1/commissionRate; recovery refuses a schedule cheaper than that.",
+        "version": 1,
+        "effective_ms": 1,
+        "expires_ms": null,
+        "maker_fee_millibp": 0,
+        "taker_fee_millibp": 4000,
+        "fee_currency": "USDC",
+        "eligible": true,
+        "rounding_scale": 8
+      }
     },
     "mandate": {
       "capital_product_atoms": 10000000,
@@ -186,6 +214,10 @@
     "maximum_records": 1024,
     "maximum_age_ms": 5
   },
+  "clock_jump": {
+    "maximum_skew_ms": 2000,
+    "maximum_loop_gap_ms": 10000
+  },
   "public_overload": {
     "maximum": 3,
     "window_ms": 300000,
@@ -196,10 +228,12 @@
     "enabled": true,
     "every_records": 200000,
     "every_bytes": 67108864,
-    "retained": 2
+    "retained": 2,
+    "maximum_bytes": 16777216
   },
   "evidence_wal_segment_bytes": 67108864,
   "evidence_wal_retained_segments": 1,
+  "archive_compression": null,
   "archive_retention": {
     "maximum_bytes": 34359738368
   },

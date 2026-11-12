@@ -538,6 +538,7 @@ fn response(v: serde_json::Value) -> rest::Response {
         status: 200,
         body: serde_json::to_vec(&v).unwrap(),
         retry_after_seconds: None,
+        counters: Default::default(),
         continuation_token: None,
     }
 }

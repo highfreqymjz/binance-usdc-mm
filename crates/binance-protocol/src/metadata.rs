@@ -11,6 +11,13 @@ pub struct Instrument {
     pub margin_asset: String,
     pub additional_filters: Vec<Value>,
     pub time_in_force: Vec<String>,
+    /// `orderTypes`; empty when the venue omits it.
+    #[serde(default)]
+    pub order_types: Vec<String>,
+    /// MARKET_LOT_SIZE as rules on the same grid (market-order quantity
+    /// bounds); `None` when the filter is absent.
+    #[serde(default)]
+    pub market_rules: Option<LimitRules>,
 }
 fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v.get(key)
@@ -96,12 +103,33 @@ pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
         min_notional_product_atoms: wide_atoms(str_field(notional, "notional")?, cash_scale)?,
     };
     rules.validate()?;
+    let market_rules = match filters
+        .iter()
+        .filter(|f| f.get("filterType").and_then(Value::as_str) == Some("MARKET_LOT_SIZE"))
+        .count()
+    {
+        0 => None,
+        1 => {
+            let market = get("MARKET_LOT_SIZE")?;
+            if atoms(str_field(market, "stepSize")?, qd)? != rules.units.lot {
+                return Err("market lot differs from limit lot".into());
+            }
+            let market = LimitRules {
+                min_quantity: atoms(str_field(market, "minQty")?, qd)?,
+                max_quantity: atoms(str_field(market, "maxQty")?, qd)?,
+                ..rules.clone()
+            };
+            market.validate()?;
+            Some(market)
+        }
+        _ => return Err("duplicate MARKET_LOT_SIZE".into()),
+    };
     let additional_filters = filters
         .iter()
         .filter(|f| {
             !matches!(
                 f.get("filterType").and_then(Value::as_str),
-                Some("PRICE_FILTER" | "LOT_SIZE" | "MIN_NOTIONAL")
+                Some("PRICE_FILTER" | "LOT_SIZE" | "MIN_NOTIONAL" | "MARKET_LOT_SIZE")
             )
         })
         .cloned()
@@ -125,5 +153,19 @@ pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
         margin_asset: str_field(s, "marginAsset")?.into(),
         additional_filters,
         time_in_force,
+        order_types: match s.get("orderTypes") {
+            None => vec![],
+            Some(types) => types
+                .as_array()
+                .ok_or("invalid orderTypes")?
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .map(str::to_owned)
+                        .ok_or("invalid orderTypes".into())
+                })
+                .collect::<Result<Vec<_>>>()?,
+        },
+        market_rules,
     })
 }
