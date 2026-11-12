@@ -50,32 +50,61 @@ impl Venue {
             (Self::Binance, Environment::Demo) => "demo-fapi.binance.com",
         }
     }
-    pub fn websocket(self, env: Environment, symbol: &str) -> Result<(&'static str, String)> {
+    /// Public market-data WebSocket connections of one stream worker, in
+    /// connect order. Binance USDⓈ-M serves high-frequency book data on the
+    /// `/public` route and regular market data on `/market`; an unrouted
+    /// connection receives `/public` data only, so a mark-price stream there
+    /// would stay silent.
+    /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams>
+    pub fn public_websocket_routes(
+        self,
+        env: Environment,
+        symbol: &str,
+    ) -> Result<Vec<(&'static str, String)>> {
         validate_symbol(symbol)?;
-        Ok(match (self, env) {
-            (Self::Kraken, Environment::Live) => ("futures.kraken.com", "/ws/v1".into()),
-            (Self::Kraken, Environment::Demo) => ("demo-futures.kraken.com", "/ws/v1".into()),
-            (Self::Binance, Environment::Live) => (
-                "fstream.binance.com",
-                format!(
-                    "/stream?streams={}@depth@100ms/{}@aggTrade/{}@markPrice@1s/{}@bookTicker",
-                    symbol.to_ascii_lowercase(),
-                    symbol.to_ascii_lowercase(),
-                    symbol.to_ascii_lowercase(),
-                    symbol.to_ascii_lowercase()
+        let s = symbol.to_ascii_lowercase();
+        Ok(match self {
+            Self::Kraken => vec![(self.websocket_host(env), "/ws/v1".into())],
+            Self::Binance => vec![
+                (
+                    self.websocket_host(env),
+                    format!("/public/stream?streams={s}@depth@100ms/{s}@bookTicker"),
                 ),
-            ),
-            (Self::Binance, Environment::Demo) => (
-                "demo-fstream.binance.com",
-                format!(
-                    "/stream?streams={}@depth@100ms/{}@aggTrade/{}@markPrice@1s/{}@bookTicker",
-                    symbol.to_ascii_lowercase(),
-                    symbol.to_ascii_lowercase(),
-                    symbol.to_ascii_lowercase(),
-                    symbol.to_ascii_lowercase()
+                (
+                    self.websocket_host(env),
+                    format!("/market/stream?streams={s}@aggTrade/{s}@markPrice@1s"),
                 ),
-            ),
+            ],
         })
+    }
+    /// The private (user data) connection. Binance carries the listen key in
+    /// the path of the `/private` route; Kraken authenticates in band.
+    /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Connect>
+    pub fn private_websocket_route(
+        self,
+        env: Environment,
+        listen_key: Option<&str>,
+    ) -> Result<(&'static str, String)> {
+        match (self, listen_key) {
+            (Self::Kraken, None) => Ok((self.websocket_host(env), "/ws/v1".into())),
+            (Self::Binance, Some(key))
+                if !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+            {
+                Ok((self.websocket_host(env), format!("/private/ws/{key}")))
+            }
+            _ => Err("invalid private stream route".into()),
+        }
+    }
+    fn websocket_host(self, env: Environment) -> &'static str {
+        match (self, env) {
+            (Self::Kraken, Environment::Live) => "futures.kraken.com",
+            (Self::Kraken, Environment::Demo) => "demo-futures.kraken.com",
+            (Self::Binance, Environment::Live) => "fstream.binance.com",
+            (Self::Binance, Environment::Demo) => "demo-fstream.binance.com",
+        }
     }
 }
 pub fn validate_symbol(s: &str) -> Result<()> {
