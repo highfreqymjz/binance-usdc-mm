@@ -173,14 +173,6 @@ impl Double {
         )
         .unwrap()
     }
-    pub fn paths(&self) -> Vec<String> {
-        self.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|r| r.path.clone())
-            .collect()
-    }
 }
 
 fn read_request(stream: &mut impl Read) -> Option<Request> {

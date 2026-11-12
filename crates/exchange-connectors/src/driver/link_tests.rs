@@ -229,12 +229,12 @@ fn check_clock_admits_sends_books_and_judges_through_the_driver_unverified_live(
 
     let interval = Duration::from_millis(driver.config.clock_check_interval_ms);
     let started = Instant::now();
-    let mut measure = |driver: &mut Driver,
-                       engine: &mut Engine,
-                       session: &mut Session,
-                       due: Instant,
-                       sent: u64,
-                       received: u64| {
+    let measure = |driver: &mut Driver,
+                   engine: &mut Engine,
+                   session: &mut Session,
+                   due: Instant,
+                   sent: u64,
+                   received: u64| {
         readings.lock().unwrap().extend([sent, received]);
         let before = engine.state().last_service_id;
         driver.check_clock(engine, session, due, wall).unwrap();
