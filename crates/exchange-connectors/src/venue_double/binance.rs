@@ -149,9 +149,6 @@ pub(crate) enum Inject {
     Status(u16),
     /// The request executes (or not), the answer is cut short or reset.
     Transport { execute: bool, fault: Fault },
-    /// The request executes (or not) and the answer is held for this long;
-    /// a held execution emits no private event (it stands for a lost one).
-    Hold { execute: bool, hold: Duration },
     /// The request executes normally and the answer is held this long.
     Late(Duration),
 }
@@ -192,6 +189,9 @@ pub(crate) struct State {
     /// Bumped to end every private connection.
     pub private_generation: u64,
     pub depth_sequence: u64,
+    /// A post-only order that rests is filled in full as maker right after
+    /// it is accepted (its NEW event, then the TRADE).
+    pub fill_on_accept: bool,
     /// Interval of the book ticker, aggregate trade and mark frames.
     pub ticker_every_ms: u64,
     /// Last public aggregate trade id.
@@ -225,7 +225,7 @@ impl Binance {
         );
         let digest = crate::hash(seed.as_bytes());
         let key = format!("fake-{}", &digest[..32]);
-        let secret = digest[32..].as_bytes().to_vec();
+        let secret = digest.as_bytes()[32..].to_vec();
         let state = Arc::new(Mutex::new(State {
             key,
             secret: secret.clone(),
@@ -248,6 +248,7 @@ impl Binance {
             private_generation: 0,
             depth_sequence: 1_000,
             ticker_every_ms: 1_000,
+            fill_on_accept: false,
             aggregate_trade: 5_933_014,
             rules: VecDeque::new(),
             on_write: None,
@@ -298,64 +299,9 @@ impl Binance {
             .filter(|l| l.method == method && l.path == path)
             .count()
     }
-    /// Executes `quantity` atoms of a resting order at its own price as
-    /// maker, and pushes the execution on the private stream.
-    pub fn fill_resting(&self, client_id: &str, quantity: i64) {
-        let mut s = self.state.lock().unwrap();
-        let id = s
-            .orders
-            .values()
-            .find(|o| o.client_id == client_id && o.open())
-            .map(|o| o.id)
-            .expect("no open order with this client id");
-        s.execute(id, quantity, true, true);
-    }
-    /// The countdown fires now: every open order is cancelled by the venue
-    /// and the cancels are pushed (deadman trigger).
-    pub fn fire_countdown(&self) {
-        let mut s = self.state.lock().unwrap();
-        s.cancel_all(true);
-        s.countdown = None;
-        s.countdown_fired += 1;
-    }
     /// Ends every private connection (as a dropped connection).
     pub fn drop_private(&self) {
         self.state.lock().unwrap().private_generation += 1;
-    }
-    pub fn open_orders(&self) -> Vec<Order> {
-        let s = self.state.lock().unwrap();
-        s.orders.values().filter(|o| o.open()).cloned().collect()
-    }
-    /// Pushes a raw frame to every private connection.
-    pub fn push_private(&self, frame: String) {
-        self.state.lock().unwrap().push(frame);
-    }
-    /// Opens a position directly (an account that starts with one): as if a
-    /// taker order of this system had filled before the run (`client_id`).
-    pub fn seed_position(&self, client_id: &str, side: i8, quantity: i64, price: i64) {
-        let mut s = self.state.lock().unwrap();
-        let now = s.now_ms();
-        let id = s.next_order;
-        s.next_order += 1;
-        s.orders.insert(
-            id,
-            Order {
-                id,
-                client_id: client_id.into(),
-                side,
-                price,
-                quantity,
-                executed: 0,
-                quote: 0,
-                status: "NEW",
-                kind: "LIMIT".into(),
-                time_in_force: "GTC".into(),
-                reduce_only: false,
-                time: now,
-                update_time: now,
-            },
-        );
-        s.execute(id, quantity, false, false);
     }
     pub fn set_on_write(&self, hook: WriteHook) {
         self.state.lock().unwrap().on_write = Some(hook);
@@ -677,11 +623,11 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
     };
     let mut reply = (|| {
         // Authentication first, as the venue would.
-        if signed(&request.path) || request.path == "/fapi/v1/listenKey" {
-            if request.headers.get("x-mbx-apikey") != Some(&s.key) {
-                entry.verified = Some(false);
-                return error(401, -1022);
-            }
+        if (signed(&request.path) || request.path == "/fapi/v1/listenKey")
+            && request.headers.get("x-mbx-apikey") != Some(&s.key)
+        {
+            entry.verified = Some(false);
+            return error(401, -1022);
         }
         if signed(&request.path) {
             let Some((payload, signature)) = request.query.rsplit_once("&signature=") else {
@@ -750,14 +696,6 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
                     Reply::json(200, "{}")
                 };
                 r.with_fault(fault)
-            }
-            Some(Inject::Hold { execute, hold }) => {
-                let r = if execute {
-                    answer(&mut s, request, &parameters, false)
-                } else {
-                    Reply::json(200, "{}")
-                };
-                r.with_fault(Fault::Delayed(hold))
             }
             Some(Inject::Late(hold)) => {
                 answer(&mut s, request, &parameters, true).with_fault(Fault::Delayed(hold))
@@ -1107,6 +1045,9 @@ fn new_order(s: &mut State, p: &BTreeMap<String, String>, push: bool) -> Reply {
     if push {
         let event = s.order_event(&order, "NEW", None);
         s.push(event);
+    }
+    if time_in_force == "GTX" && s.fill_on_accept {
+        s.execute(id, quantity, true, push);
     }
     let taker = time_in_force == "IOC" || order.kind == "MARKET";
     if taker {

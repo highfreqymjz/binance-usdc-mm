@@ -181,6 +181,26 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     serde_json::from_value(v).unwrap()
 }
 
+/// `config` with quoting: post-only, cancel, amend and reduce-only limit
+/// capabilities, no `emergency_only`, and the synthetic release that bids
+/// one lot at `price` ticks (`venue_double::release`).
+pub(crate) fn quoting_config(dir: &Path, price: i64) -> ConfigFile {
+    let mut config = config(dir);
+    for contract in [&mut config.binding.contract, &mut config.core.contract] {
+        contract.capabilities.post_only = true;
+        contract.capabilities.amend_loses_priority = true;
+    }
+    config.execution.as_mut().unwrap().emergency_only = false;
+    config.model_release = Some(crate::venue_double::release::posting(
+        &config.core,
+        1,
+        price,
+        1,
+    ));
+    config.validate().unwrap();
+    config
+}
+
 /// One service run against the double, on its own thread.
 pub(crate) struct Run {
     /// One service run at a time in this process: the runs share the
@@ -310,15 +330,22 @@ impl Run {
                 runlog.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
             }
         }
-        let tail: String = runlog
+        // Events other than the periodic latency summaries and the
+        // routine recovery rounds, oldest first.
+        let lines: Vec<&str> = runlog
             .lines()
-            .rev()
-            .take(60)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
+            .filter(|l| {
+                ![
+                    "latency_",
+                    "ingress_batch",
+                    "recovery_started",
+                    "recovery_completed",
+                ]
+                .iter()
+                .any(|r| l.contains(r))
+            })
+            .collect();
+        let tail = lines[lines.len().saturating_sub(120)..].join("\n");
         format!("requests:\n{}\nrunlog tail:\n{tail}", log.join("\n"))
     }
     /// Requests a stop (as SIGTERM does) and waits for the service.
@@ -380,8 +407,9 @@ impl Finished {
         }
     }
     /// Safety invariant: every write the venue received was already in the
-    /// core WAL on disk as an attempt (an order command `Attempted`, a
-    /// deadman service record without evidence) when it arrived. The WAL
+    /// core WAL on disk as an attempt (an order command `Attempted`, the
+    /// latest service record a deadman attempt without evidence) when it
+    /// arrived. The WAL
     /// file is copied at receipt and resumed (a torn final frame repaired):
     /// this checks write-before-send order, not fsync.
     pub fn assert_durable_before_send(&self) {
@@ -401,7 +429,9 @@ impl Finished {
             if request.path == "/fapi/v1/countdownCancelAll" {
                 let (_, last) = state.services.iter().next_back().expect(&what);
                 assert_eq!(last.attempt.kind, mm_core::service::Kind::Deadman, "{what}");
-                assert!(last.evidence_hash.is_none() && !last.unknown, "{what}");
+                // Not completed when it was sent (a resume may mark an
+                // attempt still in flight unknown).
+                assert!(last.evidence_hash.is_none(), "{what}");
                 continue;
             }
             let client = request
@@ -790,4 +820,277 @@ fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
     let renewals = finished.venue.count("POST", "/fapi/v1/countdownCancelAll");
     // One at arming, then one per interval.
     assert!(renewals >= 3, "{renewals} renewals in three intervals");
+}
+
+/// The bid of the synthetic release: 199 ticks of 0.5 = 99.5, the touch.
+const BID_TICKS: i64 = 199;
+
+/// Scenario 3: the synthetic release's bid goes out post-only, the venue
+/// accepts it, a maker fill arrives on the user data stream, the fill is
+/// booked and the next recovery reconciles the position and the cash.
+/// Loopback, not verified against the live venue.
+///
+/// Blocked, kept failing (ignored) for the coordinator. The release decides
+/// and the kernel prepares the bid, but it is never sent: a prepared quote
+/// waits for account health, every ticker, trade and mark clears that
+/// health (see the known-defect test above), and the recovery that would
+/// restore it reports the prepared, never-sent order as
+/// `missing_known_order:1` (`mm_core::recovery`, which compares every
+/// non-terminal kernel order with the venue's), latching
+/// `reconciliation_required` cycle after cycle until the quote expires.
+#[test]
+#[ignore = "blocked: a prepared unsent quote fails reconciliation; needs a coordinator decision"]
+fn e2e_binance_release_posts_fills_and_reconciles_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.state.lock().unwrap().fill_on_accept = true;
+    venue.state.lock().unwrap().ticker_every_ms = 2_000;
+    let config = quoting_config(dir.path(), BID_TICKS);
+    let mut run = Run::start(venue, dir, config);
+    run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
+    let post = run
+        .venue
+        .log()
+        .into_iter()
+        .find(|l| l.method == "POST" && l.path == "/fapi/v1/order")
+        .unwrap();
+    assert_eq!(post.status, 200, "{}", run.diagnostics());
+    for (key, value) in [
+        ("symbol", "BTCUSDC"),
+        ("side", "BUY"),
+        ("type", "LIMIT"),
+        ("timeInForce", "GTX"),
+        ("quantity", "0.001"),
+        ("price", "99.5"),
+    ] {
+        assert_eq!(post.parameters[key], value, "{key}");
+    }
+    let client = post.parameters["newClientOrderId"].clone();
+    let completed = runlog_lines(run.dir.path())
+        .iter()
+        .filter(|l| l["reason"] == "recovery_completed")
+        .count();
+    let _ = client;
+    run.wait_runlog("recovery_completed", completed + 2);
+    let finished = run.finish();
+    let report = finished.report();
+    assert!(finished.venue.verified_all_signed());
+    let engine = finished.engine();
+    let state = engine.state();
+    eprintln!("{}\n{}", summary(report), finished.diagnostics);
+    assert_eq!(state.orders[&1].order.filled, 1);
+    finished.assert_durable_before_send();
+}
+
+/// The evidence WAL's payloads, in order.
+fn evidence(finished: &Finished) -> Vec<serde_json::Value> {
+    mm_core::journal::Journal::read(
+        &finished.config.evidence_wal,
+        finished.config.maximum_record_bytes,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|r| r.payload)
+    .collect()
+}
+
+/// Scenario 7: a stop file, or the flag the SIGTERM/SIGINT handler sets
+/// (`signals::requested`, passed as `stop_requested` exactly as
+/// `run_claimed` does), ends the run through the controlled stop: no
+/// order write after the request, and a clean `Stopped` record last in the
+/// evidence WAL. Emergency-only (no resting order to cancel; see the
+/// blocked scenario 3). Loopback, not verified against the live venue.
+fn stops_cleanly(by_file: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let stop_file = config.stop_file.clone();
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.wait("the deadman armed", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 1
+    });
+    let requested_ms = wall_ms();
+    let finished = if by_file {
+        std::fs::write(&stop_file, b"").unwrap();
+        run.join()
+    } else {
+        run.finish()
+    };
+    let report = finished.report();
+    assert!(
+        report.clean_shutdown,
+        "{}\n{}",
+        summary(report),
+        finished.diagnostics
+    );
+    let last = evidence(&finished).pop().unwrap();
+    assert_eq!(last["Stopped"]["clean"], true, "{last}");
+    assert!(
+        finished
+            .venue
+            .log()
+            .iter()
+            .filter(|l| l.at_ms >= requested_ms)
+            .all(|l| l.path != "/fapi/v1/order" || l.method == "GET")
+    );
+    let reasons = finished.runlog_reasons();
+    assert!(reasons.iter().any(|r| r == "halt_shutdown_requested"));
+    assert!(reasons.iter().any(|r| r == "process_exit_clean"));
+    finished.assert_durable_before_send();
+}
+#[test]
+fn e2e_binance_stop_file_ends_with_a_clean_stop_record_unverified_live() {
+    stops_cleanly(true);
+}
+#[test]
+fn e2e_binance_termination_signal_flag_ends_with_a_clean_stop_record_unverified_live() {
+    stops_cleanly(false);
+}
+
+/// A rate-limit answer with `Retry-After` on a recovery read: nothing
+/// reaches the venue's REST host for the stated seconds, then recovery
+/// completes. Returns the request log for further checks.
+fn throttled(status: u16, code: i64, seconds: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.inject(
+        "GET",
+        "/fapi/v3/account",
+        1,
+        Inject::Error {
+            status,
+            code,
+            retry_after: Some(seconds),
+        },
+    );
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.wait("the deadman armed", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 1
+    });
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let log = finished.venue.log();
+    let throttle = log.iter().find(|l| l.status == status).unwrap();
+    // Safety invariant: no request at all during the venue's cooldown.
+    let during: Vec<_> = log
+        .iter()
+        .filter(|l| l.at_ms > throttle.at_ms && l.at_ms < throttle.at_ms + seconds * 1_000)
+        .map(|l| {
+            format!(
+                "{} {} at +{} ms",
+                l.method,
+                l.path,
+                l.at_ms - throttle.at_ms
+            )
+        })
+        .collect();
+    assert!(during.is_empty(), "{during:?}\n{}", finished.diagnostics);
+    assert!(
+        log.iter()
+            .any(|l| l.at_ms >= throttle.at_ms + seconds * 1_000)
+    );
+    let reasons = finished.runlog_reasons();
+    assert!(
+        !reasons.iter().any(|r| r == "halt_driver_failure"),
+        "{}",
+        finished.diagnostics
+    );
+    finished.assert_durable_before_send();
+}
+#[test]
+fn e2e_fault_429_with_retry_after_sends_nothing_during_the_cooldown_unverified_live() {
+    throttled(429, -1003, 2);
+}
+#[test]
+fn e2e_fault_418_with_retry_after_sends_nothing_during_the_ban_unverified_live() {
+    throttled(418, -1003, 3);
+}
+
+/// -1021 (timestamp outside recvWindow) on a recovery read: the read is
+/// refused, the cycle retried, the account recovered. Loopback, unverified.
+#[test]
+fn e2e_fault_1021_on_a_recovery_read_is_retried_unverified_live() {
+    survives_recovery_fault(
+        "GET",
+        "/fapi/v1/openOrders",
+        1,
+        Inject::Error {
+            status: 400,
+            code: -1021,
+            retry_after: None,
+        },
+        crate::service::QUERY_REJECTED,
+    );
+}
+
+/// The user data stream drops: the private connection is lost (latched),
+/// a new listen key is created, the stream reconnects and the next
+/// complete recovery clears the latch. Loopback, not verified live.
+#[test]
+fn e2e_fault_private_stream_drop_reconnects_and_recovers_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.venue.drop_private();
+    run.wait_runlog("halt_private_connection_lost", 1);
+    run.wait("a new listen key", |v| {
+        v.count("POST", "/fapi/v1/listenKey") >= 2
+    });
+    let cleared = |run: &Run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .any(|l| l["reason"] == "halt_cleared" && l["detail"] == "private_connection_lost")
+    };
+    run.wait_with("the latch cleared by a recovery", cleared);
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let private: Vec<_> = finished
+        .venue
+        .ws
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.starts_with("/private/ws/"))
+        .cloned()
+        .collect();
+    assert_eq!(private.len(), 2, "{private:?}");
+    assert_ne!(private[0], private[1], "a fresh listen key per connection");
+    finished.assert_durable_before_send();
+}
+
+/// The listen key cannot be created (HTTP 503 once): the private worker
+/// retries with a fresh key, nothing else is sent until the private stream
+/// is up, and the account recovers. Loopback, not verified live.
+#[test]
+fn e2e_fault_listen_key_failure_is_retried_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.inject("POST", "/fapi/v1/listenKey", 1, Inject::Status(503));
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let log = finished.venue.log();
+    let keys: Vec<_> = log
+        .iter()
+        .filter(|l| l.path == "/fapi/v1/listenKey")
+        .collect();
+    assert_eq!(keys[0].status, 503);
+    assert_eq!(keys[1].status, 200);
+    // No signed account read before the private stream had its key.
+    let first_signed = log
+        .iter()
+        .position(|l| l.verified.is_some() && l.path != "/fapi/v1/listenKey");
+    let second_key = log
+        .iter()
+        .position(|l| l.path == "/fapi/v1/listenKey" && l.status == 200);
+    assert!(first_signed > second_key, "{}", finished.diagnostics);
+    finished.assert_durable_before_send();
 }

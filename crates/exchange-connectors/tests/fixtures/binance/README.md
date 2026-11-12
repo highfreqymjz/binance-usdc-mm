@@ -111,7 +111,7 @@ Documentation samples, NOT live traffic; not verified against the real venue.
 - error.json: the error payload example at the top of error-code
   (`{"code":-1121,"msg":"Invalid symbol."}`).
 - errorMessages.json: not one example but a list of message strings, each
-  copied as published: -1000, -1021, -1022, -1125, -2013, -5022 from
-  error-code; -2011 is the quoted "Unknown order sent" of its row; -1008 is
+  copied as published: -1000, -1003 (its first variant, `%s` left as
+  published), -1021, -1022, -1125, -2013, -5022 from error-code; -2011 is the quoted "Unknown order sent" of its row; -1008 is
   the HTTP 503 variant quoted in general-info ("Request throttled by
   system-level protection. ..."). The live messages may differ.
