@@ -34,9 +34,12 @@ fn a_small_bench_reports_rates_latencies_and_fsyncs_and_cleans_up() {
     assert!(report.records_per_s > 0.0);
     // Every commit syncs the evidence WAL first, then the core WAL.
     assert!(report.commits > 0);
-    // A commit is a record step with at least one fsync; the evidence WAL
-    // is always among them (alone when only its own bound was reached).
-    assert!(report.fsyncs.evidence >= report.commits);
+    // A commit is a record step with at least one fsync. The evidence WAL
+    // is usually among them, but a step whose evidence was already durable
+    // (an age-bound commit a moment earlier) syncs the core WAL alone, so
+    // only the sum bounds the commit count.
+    assert!(report.fsyncs.evidence > 0);
+    assert!(report.fsyncs.evidence + report.fsyncs.core >= report.commits);
     assert!(report.fsyncs.core > 0 && report.fsyncs.core <= report.commits);
     // Group commit: far fewer fsyncs than records.
     assert!(report.fsyncs.core < report.core_records);
