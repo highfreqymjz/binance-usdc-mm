@@ -47,6 +47,22 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 pub const STATE_VERSION: u32 = 8;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
+/// Halts an operator may release offline (`Event::ClearOperatorHalt`):
+/// Binance `ALGO_UPDATE`-family events (orders this system never places
+/// and the open-order reads cannot see) and `MARGIN_CALL`. No other halt.
+pub const OPERATOR_CLEARED_HALTS: [&str; 2] = ["external_algo_order", "margin_call"];
+fn check_operator_note(note: &str, what: &str) -> Result<()> {
+    if note.trim().is_empty()
+        || note.chars().count() > MAXIMUM_OPERATOR_NOTE_CHARS
+        || note.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{what} needs an operator note of 1 to {MAXIMUM_OPERATOR_NOTE_CHARS} printable \
+             characters"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -394,6 +410,16 @@ pub enum Event {
     /// cooldown, or another one, is recorded.
     ClearRequestCooldown {
         blocked_until_ms: u64,
+        note: String,
+    },
+    /// Offline operator release of a halt that no reconciliation clears and
+    /// only an operator may (`OPERATOR_CLEARED_HALTS`), after checking the
+    /// account at the venue, with the operator's note. Refused for any
+    /// other halt and when `reason` is not latched. The account is locked
+    /// again (`reconciliation_required`): a complete reconciliation must
+    /// follow before any new risk.
+    ClearOperatorHalt {
+        reason: String,
         note: String,
     },
     CompleteSession,
@@ -2525,16 +2551,29 @@ impl State {
                 blocked_until_ms,
                 note,
             } => {
-                if note.trim().is_empty()
-                    || note.chars().count() > MAXIMUM_OPERATOR_NOTE_CHARS
-                    || note.chars().any(char::is_control)
-                {
+                check_operator_note(note, "cooldown clear")?;
+                self.requests.budget.clear_cooldown(*blocked_until_ms)?
+            }
+            Event::ClearOperatorHalt { reason, note } => {
+                check_operator_note(note, "halt clear")?;
+                if !OPERATOR_CLEARED_HALTS.contains(&reason.as_str()) {
                     return Err(format!(
-                        "cooldown clear needs an operator note of 1 to \
-                         {MAXIMUM_OPERATOR_NOTE_CHARS} printable characters"
+                        "halt {reason} is not released by an operator (only {}); nothing was \
+                         cleared",
+                        OPERATOR_CLEARED_HALTS.join(", ")
                     ));
                 }
-                self.requests.budget.clear_cooldown(*blocked_until_ms)?
+                if !self.halted.contains(reason) {
+                    return Err(format!("halt {reason} is not latched; nothing was cleared"));
+                }
+                self.halted.remove(reason);
+                self.reduce_halts.remove(reason);
+                // The operator checked the venue, not this kernel's account:
+                // a complete reconciliation must follow before new risk.
+                self.halted.insert("reconciliation_required".into());
+                self.health = None;
+                self.safety.health = None;
+                self.position_confirmed = false;
             }
             Event::ExpireUnsent { now_ns } => {
                 self.clock(*now_ns)?;

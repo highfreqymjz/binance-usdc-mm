@@ -154,15 +154,39 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown 
 
 锁存原因：私有流收到 `ALGO_UPDATE`、`STRATEGY_UPDATE`、`GRID_UPDATE` 或 `CONDITIONAL_ORDER_TRIGGER_REJECT`。本系统从不下条件单、策略单或网格单；收到这类事件说明专用账户里有本系统不控制的挂单。状态为 NEW 的条件单由 Algo Service 持有、还没进撮合引擎，恢复读的挂单列表看不到它，所以对账不能证明它已经消失，这个 halt 不会被对账清除（`margin_call` 同理）。锁存期间不新增风险，内核按退出计划撤掉本系统的挂单，deadman 照常。
 
-本版本**没有**在运行中清除它的命令：生产控制口只接受 `status` 和 `trip`，halt 记在 core WAL 里，`--resume` 之后仍然锁存。清除步骤：
+运行中没有清除它的手段：生产控制口只接受 `status` 和 `trip`，halt 记在 core WAL 里，`--resume` 之后仍然锁存。清除用离线命令 `clear-operator-halt`（服务停止时执行），步骤：
 
 1. 查明来源：在交易所自己的界面或官方接口里查看该账户、该合约的条件单/算法单（文档 “Current All Algo Open Orders (USER_DATA)”、“Query Algo Order”：`GET /fapi/v1/algoOrder`），以及策略交易和网格。找出并停掉下这些单的人或程序（这是专用账户，不应有）。
 2. 撤掉它们：例如 “Cancel All Algo Open Orders (TRADE)”：`DELETE /fapi/v1/algoOpenOrders`（参数 `symbol`），用交易所界面或另一个已授权的工具，不经本服务。再确认该合约没有本系统以外的普通挂单。
 3. 停服务：`touch <stop_file>` 或 `systemctl stop`（SIGTERM，同一条受控停机路径），等它退出，确认 evidence WAL 最后一条是 `Stopped`。
-4. 平仓并撤掉剩余挂单（在交易所侧手工完成），记下账户此刻的等价现金。
-5. 从新的 WAL 重新起算：保留旧的 `core_wal` / `evidence_wal` 供审计，配置里换新路径；`core.initial_cash` 改为第 4 步的等价现金，`execution.recovery.inception_ms` / `retained_since_ms` 改为重新起算的时刻；不带 `--resume` 启动。首轮恢复必须在无 issue 的情况下完成（runlog `recovery_completed`），之后才会报价。
+4. 离线清除：
 
-这条路径会丢掉旧 WAL 里的对账水位线和请求预算记录，需要人工操作；把它变成一条离线命令（像 `clear-request-cooldown` 那样要求 `--note`，并要求一次此后完整、无 issue 的对账）需要统筹另行设计。
+```sh
+BIN=target/release/exchange-connectors
+$BIN --venue binance --environment live --symbol BTCUSDC clear-operator-halt \
+  --config /var/lib/mm/binance-BTCUSDC/config.json \
+  --halt external_algo_order --confirm-halt external_algo_order \
+  --note "第 1、2 步查过什么、撤了什么"
+```
+
+5. 带 `--resume` 启动。首轮完整对账必须无 issue（runlog `recovery_completed`），之后才会报价。
+
+`margin_call`（私有流收到 `MARGIN_CALL`）用同一个命令清除：`--halt margin_call --confirm-halt margin_call`。清除前先在交易所侧确认保证金率已回到委托允许的范围（必要时手工减仓或补保证金）。
+
+命令的规则：
+
+- 只接受 `external_algo_order` 和 `margin_call`；其它任何 halt 一律拒绝（内核事件本身也拒绝，不只是命令行检查）。要清的 halt 当前没有锁存时拒绝，什么也不改。
+- `--confirm-halt` 必须和 `--halt` 完全相同，否则拒绝。
+- `--note` 必填，1 到 1000 个可打印字符，原样写进 core WAL。
+- 服务在跑时拒绝（要拿 core WAL 的写锁）；WAL 尾部不完整时拒绝（严格模式，不修复）；存在 `compliance_halt.json` 时拒绝。
+- 成功时：core WAL 写入内核事件 `ClearOperatorHalt`（带 halt 名和 note），runlog 记 `operator_halt_cleared`；同时锁存 `reconciliation_required`，所以重启后在一次完整、无 issue 的对账之前不会新增风险。其它已锁存的 halt 不变。stdout 打印结果和操作说明。不发告警，不向交易所发任何请求。
+- 打开 WAL 本身会写一条普通的 `Restart` 记录（和每次 `--resume` 一样），即使随后被拒绝。
+
+注意：`ClearOperatorHalt` 是新的 core WAL 事件，本版本之前的二进制不认识。它不改变状态结构，也不改变已有事件的应用语义，所以 `STATE_VERSION` 不变（仍为 8）。
+
+如果交易所侧已经无法核实（例如账户历史有缺口），仍可按旧办法从新的 WAL 重新起算：保留旧的 `core_wal` / `evidence_wal` 供审计，配置里换新路径；`core.initial_cash` 改为账户此刻的等价现金，`execution.recovery.inception_ms` / `retained_since_ms` 改为重新起算的时刻；不带 `--resume` 启动。
+
+以上命令和流程只在进程内测试里验证过，未经实网验证。
 
 ## 停机后重启（`--resume`）
 

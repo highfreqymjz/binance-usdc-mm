@@ -2664,6 +2664,94 @@ pub fn clear_request_cooldown(
         guide: CLEAR_COOLDOWN_GUIDE,
     })
 }
+/// Operator instructions for `clear_operator_halt`, printed with its result.
+pub const CLEAR_OPERATOR_HALT_GUIDE: &str = "Releases external_algo_order or margin_call, the \
+two halts no reconciliation clears, after the operator checked the account at the venue: for \
+external_algo_order that no conditional, algo, strategy or grid order of the account remains \
+and whoever placed them is stopped; for margin_call that the margin ratio is back where the \
+mandate allows. Stop the service first (this command needs the core WAL's writer lock). Pass \
+the halt with --halt and again with --confirm-halt, and a --note saying what was checked. Any \
+other halt is refused. Refused while compliance_halt.json exists. The release is a core WAL \
+record (ClearOperatorHalt, with the note) and a runlog event operator_halt_cleared; it also \
+latches reconciliation_required, so after --resume no new risk is taken before a complete \
+reconciliation without issues.";
+/// What `clear_operator_halt` released.
+#[derive(Debug, Serialize)]
+pub struct OperatorHaltCleared {
+    pub cleared: bool,
+    pub halt: String,
+    pub wal_seq: u64,
+    pub note: String,
+    pub guide: &'static str,
+}
+/// Offline operator release of `external_algo_order` or `margin_call`
+/// (see `CLEAR_OPERATOR_HALT_GUIDE`). The service must be stopped: the core
+/// WAL is resumed under its writer lock, strictly, and the release appended
+/// as `Event::ClearOperatorHalt`, which the kernel refuses for any other
+/// halt. `confirm` must repeat `halt`. Nothing is sent to any venue.
+pub fn clear_operator_halt(
+    config: &ConfigFile,
+    halt: &str,
+    confirm: &str,
+    note: &str,
+) -> Result<OperatorHaltCleared> {
+    use crate::runlog::{Category, Event as Log, Reason};
+    config.binding.validate()?;
+    if halt != confirm {
+        return Err(format!(
+            "--confirm-halt ({confirm}) does not repeat --halt ({halt}); nothing was cleared"
+        ));
+    }
+    if !mm_core::engine::OPERATOR_CLEARED_HALTS.contains(&halt) {
+        return Err(format!(
+            "halt {halt} is not released by an operator (only {}); nothing was cleared",
+            mm_core::engine::OPERATOR_CLEARED_HALTS.join(", ")
+        ));
+    }
+    crate::network::halt_file_refusal(&state_dir(config))?;
+    let mut engine = Engine::resume_report(
+        &config.core_wal,
+        config.maximum_record_bytes,
+        mm_core::journal::TailPolicy::Strict,
+    )?
+    .engine;
+    config.binding.check_state(engine.state())?;
+    engine.apply(Event::ClearOperatorHalt {
+        reason: halt.to_owned(),
+        note: note.to_owned(),
+    })?;
+    engine.commit_pending()?;
+    let wal_seq = engine.state().sequence;
+    if let Some(runlog) = &config.runlog {
+        match crate::runlog::start(
+            runlog,
+            Instant::now(),
+            wall_ns(),
+            crate::runlog::Meta {
+                version: env!("CARGO_PKG_VERSION"),
+                config_hash: crate::hash(&serde_json::to_vec(config).unwrap_or_default()),
+                pid: std::process::id(),
+            },
+        ) {
+            Ok((log, guard)) => {
+                log.emit(
+                    Log::new(Category::Gate, Reason::OperatorHaltCleared)
+                        .wal_seq(wal_seq)
+                        .detail(&format!("cleared {halt}: {note}")),
+                );
+                let _ = guard.finish(Duration::from_secs(2));
+            }
+            Err(reason) => eprintln!("run log unavailable: {reason}"),
+        }
+    }
+    Ok(OperatorHaltCleared {
+        cleared: true,
+        halt: halt.to_owned(),
+        wal_seq,
+        note: note.to_owned(),
+        guide: CLEAR_OPERATOR_HALT_GUIDE,
+    })
+}
 /// Directory holding `compliance_halt.json`: next to the core WAL.
 pub fn state_dir(config: &ConfigFile) -> PathBuf {
     match config.core_wal.parent() {
@@ -5528,6 +5616,132 @@ mod cooldown_clear_tests {
         assert!(clear_request_cooldown(&config, until, "checked").is_err());
         drop(running);
         assert_eq!(recorded(&config), (until, 1));
+    }
+}
+#[cfg(test)]
+mod operator_halt_clear_tests {
+    //! Review 7 (C2): `external_algo_order` and `margin_call` latched with
+    //! no way to release them short of a new WAL. The offline release.
+    use super::{ConfigFile, clear_operator_halt};
+    use mm_core::engine::{Engine, Event};
+
+    fn config(dir: &std::path::Path) -> ConfigFile {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.join("stop").to_str().unwrap().into();
+        v["runlog"] = serde_json::json!({"directory": dir.join("runlog")});
+        serde_json::from_value(v).unwrap()
+    }
+    /// A core WAL whose last run latched `halts`.
+    fn latched(config: &ConfigFile, halts: &[&str]) {
+        let mut engine = Engine::create(
+            &config.core_wal,
+            config.core.clone(),
+            config.maximum_record_bytes,
+        )
+        .unwrap();
+        config.binding.bind_engine(&mut engine).unwrap();
+        for halt in halts {
+            engine
+                .apply(Event::Trip {
+                    reason: (*halt).into(),
+                })
+                .unwrap();
+        }
+        engine.commit_pending().unwrap();
+    }
+    fn halted(config: &ConfigFile) -> Vec<String> {
+        let engine = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+        engine.state().halted.iter().cloned().collect()
+    }
+
+    #[test]
+    fn both_operator_halts_clear_offline_with_a_wal_record_and_relock_the_account() {
+        assert_eq!(
+            mm_core::engine::OPERATOR_CLEARED_HALTS,
+            [
+                crate::session::EXTERNAL_ALGO_HALT,
+                crate::session::MARGIN_CALL_HALT
+            ]
+        );
+        for halt in mm_core::engine::OPERATOR_CLEARED_HALTS {
+            let dir = tempfile::tempdir().unwrap();
+            let config = config(dir.path());
+            latched(&config, &[halt, "account_refresh_required"]);
+            let cleared =
+                clear_operator_halt(&config, halt, halt, "no algo orders left at the venue")
+                    .unwrap();
+            assert_eq!(cleared.halt, halt);
+            assert!(cleared.guide.contains("--confirm-halt"));
+            let now = halted(&config);
+            assert!(!now.contains(&halt.to_string()), "{now:?}");
+            // Other halts stay; the account is locked until reconciled.
+            assert!(now.contains(&"account_refresh_required".to_string()));
+            assert!(now.contains(&"reconciliation_required".to_string()));
+            let core = std::fs::read(&config.core_wal).unwrap();
+            let text = String::from_utf8_lossy(&core);
+            assert!(text.contains("ClearOperatorHalt"));
+            assert!(text.contains("no algo orders left at the venue"));
+            let mut runlog = String::new();
+            for entry in std::fs::read_dir(dir.path().join("runlog")).unwrap() {
+                runlog += &std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
+            }
+            assert!(runlog.contains("operator_halt_cleared"), "{runlog}");
+            // Nothing left to clear.
+            let error = clear_operator_halt(&config, halt, halt, "again").unwrap_err();
+            assert!(error.contains("not latched"), "{error}");
+        }
+    }
+
+    #[test]
+    fn any_other_halt_an_unconfirmed_or_unnoted_release_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let others = [
+            "account_refresh_required",
+            "private_stream_gap",
+            "compliance_halt",
+            "shutdown_requested",
+            "reconciliation_required",
+            "recovery_not_converging",
+        ];
+        let mut all = others.to_vec();
+        all.push("margin_call");
+        latched(&config, &all);
+        let before = halted(&config);
+        for halt in others {
+            let error = clear_operator_halt(&config, halt, halt, "checked").unwrap_err();
+            assert!(error.contains("not released by an operator"), "{error}");
+            // The kernel refuses it too, whoever asks.
+            let mut engine = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+            assert!(
+                engine
+                    .apply(Event::ClearOperatorHalt {
+                        reason: halt.into(),
+                        note: "checked".into(),
+                    })
+                    .is_err()
+            );
+        }
+        let error = clear_operator_halt(&config, "margin_call", "external_algo_order", "checked")
+            .unwrap_err();
+        assert!(error.contains("does not repeat"), "{error}");
+        for note in ["", "  ", "two\nlines"] {
+            let error =
+                clear_operator_halt(&config, "margin_call", "margin_call", note).unwrap_err();
+            assert!(error.contains("operator note"), "{error}");
+        }
+        std::fs::write(dir.path().join(crate::network::HALT_FILE), b"{}").unwrap();
+        let error =
+            clear_operator_halt(&config, "margin_call", "margin_call", "checked").unwrap_err();
+        assert!(error.contains("compliance halt"), "{error}");
+        std::fs::remove_file(dir.path().join(crate::network::HALT_FILE)).unwrap();
+        let running = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+        assert!(clear_operator_halt(&config, "margin_call", "margin_call", "checked").is_err());
+        drop(running);
+        assert_eq!(halted(&config), before);
     }
 }
 #[cfg(test)]

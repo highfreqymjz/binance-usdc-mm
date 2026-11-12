@@ -230,6 +230,8 @@ pub enum Reason {
     ConnectionRotated,
     // Added with the bounded rate-limit cooldown and its operator release.
     RequestCooldownCleared,
+    /// An operator released `external_algo_order` or `margin_call` offline.
+    OperatorHaltCleared,
     // Added with the periodic venue clock check.
     ServerClockOutOfBounds,
     ServerClockCheckFailed,
@@ -459,6 +461,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::HaltServerClockOffset, "halt_server_clock_offset"),
     (Reason::FeeScheduleExpired, "fee_schedule_expired"),
     (Reason::DeadmanRenewalLost, "deadman_renewal_lost"),
+    (Reason::OperatorHaltCleared, "operator_halt_cleared"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;
