@@ -21,7 +21,14 @@ pub struct Core {
     pub engine: Engine,
     pub release: ModelRelease,
     pub now: u64,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+}
+/// The default catalog release, built once per test binary.
+fn release() -> ModelRelease {
+    static RELEASE: std::sync::OnceLock<ModelRelease> = std::sync::OnceLock::new();
+    RELEASE
+        .get_or_init(|| support::build(support::program(&support::config())).unwrap())
+        .clone()
 }
 fn health(engine: &mut Engine, now: u64) {
     let until = now + 1_000 * MS;
@@ -160,7 +167,7 @@ impl Core {
             engine,
             release,
             now,
-            _dir: dir,
+            dir,
         }
     }
     pub fn tick(&mut self) -> u64 {
@@ -184,6 +191,7 @@ impl Core {
             )
             .unwrap(),
             options: self.release.support.propagation(),
+            log_likelihood: None,
         }
     }
     /// Health again, the session's model step, and the decision when due.
@@ -245,6 +253,7 @@ fn after_an_intervention_evidence_is_conditioned_on_the_baseline() {
             label: label.clone(),
             received: received.clone(),
             options: options.clone(),
+            log_likelihood: None,
         })
         .unwrap_err();
     assert!(refused.contains("baseline"), "{refused}");
@@ -254,6 +263,40 @@ fn after_an_intervention_evidence_is_conditioned_on_the_baseline() {
             label,
             received,
             options,
+            log_likelihood: None,
         })
         .unwrap();
+}
+
+#[test]
+fn each_batch_log_likelihood_is_written_to_the_journal() {
+    let mut core = Core::new(release());
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        let event = core.evidence(Some(support::MARKET));
+        core.engine.apply(event).unwrap();
+        // The empty bid at inventory 0: public (0.2/s) and unchanged
+        // private (0.05/s) batches only; 1 ms of survival, then the mark.
+        expected.push(-0.25 * 0.001 + 0.2_f64.ln());
+    }
+    let record = core.engine.state().continuous_likelihood.clone().unwrap();
+    assert_eq!(record.batches, 3);
+    assert_eq!(record.label.as_deref(), Some(support::MARKET));
+    assert!((record.log_likelihood - expected[2]).abs() < 1e-6);
+    assert!((record.cumulative - expected.iter().sum::<f64>()).abs() < 1e-6);
+    // Offline: the journal alone gives the per-batch series.
+    let reader =
+        mm_core::journal::FileReader::open(&core.dir.path().join("wal"), 1 << 24, None).unwrap();
+    let series: Vec<f64> = reader
+        .map(|r| r.unwrap().payload)
+        .filter_map(|p| p.get("ContinuousEvidence")?.get("log_likelihood")?.as_f64())
+        .collect();
+    assert_eq!(series.len(), 3);
+    for (got, want) in series.iter().zip(&expected) {
+        assert!((got - want).abs() < 1e-6, "{got} {want}");
+    }
+    // Replay recomputes the same record.
+    drop(core.engine);
+    let resumed = Engine::resume(&core.dir.path().join("wal"), 1 << 24).unwrap();
+    assert_eq!(resumed.state().continuous_likelihood, Some(record));
 }

@@ -100,6 +100,7 @@ fn evidence(engine: &mut Engine, time: f64, label: Option<&str>) -> mm_core::Res
                 maximum_steps: 100,
                 tolerance: 1e-6,
             },
+            log_likelihood: None,
         })
         .map(|_| ())
 }

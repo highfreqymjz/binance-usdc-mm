@@ -299,6 +299,7 @@ impl Session {
                     label,
                     received: received.clone(),
                     options: config.support.propagation(),
+                    log_likelihood: None,
                 })?;
             }
             let id = engine

@@ -44,7 +44,8 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   jitter (side evidence does not step the law). The continuous
 ///   `Artifact`'s parametric `Execution` may carry a mode `catalog`; after
 ///   an intervention `ContinuousEvidence` is conditioned on the baseline
-///   flow only.
+///   flow only; `State` carries `continuous_likelihood` and the journal
+///   record of `ContinuousEvidence` its audit `log_likelihood`.
 pub const STATE_VERSION: u32 = 9;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
@@ -322,6 +323,13 @@ pub enum Event {
         label: Option<String>,
         received: Delivered,
         options: crate::joint::belief_qvi::Propagation,
+        /// Audit only, never an input: the log-likelihood of this batch as
+        /// the kernel computed it when it applied the event, written into
+        /// the journal record (`Engine::apply` fills it in). Replay
+        /// recomputes it into `State::continuous_likelihood` and ignores
+        /// this value. Callers pass None.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log_likelihood: Option<f64>,
     },
     ContinuousDecision {
         proposal: Box<crate::joint::qvi_runtime::Proposal>,
@@ -522,6 +530,11 @@ pub struct State {
     /// clock a scheduled batch law counts its batches from. Unlike
     /// `continuous_time`, side evidence and decisions do not move it.
     pub continuous_batch_time: Option<f64>,
+    /// Log-likelihood record of the last continuous evidence and the
+    /// running total over this journal (audit and online misfit monitor;
+    /// no decision reads it).
+    #[serde(default)]
+    pub continuous_likelihood: Option<LikelihoodRecord>,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -548,6 +561,22 @@ pub struct State {
     /// No reduce is planned before this instant after a refusal.
     #[serde(default)]
     pub reduce_retry_ns: u64,
+}
+/// Log-likelihood the released model gave the received evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LikelihoodRecord {
+    /// Receive time of the last evidence (model seconds).
+    pub time: f64,
+    pub flow_id: String,
+    pub label: Option<String>,
+    /// Log-likelihood of the last evidence: the no-event survival over the
+    /// gap plus the log intensity of its label, or the log probability of a
+    /// scheduled batch; 0 for side evidence on a scheduled law.
+    pub log_likelihood: f64,
+    /// Evidence events counted in this journal.
+    pub batches: u64,
+    /// Sum of `log_likelihood` over them.
+    pub cumulative: f64,
 }
 /// Halt latched once `MAXIMUM_REDUCE_REFUSALS` reduces have been refused as
 /// not reducing: cancel-only from then on, inventory left to an operator.
@@ -596,6 +625,7 @@ impl State {
             continuous_state: None,
             continuous_time: None,
             continuous_batch_time: None,
+            continuous_likelihood: None,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -1912,6 +1942,7 @@ impl State {
                             .ok_or("missing delivered observation")?
                             .clone(),
                         options: observation.options.clone(),
+                        log_likelihood: None,
                     });
                     if let Err(reason) = update {
                         // Real fills/cash/book facts cannot be rolled back because
@@ -2190,6 +2221,7 @@ impl State {
                 label,
                 received,
                 options,
+                ..
             } => {
                 self.clock(seconds_ns(received.time)?)?;
                 self.check_delivered(received, seconds_ns(received.time)?)?;
@@ -2230,31 +2262,33 @@ impl State {
                     .get(initial.mode)
                     .and_then(|m| m.flows.iter().find(|f| &f.id == flow_id))
                     .is_some_and(|f| f.scheduled.is_some());
-                let next = match (scheduled, label.as_deref()) {
-                    (true, None) => initial.clone(),
+                let (next, log_likelihood) = match (scheduled, label.as_deref()) {
+                    (true, None) => (initial.clone(), 0.0),
                     (true, Some(label)) => {
                         let batch_start = self
                             .continuous_batch_time
                             .ok_or("scheduled batch clock missing")?;
-                        artifact
-                            .model
-                            .receive(
-                                initial,
-                                flow_id,
-                                batch_start,
-                                received.time,
-                                Some(label),
-                                options,
-                            )?
-                            .0
+                        artifact.model.receive(
+                            initial,
+                            flow_id,
+                            batch_start,
+                            received.time,
+                            Some(label),
+                            options,
+                        )?
                     }
-                    (false, label) => {
-                        artifact
-                            .model
-                            .receive(initial, flow_id, start, received.time, label, options)?
-                            .0
-                    }
+                    (false, label) => artifact.model.receive(
+                        initial,
+                        flow_id,
+                        start,
+                        received.time,
+                        label,
+                        options,
+                    )?,
                 };
+                if !log_likelihood.is_finite() {
+                    return Err("nonfinite evidence log-likelihood".into());
+                }
                 let batch_time = if label.is_some() {
                     Some(received.time)
                 } else {
@@ -2274,6 +2308,18 @@ impl State {
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(received.time);
                 self.continuous_batch_time = batch_time;
+                let (batches, cumulative) = self
+                    .continuous_likelihood
+                    .as_ref()
+                    .map_or((0, 0.0), |r| (r.batches, r.cumulative));
+                self.continuous_likelihood = Some(LikelihoodRecord {
+                    time: received.time,
+                    flow_id: flow_id.clone(),
+                    label: label.clone(),
+                    log_likelihood,
+                    batches: batches.checked_add(1).ok_or("evidence counter overflow")?,
+                    cumulative: cumulative + log_likelihood,
+                });
             }
             Event::ContinuousDecision {
                 proposal,
@@ -3902,6 +3948,27 @@ impl Engine {
     fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
+        // The journal record of an evidence event carries the
+        // log-likelihood the kernel just computed (audit, not an input).
+        let event = match event {
+            Event::ContinuousEvidence {
+                flow_id,
+                label,
+                received,
+                options,
+                ..
+            } => Event::ContinuousEvidence {
+                flow_id,
+                label,
+                received,
+                options,
+                log_likelihood: next
+                    .continuous_likelihood
+                    .as_ref()
+                    .map(|r| r.log_likelihood),
+            },
+            event => event,
+        };
         let class = self.journal_class(&event);
         let payload = wire(Some(&self.state), self.journal.format(), &event)?;
         let sequence = if self.deferrable(&event) {
