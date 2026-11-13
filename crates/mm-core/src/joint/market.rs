@@ -9,6 +9,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use trading_types::Result;
 
+/// Error of a take that consumes more than the modelled depth. Callers that
+/// carry an explicit out-of-support mass (CTMC overflow state, particle
+/// beliefs) match it; everyone else fails closed on it.
+pub const UNKNOWN_DEPTH: &str = "service reaches unknown depth: expand support";
+/// Errors meaning a transition left the modelled depth support: a take
+/// beyond the known levels (`UNKNOWN_DEPTH`) or one that empties a side, so
+/// the next best price is unknown.
+pub fn leaves_depth_support(error: &str) -> bool {
+    matches!(
+        error,
+        UNKNOWN_DEPTH
+            | "unknown best bid after coverage exhaustion"
+            | "unknown best ask after coverage exhaustion"
+    )
+}
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OrderKey {
     pub id: u64,
@@ -331,7 +346,7 @@ impl Market {
         }
         book.retain(|_, l| !l.segments.is_empty());
         if left > 0 {
-            return Err("service reaches unknown depth: expand support".into());
+            return Err(UNKNOWN_DEPTH.into());
         }
         self.best()?;
         Ok(())

@@ -120,14 +120,7 @@ pub fn build_conditional(
                 FrozenEvent::Market { kind, mark } => {
                     match source.event_branches(*kind, mark, cancel, budget) {
                         Ok(branches) => branches,
-                        Err(error)
-                            if matches!(
-                                error.as_str(),
-                                "service reaches unknown depth: expand support"
-                                    | "unknown best bid after coverage exhaustion"
-                                    | "unknown best ask after coverage exhaustion"
-                            ) =>
-                        {
+                        Err(error) if super::market::leaves_depth_support(&error) => {
                             *rows[i].entry(usize::MAX).or_default() += e.rate;
                             continue;
                         }
@@ -646,14 +639,7 @@ pub fn build_from_model(
             };
             let branches = match source.event_branches(*kind, mark, cancel, budget) {
                 Ok(branches) => branches,
-                Err(error)
-                    if matches!(
-                        error.as_str(),
-                        "service reaches unknown depth: expand support"
-                            | "unknown best bid after coverage exhaustion"
-                            | "unknown best ask after coverage exhaustion"
-                    ) =>
-                {
+                Err(error) if super::market::leaves_depth_support(&error) => {
                     *rows[i].entry(usize::MAX).or_default() += e.rate;
                     continue;
                 }

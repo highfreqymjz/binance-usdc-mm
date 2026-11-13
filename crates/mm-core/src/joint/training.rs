@@ -546,6 +546,10 @@ fn pilot_seed(seed: u64) -> u64 {
 /// candidate is rejected, and at the starting point the fit fails rather than
 /// being scored by a truncated estimate.
 ///
+/// Paths leaving the modelled depth support are dropped by `Belief::update`
+/// (its `unsupported_mass`, at most MAXIMUM_UNSUPPORTED_MASS per batch), so
+/// each batch term is the in-support lower bound ln Z_in <= ln Z.
+///
 /// The hypothesis weights of `belief` are data for this fit, not parameters:
 /// the likelihood starts from the supplied particle weights, so
 /// `HiddenModel.prior` is not identified here and is returned unchanged.

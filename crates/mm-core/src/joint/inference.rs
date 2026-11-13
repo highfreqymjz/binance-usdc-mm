@@ -4,7 +4,10 @@ use super::{
     Budget,
     hawkes::{Memory, Parameters, validate_ensemble},
     latency::{Censor, Hazard, Sample},
-    market::{Cancellation, LatentEvent, Market, OrderKey, next_event},
+    market::{
+        Cancellation, LatentEvent, Market, OrderKey, UNKNOWN_DEPTH, leaves_depth_support,
+        next_event,
+    },
     numeric::{Random, normalize_log, positive_mass},
 };
 use serde::{Deserialize, Serialize};
@@ -176,7 +179,23 @@ pub struct Diagnostics {
     pub maximum_normalized_weight: f64,
     /// This is Monte Carlo degeneracy, not a certificate of model accuracy.
     pub exhausted: bool,
+    /// Prior-predictive mass of the paths that left the modelled depth
+    /// support during this update (a take beyond the known levels),
+    /// epsilon = dropped weight / propagated weight. The posterior is
+    /// conditioned on staying in support and `log_evidence` is the
+    /// in-support part ln Z_in: for any bound L_max on a path's observation
+    /// likelihood, Z_in <= Z <= Z_in + epsilon L_max. Updates with
+    /// epsilon > MAXIMUM_UNSUPPORTED_MASS fail closed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unsupported_mass: f64,
 }
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
+}
+/// Largest per-update prior-predictive mass allowed to leave the modelled
+/// depth support before a belief update fails closed (support error budget,
+/// as the CTMC `unsupported_mass`).
+pub const MAXIMUM_UNSUPPORTED_MASS: f64 = 0.01;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Belief {
     pub kernel_sha256: String,
@@ -387,14 +406,24 @@ impl Belief {
         let mut resampled_mass = 0.0;
         // Particle allocation samples joint (r,z,theta), preserving correlations.
         branches = resample(&branches, paths, rng_trial)?;
-        let mut particles = propagate(
+        let propagated: f64 = branches.iter().map(|h| h.weight).sum();
+        let mut unsupported = 0.0;
+        let mut particles = propagate_supported(
             branches,
             model,
             observation.received_at,
             rng_trial,
             budget,
             &mut resampled_mass,
+            &mut unsupported,
         )?;
+        let unsupported_mass = unsupported / propagated;
+        if !unsupported_mass.is_finite() || unsupported_mass > MAXIMUM_UNSUPPORTED_MASS {
+            return Err(
+                "belief mass leaving the modelled depth exceeds the unsupported budget: expand support"
+                    .into(),
+            );
+        }
         let mut logs = Vec::with_capacity(particles.len());
         for h in &mut particles {
             let lower = observation.source_lower.max(h.origin);
@@ -465,6 +494,7 @@ impl Belief {
             particles: particles.len(),
             maximum_normalized_weight,
             exhausted: effective_samples < 2.0,
+            unsupported_mass,
         };
         *rng = trial_rng;
         self.hypotheses = particles;
@@ -601,13 +631,45 @@ pub fn resample(
     }
     Ok(result)
 }
+/// Propagate every path to `end`; a path that leaves the modelled depth
+/// support is an error (see `propagate_supported`).
 pub fn propagate(
+    paths: Vec<Hypothesis>,
+    model: &HiddenModel,
+    end: f64,
+    rng: &mut Random,
+    budget: &Budget,
+    resampled_mass: &mut f64,
+) -> Result<Vec<Hypothesis>> {
+    let mut unsupported = 0.0;
+    let out = propagate_supported(
+        paths,
+        model,
+        end,
+        rng,
+        budget,
+        resampled_mass,
+        &mut unsupported,
+    )?;
+    if unsupported > 0.0 {
+        return Err(UNKNOWN_DEPTH.into());
+    }
+    Ok(out)
+}
+/// As `propagate`, but a path whose next event is a take beyond the
+/// modelled depth or one that empties a side (`leaves_depth_support`) is
+/// removed and its weight added to
+/// `unsupported` instead of failing every path: its continuation is unknown,
+/// so it is the explicit out-of-support branch (as the CTMC overflow state),
+/// never silently renormalised into the supported paths by the caller.
+pub fn propagate_supported(
     mut paths: Vec<Hypothesis>,
     model: &HiddenModel,
     end: f64,
     rng: &mut Random,
     budget: &Budget,
     resampled_mass: &mut f64,
+    unsupported: &mut f64,
 ) -> Result<Vec<Hypothesis>> {
     model.validate(budget)?;
     for h in &paths {
@@ -625,12 +687,20 @@ pub fn propagate(
                 let p = &model.parameters[h.parameter];
                 complete = false;
                 h.market.time = e.time;
-                for (market, weight) in h.market.event_branches(
+                let branches = match h.market.event_branches(
                     p.channels[e.channel].kind,
                     &e.mark,
                     &model.cancellations[h.parameter],
                     budget,
-                )? {
+                ) {
+                    Ok(b) => b,
+                    Err(e) if leaves_depth_support(&e) => {
+                        *unsupported += h.weight;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                for (market, weight) in branches {
                     let mut branch = h.clone();
                     branch.market = market;
                     branch.weight *= weight;
@@ -778,6 +848,73 @@ pub(crate) mod tests {
             known_orders: BTreeSet::new(),
             trades: BTreeMap::new(),
         }
+    }
+
+    /// Thin book (own lot + 5 external lots on the bid) and a consumption
+    /// mark law with a geometric tail: a particle whose consumption reaches
+    /// the 6 modelled lots leaves the depth support (the next best bid is
+    /// unknown). With tail mass `tail`, P(q >= 6) = tail / 16 per take.
+    fn thin(tail: f64) -> (HiddenModel, Market) {
+        let mut m = model();
+        let marks = &mut m.parameters[0].channels[0].marks;
+        marks.bins[0].probability = 1.0 - tail;
+        marks.tail_probability = tail;
+        let mut book = market();
+        book.bids.get_mut(&98).unwrap().segments[0].quantity = 5;
+        (m, book)
+    }
+    fn silent(received: f64) -> Observation {
+        Observation {
+            local_sequence: 1,
+            received_at: received,
+            source_lower: received,
+            source_upper: received,
+            depth: vec![],
+            trades: vec![],
+            private: vec![],
+            source: "public".into(),
+            latency_features: vec![],
+        }
+    }
+
+    /// #1 (second half): one particle drawing a take beyond the modelled
+    /// depth used to fail the whole update. Its mass is now reported as the
+    /// explicit unsupported mass epsilon, the posterior is conditioned on
+    /// staying in support, and the reported evidence is the in-support
+    /// lower bound Z_in <= Z <= Z_in + epsilon L_max.
+    #[test]
+    fn particles_beyond_modelled_depth_become_reported_unsupported_mass() {
+        let (model, book) = thin(0.02);
+        let mut belief = Belief::new(&model, book, &budget()).unwrap();
+        let mut rng = Random::new(3);
+        let d = belief
+            .update(&model, &silent(1.0), 20_000, &mut rng, &budget())
+            .unwrap();
+        // Expected about P(N >= 1) * P(q >= 6) = 0.39 * 0.00125 = 5e-4.
+        assert!(
+            d.unsupported_mass > 0.0 && d.unsupported_mass < 0.01,
+            "{}",
+            d.unsupported_mass
+        );
+        assert!(d.unsupported_mass <= MAXIMUM_UNSUPPORTED_MASS);
+        let total: f64 = belief.hypotheses.iter().map(|h| h.weight).sum();
+        assert!((total - 1.0).abs() < 1e-9);
+        assert_eq!(belief.diagnostics.unsupported_mass, d.unsupported_mass);
+    }
+
+    /// Above MAXIMUM_UNSUPPORTED_MASS the update fails closed and the old
+    /// posterior is retained.
+    #[test]
+    fn too_much_unsupported_mass_fails_closed() {
+        let (model, book) = thin(0.9);
+        let mut belief = Belief::new(&model, book, &budget()).unwrap();
+        let before = serde_json::to_string(&belief).unwrap();
+        let mut rng = Random::new(3);
+        let e = belief
+            .update(&model, &silent(1.0), 20_000, &mut rng, &budget())
+            .unwrap_err();
+        assert!(e.contains("unsupported"), "{e}");
+        assert_eq!(serde_json::to_string(&belief).unwrap(), before);
     }
 
     /// Two latent states at r = 1: own lot filled at T ~ Exp(lambda) (T < r)
