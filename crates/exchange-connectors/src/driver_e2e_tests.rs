@@ -981,13 +981,15 @@ fn quoting_invariants(finished: &Finished) -> usize {
 /// neither starved nor revoked by the next frame.
 #[test]
 fn e2e_binance_release_posts_fills_and_reconciles_unverified_live() {
-    let dir = tempfile::tempdir().unwrap();
-    let venue = Binance::start(INITIAL_WALLET);
-    venue.state.lock().unwrap().accept_parts = vec![1, 1];
-    venue.quiet_bursts(200);
-    let config = quoting_config_lots(dir.path(), BID_TICKS, 2);
-    let mut run = Run::start(venue, dir, config);
-    run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
+    // Through `quoting_run`: a bid revoked before it reached the socket (a
+    // record arrived after its dispatch began; seen in a serial run) sent
+    // nothing and is replaced by a fresh run.
+    let mut run = quoting_run(
+        2,
+        |v| v.state.lock().unwrap().accept_parts = vec![1, 1],
+        |_| {},
+        None,
+    );
     let lines = runlog_lines(run.dir.path()).len();
     // The fills latch account_refresh_required (private account events);
     // only a full, issue-free reconciliation clears it.
