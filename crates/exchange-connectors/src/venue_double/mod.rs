@@ -220,8 +220,17 @@ fn serve(
     if let Fault::Truncated = reply.fault {
         let _ = stream.write_all(&reply.body[..reply.body.len() / 2]);
         let _ = stream.flush();
+        // An orderly TCP end without TLS close_notify, not a reset: a reset
+        // can make a client that reads after it arrives lose the buffered
+        // head and body (Linux), turning a half answer into a transport
+        // failure depending on scheduling. Whatever the client still sends
+        // is drained, so closing does not reset the connection either.
         if let Some(raw) = raw {
-            reset(&raw);
+            let _ = raw.shutdown(std::net::Shutdown::Write);
+            let _ = raw.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut sink = [0u8; 1024];
+            let mut raw = &raw;
+            while matches!(raw.read(&mut sink), Ok(n) if n > 0) {}
         }
         return;
     }
@@ -340,6 +349,76 @@ mod tests {
             seen[0].headers.get("host").map(String::as_str),
             Some("demo-fapi.binance.com")
         );
+    }
+
+    /// A truncated answer reaches a client that reads late as what it is:
+    /// the head and half the body, then the end of the connection. It used
+    /// to end with a TCP reset, and a client scheduled after the reset
+    /// arrived lost the buffered answer (`ECONNRESET` instead of a short
+    /// body), so the same fault looked like a transport failure on a slow
+    /// machine (CI run 43342137303). Loopback, not verified live.
+    #[test]
+    fn a_truncated_answer_survives_a_client_that_reads_late() {
+        use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+        let body = r#"{"serverTime": 1499827319559}"#;
+        let double = Double::start(
+            Venue::Binance,
+            Arc::new(move |_| Reply::json(200, body).with_fault(Fault::Truncated)),
+        );
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                double.certificate.clone(),
+            ))
+            .unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from(double.host).unwrap();
+        let socket = std::net::TcpStream::connect(double.address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut stream = StreamOwned::new(
+            ClientConnection::new(Arc::new(config), name).unwrap(),
+            socket,
+        );
+        stream
+            .write_all(
+                format!(
+                    "GET /fapi/v1/time HTTP/1.1\r\nhost: {}\r\nconnection: close\r\n\r\n",
+                    double.host
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        stream.flush().unwrap();
+        // Wait until the double has answered, then read: a client that is
+        // scheduled late.
+        let started = std::time::Instant::now();
+        while double.requests.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break None,
+                Ok(n) => received.extend_from_slice(&chunk[..n]),
+                Err(e) => break Some(e.kind()),
+            }
+        };
+        let text = String::from_utf8_lossy(&received);
+        assert!(text.starts_with("HTTP/1.1 200"), "{end:?} {text:?}");
+        assert!(text.ends_with(&body[..body.len() / 2]), "{end:?} {text:?}");
+        // No close_notify: the TLS layer sees the connection end early.
+        assert_eq!(end, Some(std::io::ErrorKind::UnexpectedEof), "{text:?}");
     }
 
     #[test]
