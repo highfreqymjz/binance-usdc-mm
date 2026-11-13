@@ -22,8 +22,43 @@ pub enum StopReason {
 pub struct SearchResult {
     pub policy: ConstrainedPolicy,
     pub stop: StopReason,
-    /// A local search does not establish an upper bound on unsearched policies.
+    /// Gap to the best *deterministic* observable policy over the actions
+    /// admitted at each node of this tree (audit anytime.rs:195). `Some(0)`
+    /// only when the search is complete over that class (relaxation
+    /// feasible, or branch-and-bound exhausted) and no action was rejected.
+    /// It is not a gap over randomized policies: values and the path hit
+    /// probability are linear in the path law, so when the hit probability
+    /// constraint binds a mixture of two deterministic policies
+    /// (w·V_i + (1−w)·V_j with w = (h_j − ε)/(h_j − h_i), the form of
+    /// `smdp::solve_constrained`) can be feasible and strictly better; how
+    /// much better at most is `randomized_upper_bound − value`.
+    /// `None` for a local search, or when an action was rejected (its value
+    /// outside the searched domain is unknown).
     pub optimality_gap: Option<f64>,
+    /// Lagrangian dual bound on the root value of every policy over the
+    /// admitted actions, randomized ones included, that meets the path hit
+    /// probability limit ε (the other limits relaxed, so it also bounds the
+    /// fully feasible set):
+    ///   U = min_{λ≥0} g(λ),  g(λ) = max_π [V(π) − λ·(h(π) − ε)],
+    /// where h(π) = Σ P_π(leaf branch)·1{risk_hit} is the hit probability
+    /// `policy_risk` checks. V and h are linear in the path law, so for every
+    /// randomized π with h(π) ≤ ε and every λ ≥ 0, V(π) ≤ V(π) − λ(h(π) − ε)
+    /// ≤ g(λ) (weak duality); g(λ) is one Bellman pass with leaf rewards
+    /// r − λ·1{risk_hit}, plus λε. `U − value` (see
+    /// [`SearchResult::randomized_gap`]) bounds what any policy, a mixture
+    /// w·V_i + (1−w)·V_j included, could add. Valid for every λ, so it is a
+    /// bound even after a deadline or budget stop. `None` when an action was
+    /// rejected, for a local search, or when the deadline left no time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub randomized_upper_bound: Option<f64>,
+}
+impl SearchResult {
+    /// U − value of the returned policy (at least 0): what randomization or
+    /// a more complete search could add at most.
+    pub fn randomized_gap(&self) -> Option<f64> {
+        self.randomized_upper_bound
+            .map(|u| (u - self.policy.solution.value_usdc[0]).max(0.0))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,9 +91,18 @@ impl CompiledTree {
     ) -> Result<SearchReport> {
         limits.validate()?;
         self.problem.validate()?;
-        if maximum_evaluations == 0 || !self.rejected.is_empty() {
-            return Err("missing evaluation budget or incomplete tree support".into());
+        // A rejected action (some sampled path of it broke a hard prefix
+        // constraint or left the support) is not in its node's action set:
+        // it is excluded there, as Q = −∞ (audit anytime.rs:59). Removing a
+        // whole action renormalizes no branch, so every remaining policy is
+        // evaluated on its full scenario support and the result is a
+        // feasible policy of the admissible class. A node left without
+        // actions fails `problem.validate`/`solve` (fail closed). Only the
+        // optimality claim is weakened: the gap is unknown (None).
+        if maximum_evaluations == 0 {
+            return Err("missing evaluation budget".into());
         }
+        let complete = self.rejected.is_empty();
         if Instant::now() >= deadline {
             return Ok(SearchReport {
                 best: None,
@@ -70,6 +114,7 @@ impl CompiledTree {
         // policy on this tree. If it passes the original session constraints,
         // no Cartesian policy enumeration is necessary.
         let relaxed = self.problem.solve()?;
+        let relaxed_value = relaxed.value_usdc[0];
         let risk = self.policy_risk(&relaxed.action, limits.tail_alpha)?;
         if risk.permits(limits) {
             return Ok(SearchReport {
@@ -81,7 +126,9 @@ impl CompiledTree {
                         feasible_policies: 1,
                     },
                     stop: StopReason::RelaxationFeasible,
-                    optimality_gap: Some(0.0),
+                    optimality_gap: complete.then_some(0.0),
+                    // The unconstrained maximum is feasible: g(0) = V.
+                    randomized_upper_bound: complete.then_some(relaxed_value),
                 }),
                 evaluated_policies: 1,
                 stop: StopReason::RelaxationFeasible,
@@ -186,13 +233,20 @@ impl CompiledTree {
                 });
             }
         };
+        let upper = match &best {
+            Some(_) if complete && Instant::now() < deadline => {
+                self.hit_dual_bound(limits.path_hit_probability)?
+            }
+            _ => None,
+        };
         let best = best.map(|mut policy| {
             policy.evaluated_policies = evaluated;
             policy.feasible_policies = feasible;
             SearchResult {
                 policy,
                 stop,
-                optimality_gap: (stop == StopReason::DomainExhausted).then_some(0.0),
+                optimality_gap: (complete && stop == StopReason::DomainExhausted).then_some(0.0),
+                randomized_upper_bound: upper,
             }
         });
         Ok(SearchReport {
@@ -202,6 +256,97 @@ impl CompiledTree {
         })
     }
 
+    /// g(λ) = max_π [V(π) − λ·h(π)] + λ·ε and h(π_λ) of its maximizer:
+    /// one Bellman pass with every leaf branch's reward lowered by λ when
+    /// it hits, and a forward pass of the maximizer's path law (the hit
+    /// count of `policy_risk`).
+    fn hit_lagrangian(&self, lambda: f64, limit: f64) -> Result<(f64, f64)> {
+        let mut problem = self.problem.clone();
+        let terminal: Vec<bool> = problem
+            .nodes
+            .iter()
+            .map(|n| n.terminal_usdc.is_some())
+            .collect();
+        for node in &mut problem.nodes {
+            for action in &mut node.actions {
+                for branch in &mut action.branches {
+                    if branch.risk_hit && terminal[branch.next] {
+                        branch.reward_usdc -= lambda;
+                    }
+                }
+            }
+        }
+        let solution = problem.solve()?;
+        let mut mass = vec![0.0; problem.nodes.len()];
+        mass[0] = 1.0;
+        let mut order: Vec<usize> = (0..mass.len()).collect();
+        order.sort_by_key(|&i| problem.nodes[i].time_ns);
+        let mut hit = 0.0;
+        for i in order {
+            if mass[i] == 0.0 || terminal[i] {
+                continue;
+            }
+            let chosen = solution.action[i]
+                .as_ref()
+                .ok_or("missing dual policy action")?;
+            let action = self.problem.nodes[i]
+                .actions
+                .iter()
+                .find(|a| &a.id == chosen)
+                .ok_or("dual policy action missing")?;
+            for branch in &action.branches {
+                let p = mass[i] * branch.probability;
+                if terminal[branch.next] {
+                    hit += p * f64::from(branch.risk_hit);
+                } else {
+                    mass[branch.next] += p;
+                }
+            }
+        }
+        let value = solution.value_usdc[0] + lambda * limit;
+        if !value.is_finite() || !hit.is_finite() {
+            return Err("hit dual arithmetic overflow".into());
+        }
+        Ok((value, hit))
+    }
+    /// U = min over λ ≥ 0 of the convex piecewise-linear g (see
+    /// `SearchResult::randomized_upper_bound`), searched along its
+    /// subgradient ε − h(π_λ): g(0) when h(π_0) ≤ ε; otherwise λ doubles
+    /// from 1 until h(π_λ) ≤ ε (at most 128 times) and the bracket is then
+    /// bisected 48 times. Every evaluated g(λ) is an upper bound, so the
+    /// smallest one is returned whatever the stopping point.
+    fn hit_dual_bound(&self, limit: f64) -> Result<Option<f64>> {
+        let (g0, h0) = self.hit_lagrangian(0.0, limit)?;
+        if h0 <= limit {
+            return Ok(Some(g0));
+        }
+        let mut upper = g0;
+        let (mut low, mut high) = (0.0, 1.0);
+        let mut bracketed = false;
+        for _ in 0..128 {
+            let (g, h) = self.hit_lagrangian(high, limit)?;
+            upper = upper.min(g);
+            if h <= limit {
+                bracketed = true;
+                break;
+            }
+            low = high;
+            high *= 2.0;
+        }
+        if bracketed {
+            for _ in 0..48 {
+                let middle = low + (high - low) / 2.0;
+                let (g, h) = self.hit_lagrangian(middle, limit)?;
+                upper = upper.min(g);
+                if h <= limit {
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+        }
+        Ok(Some(upper))
+    }
     /// Seed must be a complete observable policy feasible for this exact tree.
     /// Deadline is cooperative: an individual tree evaluation is not preempted.
     /// Callers must bound tree construction/size and revalidate facts before use.
@@ -227,8 +372,10 @@ impl CompiledTree {
         mut expired: impl FnMut() -> bool,
     ) -> Result<SearchResult> {
         limits.validate()?;
-        if maximum_evaluations == 0 || !self.rejected.is_empty() {
-            return Err("missing evaluation budget or incomplete tree support".into());
+        // Rejected actions are excluded from their nodes (see
+        // `search_report`); a seed that uses one fails `evaluate_policy`.
+        if maximum_evaluations == 0 {
+            return Err("missing evaluation budget".into());
         }
         if expired() {
             return Err("deadline before feasible seed certification".into());
@@ -287,6 +434,7 @@ impl CompiledTree {
             policy: best,
             stop,
             optimality_gap: None,
+            randomized_upper_bound: None,
         })
     }
 }
@@ -483,6 +631,36 @@ mod tests {
         assert_eq!(report.best.unwrap().policy.solution.value_usdc[0], 0.);
         assert_eq!(report.evaluated_policies, 2);
     }
+    /// An action rejected at a node (some sampled path broke a hard
+    /// constraint or left the support) is excluded there, as Q = −∞: the
+    /// tree compiler already left it out of the node's actions. The search
+    /// still compares the others (one aggressive candidate does not void
+    /// keep, post and every other schedule), and reports no optimality gap,
+    /// since the value of the excluded action is unknown.
+    #[test]
+    fn a_rejected_action_is_excluded_not_fatal() {
+        use crate::joint::connected::RejectedAction;
+        let (mut tree, limits, seed) = fixture();
+        tree.rejected.push(RejectedAction {
+            node: 0,
+            action: "aggressive".into(),
+            reason: "exposure outside the mandate on one sampled path".into(),
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let report = tree.search_report(&limits, 10, deadline).unwrap();
+        let best = report.best.unwrap();
+        assert_eq!(best.policy.solution.action[0].as_deref(), Some("post"));
+        assert!(best.policy.risk.permits(&limits));
+        assert_eq!(best.optimality_gap, None);
+        let local = tree.improve_until(&seed, &limits, 20, || false).unwrap();
+        assert_eq!(local.policy.solution.action[0].as_deref(), Some("post"));
+        // A seed that uses a rejected action is not a feasible seed.
+        let rejected_seed = vec![Some("aggressive".into()), None];
+        assert!(
+            tree.improve_until(&rejected_seed, &limits, 20, || false)
+                .is_err()
+        );
+    }
     #[test]
     fn duplicate_risk_evidence_cannot_overwrite_a_loss() {
         let (mut tree, limits, seed) = fixture();
@@ -576,6 +754,95 @@ mod tests {
             );
             assert_eq!(bounded.optimality_gap, Some(0.));
             assert!(bounded.policy.risk.permits(&limits));
+            // The dual bound equals the best mixture of deterministic
+            // policies under the hit limit alone (strong LP duality; hits
+            // are on leaf branches only, so both use the same h), and so
+            // bounds the deterministic constrained value.
+            let mixture = tree
+                .problem
+                .solve_constrained(0, limits.path_hit_probability, 64)
+                .unwrap();
+            let upper = bounded.randomized_upper_bound.unwrap();
+            assert!(
+                upper >= mixture.value_usdc - 1e-9,
+                "{upper} {}",
+                mixture.value_usdc
+            );
+            assert!(
+                upper <= mixture.value_usdc + 1e-6,
+                "{upper} {}",
+                mixture.value_usdc
+            );
+            assert!(upper >= exact.solution.value_usdc[0] - 1e-12);
         }
+    }
+    /// Independent review (anytime.rs:25-36): `optimality_gap = Some(0)`
+    /// holds only within deterministic policies. With a binding hit
+    /// probability limit ε = 1/2, "safe" (reward 1, no hit) is the best
+    /// deterministic policy, but the mixture ½·safe + ½·risky (reward 3,
+    /// hit 1) has hit 1/2 and value 2. The Lagrangian dual bound
+    ///   U = min_{λ≥0} max_π [V(π) − λ(h(π) − ε)] = min_λ max(1, 3 − λ) + λ/2 = 2
+    /// (at λ = 2) bounds every randomized policy meeting the limit, so the
+    /// reported randomization gap is U − V = 1, not 0.
+    #[test]
+    fn the_dual_bound_covers_randomized_policies_when_the_hit_limit_binds() {
+        let (mut tree, mut limits, _) = fixture();
+        tree.problem.nodes[0].actions = [("safe", 1.0, false), ("risky", 3.0, true)]
+            .iter()
+            .map(|(id, reward, hit)| Action {
+                id: id.to_string(),
+                branches: vec![Branch {
+                    probability: 1.,
+                    next: 1,
+                    observation: "timer".into(),
+                    reward_usdc: *reward,
+                    risk_hit: *hit,
+                }],
+            })
+            .collect();
+        tree.risks = ["safe", "risky"]
+            .iter()
+            .map(|id| LeafRisk {
+                node: 0,
+                action: id.to_string(),
+                branch: 0,
+                maximum_loss: 0.,
+                minimum_margin: 10.,
+                requests: 1,
+            })
+            .collect();
+        limits.path_hit_probability = 0.5;
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let best = tree
+            .search_report(&limits, 10, deadline)
+            .unwrap()
+            .best
+            .unwrap();
+        assert_eq!(best.policy.solution.action[0].as_deref(), Some("safe"));
+        assert_eq!(best.optimality_gap, Some(0.));
+        let upper = best.randomized_upper_bound.unwrap();
+        assert!((upper - 2.0).abs() < 1e-9, "{upper}");
+        assert!((best.randomized_gap().unwrap() - 1.0).abs() < 1e-9);
+        // Without a binding limit the bound is the value itself.
+        limits.path_hit_probability = 1.0;
+        let best = tree
+            .search_report(&limits, 10, deadline)
+            .unwrap()
+            .best
+            .unwrap();
+        assert_eq!(best.policy.solution.action[0].as_deref(), Some("risky"));
+        assert_eq!(best.randomized_gap(), Some(0.));
+        // An excluded action leaves the bound unknown.
+        tree.rejected.push(crate::joint::connected::RejectedAction {
+            node: 0,
+            action: "aggressive".into(),
+            reason: "outside the mandate".into(),
+        });
+        let best = tree
+            .search_report(&limits, 10, deadline)
+            .unwrap()
+            .best
+            .unwrap();
+        assert_eq!(best.randomized_upper_bound, None);
     }
 }

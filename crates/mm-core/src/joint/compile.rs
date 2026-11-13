@@ -457,25 +457,141 @@ fn value_change(
     }
     Ok((compared > 0).then_some((largest, compared)))
 }
-/// Error budget of `value` (a solution of `model` under `options`): the
-/// numerical terms re-solve the same model, the others are declared or
-/// unknown.
+/// Error budget of `value` (a solution of `model` under `options`, decided
+/// online with review bound `maximum_review_seconds`): the numerical terms
+/// re-solve the same model, the online step term re-evaluates the online
+/// hold values with split substeps, the others are declared.
 pub fn estimate_errors(
     model: &Model,
     value: &qvi::ValueFunction,
     options: &qvi::Options,
+    maximum_review_seconds: f64,
     estimation: &ErrorEstimation,
 ) -> Result<qvi::ErrorBudget> {
-    estimate_errors_with(model, &|_| Ok(model.clone()), value, options, estimation)
+    estimate_errors_with(model, &|_| Ok(model.clone()), value, options,
+        maximum_review_seconds, estimation)
 }
-/// [`estimate_errors`] with `widen(domain)`, the model on a wider domain
-/// (the same model unless it depends on the domain, as an edge taper does).
-pub fn estimate_errors_with(
-    model: &Model,
-    widen: &dyn Fn(&qvi::Domain) -> Result<Model>,
-    value: &qvi::ValueFunction,
+/// The release error budgets of `artifact`: that of its value
+/// ([`estimate_errors`]) and, when it carries one, that of its no-new-risk
+/// restricted value, estimated the same way on the restricted problem
+/// (refined mesh, halved step, widened axes, split online substeps; the
+/// declared terms are the release's). What `Program::compile_release`
+/// attaches.
+pub fn estimate_release_errors(
+    artifact: &mut qvi_runtime::Artifact,
     options: &qvi::Options,
     estimation: &ErrorEstimation,
+) -> Result<()> {
+    let review = artifact.maximum_review_seconds;
+    artifact.value.error = estimate_errors(
+        &artifact.model,
+        &artifact.value,
+        options,
+        review,
+        estimation,
+    )?;
+    estimate_related_errors(artifact, options, estimation, None)
+}
+fn estimate_related_errors(
+    artifact: &mut qvi_runtime::Artifact,
+    options: &qvi::Options,
+    estimation: &ErrorEstimation,
+    rebuild: Option<&dyn Fn(&qvi::Domain) -> Result<Model>>,
+) -> Result<()> {
+    let review = artifact.maximum_review_seconds;
+    let rebuilt = |domain: &qvi::Domain| -> Result<Model> {
+        match rebuild { Some(build) => build(domain), None => Ok(artifact.model.clone()) }
+    };
+    if let Some(restricted) = &artifact.restricted_value {
+        let admits =
+            |state: &qvi::State, id: &str| Ok(!artifact.adds_risk_offline(state.mode, id)?);
+        let model = qvi::Restricted {
+            model: &artifact.model,
+            admits: &admits,
+        };
+        let risk_axes = artifact.model.risk_budgets.iter().map(|b| b.axis).collect();
+        let error =
+            estimate_model_errors(&model, &risk_axes, restricted, options, review, estimation,
+                &|domain, numerical| {
+                    let rebuilt = rebuilt(domain)?;
+                    qvi::solve(&qvi::Restricted { model: &rebuilt, admits: &admits }, domain, numerical)
+                })
+                .map_err(|e| format!("restricted value: {e}"))?;
+        artifact
+            .restricted_value
+            .as_mut()
+            .ok_or("restricted value vanished")?
+            .error = error;
+    }
+    // The gated value Û depends on the gate bound B_V + B_W, so it is
+    // solved once both budgets are final (`qvi::Gated`); with either
+    // unknown there is none and the gate admits no new risk.
+    artifact.gated_value = artifact.solve_gated(options)?;
+    // Û's own budget B_U, by the same estimates on the gated problem
+    // (refined mesh, halved step, widened axes, split online substeps; the
+    // declared terms are the release's). It bounds |Û − U|, not the value
+    // of the policy greedy for Û: that also loses the one-step residual of
+    // every review, which the online decision certifies per review (see
+    // `qvi::Gated`); while B_U is unknown the gate admits no new risk.
+    if let (Some(gated), Some(restricted)) = (&artifact.gated_value, &artifact.restricted_value) {
+        let risk = |state: &qvi::State, id: &str| artifact.adds_risk_offline(state.mode, id);
+        let model = qvi::Gated::new(
+            &artifact.model,
+            &artifact.value,
+            restricted,
+            gated.admission_bound,
+            review,
+            &artifact.baseline_action,
+            &risk,
+        )?;
+        let risk_axes = artifact.model.risk_budgets.iter().map(|b| b.axis).collect();
+        let error = estimate_model_errors(
+            &model,
+            &risk_axes,
+            &gated.value,
+            options,
+            review,
+            estimation,
+            &|domain, numerical| {
+                let rebuilt = match rebuild { Some(build) => build(domain)?, None => artifact.model.clone() };
+                let gated_model = qvi::Gated::new(&rebuilt, &artifact.value, restricted,
+                    gated.admission_bound, review, &artifact.baseline_action, &risk)?;
+                qvi::solve(&gated_model, domain, numerical)
+            },
+        )
+        .map_err(|e| format!("gated value: {e}"))?;
+        artifact
+            .gated_value
+            .as_mut()
+            .ok_or("gated value vanished")?
+            .value
+            .error = error;
+    }
+    Ok(())
+}
+/// Rebuild the physical model on numerical domains whose boundary may
+/// define coefficients (for example a tapered quote edge).
+pub fn estimate_errors_with(
+    model: &Model,
+    rebuild: &dyn Fn(&qvi::Domain) -> Result<Model>,
+    value: &qvi::ValueFunction,
+    options: &qvi::Options,
+    maximum_review_seconds: f64,
+    estimation: &ErrorEstimation,
+) -> Result<qvi::ErrorBudget> {
+    let risk_axes = model.risk_budgets.iter().map(|b| b.axis).collect();
+    estimate_model_errors(model, &risk_axes, value, options,
+        maximum_review_seconds, estimation,
+        &|domain, numerical| qvi::solve(&rebuild(domain)?, domain, numerical))
+}
+fn estimate_model_errors(
+    model: &impl qvi::InformationModel,
+    risk_axes: &std::collections::BTreeSet<usize>,
+    value: &qvi::ValueFunction,
+    options: &qvi::Options,
+    maximum_review_seconds: f64,
+    estimation: &ErrorEstimation,
+    solve_on: &dyn Fn(&qvi::Domain, &qvi::Options) -> Result<qvi::ValueFunction>,
 ) -> Result<qvi::ErrorBudget> {
     use qvi::{ErrorSource, ErrorTerm};
     let richardson = 1.0 / (1.0 - 2_f64.powf(-ASSUMED_CONVERGENCE_ORDER));
@@ -496,7 +612,7 @@ pub fn estimate_errors_with(
     let refined_nodes = refined
         .size()
         .map_err(|e| format!("interpolation error estimate: {e}"))?;
-    let fine = qvi::solve(&widen(&refined)?, &refined, options)?;
+    let fine = solve_on(&refined, options)?;
     let (observed, compared) = change(&fine, &refined.nodes()?, "interpolation")?;
     let interpolation = ErrorTerm {
         money: richardson * observed,
@@ -517,7 +633,7 @@ pub fn estimate_errors_with(
         .maximum_steps
         .checked_mul(2)
         .ok_or("halved time step capacity overflow")?;
-    let finer = qvi::solve(model, base, &halved)?;
+    let finer = solve_on(base, &halved)?;
     let (observed, compared) = change(&finer, &base_points, "time discretization")?;
     let time_discretization = ErrorTerm {
         money: richardson * observed,
@@ -531,15 +647,24 @@ pub fn estimate_errors_with(
     };
     // State truncation: widen every axis that is not complete by
     // construction (posterior simplex, path-risk resources).
-    let extended_axes = truncated_axes(model, base);
+    let extended_axes: Vec<usize> = (base.simplex_prefix..base.axes.len())
+        .filter(|a| !risk_axes.contains(a))
+        .collect();
+    // Plus, for the artificially truncated axes (`truncated_axes`), the
+    // exit probability bound times the value amplitude (`qvi::exit_bound`):
+    // the widening shows the change of one wider mesh, the exit term bounds
+    // the effect of the boundary value on every path that leaves the mesh.
+    let exit = qvi::exit_bound(model, value)?;
+    let exit_money = exit.as_ref().map_or(0.0, |e| e.amplitude * e.probability);
     let state_truncation = if extended_axes.is_empty() {
         ErrorTerm {
-            money: 0.0,
+            money: exit_money,
             source: ErrorSource::TruncationExtension {
                 extended_axes,
                 compared_points: 0,
                 observed_change: 0.0,
                 factor: TRUNCATION_FACTOR,
+                exit,
             },
         }
     } else {
@@ -550,17 +675,34 @@ pub fn estimate_errors_with(
         }
         wide.size()
             .map_err(|e| format!("state truncation error estimate: {e}"))?;
-        let widened = qvi::solve(&widen(&wide)?, &wide, options)?;
+        let widened = solve_on(&wide, options)?;
         let (observed, compared) = change(&widened, &base_points, "state truncation")?;
         ErrorTerm {
-            money: TRUNCATION_FACTOR * observed,
+            money: TRUNCATION_FACTOR * observed + exit_money,
             source: ErrorSource::TruncationExtension {
                 extended_axes,
                 compared_points: compared,
                 observed_change: observed,
                 factor: TRUNCATION_FACTOR,
+                exit,
             },
         }
+    };
+    // Online step: the hold integral is exact for the released value (see
+    // `qvi::ValueFunction::decide`); what splitting the substeps changes is
+    // the freezing of time-dependent coefficients, a first-order effect
+    // estimated with the same Richardson factor as the time step.
+    let (observed, compared) = value
+        .online_step_change(model, maximum_review_seconds)?
+        .ok_or("online step error estimate unavailable: no supported state")?;
+    let online_step = ErrorTerm {
+        money: richardson * observed,
+        source: ErrorSource::OnlineStepHalving {
+            maximum_review_seconds,
+            compared_points: compared,
+            observed_change: observed,
+            factor: richardson,
+        },
     };
     let budget = qvi::ErrorBudget {
         interpolation: Some(interpolation),
@@ -571,6 +713,7 @@ pub fn estimate_errors_with(
         statistical: estimation.statistical.simple("statistical")?,
         structural: estimation.structural.simple("structural")?,
         event_tail: estimation.event_tail.simple("event_tail")?,
+        online_step: Some(online_step),
     };
     budget.validate()?;
     Ok(budget)
@@ -680,6 +823,8 @@ impl Program {
             dimension: self.dimension,
             hidden_states: self.hidden_states,
             risk_budgets: self.risk_budgets.clone(),
+            // From the feature types of the binding, not from the release.
+            truncated_axes: qvi_runtime::truncated_axes(&self.binding, self.hidden_states),
             modes: self
                 .modes
                 .iter()
@@ -1244,6 +1389,7 @@ impl Program {
             &|domain| self.model_on(domain),
             &compiled.artifact.value,
             &self.numerical,
+            self.maximum_review_seconds,
             &declared,
         )?;
         let program_hash = compiled.program_hash.clone();
@@ -1274,6 +1420,12 @@ impl Program {
         }
         budget.validate()?;
         compiled.artifact.value.error = budget;
+        estimate_related_errors(
+            &mut compiled.artifact,
+            &self.numerical,
+            &declared,
+            Some(&|domain| self.model_on(domain)),
+        )?;
         compiled.artifact.validate()?;
         Ok(compiled)
     }
@@ -1461,6 +1613,76 @@ impl Program {
                     .into(),
             );
         }
+        // A scheduled batch law advances the coordinates by their known
+        // drift to `before` and values its reward there, booking
+        // q'·m'(before) − q·m(before) (critic finding, belief_qvi.rs:607).
+        // A drift of a price axis over the interval would move the held
+        // position's value by q·(m(before) − m(start)), which no term books
+        // (the batch law refuses a wealth rate), so it is refused.
+        let offset = self.hidden_states.saturating_sub(1);
+        for flow in model.modes.iter().flat_map(|m| &m.flows) {
+            if flow.scheduled.is_none() {
+                continue;
+            }
+            for (axis, drift) in flow.drift.iter().enumerate().skip(offset) {
+                let priced = matches!(
+                    self.binding.features.get(axis - offset),
+                    Some(
+                        qvi_runtime::Feature::MarkPrice
+                            | qvi_runtime::Feature::Reference
+                            | qvi_runtime::Feature::BestBid
+                            | qvi_runtime::Feature::BestAsk
+                            | qvi_runtime::Feature::SlotPrice { .. }
+                            | qvi_runtime::Feature::OrderPrice { .. }
+                    )
+                );
+                if priced
+                    && (drift.intercept != 0.0
+                        || drift.coefficients.iter().any(|c| *c != 0.0)
+                        || !drift.nonlinear.is_empty())
+                {
+                    return Err(
+                        "scheduled batch law drifts a price axis: the holding value change is not booked"
+                            .into(),
+                    );
+                }
+            }
+        }
+        // The continuous half (critic finding, belief_qvi.rs:607): the
+        // self-financing wealth W = cash + q·m·u is booked at jumps as
+        // q'·m' − q·m; between jumps a drift b_m of the official mark moves
+        // it at the rate dW/dt = q_i·u·b_m(x) in hidden state i, which only
+        // the flow's own wealth_rate_i could carry. The compiler cannot tell
+        // that term apart from the other terms of wealth_rate_i (holding
+        // cost, funding), so a continuous flow that drifts the mark axis of
+        // a joint wealth attachment in a mode whose inventory is not zero in
+        // every hidden state is refused, as the scheduled law is.
+        for attachment in &self.joint_wealth {
+            let axis = attachment.wealth.mark_axis;
+            for (k, mode) in model.modes.iter().enumerate() {
+                let held = attachment
+                    .wealth
+                    .inventory
+                    .get(k)
+                    .is_some_and(|row| row.iter().any(|q| *q != 0));
+                if !held {
+                    continue;
+                }
+                for flow in mode.flows.iter().filter(|f| f.scheduled.is_none()) {
+                    let drifts = flow.drift.get(axis).is_some_and(|b| {
+                        b.intercept != 0.0
+                            || b.coefficients.iter().any(|c| *c != 0.0)
+                            || !b.nonlinear.is_empty()
+                    });
+                    if drifts {
+                        return Err(
+                            "continuous flow drifts the mark axis of a held position: the holding value change q*b_m*u is not booked"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
         if self.domain.axes.len() != self.dimension
             || self.domain.modes != model.modes.len()
             || self.domain.simplex_prefix != self.hidden_states - 1
@@ -1506,7 +1728,7 @@ impl Program {
             value.slices.drain(..keep);
         }
         let cache_capacity = value.domain.size().unwrap_or(1).clamp(100, 10_000);
-        let artifact = qvi_runtime::Artifact {
+        let mut artifact = qvi_runtime::Artifact {
             execution: self.execution.clone(),
             contract_hash: self
                 .contract
@@ -1515,6 +1737,8 @@ impl Program {
                 .transpose()?,
             model,
             value,
+            restricted_value: None,
+            gated_value: None,
             binding: self.binding.clone(),
             baseline_action: self.baseline_action.clone(),
             adverse_selection_sha256: self
@@ -1528,6 +1752,13 @@ impl Program {
             propagation_cache: std::sync::OnceLock::new(),
             value_cache: Some(value_cache::ValueCache::new(cache_capacity)?),
         };
+        // The gate's no-new-risk baseline (T06 defect 2): the same problem
+        // with only the actions that add no risk, solved on the released
+        // mesh. Not needed when no action can add risk (it would be the
+        // value itself and the gate never consults it).
+        if artifact.can_add_risk()? {
+            artifact.restricted_value = Some(artifact.solve_restricted(&self.numerical)?);
+        }
         artifact.validate()?;
         Ok(Compiled {
             program_hash: super::controller::fingerprint(self)?,

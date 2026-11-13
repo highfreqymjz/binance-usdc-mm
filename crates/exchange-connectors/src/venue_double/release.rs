@@ -8,6 +8,31 @@ use crate::observation_bridge::ModelRelease;
 use mm_core::engine::Config;
 use std::collections::BTreeMap;
 
+/// A test-only error budget: every term declared as `money`, with a
+/// description that says so. Not an estimate of anything.
+pub(crate) fn test_only_error_budget(money: f64) -> mm_core::joint::qvi::ErrorBudget {
+    let term = || {
+        Some(mm_core::joint::qvi::ErrorTerm {
+            money,
+            source: mm_core::joint::qvi::ErrorSource::Declared {
+                evidence_sha256: fingerprint(&"test-only synthetic error budget").unwrap(),
+                description: "test-only: declared for a synthetic venue-double release".into(),
+            },
+        })
+    };
+    mm_core::joint::qvi::ErrorBudget {
+        interpolation: term(),
+        time_discretization: term(),
+        state_truncation: term(),
+        action_restriction: term(),
+        belief_compression: term(),
+        statistical: term(),
+        structural: term(),
+        event_tail: term(),
+        online_step: term(),
+    }
+}
+
 /// Batch signatures of the double's frames. Market and account batches
 /// carry the example's one observation label; health, request counters
 /// and deadman facts are deterministic side evidence.

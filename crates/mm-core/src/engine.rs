@@ -60,7 +60,31 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   clock); `qvi_runtime::Feature` has `QuoteEdge`; an execution catalog
 ///   names the side of every unresolved command and has a `post-waiting`
 ///   side state, so catalog mode signatures differ from version 9's.
-pub const STATE_VERSION: u32 = 10;
+/// - 10: `qvi::ErrorBudget` carries an `online_step` term (source
+///   `OnlineStepHalving`) for the online hold step; the continuous
+///   `Artifact` may carry a `restricted_value` (the no-new-risk value the
+///   decision gate compares risk-increasing actions with), and
+///   `qvi::Decision::advantage`/`epsilon_a` are taken against it.
+/// - 11: the continuous `Artifact` may carry a `gated_value` (the gated
+///   value Û with the gate bound it was solved for, `qvi::Gated`): the
+///   continuation the online decision ranks every candidate with; without
+///   it no new risk is admitted.
+/// - 12: the gated value Û is solved with eroded admissions (a risk action
+///   counts at a node only where every node sharing a cell with it admits
+///   it, at the adjacent slice times too) on a time grid containing every
+///   slice time of the released value, and the online gate also requires
+///   the admission at every interpolation stencil node; a Û of version 11
+///   would count on admissions the online gate now refuses. In the same
+///   version (same branch): the gated value carries its own error budget;
+///   `belief_qvi::Model` may carry `truncated_axes` (derived from the
+///   binding's feature types) and a `TruncationExtension` error source an
+///   `exit` bound; a value solved before keeps dropping moves beyond a
+///   truncated end instead of valuing them as exits. Fifth solver review
+///   (same branch, still 12): the erosion also requires the admission at
+///   the centre of every cell around a node (`qvi::Gated`), so a Û solved
+///   before counts on admissions the online margin test refuses inside a
+///   cell.
+pub const STATE_VERSION: u32 = 12;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 

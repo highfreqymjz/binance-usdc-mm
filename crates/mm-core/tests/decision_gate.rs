@@ -70,12 +70,22 @@ fn errors(interpolation: f64, rest: f64) -> ErrorBudget {
         statistical: term(rest),
         structural: term(rest),
         event_tail: term(rest),
+        online_step: term(rest),
     }
 }
 fn artifact(reward: f64, error: Option<ErrorBudget>) -> Artifact {
-    let mut artifact = program(reward).compile().unwrap().artifact;
+    let program = program(reward);
+    let mut artifact = program.compile().unwrap().artifact;
     if let Some(error) = error {
-        artifact.value.error = error;
+        artifact.value.error = error.clone();
+        // The no-new-risk value gets the same test-only budget.
+        artifact.restricted_value.as_mut().unwrap().error = error.clone();
+        // The gated value is solved for these budgets (as the release does)
+        // and gets the same test-only budget of its own.
+        artifact.gated_value = artifact.solve_gated(&program.numerical).unwrap();
+        if let Some(gated) = artifact.gated_value.as_mut() {
+            gated.value.error = error;
+        }
     }
     artifact
 }
@@ -91,11 +101,7 @@ fn decide(artifact: &Artifact) -> mm_core::joint::qvi::Decision {
                 coordinates: vec![0.5],
             },
             0.01,
-            &Gate {
-                baseline: &artifact.baseline_action,
-                epsilon_difference: artifact.value.error.paired_difference_bound(),
-                increases_risk: &posts,
-            },
+            &artifact.gate(&posts),
         )
         .unwrap()
 }
@@ -125,10 +131,12 @@ fn an_advantage_well_above_the_error_posts_and_reports_it() {
     );
     let advantage = decision.advantage.unwrap();
     let epsilon = decision.epsilon_a.unwrap();
-    // Waiting keeps the option to post a moment later, so the advantage of
-    // posting now is far below the reward; it still exceeds the bound.
+    // The advantage is over the no-new-risk value (never posting), so it is
+    // of the order of the reward, not of one review step.
     assert!(advantage > epsilon, "{advantage} vs {epsilon}");
-    assert!((epsilon - 2.0 * 8e-6).abs() < 1e-12, "{epsilon}");
+    assert!(advantage > 50.0, "{advantage}");
+    // Nine terms of 1e-6 in each of the two budgets (value and restricted).
+    assert!((epsilon - 2.0 * 9e-6).abs() < 1e-12, "{epsilon}");
 }
 
 #[test]
@@ -164,7 +172,9 @@ fn a_tie_with_the_baseline_keeps() {
             0.01,
             &Gate {
                 baseline: "keep",
-                epsilon_difference: None,
+                value_bound: None,
+                restricted: None,
+                gated: None,
                 increases_risk: &never,
             },
         )
@@ -203,9 +213,78 @@ fn a_scheduled_batch_longer_than_the_review_bound_is_refused_at_build() {
     assert!(refused.contains("review"), "{refused}");
 }
 
-/// Independent review test: the baseline wins a tie whatever the flow
-/// order (the twin listed after keep, where a `>=` comparison would let
-/// the later candidate win).
+/// The gated value Û carries its own error budget (fourth solver round,
+/// item 2); while any of its terms is unknown no new risk is admitted, as
+/// for the value and the restricted value.
+#[test]
+fn a_gated_value_with_an_unknown_budget_admits_no_new_risk() {
+    let mut artifact = artifact(100.0, Some(errors(1e-6, 1e-6)));
+    let decision = decide(&artifact);
+    assert!(
+        matches!(&decision.choice, Choice::Intervene(id) if id == "post"),
+        "{decision:?}"
+    );
+    artifact
+        .gated_value
+        .as_mut()
+        .unwrap()
+        .value
+        .error
+        .online_step = None;
+    let decision = decide(&artifact);
+    assert!(
+        matches!(&decision.choice, Choice::Wait(id) if id == "keep"),
+        "{decision:?}"
+    );
+    assert!(artifact.validate().is_ok());
+}
+
+/// Fourth solver round, item 4: whether an axis's mesh ends are an
+/// artificial truncation follows from its feature type (price-like and
+/// Hawkes memory axes), and a release cannot declare it otherwise.
+#[test]
+fn the_truncation_class_of_an_axis_follows_its_feature_type() {
+    use mm_core::joint::qvi_runtime::Feature;
+    for feature in [
+        Feature::Reference,
+        Feature::MarkPrice,
+        Feature::BestBid,
+        Feature::BestAsk,
+        Feature::SlotPrice { side: 1, index: 0 },
+        Feature::OrderPrice { order_id: 1 },
+        Feature::ObservedMemory {
+            channel: 0,
+            basis: 0,
+        },
+    ] {
+        assert!(feature.truncated(), "{feature:?}");
+    }
+    for feature in [
+        Feature::Inventory,
+        Feature::SlotUnfilledLots { side: 1, index: 0 },
+        Feature::OrderUnfilledLots { order_id: 1 },
+        Feature::RemainingRequests,
+        Feature::RiskBudget { index: 0 },
+        Feature::Cash,
+        Feature::Time,
+        Feature::MarketAge,
+        Feature::MarkReceiptAge,
+        Feature::IntentAge { command_id: 1 },
+    ] {
+        assert!(!feature.truncated(), "{feature:?}");
+    }
+    let mut artifact = artifact(1.0, None);
+    artifact.validate().unwrap();
+    let last = artifact.model.dimension - 1;
+    artifact.model.truncated_axes = if artifact.model.truncated_axes.is_empty() {
+        vec![last]
+    } else {
+        vec![]
+    };
+    let refused = artifact.validate().unwrap_err();
+    assert!(refused.contains("truncated"), "{refused}");
+}
+
 #[test]
 fn a_tie_with_a_later_twin_also_keeps() {
     let mut program = program(0.0);
@@ -240,8 +319,6 @@ fn a_tie_with_a_later_twin_also_keeps() {
     );
 }
 
-/// Independent review test: an advantage exactly equal to the bound is not
-/// a positive lower bound, so the post is refused (strict inequality).
 #[test]
 fn an_advantage_exactly_at_the_bound_keeps() {
     let probe = artifact(100.0, Some(errors(1e-9, 1e-9)));
