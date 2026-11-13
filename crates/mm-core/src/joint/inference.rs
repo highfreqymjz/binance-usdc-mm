@@ -632,7 +632,7 @@ pub fn advance_kernel(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
     use crate::joint::market::{Level, Owner, Segment};
@@ -640,7 +640,7 @@ mod tests {
     const FILL_RATE: f64 = 0.5;
     const NOTIFY_RATE: f64 = 5.0;
 
-    fn budget() -> Budget {
+    pub(crate) fn budget() -> Budget {
         Budget {
             events: 10_000,
             states: 20_000,
@@ -649,7 +649,7 @@ mod tests {
         }
     }
     /// Unit-quantity consumption of the bid at constant rate FILL_RATE.
-    fn model() -> HiddenModel {
+    pub(crate) fn model() -> HiddenModel {
         HiddenModel {
             parameters: vec![Parameters {
                 beta: vec![1.0],
@@ -688,7 +688,7 @@ mod tests {
     }
     /// One own lot alone at the best bid (front of queue), deep external
     /// liquidity behind it and on the ask.
-    fn market() -> Market {
+    pub(crate) fn market() -> Market {
         let external = |q| Level {
             segments: vec![Segment {
                 owner: Owner::External { born: 0.0 },

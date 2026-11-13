@@ -446,9 +446,47 @@ pub struct MarginalFit {
     pub fit: Fit,
     pub seed: u64,
     pub paths: usize,
+    /// Estimated variance of the particle log-likelihood at the optimum,
+    /// sum_t (1/ESS_t - 1/N). The objective is bias-corrected to second
+    /// order; the omitted remainder is O(variance^2).
+    pub log_likelihood_variance: f64,
+}
+/// Largest total log-likelihood variance for which the second-order
+/// (delta-method) bias correction is used; beyond it the bias is not bounded
+/// by the expansion and the estimate is refused.
+pub const MAXIMUM_LOG_LIKELIHOOD_VARIANCE: f64 = 1.0;
+/// Bias-corrected log of an unbiased particle evidence estimate.
+///
+/// Z_hat_t is an unbiased mean over N paths; its relative variance is
+/// estimated from the normalised weights as v_t = 1/ESS_t - 1/N. A
+/// second-order expansion of ln around Z gives
+///   E[ln Z_hat_t] = ln Z_t - v_t/2 + O(v_t^2),
+/// so ln Z_hat_t + v_t/2 is unbiased up to O(v_t^2). Returns
+/// (corrected log evidence, v_t).
+pub fn corrected_log_evidence(
+    log_evidence: f64,
+    effective: f64,
+    paths: usize,
+) -> Result<(f64, f64)> {
+    if !log_evidence.is_finite() || !effective.is_finite() || effective < 1.0 || paths == 0 {
+        return Err("invalid particle evidence diagnostics".into());
+    }
+    let v = (1.0 / effective - 1.0 / paths as f64).max(0.0);
+    Ok((log_evidence + 0.5 * v, v))
 }
 /// Maximize the bridge marginal likelihood, using common random numbers during
 /// comparison. This is a particle likelihood estimate, not an exact EM posterior.
+///
+/// Each batch contributes the bias-corrected ln Z_hat_t (see
+/// `corrected_log_evidence`); the total variance is reported and a candidate
+/// whose variance exceeds MAXIMUM_LOG_LIKELIHOOD_VARIANCE is refused. A batch
+/// that no path matches has Z_hat_t = 0, i.e. an infinite loss: that
+/// candidate is rejected, and at the starting point the fit fails rather than
+/// being scored by a truncated estimate.
+///
+/// The hypothesis weights of `belief` are data for this fit, not parameters:
+/// the likelihood starts from the supplied particle weights, so
+/// `HiddenModel.prior` is not identified here and is returned unchanged.
 pub fn fit_aggregated(
     initial: &HiddenModel,
     belief: &Belief,
@@ -467,7 +505,6 @@ pub fn fit_aggregated(
     for c in &initial.cancellations {
         start.extend([c.age_coefficient, c.rank_coefficient]);
     }
-    start.extend(&initial.prior);
     for h in &initial.deliveries {
         start.extend(&h.log_rates);
         start.extend(&h.coefficients);
@@ -488,13 +525,6 @@ pub fn fit_aggregated(
             c.age_coefficient = next()?;
             c.rank_coefficient = next()?;
         }
-        for p in &mut model.prior {
-            *p = next()?;
-        }
-        let sum = super::numeric::positive_mass(&model.prior)?;
-        for p in &mut model.prior {
-            *p /= sum;
-        }
         for h in &mut model.deliveries {
             for r in &mut h.log_rates {
                 *r = next()?;
@@ -509,23 +539,31 @@ pub fn fit_aggregated(
         model.validate(budget)?;
         Ok(model)
     };
-    let fit = minimize(&start, options, |x| {
+    let evaluate = |x: &[f64]| -> Result<(f64, f64)> {
         let model = decode_all(x)?;
         let mut b = rewarm(belief, &model)?;
         let mut rng = Random::new(seed);
-        let mut loss = 0.0;
+        let (mut loss, mut variance) = (0.0, 0.0);
         for observation in batches {
-            loss -= b
-                .update(&model, observation, paths, &mut rng, budget)?
-                .log_evidence;
+            let d = b.update(&model, observation, paths, &mut rng, budget)?;
+            let (corrected, v) =
+                corrected_log_evidence(d.log_evidence, d.effective_samples, paths)?;
+            loss -= corrected;
+            variance += v;
         }
-        Ok(loss)
-    })?;
+        if variance > MAXIMUM_LOG_LIKELIHOOD_VARIANCE {
+            return Err("particle log-likelihood variance too large: increase paths".into());
+        }
+        Ok((loss, variance))
+    };
+    let fit = minimize(&start, options, |x| Ok(evaluate(x)?.0))?;
+    let (_, log_likelihood_variance) = evaluate(&fit.parameters)?;
     Ok(MarginalFit {
         model: decode_all(&fit.parameters)?,
         fit,
         seed,
         paths,
+        log_likelihood_variance,
     })
 }
 pub fn rewarm(belief: &Belief, model: &HiddenModel) -> Result<Belief> {
@@ -1052,5 +1090,84 @@ mod mark_tests {
             })
             .sum();
         assert!((small - 0.2).abs() < 0.02, "P(q<=2 | bound 10) = {small}");
+    }
+}
+
+#[cfg(test)]
+mod particle_tests {
+    use super::*;
+
+    /// Hit-or-miss particle likelihood: K ~ Binomial(N, q) particles match,
+    /// Z_hat = K/N is unbiased for q but E[ln Z_hat | K>0] < ln q (Jensen),
+    /// ~ -(1-q)/(2Nq). With K equal weights ESS = K and the relative variance
+    /// estimate v = 1/ESS - 1/N; the delta-method correction ln Z_hat + v/2
+    /// removes the leading bias term. Exact expectation over K.
+    #[test]
+    fn corrected_particle_log_evidence_has_smaller_bias() {
+        let (n, q) = (64usize, 0.2_f64);
+        let mut log_p = vec![0.0; n + 1];
+        for k in 0..=n {
+            let mut c = 0.0;
+            for i in 0..k {
+                c += ((n - i) as f64).ln() - ((i + 1) as f64).ln();
+            }
+            log_p[k] = c + k as f64 * q.ln() + (n - k) as f64 * (-q).ln_1p();
+        }
+        let success: f64 = (1..=n).map(|k| log_p[k].exp()).sum();
+        let (mut raw, mut corrected) = (0.0, 0.0);
+        for k in 1..=n {
+            let w = log_p[k].exp() / success;
+            let z = (k as f64 / n as f64).ln();
+            raw += w * z;
+            corrected += w * corrected_log_evidence(z, k as f64, n).unwrap().0;
+        }
+        let (raw_bias, corrected_bias) = (raw - q.ln(), corrected - q.ln());
+        assert!(raw_bias < -0.02, "{raw_bias}");
+        assert!(
+            corrected_bias.abs() < raw_bias.abs() / 3.0,
+            "{corrected_bias} vs {raw_bias}"
+        );
+    }
+
+    /// The fitted vector excludes the hypothesis prior (its derivative is
+    /// identically zero because the likelihood starts from the belief's
+    /// particle weights), the prior is returned unchanged, and the variance
+    /// of the particle log-likelihood is reported.
+    #[test]
+    fn aggregated_fit_reports_variance_and_does_not_fake_a_prior() {
+        use crate::joint::inference::tests::{budget, market, model};
+        let initial = model();
+        let belief = Belief::new(&initial, market(), &budget()).unwrap();
+        let observation = Observation {
+            local_sequence: 1,
+            received_at: 0.5,
+            source_lower: 0.5,
+            source_upper: 0.5,
+            depth: vec![],
+            trades: vec![],
+            private: vec![],
+            source: "public".into(),
+            latency_features: vec![],
+        };
+        let fit = fit_aggregated(
+            &initial,
+            &belief,
+            &[observation],
+            2000,
+            1,
+            &FitOptions {
+                iterations: 2,
+                initial_step: 0.1,
+                parameter_tolerance: 1e-3,
+                objective_tolerance: 0.0,
+            },
+            &budget(),
+        )
+        .unwrap();
+        let expected = encode(&initial.parameters[0]).len() + 2 + 1;
+        assert_eq!(fit.fit.parameters.len(), expected);
+        assert_eq!(fit.model.prior, initial.prior);
+        assert!(fit.log_likelihood_variance.is_finite() && fit.log_likelihood_variance >= 0.0);
+        assert!(fit.log_likelihood_variance <= MAXIMUM_LOG_LIKELIHOOD_VARIANCE);
     }
 }
