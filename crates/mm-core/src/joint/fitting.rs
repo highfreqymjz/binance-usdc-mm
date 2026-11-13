@@ -254,7 +254,7 @@ fn superposed_residuals(p: &Parameters, window: &EventWindow) -> Result<Vec<f64>
     Ok(residuals)
 }
 /// Exponential Hawkes with one decay rate shared by all channels, a
-/// constant baseline per channel (`cap · sigmoid(w)`, feature vector [1]),
+/// constant baseline per channel (`cap · sigmoid(w)`, feature vector `[1]`),
 /// nonnegative excitation and a fitted mark scale per channel. Marks are
 /// the actual event quantities. Held-out windows start with empty memory
 /// at the cutoff (their first events are slightly under-excited).
