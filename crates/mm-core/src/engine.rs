@@ -37,7 +37,8 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// - 8: `ledger::Ledger` may carry `capital_events` (the cash events that are
 ///   transfers, conversions or bonuses, left out of the loss limit); a
 ///   delivered time is matched to the clock in integer nanoseconds
-///   (`same_instant`), and `Event::ContinuousEvidence` may carry `now_ns`.
+///   (`same_instant`), and `Event::ContinuousEvidence` may carry `now_ns`;
+///   the fee gate admits a quote that only reduces inventory on its own leg.
 pub const STATE_VERSION: u32 = 8;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
@@ -97,10 +98,19 @@ impl PriceBandGate {
         Ok(())
     }
 }
-/// A post or amend is admitted only while its expected spread capture, half
-/// the round-trip spread it quotes around the canonical mid, strictly exceeds
-/// the maker fee of an eligible fee schedule plus this margin. Withheld
-/// commands wait and lapse unsent; cancels and reduces are never gated.
+/// A post or amend that adds to the inventory (or may) is admitted only
+/// while its expected spread capture, half the round-trip spread it quotes
+/// around the canonical mid, strictly exceeds the maker fee of an eligible
+/// fee schedule plus this margin; it must also quote at least one whole
+/// tick of round-trip spread, a hard constraint even when a maker rebate
+/// larger than the margin would make a quote at the mid pay. A post or
+/// amend that can only reduce the inventory pays one maker fee, not a round
+/// trip: it is admitted while it is passive and worth more than exiting at
+/// the touch (half spread plus taker fee). Maker fees of zero and rebates
+/// are taken as given. The gate is static: it does not include adverse
+/// selection (the price moving against a fill), funding or the value of
+/// holding inventory, which the model must price. Withheld commands wait
+/// and lapse unsent; cancels and reduces are never gated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FeeGate {
@@ -991,8 +1001,40 @@ impl State {
                 .ok_or("missing canonical ask")?
                 .0,
         );
-        // Twice the distance from the mid, in whole ticks (rounded down).
+        // Twice the distance from the mid, in price atoms.
         let twice_edge = side * (bid + ask - 2 * price);
+        let fee = schedule
+            .maker_fee_millibp
+            .checked_add(gate.safety_margin_millibp)
+            .ok_or("fee gate margin overflow")?;
+        if self.quote_only_reduces(action, side)? {
+            // The leg that opened the inventory is already paid; this one
+            // pays one maker fee. It is admitted while it is passive and
+            // worth more than exiting now, crossing the half spread and
+            // paying the taker fee at the touch it would take:
+            // 2*side*(mid - p) - 2*fee*p > -(ask - bid) - 2*taker*touch,
+            // in fee-rate units. Whether it is worth more than holding
+            // (the inventory's marginal value) is the model's to decide.
+            let passive = if side > 0 { price < ask } else { price > bid };
+            if !passive {
+                return Err("reducing quote at or through the opposite touch".into());
+            }
+            let denominator = crate::contracts::FEE_RATE_DENOMINATOR;
+            let touch = if side > 0 { ask } else { bid };
+            let value = twice_edge
+                .checked_mul(denominator)
+                .and_then(|v| v.checked_sub(2 * i128::from(fee) * price))
+                .ok_or("fee gate overflow")?;
+            let exit = (ask - bid)
+                .checked_mul(denominator)
+                .and_then(|v| v.checked_add(2 * i128::from(schedule.taker_fee_millibp) * touch))
+                .ok_or("fee gate overflow")?;
+            if value > -exit {
+                return Ok(());
+            }
+            return Err("reducing quote worth less than exiting at the touch".into());
+        }
+        // Twice the distance from the mid, in whole ticks (rounded down).
         let spread_ticks = twice_edge / i128::from(tick);
         if spread_ticks <= 0 {
             return Err("quote at or through the mid earns no spread".into());
@@ -1003,10 +1045,6 @@ impl State {
         } else {
             price - spread_ticks * i128::from(tick)
         };
-        let fee = schedule
-            .maker_fee_millibp
-            .checked_add(gate.safety_margin_millibp)
-            .ok_or("fee gate margin overflow")?;
         if !crate::contracts::half_spread_covers_maker_fee(
             fee,
             tick,
@@ -1016,6 +1054,36 @@ impl State {
             return Err("expected spread capture below maker fee and margin".into());
         }
         Ok(())
+    }
+    /// Whether a post or amend on `side` can only reduce the inventory:
+    /// it is against the position, and with every other live order on its
+    /// side fully filled the position does not reach past zero.
+    fn quote_only_reduces(&self, action: &Action, side: i128) -> Result<bool> {
+        let position = i128::from(self.ledger.position);
+        if side * position >= 0 {
+            return Ok(false);
+        }
+        let lot = i128::from(self.config.contract.units().lot);
+        let (own, quantity) = match action {
+            Action::Post { key, lots, .. } => (key.id, i128::from(*lots) * lot),
+            Action::Amend {
+                key, total_lots, ..
+            } => {
+                let order = &self.orders.get(&key.id).ok_or("unknown amend order")?.order;
+                (
+                    key.id,
+                    i128::from(*total_lots) * lot - i128::from(order.filled),
+                )
+            }
+            Action::Cancel { .. } | Action::Reduce { .. } => return Ok(false),
+        };
+        let others: i128 = self
+            .orders
+            .iter()
+            .filter(|(id, o)| **id != own && i128::from(o.order.side) == side)
+            .map(|(_, o)| i128::from(o.order.remaining_bound()))
+            .sum();
+        Ok(quantity > 0 && quantity + others <= position.abs())
     }
     fn activate(&mut self, intent: &Intent, now: u64) -> Result<()> {
         if now >= intent.expires_ns {

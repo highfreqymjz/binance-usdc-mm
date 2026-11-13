@@ -167,3 +167,54 @@ fn a_review_time_is_due_at_the_first_clock_that_reaches_it() {
     assert!(first_ns_at(f64::NAN).is_err());
     assert!(first_ns_at(-1.0).is_err());
 }
+
+/// The example BTCUSDC book at 100000.0 / 100000.5 (tick 0.5), maker
+/// `maker` and taker 4 bp, the default 0.1 bp margin, inventory `position`.
+fn gated(maker: i64, position: i64) -> State {
+    let mut s = state();
+    let fees = s.config.contract.fee_schedule.as_mut().unwrap();
+    fees.maker_fee_millibp = maker;
+    fees.taker_fee_millibp = 4_000;
+    s.book.bids = [(1_000_000i64, 10i64)].into_iter().collect();
+    s.book.asks = [(1_000_005i64, 10i64)].into_iter().collect();
+    s.ledger.position = position;
+    s
+}
+fn post(side: i8, price: i64, lots: i64) -> Action {
+    Action::Post {
+        key: crate::joint::market::OrderKey {
+            id: 1,
+            generation: 1,
+        },
+        side,
+        price,
+        lots,
+    }
+}
+
+/// Review P10 (fee gate): a passive sell at the ask that reduces a long
+/// pays one maker fee, not a round trip, and beats exiting at the bid
+/// (half spread plus taker fee). Maker 0 (Binance USDC), a 2 bp maker
+/// (Kraken) and a rebate all admit it; the same sell opening a short does
+/// not pass the round-trip gate, nor one larger than the long.
+#[test]
+fn a_passive_reduce_pays_its_own_leg_not_a_round_trip() {
+    for maker in [0, 2_000, -500] {
+        let s = gated(maker, 2);
+        s.fee_gate(&post(-1, 200_001, 2))
+            .unwrap_or_else(|e| panic!("maker {maker}: {e}"));
+        // Bigger than the inventory: may open a short, round-trip gate,
+        // which a one-tick spread fails unless a rebate beats the margin.
+        assert_eq!(
+            s.fee_gate(&post(-1, 200_001, 3)).is_ok(),
+            maker + 100 < 0,
+            "{maker}"
+        );
+        // Through the bid: not passive.
+        assert!(s.fee_gate(&post(-1, 200_000, 1)).is_err(), "{maker}");
+    }
+    let flat = gated(0, 0);
+    assert!(flat.fee_gate(&post(-1, 200_001, 1)).is_err());
+    // A buy adds to the long: the round-trip gate as before.
+    assert!(gated(0, 2).fee_gate(&post(1, 200_000, 1)).is_err());
+}
