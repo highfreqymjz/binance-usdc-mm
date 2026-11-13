@@ -12,6 +12,7 @@
 
 use crate::{
     runner::PathOutcome,
+    scenarios::DriftCalibration,
     stats::{Conclusion, Summary, lower_bound, paired_lower_bound, summarize},
     venue::Diagnostics,
 };
@@ -43,6 +44,10 @@ pub struct StrategyResult {
     /// `runner::PnlDecomposition`), money atoms; not tested here.
     pub mean_quoting: f64,
     pub mean_directional: f64,
+    /// Mean of the calibrated drift's share of the directional part (see
+    /// `drift_parts`); None until the experiment pairs the paths with a
+    /// drift calibration.
+    pub mean_drift: Option<f64>,
     pub mean_fees: f64,
     pub mean_funding: f64,
     /// Closed-world counters summed over the paths (see
@@ -94,6 +99,7 @@ impl StrategyResult {
                 .map(|o| o.decomposition.directional_atoms())
                 .sum::<f64>()
                 / n,
+            mean_drift: None,
             mean_fees: outcomes.iter().map(|o| o.wealth.fees as f64).sum::<f64>() / n,
             mean_funding: outcomes
                 .iter()
@@ -109,31 +115,99 @@ impl StrategyResult {
     }
 }
 
-/// A strategy's mean net split into quoting and directional parts over its
-/// paths (see `runner::PnlDecomposition`), each with its own lower bound:
-/// a positive mean net in a trend can come from inventory held with the
-/// trend rather than from quoting.
+/// Per path, the calibrated drift's share of the directional part, money
+/// atoms: path `p`'s no-trade drift calibration rate (ticks per second, on
+/// seeds of its own, so independent of path `p`) times its `int Q dt`
+/// times the value of a tick on a lot. Its mean estimates `mu E[int Q dt]`
+/// for the mid's drift `mu` without a separate estimate of `mu`: each
+/// value carries the rate's own noise, so its standard error and every
+/// bound built on it include the uncertainty of the calibrated drift.
+pub fn drift_parts(
+    outcomes: &[PathOutcome],
+    drift: &DriftCalibration,
+    tick_lot_atoms: f64,
+) -> Result<Vec<f64>> {
+    if drift.rates_ticks_per_second.len() != outcomes.len() {
+        return Err("drift calibration needs one path per experiment path".into());
+    }
+    Ok(outcomes
+        .iter()
+        .zip(&drift.rates_ticks_per_second)
+        .map(|(o, r)| {
+            r * o.decomposition.inventory_lot_ns as f64 / crate::NANOS_PER_SECOND as f64
+                * tick_lot_atoms
+        })
+        .collect())
+}
+
+/// The reference policy's mean net split over its paths (see
+/// `runner::PnlDecomposition`):
+///
+/// - quoting: the gross spread against the external mid before each fill.
+///   A passive fill buys below and sells above that mid, so this part is
+///   positive by construction; it is no measure of profit and is not
+///   tested.
+/// - directional: inventory marked to the mid. It holds both a trend's
+///   gain and the adverse moves after fills (negative in every scenario
+///   without a trend), so it is not tested either; it is split into the
+///   calibrated drift's share (`drift_parts`) and the rest.
+/// - the rest: maker fees, funding, exit and operating cost.
+///
+/// Two bounds: the net after the calibrated drift (what the policy earns
+/// beyond holding a trend it was told about), and its paired lead over
+/// the fixed spread after each one's calibrated drift on the same paths.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecomposedResult {
     pub strategy: String,
     /// Per path, money atoms.
     pub quoting: Vec<f64>,
     pub directional: Vec<f64>,
+    pub drift: Vec<f64>,
     pub quoting_summary: Summary,
-    pub quoting_bound: Conclusion,
     pub directional_summary: Summary,
-    pub directional_bound: Conclusion,
+    pub drift_summary: Summary,
+    /// Directional minus the drift's share: adverse moves after fills and
+    /// noise.
+    pub residual_summary: Summary,
+    /// Net minus the drift's share, per path.
+    pub after_drift: Vec<f64>,
+    pub after_drift_summary: Summary,
+    pub after_drift_bound: Conclusion,
+    /// The baseline of the paired lead, and the lead's mean and bound.
+    pub lead_baseline: String,
+    pub after_drift_lead_mean: f64,
+    pub after_drift_lead_bound: Conclusion,
     /// Mean of the rest: maker fees, funding, exit and operating cost.
     pub other_mean: f64,
 }
 
-/// Lower bounds each decomposition reports (quoting and directional).
+/// Lower bounds each decomposition reports: the net after the drift and
+/// the paired lead after the drift.
 pub const DECOMPOSED_BOUNDS: usize = 2;
 
-pub fn decompose(outcomes: &[PathOutcome], alpha: f64) -> Result<DecomposedResult> {
+/// Split the reference policy's `outcomes` and bound its net after the
+/// calibrated drift, alone and against `baseline` on the same paths.
+pub fn decompose(
+    outcomes: &[PathOutcome],
+    baseline: &[PathOutcome],
+    drift: &DriftCalibration,
+    tick_lot_atoms: f64,
+    alpha: f64,
+) -> Result<DecomposedResult> {
     let first = outcomes.first().ok_or("no paths")?;
-    if outcomes.iter().any(|o| o.strategy != first.strategy) {
+    let base = baseline.first().ok_or("no baseline paths")?;
+    if outcomes.iter().any(|o| o.strategy != first.strategy)
+        || baseline.iter().any(|o| o.strategy != base.strategy)
+    {
         return Err("paths of different strategies".into());
+    }
+    if outcomes.len() != baseline.len()
+        || outcomes
+            .iter()
+            .zip(baseline)
+            .any(|(a, b)| (a.market_seed, a.network_seed) != (b.market_seed, b.network_seed))
+    {
+        return Err("the paired lead needs the same paths".into());
     }
     let quoting: Vec<f64> = outcomes
         .iter()
@@ -143,19 +217,49 @@ pub fn decompose(outcomes: &[PathOutcome], alpha: f64) -> Result<DecomposedResul
         .iter()
         .map(|o| o.decomposition.directional_atoms())
         .collect();
+    let drift_share = drift_parts(outcomes, drift, tick_lot_atoms)?;
+    let residual: Vec<f64> = directional
+        .iter()
+        .zip(&drift_share)
+        .map(|(d, m)| d - m)
+        .collect();
+    let after_drift: Vec<f64> = outcomes
+        .iter()
+        .zip(&drift_share)
+        .map(|(o, m)| o.wealth.net as f64 - m)
+        .collect();
+    let base_after: Vec<f64> = baseline
+        .iter()
+        .zip(drift_parts(baseline, drift, tick_lot_atoms)?)
+        .map(|(o, m)| o.wealth.net as f64 - m)
+        .collect();
+    let n = outcomes.len() as f64;
     let other_mean = outcomes
         .iter()
         .map(|o| o.decomposition.other_atoms())
         .sum::<f64>()
-        / outcomes.len() as f64;
+        / n;
+    let after_drift_lead_mean = after_drift
+        .iter()
+        .zip(&base_after)
+        .map(|(a, b)| a - b)
+        .sum::<f64>()
+        / n;
     Ok(DecomposedResult {
         strategy: first.strategy.clone(),
         quoting_summary: summarize(&quoting)?,
-        quoting_bound: lower_bound(&quoting, alpha)?,
         directional_summary: summarize(&directional)?,
-        directional_bound: lower_bound(&directional, alpha)?,
+        drift_summary: summarize(&drift_share)?,
+        residual_summary: summarize(&residual)?,
+        after_drift_summary: summarize(&after_drift)?,
+        after_drift_bound: lower_bound(&after_drift, alpha)?,
+        lead_baseline: base.strategy.clone(),
+        after_drift_lead_mean,
+        after_drift_lead_bound: paired_lower_bound(&after_drift, &base_after, alpha)?,
         quoting,
         directional,
+        drift: drift_share,
+        after_drift,
         other_mean,
     })
 }
@@ -232,6 +336,7 @@ mod tests {
             mean_filled_lots: 0.0,
             mean_quoting: 0.0,
             mean_directional: 0.0,
+            mean_drift: None,
             mean_fees: 0.0,
             mean_funding: 0.0,
             diagnostics: Diagnostics::default(),

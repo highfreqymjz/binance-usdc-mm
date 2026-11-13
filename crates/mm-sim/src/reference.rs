@@ -26,9 +26,11 @@
 //! from quoting. Calibration tests `p_buy = p_sell` with the per-path
 //! differences of the two fill rates (paths are independent, steps within
 //! a path are not), two-sided at 5% (liberal on purpose: a flag only warns),
-//! and flags the scenario when rejected; the experiment then splits the
-//! reference policy's P&L into its quoting and directional parts
-//! (`runner::PnlDecomposition`) and bounds each.
+//! and flags the scenario when rejected. The experiment splits the
+//! reference policy's P&L (`economics::DecomposedResult`) and bounds its
+//! net after the mid drift calibrated on no-trade paths, alone and against
+//! the fixed spread; the directional part alone is no trend measure, since
+//! the adverse moves after fills land in it too.
 //!
 //! What this shows and does not: the calibrated model is a small Markov
 //! approximation (fills independent of the queue state, one mid-move size,

@@ -7,7 +7,8 @@
 //! simulated worlds only.
 //!
 //! Every lower bound printed (4 per scenario, 5 paired and the reference
-//! policy's quoting and directional parts, over the whole matrix) uses the
+//! policy's net after the calibrated drift, alone and against the fixed
+//! spread, over the whole matrix) uses the
 //! Bonferroni level `0.05 / (scenarios x 11)`. The
 //! family-wise false-rejection rate is then at most 5% only for normal
 //! P&L; for skewed P&L the skewness-corrected bound is approximate, and at
@@ -21,11 +22,19 @@ use mm_sim::{
     experiment::{DEFAULT_PATHS, ExperimentConfig, per_test_alpha, run_experiment},
     runner::AccountSpec,
     scenarios::{CANCEL_LAW_PAIRS, matrix},
-    stats::Conclusion,
+    stats::{Conclusion, Summary},
 };
 
 fn usdc(atoms: f64) -> f64 {
     atoms / 1e6
+}
+
+/// Mean over standard error, two-sided reading; n/a without a spread.
+fn t_stat(s: &Summary) -> String {
+    match s.standard_error {
+        Some(e) if e > 0.0 => format!("{:.1}", s.mean / e),
+        _ => "n/a".into(),
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -143,10 +152,12 @@ fn run() -> Result<(), String> {
                 s.mean_filled_lots
             );
             println!(
-                "  {:<20} mean quoting part {:.4} directional part {:.4}",
+                "  {:<20} mean quoting part {:.4} (positive by construction for passive fills) directional part {:.4} of which calibrated drift {}",
                 "",
                 usdc(s.mean_quoting),
-                usdc(s.mean_directional)
+                usdc(s.mean_directional),
+                s.mean_drift
+                    .map_or("n/a".into(), |d| format!("{:.4}", usdc(d)))
             );
             println!(
                 "  {:<20} max peak-to-trough drawdown: exact {} (unclosable on {} paths); lower bound {:.4} (closable points only); upper bound {} (conservative, assumes the exit depth above)",
@@ -208,12 +219,22 @@ fn run() -> Result<(), String> {
                 d.critical.map_or("n/a".into(), |c| format!("{c:.2}")),
                 d.model_drift_ticks,
                 if d.asymmetric {
-                    ": ASYMMETRIC FILLS - the reference policy trades a known drift; read its quoting part, not its net"
+                    ": ASYMMETRIC FILLS - the reference policy trades a known drift; read its net after the calibrated drift below, not its net"
                 } else {
                     ": not detected"
                 }
             );
         }
+        let dc = &r.drift;
+        println!(
+            "  mid drift on {} no-trade paths (seeds of their own, one per path): {:.4} ticks/s (se {}, t {})",
+            dc.summary.n,
+            dc.summary.mean,
+            dc.summary
+                .standard_error
+                .map_or("n/a".into(), |e| format!("{e:.4}")),
+            t_stat(&dc.summary)
+        );
         let rd = &r.reference_decomposition;
         let part = |c: &Conclusion| match c {
             Conclusion::Bound {
@@ -224,12 +245,25 @@ fn run() -> Result<(), String> {
             Conclusion::Inconclusive { reason } => format!("n/a ({reason})"),
         };
         println!(
-            "  reference P&L = quoting {:.4} ({}) + directional {:.4} ({}) + fees, funding, exit and operating cost {:.4}",
+            "  reference P&L = quoting {:.4} (gross spread against the mid before each fill; positive by construction for passive fills, not a profit measure, not tested) + directional {:.4} (= calibrated drift {:.4}, t {}, + adverse moves after fills and noise {:.4}, t {}) + fees, funding, exit and operating cost {:.4}",
             usdc(rd.quoting_summary.mean),
-            part(&rd.quoting_bound),
             usdc(rd.directional_summary.mean),
-            part(&rd.directional_bound),
+            usdc(rd.drift_summary.mean),
+            t_stat(&rd.drift_summary),
+            usdc(rd.residual_summary.mean),
+            t_stat(&rd.residual_summary),
             usdc(rd.other_mean)
+        );
+        println!(
+            "  reference net after the calibrated drift: mean {:.4} {}",
+            usdc(rd.after_drift_summary.mean),
+            part(&rd.after_drift_bound)
+        );
+        println!(
+            "  reference - {} after each one's calibrated drift: mean {:.4} {}",
+            rd.lead_baseline,
+            usdc(rd.after_drift_lead_mean),
+            part(&rd.after_drift_lead_bound)
         );
         for p in &r.paired {
             println!(
@@ -239,7 +273,7 @@ fn run() -> Result<(), String> {
                 usdc(p.mean_difference),
                 p.conclusion.rejects_nonpositive(),
                 if drift && p.better == "reference" {
-                    " (implied drift: the reference policy leans with a calibrated drift; see the split above)"
+                    " (implied drift: the reference policy leans with a calibrated drift; read the lead after the drift above)"
                 } else {
                     ""
                 }

@@ -16,6 +16,7 @@ use crate::{
     runner::{
         AccountSpec, FundingEvent, PathSpec, ProcessSpec, run_path, run_path_traced, stream_seed,
     },
+    stats::{Summary, summarize},
     strategy::NoTrade,
     venue::VenueConfig,
 };
@@ -189,6 +190,57 @@ pub fn calibrate_exit_depth(
         reviews,
         quantile,
         extrapolation,
+    })
+}
+
+/// The mid's drift on a scenario's own no-trade paths: one rate per
+/// path, so experiment path `p` can be paired with calibration path `p`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriftCalibration {
+    /// Per no-trade path: the mid's change from the first review to the
+    /// arrival of the exit request, over that time, ticks per second.
+    pub rates_ticks_per_second: Vec<f64>,
+    /// Their mean, standard error and skewness.
+    pub summary: Summary,
+}
+
+/// Estimate the drift of a scenario's mid: run no trade on `paths` seeds
+/// derived from (seed, scenario, path, "drift ..."), which no experiment
+/// path uses, and record each path's mid change from the first review
+/// (the warmup end, before any strategy can hold a position) to the
+/// arrival of the exit request (where the P&L split stops), per second.
+/// With no own orders the touch is the external book, so this is the
+/// external mid the split marks against.
+pub fn calibrate_drift(
+    scenario: &Scenario,
+    account: &AccountSpec,
+    seed: u64,
+    paths: usize,
+) -> Result<DriftCalibration> {
+    if paths == 0 {
+        return Err("drift calibration needs paths".into());
+    }
+    let mut rates = Vec::with_capacity(paths);
+    for p in 0..paths as u64 {
+        let o = run_path(
+            &scenario.path,
+            account,
+            &mut NoTrade,
+            stream_seed(seed, &scenario.id, p, "drift market"),
+            stream_seed(seed, &scenario.id, p, "drift network"),
+        )?;
+        let span = o
+            .exit_started
+            .0
+            .checked_sub(scenario.path.warmup_ns)
+            .filter(|d| *d > 0)
+            .ok_or("drift calibration path has no session")?;
+        let change = (o.exit_mid_twice - o.market.start_mid_twice) as f64 / 2.0;
+        rates.push(change * crate::NANOS_PER_SECOND as f64 / span as f64);
+    }
+    Ok(DriftCalibration {
+        summary: summarize(&rates)?,
+        rates_ticks_per_second: rates,
     })
 }
 

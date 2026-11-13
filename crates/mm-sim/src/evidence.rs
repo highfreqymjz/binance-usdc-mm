@@ -4,7 +4,7 @@
 use crate::{
     economics::{DecomposedResult, PairedResult, StrategyResult, Verdict},
     reference::ReferenceReport,
-    scenarios::{ExitDepthCalibration, LossLimitCalibration},
+    scenarios::{DriftCalibration, ExitDepthCalibration, LossLimitCalibration},
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,10 @@ pub struct EvidenceRecord {
     pub exit_depth: ExitDepthCalibration,
     /// The reference model, its regrets and model errors (None: not run).
     pub reference: Option<ReferenceReport>,
-    /// The reference policy's P&L split into quoting and directional parts.
+    /// The mid's drift on no-trade paths, one per experiment path.
+    pub drift: DriftCalibration,
+    /// The reference policy's P&L split, with the bounds on its net after
+    /// the calibrated drift.
     pub reference_decomposition: DecomposedResult,
     pub verdict: Verdict,
 }

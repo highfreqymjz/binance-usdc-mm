@@ -37,3 +37,36 @@ fn operating_cost_is_a_required_input_and_is_printed() {
     let negative = mm_sim(&["4000", "-1", "2", "1"]);
     assert_eq!(negative.status.code(), Some(2));
 }
+
+/// The quoting part is the gross spread against the mid before each fill,
+/// positive by construction for passive fills: the output never tests it
+/// or points the reader to it. What is tested is the reference policy's
+/// net after the calibrated drift, alone and against the fixed spread.
+#[test]
+fn the_quoting_part_is_not_read_as_profit() {
+    let out = mm_sim(&["4000", "0", "2", "1"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(!stdout.contains("read its quoting part"), "{stdout}");
+    let split: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.contains("reference P&L = quoting"))
+        .collect();
+    assert_eq!(split.len(), 17, "{stdout}");
+    for l in &split {
+        let quoting = l.split(" + directional").next().unwrap();
+        assert!(!quoting.contains("rejects"), "{l}");
+        assert!(quoting.contains("positive by construction"), "{l}");
+        assert!(l.contains("calibrated drift"), "{l}");
+    }
+    let after = stdout
+        .lines()
+        .filter(|l| l.contains("reference net after the calibrated drift"))
+        .count();
+    assert_eq!(after, 17, "{stdout}");
+    let leads = stdout
+        .lines()
+        .filter(|l| l.contains("reference - fixed spread after each one's calibrated drift"))
+        .count();
+    assert_eq!(leads, 17, "{stdout}");
+}

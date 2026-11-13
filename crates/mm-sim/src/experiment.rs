@@ -7,11 +7,15 @@
 //! fixed-spread paths with seeds of their own; see `reference`).
 
 use crate::{
-    economics::{DECOMPOSED_BOUNDS, PairedResult, StrategyResult, Verdict, decompose, paired},
+    economics::{
+        DECOMPOSED_BOUNDS, PairedResult, StrategyResult, Verdict, decompose, drift_parts, paired,
+    },
     evidence::{EvidenceRecord, sha256_hex},
     reference::{ReferenceMaker, calibrate, report},
     runner::{AccountSpec, PathOutcome, run_path, stream_seed},
-    scenarios::{EXIT_DEPTH_QUANTILE, Scenario, calibrate_exit_depth, calibrate_loss_limit},
+    scenarios::{
+        EXIT_DEPTH_QUANTILE, Scenario, calibrate_drift, calibrate_exit_depth, calibrate_loss_limit,
+    },
     strategy::{Maker, NoTrade, Strategy},
 };
 use serde::{Deserialize, Serialize};
@@ -52,8 +56,8 @@ pub const DEFAULT_PATHS: usize = 200;
 pub const PAIRED_COMPARISONS: usize = 5;
 
 /// Bounds one experiment reports: one per baseline and for the reference
-/// policy, the paired ones, and the reference policy's quoting and
-/// directional parts.
+/// policy, the paired ones, and the reference policy's net after the
+/// calibrated drift, alone and against the fixed spread.
 pub fn tests_per_experiment() -> usize {
     baselines().len() + 1 + PAIRED_COMPARISONS + DECOMPOSED_BOUNDS
 }
@@ -118,10 +122,16 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
             )?);
         }
     }
-    let results: Vec<StrategyResult> = outcomes
+    let drift = calibrate_drift(&config.scenario, &config.account, config.seed, config.paths)?;
+    let tick_lot = config.account.contract.notional(1, 1)? as f64;
+    let mut results: Vec<StrategyResult> = outcomes
         .iter()
         .map(|o| StrategyResult::from_paths(o, config.alpha))
         .collect::<Result<_>>()?;
+    for (r, o) in results.iter_mut().zip(&outcomes) {
+        let parts = drift_parts(o, &drift, tick_lot)?;
+        r.mean_drift = Some(parts.iter().sum::<f64>() / parts.len() as f64);
+    }
     let pairs: Vec<PairedResult> = vec![
         paired(&results[1], &results[0], config.alpha)?,
         paired(&results[2], &results[0], config.alpha)?,
@@ -130,7 +140,8 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
         paired(&results[3], &results[2], config.alpha)?,
     ];
     debug_assert_eq!(pairs.len(), PAIRED_COMPARISONS);
-    let reference_decomposition = decompose(&outcomes[3], config.alpha)?;
+    let reference_decomposition =
+        decompose(&outcomes[3], &outcomes[1], &drift, tick_lot, config.alpha)?;
     let loss_limit = calibrate_loss_limit(&config.scenario, &config.account, config.seed)?;
     let verdict = Verdict::new(&results, loss_limit.as_ref().map(|l| l.limit_atoms));
     let simulated: Vec<(String, f64)> = results
@@ -157,6 +168,7 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
             loss_limit,
             exit_depth,
             reference: Some(reference),
+            drift,
             reference_decomposition,
             verdict,
         },
@@ -169,7 +181,7 @@ mod tests {
     use crate::{
         accounting::{ContractSpec, FeeRates},
         scenarios::matrix,
-        stats::{Conclusion, lower_bound},
+        stats::{Conclusion, lower_bound, paired_lower_bound},
     };
 
     fn config(paths: usize) -> ExperimentConfig {
@@ -220,8 +232,8 @@ mod tests {
         let a = per_test_alpha(0.05, m).unwrap();
         assert!((a * (m * per) as f64 - 0.05).abs() < 1e-15);
         // 17 scenarios (14 plus 3 cancellation-law variants) x 11 bounds
-        // (4 strategies, 5 paired comparisons, the reference policy's
-        // quoting and directional parts).
+        // (4 strategies, 5 paired comparisons, the reference policy's net
+        // after the calibrated drift alone and against the fixed spread).
         assert!((a - 0.05 / 187.0).abs() < 1e-15, "{a}");
         assert!(per_test_alpha(0.05, 0).is_err());
         assert!(per_test_alpha(0.0, m).is_err());
@@ -327,52 +339,102 @@ mod tests {
     }
 
     /// The reference policy's net is split per path into quoting,
-    /// directional and the rest, which add up to the net; each of the two
-    /// main parts has its own lower bound at the experiment's level.
+    /// directional and the rest, which add up to the net; the directional
+    /// part is split again into the calibrated drift's share (the path's
+    /// own no-trade drift calibration path's rate times `int Q dt`) and the
+    /// rest. Neither the quoting part (positive by construction for
+    /// passive fills) nor the directional part (it holds the adverse moves
+    /// after fills) is tested; the two bounds are the net after the drift
+    /// and its paired lead over the fixed spread after each one's drift.
     #[test]
     fn the_reference_net_is_split_and_each_part_tested() {
         let c = config(4);
         let out = run_experiment(&c).unwrap();
         let d = &out.record.reference_decomposition;
         assert_eq!(d.strategy, "reference");
+        let rates = &out.record.drift.rates_ticks_per_second;
+        assert_eq!(rates.len(), c.paths);
+        let tick_lot = c.account.contract.notional(1, 1).unwrap() as f64;
         let reference = &out.outcomes[3];
-        let mut other = 0.0;
+        let fixed = &out.outcomes[1];
+        let (mut other, mut after, mut lead) = (0.0, Vec::new(), Vec::new());
         for (i, o) in reference.iter().enumerate() {
             let p = &o.decomposition;
             assert_eq!(d.quoting[i], p.quoting_atoms());
             assert_eq!(d.directional[i], p.directional_atoms());
+            let drift = |x: &PathOutcome| {
+                rates[i] * x.decomposition.inventory_lot_ns as f64 / 1e9 * tick_lot
+            };
+            assert!((d.drift[i] - drift(o)).abs() < 1e-6);
             assert!(
                 (p.quoting_atoms() + p.directional_atoms() + p.other_atoms() - o.wealth.net as f64)
                     .abs()
                     < 1e-6
             );
             other += p.other_atoms();
+            after.push(o.wealth.net as f64 - drift(o));
+            lead.push(fixed[i].wealth.net as f64 - drift(&fixed[i]));
         }
         assert!((d.other_mean - other / 4.0).abs() < 1e-9);
-        assert_eq!(d.quoting_bound, lower_bound(&d.quoting, c.alpha).unwrap());
+        assert_eq!(d.after_drift, after);
+        assert_eq!(d.after_drift_bound, lower_bound(&after, c.alpha).unwrap());
         assert_eq!(
-            d.directional_bound,
-            lower_bound(&d.directional, c.alpha).unwrap()
+            d.after_drift_lead_bound,
+            paired_lower_bound(&after, &lead, c.alpha).unwrap()
         );
+        assert_eq!(d.lead_baseline, "fixed spread");
         let r = &out.record.results[3];
         assert!((r.mean_quoting - d.quoting_summary.mean).abs() < 1e-9);
         assert!((r.mean_directional - d.directional_summary.mean).abs() < 1e-9);
+        assert!((r.mean_drift.unwrap() - d.drift_summary.mean).abs() < 1e-9);
+        assert!(
+            (d.residual_summary.mean - (d.directional_summary.mean - d.drift_summary.mean)).abs()
+                < 1e-6
+        );
+    }
+
+    fn t_of(s: &crate::stats::Summary) -> f64 {
+        s.mean / s.standard_error.unwrap()
+    }
+
+    /// Without a trend the calibrated drift's share is no different from
+    /// zero, although the directional part is clearly negative there: the
+    /// adverse moves right after fills land in it, so the directional part
+    /// is not a trend gain and its sign says nothing about a trend.
+    #[test]
+    fn without_a_trend_the_drift_share_is_zero_but_the_directional_part_is_not() {
+        for id in ["normal", "adversarial"] {
+            let mut c = config(20);
+            c.scenario = matrix(30).into_iter().find(|s| s.id == id).unwrap();
+            let out = run_experiment(&c).unwrap();
+            let d = &out.record.reference_decomposition;
+            let drift = &out.record.drift.summary;
+            assert!(t_of(drift).abs() < 3.0, "{id}: {drift:?}");
+            assert!(t_of(&d.drift_summary).abs() < 3.0, "{id}: {d:?}");
+            assert!(t_of(&d.directional_summary) < -3.0, "{id}: {d:?}");
+            assert!(t_of(&d.residual_summary) < -3.0, "{id}: {d:?}");
+        }
     }
 
     /// In a rally the calibrated fill chances are asymmetric, and the
-    /// reference policy's net comes from its directional part, not from
+    /// reference policy's net comes from the calibrated drift, not from
     /// quoting: the split shows it.
     #[test]
-    fn a_rally_is_flagged_and_its_reference_profit_is_directional() {
-        let mut c = config(6);
+    fn a_rally_is_flagged_and_its_reference_profit_is_the_drift() {
+        let mut c = config(10);
         c.scenario = matrix(30).into_iter().find(|s| s.id == "rally").unwrap();
         let out = run_experiment(&c).unwrap();
         let rf = out.record.reference.as_ref().unwrap();
         assert!(rf.calibration.implied_drift.asymmetric);
+        assert!(t_of(&out.record.drift.summary) > 3.0);
         let d = &out.record.reference_decomposition;
-        assert!(d.directional_summary.mean > 0.0, "{d:?}");
+        assert!(t_of(&d.drift_summary) > 3.0, "{d:?}");
         assert!(
-            d.directional_summary.mean > 3.0 * d.quoting_summary.mean.abs(),
+            d.drift_summary.mean > 0.5 * d.directional_summary.mean,
+            "{d:?}"
+        );
+        assert!(
+            d.drift_summary.mean > 3.0 * d.quoting_summary.mean.abs(),
             "{d:?}"
         );
     }
