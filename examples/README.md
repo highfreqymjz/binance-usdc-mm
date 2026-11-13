@@ -252,6 +252,7 @@ driver 启动时测一次服务器时钟偏移（`GET /fapi/v1/time`），偏移
   - `state_truncation`：把非单纯形、非风险预算的轴两端各外扩四分之一格数重解，差值乘 2（假定再外扩的影响逐次减半）。没有可截断的轴时为 0，来源里写明。
   - `statistical`、`structural`、`action_restriction`、`belief_compression`、`event_tail`：求解器算不出，由发布包声明正数上界、证据 sha256 和说明。声明为 0 视为“把未知写成 0”，拒绝。`calibrate-release` 会报告留出数据的对数似然，但还不会把它换算成金额，`statistical` 仍只能声明。
   - `errors.maximum_nodes` 限制这几次对照求解的格点数；超出就拒绝构建，不降级。
+  - 2026-11-13 起（发布包格式 2）：五项里任一项可以写 `{"unknown": "<原因>"}`，包照样构建，但门因此不新增风险；`statistical` 可以写 `{"perturbation": …}`（按拟合标准误移动参数重解），后退时域的包 `event_tail` 可以写 `{"computed": "horizon_doubling"}`。包里带着 program 和误差输入，`validate` 检查每一项的来源与输入一致（数值项只能是本网格、本时间步的重解来源），`verify-release` 默认完整重建并比对 artifact 哈希（`--structural-only` 只做前者）。
   - 这些是经验估计，不是全域误差证明。在线决策时的局部步长（`0.9/rate` 与复核上限）与离线步长不同，这部分误差只由时间步减半近似覆盖。
 - **决策门**：发布包声明 `baseline_action`（每个 mode 里都存在、不带命令的 flow，示例为 `keep`）。会挂单或改单的候选，只有在 `Q(候选) − Q(基准) − 2×误差预算总和 > 0` 时才可选；误差任一项未知就一律退回基准。平局选基准。定时批次周期大于 `maximum_review_seconds` 的包在构建期拒绝，使线上候选集与离线求解一致。注意：等待保留了稍后再挂单的选择权，所以“现在挂单”的优势远小于单笔奖励。
 - **定时批次时钟**：`ScheduledLaw.receipt_jitter_seconds` 必填（小于周期的一半）。每个带标签的批次算一步，与上一个带标签批次的接收间隔须在 `interval ± receipt_jitter_seconds` 内；不带标签的旁证据不推进批次律。晚到或漏批仍然拒绝（进入 ModelUnavailable/ModelFault，不新增风险）。
@@ -401,6 +402,8 @@ gzip -dc .../kf-20261113-0{4,5}-r1794533385.ndjson.gz \
 - 结论与审计一致：在这份公开数据上，最优价被动挂单扣费后为负，门会拦下几乎所有报价。这是回放上界，真实成交只会更差（没有我们自己的排队和冲击）。
 
 ### 5. 第一份由数据产出、带挂单和撤单模板的发布包（审计 A8，部分完成）
+
+> 2026-11-13 起，本节的 `release-template`（单侧买单模板）和 `release-decisions` 已删除，由文末“双侧相对坐标发布包”一节的 `calibrate-edge-release` 和 `paired-baseline --release` 取代；发布包格式升到 2。下面是改动前的记录。
 
 流程（全部离线）：
 
@@ -644,3 +647,124 @@ $X export-training --service service-$s.json --spec spec-$s.json \
 （`<(gzip -dc a b c)` 里不要用 `0{4,5,6}` 花括号：bash 会把它展开成三个进程替换。）
 
 估计文件 sha256 前 16 位（排在最后）：BTC `315528fa36fa726d`、ETH `2f59f46682c0e413`、SOL `775b2b36289f0f77`、XRP `80634b266b463b6a`、BNB `b6520d512eeddf38`、DOGE `5e508e0c3e68f4f6`；配对报告里的 `gate_sha256` 与之相同。
+
+## 双侧相对坐标发布包：SOLUSDC 上由数据构建、能做决策（2026-11-13）
+
+全部离线：只读东京服务器录下的 Binance USD-M 公开行情，本机不连交易所、不读凭据。回放里的单子是**假想单**（不在真实队列里，没有冲击），**未经实网验证**。
+
+### 结论（大白话）
+
+这一版的包能正常做决策了：两边都能挂、能撤，成交按订单自己的价格记账，价格会动，时间轴跟着运行时钟走，一个包能一直跑下去。问题不在包了，在市场：在 SOLUSDC 06 时这一小时里，这个包一次都没挂单。原因不是误差门拦住，是模型自己算出来“挂单不如不挂”。每次空仓决策，“现在在最优价挂单”的价值都比“不动”低。中位数低 1.6e-5 USDC，最好的一次也低 5.0e-6 USDC，按单位 1 张（0.01 SOL）算。去掉全部误差边际也一样，挂单 0 次。
+
+这和上一步的测量一致：按最优价挂单，成交后不利的价格移动（估计段最差有界下界约 −3.5 bp，约 3.6 tick）比挂单相对标记价的优势大。买侧优势约 1.27 tick，卖侧约 −0.27 tick（标记价比盘口中间价高约 0.76 tick）。所以不挂单就是正确决定。同一小时、同一单位的固定价差做法每小时亏 0.054 USDC（排在队首的假设下亏 0.067）。包比它每小时多 0.054 USDC，区间不含 0，靠的就是不交易。
+
+另外，包里有三项误差估计不出来：动作限制、信念压缩、模型结构。按规则它们保持“未知”，所以即使模型想挂，现在的门也不会放行新风险。
+
+### 包的结构（审查 A、B、G、H 和遗留项）
+
+- **坐标**：`QuoteEdge{bid} = 标记价 − 买价`，`QuoteEdge{ask} = 卖价 − 标记价`（tick）。该侧有活单时价格取活单价，没有时取该侧最优价；另有一个风险预算轴。不再有绝对价格轴：上一轮的 3 点“买价 × 标记价”网格正是 1.41 USD 插值误差的来源。
+- **价格动态（写进了模型，不只是报告）**：
+  - 某侧没有活单时，edge 按 OU 过程变化，在 1 s 采样序列上拟合（`fitting::fit_mean_reverting_sampled`）：买侧 κ=0.413/s、θ=1.266 tick、σ²=3.45 tick²/s；卖侧 κ=0.413、θ=−0.266、σ²=3.45。留出段 1σ/1.96σ 覆盖 0.817/0.958（名义 0.683/0.950），尾部比正态窄、峰更尖，有失配。
+  - 某侧有活单时，订单价不动、标记价动：edge 的方差取标记价扩散，在 1 s 采样上拟合，σ²=1.10 tick²/s，留出覆盖 0.872/0.964。
+  - 标记价漂移方向未知，所以不放进 edge。改为对任何持仓按 `|q| × (|μ| + 2se) = |q| × 0.0367 tick/s` 收费，向不利方向取。
+  - 截断轴两端的漂移和方差乘以一个在端点恰为 0 的因子（`compile::edge_taper`）。截断误差估计会在外扩后的轴上重建模型，所以它测的是“边界放在哪里”，现在不再恒为 0。本包的截断误差是 7.5e-5 USDC。
+- **成交**：活单的成交强度为 `λ_join·exp(−k(e−θ))`，λ_join 和 k 来自估计回放：每秒 0.068，k 约 0.46/tick。每笔成交按订单自己的 edge 记账（`compile::EdgeWealthAttachment`）。逆向选择按估计里该方向最差的有界下界，重估成交后的全部库存：买 −3.51 bp，卖 −3.59 bp，按标记价支持域里更不利的一端换算。maker 费 0（计划输入）。到时域末尾按 4.83 tick（空侧 edge 的训练段 95% 分位）加 taker 4 bp 平仓。
+- **执行状态**：双侧各一张单，单位 1 张（0.01 SOL），库存 −1…1，目录 300 个 mode。每条未决命令都带方向，所以两侧的同类命令不再合并。已发送未确认、撤单中成交、回执前成交都在律里。新增“内核扣着没发的挂单”状态 `post-waiting`（`CommandStatus::Waiting`：健康过期或报价门拒绝）。
+- **改单**：用“撤单再挂”代替。模型先撤单，执行状态一变就立即重新决策，撤单回执之后可以再挂。和改单相比，代价是：这一侧空一个回执往返的时间；两个请求而不是一个；失去排队位置。Binance 改价本来也会失去排队位置，而模板只挂在最优价，所以替换总是换到新价格。
+- **时间轴与续期**：采用后退时域。模型与时间无关，`belief_qvi::Model` 的算子都不读时间，所以每次线上决策都在固定的值时间（时域起点，剩余 6 s）上做，复核时刻再换回内核时钟（`qvi_runtime::Clock`）。包只受 `expires_ns` 限制，能连续运行。时域截断的误差记在 `event_tail`，做法是把时域加倍重解：本包是 5.2e-4 USDC，是已知误差里最大的一项。续期就是用新数据重跑同一条流水线：导出 → `calibrate-edge-release` → `build-release` → `verify-release`。之后在空仓状态下停机，用新包和新的 WAL 重新启动。内核一个 WAL 只装一个包，不支持热替换。
+- **误差来源（审查 A）**：发布包格式升到 2，包里带着自己的 `program` 和误差输入 `errors`。
+  - `validate()` 不求解，只检查：模型、绑定、目录、网格、时钟都是 program 编译出来的；三项数值误差只能是“本网格、本时间步”的重解来源；声明项必须与输入一字不差。
+  - 把计算项改写成声明项、再重算哈希的伪造包会被 `validate` 拒绝。只伪造测得变化的包能通过结构检查，但会被 `verify-release` 的完整重建拒绝。两种情况都有测试：`release_errors.rs`。
+  - 守护进程加载时只做结构检查，不重解；部署前必须先跑 `verify-release`。
+- **五项声明误差（审查 G）**：
+  - `statistical`：把拟合参数移动 2 个标准误后重解。成交强度相对标准误 1/√4880（Poisson）；两侧 OU 均值各移 2×0.0655 tick。结果 8.8e-6 USDC。标记价方差和衰减率 k 没有扰动，这一项偏小。
+  - `event_tail`：时域加倍，5.2e-4 USDC。
+  - `action_restriction`、`belief_compression`、`structural`：保持**未知**，各自写明原因。分别是：没有求解更丰富的动作集；只有一个隐状态，没有可比的潜在状态模型；没有自有成交（D2）。按设计，门因此不新增风险。
+- **大小（审查 5）**：
+  - 发布包 5.14 MB：program 1.01 MB，artifact 4.12 MB（模型 2.04 MB，价值表 3 个切片 2.04 MB）。
+  - 只发布线上决策会读到的切片：从决策时刻起，到不早于一个复核上限的第一个切片为止。复核上限取 0.02 s，是为了让 artifact 低于 4 MiB。它作为一条记录写进 core WAL，`maximum_record_bytes` 默认 4,194,304，还剩约 7 万字节余量。代价是内核最多每 20 ms 复核一次。
+  - 服务配置不再内联发布包：用 `model_release_file {path, sha256, maximum_bytes}` 引用，加载时按自己的上限读入、校验哈希，与内联写法互斥（有测试）。这样配置本身仍在默认 4 MiB 之内。上限都没有调大。
+  - 如果网格再加密，artifact 会超过 WAL 单条记录上限，那时需要“WAL 里只记价值表哈希”的内核改动。这一项没有做。
+- **构建时间与内存**（release 二进制，机器上另有编译并行）：`build-release` 491 s，峰值常驻 2.9 GB；`verify-release`（完整重建）491 s。网格是 5 点 edge 轴 [−4, −1.5, 1, 3.5, 6] × 5 × 2，共 15,000 个节点；时间步受 CFL 限制约 0.0155 s，时域 6 s。上一版 6 点 edge 轴、0.05 s 复核的包：844 s，峰值 4.9 GB，artifact 7.1 MB，超过 WAL 记录上限，所以没有采用。
+- **市场批次率按 1/s 声明**（实测约 120/s）：只有一个隐状态，市场批次的重置是恒等、财富为 0，这个率对价值函数和决策没有影响，只影响 WAL 里审计用的逐批似然。按实测值，CFL 步长会缩到约 4 ms，求解内存会到几十 GB。
+- **决策速度**：以前每次决策都要把整个模型和 artifact 重新序列化、算哈希。对这个包来说，每次几毫秒，比 20 ms 的复核间隔还长（内核还要重放一次 proposal）。现在 `Artifact::identity` 只算一次，`decide` 通过 `qvi_runtime::Versioned` 复用模型版本。回放耗时因此从 2,506 s 降到 7 s，决策结果完全相同。
+
+### 流水线与数据
+
+估计段为 04–05 时（决策截止 06:00:00 UTC），对照段为 06 时；切分与上一步相同。
+
+```sh
+D=~/Projects/kraken-census/l2/server-bn R=r1794542482
+X="target/release/exchange-connectors --venue binance --environment live --symbol SOLUSDC --maximum-bytes 1073741824"
+for k in edge mark; do   # spec-edge: QuoteEdge×2 + 风险预算；spec-mark: MarkPrice
+  $X export-training --service service-SOLUSDC.json --spec spec-$k.json \
+    --l2 <(gzip -dc $D/bn-20261113-04-$R.ndjson.gz $D/bn-20261113-05-$R.ndjson.gz) \
+    --market <(gzip -dc $D/bnm-20261113-04-$R.ndjson.gz $D/bnm-20261113-05-$R.ndjson.gz) \
+    --output dataset-$k.json --scratch scratch-$k
+done
+$X calibrate-edge-release --input template-input.json --dataset dataset-edge.json \
+  --mark-dataset dataset-mark.json --estimate est-SOLUSDC-back.json --output build.json --report calib-report.json
+$X build-release --input build.json --output release.json
+$X verify-release --input release.json          # 完整重建，须得到同一个 artifact 哈希
+$X paired-baseline --options paired-release.json \
+  --l2 <(gzip -dc $D/bn-20261113-06-$R.ndjson.gz) --market <(gzip -dc $D/bnm-20261113-06-$R.ndjson.gz) \
+  --gate gate-SOLUSDC-back.json --estimate est-SOLUSDC-back.json --release release.json --output paired.json
+```
+
+| 文件 | sha256 |
+|---|---|
+| dataset-edge.json（855,325 条，3 个序列，导出 42 s） | `fa3373ac5ccb87c7336d2663311c4d7141569c651d930b374445f03844b285fb` |
+| dataset-mark.json（导出 51 s） | `9404079524e1774f043c2bc39475efb9328e3962323a433c132bae72c6389df3` |
+| est-SOLUSDC-back.json（上一步，排在最后） | `775b2b36289f0f778840ace5fa0710242afafbab12d550cb75dafd9cbeb9fef6` |
+| gate-SOLUSDC-back.json | `cdc4443e55819db7753cf4b9bc186da0ace7d7bc812dfbcccd1865bb8329a02e` |
+| template-input.json | `7607570795b43dc11f7a1168c6f26c65bb278ddafdacc86cc879202034600899` |
+| build.json | `99b806236d49845632024b7c0623f7c40a8486ade111e4ef0ffe4fa561c8ebfb` |
+| release.json（artifact_hash `78e1a6f43fb7c86fc4a89213a8747c94058ef8da327b1b16d2e2eaed636a2ee2`） | `409aa123fa8f878fd4d9897e5ce1e27f2bda76cea8978ba01f8f0ee917346e7a` |
+| 06 时 bn / bnm 解压流（配对报告 `inputs`） | `f9c5297f…` / `206c2f0e…` |
+
+合约单位与上一步相同（tick 0.01、lot 0.01 SOL），是从录制推出来的。费率表是计划输入：maker 0，taker 4 bp，标成 `eligible: false`，不是账户实际费率。部署时必须换成账户费率表并重建，因为合约哈希会变。单位 1 张（0.01 SOL，约 0.78 USDC）可能低于 Binance 的最小名义额（本机拿不到 exchangeInfo）。所有金额按单位线性；但排队成交率是按这个单位回放的。
+
+二进制：`build-release` 用提交 8ce58a6 的 release 构建，`verify-release` 用 e3ba757，`paired-baseline` 用 a63c980（只多了决策缓存，结果与 e3ba757 前一次 2,506 s 的运行在挂单、成交、决策次数上相同）。
+
+### 对照段（06 时，1.00 h，60 个 60 s 块）：包的决策与配对对照
+
+单位 1 张，maker 0，taker 4 bp（输入假设）。每笔为成交后 1/5/60 s 的净值（bp，相对成交价）。
+
+| 做法 | 排队 | 挂单 | 成交 | 每小时（含收盘平仓） | 每笔 1 s / 60 s |
+|---|---|---|---|---|---|
+| 不交易 | 全部 | 0 | 0 | 0 | — |
+| 固定价差 | 估计 / 队尾 | 3,772 / 3,771 | 539 | −0.0540 USDC | −1.32±0.07 / −1.14±0.27 |
+| 固定价差 | 队首 | 4,902 | 2,093 | −0.0666 USDC | −0.45±0.05 / −0.41±0.07 |
+| 库存敏感 | 同固定价差（库存上限 1 张，退后规则不起作用） | | | | |
+| 门过滤、场景门过滤 | 全部 | 0 | 0 | 0 | — |
+| **发布包（按发布的门）** | 全部 | **0** | 0 | 0 | — |
+| 发布包，只计已知误差（假设） | 全部 | 0 | 0 | 0 | — |
+| 发布包，零误差边际（假设） | 全部 | 0 | 0 | 0 | — |
+
+- 包的决策：25,371 次（同一执行状态每 100 ms 至多一次，状态一变就决策）。其中 24,716 次选择“不动”。655 次（2.6%）不支持，原因都是 edge 超出值域 [−4, 6]，这时按服务的做法撤掉全部单。
+- 空仓时“现在挂单 − 不动”（USDC，不计门）：
+  - 买侧：5% / 50% / 95% 分位为 −4.5e-5 / −1.6e-5 / −6.1e-6，最大 −5.0e-6。
+  - 卖侧：−5.6e-5 / −1.7e-5 / −7.9e-6，最大 −5.4e-6。
+  - 没有一次为正。所以挂单为 0 不是哪一道门造成的：零边际时也是 0 次。按审查要求的“若门改为与不新增风险基线比较”这个假设，也仍然是 0 次。
+- 发布的门：三项未知误差使 ε 未知，不新增风险。已知各项之和的两倍是 1.44e-3 USDC，约 14 个 tick·张；按它算同样是 0 次。
+- 配对差（包 − 固定价差）：每小时 +0.054 USDC（队首 +0.067）。每块 95% 区间 [+0.00066, +0.00117]，取各块长中最宽的。这只说明不交易比亏着挂好，不说明包能赚钱。
+- 上一步的对照（单位 100 张、约 78 USDC）：固定价差每小时 −7.7 USDC；本表按 1 张重跑，同号、量级按单位缩小。
+- 上界还是下界：所有成交都是假想单回放，没有我们自己的排队位置和冲击，所以对“挂单的成交价值”是上界。即使在这个上界下，模型也判断不挂。
+
+### 端到端（测试专用的模拟交易所）
+
+`sim_venue_e2e_tests::e2e_sim_edge_release_posts_fills_partly_then_fully_redecides_and_cancels_unverified_live` 按顺序走完：
+- 用数据流水线同一个 `release_template::program` 构建的包（2 张单位）在最优价挂单；
+- 发送、确认挂着；部分成交 1/2 后重新决策；完全成交、库存到顶；
+- 再决策，在另一侧挂单；标记价穿过这张单后，模型撤单，撤单确认后仍继续决策。
+
+用的是内核自己的调用：`decide_continuous`、`take_command`、回执和成交事件，以及会话的标签函数。几行测试代码充当交易所，回应每条命令。**这不是生产链路证据**：拟合数字是合成的；三项未知误差在测试里声明为极小值；逆向选择设为有利（仅测试），否则模型不会挂单。守护进程级的 loopback 场景仍然跑不通（`driver_e2e_tests`：行情帧会清掉账户健康），本轮没有处理。`venue_double::release::posting` 现在也用同一个模板构建。旧的手写声明误差的合成包已经过不了 `validate`。
+
+### 没做到、如实列出
+
+- 三项误差（动作限制、信念压缩、模型结构）没有数据依据，保持未知。只要它们未知，这个包就不会挂单。
+- 公开数据没有自有成交、排队结果和延迟（D2）。除成交外的自有订单转移率仍是声明的先验 2/s；成交强度和逆向选择来自假想单回放。
+- 价值表没有和 WAL 解耦。artifact 必须低于单条 WAL 记录上限，网格的加密余地因此很小。
+- OU 和扩散对跳动的 edge 与标记价有失配（见留出覆盖率），误差项里没有单独计入。
+- 发布包里不含账户费率；`eligible: false` 的计划费率不能直接部署。
+- 只做了一折切分，一个品种，一个小时的对照。
