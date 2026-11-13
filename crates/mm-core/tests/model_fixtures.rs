@@ -252,3 +252,44 @@ fn controller_compares_every_root_with_the_status_quo() {
         "controller and connected must apply the same selection rule"
     );
 }
+
+/// A candidate that fails on every scenario (a post beyond the inventory
+/// limit) is rejected at its node only. The report is still a feasible
+/// policy of the declared domain, so root_plan returns it; its value is a
+/// lower bound (no optimality gap, no randomized upper bound), as in
+/// `anytime`.
+#[test]
+fn rejected_candidate_leaves_a_feasible_lower_bound_plan() {
+    let (model, belief, budget, mut request) = two_root_job();
+    let oversize: mm_core::joint::connected::Candidate =
+        serde_json::from_value(serde_json::json!({
+            "id": "oversize",
+            "plan": {"commands": [{
+                "id": 7,
+                "after_ack": [],
+                "action": {"Post": {"key": {"id": 7, "generation": 1}, "side": 1, "price": 98, "lots": 1000}}
+            }]}
+        }))
+        .unwrap();
+    request.actions[0].push(oversize);
+    let report = mm_core::joint::connected::solve(&model, &belief, &request, &budget).unwrap();
+    assert_eq!(report.rejected.len(), 1);
+    assert_eq!(report.rejected[0].action, "oversize");
+    assert_eq!(report.optimality_gap, None);
+    assert_eq!(report.randomized_upper_bound, None);
+    assert!(report.roots.iter().all(|r| r.action != "oversize"));
+    let plan = report
+        .root_plan(&model, &belief, &request, belief.available_at)
+        .unwrap();
+    let chosen = report.solution.action[0].clone().unwrap();
+    let expected = request.actions[0].iter().find(|c| c.id == chosen).unwrap();
+    assert_eq!(
+        serde_json::to_value(&plan).unwrap(),
+        serde_json::to_value(&expected.plan).unwrap()
+    );
+    // Without rejections the finite tree is solved exactly.
+    let (model, belief, budget, request) = two_root_job();
+    let report = mm_core::joint::connected::solve(&model, &belief, &request, &budget).unwrap();
+    assert!(report.rejected.is_empty());
+    assert_eq!(report.optimality_gap, Some(0.0));
+}

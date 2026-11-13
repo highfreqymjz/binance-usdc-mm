@@ -78,6 +78,17 @@ pub struct Report {
     /// None when the baseline is retained.
     #[serde(default)]
     pub improvement: Option<Improvement>,
+    /// Gap of the solved tree to the best policy on the declared candidate
+    /// domain: 0 when no candidate was rejected (the finite tree is solved
+    /// exactly), None when some action was rejected at its node. A rejected
+    /// action is removed only there (its Q is taken as -infinity), so the
+    /// solution is a feasible policy and its value a lower bound on the
+    /// declared domain; how far below is not known.
+    #[serde(default)]
+    pub optimality_gap: Option<f64>,
+    /// No sampled upper bound on the unrestricted value is computed: None.
+    #[serde(default)]
+    pub randomized_upper_bound: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RootValue {
@@ -895,6 +906,8 @@ pub fn solve(model: &HiddenModel, belief: &Belief, r: &Request, budget: &Budget)
     Ok(Report {
         kernel_sha256: model.fingerprint()?, belief_sha256: hash(belief)?,
         request_sha256: hash(r)?, problem: tree.problem, solution,
+        optimality_gap: tree.rejected.is_empty().then_some(0.0),
+        randomized_upper_bound: None,
         rejected: tree.rejected, rollouts, holdout, roots, baseline, improvement,
         semantics: "empirical scheduled-observation tree; status-quo root replaced only when a distribution-free (empirical Bernstein, declared range) lower bound on the paired holdout improvement of a frozen continuation is positive; in-sample values are optimistic; no statistical certificate".into(),
     })
@@ -1023,6 +1036,11 @@ fn hash(value: &impl Serialize) -> Result<String> {
 impl Report {
     /// Advisory plan only: caller still needs exchange rules, resource, WAL and
     /// independent live safety authorization. Any changed input invalidates it.
+    ///
+    /// Rejected actions do not block the plan: each was removed only at its
+    /// own node, so the solution is still a feasible policy of the declared
+    /// domain and is reported as a lower bound (`optimality_gap` and
+    /// `randomized_upper_bound` None), as in `anytime`.
     pub fn root_plan(
         &self,
         model: &HiddenModel,
@@ -1038,7 +1056,7 @@ impl Report {
             || self.belief_sha256 != hash(belief)?
             || self.holdout.unsupported_paths != 0
             || self.holdout.objective_usdc.is_none()
-            || !self.rejected.is_empty()
+            || (!self.rejected.is_empty() && self.optimality_gap.is_some())
         {
             return Err("stale, incomplete or unsupported connected proposal".into());
         }
