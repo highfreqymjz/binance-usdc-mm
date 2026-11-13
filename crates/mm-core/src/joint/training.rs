@@ -474,37 +474,66 @@ pub fn corrected_log_evidence(
     let v = (1.0 / effective - 1.0 / paths as f64).max(0.0);
     Ok((log_evidence + 0.5 * v, v))
 }
-/// Largest per-batch relative variance v_t = 1/ESS_t - 1/N accepted by
-/// `batch_log_evidence` (ESS_t >= about 33 for large N).
+/// Largest per-batch relative variance v_t = 1/ESS_t - 1/N for which the
+/// particle count is judged sufficient (ESS_t >= about 33 for large N).
 ///
 /// The delta expansion `E[ln Z_hat] = ln Z - v/2 + O(v^2)` needs v << 1 in
 /// every batch, not only in the sum: a batch where one particle matches has
-/// v = 1 - 1/N and passes a total gate of 1, but there ln Z_hat is set by the
-/// truncation K > 0 and the correction makes the bias worse. With
-/// v_t <= 0.03 the O(v^2) remainder is about 1e-3 nats per batch, and for the
-/// hit-or-miss case K ~ Binomial(N, q) the acceptance-weighted selection bias
-/// `P(K >= k_min) |E[ln Z_hat + v/2 | K >= k_min] - ln q|` is below 0.005
-/// nats for every (N, q) checked (see the particle tests).
+/// v = 1 - 1/N and passes a total gate of 1. The gate must NOT be decided on
+/// the same particles that produce the estimate. With K ~ Binomial(N, q)
+/// matching particles, the estimate ln(K/N) + v(K)/2 and the rule
+/// "accept iff v(K) <= v_max" (i.e. K >= k_min) give
+///   E[estimate | K >= k_min] - ln q > 0,
+/// a truncation of the lower tail of the very K that sets the value: exact
+/// binomial sums give +0.226 nats at 26% acceptance for N=64, q=0.3 and
+/// +0.180 nats at 36% for N=1024, q=0.03 (products 0.06), a step in the
+/// likelihood surface wherever N q is near k_min.
+///
+/// `pilot_admits` therefore applies this gate to an independent pilot run
+/// (different random stream, same parameters). The pilot count K' is
+/// independent of K, so
+///   E[estimate | pilot accepted] = E[estimate | K > 0] = ln q + O(v^2),
+/// with the K > 0 conditioning of probability (1-q)^N <= exp(-N q), which is
+/// below exp(-25) wherever the pilot accepts with appreciable probability.
+/// The exact binomial check in the particle tests bounds the conditional bias
+/// by 1e-3 nats (the O(v^2) remainder, about 6e-4 at N q = 13) on a grid
+/// that includes N q in [15, 45].
 pub const MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE: f64 = 0.03;
-/// `corrected_log_evidence` gated per batch: refuses the batch when
-/// v_t > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE (too few effective particles
-/// for the second-order correction to bound the bias). Returns
-/// (corrected log evidence, v_t).
-pub fn batch_log_evidence(log_evidence: f64, effective: f64, paths: usize) -> Result<(f64, f64)> {
-    let (corrected, v) = corrected_log_evidence(log_evidence, effective, paths)?;
+/// Pilot-side sufficiency check: Ok(v_t) when the pilot batch has
+/// v_t = 1/ESS_t - 1/N <= MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE, an error
+/// asking for more paths otherwise. Never apply it to the run whose
+/// evidence is used (see MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE).
+pub fn pilot_admits(effective: f64, paths: usize) -> Result<f64> {
+    if !effective.is_finite() || effective < 1.0 || paths == 0 {
+        return Err("particle pilot batch matched no path: increase paths".into());
+    }
+    let v = (1.0 / effective - 1.0 / paths as f64).max(0.0);
     if v > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE {
         return Err("particle batch has too few effective paths: increase paths".into());
     }
-    Ok((corrected, v))
+    Ok(v)
+}
+/// Seed of the pilot stream, a murmur3 finalizer of `seed`. `Random` is a
+/// SplitMix64 counter, so seeds that differ by a multiple of its increment
+/// share a shifted stream; the finalizer makes the pilot stream's offset an
+/// unstructured 64-bit value, so it does not overlap the estimate's draws.
+fn pilot_seed(seed: u64) -> u64 {
+    let mut z = seed ^ 0x5851_f42d_4c95_7f2d;
+    z = (z ^ (z >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    z = (z ^ (z >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    z ^ (z >> 33)
 }
 /// Maximize the bridge marginal likelihood, using common random numbers during
 /// comparison. This is a particle likelihood estimate, not an exact EM posterior.
 ///
 /// Each batch contributes the bias-corrected ln Z_hat_t (see
-/// `corrected_log_evidence`). A candidate is refused when any batch has
-/// v_t > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE (`batch_log_evidence`) or the
-/// total variance exceeds MAXIMUM_LOG_LIKELIHOOD_VARIANCE; the total is
-/// reported. A batch
+/// `corrected_log_evidence`). Whether N paths are enough for a candidate is
+/// decided by an independent pilot run (seed `pilot_seed(seed)`): the
+/// candidate is refused when any pilot batch has
+/// v_t > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE (`pilot_admits`) or the pilot
+/// total exceeds MAXIMUM_LOG_LIKELIHOOD_VARIANCE. The estimate run (seed
+/// `seed`) is never gated on its own variance, so acceptance does not select
+/// on the estimate; its total variance is reported. A batch
 /// that no path matches has Z_hat_t = 0, i.e. an infinite loss: that
 /// candidate is rejected, and at the starting point the fit fails rather than
 /// being scored by a truncated estimate.
@@ -566,17 +595,27 @@ pub fn fit_aggregated(
     };
     let evaluate = |x: &[f64]| -> Result<(f64, f64)> {
         let model = decode_all(x)?;
+        // Pilot: decides sufficiency only; its evidence is discarded.
+        let mut pilot = rewarm(belief, &model)?;
+        let mut pilot_rng = Random::new(pilot_seed(seed));
+        let mut pilot_variance = 0.0;
+        for observation in batches {
+            let d = pilot.update(&model, observation, paths, &mut pilot_rng, budget)?;
+            pilot_variance += pilot_admits(d.effective_samples, paths)?;
+        }
+        if pilot_variance > MAXIMUM_LOG_LIKELIHOOD_VARIANCE {
+            return Err("particle log-likelihood variance too large: increase paths".into());
+        }
+        // Estimate: independent of the pilot given the parameters.
         let mut b = rewarm(belief, &model)?;
         let mut rng = Random::new(seed);
         let (mut loss, mut variance) = (0.0, 0.0);
         for observation in batches {
             let d = b.update(&model, observation, paths, &mut rng, budget)?;
-            let (corrected, v) = batch_log_evidence(d.log_evidence, d.effective_samples, paths)?;
+            let (corrected, v) =
+                corrected_log_evidence(d.log_evidence, d.effective_samples, paths)?;
             loss -= corrected;
             variance += v;
-        }
-        if variance > MAXIMUM_LOG_LIKELIHOOD_VARIANCE {
-            return Err("particle log-likelihood variance too large: increase paths".into());
         }
         Ok((loss, variance))
     };
@@ -1167,45 +1206,83 @@ mod particle_tests {
     /// (sum_t v_t <= 1), one batch with a single matching particle has
     /// v = 1 - 1/N < 1 and is accepted, and conditioning on K > 0 makes the
     /// corrected estimate biased UP (N = 64, q = 0.02: +0.547 nats at 73%
-    /// acceptance). `batch_log_evidence` refuses any batch with
-    /// v_t > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE, i.e. K < 1/(v_max + 1/N),
-    /// where the delta expansion holds. Exact binomial expectation over K,
-    /// conditioned on acceptance A: on a grid of (N, q) the
-    /// acceptance-weighted bias `P(A) |E[ln Z_hat + v/2 | A] - ln q|` stays
-    /// below 0.005 nats (the large conditional biases left only occur where
-    /// P(A) < 1%), and wherever P(A) >= 1/2 the conditional bias is below
-    /// 0.01 nats.
+    /// acceptance). Gating each batch on the same K (K >= k_min) instead
+    /// truncates the lower tail of the estimate's own count and is biased up
+    /// near N q = k_min (N = 64, q = 0.3: +0.226 nats at 26% acceptance).
+    /// The fit gates on an independent pilot count K' (`pilot_admits`) and
+    /// estimates from K with only K > 0 required. Exact binomial sums over
+    /// (K', K) on a grid that includes N q in [15, 45]: the bias conditional
+    /// on acceptance is below 1e-3 nats wherever the pilot accepts with
+    /// probability above 1e-6.
     #[test]
     fn batch_gate_bounds_the_low_hit_selection_bias() {
         for n in [64usize, 256, 1024, 4096] {
-            for q in [0.9, 0.5, 0.2, 0.05, 0.02, 0.002, 0.0002_f64] {
+            // N*q in [15, 45] straddles the gate K >= ~33 (review counterexamples:
+            // N=64 q=0.3, N=256 q=0.1, N=1024 q=0.03, N=4096 q=0.01).
+            let critical = [15.0, 20.0, 25.0, 30.0, 33.0, 36.0, 40.0, 45.0].map(|m| m / n as f64);
+            for q in [0.9, 0.5, 0.2, 0.05, 0.02, 0.002, 0.0002_f64]
+                .into_iter()
+                .chain(critical.into_iter().filter(|q| *q < 1.0))
+            {
                 let ln_choose = |k: usize| -> f64 {
                     (0..k)
                         .map(|i| ((n - i) as f64).ln() - ((i + 1) as f64).ln())
                         .sum()
                 };
-                let (mut accepted, mut sum) = (0.0, 0.0);
+                let weight = |k: usize| {
+                    (ln_choose(k) + k as f64 * q.ln() + (n - k) as f64 * (-q).ln_1p()).exp()
+                };
+                // Pilot acceptance probability P(A) = P(pilot_admits(K')).
+                let admitted: f64 = (1..=n)
+                    .filter(|k| pilot_admits(*k as f64, n).is_ok())
+                    .map(weight)
+                    .sum();
+                // Estimate from an independent K, defined when K > 0.
+                let (mut matched, mut sum) = (0.0, 0.0);
                 for k in 1..=n {
                     let z = (k as f64 / n as f64).ln();
-                    if let Ok((corrected, _)) = batch_log_evidence(z, k as f64, n) {
-                        let w = (ln_choose(k) + k as f64 * q.ln() + (n - k) as f64 * (-q).ln_1p())
-                            .exp();
-                        accepted += w;
-                        sum += w * corrected;
-                    }
+                    let (corrected, _) = corrected_log_evidence(z, k as f64, n).unwrap();
+                    matched += weight(k);
+                    sum += weight(k) * corrected;
                 }
-                if accepted <= 0.0 {
+                if admitted <= 1e-6 {
                     continue;
                 }
-                let bias = sum / accepted - q.ln();
+                let bias = sum / matched - q.ln();
                 assert!(
-                    accepted * bias.abs() < 0.005,
-                    "N={n} q={q}: P(accept)={accepted} bias={bias}"
+                    bias.abs() < 1e-3,
+                    "N={n} q={q}: P(accept)={admitted} bias={bias}"
                 );
-                if accepted >= 0.5 {
-                    assert!(bias.abs() < 0.01, "N={n} q={q}: bias={bias}");
-                }
             }
+        }
+        // The same-sample rule the pilot replaces is biased at the review's
+        // point N=64, q=0.3 (accept iff v(K) <= v_max on the estimating K).
+        let (n, q) = (64usize, 0.3_f64);
+        let (mut accepted, mut sum) = (0.0, 0.0);
+        for k in 1..=n {
+            if pilot_admits(k as f64, n).is_ok() {
+                let ln_c: f64 = (0..k)
+                    .map(|i| ((n - i) as f64).ln() - ((i + 1) as f64).ln())
+                    .sum();
+                let w = (ln_c + k as f64 * q.ln() + (n - k) as f64 * (-q).ln_1p()).exp();
+                let z = (k as f64 / n as f64).ln();
+                accepted += w;
+                sum += w * corrected_log_evidence(z, k as f64, n).unwrap().0;
+            }
+        }
+        let same_sample_bias = sum / accepted - q.ln();
+        assert!(same_sample_bias > 0.2, "{same_sample_bias}");
+    }
+
+    /// The pilot stream is not a shifted copy of the estimate stream.
+    #[test]
+    fn pilot_stream_is_not_the_estimate_stream() {
+        for seed in [0u64, 1, 7, u64::MAX] {
+            let mut a = Random::new(seed);
+            let first: Vec<f64> = (0..64).map(|_| a.uniform()).collect();
+            let mut b = Random::new(pilot_seed(seed));
+            let pilot: Vec<f64> = (0..64).map(|_| b.uniform()).collect();
+            assert!(pilot.iter().all(|p| !first.contains(p)));
         }
     }
 
