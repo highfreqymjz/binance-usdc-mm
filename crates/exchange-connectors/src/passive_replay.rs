@@ -1407,6 +1407,146 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     mm_core::journal::hex(&digest)
 }
 
+/// One scenario cell of an estimate checked on a later, disjoint control
+/// replay (`markout-validate`). Values are the per-fill edge before fees
+/// against the order's price (`from_price`), bp.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidatedCell {
+    pub key: CellKey,
+    pub estimate_samples: usize,
+    pub estimate_blocks: usize,
+    /// Worst lower bound over the horizons, on the estimation replay.
+    pub estimate_worst_lower_bp: Option<f64>,
+    pub estimate_mean_bp: Vec<f64>,
+    pub control_samples: usize,
+    pub control_blocks: usize,
+    pub control_mean_bp: Vec<f64>,
+    pub control_lower_bp: Vec<Option<f64>>,
+    /// Estimation lower bound above maker fee + margin at every horizon.
+    pub estimate_positive: bool,
+    /// Every control horizon mean above the maker fee.
+    pub control_positive: bool,
+    /// Every control horizon lower bound above the maker fee.
+    pub control_lower_positive: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Validation {
+    pub estimate_sha256: String,
+    pub control_sha256: String,
+    pub queue: QueueModel,
+    pub maker_fee_millibp: i64,
+    pub margin_millibp: i64,
+    pub horizons_s: Vec<f64>,
+    /// Scenario cells (every pre-quote dimension) with a bound on the
+    /// estimation replay, best estimation bound first.
+    pub cells: Vec<ValidatedCell>,
+    /// Gate cells (the kernel's resolution), same rule.
+    pub gate_cells: Vec<ValidatedCell>,
+    pub estimate_positive: usize,
+    pub estimate_and_control_positive: usize,
+    pub estimate_and_control_lower_positive: usize,
+}
+/// Checks an estimate's cells on a control estimate made with the same
+/// sampling plan on a later replay (nothing of the control is used to
+/// form the estimate's bounds).
+pub fn validate(
+    estimate_bytes: &[u8],
+    control_bytes: &[u8],
+    maker_fee_millibp: i64,
+    margin_millibp: i64,
+) -> Result<Validation> {
+    let parse = |b: &[u8]| -> Result<Estimate> {
+        let e: Estimate = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+        if e.format != ESTIMATE_FORMAT {
+            return Err("not an adverse selection estimate".into());
+        }
+        Ok(e)
+    };
+    let (e, c) = (parse(estimate_bytes)?, parse(control_bytes)?);
+    let (ps, pc) = (&e.plan.sampling, &c.plan.sampling);
+    if ps.symbol != pc.symbol
+        || ps.bins != pc.bins
+        || ps.horizons_s != pc.horizons_s
+        || ps.levels != pc.levels
+        || ps.queue != pc.queue
+        || ps.order_lots != pc.order_lots
+        || ps.latency_ms != pc.latency_ms
+        || ps.match_ms != pc.match_ms
+        || ps.maximum_rest_ms != pc.maximum_rest_ms
+        || e.plan.options.horizons_s != c.plan.options.horizons_s
+    {
+        return Err("estimate and control were not sampled with the same plan".into());
+    }
+    if let (Some(a), Some(b)) = (e.sampling.last_t_ms, c.sampling.first_t_ms)
+        && a >= b
+    {
+        return Err("the control replay does not start after the estimation replay".into());
+    }
+    let (Some(et), Some(ct)) = (&e.from_price, &c.from_price) else {
+        return Err("estimate or control has no from-price table".into());
+    };
+    let fee = maker_fee_millibp as f64 / 1_000.0;
+    let bar = (maker_fee_millibp + margin_millibp) as f64 / 1_000.0;
+    let check = |cells: &[mm_core::joint::adverse_selection::CellEstimate],
+                 control: &[mm_core::joint::adverse_selection::CellEstimate]|
+     -> Vec<ValidatedCell> {
+        let mut out: Vec<ValidatedCell> = cells
+            .iter()
+            .filter(|x| x.worst_lower_bp().is_some())
+            .map(|x| {
+                let k = control.iter().find(|y| y.key == x.key);
+                let control_mean_bp: Vec<f64> = k
+                    .map(|k| k.horizons.iter().map(|h| h.mean_bp).collect())
+                    .unwrap_or_default();
+                let control_lower_bp: Vec<Option<f64>> = k
+                    .map(|k| k.horizons.iter().map(|h| h.lower_bp).collect())
+                    .unwrap_or_default();
+                let worst = x.worst_lower_bp();
+                ValidatedCell {
+                    key: x.key.clone(),
+                    estimate_samples: x.samples,
+                    estimate_blocks: x.blocks,
+                    estimate_worst_lower_bp: worst,
+                    estimate_mean_bp: x.horizons.iter().map(|h| h.mean_bp).collect(),
+                    control_samples: k.map_or(0, |k| k.samples),
+                    control_blocks: k.map_or(0, |k| k.blocks),
+                    estimate_positive: worst.is_some_and(|w| w > bar),
+                    control_positive: !control_mean_bp.is_empty()
+                        && control_mean_bp.iter().all(|m| *m > fee),
+                    control_lower_positive: !control_lower_bp.is_empty()
+                        && control_lower_bp.iter().all(|l| l.is_some_and(|l| l > fee)),
+                    control_mean_bp,
+                    control_lower_bp,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.estimate_worst_lower_bp
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&a.estimate_worst_lower_bp.unwrap_or(f64::NEG_INFINITY))
+        });
+        out
+    };
+    let cells = check(&et.scenario_cells, &ct.scenario_cells);
+    let gate_cells = check(&et.gate_cells, &ct.gate_cells);
+    let count = |f: &dyn Fn(&ValidatedCell) -> bool| cells.iter().filter(|c| f(c)).count();
+    Ok(Validation {
+        estimate_sha256: sha256_hex(estimate_bytes),
+        control_sha256: sha256_hex(control_bytes),
+        queue: ps.queue,
+        maker_fee_millibp,
+        margin_millibp,
+        horizons_s: ps.horizons_s.clone(),
+        estimate_positive: count(&|c| c.estimate_positive),
+        estimate_and_control_positive: count(&|c| c.estimate_positive && c.control_positive),
+        estimate_and_control_lower_positive: count(&|c| {
+            c.estimate_positive && c.control_lower_positive
+        }),
+        cells,
+        gate_cells,
+    })
+}
+
 /// How often a release's flat-book decision posts on a replay (audit A8):
 /// every `interval_ms` of exchange time with a valid book and a mark, the
 /// release's initial mode and coordinates with the bid and mark replaced
@@ -3057,5 +3197,109 @@ mod tests {
         assert_eq!(samples[0].from_price_bp.len(), 2);
         // Edge from the order's price 100 to the mid 99.5 at both horizons.
         assert!((samples[0].from_price_bp[0] - (-0.5 / 100.0 * 1e4)).abs() < 1e-9);
+    }
+
+    fn estimate_bytes(values: &[f64], start_ms: u64, queue: QueueModel) -> Vec<u8> {
+        use mm_core::joint::adverse_selection::{self as a, Measure, Options};
+        let options = Options {
+            horizons_s: vec![1.0, 2.0],
+            block_ns: 1_000_000_000,
+            z: 1.645,
+            prior_mean_bp: -1.0,
+            prior_samples: 1.0,
+            minimum_blocks: 3,
+            interval: (0.1, 0.9),
+            holdout_fraction: 0.3,
+        };
+        let samples: Vec<Sample> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Sample {
+                key: CellKey {
+                    side: 1,
+                    level_ticks: 0,
+                    spread_ticks: 1,
+                    imbalance_bin: 1,
+                    volume_bin: Some(0),
+                    reference_bin: None,
+                    hidden: None,
+                    since_change_bin: Some(2),
+                },
+                time_ns: (start_ms + 500 * i as u64) * 1_000_000,
+                from_placement_bp: vec![*v, *v],
+                from_fill_bp: vec![*v, *v],
+                from_price_bp: vec![*v, *v],
+            })
+            .collect();
+        let mut sampling = sampling();
+        sampling.queue = queue;
+        let e = Estimate {
+            format: ESTIMATE_FORMAT.into(),
+            inputs: vec![],
+            plan_sha256: "0".repeat(64),
+            plan: EstimatePlan {
+                sampling,
+                options: options.clone(),
+            },
+            sampling: SamplingReport {
+                first_t_ms: Some(start_ms),
+                last_t_ms: Some(start_ms + 500 * values.len() as u64),
+                ..Default::default()
+            },
+            from_placement: a::table(&samples, Measure::FromPlacement, &options).unwrap(),
+            from_fill: a::table(&samples, Measure::FromFill, &options).unwrap(),
+            from_price: Some(a::table(&samples, Measure::FromPrice, &options).unwrap()),
+            calibration_from_placement: a::calibrate(&samples, Measure::FromPlacement, &options)
+                .unwrap(),
+            calibration_from_fill: a::calibrate(&samples, Measure::FromFill, &options).unwrap(),
+            caveats: vec![],
+        };
+        serde_json::to_vec(&e).unwrap()
+    }
+
+    // A cell positive on the estimation replay counts only when the later
+    // control replay is positive too; mismatched plans and a control that
+    // does not come later are refused.
+    #[test]
+    fn validation_needs_a_later_control_with_the_same_plan() {
+        let good: Vec<f64> = (0..40).map(|i| 2.0 + (i % 3) as f64 * 0.1).collect();
+        let bad: Vec<f64> = (0..40).map(|i| -1.0 - (i % 3) as f64 * 0.1).collect();
+        let e = estimate_bytes(&good, 0, QueueModel::Back);
+        let v = validate(
+            &e,
+            &estimate_bytes(&good, 100_000, QueueModel::Back),
+            0,
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            (v.estimate_positive, v.estimate_and_control_positive),
+            (1, 1)
+        );
+        assert_eq!(v.cells[0].key.since_change_bin, Some(2));
+        let v = validate(&e, &estimate_bytes(&bad, 100_000, QueueModel::Back), 0, 100).unwrap();
+        assert_eq!(
+            (v.estimate_positive, v.estimate_and_control_positive),
+            (1, 0)
+        );
+        // A 2.5 bp maker fee: the estimate itself is no longer positive.
+        let v = validate(
+            &e,
+            &estimate_bytes(&good, 100_000, QueueModel::Back),
+            2_500,
+            100,
+        )
+        .unwrap();
+        assert_eq!(v.estimate_positive, 0);
+        assert!(
+            validate(
+                &e,
+                &estimate_bytes(&good, 100_000, QueueModel::Front),
+                0,
+                100
+            )
+            .is_err()
+        );
+        assert!(validate(&e, &estimate_bytes(&good, 0, QueueModel::Back), 0, 100).is_err());
     }
 }

@@ -217,6 +217,21 @@ enum Mode {
         #[arg(long)]
         gate: PathBuf,
     },
+    /// Offline: an estimate's scenario and gate cells (per-fill edge
+    /// against the order price) checked on a control estimate sampled with
+    /// the same plan on a later, disjoint replay.
+    MarkoutValidate {
+        #[arg(long)]
+        estimate: PathBuf,
+        #[arg(long)]
+        control: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        maker_fee_millibp: i64,
+        #[arg(long, default_value_t = 100)]
+        margin_millibp: i64,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Offline: the one-bid-slot catalog release template (post and
     /// cancel) as a `calibrate-release` plan, with the complete-fill
     /// intensity of a resting join bid read from an adverse selection
@@ -707,6 +722,30 @@ fn run() -> Result<()> {
                     "estimate_sha256": table.estimate_sha256,
                     "samples": estimate.sampling.samples,
                     "gate_cells": table.cells.len(),
+                }),
+            )
+        }
+        Mode::MarkoutValidate {
+            estimate,
+            control,
+            maker_fee_millibp,
+            margin_millibp,
+            output,
+        } => {
+            let v = exchange_connectors::passive_replay::validate(
+                &std::fs::read(estimate).map_err(|e| e.to_string())?,
+                &std::fs::read(control).map_err(|e| e.to_string())?,
+                *maker_fee_millibp,
+                *margin_millibp,
+            )?;
+            write_json(&mut create(output)?, &v)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "scenario_cells_with_bound": v.cells.len(),
+                    "estimate_positive": v.estimate_positive,
+                    "estimate_and_control_positive": v.estimate_and_control_positive,
+                    "estimate_and_control_lower_positive": v.estimate_and_control_lower_positive,
                 }),
             )
         }
