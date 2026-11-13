@@ -469,7 +469,7 @@ fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers
         build
             .program
             .calibration_version
-            .starts_with(&format!("fit-v1:dataset={}", &hash[..16])),
+            .starts_with(&format!("fit-v2:dataset={}", &hash[..16])),
         "{}",
         build.program.calibration_version
     );

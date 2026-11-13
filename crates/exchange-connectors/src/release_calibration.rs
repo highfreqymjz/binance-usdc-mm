@@ -68,6 +68,9 @@ pub struct HawkesPlan {
     pub mark_edges: Vec<i64>,
     pub cap_multiple: f64,
     pub options: FitOptions,
+    /// Execution latency in seconds of the deployment: the fitted decay is
+    /// capped at 1 / max(timestamp resolution, latency).
+    pub execution_latency_seconds: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,8 +191,42 @@ mod erased {
     }
 }
 
+/// Timestamp precision of the dataset's record times: the coarsest decade
+/// 10^-k (k = 0..=9) of which every time is an integer multiple (within the
+/// f64 spacing of the times, 8 ulp of the largest one). A decade below
+/// 4 times that spacing (about 1e-5 s at epoch seconds) cannot be told
+/// apart from finer stamps; the ladder stops at the last decade above it,
+/// which is coarser than the true precision and so the safe side (it lowers
+/// the decay cap).
+pub fn timestamp_resolution(times: &[f64]) -> Result<f64> {
+    if times.iter().any(|t| !t.is_finite()) {
+        return Err("nonfinite record time".into());
+    }
+    let largest = times.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+    let spacing = 8.0 * f64::EPSILON * largest.max(1.0);
+    let mut resolution = 1.0;
+    for k in 0..=9 {
+        let candidate = 10f64.powi(-k);
+        if candidate < 4.0 * spacing {
+            break;
+        }
+        resolution = candidate;
+        let multiple = times.iter().all(|t| {
+            let q = t / candidate;
+            (q - q.round()).abs() * candidate <= spacing
+        });
+        if multiple {
+            break;
+        }
+    }
+    Ok(resolution)
+}
+
 /// Hawkes events from the dataset: public trades by aggressor side, at the
-/// record's receive time, with their summed lots as the mark.
+/// record's receive time, with their summed lots as the mark. A record's
+/// events before its start are unknown (each sequence starts after a break
+/// or at the recording start), so windows carry no warm-up and start from
+/// rest.
 fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<EventWindow> {
     dataset
         .sequences
@@ -211,6 +248,7 @@ fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<Even
                 start: s.start,
                 end,
                 events,
+                warmup: Vec::new(),
             })
         })
         .collect()
@@ -326,6 +364,11 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
 
     let (mut hawkes, mut hawkes_marks) = (None, Vec::new());
     if let Some(h) = &plan.hawkes {
+        let times: Vec<f64> = dataset
+            .sequences
+            .iter()
+            .flat_map(|s| std::iter::once(s.start).chain(s.received.iter().map(|r| r.end)))
+            .collect();
         let fit = fitting::fit_hawkes(&HawkesRequest {
             kinds: h.channels.iter().map(|c| c.kind).collect(),
             windows: hawkes_windows(&dataset, &h.channels),
@@ -333,7 +376,18 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
             cap_multiple: h.cap_multiple,
             holdout_fraction: plan.holdout_fraction,
             options: h.options.clone(),
+            time_resolution: timestamp_resolution(&times)?,
+            execution_latency: h.execution_latency_seconds,
         })?;
+        if let Some(t) = fit.tie_imputation.as_ref().filter(|t| t.tied_records > 0) {
+            caveats.push(format!(
+                "Hawkes: {} records share timestamps at resolution {} s and were imputed inside their cells; approximate decay bias {:.1}% at beta*delta = {:.2}",
+                t.tied_records,
+                t.time_resolution,
+                100.0 * t.approximate_decay_bias,
+                t.beta_times_resolution
+            ));
+        }
         let attachment = build
             .program
             .memory
@@ -420,8 +474,12 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         caveats,
     };
     let report_sha256 = sha256_hex(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
+    // fit-v2: Hawkes fits cap the decay at 1/max(timestamp resolution,
+    // execution latency), impute tied records inside their cells and report
+    // it (HawkesPlan.execution_latency_seconds, HawkesFit.tie_imputation).
+    // fit-v1 fits had neither.
     report.calibration_version = format!(
-        "fit-v1:dataset={}:plan={}:report={}",
+        "fit-v2:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]
@@ -429,4 +487,33 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
     build.program.calibration_version = report.calibration_version.clone();
     build.prior_evidence_hash = dataset_sha256;
     Ok((build, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timestamp_resolution;
+
+    /// The resolution is the coarsest decade every record time is a
+    /// multiple of, and never finer than the f64 spacing of the times.
+    #[test]
+    fn timestamp_resolution_follows_the_data_precision() {
+        let epoch = 1_731_000_000.0;
+        let ms: Vec<f64> = (0..50).map(|i| epoch + i as f64 * 0.137).collect();
+        assert_eq!(timestamp_resolution(&ms).unwrap(), 1e-3);
+        let tenth: Vec<f64> = (0..50).map(|i| epoch + i as f64 * 0.3).collect();
+        assert_eq!(timestamp_resolution(&tenth).unwrap(), 0.1);
+        let seconds: Vec<f64> = (0..50).map(|i| epoch + i as f64).collect();
+        assert_eq!(timestamp_resolution(&seconds).unwrap(), 1.0);
+        // Nanosecond stamps at epoch seconds: the f64 spacing (8 ulp) is
+        // about 3e-6 s, so no decade below 1e-5 is claimed.
+        let ns: Vec<f64> = (0..50)
+            .map(|i| (1_731_000_000_000_000_000u64 + i * 123_457) as f64 / 1e9)
+            .collect();
+        let r = timestamp_resolution(&ns).unwrap();
+        assert!((1e-5..=1e-4).contains(&r), "{r}");
+        // Small relative times keep their full precision.
+        let us: Vec<f64> = (0..50).map(|i| i as f64 * 1.3e-6).collect();
+        assert_eq!(timestamp_resolution(&us).unwrap(), 1e-7);
+        assert!(timestamp_resolution(&[f64::NAN]).is_err());
+    }
 }
