@@ -67,6 +67,7 @@ cargo run -- --venue kraken --symbol PF_XBTUSD serve --config examples/kraken-se
 | `crates/mm-core` | 共享内核：引擎、WAL/日志、账本、订单、合约、风险、安全、围栏、请求预算、健康、联合模型（QVI/SMDP/Hawkes/过滤） |
 | `crates/trading-types` | 精确整数原子、单位（tick/lot/小数位）、中立规则、`PriceBand`、`LimitRules` |
 | `crates/binance-protocol` | Binance 适配器使用的 Binance 线解码 |
+<<<<<<< HEAD
 | `crates/mm-sim` | 合成市场模拟与故障注入工具（仅用于测试）。**不下自己的单、基线为伪造（固定为 QVI 均值的 0.5/0.7 倍），不可作为任何验收证据。** 回放上的配对基线见 `exchange-connectors paired-baseline`。 |
 
 旧的 `binance-mm` / `joint-model` 可执行入口和重复的 main 工作树已移除。剩余的回归测试位于 `crates/exchange-connectors/tests/` 和 `crates/mm-core/tests/`。
