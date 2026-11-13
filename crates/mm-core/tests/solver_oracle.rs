@@ -1495,8 +1495,6 @@ fn problem_d_a_refused_post_is_not_worse_than_never_adding_risk() {
 /// Three hidden states, no hidden transitions, one flow "keep" whose single
 /// observed mark has hazards h = (2.91, 2.18, 1.58) by hidden state.
 fn three_state_filter() -> mm_core::joint::belief_qvi::Model {
-    use mm_core::joint::belief_qvi::{Mode, Model};
-    let d = 2;
     let hazards = [2.91, 2.18, 1.58];
     let diagonal: Vec<Vec<f64>> = (0..3)
         .map(|i| {
@@ -1505,6 +1503,14 @@ fn three_state_filter() -> mm_core::joint::belief_qvi::Model {
                 .collect()
         })
         .collect();
+    three_state_model(&diagonal)
+}
+/// Three hidden states, one flow "keep" with one mark "fill" of joint
+/// kernel `kernel[i][j]` (hidden i before, j after).
+fn three_state_model(kernel: &[Vec<f64>]) -> mm_core::joint::belief_qvi::Model {
+    use mm_core::joint::belief_qvi::{Mode, Model};
+    let d = 2;
+    let diagonal = kernel;
     Model {
         execution_hash: None,
         identity: identity(),
@@ -1526,7 +1532,7 @@ fn three_state_filter() -> mm_core::joint::belief_qvi::Model {
                 wealth_rate: vec![constant(1.0, d); 3],
                 observations: vec![MarkedObservation {
                     label: "fill".into(),
-                    kernel: matrix(&diagonal, d),
+                    kernel: matrix(diagonal, d),
                     wealth: matrix(&vec![vec![0.0; 3]; 3], d),
                     reset: reset(0, d),
                 }],
@@ -1591,4 +1597,150 @@ fn posterior_face_nodes_keep_their_flow_with_three_hidden_states() {
         "the face node (0.4, 0.6, 0) has no value"
     );
     assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// Supplementary coverage (independent review, audit belief_qvi.rs:667):
+/// the stored posterior prefix has Σ ≤ 1 exactly. The author's unit test
+/// passes without the projection of `store_posterior` (dividing by the sum
+/// of the same masses already gives Σ ≤ 1 for its numbers); here it does
+/// not: with prior (0.133, 0.066, 0.801) and a kernel whose last column is
+/// zero the two quotients are 0.6932348301073811 and 0.3067651698926191,
+/// whose floating sum is 1 + 2^-52. Without the projection the stored
+/// state has Σ > 1.
+#[test]
+fn a_stored_posterior_prefix_never_sums_above_one() {
+    use mm_core::joint::qvi::InformationModel;
+    let model = three_state_model(&[
+        vec![0.52, 2.26, 0.0],
+        vec![0.66, 0.58, 0.0],
+        vec![1.9, 0.48, 0.0],
+    ]);
+    model.validate().unwrap();
+    let prior = State {
+        mode: 0,
+        coordinates: vec![0.133, 0.066],
+    };
+    let next = model.observe(&prior, "keep", "fill").unwrap();
+    let sum: f64 = next.coordinates.iter().sum();
+    assert!(sum <= 1.0, "stored prefix sums to 1 + {:e}", sum - 1.0);
+    assert!(sum > 1.0 - 1e-15, "{sum}");
+    assert!(model.viable(0.0, &next, false).unwrap());
+}
+
+/// Quoting (mode 0) is filled at the time-dependent rate λ(t) = 1 + 6t for
+/// a reward of 1 and then rests (mode 1, value 0).
+struct RampingFill;
+impl qvi::InformationModel for RampingFill {
+    fn version(&self) -> mm_core::Result<String> {
+        Ok("ramping-fill".into())
+    }
+    fn terminal(&self, _: f64, _: &State) -> mm_core::Result<f64> {
+        Ok(0.0)
+    }
+    fn boundary(&self, _: f64, _: &State) -> mm_core::Result<Option<f64>> {
+        Ok(None)
+    }
+    fn flows(&self, time: f64, state: &State) -> mm_core::Result<Vec<qvi::Flow>> {
+        let jumps = if state.mode == 0 {
+            vec![qvi::Jump {
+                intensity: 1.0 + 6.0 * time,
+                destination: State {
+                    mode: 1,
+                    coordinates: state.coordinates.clone(),
+                },
+                wealth_change: 1.0,
+            }]
+        } else {
+            vec![]
+        };
+        Ok(vec![qvi::Flow {
+            id: "keep".into(),
+            drift: vec![0.0],
+            variance: vec![0.0],
+            jumps,
+            wealth_rate: 0.0,
+        }])
+    }
+    fn interventions(&self, _: f64, _: &State) -> mm_core::Result<Vec<qvi::Intervention>> {
+        Ok(vec![])
+    }
+    fn intervention_rank(&self, _: &State) -> mm_core::Result<u64> {
+        Ok(0)
+    }
+}
+/// Supplementary coverage (independent review, T06 defect 1): the
+/// `online_step` budget term is the only bound on what the online hold
+/// loses by freezing a time-dependent generator over a substep, and no
+/// other test sees it nonzero (every other model here is time-independent,
+/// so zeroing the measurement passes them all). With λ(t) = 1 + 6t the
+/// exact hold value over a review of d is
+///   H(t) = e^{−∫λ}·V̂(t + d, s) + ∫_0^d λ(t + u)·e^{−∫_0^u λ}·(1 + V̂(t + u, y)) du
+/// (integrated here by RK4 on −H′ = λ(τ)(1 + V̂(τ, y) − H)); the online
+/// value freezes λ at each substep's earlier end, a first-order error. The
+/// measured halving change times the release's Richardson factor
+/// 1/(1 − 2^-½) must cover it, and must not be zero.
+#[test]
+fn the_online_step_term_covers_the_freezing_of_a_time_dependent_generator() {
+    let model = RampingFill;
+    let domain = Domain {
+        axes: vec![vec![0.0, 1.0]],
+        modes: 2,
+        simplex_prefix: 0,
+        maximum_nodes: 16,
+    };
+    let value = qvi::solve(&model, &domain, &options(1.0, 0.01)).unwrap();
+    let review = 0.1;
+    let (observed, compared) = value.online_step_change(&model, review).unwrap().unwrap();
+    let richardson = 1.0 / (1.0 - 2_f64.powf(-0.5));
+    let (s, y) = (finite_state(0, 0.5), finite_state(1, 0.5));
+    let never = |_: &str| -> mm_core::Result<bool> { Ok(false) };
+    let mut largest: f64 = 0.0;
+    for k in 0..90 {
+        let t = k as f64 * 0.01;
+        let decision = value
+            .decide(
+                &model,
+                t,
+                &s,
+                review,
+                &qvi::Gate {
+                    baseline: "keep",
+                    value_bound: None,
+                    restricted: None,
+                    increases_risk: &never,
+                },
+            )
+            .unwrap();
+        let rate = |tau: f64| 1.0 + 6.0 * tau;
+        let f = |tau: f64, h: f64| {
+            rate(tau) * (1.0 + value.value(tau, &y, "ramping-fill").unwrap() - h)
+        };
+        let n = 4000;
+        let step = review / n as f64;
+        let mut hold = value.value(t + review, &s, "ramping-fill").unwrap();
+        for i in 0..n {
+            let tau = t + review - i as f64 * step;
+            let k1 = f(tau, hold);
+            let k2 = f(tau - step / 2.0, hold + step / 2.0 * k1);
+            let k3 = f(tau - step / 2.0, hold + step / 2.0 * k2);
+            let k4 = f((tau - step).max(0.0), hold + step * k3);
+            hold += step * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0;
+        }
+        largest = largest.max((decision.value - hold).abs());
+    }
+    println!(
+        "ramping fill: online freezing error {largest:.3e}; halving change {observed:.3e} \
+         over {compared} points; budget term {:.3e}",
+        richardson * observed
+    );
+    assert!(
+        largest > 1e-4,
+        "the generator's time dependence must matter: {largest}"
+    );
+    assert!(observed > 0.0);
+    assert!(
+        richardson * observed >= largest,
+        "online step term {} does not cover the freezing error {largest}",
+        richardson * observed
+    );
 }
