@@ -2700,3 +2700,1192 @@ fn a_truncated_axis_keeps_its_support_and_its_error_within_the_exit_bound() {
     assert!(!budget.covers(0.0, &finite_state(0, 0.0)));
     assert!(budget.covers(horizon, &finite_state(0, 0.0)));
 }
+
+// ---------------------------------------------------------------------------
+// Fifth independent review (of 6f191f4, b39e32f, cb82c5d, a3c3d64).
+
+/// `SlotByLevel` with a constant fill reward 0.96 (problem e's margin
+/// 0.072 at every x) and a posting fee k(x) = 1.2·min(x − 0.4, 0.5 − x) on
+/// the static axis: 0 at the two mesh nodes, 0.06 at x = 0.45.
+struct SlotWithFee;
+impl SlotWithFee {
+    fn fee(x: f64) -> f64 {
+        1.2 * (x - 0.4).min(0.5 - x)
+    }
+}
+impl qvi::InformationModel for SlotWithFee {
+    fn version(&self) -> mm_core::Result<String> {
+        Ok("slot-with-fee".into())
+    }
+    fn terminal(&self, t: f64, state: &State) -> mm_core::Result<f64> {
+        SlotByLevel.terminal(t, state)
+    }
+    fn boundary(&self, _: f64, _: &State) -> mm_core::Result<Option<f64>> {
+        Ok(None)
+    }
+    fn flows(&self, t: f64, state: &State) -> mm_core::Result<Vec<qvi::Flow>> {
+        let mut flows = SlotByLevel.flows(t, state)?;
+        for flow in &mut flows {
+            for jump in &mut flow.jumps {
+                if state.mode == 2 {
+                    jump.wealth_change = 0.96;
+                }
+            }
+        }
+        Ok(flows)
+    }
+    fn interventions(&self, t: f64, state: &State) -> mm_core::Result<Vec<qvi::Intervention>> {
+        let mut all = SlotByLevel.interventions(t, state)?;
+        for action in &mut all {
+            if action.id == "post_ask" {
+                action.outcomes[0].2 = -Self::fee(state.coordinates[0]);
+            }
+        }
+        Ok(all)
+    }
+    fn intervention_rank(&self, state: &State) -> mm_core::Result<u64> {
+        SlotByLevel.intervention_rank(state)
+    }
+}
+/// Review finding on 6f191f4 (the residue its own note leaves open): the
+/// online gate refuses at x an action that every stencil node of x admits
+/// at every layer whenever the margin at x itself is not above the bound,
+/// while Û at x (the interpolation of node values that all count on the
+/// action) still counts on it. The ranking with Û then counts on a refused
+/// action exactly as before the erosion, and problem e's cycle returns.
+///
+/// Example: fill reward 0.96 at every x, so the margin of the post at the
+/// two nodes x = 0.4 and x = 0.5 is 0.072; a posting fee k(x) that is 0 at
+/// the nodes and 0.06 at x = 0.45. Honest budgets: |V̂ − V| ≤ 0.06 on the
+/// cell (V̂ interpolates the fee away), B_W = 0.005 (W never posts): bound
+/// 0.065 < 0.072, so both nodes admit the post at every layer far from the
+/// horizon and A_U = R there. At x = 0.45 the online margin is 0.072 − 0.06
+/// = 0.012 ≤ 0.065: refused (rightly, V − W = 0.012 there). Û(closed, x) =
+/// −0.24 > flatten (−0.306), so "closed" keeps, and at "open" release
+/// (0.194 + Û(closed) = −0.046) is ranked with Û: closed → open → closed
+/// for the whole session.
+///
+/// Required (the claim at `qvi::Gated`): the gated policy at x is worth at
+/// least W − (B_W + B_U) for any honest B_U; here even with B_U as large as
+/// the whole B_V + B_W + margin, i.e. at least W − 2(B_V + B_W).
+#[test]
+#[ignore = "review of 6f191f4: where every stencil node admits a post and the margin at the \
+            state itself does not, the online gate refuses the post but Û still counts on it; \
+            the gated policy cycles for the whole session and falls below W − 2(B_V + B_W)"]
+fn the_gated_value_inside_a_cell_whose_nodes_all_admit_is_not_worse_than_never_adding_risk() {
+    let model = SlotWithFee;
+    let domain = Domain {
+        axes: vec![vec![0.4, 0.5]],
+        modes: 4,
+        simplex_prefix: 0,
+        maximum_nodes: 64,
+    };
+    let solve_options = options(E_HORIZON, E_STEP);
+    let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+    let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
+    let restricted = qvi::solve(
+        &qvi::Restricted {
+            model: &model,
+            admits: &no_risk,
+        },
+        &domain,
+        &solve_options,
+    )
+    .unwrap();
+    let (value_bound, restricted_bound) = (0.06, 0.005);
+    let x = 0.45;
+    let bound = value_bound + restricted_bound;
+    let risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    let gated = qvi::solve(
+        &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
+        &domain,
+        &solve_options,
+    )
+    .unwrap();
+    let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    let decide = |t: f64, mode: usize, x: f64| {
+        chosen(
+            &value
+                .decide(
+                    &model,
+                    t,
+                    &finite_state(mode, x),
+                    E_REVIEW,
+                    &qvi::Gate {
+                        baseline: "keep",
+                        value_bound: Some(value_bound),
+                        restricted: Some((&restricted, restricted_bound)),
+                        gated: Some(&gated),
+                        increases_risk: &posts,
+                    },
+                )
+                .unwrap(),
+        )
+    };
+    // At x the model is problem e with fill reward 0.96 and the fee k(x).
+    let mut problem = problem_e();
+    problem.holds[2][0].jumps[0].reward = 0.96;
+    problem.impulses[0][0].reward = -SlotWithFee::fee(x);
+    let reference = problem.solve(E_HORIZON, E_REFERENCE_STEPS);
+    let no_risk_problem = Finite {
+        impulses: problem
+            .impulses
+            .iter()
+            .map(|i| i.iter().filter(|i| i.id != "post_ask").cloned().collect())
+            .collect(),
+        ..problem.clone()
+    };
+    let no_risk_reference = no_risk_problem.solve(E_HORIZON, E_REFERENCE_STEPS);
+    // Preconditions: the budgets are honest at x (|V̂ − V| ≤ B_V, |Ŵ − W| ≤
+    // B_W in every mode), both nodes admit the post and x rightly refuses
+    // it (V − W inside the bound).
+    let here = |m: usize| finite_state(m, x);
+    for m in 0..4 {
+        let v = value.value(0.0, &here(m), "slot-with-fee").unwrap();
+        let w = restricted.value(0.0, &here(m), "slot-with-fee").unwrap();
+        assert!(
+            (v - reference.value(0.0, m)).abs() <= value_bound + 1e-3,
+            "{m} {v}"
+        );
+        assert!(
+            (w - no_risk_reference.value(0.0, m)).abs() <= restricted_bound,
+            "{m} {w}"
+        );
+    }
+    let delta = reference.value(0.0, 0) - no_risk_reference.value(0.0, 0);
+    assert!((delta - 0.012).abs() < 1e-3 && delta < bound, "{delta}");
+    assert_eq!(decide(0.0, 0, 0.4), "post_ask");
+    assert_eq!(decide(0.0, 0, 0.5), "post_ask");
+    assert_ne!(decide(0.0, 0, x), "post_ask");
+    let reviews = (E_HORIZON / E_REVIEW).round() as usize;
+    let table: Vec<Vec<Act>> = (0..reviews)
+        .map(|k| {
+            (0..4)
+                .map(|m| {
+                    let id = decide(k as f64 * E_REVIEW, m, x);
+                    if let Some(a) = problem.holds[m].iter().position(|h| h.id == id) {
+                        Act::Hold(a)
+                    } else {
+                        Act::Impulse(problem.impulses[m].iter().position(|i| i.id == id).unwrap())
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let policy = |t: f64, m: usize| {
+        let k = ((t / E_REVIEW + 1e-9).floor() as usize).min(reviews - 1);
+        table[k][m]
+    };
+    let worth = problem
+        .evaluate(E_HORIZON, E_REFERENCE_STEPS, &policy)
+        .value(0.0, 1);
+    println!(
+        "all-admitting cell: decisions at t=0, x={x}: open {} closed {}; Û(closed, x) {:.4}; \
+         gated policy from closed {worth:.4}; no-new-risk {:.4}; optimum {:.4}; 2(B_V+B_W) {:.3}",
+        decide(0.0, 0, x),
+        decide(0.0, 1, x),
+        gated.value(0.0, &here(1), "slot-with-fee").unwrap(),
+        no_risk_reference.value(0.0, 1),
+        reference.value(0.0, 1),
+        2.0 * bound
+    );
+    assert!(
+        worth >= no_risk_reference.value(0.0, 1) - 2.0 * bound,
+        "the gated policy at x = {x} is worth {worth}, below the no-new-risk value {} by more \
+         than 2(B_V + B_W) = {}",
+        no_risk_reference.value(0.0, 1),
+        2.0 * bound
+    );
+}
+
+/// The online half of the erosion (6f191f4): at x = 0.41 of `SlotByLevel`
+/// the margin at the state itself passes (0.9·0.072 + 0.1·0.012 = 0.066 >
+/// 0.03) but the stencil node x = 0.5 refuses the post, so the gated value
+/// does not count on it there and the online gate must refuse it too.
+#[test]
+fn the_online_gate_refuses_a_post_one_of_its_stencil_nodes_refuses() {
+    let model = SlotByLevel;
+    let domain = Domain {
+        axes: vec![vec![0.4, 0.5]],
+        modes: 4,
+        simplex_prefix: 0,
+        maximum_nodes: 64,
+    };
+    let solve_options = options(E_HORIZON, E_STEP);
+    let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+    let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
+    let restricted = qvi::solve(
+        &qvi::Restricted {
+            model: &model,
+            admits: &no_risk,
+        },
+        &domain,
+        &solve_options,
+    )
+    .unwrap();
+    let (value_bound, restricted_bound) = (0.015, 0.015);
+    let bound = value_bound + restricted_bound;
+    let risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    let gated = qvi::solve(
+        &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
+        &domain,
+        &solve_options,
+    )
+    .unwrap();
+    let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    let decision = value
+        .decide(
+            &model,
+            0.0,
+            &finite_state(0, 0.41),
+            E_REVIEW,
+            &qvi::Gate {
+                baseline: "keep",
+                value_bound: Some(value_bound),
+                restricted: Some((&restricted, restricted_bound)),
+                gated: Some(&gated),
+                increases_risk: &posts,
+            },
+        )
+        .unwrap();
+    let v = value
+        .value(0.0, &finite_state(2, 0.41), "slot-by-level")
+        .unwrap();
+    let w = restricted
+        .value(0.0, &finite_state(0, 0.41), "slot-by-level")
+        .unwrap();
+    assert!(v - w > bound, "margin at the state {}", v - w);
+    assert_ne!(chosen(&decision), "post_ask");
+}
+
+/// `SlotByLevel` on two static axes (x, y): fill reward a − b·x −
+/// c·(y − 0.5), linear in each coordinate. The no-new-risk value never
+/// fills, so W does not depend on (x, y) and Ŵ is exact; V = W + the
+/// positive part of a margin linear in (x, y).
+struct SlotOnTwoAxes {
+    a: f64,
+    b: f64,
+    c: f64,
+    /// Release reward 0.194 + `release_slope`·(y − 0.5).
+    release_slope: f64,
+}
+impl SlotOnTwoAxes {
+    fn fill(&self, x: f64, y: f64) -> f64 {
+        self.a - self.b * x - self.c * (y - 0.5)
+    }
+    fn release(&self, y: f64) -> f64 {
+        E_RELEASE + self.release_slope * (y - 0.5)
+    }
+}
+impl qvi::InformationModel for SlotOnTwoAxes {
+    fn version(&self) -> mm_core::Result<String> {
+        Ok("slot-on-two-axes".into())
+    }
+    fn terminal(&self, t: f64, state: &State) -> mm_core::Result<f64> {
+        SlotByLevel.terminal(t, state)
+    }
+    fn boundary(&self, _: f64, _: &State) -> mm_core::Result<Option<f64>> {
+        Ok(None)
+    }
+    fn flows(&self, _: f64, state: &State) -> mm_core::Result<Vec<qvi::Flow>> {
+        let to = |mode: usize| State {
+            mode,
+            coordinates: state.coordinates.clone(),
+        };
+        let (wealth_rate, jumps) = match state.mode {
+            0 => (-E_COST, vec![]),
+            1 => (
+                -E_COST,
+                vec![qvi::Jump {
+                    intensity: E_REFILL_RATE,
+                    destination: to(0),
+                    wealth_change: 0.0,
+                }],
+            ),
+            2 => (
+                -E_COST,
+                vec![qvi::Jump {
+                    intensity: E_FILL_RATE,
+                    destination: to(3),
+                    wealth_change: self.fill(state.coordinates[0], state.coordinates[1]),
+                }],
+            ),
+            _ => (0.0, vec![]),
+        };
+        Ok(vec![qvi::Flow {
+            id: "keep".into(),
+            drift: vec![0.0; 2],
+            variance: vec![0.0; 2],
+            jumps,
+            wealth_rate,
+            implicit_drift: None,
+        }])
+    }
+    fn interventions(&self, _: f64, state: &State) -> mm_core::Result<Vec<qvi::Intervention>> {
+        let act = |id: &str, to: usize, reward: f64| qvi::Intervention {
+            id: id.into(),
+            outcomes: vec![(
+                1.0,
+                State {
+                    mode: to,
+                    coordinates: state.coordinates.clone(),
+                },
+                reward,
+            )],
+        };
+        Ok(match state.mode {
+            0 => vec![
+                act("post_ask", 2, 0.0),
+                act("release", 1, self.release(state.coordinates[1])),
+            ],
+            1 => vec![act("flatten", 3, -E_FLATTEN_CLOSED)],
+            2 => vec![act("flatten", 3, -E_FLATTEN_QUOTED)],
+            _ => vec![],
+        })
+    }
+    fn intervention_rank(&self, state: &State) -> mm_core::Result<u64> {
+        SlotByLevel.intervention_rank(state)
+    }
+}
+/// Randomized search for the off-mesh cycle of the third review on two-axis
+/// problems whose fill reward is linear in the coordinates (Ŵ is exact
+/// everywhere and V̂ wherever one action is optimal over the cell): at
+/// random off-mesh states, wherever the given budgets are honest at the
+/// state, the gated policy keeps W − 2(B_V + B_W) from every mode.
+/// `SOLVER_REVIEW_SAMPLES` sets the number of problems (default 6).
+#[test]
+fn the_gated_policy_at_random_off_mesh_states_of_two_axis_problems_keeps_the_no_new_risk_value() {
+    let samples: usize = std::env::var("SOLVER_REVIEW_SAMPLES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut uniform = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let domain = Domain {
+        axes: vec![vec![0.3, 0.4, 0.5, 0.6], vec![0.0, 0.5, 1.0]],
+        modes: 4,
+        simplex_prefix: 0,
+        maximum_nodes: 256,
+    };
+    let (value_bound, restricted_bound) = (0.015, 0.015);
+    let bound = value_bound + restricted_bound;
+    let solve_options = options(E_HORIZON, E_STEP);
+    let version = "slot-on-two-axes";
+    let (mut checked, mut dishonest, mut admitted_somewhere) = (0, 0, 0);
+    let mut failures = Vec::new();
+    for sample in 0..samples {
+        let model = SlotOnTwoAxes {
+            a: 1.1 + 0.2 * uniform(),
+            b: 0.3 + 0.6 * uniform(),
+            c: 0.2 * (uniform() - 0.5),
+            release_slope: 0.0,
+        };
+        let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+        let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
+        let restricted = qvi::solve(
+            &qvi::Restricted {
+                model: &model,
+                admits: &no_risk,
+            },
+            &domain,
+            &solve_options,
+        )
+        .unwrap();
+        let risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+        let gated = qvi::solve(
+            &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
+            &domain,
+            &solve_options,
+        )
+        .unwrap();
+        let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+        for _ in 0..2 {
+            let (x, y) = (0.3 + 0.3 * uniform(), uniform());
+            let at = |mode: usize| State {
+                mode,
+                coordinates: vec![x, y],
+            };
+            let decide = |t: f64, mode: usize| {
+                chosen(
+                    &value
+                        .decide(
+                            &model,
+                            t,
+                            &at(mode),
+                            E_REVIEW,
+                            &qvi::Gate {
+                                baseline: "keep",
+                                value_bound: Some(value_bound),
+                                restricted: Some((&restricted, restricted_bound)),
+                                gated: Some(&gated),
+                                increases_risk: &posts,
+                            },
+                        )
+                        .unwrap(),
+                )
+            };
+            let mut problem = problem_e();
+            problem.holds[2][0].jumps[0].reward = model.fill(x, y);
+            let steps = 10_000;
+            let reference = problem.solve(E_HORIZON, steps);
+            let no_risk_problem = Finite {
+                impulses: problem
+                    .impulses
+                    .iter()
+                    .map(|i| i.iter().filter(|i| i.id != "post_ask").cloned().collect())
+                    .collect(),
+                ..problem.clone()
+            };
+            let no_risk_reference = no_risk_problem.solve(E_HORIZON, steps);
+            let honest = (0..4).all(|m| {
+                (value.value(0.0, &at(m), version).unwrap() - reference.value(0.0, m)).abs()
+                    <= value_bound
+                    && (restricted.value(0.0, &at(m), version).unwrap()
+                        - no_risk_reference.value(0.0, m))
+                    .abs()
+                        <= restricted_bound
+            });
+            if !honest {
+                dishonest += 1;
+                continue;
+            }
+            let reviews = (E_HORIZON / E_REVIEW).round() as usize;
+            let table: Vec<Vec<Act>> = (0..reviews)
+                .map(|k| {
+                    (0..4)
+                        .map(|m| {
+                            let id = decide(k as f64 * E_REVIEW, m);
+                            if let Some(a) = problem.holds[m].iter().position(|h| h.id == id) {
+                                Act::Hold(a)
+                            } else {
+                                Act::Impulse(
+                                    problem.impulses[m].iter().position(|i| i.id == id).unwrap(),
+                                )
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            if decide(0.0, 0) == "post_ask" {
+                admitted_somewhere += 1;
+            }
+            let policy = |t: f64, m: usize| {
+                let k = ((t / E_REVIEW + 1e-9).floor() as usize).min(reviews - 1);
+                table[k][m]
+            };
+            let worth = problem.evaluate(E_HORIZON, steps, &policy);
+            checked += 1;
+            for m in 0..4 {
+                let floor = no_risk_reference.value(0.0, m) - 2.0 * bound;
+                if worth.value(0.0, m) < floor {
+                    failures.push(format!(
+                        "sample {sample} a={:.4} b={:.4} c={:.4} x={x:.4} y={y:.4} mode {m}: \
+                         gated policy {:.4} below W − 2B = {floor:.4}",
+                        model.a,
+                        model.b,
+                        model.c,
+                        worth.value(0.0, m)
+                    ));
+                }
+            }
+        }
+    }
+    println!(
+        "two-axis search: {checked} states checked ({admitted_somewhere} post at t = 0), \
+         {dishonest} skipped (budget not honest at the state); failures: {failures:?}"
+    );
+    assert!(checked > 0);
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Review finding on the bound claimed at `qvi::Gated` (J^π ≥ W − (B_W +
+/// B_U)): a sup-norm bound on the released values does not bound the value
+/// of the policy that is greedy for them. The online policy loses the
+/// one-step residual Û(t, x) − max_b Q̂_U(t, x, b) at every review, and the
+/// sum over the reviews of a session is not bounded by sup|Û − U|.
+///
+/// Example without any gate admission (the post is never worth taking, so
+/// V̂ = Ŵ = Û): the release reward is 0.194 + 0.014·(y − 0.5), so releasing
+/// and waiting for the refill (cost c/ρ = 0.2 per turn) pays only above
+/// y* = 0.93; the mesh has the nodes y = 0.5 (W(closed) = −0.306, flatten)
+/// and y = 1 (the turn pays 0.001, W(closed) higher by the gain G of the
+/// session's turns). At y = 0.575 the interpolated Ŵ(closed) = −0.306 +
+/// 0.15·G makes keep (−0.2 + r(y) + Ŵ(closed)) look better than flatten
+/// (−0.306) although a turn loses 0.2 − r(y) = 0.005 there: the policy
+/// turns for the whole session. The honest sup-norm error of Ŵ on the cell
+/// (measured below against the reference) is far smaller than the loss.
+#[test]
+#[ignore = "review of 6f191f4/b39e32f: the claimed bound J ≥ W − (B_W + B_U) does not hold; the \
+            policy greedy for an interpolated value loses its one-step residual at every review \
+            (here 1000 reviews), far more than the sup-norm error of the value"]
+fn the_released_policy_keeps_the_no_new_risk_value_within_the_honest_sup_norm_budgets() {
+    let model = SlotOnTwoAxes {
+        a: 0.8,
+        b: 0.0,
+        c: 0.0,
+        release_slope: 0.014,
+    };
+    let domain = Domain {
+        axes: vec![vec![0.3, 0.4], vec![0.5, 1.0]],
+        modes: 4,
+        simplex_prefix: 0,
+        maximum_nodes: 256,
+    };
+    let solve_options = options(E_HORIZON, E_STEP);
+    let version = "slot-on-two-axes";
+    let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+    let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
+    let restricted = qvi::solve(
+        &qvi::Restricted {
+            model: &model,
+            admits: &no_risk,
+        },
+        &domain,
+        &solve_options,
+    )
+    .unwrap();
+    let steps = 10_000;
+    let problem_at = |y: f64| {
+        let mut problem = problem_e();
+        problem.holds[2][0].jumps[0].reward = 0.8;
+        problem.impulses[0][1].reward = model.release(y);
+        problem
+    };
+    let without_post = |problem: &Finite| Finite {
+        impulses: problem
+            .impulses
+            .iter()
+            .map(|i| i.iter().filter(|i| i.id != "post_ask").cloned().collect())
+            .collect(),
+        ..problem.clone()
+    };
+    // The honest sup-norm budgets over the cell (the values do not depend
+    // on x): the largest |V̂ − V| and |Ŵ − W| at t = 0 over y and the modes.
+    let x = 0.35;
+    let mut honest: f64 = 0.0;
+    for k in 0..=40 {
+        let y = 0.5 + 0.5 * k as f64 / 40.0;
+        let problem = problem_at(y);
+        let reference = problem.solve(E_HORIZON, steps);
+        let no_risk_reference = without_post(&problem).solve(E_HORIZON, steps);
+        for m in 0..4 {
+            let state = State {
+                mode: m,
+                coordinates: vec![x, y],
+            };
+            honest = honest
+                .max((value.value(0.0, &state, version).unwrap() - reference.value(0.0, m)).abs())
+                .max(
+                    (restricted.value(0.0, &state, version).unwrap()
+                        - no_risk_reference.value(0.0, m))
+                    .abs(),
+                );
+        }
+    }
+    let (value_bound, restricted_bound) = (honest, honest);
+    let bound = value_bound + restricted_bound;
+    let risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    let gated = qvi::solve(
+        &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
+        &domain,
+        &solve_options,
+    )
+    .unwrap();
+    let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    let y = 0.575;
+    let decide = |t: f64, mode: usize| {
+        chosen(
+            &value
+                .decide(
+                    &model,
+                    t,
+                    &State {
+                        mode,
+                        coordinates: vec![x, y],
+                    },
+                    E_REVIEW,
+                    &qvi::Gate {
+                        baseline: "keep",
+                        value_bound: Some(value_bound),
+                        restricted: Some((&restricted, restricted_bound)),
+                        gated: Some(&gated),
+                        increases_risk: &posts,
+                    },
+                )
+                .unwrap(),
+        )
+    };
+    let problem = problem_at(y);
+    let no_risk_reference = without_post(&problem).solve(E_HORIZON, steps);
+    let reviews = (E_HORIZON / E_REVIEW).round() as usize;
+    let table: Vec<Vec<Act>> = (0..reviews)
+        .map(|k| {
+            (0..4)
+                .map(|m| {
+                    let id = decide(k as f64 * E_REVIEW, m);
+                    if let Some(a) = problem.holds[m].iter().position(|h| h.id == id) {
+                        Act::Hold(a)
+                    } else {
+                        Act::Impulse(problem.impulses[m].iter().position(|i| i.id == id).unwrap())
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let policy = |t: f64, m: usize| {
+        let k = ((t / E_REVIEW + 1e-9).floor() as usize).min(reviews - 1);
+        table[k][m]
+    };
+    let worth = problem.evaluate(E_HORIZON, steps, &policy).value(0.0, 1);
+    // B_U ≤ the same sup-norm error here (Û = Ŵ: nothing is admitted).
+    let floor = no_risk_reference.value(0.0, 1) - 2.0 * honest;
+    println!(
+        "greedy residual: honest sup-norm error {honest:.4}; decisions at t=0: open {} closed {}; \
+         policy from closed {worth:.4}; no-new-risk {:.4}; W − (B_W + B_U) {floor:.4}",
+        decide(0.0, 0),
+        decide(0.0, 1),
+        no_risk_reference.value(0.0, 1)
+    );
+    assert_ne!(decide(0.0, 0), "post_ask");
+    assert!(
+        worth >= floor,
+        "the released policy at y = {y} is worth {worth}, below W − (B_W + B_U) = {floor}"
+    );
+}
+
+/// `n` hidden states, one flow "keep" with one mark of joint kernel
+/// `kernel[i][j]` and hidden transition rates `hidden[i][j]`.
+fn filter_model(
+    n: usize,
+    kernel: &[Vec<f64>],
+    hidden: &[Vec<f64>],
+) -> mm_core::joint::belief_qvi::Model {
+    use mm_core::joint::belief_qvi::{Mode, Model};
+    let d = n - 1;
+    Model {
+        execution_hash: None,
+        identity: identity(),
+        feature_version: "f".into(),
+        observation_version: "o".into(),
+        calibration_version: "c".into(),
+        hidden_states: n,
+        dimension: d,
+        modes: vec![Mode {
+            resource_rank: 1,
+            flows: vec![FlowSpec {
+                scheduled: None,
+                id: "keep".into(),
+                plan: Plan::default(),
+                hidden_rates: matrix(hidden, d),
+                hidden_wealth: matrix(&vec![vec![0.0; n]; n], d),
+                drift: vec![constant(0.0, d); d],
+                variance: vec![constant(0.0, d); d],
+                wealth_rate: vec![constant(1.0, d); n],
+                observations: vec![MarkedObservation {
+                    label: "fill".into(),
+                    kernel: matrix(kernel, d),
+                    wealth: matrix(&vec![vec![0.0; n]; n], d),
+                    reset: reset(0, d),
+                }],
+            }],
+            interventions: vec![],
+            terminal: vec![constant(0.0, d); n],
+            resolved_boundary: None,
+        }],
+        risk_budgets: vec![],
+        truncated_axes: vec![],
+    }
+}
+/// Review of cb82c5d on 3 to 6 hidden states with hazards whose relative
+/// spread is tiny (1e-9), ordinary, a factor 4 per state, or huge (twelve
+/// decades), with and without hidden transitions: every viable lattice
+/// node keeps its flow offline, the drift of a zero mass (explicit or
+/// implicit) is never negative, and the online decision succeeds on faces,
+/// at vertices and next to them (masses 2^-k down to the subnormal range).
+///
+/// Finding: the fix covers the level 0 only. A mass stored as exactly 1
+/// next to a mass below its resolution (1 − 2^-k rounds to 1.0 for
+/// k ≥ 54; the normalized posterior (1 − 2^-60, 2^-60, 0) is stored as
+/// [1.0, 2^-60]) gets the drift b_i = p_i(h̄ − h_i) with h̄ = h_i + 2^-60·h_j
+/// above h_i as soon as h_j·2^-k is at least half an ulp of h_i (hazard
+/// ratio about 3 at k = 55): positive at the level 1, read as an outward drift,
+/// the flow is dropped and `decide` fails with "no admissible online
+/// action". With hazards 1 and 4 per second this is the posterior after
+/// about 13 s without an arrival. The same holds for the implicit mass
+/// (remainder 1 − 2^-60 = 1.0).
+///
+/// Correct: at p_i = 1 every other mass is 0 and b_i = −Σ_j A_ij ≤ 0
+/// exactly (h̄ = h_i); a positive computed b_i on the level 1 comes from
+/// masses below the resolution of 1 − p_i and is rounding of order ε·h:
+/// b_i = min(b_i, 0) there, for the explicit masses and the implicit one,
+/// as b_i = max(b_i, 0) at p_i = 0.
+#[test]
+#[ignore = "review of cb82c5d: a posterior mass stored as exactly 1.0 next to a mass below its \
+            resolution has a positive computed drift (hazard ratio above about 3); the flow is \
+            dropped as outward and the online decision fails"]
+fn face_and_vertex_posteriors_of_three_to_six_hidden_states_keep_their_flow() {
+    use mm_core::joint::qvi::InformationModel;
+    let never = |_: &str| -> mm_core::Result<bool> { Ok(false) };
+    let gate = qvi::Gate {
+        baseline: "keep",
+        value_bound: None,
+        restricted: None,
+        gated: None,
+        increases_risk: &never,
+    };
+    let mut seed: u64 = 0x1234_5678_9ABC_DEF1;
+    let mut uniform = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut problems = Vec::new();
+    let mut cases = 0;
+    for (n, cells) in [(3, 8), (4, 6), (5, 4), (6, 3)] {
+        let hazard_sets: Vec<Vec<f64>> = vec![
+            (0..n).map(|i| 100.0 * (1.0 + 1e-9 * i as f64)).collect(),
+            (0..n).map(|i| 2.91 - 0.37 * i as f64).collect(),
+            (0..n).map(|i| 4f64.powi(i as i32)).collect(),
+            (0..n).map(|i| 4f64.powi((n - 1 - i) as i32)).collect(),
+            (0..n)
+                .map(|i| 10f64.powf(-6.0 + 12.0 * i as f64 / (n - 1) as f64))
+                .collect(),
+            (0..n)
+                .map(|i| 10f64.powf(6.0 - 12.0 * i as f64 / (n - 1) as f64))
+                .collect(),
+        ];
+        for hazards in &hazard_sets {
+            for transitions in [false, true] {
+                let kernel: Vec<Vec<f64>> = (0..n)
+                    .map(|i| {
+                        (0..n)
+                            .map(|j| if i == j { hazards[i] } else { 0.0 })
+                            .collect()
+                    })
+                    .collect();
+                let hidden: Vec<Vec<f64>> = (0..n)
+                    .map(|i| {
+                        (0..n)
+                            .map(|j| {
+                                if transitions && i != j {
+                                    0.7 * uniform()
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let model = filter_model(n, &kernel, &hidden);
+                model.validate().unwrap();
+                let domain = Domain {
+                    axes: vec![(0..=cells).map(|i| i as f64 / cells as f64).collect(); n - 1],
+                    modes: 1,
+                    simplex_prefix: n - 1,
+                    maximum_nodes: 1 << 20,
+                };
+                let largest = hazards.iter().cloned().fold(0.0, f64::max);
+                let horizon = 2.0 / largest;
+                let label = format!("n={n} hazards={hazards:?} transitions={transitions}");
+                let value = match qvi::solve(&model, &domain, &options(horizon, horizon / 4.0)) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        problems.push(format!("{label}: solve: {error}"));
+                        continue;
+                    }
+                };
+                let earliest = value.slices.last().unwrap();
+                let lost = domain
+                    .nodes()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, node)| {
+                        model.viable(0.0, node, false).unwrap() && !earliest.supported[*i]
+                    })
+                    .count();
+                if lost > 0 {
+                    problems.push(format!("{label}: {lost} viable nodes without a value"));
+                }
+                // Online states: vertices, points next to a vertex along an
+                // edge, random points of random faces.
+                let mut states: Vec<Vec<f64>> = Vec::new();
+                for v in 0..n {
+                    let mut p = vec![0.0; n];
+                    p[v] = 1.0;
+                    states.push(p);
+                    for k in [
+                        1, 5, 20, 40, 52, 53, 54, 55, 56, 58, 60, 64, 200, 1000, 1070,
+                    ] {
+                        let small = 2f64.powi(-k);
+                        let other = (v + 1 + (k as usize % (n - 1))) % n;
+                        let mut p = vec![0.0; n];
+                        p[v] = 1.0 - small;
+                        p[other] = small;
+                        states.push(p);
+                    }
+                }
+                for _ in 0..40 {
+                    let mut p: Vec<f64> = (0..n)
+                        .map(|_| if uniform() < 0.4 { 0.0 } else { uniform() })
+                        .collect();
+                    let total: f64 = p.iter().sum();
+                    if total == 0.0 {
+                        continue;
+                    }
+                    p.iter_mut().for_each(|x| *x /= total);
+                    states.push(p);
+                }
+                for p in states {
+                    let mut prefix = p[..n - 1].to_vec();
+                    if qvi::project_posterior_prefix(&mut prefix).is_err() {
+                        continue;
+                    }
+                    let state = State {
+                        mode: 0,
+                        coordinates: prefix.clone(),
+                    };
+                    cases += 1;
+                    let remainder = qvi::posterior_remainder(&prefix).unwrap();
+                    match model.flows(0.0, &state) {
+                        Ok(flows) => {
+                            for flow in flows {
+                                for (i, x) in prefix.iter().enumerate() {
+                                    if *x == 0.0 && flow.drift[i] < 0.0 {
+                                        problems.push(format!(
+                                            "{label}: p={prefix:?}: drift {} of the zero mass {i}",
+                                            flow.drift[i]
+                                        ));
+                                    }
+                                }
+                                let implicit = flow.implicit_drift.unwrap();
+                                if remainder == 0.0 && implicit < 0.0 {
+                                    problems.push(format!(
+                                        "{label}: p={prefix:?}: implicit drift {implicit} on the face"
+                                    ));
+                                }
+                            }
+                        }
+                        Err(error) => problems.push(format!("{label}: p={prefix:?}: {error}")),
+                    }
+                    if let Err(error) = value.decide(&model, 0.0, &state, horizon / 4.0, &gate) {
+                        problems.push(format!("{label}: p={prefix:?}: decide: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "posterior extremes: {cases} online states; problems: {}",
+        problems.len()
+    );
+    for problem in problems.iter().take(400) {
+        println!("  {problem}");
+    }
+    assert!(cases > 1000);
+    assert!(
+        problems.is_empty(),
+        "{} problems, first: {}",
+        problems.len(),
+        problems[0]
+    );
+}
+
+/// `Memory` with the reward rate r0 + r1·m: without truncation
+/// V(t, m) = a(τ) + b(τ)·m, b = r1·(1 − e^{−τ}), a = r0·τ + r1·(τ − 1 +
+/// e^{−τ}) (decay rate 1, excitation +0.5 at rate 2, τ = T − t).
+struct RewardedMemory {
+    r0: f64,
+    r1: f64,
+}
+impl qvi::InformationModel for RewardedMemory {
+    fn version(&self) -> mm_core::Result<String> {
+        Ok("rewarded-memory".into())
+    }
+    fn terminal(&self, _: f64, _: &State) -> mm_core::Result<f64> {
+        Ok(0.0)
+    }
+    fn boundary(&self, _: f64, _: &State) -> mm_core::Result<Option<f64>> {
+        Ok(None)
+    }
+    fn flows(&self, _: f64, state: &State) -> mm_core::Result<Vec<qvi::Flow>> {
+        let m = state.coordinates[0];
+        Ok(vec![qvi::Flow {
+            id: "keep".into(),
+            drift: vec![-m],
+            variance: vec![0.0],
+            jumps: vec![qvi::Jump {
+                intensity: 2.0,
+                destination: State {
+                    mode: 0,
+                    coordinates: vec![m + 0.5],
+                },
+                wealth_change: 0.0,
+            }],
+            wealth_rate: self.r0 + self.r1 * m,
+            implicit_drift: None,
+        }])
+    }
+    fn interventions(&self, _: f64, _: &State) -> mm_core::Result<Vec<qvi::Intervention>> {
+        Ok(vec![])
+    }
+    fn intervention_rank(&self, _: &State) -> mm_core::Result<u64> {
+        Ok(0)
+    }
+    fn truncated_axes(&self) -> mm_core::Result<Vec<bool>> {
+        Ok(vec![true])
+    }
+    fn exit_value(&self, _: f64, _: &State) -> mm_core::Result<Option<f64>> {
+        Ok(Some(0.0))
+    }
+}
+/// Review of a3c3d64: for rewards that grow, fall or change sign along the
+/// truncated memory axis, the value on [0, 5] differs from the value on
+/// the doubled range [0, 10] and from the untruncated closed form by at
+/// most exit probability × amplitude at every node (`qvi::exit_bound` of
+/// the narrow solve), and no node loses its support on either mesh.
+#[test]
+fn doubling_a_truncated_axis_changes_the_value_by_at_most_the_exit_bound() {
+    let horizon = 1.0;
+    let mesh = |cells: usize| Domain {
+        axes: vec![(0..=cells).map(|i| i as f64 * 0.25).collect()],
+        modes: 1,
+        simplex_prefix: 0,
+        maximum_nodes: 128,
+    };
+    for (r0, r1) in [
+        (0.1, 0.0),
+        (-0.1, 0.0),
+        (0.0, 0.1),
+        (0.0, -0.1),
+        (0.1, -0.1),
+        (-0.05, 0.3),
+        (0.0, 1.0),
+    ] {
+        let model = RewardedMemory { r0, r1 };
+        let narrow = qvi::solve(&model, &mesh(20), &options(horizon, 0.002)).unwrap();
+        let wide = qvi::solve(&model, &mesh(40), &options(horizon, 0.002)).unwrap();
+        for value in [&narrow, &wide] {
+            assert!(value.slices.iter().all(|s| s.supported.iter().all(|x| *x)));
+        }
+        let bound = qvi::exit_bound(&model, &narrow).unwrap().unwrap();
+        let start = narrow.slices.last().unwrap();
+        let decay = (-horizon).exp();
+        for (i, node) in mesh(20).nodes().unwrap().iter().enumerate() {
+            let m = node.coordinates[0];
+            let exact = r0 * horizon + r1 * (horizon - 1.0 + decay) + r1 * (1.0 - decay) * m;
+            let doubled = wide.value(start.time, node, "rewarded-memory").unwrap();
+            let allowed = bound.probability_at(start.time, node) * bound.amplitude;
+            // 2e-3·amplitude: the discretization error of both solves.
+            let slack = 2e-3 * bound.amplitude + 1e-9;
+            assert!(
+                (start.value[i] - doubled).abs() <= allowed + slack,
+                "r = {r0} + {r1}·m, m = {m}: doubling moves the value by {}, exit bound {allowed}",
+                (start.value[i] - doubled).abs()
+            );
+            assert!(
+                (start.value[i] - exact).abs() <= allowed + 5.0 * slack,
+                "r = {r0} + {r1}·m, m = {m}: truncation error {}, exit bound {allowed}",
+                (start.value[i] - exact).abs()
+            );
+        }
+    }
+}
+
+/// An inventory axis q ∈ {−2, …, 2} (a hard limit): the fill of the resting
+/// order moves q by one lot; at a limit the model itself forbids the quote
+/// that would cross it ("keep" has no fill there, "quote" is not offered).
+/// A second action, "overreach", fills two lots and would cross the limit
+/// from the two outer nodes on each side.
+struct Inventory;
+impl qvi::InformationModel for Inventory {
+    fn version(&self) -> mm_core::Result<String> {
+        Ok("inventory".into())
+    }
+    fn terminal(&self, _: f64, state: &State) -> mm_core::Result<f64> {
+        Ok(-0.1 * state.coordinates[0].abs())
+    }
+    fn boundary(&self, _: f64, _: &State) -> mm_core::Result<Option<f64>> {
+        Ok(None)
+    }
+    fn flows(&self, _: f64, state: &State) -> mm_core::Result<Vec<qvi::Flow>> {
+        let q = state.coordinates[0];
+        let flow = |id: &str, lots: f64, reward: f64| qvi::Flow {
+            id: id.into(),
+            drift: vec![0.0],
+            variance: vec![0.0],
+            jumps: if lots == 0.0 {
+                vec![]
+            } else {
+                vec![qvi::Jump {
+                    intensity: 1.0,
+                    destination: State {
+                        mode: 0,
+                        coordinates: vec![q + lots],
+                    },
+                    wealth_change: reward,
+                }]
+            },
+            wealth_rate: 0.0,
+            implicit_drift: None,
+        };
+        let mut flows = vec![flow("keep", 0.0, 0.0)];
+        if q < 2.0 {
+            flows.push(flow("quote", 1.0, 0.3));
+        }
+        flows.push(flow("overreach", 2.0, 0.7));
+        Ok(flows)
+    }
+    fn interventions(&self, _: f64, _: &State) -> mm_core::Result<Vec<qvi::Intervention>> {
+        Ok(vec![])
+    }
+    fn intervention_rank(&self, _: &State) -> mm_core::Result<u64> {
+        Ok(0)
+    }
+}
+/// Review of a3c3d64 (hard axes): on an inventory axis the limit is the
+/// boundary of the feasible set. An action that would cross it is not
+/// available at that node, the node keeps its value through the others,
+/// and no node loses its support however many steps are taken.
+#[test]
+fn an_inventory_limit_restricts_the_actions_and_keeps_every_node() {
+    let domain = Domain {
+        axes: vec![vec![-2.0, -1.0, 0.0, 1.0, 2.0]],
+        modes: 1,
+        simplex_prefix: 0,
+        maximum_nodes: 16,
+    };
+    let value = qvi::solve(&Inventory, &domain, &options(5.0, 0.01)).unwrap();
+    assert!(value.slices.len() > 400);
+    for slice in &value.slices {
+        assert!(slice.supported.iter().all(|s| *s), "t = {}", slice.time);
+    }
+    let start = value.slices.last().unwrap();
+    // At the limit only "keep" is left; one lot below, "overreach" is gone.
+    assert_eq!(start.policy[4], Choice::Wait("keep".into()));
+    assert_ne!(start.policy[3], Choice::Wait("overreach".into()));
+    // The limit node's value is the terminal one (nothing can happen).
+    assert!((start.value[4] + 0.2).abs() < 1e-12, "{}", start.value[4]);
+    // Online at the limit and next to it.
+    let never = |_: &str| -> mm_core::Result<bool> { Ok(false) };
+    let gate = qvi::Gate {
+        baseline: "keep",
+        value_bound: None,
+        restricted: None,
+        gated: None,
+        increases_risk: &never,
+    };
+    for q in [-2.0, 0.0, 1.0, 2.0] {
+        value
+            .decide(&Inventory, 0.0, &finite_state(0, q), 0.1, &gate)
+            .unwrap();
+    }
+}
+
+/// Review of a3c3d64 (`ErrorBudget::covers` in the gate): where the exit
+/// probability of the state exceeds the one the truncation term was
+/// computed with, the term does not bound the error there and no new risk
+/// is admitted, although the same post is admitted with a covering budget.
+#[test]
+fn a_state_the_truncation_term_does_not_cover_admits_no_new_risk() {
+    let model = SlotByLevel;
+    let domain = Domain {
+        axes: vec![vec![0.4, 0.5]],
+        modes: 4,
+        simplex_prefix: 0,
+        maximum_nodes: 64,
+    };
+    let solve_options = options(E_HORIZON, E_STEP);
+    let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
+    let restricted = qvi::solve(
+        &qvi::Restricted {
+            model: &model,
+            admits: &no_risk,
+        },
+        &domain,
+        &solve_options,
+    )
+    .unwrap();
+    let (value_bound, restricted_bound) = (0.015, 0.015);
+    let risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    // P(t, x) = S·τ·(1/(10 − x)² + 1/(10 + x)²): about 0.2·S at τ = 10.
+    let budget = |variance: f64| {
+        let exit = qvi::ExitBound {
+            end: E_HORIZON,
+            amplitude: 1.0,
+            probability: 1e-3,
+            axes: vec![qvi::ExitAxis {
+                axis: 0,
+                lower: -10.0,
+                upper: 10.0,
+                drift_up: 0.0,
+                drift_down: 0.0,
+                variance,
+                lower_sealed: false,
+                upper_sealed: false,
+                controlled: false,
+            }],
+        };
+        ErrorBudget {
+            state_truncation: Some(qvi::ErrorTerm {
+                money: 1e-3,
+                source: qvi::ErrorSource::TruncationExtension {
+                    extended_axes: vec![0],
+                    compared_points: 1,
+                    observed_change: 0.0,
+                    factor: 2.0,
+                    exit: Some(exit),
+                },
+            }),
+            ..ErrorBudget::unknown()
+        }
+    };
+    let mut choices = Vec::new();
+    for variance in [1e-4, 1.0] {
+        let mut value = qvi::solve(&model, &domain, &solve_options).unwrap();
+        value.error = budget(variance);
+        value.error.validate().unwrap();
+        let state = finite_state(0, 0.4);
+        choices.push(value.error.covers(0.0, &state));
+        let gated = qvi::solve(
+            &qvi::Gated::new(
+                &model,
+                &value,
+                &restricted,
+                value_bound + restricted_bound,
+                E_REVIEW,
+                "keep",
+                &risk,
+            )
+            .unwrap(),
+            &domain,
+            &solve_options,
+        )
+        .unwrap();
+        let decision = value
+            .decide(
+                &model,
+                0.0,
+                &state,
+                E_REVIEW,
+                &qvi::Gate {
+                    baseline: "keep",
+                    value_bound: Some(value_bound),
+                    restricted: Some((&restricted, restricted_bound)),
+                    gated: Some(&gated),
+                    increases_risk: &posts,
+                },
+            )
+            .unwrap();
+        choices.push(chosen(&decision) == "post_ask");
+    }
+    // Covered and posted with the small variance; neither with the large.
+    assert_eq!(choices, vec![true, true, false, false]);
+}
