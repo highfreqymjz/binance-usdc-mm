@@ -532,7 +532,12 @@ impl Execution {
                         slot,
                         price,
                         total_lots,
-                    } => Some((slot.side, price, *total_lots)),
+                    } => {
+                        if slot.index >= self.maximum_slots {
+                            return Err("invalid template amend slot".into());
+                        }
+                        Some((slot.side, price, *total_lots))
+                    }
                     TemplateAction::Cancel { slot } => {
                         if slot.index >= self.maximum_slots || ![-1, 1].contains(&slot.side) {
                             return Err("invalid template cancel slot".into());
@@ -1012,5 +1017,310 @@ mod tests {
             ..execution
         };
         assert_eq!(plain.catalog_mode(&state(), &features()).unwrap(), None);
+    }
+
+    // ---- Slot, Price, validate, signature and instantiate ----
+
+    fn information(coordinates: Vec<f64>) -> qvi::State {
+        qvi::State {
+            mode: 0,
+            coordinates,
+        }
+    }
+    #[test]
+    fn slot_ranks_active_orders_by_side_and_skips_terminal_ones() {
+        use crate::orders::Pending;
+        let mut s = state();
+        let mut done = order(1, 1, 1, Pending::None);
+        done.order.close_if_filled();
+        s.orders.insert(1, done);
+        s.orders.insert(2, order(-1, 1, 0, Pending::None));
+        s.orders.insert(3, order(1, 1, 0, Pending::None));
+        s.orders.insert(4, order(1, 1, 0, Pending::None));
+        let at = |side, index| Slot { side, index }.order(&s).map(|(id, _)| id);
+        assert_eq!(at(1, 0).unwrap(), 3);
+        assert_eq!(at(1, 1).unwrap(), 4);
+        assert_eq!(at(-1, 0).unwrap(), 2);
+        assert!(at(-1, 1).is_err());
+        assert!(at(0, 0).is_err());
+        assert!(at(2, 0).is_err());
+    }
+    #[test]
+    fn template_price_is_an_exact_positive_tick_offset() {
+        let price = |axis, offset_ticks| Price { axis, offset_ticks };
+        let x = information(vec![0.5, 198.0]);
+        assert_eq!(price(1, -2).at(&x).unwrap(), 196);
+        assert!(price(0, 0).at(&x).is_err(), "not an integer tick");
+        assert!(price(2, 0).at(&x).is_err(), "absent coordinate");
+        assert!(price(1, -198).at(&x).is_err(), "nonpositive");
+        assert!(price(1, i64::MAX).at(&x).is_err(), "overflow");
+        assert!(price(0, 0).at(&information(vec![f64::NAN])).is_err());
+        assert!(price(0, 0).at(&information(vec![1e300])).is_err());
+    }
+
+    /// A one-mode program with bound BestBid and MarkPrice axes, a post
+    /// intervention and one joint wealth fill for it.
+    fn program() -> Program {
+        let mut program: Program = serde_json::from_str(include_str!(
+            "../../../../examples/observed-local-model.json"
+        ))
+        .unwrap();
+        program.binding.features = vec![Feature::BestBid, Feature::MarkPrice];
+        let reset = program.modes[0].flows[0].observations[0].reset.clone();
+        let wealth = program.modes[0].flows[0].wealth_rate[0].clone();
+        program.modes[0]
+            .interventions
+            .push(super::super::belief_qvi::InterventionSpec {
+                id: "post".into(),
+                plan: Plan::default(),
+                reset,
+                wealth,
+            });
+        program.joint_wealth = vec![super::super::compile::JointWealthAttachment {
+            mode: 0,
+            flow: "keep".into(),
+            label: "public_batch".into(),
+            wealth: super::super::wealth::LinearWealth {
+                tick_lot_value: 1.0,
+                mark_axis: 2,
+                inventory: vec![vec![0, 1]],
+            },
+            paths: vec![super::super::compile::LocalPath {
+                source: 0,
+                destination: 1,
+                weight: program.modes[0].flows[0].wealth_rate[0].clone(),
+                fills: vec![super::super::wealth::FillLeg {
+                    liquidity: None,
+                    price_axis: Some(1),
+                    fee_rate: None,
+                    side: 1,
+                    lots: 1,
+                    price_ticks: -1.0,
+                    fee: 0.0,
+                }],
+                settled_cash: 0.0,
+            }],
+        }];
+        program
+    }
+    fn link() -> WealthLink {
+        WealthLink {
+            mode: 0,
+            flow: "keep".into(),
+            label: "public_batch".into(),
+            path: 0,
+            fill: 0,
+        }
+    }
+    fn post_template(side: i8, axis: usize, offset_ticks: i64, lots: i64) -> Template {
+        Template {
+            mode: 0,
+            action_id: "post".into(),
+            commands: vec![TemplateCommand {
+                action: TemplateAction::Post {
+                    side,
+                    price: Price { axis, offset_ticks },
+                    lots,
+                },
+                wealth_links: vec![link()],
+            }],
+        }
+    }
+    fn with(templates: Vec<Template>) -> Execution {
+        Execution {
+            maximum_slots: 1,
+            templates,
+            catalog: None,
+        }
+    }
+    #[test]
+    fn validate_binds_every_economic_template_to_its_wealth_fill() {
+        let program = program();
+        with(vec![post_template(1, 1, -1, 1)])
+            .validate(&program)
+            .unwrap();
+        let refused = |execution: Execution| execution.validate(&program).unwrap_err();
+        // No finite domain.
+        assert!(refused(Execution::default()).contains("finite"));
+        // Duplicate template.
+        assert!(refused(with(vec![post_template(1, 1, -1, 1); 2])).contains("duplicate"));
+        // Absent action.
+        let mut absent = post_template(1, 1, -1, 1);
+        absent.action_id = "missing".into();
+        assert!(refused(with(vec![absent])).contains("absent"));
+        // The fill must agree on side, lots and price.
+        for (side, axis, offset, lots) in [(-1, 1, -1, 1), (1, 1, -1, 2), (1, 1, 0, 1)] {
+            assert!(
+                refused(with(vec![post_template(side, axis, offset, lots)])).contains("disagree")
+            );
+        }
+        // The price binds an authoritative tick coordinate.
+        assert!(refused(with(vec![post_template(1, 2, -1, 1)])).contains("authoritative"));
+        // An economic command needs its fill; a cancel may not invent one.
+        let mut bare = post_template(1, 1, -1, 1);
+        bare.commands[0].wealth_links.clear();
+        assert!(refused(with(vec![bare])).contains("self-financing"));
+        let cancel = |index, links| Template {
+            mode: 0,
+            action_id: "post".into(),
+            commands: vec![TemplateCommand {
+                action: TemplateAction::Cancel {
+                    slot: Slot { side: 1, index },
+                },
+                wealth_links: links,
+            }],
+        };
+        assert!(refused(with(vec![cancel(0, vec![link()])])).contains("invent"));
+        assert!(refused(with(vec![cancel(1, vec![])])).contains("cancel slot"));
+        // The action must not also keep an absolute plan.
+        let mut absolute = program.clone();
+        absolute.modes[0].interventions[0].plan = Plan {
+            commands: vec![super::super::control::Command {
+                id: 1,
+                after_ack: vec![],
+                action: post(1),
+            }],
+        };
+        assert!(
+            with(vec![post_template(1, 1, -1, 1)])
+                .validate(&absolute)
+                .unwrap_err()
+                .contains("absolute")
+        );
+    }
+    #[test]
+    fn an_amend_template_names_a_slot_inside_the_domain() {
+        let program = program();
+        let amend = |index| Template {
+            mode: 0,
+            action_id: "post".into(),
+            commands: vec![TemplateCommand {
+                action: TemplateAction::Amend {
+                    slot: Slot { side: 1, index },
+                    price: Price {
+                        axis: 1,
+                        offset_ticks: -1,
+                    },
+                    total_lots: 1,
+                },
+                wealth_links: vec![link()],
+            }],
+        };
+        with(vec![amend(0)]).validate(&program).unwrap();
+        let refused = with(vec![amend(1)]).validate(&program).unwrap_err();
+        assert!(refused.contains("slot"), "{refused}");
+    }
+    #[test]
+    fn signature_ignores_identities_and_prices_and_bounds_active_slots() {
+        use crate::orders::Pending;
+        let execution = with(vec![]);
+        let features = features();
+        let mut a = state();
+        a.orders.insert(1, order(1, 2, 0, Pending::None));
+        let mut b = state();
+        let mut other = order(1, 2, 0, Pending::None);
+        other.price = 5;
+        other.generation = 7;
+        b.orders.insert(9, other);
+        assert_eq!(
+            execution.signature(&a, &features).unwrap(),
+            execution.signature(&b, &features).unwrap()
+        );
+        // Filled quantity, pending command and inventory are the mode.
+        let mut c = a.clone();
+        c.orders.get_mut(&1).unwrap().order.fill(5, 1).unwrap();
+        assert_ne!(
+            execution.signature(&a, &features).unwrap(),
+            execution.signature(&c, &features).unwrap()
+        );
+        let mut d = a.clone();
+        d.ledger.position = 1;
+        assert_ne!(
+            execution.signature(&a, &features).unwrap(),
+            execution.signature(&d, &features).unwrap()
+        );
+        // Unless inventory is a bound feature.
+        let mut with_inventory = features.clone();
+        with_inventory.push(Feature::Inventory);
+        assert_eq!(
+            execution.signature(&a, &with_inventory).unwrap(),
+            execution.signature(&d, &with_inventory).unwrap()
+        );
+        // Every active slot needs its price coordinate; slots are bounded.
+        assert!(execution.signature(&a, &[]).is_err());
+        a.orders.insert(2, order(-1, 2, 0, Pending::None));
+        assert!(execution.signature(&a, &features).is_err());
+    }
+    #[test]
+    fn instantiate_fills_fresh_identities_and_live_slots() {
+        use crate::orders::Pending;
+        let posting = post_template(1, 1, -1, 1);
+        let cancel = Template {
+            mode: 0,
+            action_id: "cancel".into(),
+            commands: vec![TemplateCommand {
+                action: TemplateAction::Cancel {
+                    slot: Slot { side: 1, index: 0 },
+                },
+                wealth_links: vec![],
+            }],
+        };
+        let execution = with(vec![posting, cancel.clone()]);
+        let x = information(vec![0.5, 198.0, 201.0]);
+        let mut s = state();
+        s.commands
+            .insert(4, intent(post(1), CommandStatus::Confirmed));
+        let mut done = order(1, 1, 1, Pending::None);
+        done.order.close_if_filled();
+        s.orders.insert(6, done);
+        let plan = execution.instantiate(0, "post", &x, &s).unwrap().unwrap();
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].id, 5);
+        assert!(matches!(
+            plan.commands[0].action,
+            Action::Post {
+                key: OrderKey {
+                    id: 7,
+                    generation: 1
+                },
+                side: 1,
+                price: 197,
+                lots: 1,
+            }
+        ));
+        // Unknown actions have no template.
+        assert!(execution.instantiate(0, "keep", &x, &s).unwrap().is_none());
+        assert!(execution.instantiate(1, "post", &x, &s).unwrap().is_none());
+        // A full domain refuses another post.
+        let mut live = order(1, 1, 0, Pending::None);
+        live.generation = 3;
+        s.orders.insert(8, live);
+        assert!(execution.instantiate(0, "post", &x, &s).is_err());
+        // A cancel targets the slot's order at its generation.
+        let plan = execution.instantiate(0, "cancel", &x, &s).unwrap().unwrap();
+        assert!(matches!(
+            plan.commands[0].action,
+            Action::Cancel {
+                key: OrderKey {
+                    id: 8,
+                    generation: 3
+                }
+            }
+        ));
+        // Two commands on one slot are refused.
+        let mut twice = cancel.clone();
+        twice.commands.push(twice.commands[0].clone());
+        let execution = Execution {
+            maximum_slots: 2,
+            templates: vec![twice],
+            catalog: None,
+        };
+        assert!(execution.instantiate(0, "cancel", &x, &s).is_err());
+        // No active order: the slot is absent.
+        assert!(
+            with(vec![cancel])
+                .instantiate(0, "cancel", &x, &state())
+                .is_err()
+        );
     }
 }
