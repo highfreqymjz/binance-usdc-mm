@@ -424,22 +424,64 @@ impl Domain {
     /// Dependent rounding on the barycentric lattice: each vertex stays in
     /// the simplex, masses are nonnegative, and expected coordinates equal the
     /// requested posterior. No rectangular cell reaches an impossible belief.
+    ///
+    /// Lattice arithmetic (audit qvi.rs:231). With c = cells and the scaled
+    /// prefix x_i = c·p_i (i < d):
+    /// - x_i within τ = c·(10^-12 + 4(d+2)ε) of an integer is that integer
+    ///   (τ covers the 10^-12 mesh tolerance of [`Domain::size`] and the
+    ///   rounding of k/c·c), so a lattice point has zero fractional parts and
+    ///   one vertex of weight 1; moving a query point by at most τ/c changes
+    ///   an interpolated value by at most τ/c times its local slope;
+    /// - the fractional parts f_i = x_i − ⌊x_i⌋ (i < d) sum to S; the
+    ///   implicit last coordinate is c − Σ⌊x_i⌋ − S, i.e. ⌊x_d⌋ =
+    ///   c − Σ_{i<d}⌊x_i⌋ − ⌈S⌉ and f_d = ⌈S⌉ − S, and the cumulative
+    ///   fractions end at exactly m = ⌈S⌉. Each of the m points u + j
+    ///   (j = 0..m−1) falls in exactly one coordinate's interval, so every
+    ///   vertex has Σ_{i≤d} v_i = Σ⌊x_i⌋ + m = c exactly: no vertex outside
+    ///   the simplex, whatever the rounding of the fractions;
+    /// - a prefix sum above 1 within [`simplex_slack`] is a point on the
+    ///   face p_n = 0 and is rescaled to Σ = 1 first.
     fn simplex_weights(&self, state: &State) -> Result<(Vec<(usize, f64)>, usize)> {
         let d = self.simplex_prefix;
         let cells = self.axes[0].len() - 1;
-        let p = &state.coordinates[..d];
-        let sum: f64 = p.iter().sum();
-        if p.iter().any(|x| !x.is_finite() || *x < 0.0) || sum > 1.0 {
+        let mut p = state.coordinates[..d].to_vec();
+        if posterior_remainder(&p).is_none() {
             return Err("interpolation outside posterior simplex".into());
         }
-        let mut probabilities = p.to_vec();
-        probabilities.push(1.0 - sum);
-        let scaled: Vec<_> = probabilities.iter().map(|p| p * cells as f64).collect();
-        let floors: Vec<_> = scaled.iter().map(|x| x.floor() as usize).collect();
-        let mut cumulative = vec![0.0];
-        for (x, floor) in scaled.iter().zip(&floors) {
-            cumulative.push(cumulative.last().copied().unwrap_or(0.0) + (x - *floor as f64));
+        let sum: f64 = p.iter().sum();
+        if sum > 1.0 {
+            p.iter_mut().for_each(|x| *x /= sum);
         }
+        let c = cells as f64;
+        let snap = c * (1e-12 + 4.0 * (d + 2) as f64 * f64::EPSILON);
+        let mut floors = Vec::with_capacity(d + 1);
+        let mut fractions = Vec::with_capacity(d + 1);
+        for x in &p {
+            let scaled = (x * c).min(c);
+            let nearest = scaled.round();
+            let (floor, fraction) = if (scaled - nearest).abs() <= snap {
+                (nearest, 0.0)
+            } else {
+                (scaled.floor(), scaled - scaled.floor())
+            };
+            floors.push(floor as usize);
+            fractions.push(fraction);
+        }
+        let fraction_sum: f64 = fractions.iter().sum();
+        let m = fraction_sum.ceil();
+        let used = floors.iter().sum::<usize>() + m as usize;
+        let last_floor = cells
+            .checked_sub(used)
+            .ok_or("interpolation outside posterior simplex")?;
+        floors.push(last_floor);
+        fractions.push(m - fraction_sum);
+        let mut cumulative = vec![0.0];
+        for x in &fractions {
+            // Clamped to m: no point u + j with j ≥ m can be selected.
+            cumulative.push((cumulative.last().copied().unwrap_or(0.0) + x).min(m));
+        }
+        // Exactly m, whatever the rounding of the running sum.
+        *cumulative.last_mut().ok_or("empty simplex stencil")? = m;
         let mut breaks = vec![0.0, 1.0];
         for x in &cumulative {
             let fraction = x - x.floor();
@@ -1443,4 +1485,107 @@ fn unsupported_operator(error: &str) -> bool {
             | "continuous state outside value support"
             | "interpolation outside posterior simplex"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn simplex_domain(cells: usize, prefix: usize) -> Domain {
+        Domain {
+            axes: vec![(0..=cells).map(|i| i as f64 / cells as f64).collect(); prefix],
+            modes: 1,
+            simplex_prefix: prefix,
+            maximum_nodes: 1 << 24,
+        }
+    }
+    fn lattice_index(cells: usize, k: &[usize]) -> usize {
+        k.iter().rev().fold(0, |index, k| index * (cells + 1) + k)
+    }
+
+    /// A lattice point of the posterior mesh interpolates to itself alone:
+    /// no rounding vertex (in particular none outside the simplex), and no
+    /// refusal of a lattice point whose coordinate sum rounds above 1.
+    #[test]
+    fn posterior_lattice_points_interpolate_to_their_own_vertex() {
+        let mut failures = vec![];
+        for (prefix, cells_range) in [(1, 2..=40), (2, 2..=40), (3, 2..=30)] {
+            for cells in cells_range {
+                let domain = simplex_domain(cells, prefix);
+                let mut k = vec![0; prefix];
+                loop {
+                    if k.iter().sum::<usize>() <= cells {
+                        let state = State {
+                            mode: 0,
+                            coordinates: k.iter().map(|k| *k as f64 / cells as f64).collect(),
+                        };
+                        let expected = vec![(lattice_index(cells, &k), 1.0)];
+                        match domain.weights(&state) {
+                            Ok(w) if w == expected => {}
+                            other => failures.push(format!("cells={cells} k={k:?}: {other:?}")),
+                        }
+                    }
+                    // Next multi-index in [0, cells]^prefix.
+                    let mut i = 0;
+                    while i < prefix {
+                        k[i] += 1;
+                        if k[i] <= cells {
+                            break;
+                        }
+                        k[i] = 0;
+                        i += 1;
+                    }
+                    if i == prefix {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} lattice points, e.g. {:?}",
+            failures.len(),
+            &failures[..failures.len().min(5)]
+        );
+    }
+
+    /// Off the lattice the stencil is a probability law on simplex vertices
+    /// whose mean is the posterior (dependent rounding).
+    #[test]
+    fn posterior_stencil_is_a_mean_preserving_law_on_the_simplex() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut uniform = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (prefix, cells) in [(1, 7), (2, 25), (3, 28), (3, 30)] {
+            let domain = simplex_domain(cells, prefix);
+            for _ in 0..2000 {
+                let mut masses: Vec<f64> = (0..=prefix).map(|_| uniform()).collect();
+                let total: f64 = masses.iter().sum();
+                masses.iter_mut().for_each(|m| *m /= total);
+                let state = State {
+                    mode: 0,
+                    coordinates: masses[..prefix].to_vec(),
+                };
+                let weights = domain.weights(&state).unwrap();
+                let mass: f64 = weights.iter().map(|(_, w)| w).sum();
+                assert!((mass - 1.0).abs() < 1e-12);
+                let mut mean = vec![0.0; prefix];
+                for (index, w) in &weights {
+                    assert!(*w > 0.0);
+                    let vertex = domain.point(*index).unwrap();
+                    assert!(vertex.coordinates.iter().sum::<f64>() <= 1.0 + 1e-12);
+                    for (m, x) in mean.iter_mut().zip(&vertex.coordinates) {
+                        *m += w * x;
+                    }
+                }
+                for (m, p) in mean.iter().zip(&state.coordinates) {
+                    assert!((m - p).abs() < 1e-12, "{mean:?} vs {:?}", state.coordinates);
+                }
+            }
+        }
+    }
 }
