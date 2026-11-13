@@ -14,9 +14,9 @@
 //! (3) a translation of delivered messages into kernel `Fact`s and
 //! `control::Delivered`, and of `qvi_runtime::Proposal` plans into commands.
 //! Filling (1) with hand-picked numbers would make the comparison a test of
-//! those numbers, so the simulator runs three simulated baselines through the
-//! same command path instead, and reports no claim about the production
-//! policy.
+//! those numbers, so the simulator runs three simulated baselines and the
+//! calibrated reference policy (`reference`) through the same command path
+//! instead, and reports no claim about the production policy.
 
 use crate::{SimTime, book::Side, delivery::Message};
 use serde::{Deserialize, Serialize};

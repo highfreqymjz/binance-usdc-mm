@@ -129,7 +129,8 @@ impl Verdict {
         Self {
             production_policy_evaluated: false,
             within_loss_limit,
-            statement: "simulated baselines only; internal-consistency evidence about the \
+            statement: "simulated baselines and the calibrated reference policy only; \
+                        internal-consistency evidence about the \
                         simulated world, not evidence of real profit; the production policy \
                         was not evaluated; lower bounds are approximate for skewed P&L and \
                         not valid for rare large losses, which only the worst path and the \
