@@ -1251,6 +1251,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// `report_refund_bound` (review gap: multiplying it by 0 passed every
+    /// test). A dropped path holding an unconfirmed fill at t_f before the
+    /// previous batch can have its earlier silence penalty refunded later:
+    /// with the report hazard kappa = NOTIFY_RATE the bound is
+    /// H(previous - t_f) = kappa (previous - t_f) per such fill, here
+    /// 5 * (0.5 - 0.2) + 5 * (0.5 - 0.4) = 2.0 for two fills of order 1 at
+    /// 0.2 and 0.4 with previous = 0.5. A fill at or after `previous` was
+    /// never charged (0), and confirmed lots are not refunded.
+    #[test]
+    fn refund_bound_sums_the_hazard_of_unconfirmed_fills_before_the_previous_batch() {
+        let model = model();
+        let belief = Belief::new(&model, market(), &budget()).unwrap();
+        let mut h = belief.hypotheses[0].clone();
+        let key = OrderKey {
+            id: 1,
+            generation: 0,
+        };
+        let fill = |time: f64| crate::joint::market::Fill {
+            key: key.clone(),
+            side: 1,
+            price: 99,
+            quantity: 1,
+            time,
+        };
+        h.market.fills = vec![fill(0.2), fill(0.4), fill(0.6)];
+        let bound = report_refund_bound(&model, &h, 0.5).unwrap();
+        assert!((bound - 2.0).abs() < 1e-12, "{bound}");
+        // The first lot is confirmed: only the fill at 0.4 can be refunded.
+        h.notified.insert(1, 1);
+        let bound = report_refund_bound(&model, &h, 0.5).unwrap();
+        assert!((bound - 0.5).abs() < 1e-12, "{bound}");
+        h.notified.insert(1, 3);
+        assert_eq!(report_refund_bound(&model, &h, 0.5).unwrap(), 0.0);
+        // Without held fills there is nothing to refund.
+        h.market.fills.clear();
+        h.notified.clear();
+        assert_eq!(report_refund_bound(&model, &h, 0.5).unwrap(), 0.0);
+    }
+
     /// Two latent states at r = 1: own lot filled at T ~ Exp(lambda) (T < r)
     /// or not. No private report arrived by r, and a report follows a fill
     /// after Exp(kappa). Exactly,
