@@ -22,7 +22,17 @@ pub enum StopReason {
 pub struct SearchResult {
     pub policy: ConstrainedPolicy,
     pub stop: StopReason,
-    /// A local search does not establish an upper bound on unsearched policies.
+    /// Gap to the best *deterministic* observable policy over the actions
+    /// admitted at each node of this tree (audit anytime.rs:195). `Some(0)`
+    /// only when the search is complete over that class (relaxation
+    /// feasible, or branch-and-bound exhausted) and no action was rejected.
+    /// It is not a gap over randomized policies: values and the path hit
+    /// probability are linear in the path law, so when the hit probability
+    /// constraint binds a mixture of two deterministic policies
+    /// (w·V_i + (1−w)·V_j with w = (h_j − ε)/(h_j − h_i), the form of
+    /// `smdp::solve_constrained`) can be feasible and strictly better.
+    /// `None` for a local search, or when an action was rejected (its value
+    /// outside the searched domain is unknown).
     pub optimality_gap: Option<f64>,
 }
 
@@ -56,9 +66,18 @@ impl CompiledTree {
     ) -> Result<SearchReport> {
         limits.validate()?;
         self.problem.validate()?;
-        if maximum_evaluations == 0 || !self.rejected.is_empty() {
-            return Err("missing evaluation budget or incomplete tree support".into());
+        // A rejected action (some sampled path of it broke a hard prefix
+        // constraint or left the support) is not in its node's action set:
+        // it is excluded there, as Q = −∞ (audit anytime.rs:59). Removing a
+        // whole action renormalizes no branch, so every remaining policy is
+        // evaluated on its full scenario support and the result is a
+        // feasible policy of the admissible class. A node left without
+        // actions fails `problem.validate`/`solve` (fail closed). Only the
+        // optimality claim is weakened: the gap is unknown (None).
+        if maximum_evaluations == 0 {
+            return Err("missing evaluation budget".into());
         }
+        let complete = self.rejected.is_empty();
         if Instant::now() >= deadline {
             return Ok(SearchReport {
                 best: None,
@@ -81,7 +100,7 @@ impl CompiledTree {
                         feasible_policies: 1,
                     },
                     stop: StopReason::RelaxationFeasible,
-                    optimality_gap: Some(0.0),
+                    optimality_gap: complete.then_some(0.0),
                 }),
                 evaluated_policies: 1,
                 stop: StopReason::RelaxationFeasible,
@@ -192,7 +211,7 @@ impl CompiledTree {
             SearchResult {
                 policy,
                 stop,
-                optimality_gap: (stop == StopReason::DomainExhausted).then_some(0.0),
+                optimality_gap: (complete && stop == StopReason::DomainExhausted).then_some(0.0),
             }
         });
         Ok(SearchReport {
@@ -227,8 +246,10 @@ impl CompiledTree {
         mut expired: impl FnMut() -> bool,
     ) -> Result<SearchResult> {
         limits.validate()?;
-        if maximum_evaluations == 0 || !self.rejected.is_empty() {
-            return Err("missing evaluation budget or incomplete tree support".into());
+        // Rejected actions are excluded from their nodes (see
+        // `search_report`); a seed that uses one fails `evaluate_policy`.
+        if maximum_evaluations == 0 {
+            return Err("missing evaluation budget".into());
         }
         if expired() {
             return Err("deadline before feasible seed certification".into());
@@ -482,6 +503,36 @@ mod tests {
         let report = tree.search_report(&limits, 2, deadline).unwrap();
         assert_eq!(report.best.unwrap().policy.solution.value_usdc[0], 0.);
         assert_eq!(report.evaluated_policies, 2);
+    }
+    /// An action rejected at a node (some sampled path broke a hard
+    /// constraint or left the support) is excluded there, as Q = −∞: the
+    /// tree compiler already left it out of the node's actions. The search
+    /// still compares the others (one aggressive candidate does not void
+    /// keep, post and every other schedule), and reports no optimality gap,
+    /// since the value of the excluded action is unknown.
+    #[test]
+    fn a_rejected_action_is_excluded_not_fatal() {
+        use crate::joint::connected::RejectedAction;
+        let (mut tree, limits, seed) = fixture();
+        tree.rejected.push(RejectedAction {
+            node: 0,
+            action: "aggressive".into(),
+            reason: "exposure outside the mandate on one sampled path".into(),
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let report = tree.search_report(&limits, 10, deadline).unwrap();
+        let best = report.best.unwrap();
+        assert_eq!(best.policy.solution.action[0].as_deref(), Some("post"));
+        assert!(best.policy.risk.permits(&limits));
+        assert_eq!(best.optimality_gap, None);
+        let local = tree.improve_until(&seed, &limits, 20, || false).unwrap();
+        assert_eq!(local.policy.solution.action[0].as_deref(), Some("post"));
+        // A seed that uses a rejected action is not a feasible seed.
+        let rejected_seed = vec![Some("aggressive".into()), None];
+        assert!(
+            tree.improve_until(&rejected_seed, &limits, 20, || false)
+                .is_err()
+        );
     }
     #[test]
     fn duplicate_risk_evidence_cannot_overwrite_a_loss() {
