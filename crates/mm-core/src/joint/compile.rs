@@ -987,7 +987,15 @@ impl Program {
                     .get_mut(path.source)
                     .and_then(|r| r.get_mut(path.destination))
                     .ok_or("edge reward source/destination outside joint schema")?;
-                belief_qvi::combine_transition(rate_entry, wealth, path.weight.clone(), reward)?;
+                if attachment.paths.len() == 1 {
+                    // One path on an empty transition: its rate and its
+                    // reward (the intensity-weighted mean of one path is
+                    // the path's own reward).
+                    *rate_entry = path.weight.clone();
+                    *wealth = reward;
+                } else {
+                    belief_qvi::combine_transition(rate_entry, wealth, path.weight.clone(), reward)?;
+                }
             }
         }
         // Drift bound and the terminal close, on every mode.
