@@ -199,8 +199,19 @@ pub(crate) fn posting(config: &Config, side: i8, price: i64, lots: i64) -> Model
     let mut artifact = program.compile().unwrap().artifact;
     // Test-only declared error budget (tiny next to the synthetic reward).
     artifact.value.error = test_only_error_budget(1e-6);
+    let errors = serde_json::from_value(serde_json::json!({
+        "maximum_nodes": 1000,
+        "action_restriction": {"unknown": "test-only"},
+        "belief_compression": {"unknown": "test-only"},
+        "statistical": {"unknown": "test-only"},
+        "structural": {"unknown": "test-only"},
+        "event_tail": {"unknown": "test-only"},
+    }))
+    .unwrap();
     let release = ModelRelease {
-        schema_version: 1,
+        schema_version: mm_core::contracts::RELEASE_SCHEMA_VERSION,
+        program,
+        errors,
         artifact_hash: fingerprint(&artifact).unwrap(),
         artifact,
         initial: State {

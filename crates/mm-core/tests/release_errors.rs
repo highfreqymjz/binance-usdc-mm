@@ -100,3 +100,90 @@ fn a_bare_compile_leaves_every_error_unknown() {
     let artifact = program.compile().unwrap().artifact;
     assert_eq!(artifact.unknown_value_errors().len(), 8);
 }
+
+/// Review9 problem A: a computed numerical term rewritten as declared,
+/// with the artifact hash recomputed, used to validate. The source of a
+/// numerical term now follows from the release's own domain and time
+/// step: the forged release is refused by `validate` (no solve needed).
+#[test]
+fn a_computed_term_rewritten_as_declared_is_refused() {
+    use mm_core::joint::qvi::ErrorTerm;
+    let release = build(example()).unwrap();
+    for term in ["interpolation", "time_discretization", "state_truncation"] {
+        let mut forged = release.clone();
+        let declared = Some(ErrorTerm {
+            money: 1e-12,
+            source: ErrorSource::Declared {
+                evidence_sha256: "e".repeat(64),
+                description: "forged".into(),
+            },
+        });
+        let error = &mut forged.artifact.value.error;
+        match term {
+            "interpolation" => error.interpolation = declared,
+            "time_discretization" => error.time_discretization = declared,
+            _ => error.state_truncation = declared,
+        }
+        forged.artifact_hash = mm_core::joint::controller::fingerprint(&forged.artifact).unwrap();
+        let refused = forged.validate().unwrap_err();
+        assert!(
+            refused.contains("numerical error terms"),
+            "{term}: {refused}"
+        );
+    }
+}
+
+/// A forged measured change that keeps the right source type passes the
+/// structural check, and the rebuild (`verify-release`) refuses it.
+#[test]
+fn a_forged_measured_change_fails_the_rebuild() {
+    let release = build(example()).unwrap();
+    release.verify_rebuild().unwrap();
+    let mut forged = release.clone();
+    let term = forged.artifact.value.error.interpolation.as_mut().unwrap();
+    if let ErrorSource::GridRefinement {
+        observed_change, ..
+    } = &mut term.source
+    {
+        *observed_change = 0.0;
+    }
+    term.money = 0.0;
+    forged.artifact_hash = mm_core::joint::controller::fingerprint(&forged.artifact).unwrap();
+    forged.validate().unwrap();
+    let refused = forged.verify_rebuild().unwrap_err();
+    assert!(refused.contains("rebuild"), "{refused}");
+    // A declared term rewritten (another amount) is refused structurally.
+    let mut declared = release.clone();
+    declared
+        .artifact
+        .value
+        .error
+        .structural
+        .as_mut()
+        .unwrap()
+        .money *= 0.5;
+    declared.artifact_hash = mm_core::joint::controller::fingerprint(&declared.artifact).unwrap();
+    assert!(declared.validate().unwrap_err().contains("structural"));
+}
+
+/// Review9 problem G: a term without evidence stays unknown. The release
+/// builds, and its gate has no bound, so it admits no new risk.
+#[test]
+fn an_unknown_error_input_builds_a_release_that_adds_no_risk() {
+    let mut json = example();
+    json["errors"]["structural"] = serde_json::json!({"unknown": "no own fills (audit D2)"});
+    let release = build(json).unwrap();
+    assert_eq!(release.artifact.unknown_value_errors(), vec!["structural"]);
+    assert!(
+        release
+            .artifact
+            .value
+            .error
+            .paired_difference_bound()
+            .is_none()
+    );
+    release.validate().unwrap();
+    let mut json = example();
+    json["errors"]["structural"] = serde_json::json!({"unknown": " "});
+    assert!(build(json).is_err(), "an unknown needs its reason");
+}

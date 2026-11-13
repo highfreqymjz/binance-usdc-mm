@@ -587,7 +587,16 @@ pub fn batch_signature(facts: &[Fact]) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRelease {
+    /// [`RELEASE_SCHEMA_VERSION`].
     pub schema_version: u32,
+    /// The program the artifact was compiled from and the error inputs it
+    /// was released with. [`ModelRelease::validate`] checks that the
+    /// artifact's model, binding, execution, domain and the source of every
+    /// error term follow from them (no solve); [`ModelRelease::verify_rebuild`]
+    /// rebuilds the whole release from them and requires the same artifact
+    /// hash, so a value function or error term written by hand is refused.
+    pub program: crate::joint::compile::Program,
+    pub errors: crate::joint::compile::ErrorEstimation,
     pub artifact: Artifact,
     pub artifact_hash: String,
     pub initial: qvi::State,
@@ -621,11 +630,166 @@ pub struct ModelRecovery {
     /// Lifetime of cancel intents prepared while the model cannot decide.
     pub cancel_ttl_ns: u64,
 }
+/// Version of the [`ModelRelease`] format.
+///
+/// - 1: the artifact with its error budget, as built.
+/// - 2: the release carries the `program` and the error inputs (`errors`)
+///   it was built from; the source of every error term must follow from
+///   them (audit A: a computed term rewritten as declared is refused), and a
+///   release can be rebuilt and compared. Error inputs may be unknown.
+pub const RELEASE_SCHEMA_VERSION: u32 = 2;
 impl ModelRelease {
+    /// The build request this release says it came from.
+    pub fn build_request(&self) -> ReleaseBuild {
+        ReleaseBuild {
+            program: self.program.clone(),
+            initial: self.initial.clone(),
+            prior_evidence_hash: self.prior_evidence_hash.clone(),
+            risk_resources: self.risk_resources.clone(),
+            support: self.support.clone(),
+            batch_labels: self.batch_labels.clone(),
+            initial_flow: self.initial_flow.clone(),
+            maximum_market_age_ns: self.maximum_market_age_ns,
+            recovery: self.recovery.clone(),
+            errors: self.errors.clone(),
+            observation_schema: self.observation_schema.clone(),
+        }
+    }
+    /// Rebuilds the release from its own program and error inputs (every
+    /// solve of the build, error re-solves included) and requires the same
+    /// artifact hash. Offline (`verify-release`): as costly as the build.
+    pub fn verify_rebuild(&self) -> Result<()> {
+        self.validate()?;
+        let rebuilt = self.build_request().build()?;
+        if rebuilt.artifact_hash != self.artifact_hash {
+            return Err(
+                "release does not rebuild from its own program and error inputs (value function \
+                 or error terms differ)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    /// The structural part of the provenance check (no solve): the artifact
+    /// is the program's, and each error term has the source its input
+    /// names. Numerical terms can only be the re-solve sources, on this
+    /// domain and this time step.
+    fn validate_provenance(&self) -> Result<()> {
+        use crate::joint::compile::Estimate;
+        use crate::joint::controller::fingerprint;
+        use crate::joint::qvi::ErrorSource;
+        let program = &self.program;
+        let model = program.model()?;
+        let artifact = &self.artifact;
+        if fingerprint(&model)? != fingerprint(&artifact.model)?
+            || fingerprint(&program.binding)? != fingerprint(&artifact.binding)?
+            || fingerprint(&program.execution)? != fingerprint(&artifact.execution)?
+            || fingerprint(&program.domain)? != fingerprint(&artifact.value.domain)?
+            || program.baseline_action != artifact.baseline_action
+            || program.expires_ns != artifact.expires_ns
+            || program.maximum_review_seconds != artifact.maximum_review_seconds
+            || program.clock != artifact.clock
+            || program
+                .adverse_selection
+                .as_ref()
+                .map(|a| &a.estimate_sha256)
+                != artifact.adverse_selection_sha256.as_ref()
+            || artifact.contract_hash.as_ref()
+                != program
+                    .contract
+                    .as_ref()
+                    .map(fingerprint)
+                    .transpose()?
+                    .as_ref()
+        {
+            return Err("release artifact is not the compilation of its program".into());
+        }
+        let error = &artifact.value.error;
+        let domain = &program.domain;
+        let mut refined = domain.clone();
+        for axis in &mut refined.axes {
+            *axis = crate::joint::qvi::refine_axis(axis)?;
+        }
+        refined.maximum_nodes = self.errors.maximum_nodes;
+        let numerical_ok = matches!(
+            error.interpolation.as_ref().map(|t| &t.source),
+            Some(ErrorSource::GridRefinement { nodes, refined_nodes, .. })
+                if *nodes == domain.size()? && *refined_nodes == refined.size()?
+        ) && matches!(
+            error.time_discretization.as_ref().map(|t| &t.source),
+            Some(ErrorSource::TimeStepHalving { time_step, cfl, .. })
+                if *time_step == program.numerical.time_step / 2.0
+                    && *cfl == program.numerical.cfl / 2.0
+        ) && matches!(
+            error.state_truncation.as_ref().map(|t| &t.source),
+            Some(ErrorSource::TruncationExtension { extended_axes, .. })
+                if *extended_axes == crate::joint::compile::truncated_axes(&model, domain)
+        );
+        if !numerical_ok {
+            return Err(
+                "release numerical error terms are not the re-solve estimates of its own domain \
+                 and time step"
+                    .into(),
+            );
+        }
+        let named = [
+            (
+                "action_restriction",
+                &self.errors.action_restriction,
+                &error.action_restriction,
+            ),
+            (
+                "belief_compression",
+                &self.errors.belief_compression,
+                &error.belief_compression,
+            ),
+            ("statistical", &self.errors.statistical, &error.statistical),
+            ("structural", &self.errors.structural, &error.structural),
+            ("event_tail", &self.errors.event_tail, &error.event_tail),
+        ];
+        for (name, input, term) in named {
+            let ok = match (input, term) {
+                (Estimate::Unknown { .. }, None) => true,
+                (Estimate::Declared(bound), Some(term)) => {
+                    term.money == bound.money
+                        && term.source
+                            == ErrorSource::Declared {
+                                evidence_sha256: bound.evidence_sha256.clone(),
+                                description: bound.description.clone(),
+                            }
+                }
+                (Estimate::Computed { .. } | Estimate::Perturbation { .. }, Some(term)) => {
+                    matches!(&term.source, ErrorSource::Declared { description, .. }
+                        if description.starts_with("computed by compile_release"))
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(format!(
+                    "release {name} error term does not follow from its input"
+                ));
+            }
+        }
+        if let Some(accounting) = &program.edge_accounting {
+            let tick = program
+                .contract
+                .as_ref()
+                .ok_or("edge accounting requires the contract")?
+                .units()
+                .tick as f64;
+            if (self.support.minimum_official_mark as f64 / tick) < accounting.minimum_mark_ticks
+                || (self.support.maximum_official_mark as f64 / tick)
+                    > accounting.maximum_mark_ticks
+            {
+                return Err("edge accounting mark range does not cover the release support".into());
+            }
+        }
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
         self.artifact.validate()?;
         self.support.validate_release(&self.artifact, None)?;
-        if self.schema_version != 1
+        if self.schema_version != RELEASE_SCHEMA_VERSION
             || self.artifact_hash != crate::joint::controller::fingerprint(&self.artifact)?
             || self.artifact.contract_hash.is_none()
             || self.maximum_market_age_ns == 0
@@ -675,6 +839,7 @@ impl ModelRelease {
                 );
             }
         }
+        self.validate_provenance()?;
         for mode in &self.artifact.model.modes {
             let flow = mode
                 .flows
@@ -725,12 +890,23 @@ impl ReleaseBuild {
         let artifact = self.program.compile_release(&self.errors)?.artifact;
         self.support
             .validate_release(&artifact, self.program.contract.as_ref())?;
+        // Unknown terms are allowed: the release then admits no new risk
+        // (the gate has no bound). The numerical ones are always computed.
         let unknown = artifact.unknown_value_errors();
-        if !unknown.is_empty() {
-            return Err(format!("release error budget incomplete: {unknown:?}"));
+        if unknown.iter().any(|t| {
+            matches!(
+                *t,
+                "interpolation" | "time_discretization" | "state_truncation"
+            )
+        }) {
+            return Err(format!(
+                "release numerical error terms unknown: {unknown:?}"
+            ));
         }
         let release = ModelRelease {
-            schema_version: 1,
+            schema_version: RELEASE_SCHEMA_VERSION,
+            program: self.program,
+            errors: self.errors,
             artifact_hash: crate::joint::controller::fingerprint(&artifact)?,
             artifact,
             initial: self.initial,
