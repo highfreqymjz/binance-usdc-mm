@@ -49,12 +49,12 @@ FNAME = re.compile(r"^(?P<src>[a-z]+)-(?P<hour>\d{8}-\d{2})-r(?P<run>\d+)\.ndjso
 
 
 # --------------------------------------------------------------------------- files
-def list_files(root, src):
+def list_files(root, src, run=None):
     d = os.path.join(root, src)
     out = []
     for p in glob.glob(os.path.join(d, "%s-*.ndjson.gz" % src)):
         m = FNAME.match(os.path.basename(p))
-        if m:
+        if m and (run is None or m.group("run") == str(run)):
             out.append(((m.group("hour"), int(m.group("run"))), p))
     out.sort()
     return [p for _, p in out]
@@ -618,16 +618,21 @@ def _pct(v, qs=(0.01, 0.1, 0.5, 0.9, 0.99)):
     return ["%.1f" % v[min(len(v) - 1, int(q * len(v)))] for q in qs]
 
 
-def report(root, out=sys.stdout):
-    srcs = [s for s in ("kf", "cb", "ks") if list_files(root, s)]
+LAG_KINDS = ("book", "trade", "heartbeat", "match")
+
+
+def report(root, out=sys.stdout, run=None):
+    srcs = [s for s in ("kf", "cb", "ks") if list_files(root, s, run)]
     w = out.write
-    w("# L2 trial report: %s\n\n" % root)
-    w("| source | files | MB (gz) | messages | span s | msg/s | gaps | reconnects | clock jumps | resyncs | rejected |\n")
-    w("|---|---|---|---|---|---|---|---|---|---|---|\n")
+    w("# L2 trial report: %s%s\n\n" % (root, " (run %s)" % run if run else ""))
+    w("| source | files | MB (gz) | messages | span s | msg/s | gaps | reconnects | lag reconnects | clock jumps | resyncs | rejected |\n")
+    w("|---|---|---|---|---|---|---|---|---|---|---|---|\n")
     lat = {}
     kinds = {}
+    per_conn = {}
     for s in srcs:
-        files = list_files(root, s)
+        files = list_files(root, s, run)
+        per_conn[s] = collections.defaultdict(list)
         size = sum(os.path.getsize(p) for p in files)
         n = 0
         w0 = w1 = None
@@ -649,10 +654,13 @@ def report(root, out=sys.stdout):
                 kinds[s][msg.get("feed") or msg.get("type") or msg.get("channel") or msg.get("event") or msg.get("method")] += 1
                 for k, sym, ex in exchange_times(s, msg):
                     lat[s][k].append((rec["w"] - ex) / 1e6)
+                    if k in LAG_KINDS:
+                        per_conn[s][(rec.get("run_hint"), rec["c"])].append((rec["w"] - ex) / 1e6)
         span = (w1 - w0) / 1e9 if n > 1 else 0
-        w("| %s | %d | %.2f | %d | %.0f | %.1f | %d %s | %d | %d | %d | %d |\n" % (
+        w("| %s | %d | %.2f | %d | %.0f | %.1f | %d %s | %d | %d | %d | %d | %d |\n" % (
             s, len(files), size / 2 ** 20, n, span, n / span if span else 0, mk["gap"],
-            dict(gk) if gk else "", max(0, mk["connect"] - mk["start"]), mk["clock_jump"], mk["resync"], mk["rejected"]))
+            dict(gk) if gk else "", max(0, mk["connect"] - mk["start"]), mk["lag"], mk["clock_jump"],
+            mk["resync"], mk["rejected"]))
     w("\n## Message kinds\n\n")
     for s in srcs:
         w("- %s: %s\n" % (s, ", ".join("%s %d" % kv for kv in kinds[s].most_common())))
@@ -662,8 +670,14 @@ def report(root, out=sys.stdout):
     for s in srcs:
         for k, v in sorted(lat[s].items()):
             w("| %s | %s | %d | %s |\n" % (s, k, len(v), " | ".join(_pct(v))))
+    w("\n## Receive delay per connection (book/trade/heartbeat/match only, ms)\n\n")
+    w("| source | connection | n | p50 | p99 | max |\n|---|---|---|---|---|---|\n")
+    for s in srcs:
+        for (_, c), v in sorted(per_conn[s].items(), key=lambda kv: kv[0][1]):
+            v.sort()
+            w("| %s | %s | %d | %.1f | %.1f | %.1f |\n" % (s, c, len(v), v[len(v) // 2], v[int(0.99 * (len(v) - 1))], v[-1]))
     if "kf" in srcs:
-        rep = KFReplay(iter_records(root, "kf"))
+        rep = KFReplay(iter_records(list_files(root, "kf", run)))
         cons = Consistency(tol_ms=1000)
         for ev in rep:
             cons.feed(ev, rep)
@@ -682,8 +696,8 @@ def report(root, out=sys.stdout):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) == 2 and argv[0] == "report":
-        report(os.path.expanduser(argv[1]))
+    if len(argv) in (2, 3) and argv[0] == "report":
+        report(os.path.expanduser(argv[1]), run=argv[2] if len(argv) == 3 else None)
         return 0
     print(__doc__)
     return 2

@@ -35,7 +35,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from l2book import KrakenSpotBook  # noqa: E402
+from l2book import KrakenSpotBook, exchange_times  # noqa: E402
 
 UA = "market-census/0.2 (public market data research)"
 VERSION = 1
@@ -53,6 +53,8 @@ DEFAULT_KF = ["PF_XBTUSD", "PF_ETHUSD", "PF_SOLUSD", "PF_XRPUSD",
 DEFAULT_CB = ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD"]
 DEFAULT_KS = ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"]
 MAX_KF = 8
+# message kinds (l2book.exchange_times) whose exchange timestamp is the event time
+LAG_KINDS = frozenset(["book", "trade", "heartbeat", "match"])
 
 
 def wall_ns():
@@ -151,6 +153,9 @@ class Source(object):
         self.acks = 0
         self.stats = {"msgs": 0, "bytes": 0, "gaps": 0, "reconnects": 0, "resyncs": 0,
                       "sub_errors": 0, "unparsed": 0}
+        self.lag = [0, 0.0, 0.0]   # receive-delay count, sum, max (s) since the last progress line
+        self.lag_strikes = 0
+        self.lag_disabled = False
 
     def subscribe_msgs(self):
         raise NotImplementedError
@@ -478,7 +483,7 @@ class Recorder(object):
     def __init__(self, sources, out, duration_s=0.0, connect=websockets_connect,
                  wall=wall_ns, mono=mono_ns, run_id=None, stale_s=30.0, ack_timeout_s=15.0,
                  jump_s=2.0, tick_s=1.0, log=None, min_free_gb=1.0, backoff_factory=Backoff,
-                 sleep=asyncio.sleep, writers=None):
+                 sleep=asyncio.sleep, writers=None, lag_s=5.0, lag_hold_s=10.0):
         self.sources = sources
         self.out = out
         self.duration_s = duration_s
@@ -494,6 +499,8 @@ class Recorder(object):
         self.log = log or (lambda s: print(time.strftime("%Y-%m-%d %H:%M:%S ") + s, flush=True))
         self.backoff_factory = backoff_factory
         self.sleep = sleep
+        self.lag_s = lag_s               # receive delay (wall - exchange time) that counts as lagging
+        self.lag_hold_s = lag_hold_s     # ... for this long -> reconnect
         self.writers = writers or dict((s.name, RawWriter(out, s.name, self.run_id)) for s in sources)
         self.conn_no = dict((s.name, 0) for s in sources)
         self.live = {}                   # name -> transport of the current connection
@@ -583,6 +590,8 @@ class Recorder(object):
         last_ping = t0
         acked = False
         ping_n = 0
+        lag_since = None
+        saw_fresh = False
         writer = self.writers[name]
         conn = self.conn_no[name]
         while True:
@@ -622,6 +631,35 @@ class Recorder(object):
                 continue
             for kind, f in src.check(msg, w, raw):
                 self.mark(src, kind, **f)
+            # Receive delay. A connection whose messages arrive ever later (seen live: Kraken
+            # Futures drifting to 30 s behind until the keepalive ping timed out) is useless
+            # for lead-lag work; reconnect once it has been behind lag_s for lag_hold_s.
+            # Tickers are excluded: their timestamps can be the last trade's time (seen up to
+            # ~1 s old on liquid products, older on quiet ones).
+            lag = None
+            for k, _, ex in exchange_times(name, msg):
+                if k in LAG_KINDS:
+                    lag = (w - ex) / 1e9
+            if lag is not None and not src.lag_disabled:
+                ls = src.lag
+                ls[0] += 1
+                ls[1] += lag
+                ls[2] = max(ls[2], lag)
+                if lag > self.lag_s:
+                    if lag_since is None:
+                        lag_since = m
+                    elif (m - lag_since) / 1e9 > self.lag_hold_s:
+                        self.mark(src, "lag", lag_s=round(lag, 3), behind_for_s=round((m - lag_since) / 1e9, 3))
+                        # behind from the first message on, several connections in a row: more
+                        # likely this machine's clock is off than the feed -> stop checking
+                        src.lag_strikes = 0 if saw_fresh else src.lag_strikes + 1
+                        if src.lag_strikes >= 3:
+                            src.lag_disabled = True
+                            self.mark(src, "lag_check_disabled", reason="3 connections lagging from the start; check the clock")
+                        return "lag"
+                else:
+                    lag_since = None
+                    saw_fresh = True
             if not acked and src.acks >= src.expected_acks:
                 acked = True
                 self.mark(src, "subscribed", acks=src.acks, after_s=round((m - t0) / 1e9, 3))
@@ -660,8 +698,11 @@ class Recorder(object):
                 parts = []
                 for s in self.sources:
                     n = s.stats["msgs"]
-                    parts.append("%s %.1f/s gaps=%d rc=%d" % (s.name, (n - last_counts[s.name]) / el,
-                                                            s.stats["gaps"], s.stats["reconnects"]))
+                    lg = s.lag
+                    parts.append("%s %.1f/s gaps=%d rc=%d delay mean %.2fs max %.2fs" % (
+                        s.name, (n - last_counts[s.name]) / el, s.stats["gaps"], s.stats["reconnects"],
+                        lg[1] / lg[0] if lg[0] else float("nan"), lg[2]))
+                    s.lag = [0, 0.0, 0.0]
                     last_counts[s.name] = n
                 self.log("progress: " + " | ".join(parts))
                 last_prog = m

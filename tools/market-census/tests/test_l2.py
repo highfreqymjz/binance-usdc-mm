@@ -572,6 +572,46 @@ class RecorderFake(unittest.TestCase):
         self.assertEqual([(x["mk"], x.get("kind")) for x in marks], [("gap", "book_seq"), ("resync", None)])
 
 
+    def test_lagging_connection_is_replaced(self):
+        made = []
+
+        async def connect(url, ping):
+            n = len(made)
+            hb = []
+            for i in range(40):     # synthetic heartbeats: 20 s old on the first connection only
+                hb += [0.005, {"feed": "heartbeat", "time": None, "lag": 20000 if n == 0 else 0}]
+            ws = FakeWS([{"event": "subscribed", "feed": "heartbeat"}] + hb)
+            made.append(ws)
+            return ws
+        clocks = Clocks()
+        orig = FakeWS.recv
+
+        async def recv(ws):          # stamp heartbeats with the synthetic exchange time
+            x = await orig(ws)
+            d = json.loads(x)
+            if "lag" in d:
+                d["time"] = clocks.wall() // 10 ** 6 - d.pop("lag")
+                return json.dumps(d)
+            return x
+        FakeWS.recv = recv
+        try:
+            async def until(r, c):
+                for _ in range(300):
+                    if len(made) >= 2:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+            r, _ = self.run_rec([rl.KrakenFutures([])], connect, until, clocks=clocks, lag_s=5.0, lag_hold_s=0.05)
+        finally:
+            FakeWS.recv = orig
+        recs = self.records("kf")
+        lag = [x for x in recs if x.get("mk") == "lag"]
+        self.assertEqual(len(lag), 1)
+        self.assertGreater(lag[0]["lag_s"], 19)
+        self.assertEqual([x["reason"] for x in recs if x.get("mk") == "disconnect"][0], "lag")
+        self.assertGreaterEqual(len(made), 2)
+
+
 class BackoffTest(unittest.TestCase):
     def test_exponential_capped_and_reset(self):
         b = rl.Backoff(base=1, cap=8, stable_s=60, rng=lambda: 0.5)
