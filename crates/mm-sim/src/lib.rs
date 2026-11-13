@@ -24,6 +24,7 @@ pub mod oracle;
 pub mod process;
 pub mod runner;
 pub mod scenarios;
+pub mod stats;
 pub mod strategy;
 pub mod venue;
 pub mod world;
