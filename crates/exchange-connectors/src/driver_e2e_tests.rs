@@ -1603,11 +1603,68 @@ fn e2e_light_refreshes_renew_health_between_full_cycles_unverified_live() {
         finished.diagnostics
     );
     let venue = &finished.venue;
-    // Each full cycle reads history once; light refreshes never do. The
-    // stop's own full cycle may add one.
-    let income = venue.count("GET", "/fapi/v1/income");
-    assert!(income >= full && income <= full + 1, "{income} vs {full}");
-    assert_eq!(venue.count("GET", "/fapi/v1/commissionRate"), 1);
+    // Light refreshes never read history, income or the commission rate:
+    // none of those reads falls inside a light refresh (from its start
+    // record, written before its first read, to its end record, written
+    // after its last; cycles never overlap). Counting them against
+    // completed full cycles instead failed on a loaded machine ("6 vs 3"):
+    // a full cycle abandoned after its income read reads it again on the
+    // retry.
+    let mut windows = Vec::new();
+    let mut open = None;
+    for l in &lines {
+        let light = l["values"]["light"] == 1;
+        match l["reason"].as_str() {
+            Some("recovery_started") if light => open = l["wall_ms"].as_u64(),
+            Some("recovery_completed" | "recovery_abandoned" | "recovery_account_changed")
+                if light =>
+            {
+                if let Some(start) = open.take() {
+                    windows.push((start, l["wall_ms"].as_u64().unwrap()));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(windows.len() >= 3, "{windows:?}");
+    let full_only = [
+        "/fapi/v1/income",
+        "/fapi/v1/userTrades",
+        "/fapi/v1/allOrders",
+        "/fapi/v1/commissionRate",
+    ];
+    let inside: Vec<String> = venue
+        .log()
+        .iter()
+        .filter(|r| full_only.contains(&r.path.as_str()))
+        .filter(|r| windows.iter().any(|(a, b)| r.at_ms > *a && r.at_ms < *b))
+        .map(|r| format!("{} at {}", r.path, r.at_ms))
+        .collect();
+    assert!(
+        inside.is_empty(),
+        "{inside:?}\n{windows:?}\n{}",
+        finished.diagnostics
+    );
+    // Each completed full cycle read the income history at least once.
+    assert!(venue.count("GET", "/fapi/v1/income") >= full);
+    // The commission rate is read by the first full cycles only: none
+    // after the first completed one (commission_refresh_ms is 10 minutes).
+    let first_full_ms = lines
+        .iter()
+        .find(|l| l["reason"] == "recovery_completed" && l["values"]["light"] != 1)
+        .and_then(|l| l["wall_ms"].as_u64())
+        .unwrap();
+    let commission: Vec<u64> = venue
+        .log()
+        .iter()
+        .filter(|r| r.path == "/fapi/v1/commissionRate")
+        .map(|r| r.at_ms)
+        .collect();
+    assert!(
+        !commission.is_empty() && commission.iter().all(|at| *at <= first_full_ms),
+        "{commission:?} after {first_full_ms}\n{}",
+        finished.diagnostics
+    );
     assert!(venue.count("GET", "/fapi/v3/account") >= 2 * full + lights);
     // Full cycles at least full_spacing_ms apart (lower bound, measured),
     // until the stop: a clean stop runs one full cycle at once.
