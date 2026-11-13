@@ -472,6 +472,8 @@ pub struct BinanceFeed<P, M> {
     book: Book,
     units: Units,
     clock: u64,
+    /// Exchange time the book became unknown (for `invalid_ms`).
+    invalid_since: Option<u64>,
     stats: BTreeMap<String, u64>,
 }
 impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
@@ -489,6 +491,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
             book: Book::default(),
             units,
             clock: 0,
+            invalid_since: None,
             stats: BTreeMap::new(),
         })
     }
@@ -498,6 +501,24 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
     }
     fn count(&mut self, key: &str) {
         *self.stats.entry(key.into()).or_default() += 1;
+    }
+    /// Book state bookkeeping: exchange ms spent without a valid book
+    /// (`invalid_ms`), from the first invalidation to the next snapshot.
+    fn note_validity(&mut self, events: &[Stamped]) {
+        for e in events {
+            match e.event {
+                Event::Invalid => {
+                    self.invalid_since.get_or_insert(e.t);
+                }
+                Event::Snapshot => {
+                    if let Some(since) = self.invalid_since.take() {
+                        *self.stats.entry("invalid_ms".into()).or_default() +=
+                            e.t.saturating_sub(since);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     fn ticks(&self, atoms: i64) -> i64 {
         atoms / self.units.tick
@@ -533,6 +554,29 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
 }
 impl<P: std::io::BufRead, M: std::io::BufRead> Feed for BinanceFeed<P, M> {
     fn next_events(&mut self) -> Result<Option<Vec<Stamped>>> {
+        let events = self.next_raw()?;
+        if let Some(e) = &events {
+            self.note_validity(e);
+        }
+        Ok(events)
+    }
+    fn book(&self) -> &Book {
+        &self.book
+    }
+    fn valid(&self) -> bool {
+        let b = self.adapter.book();
+        b.invalid.is_none() && b.coverage.is_some()
+    }
+    fn stats(&self) -> BTreeMap<String, u64> {
+        let mut stats = self.stats.clone();
+        if let Some(since) = self.invalid_since {
+            *stats.entry("invalid_ms".into()).or_default() += self.clock.saturating_sub(since);
+        }
+        stats
+    }
+}
+impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
+    fn next_raw(&mut self) -> Result<Option<Vec<Stamped>>> {
         use crate::binance_recording::Record;
         let invalid = self.adapter.book().invalid.is_some();
         let Some(record) = self.reader.next(invalid)? else {
@@ -675,16 +719,6 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Feed for BinanceFeed<P, M> {
                 Ok(Some(out))
             }
         }
-    }
-    fn book(&self) -> &Book {
-        &self.book
-    }
-    fn valid(&self) -> bool {
-        let b = self.adapter.book();
-        b.invalid.is_none() && b.coverage.is_some()
-    }
-    fn stats(&self) -> BTreeMap<String, u64> {
-        self.stats.clone()
     }
 }
 

@@ -830,7 +830,11 @@ mod tests {
     // ending after it are held out whatever the holdout fraction says.
     #[test]
     fn a_shared_split_time_decides_what_is_held_out() {
-        let series = vec![(0..101).map(|i| (i as f64, (i % 7) as f64)).collect::<Vec<_>>()];
+        let series = vec![
+            (0..101)
+                .map(|i| (i as f64, (i % 7) as f64))
+                .collect::<Vec<_>>(),
+        ];
         let own = fit_diffusion(&DiffusionRequest {
             series: series.clone(),
             holdout_fraction: 0.3,
@@ -844,7 +848,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(own.train_increments, 70);
-        assert_eq!((shared.train_increments, shared.holdout_increments), (50, 50));
+        assert_eq!(
+            (shared.train_increments, shared.holdout_increments),
+            (50, 50)
+        );
     }
 
     #[test]

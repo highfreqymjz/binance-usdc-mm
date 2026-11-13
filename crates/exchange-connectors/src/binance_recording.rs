@@ -15,7 +15,7 @@
 //! (`mm_core::facts::Book`), not here. This reader only plays the part the
 //! production stream worker and session play around them:
 //!
-//! - Depth frames wait until a REST snapshot is in hand, as they wait in the
+//! - Depth frames (not book tickers) wait until a REST snapshot is in hand, as they wait in the
 //!   socket while the production session fetches its snapshot after
 //!   connecting. The recorder fetched one after each connection's first
 //!   delta and after each `pu` gap; its `snapshot` marker plays the
@@ -391,7 +391,10 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
         }
         let data = raw.data.ok_or("data line without message")?;
         match source {
-            Source::Public => {
+            // Only depth needs the snapshot: book tickers are delivered as
+            // they arrive, as a production connection delivers them while
+            // its snapshot is fetched.
+            Source::Public if data_is_depth(&data) => {
                 if self.awaiting || self.flushing {
                     if self.held.len() >= self.maximum_held {
                         self.held.pop_front();
@@ -401,6 +404,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
                     return Ok(());
                 }
             }
+            Source::Public => {}
             Source::Market => {
                 if let Some(id) = aggregate_id(&data) {
                     let gap = self.last_aggregate_id.is_some_and(|l| id != l + 1);
@@ -449,6 +453,10 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
             }
         }
     }
+}
+
+fn data_is_depth(raw: &[u8]) -> bool {
+    std::str::from_utf8(raw).is_ok_and(|t| t.contains("\"e\":\"depthUpdate\""))
 }
 
 /// `a` of an `aggTrade` frame (`None` for any other message).
@@ -656,5 +664,18 @@ mod tests {
                 "Public:depth"
             ]
         );
+    }
+
+    // Book tickers are not held for the snapshot (only depth is).
+    #[test]
+    fn book_tickers_pass_while_depth_waits() {
+        let ticker = "{\"stream\":\"dogeusdc@bookTicker\",\"data\":{\"e\":\"bookTicker\",\"u\":5,\"s\":\"DOGEUSDC\",\"b\":\"1.0\",\"B\":\"1\",\"a\":\"1.1\",\"A\":\"1\"}}";
+        let public = [
+            data(1, 10, &depth("DOGEUSDC", 5, 7, 4)),
+            data(1, 20, ticker),
+            snapshot(1, 30, "DOGEUSDC", "{\"lastUpdateId\":6}"),
+        ];
+        let kinds: Vec<String> = all(&public, &[]).iter().map(kind).collect();
+        assert_eq!(kinds, ["Public:other", "Public:snapshot", "Public:depth"]);
     }
 }
