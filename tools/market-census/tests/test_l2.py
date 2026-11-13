@@ -359,6 +359,21 @@ class Queue(unittest.TestCase):
         q.finish(20)                           # window over: behind = 12 - 7
         self.assertEqual(q.behind(), 5)
 
+    def test_trade_arriving_late_is_not_double_counted(self):
+        # live order of arrival: the book delta first, the trade message ~0.7 s later
+        # (receive time); the exchange timestamps of both are equal. Nobody behind us.
+        def run(window):
+            q = lb.QueueEstimate("buy", 100, 1, t=0, level=10, match_ms=window)
+            q.on_level(2000, 6, rx=2050)           # the trade's decrease (4) arrives first
+            q.on_level(2600, 6, rx=2600)           # other activity moves receive time on
+            q.on_trade(2000, 100, 4, "sell", rx=2750)
+            q.finish(2750)
+            return q.ahead
+        self.assertEqual(run(2000), 6)             # matched: 10 - 4
+        # a window shorter than the arrival lag charges the decrease as a cancellation
+        # (nobody behind -> from ahead) and then the trade again: 4 counted twice
+        self.assertEqual(run(250), 2)
+
     def test_trade_through_our_price_fills_completely(self):
         q = lb.QueueEstimate("buy", 100, 3, t=0, level=50)
         q.on_trade(10, 99.5, 0.1, "sell")
@@ -379,6 +394,10 @@ class Queue(unittest.TestCase):
         self.assertEqual(qe.fill_events, [(1020, 1.0, "queue")])
         rep = lb.KFReplay(recs)
         self.assertEqual(lb.estimate_queue(iter(rep), rep, S, "buy", 101, 1, t0=1000), (None, "marketable"))
+        # the same order through the one-pass driver, plus one at 99 that never fills
+        res = lb.estimate_many(lb.KFReplay(recs), S, [(1000, "buy", None, 1), (1000, "buy", 99, 1)], horizon_ms=10 ** 6)
+        got = sorted((p, st, qe.filled if qe else None) for _, _, p, qe, st in res)
+        self.assertEqual(got, [(99, "end", 0.0), (100, "filled", 1.0)])
 
 
 # ------------------------------------------------------------------ recorder with a fake transport

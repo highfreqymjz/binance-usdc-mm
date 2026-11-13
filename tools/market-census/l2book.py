@@ -31,7 +31,11 @@ Queue estimate assumptions (QueueEstimate) -- deliberately unfavourable to us:
     fills us (up to our size); a trade at a price through ours (e.g. a sell below our bid)
     fills us completely. A book that merely crosses our price without a trade does not.
   * Trades and book deltas come from different feeds; a trade and the level decrease it
-    causes are matched if they are within ``match_ms`` of each other (exchange time).
+    causes are matched FIFO by quantity if they ARRIVE within ``match_ms`` of each other
+    (local receive time, default 2000 ms). Measured on the trial (README): the book delta
+    usually arrives first and the trade message up to ~0.75 s later, while their exchange
+    timestamps agree to a few ms. An exchange-time window would expire the decrease before
+    the trade arrives and count the same quantity twice (in our favour).
     Within that window the volume behind us may be under-stated (see README).
 """
 import bisect
@@ -376,7 +380,7 @@ class QueueEstimate(object):
     we join. Times are exchange ms. Feed with ``on_level(t, new_qty)`` for every book change
     at our (side, price) and ``on_trade(t, price, qty, taker_side)`` for every trade."""
 
-    def __init__(self, side, price, qty, t, level, match_ms=250):
+    def __init__(self, side, price, qty, t, level, match_ms=2000):
         if side not in ("buy", "sell"):
             raise ValueError("side must be buy or sell")
         self.side, self.price, self.qty, self.t0 = side, float(price), float(qty), t
@@ -417,8 +421,9 @@ class QueueEstimate(object):
         while self.pend_trade and t - self.pend_trade[0][0] > self.match_ms:
             self.pend_trade.popleft()            # its decrease was netted into an increase
 
-    def on_level(self, t, new_qty):
-        self._expire(t)
+    def on_level(self, t, new_qty, rx=None):
+        rx = t if rx is None else rx
+        self._expire(rx)
         d = float(new_qty) - self.level
         self.level = float(new_qty)
         if d < 0:
@@ -430,11 +435,12 @@ class QueueEstimate(object):
                 if self.pend_trade[0][1] <= 1e-12:
                     self.pend_trade.popleft()
             if dec > 1e-12:
-                self.pend_dec.append([t, dec])
+                self.pend_dec.append([rx, dec])
         self.history.append((t, self.ahead, self.filled))
 
-    def on_trade(self, t, price, qty, taker_side):
-        self._expire(t)
+    def on_trade(self, t, price, qty, taker_side, rx=None):
+        rx = t if rx is None else rx
+        self._expire(rx)
         ours = (self.side == "buy" and taker_side == "sell") or (self.side == "sell" and taker_side == "buy")
         if not ours or self.done:
             return
@@ -460,28 +466,48 @@ class QueueEstimate(object):
                 if self.pend_dec[0][1] <= 1e-12:
                     self.pend_dec.popleft()
             if q > 1e-12:
-                self.pend_trade.append([t, q])
+                self.pend_trade.append([rx, q])
         else:
             return
         self.history.append((t, self.ahead, self.filled))
 
-    def finish(self, t):
-        self._expire(t + self.match_ms + 1 if t is not None else None)
+    def abandon(self):
+        """Stop: forget pending matches without crediting any cancellation (conservative)."""
+        self.pend_dec.clear()
+        self.pend_trade.clear()
+
+    def finish(self, rx):
+        """Settle everything still pending (as if ``match_ms`` had passed after ``rx``)."""
+        self._expire(rx + self.match_ms + 1 if rx is not None else None)
 
 
-def estimate_queue(events, rep, s, side, price, qty, t0, horizon_ms=None, match_ms=250,
+def _invalidating(ev):
+    """'end' for the recorder's own shutdown, 'book_invalid' for a gap/reconnect/clock jump."""
+    if ev.kind == "gap":
+        return "book_invalid"
+    if ev.kind == "marker":
+        k = ev.d.get("mk")
+        if k == "disconnect" and ev.d.get("reason") == "stop" or k == "end":
+            return "end"
+        if k in ("connect", "disconnect", "clock_jump"):
+            return "book_invalid"
+    return None
+
+
+def estimate_queue(events, rep, s, side, price, qty, t0, horizon_ms=None, match_ms=2000,
                    skip_snapshot_trades=True):
     """Place a hypothetical order at exchange time ``t0`` (ms) and follow it through
     ``events`` (an iterator over ``rep``). Returns (QueueEstimate or None, status) where status
     is "filled", "horizon", "end", "book_invalid" (a gap/reconnect made the level unknown)
-    or "marketable" (the price would have crossed the book at placement)."""
+    or "marketable" (the price would have crossed the book at placement).
+
+    Expiry of unmatched decreases runs on local receive time (``ev.w``). When the estimate
+    stops, decreases still waiting for a trade are dropped, not credited as cancellations."""
     qe = None
-    last_t = None
     for ev in events:
         if ev.s != s and ev.kind != "marker":
             continue
-        if ev.t is not None:
-            last_t = ev.t
+        rx = ev.w / 1e6 if ev.w is not None else ev.t
         if qe is None:
             if ev.t is None or ev.t < t0 or not rep.valid[s] or ev.kind not in ("delta", "snapshot", "ticker", "trade"):
                 continue
@@ -492,27 +518,85 @@ def estimate_queue(events, rep, s, side, price, qty, t0, horizon_ms=None, match_
             qe = QueueEstimate(side, price, qty, ev.t, b.qty(side, float(price)), match_ms)
             continue
         if horizon_ms is not None and ev.t is not None and ev.t > qe.t0 + horizon_ms:
-            qe.finish(qe.t0 + horizon_ms)
+            qe.abandon()
             return qe, "horizon"
         if ev.kind == "delta":
             sd, p, q, _ = ev.d
             if sd == side and p == qe.price:
-                qe.on_level(ev.t, q)
+                qe.on_level(ev.t, q, rx)
             else:
-                qe._expire(ev.t)
+                qe._expire(rx)
         elif ev.kind == "trade":
             if skip_snapshot_trades and ev.d["snap"]:
                 continue
-            qe.on_trade(ev.t, ev.d["price"], ev.d["qty"], ev.d["side"])
+            qe.on_trade(ev.t, ev.d["price"], ev.d["qty"], ev.d["side"], rx)
             if qe.done:
                 return qe, "filled"
-        elif ev.kind == "gap" or (ev.kind == "marker" and ev.d.get("mk") in ("connect", "disconnect", "clock_jump")):
-            qe.finish(last_t)
-            return qe, "book_invalid"
+        elif _invalidating(ev):
+            qe.abandon()
+            return qe, _invalidating(ev)
     if qe is not None:
-        qe.finish(last_t)
+        qe.abandon()
         return qe, "end"
     return None, "end"
+
+
+def estimate_many(rep, s, placements, horizon_ms, match_ms=2000, skip_snapshot_trades=True):
+    """One pass over ``rep`` (a fresh KFReplay) following many hypothetical orders on
+    symbol ``s``. placements: iterable of (t0_ms, side, price, qty), sorted by t0; price None =
+    join the best price on our side at placement. Returns [(t0, side, price, QueueEstimate or
+    None, status)] with the statuses of ``estimate_queue``."""
+    todo = collections.deque(sorted(placements, key=lambda x: x[0]))
+    live, out = [], []
+    for ev in rep:
+        if ev.s != s and ev.kind != "marker":
+            continue
+        rx = ev.w / 1e6 if ev.w is not None else ev.t
+        invalid = _invalidating(ev)
+        still = []
+        for item in live:
+            t0, side, price, qe = item
+            if invalid:
+                qe.abandon()
+                out.append((t0, side, price, qe, invalid))
+                continue
+            if ev.t is not None and ev.t > qe.t0 + horizon_ms:
+                qe.abandon()
+                out.append((t0, side, price, qe, "horizon"))
+                continue
+            if ev.kind == "delta":
+                sd, p, q, _ = ev.d
+                if sd == side and p == qe.price:
+                    qe.on_level(ev.t, q, rx)
+                else:
+                    qe._expire(rx)
+            elif ev.kind == "trade" and not (skip_snapshot_trades and ev.d["snap"]):
+                qe.on_trade(ev.t, ev.d["price"], ev.d["qty"], ev.d["side"], rx)
+                if qe.done:
+                    out.append((t0, side, price, qe, "filled"))
+                    continue
+            still.append(item)
+        live = still
+        while todo and ev.t is not None and ev.t >= todo[0][0] and ev.kind in ("delta", "snapshot", "ticker", "trade"):
+            t0, side, price, qty = todo.popleft()
+            if not rep.valid[s]:
+                out.append((t0, side, price, None, "book_invalid"))
+                continue
+            b = rep.books[s]
+            bb, ba = b.best_bid(), b.best_ask()
+            if price is None:
+                price = bb if side == "buy" else ba
+            if price is None or (side == "buy" and ba is not None and price >= ba) or \
+                    (side == "sell" and bb is not None and price <= bb):
+                out.append((t0, side, price, None, "marketable"))
+                continue
+            live.append((t0, side, price, QueueEstimate(side, price, qty, ev.t, b.qty(side, float(price)), match_ms)))
+    for t0, side, price, qe in live:
+        qe.abandon()
+        out.append((t0, side, price, qe, "end"))
+    for t0, side, price, qty in todo:
+        out.append((t0, side, price, None, "end"))
+    return out
 
 
 # --------------------------------------------------------------------------- normalisers
