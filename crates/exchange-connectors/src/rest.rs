@@ -136,7 +136,8 @@ pub fn check_delivery_budget(delivery_budget_ms: u64, round_trip_ms: u64) -> Res
              round trip to the venue ({round_trip_ms} ms) plus {DELIVERY_SCHEDULING_MARGIN_MS} ms \
              scheduling margin ({minimum} ms): no deadman receipt could be confirmed in time. \
              Suggested: delivery_budget_ms = {suggested} (2 x round trip + margin), with \
-             3 x renewal_interval_ms + delivery_budget_ms <= countdown_ms"
+             renewal_interval_ms + 2 x max(renewal_interval_ms, delivery_budget_ms) + \
+             delivery_budget_ms <= countdown_ms"
         ));
     }
     Ok(())

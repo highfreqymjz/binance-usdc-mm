@@ -13,8 +13,10 @@ pub struct Policy {
     pub delivery_budget_ms: u64,
     /// How often the deadman is renewed: a renewal is due this long after
     /// the previous attempt, confirmed or lost. Absent: `default_interval_ms`.
-    /// It must leave `RENEWALS_MAY_BE_LOST` consecutive lost renewals and
-    /// one more delivered within the countdown of the last confirmed one.
+    /// It must leave `RENEWALS_MAY_BE_LOST` consecutive lost renewals (each
+    /// known lost only after its delivery budget) and one more delivered
+    /// within the countdown of the last confirmed one:
+    /// `interval + lost * max(interval, budget) + budget <= countdown`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal_interval_ms: Option<u64>,
 }
@@ -32,15 +34,19 @@ impl Policy {
             return Err("invalid execution safety policy".into());
         }
         // The renewal after the last confirmed one (sent at 0) is due at one
-        // interval, and each lost one delays the next by another: the last
-        // that may still save the countdown is sent at (lost + 1) intervals
-        // and, to be confirmed, is delivered within its budget. Confirmed by
+        // interval. A lost one is known lost only when its delivery budget
+        // has run out, so each loss delays the next attempt by the longer
+        // of the interval and the budget: the last that may still save the
+        // countdown is sent at interval + lost * max(interval, budget) and,
+        // to be confirmed, is delivered within its budget. Confirmed by
         // then, it reached the venue before the countdown that the request
         // at 0 started (no earlier than 0) ran out.
         let interval = self.renewal_interval_ms();
         if interval == 0
             || interval
-                .checked_mul(RENEWALS_MAY_BE_LOST + 1)
+                .max(self.delivery_budget_ms)
+                .checked_mul(RENEWALS_MAY_BE_LOST)
+                .and_then(|t| t.checked_add(interval))
                 .and_then(|t| t.checked_add(self.delivery_budget_ms))
                 .is_none_or(|t| t > self.countdown_ms)
         {
@@ -54,9 +60,21 @@ impl Policy {
     }
     /// The longest interval that survives `RENEWALS_MAY_BE_LOST` lost
     /// renewals: what the countdown leaves after one delivery budget,
-    /// divided by one more than that.
+    /// divided by one more than that, while that is at least the budget;
+    /// otherwise each loss costs a whole budget and the first renewal has
+    /// what the countdown leaves after one more budget than losses (0, and
+    /// refused, when nothing is left).
     pub fn default_interval_ms(&self) -> u64 {
-        self.countdown_ms.saturating_sub(self.delivery_budget_ms) / (RENEWALS_MAY_BE_LOST + 1)
+        let even =
+            self.countdown_ms.saturating_sub(self.delivery_budget_ms) / (RENEWALS_MAY_BE_LOST + 1);
+        if even >= self.delivery_budget_ms {
+            even
+        } else {
+            self.countdown_ms.saturating_sub(
+                self.delivery_budget_ms
+                    .saturating_mul(RENEWALS_MAY_BE_LOST + 1),
+            )
+        }
     }
     pub fn renewal_interval_ms(&self) -> u64 {
         self.renewal_interval_ms

@@ -270,3 +270,56 @@ fn an_isolated_position_is_judged_on_its_own_equity() {
         (account, initial_and_exit)
     );
 }
+
+fn deadman(
+    countdown_ms: u64,
+    delivery_budget_ms: u64,
+    interval: Option<u64>,
+) -> crate::safety::Policy {
+    crate::safety::Policy {
+        provenance: "test".into(),
+        health_ttl_ms: 1_000,
+        countdown_ms,
+        delivery_budget_ms,
+        renewal_interval_ms: interval,
+    }
+}
+/// When the last renewal that can still save the countdown is confirmed:
+/// a lost renewal holds the next one back for a whole delivery budget, so
+/// attempts follow each other by max(interval, budget).
+fn last_confirmed_ms(p: &crate::safety::Policy) -> u64 {
+    let interval = p.renewal_interval_ms();
+    interval
+        + crate::safety::RENEWALS_MAY_BE_LOST * interval.max(p.delivery_budget_ms)
+        + p.delivery_budget_ms
+}
+
+/// Review P10 (deadman): with a delivery budget longer than the renewal
+/// interval, the check (L+1)*interval + budget <= countdown passed
+/// although the third attempt could be confirmed only after the countdown
+/// (1000/300: sent at 833, confirmed by 1133). The default interval and
+/// the check now follow the schedule.
+#[test]
+fn renewals_survive_two_losses_when_the_budget_exceeds_the_interval() {
+    for (countdown, budget) in [(1_000, 300), (5_000, 1_500), (10_000, 100), (10_000, 500)] {
+        let p = deadman(countdown, budget, None);
+        if p.validate().is_ok() {
+            assert!(last_confirmed_ms(&p) <= countdown, "{countdown}/{budget}");
+        }
+        // Every explicit interval that validates survives two losses.
+        for interval in 1..countdown {
+            let p = deadman(countdown, budget, Some(interval));
+            if p.validate().is_ok() {
+                assert!(
+                    last_confirmed_ms(&p) <= countdown,
+                    "{countdown}/{budget}/{interval}"
+                );
+            }
+        }
+    }
+    // 1000/300 still has a schedule that works: 100, then 400, 700, 1000.
+    assert!(deadman(1_000, 300, None).validate().is_ok());
+    assert_eq!(deadman(1_000, 300, None).renewal_interval_ms(), 100);
+    // The repository's configurations keep their intervals.
+    assert_eq!(deadman(10_000, 100, None).renewal_interval_ms(), 3_300);
+}
