@@ -18,7 +18,10 @@
 //! Where the production law leaves venue behaviour undefined, the venue's
 //! matching applies and the event is counted in `venue::Diagnostics`:
 //! an add that would cross (the production model rejects it) is matched as
-//! a marketable limit; a market order larger than the book fills what is
+//! a marketable limit, but the improving-add intensity is built to be
+//! negligible at a one-tick spread, where such an add would cross, and a
+//! test bounds crossing adds below 1% of aggressive events in every G1
+//! scenario; a market order larger than the book fills what is
 //! there (IOC). External liquidity more than `window` ticks behind the touch
 //! is outside the modelled window and pruned (the production model is a
 //! local model with declared coverage; the simulator needs a closed world).
@@ -248,12 +251,17 @@ impl QrHawkesSpec {
         };
         let iw = self.informed_weight;
         let half = self.market_buy_bias / 2.0;
-        // Improving adds need a gap: logit -12 + 10 ln(1 + spread) is about
-        // -5 at one tick and -1 at two.
+        // Improving adds need a gap. At a one-tick spread an improving add
+        // would cross, which the production law does not support (mm-core
+        // rejects such a transition), so its intensity there must be
+        // negligible: logit -67 + 60 ln(1 + spread) is -25.4 at one tick
+        // (about 2e-10 per second at zero reference gap and 0.002 per second
+        // with the reference 20 ticks away, +16 logit units), -1.1 at two
+        // ticks (about 6 per second) and +16 at three.
         let improve = |sign: f64| {
             w(&[
-                (f::CONSTANT, -12.0),
-                (f::LOG_SPREAD, 10.0),
+                (f::CONSTANT, -67.0),
+                (f::LOG_SPREAD, 60.0),
                 (f::REFERENCE_GAP, sign * iw),
             ])
         };
@@ -623,16 +631,26 @@ pub(crate) mod tests {
         let mut g = QrHawkes::new(&spec, 5).unwrap();
         let mut v = venue();
         let mut samples = Vec::new();
+        let mut market_lots = 0i64;
         for s in 1..=240u64 {
             let end = SimTime(s * crate::NANOS_PER_SECOND / 2);
-            while g.step(&mut v, end).unwrap().is_some() {}
+            while let Some(a) = g.step(&mut v, end).unwrap() {
+                if let Exogenous::Market { quantity, .. } = a.event {
+                    market_lots += quantity;
+                }
+            }
             samples.push(v.side_depth(Side::Bid) + v.side_depth(Side::Ask));
         }
         let max = *samples.iter().max().unwrap();
         let min = *samples.iter().min().unwrap();
         assert!(min > 10 && max < 2_000, "depth range {min}..{max}");
-        // The keep-a-lot rule is a rare backstop, not part of the dynamics.
-        assert!(v.diagnostics.truncated_lots <= 2, "{:?}", v.diagnostics);
+        // In default G1 the keep-a-lot rule cuts well under 1% of the
+        // market-order flow (per-scenario bounds are in `scenarios`).
+        assert!(
+            (v.diagnostics.truncated_lots as f64) < 0.01 * market_lots as f64,
+            "{market_lots} market lots, {:?}",
+            v.diagnostics
+        );
         let half = samples.len() / 2;
         let mean = |x: &[i64]| x.iter().sum::<i64>() as f64 / x.len() as f64;
         let (a, b) = (mean(&samples[20..half]), mean(&samples[half..]));
@@ -717,6 +735,61 @@ pub(crate) mod tests {
             "mid {mid} ref {}",
             v.reference
         );
+    }
+
+    /// The production law has no crossing adds (mm-core rejects them as an
+    /// unsupported event), so G1 must give them negligible intensity: in
+    /// every G1 scenario, crossing external limits are under 1% of the
+    /// aggressive events (market orders plus crossing limits), and at a
+    /// one-tick spread the improving-add rate is negligible even with the
+    /// reference five ticks away from the mid.
+    #[test]
+    fn crossing_adds_are_negligible_in_every_g1_scenario() {
+        for s in crate::scenarios::matrix(60) {
+            let crate::runner::ProcessSpec::ModelConsistent(spec) = &s.path.process else {
+                continue;
+            };
+            let (mut markets, mut crossing) = (0u64, 0u64);
+            for seed in 0..3 {
+                let (_, v, events) = run(spec, 100 + seed, 65);
+                markets += events
+                    .iter()
+                    .filter(|a| matches!(a.event, Exogenous::Market { .. }))
+                    .count() as u64;
+                crossing += v.diagnostics.crossing_external_limits;
+            }
+            let share = crossing as f64 / (markets + crossing) as f64;
+            assert!(
+                share < 0.01,
+                "{}: {crossing} crossing adds vs {markets} market orders",
+                s.id
+            );
+        }
+        let spec = QrHawkesSpec::default();
+        let g = QrHawkes::new(&spec, 1).unwrap();
+        let p = g.parameters();
+        let mut v = venue();
+        let mut rng = Random::new(1);
+        // One-tick spread: an external bid at 100_000.
+        v.apply(
+            SimTime(0),
+            Exogenous::Limit {
+                side: Side::Bid,
+                price: 100_000,
+                quantity: 1,
+            },
+            &mut rng,
+        )
+        .unwrap();
+        for gap in [-5, 0, 5] {
+            let mut w = v.clone();
+            w.reference = 100_000 + gap;
+            let f = mirror(&w).unwrap().features().unwrap();
+            let r = g.memory().rates(p, &f).unwrap();
+            for c in [channel::IMPROVE_BID, channel::IMPROVE_ASK] {
+                assert!(r[c] < 0.005, "gap {gap}: channel {c} rate {}", r[c]);
+            }
+        }
     }
 
     #[test]
