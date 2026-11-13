@@ -293,6 +293,53 @@ fn scheduled_probabilities(
     }
     Ok(mass.iter().map(|m| m / total).collect())
 }
+/// The (mode, flow, source) scheduled rows with a fitted weight.
+///
+/// A scheduled row enters the likelihood only through
+/// P_e(i) = W_e,i / sum_e' W_e',i, which is invariant to scaling the row.
+/// If every intercept of a row is free that scale is not identified (and a
+/// ridge would slide it to zero without changing P), so one reference
+/// weight per row must stay fixed; such a row is refused.
+pub(crate) fn scheduled_rows(
+    initial: &Model,
+    parameters: &[RateField],
+) -> Result<BTreeSet<(usize, String, usize)>> {
+    let mut rows = BTreeSet::new();
+    for p in parameters {
+        if let Transition::Scheduled { source, .. } = &p.transition {
+            rows.insert((p.mode, p.flow.clone(), *source));
+        }
+    }
+    for (mode, flow, source) in &rows {
+        let law = initial
+            .modes
+            .get(*mode)
+            .and_then(|m| m.flows.iter().find(|f| &f.id == flow))
+            .and_then(|f| f.scheduled.as_ref())
+            .ok_or("fitted flow has no scheduled law")?;
+        let all_free = law.observations.iter().all(|m| {
+            (0..m.kernel.get(*source).map_or(0, Vec::len)).all(|destination| {
+                parameters.iter().any(|p| {
+                    p.mode == *mode
+                        && &p.flow == flow
+                        && p.coefficient.is_none()
+                        && p.transition
+                            == Transition::Scheduled {
+                                label: m.label.clone(),
+                                source: *source,
+                                destination,
+                            }
+                })
+            })
+        });
+        if all_free {
+            return Err(
+                "scheduled row scale is not identified: keep one reference weight fixed".into(),
+            );
+        }
+    }
+    Ok(rows)
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fitted {
     pub model: Model,
@@ -315,46 +362,7 @@ pub fn fit(request: &Request) -> Result<Fitted> {
     {
         return Err("invalid observed fitting parameters or regularizer".into());
     }
-    // A scheduled row enters the likelihood only through
-    // P_e(i) = W_e,i / sum_e' W_e',i, which is invariant to scaling the row.
-    // If every intercept of a row is free that scale is not identified (and a
-    // ridge would slide it to zero without changing P), so one reference
-    // weight per row must stay fixed.
-    let mut rows = BTreeSet::new();
-    for p in &request.parameters {
-        if let Transition::Scheduled { source, .. } = &p.transition {
-            rows.insert((p.mode, p.flow.clone(), *source));
-        }
-    }
-    for (mode, flow, source) in &rows {
-        let law = request
-            .initial
-            .modes
-            .get(*mode)
-            .and_then(|m| m.flows.iter().find(|f| &f.id == flow))
-            .and_then(|f| f.scheduled.as_ref())
-            .ok_or("fitted flow has no scheduled law")?;
-        let all_free = law.observations.iter().all(|m| {
-            (0..m.kernel.get(*source).map_or(0, Vec::len)).all(|destination| {
-                request.parameters.iter().any(|p| {
-                    p.mode == *mode
-                        && &p.flow == flow
-                        && p.coefficient.is_none()
-                        && p.transition
-                            == Transition::Scheduled {
-                                label: m.label.clone(),
-                                source: *source,
-                                destination,
-                            }
-                })
-            })
-        });
-        if all_free {
-            return Err(
-                "scheduled row scale is not identified: keep one reference weight fixed".into(),
-            );
-        }
-    }
+    let rows = scheduled_rows(&request.initial, &request.parameters)?;
     score(
         &request.initial,
         &request.data,

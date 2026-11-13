@@ -634,6 +634,9 @@ pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
         return Err("invalid program fitting parameters or regularizer".into());
     }
     let template = request.program.model()?;
+    // Scheduled batch weights are identified only up to a row scale (see
+    // `observed_training::scheduled_rows`): refuse an all-free row.
+    super::observed_training::scheduled_rows(&template, &request.parameters)?;
     let cut: Vec<usize> = request
         .data
         .iter()
@@ -718,7 +721,23 @@ pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
             request.maximum_intervals,
         )?
         .log_likelihood;
-        Ok(-ll + request.ridge * x.iter().map(|v| v * v).sum::<f64>())
+        // Ridge on rate fields only: a scheduled weight changes the
+        // likelihood only through P_e = W_e / sum W, so penalising it drives
+        // the row scale (and with a fixed reference weight the fitted label
+        // probabilities) toward zero instead of shrinking an identified rate.
+        let shrink: f64 = request
+            .parameters
+            .iter()
+            .zip(x)
+            .filter(|(p, _)| {
+                !matches!(
+                    p.transition,
+                    super::observed_training::Transition::Scheduled { .. }
+                )
+            })
+            .map(|(_, v)| v * v)
+            .sum();
+        Ok(-ll + request.ridge * shrink)
     })?;
     let (program, model) = decode(&fit.parameters)?;
     let train_ll = score(

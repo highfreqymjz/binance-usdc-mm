@@ -1218,3 +1218,98 @@ fn scheduled_labels_are_smoothed_by_pseudo_counts_and_free_rows_refused() {
     let all = scheduled_request(&["public_batch", "empty_batch", "rare_batch"], 1.0);
     assert!(mm_core::joint::observed_training::fit(&all).is_err());
 }
+
+/// Review #9 on the program fitting path (fitting::fit_program): the
+/// scheduled likelihood depends on batch weights only through
+/// P_e(i) = W_e,i / sum_e' W_e',i, so a ridge on those weights shrinks the
+/// fitted label probabilities toward zero instead of acting on an
+/// identified scale. With one reference weight (empty) fixed, the fitted
+/// public weight must not depend on the ridge, and a row whose every weight
+/// is free must be refused.
+#[test]
+fn program_fit_does_not_ridge_scheduled_batch_weights() {
+    use mm_core::joint::{
+        fitting::{ProgramFitRequest, fit_program},
+        numeric::FitOptions,
+        observed_training::{Received, Sequence},
+    };
+    let mut program = scheduled_program();
+    program.numerical.end = 1.0;
+    let data = vec![Sequence {
+        initial: State {
+            mode: 0,
+            coordinates: vec![0.5],
+        },
+        start: 0.,
+        received: (1..=8)
+            .map(|i| Received {
+                end: i as f64 * 0.02,
+                flow: "keep".into(),
+                label: Some(
+                    if i % 4 == 0 {
+                        "empty_batch"
+                    } else {
+                        "public_batch"
+                    }
+                    .into(),
+                ),
+                features: vec![],
+            })
+            .collect(),
+        observation: vec![],
+        initial_features: vec![],
+    }];
+    let request = |fields: &[&str], ridge: f64| ProgramFitRequest {
+        program: program.clone(),
+        data: data.clone(),
+        parameters: fields.iter().map(|l| scheduled_field(l)).collect(),
+        propagation: Propagation {
+            maximum_step: 0.01,
+            maximum_steps: 100,
+            tolerance: 1e-9,
+        },
+        maximum_intervals: 8,
+        options: FitOptions {
+            iterations: 400,
+            initial_step: 0.5,
+            parameter_tolerance: 1e-7,
+            objective_tolerance: 1e-14,
+        },
+        ridge,
+        holdout_fraction: 0.25,
+    };
+    let public = |ridge: f64| {
+        let fit = fit_program(&request(&["public_batch"], ridge)).unwrap();
+        fit.program.modes[0].flows[0]
+            .scheduled
+            .as_ref()
+            .unwrap()
+            .observations
+            .iter()
+            .find(|m| m.label == "public_batch")
+            .unwrap()
+            .kernel[0][0]
+            .intercept
+    };
+    let (free, ridged) = (public(0.0), public(10.0));
+    assert!(free > 0.0);
+    assert!(
+        (free - ridged).abs() < 1e-9 * free.max(1.0),
+        "ridge moved P: {free} vs {ridged}"
+    );
+    // Every weight of source row 0 (both labels, both destinations) free.
+    let mut all = request(&[], 1.0);
+    for label in ["public_batch", "empty_batch"] {
+        for destination in 0..2 {
+            let mut f = scheduled_field(label);
+            f.transition = mm_core::joint::observed_training::Transition::Scheduled {
+                label: label.into(),
+                source: 0,
+                destination,
+            };
+            all.parameters.push(f);
+        }
+    }
+    let e = fit_program(&all).unwrap_err();
+    assert!(e.contains("not identified"), "{e}");
+}
