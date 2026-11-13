@@ -31,6 +31,7 @@ fn health() -> AccountHealth {
         mark_price: 500,
         equity: 10_000_000,
         free_margin: 10_000_000,
+        position_equity: None,
         reconciled_position: 0,
         facts_version: 1,
         public_valid_until_ns: 1_000_000_000,

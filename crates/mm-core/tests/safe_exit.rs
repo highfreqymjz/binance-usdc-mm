@@ -91,6 +91,7 @@ fn health(engine: &Engine, now: u64) -> AccountHealth {
         mark_price: 500,
         equity: 10_000_000,
         free_margin: 10_000_000,
+        position_equity: None,
         reconciled_position: engine.state().ledger.position,
         facts_version: engine.state().sequence + 1,
         public_valid_until_ns: until,

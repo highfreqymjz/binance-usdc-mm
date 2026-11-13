@@ -135,6 +135,20 @@ fn account_cash_is_the_settlement_wallet_not_the_isolated_wallet() {
     assert_eq!(o.equivalent_cash_tolerance, 1 + 2);
     // marginBalance rounded down; availableBalance (126.72...) capped at it.
     assert_eq!((o.equity, o.free_margin), (1_031_234, 1_031_234));
+    // Review P10: the isolated position is margined by its own
+    // isolatedWallet (documented "0") plus unRealizedProfit (0.76427700),
+    // each rounded down: 0.7642, not the account's 103.12 margin balance.
+    assert_eq!(o.position_equity, Some(7_642));
+    let mut isolated: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+    isolated[0]["isolatedWallet"] = json!("1.23456789");
+    let isolated = serde_json::to_vec(&isolated).unwrap();
+    let o = exchange_connectors::account::decode(&b, &account, &isolated).unwrap();
+    assert_eq!(o.position_equity, Some(12_345 + 7_642));
+    // An open position without its isolated wallet is refused.
+    let mut missing: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+    missing[0].as_object_mut().unwrap().remove("isolatedWallet");
+    let missing = serde_json::to_vec(&missing).unwrap();
+    assert!(exchange_connectors::account::decode(&b, &account, &missing).is_err());
     // No settlement asset, or two rows of it: refused.
     for assets in [
         json!([]),

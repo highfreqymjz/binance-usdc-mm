@@ -174,6 +174,7 @@ fn reconcile(engine: &mut Engine, now: u64) {
             mark_price: 1005,
             equity: 10_000_000,
             free_margin: 10_000_000,
+            position_equity: None,
             reconciled_position: 0,
             facts_version: engine
                 .state()
@@ -692,6 +693,7 @@ fn model_outage_withdraws_a_resting_quote_through_the_session() {
             mark_price: 1005,
             equity: 10_000_000,
             free_margin: 10_000_000,
+            position_equity: None,
             reconciled_position: 0,
             facts_version,
             public_valid_until_ns: 100_000_000,

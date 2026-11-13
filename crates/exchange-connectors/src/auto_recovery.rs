@@ -681,6 +681,7 @@ impl Recovery {
                         mark_price: self.mark.ok_or("mark absent")?,
                         equity: after.equity,
                         free_margin: after.free_margin,
+                        position_equity: after.position_equity,
                         reconciled_position: after.position,
                         facts_version: version,
                         public_valid_until_ns: public_until,

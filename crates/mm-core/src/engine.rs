@@ -38,7 +38,9 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   transfers, conversions or bonuses, left out of the loss limit); a
 ///   delivered time is matched to the clock in integer nanoseconds
 ///   (`same_instant`), and `Event::ContinuousEvidence` may carry `now_ns`;
-///   the fee gate admits a quote that only reduces inventory on its own leg.
+///   the fee gate admits a quote that only reduces inventory on its own leg;
+///   `AccountHealth` may carry `position_equity` (an isolated position's own
+///   equity, held against maintenance plus the exit reserve).
 pub const STATE_VERSION: u32 = 8;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
@@ -133,6 +135,14 @@ pub struct AccountHealth {
     pub mark_price: i64,
     pub equity: i128,
     pub free_margin: i128,
+    /// The bound position's own equity when the venue margins it in
+    /// isolation (Binance ISOLATED: the position's `isolatedWallet` plus
+    /// `unRealizedProfit`), in money atoms: what the venue liquidates on.
+    /// It must cover maintenance plus the exit reserve
+    /// (`Contract::maintenance_and_exit`). None when the account's `equity`
+    /// margins the position (cross margin). Left out when None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_equity: Option<i128>,
     pub reconciled_position: i64,
     pub facts_version: u64,
     pub public_valid_until_ns: u64,
@@ -752,6 +762,10 @@ impl State {
         if margin > h.equity || margin.saturating_sub(existing_margin) > h.free_margin {
             return Err("reachable prefix violates account margin".into());
         }
+        let (own, needed) = self.position_margin(h, position_notional)?;
+        if own < needed {
+            return Err("position equity below its margin requirement".into());
+        }
         // Trading wealth: transfers in or out neither widen nor use up the
         // mandate (`Ledger::trading_wealth`).
         let wealth = self
@@ -769,6 +783,16 @@ impl State {
             return Err("wealth loss mandate exceeded".into());
         }
         Ok(())
+    }
+    /// The equity that margins the open position and what it must cover:
+    /// an isolated position's own equity against maintenance plus the exit
+    /// reserve, or (cross margin) the account equity against the required
+    /// margin.
+    fn position_margin(&self, h: &AccountHealth, notional: i128) -> Result<(i128, i128)> {
+        Ok(match h.position_equity {
+            Some(own) => (own, self.config.contract.maintenance_and_exit(notional)?),
+            None => (h.equity, self.config.contract.required_margin(notional)?),
+        })
     }
     /// Side-effect-free FSM/prefix compilation for the controller. Does not
     /// admit a send, consume a request token or mutate the authoritative state.
@@ -2435,6 +2459,7 @@ impl State {
                         .checked_abs()
                         .ok_or("position overflow")?,
                 )?;
+                let (isolated_equity, maintenance_and_exit) = self.position_margin(h, notional)?;
                 self.safety.health = Some(crate::safety::Health {
                     observed_at_ms: h.observed_ns / 1_000_000,
                     public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
@@ -2446,8 +2471,8 @@ impl State {
                     book_sequence: h.book_sequence,
                     mark: h.mark_price,
                     rules_version: self.config.contract.identity.rules_version,
-                    isolated_equity: h.equity,
-                    maintenance_and_exit: self.config.contract.required_margin(notional)?,
+                    isolated_equity,
+                    maintenance_and_exit,
                     free_margin: h.free_margin,
                 });
                 // Account facts are evidence. An exhausted loss or margin

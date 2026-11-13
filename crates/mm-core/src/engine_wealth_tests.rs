@@ -218,3 +218,55 @@ fn a_passive_reduce_pays_its_own_leg_not_a_round_trip() {
     // A buy adds to the long: the round-trip gate as before.
     assert!(gated(0, 2).fee_gate(&post(1, 200_000, 1)).is_err());
 }
+
+fn health(equity: i128, position_equity: Option<i128>) -> AccountHealth {
+    AccountHealth {
+        observed_ns: 1,
+        valid_until_ns: 2,
+        mark_price: 1_000_000,
+        equity,
+        free_margin: equity,
+        position_equity,
+        reconciled_position: 0,
+        facts_version: 1,
+        public_valid_until_ns: 2,
+        private_valid_until_ns: 2,
+        strategy_valid_until_ns: 2,
+        transport_valid_until_ns: 2,
+        book_epoch: 1,
+        book_sequence: 1,
+    }
+}
+
+/// Review P10 (isolated margin): Binance liquidates an isolated position
+/// on its own isolated wallet plus unrealized PnL, not on the account's
+/// margin balance. A 1 BTC long at 100000.0 (example contract: 10% initial,
+/// 1% maintenance, 1% exit reserve) in a much larger account is unsound
+/// once its own equity is below maintenance plus the exit reserve, and
+/// sound at the initial margin it opened with.
+#[test]
+fn an_isolated_position_is_judged_on_its_own_equity() {
+    let s = state();
+    let notional = s.config.contract.notional(1_000_000, 1_000).unwrap();
+    let maintenance_and_exit = s.config.contract.maintenance_and_exit(notional).unwrap();
+    let initial_and_exit = s.config.contract.required_margin(notional).unwrap();
+    assert!(maintenance_and_exit < initial_and_exit);
+    // The account's margin balance is large; the isolated position's own
+    // equity is just below maintenance and exit: not sound.
+    let account = 100 * initial_and_exit;
+    let h = health(account, Some(maintenance_and_exit - 1));
+    assert_eq!(
+        s.position_margin(&h, notional).unwrap(),
+        (maintenance_and_exit - 1, maintenance_and_exit)
+    );
+    // At the initial margin it is sound, though below initial + exit.
+    let h = health(account, Some(initial_and_exit - notional / 100));
+    let (own, needed) = s.position_margin(&h, notional).unwrap();
+    assert!(own >= needed);
+    // Cross margin (no position equity): the account equity, as before.
+    let h = health(account, None);
+    assert_eq!(
+        s.position_margin(&h, notional).unwrap(),
+        (account, initial_and_exit)
+    );
+}
