@@ -130,7 +130,13 @@ pub fn rollout(
         }
         let event = p.sample(&s, &action, age, &mut rng)?;
         let mut deadline = policy.resolution_end;
-        if s.time < policy.session_end {
+        // session_end is a management boundary for resting orders (the policy
+        // may cancel there). A Post is a command already sent: its
+        // acknowledgement, fills or rejection evolve under the same kernel
+        // (design 7: M_a u = r_send + u(Gamma_pending(S, a))), so its first
+        // boundary is bounded only by resolution_end. Truncating it at
+        // session_end discarded the draw and scored the path as Wait.
+        if s.time < policy.session_end && !matches!(action, Action::Post { .. }) {
             deadline = deadline.min(policy.session_end);
         }
         if action == Action::Keep
