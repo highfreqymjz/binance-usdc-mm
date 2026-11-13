@@ -1851,6 +1851,7 @@ impl ValueFunction {
                         self,
                         w,
                         model,
+                        &version,
                         layer,
                         node,
                         maximum_step,
@@ -2100,6 +2101,7 @@ fn gate_margins(
     value: &ValueFunction,
     restricted: &ValueFunction,
     model: &impl InformationModel,
+    version: &str,
     time: f64,
     state: &State,
     review: f64,
@@ -2112,14 +2114,13 @@ fn gate_margins(
     if dt <= 0.0 || time + dt == time {
         return Ok(margins);
     }
-    let version = model.version()?;
-    let w = match restricted.value(time, state, &version) {
+    let w = match restricted.value(time, state, version) {
         Ok(w) => finite(w)?,
         Err(error) if error.contains("value support") => return Ok(margins),
         Err(error) => return Err(error),
     };
     let batches = model.batches(time, state)?;
-    let candidates = match value.candidates(model, &version, time, state, dt, review, &batches) {
+    let candidates = match value.candidates(model, version, time, state, dt, review, &batches) {
         Ok(c) => c,
         Err(error) if error.contains("value support") => return Ok(margins),
         Err(error) => return Err(error),
@@ -2207,6 +2208,9 @@ pub struct Gated<'a, M> {
     pub baseline: &'a str,
     /// Whether action `id` adds risk at `state` (offline rule).
     pub increases_risk: &'a dyn Fn(&State, &str) -> Result<bool>,
+    /// The model version (a fingerprint of the whole model: computed once,
+    /// not at every admission).
+    version: String,
     /// The eroded admissions of the last (time, state) asked: the solver
     /// asks flows, batches and interventions of a node in turn.
     last: std::cell::RefCell<Option<(f64, State, std::collections::BTreeSet<String>)>>,
@@ -2242,6 +2246,7 @@ impl<'a, M: InformationModel> Gated<'a, M> {
             return Err("restricted value of another model or mesh".into());
         }
         Ok(Self {
+            version: model.version()?,
             model,
             value,
             restricted,
@@ -2270,6 +2275,7 @@ impl<'a, M: InformationModel> Gated<'a, M> {
             self.value,
             self.restricted,
             self.model,
+            &self.version,
             time,
             &state,
             self.review,

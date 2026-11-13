@@ -331,6 +331,10 @@ fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
     }
     // The gated value for these budgets (as the release solves it).
     artifact.gated_value = artifact.solve_gated(&program.numerical).unwrap();
+    // Û gets the same test-only budget of its own (unknown, no new risk).
+    if let Some(gated) = artifact.gated_value.as_mut() {
+        gated.value.error = test_only_error_budget(1e-6);
+    }
     let model_hash = fingerprint(&artifact.model).unwrap();
     engine.install_continuous(artifact, vec![1.]).unwrap();
     let delivered = Delivered {

@@ -241,6 +241,39 @@ pub fn estimate_release_errors(
     // solved once both budgets are final (`qvi::Gated`); with either
     // unknown there is none and the gate admits no new risk.
     artifact.gated_value = artifact.solve_gated(options)?;
+    // Û's own budget B_U, by the same estimates on the gated problem
+    // (refined mesh, halved step, widened axes, split online substeps; the
+    // declared terms are the release's). It bounds how far the gated
+    // policy can fall below the no-new-risk value, W − (B_W + B_U) (see
+    // `qvi::Gated`); while it is unknown the gate admits no new risk.
+    if let (Some(gated), Some(restricted)) = (&artifact.gated_value, &artifact.restricted_value) {
+        let risk = |state: &qvi::State, id: &str| artifact.adds_risk_offline(state.mode, id);
+        let model = qvi::Gated::new(
+            &artifact.model,
+            &artifact.value,
+            restricted,
+            gated.admission_bound,
+            review,
+            &artifact.baseline_action,
+            &risk,
+        )?;
+        let risk_axes = artifact.model.risk_budgets.iter().map(|b| b.axis).collect();
+        let error = estimate_model_errors(
+            &model,
+            &risk_axes,
+            &gated.value,
+            options,
+            review,
+            estimation,
+        )
+        .map_err(|e| format!("gated value: {e}"))?;
+        artifact
+            .gated_value
+            .as_mut()
+            .ok_or("gated value vanished")?
+            .value
+            .error = error;
+    }
     Ok(())
 }
 fn estimate_model_errors(

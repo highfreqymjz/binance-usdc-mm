@@ -79,9 +79,13 @@ fn artifact(reward: f64, error: Option<ErrorBudget>) -> Artifact {
     if let Some(error) = error {
         artifact.value.error = error.clone();
         // The no-new-risk value gets the same test-only budget.
-        artifact.restricted_value.as_mut().unwrap().error = error;
-        // The gated value is solved for these budgets (as the release does).
+        artifact.restricted_value.as_mut().unwrap().error = error.clone();
+        // The gated value is solved for these budgets (as the release does)
+        // and gets the same test-only budget of its own.
         artifact.gated_value = artifact.solve_gated(&program.numerical).unwrap();
+        if let Some(gated) = artifact.gated_value.as_mut() {
+            gated.value.error = error;
+        }
     }
     artifact
 }
@@ -207,4 +211,30 @@ fn a_scheduled_batch_longer_than_the_review_bound_is_refused_at_build() {
     program.maximum_review_seconds = 0.01;
     let refused = program.compile().unwrap_err();
     assert!(refused.contains("review"), "{refused}");
+}
+
+/// The gated value Û carries its own error budget (fourth solver round,
+/// item 2); while any of its terms is unknown no new risk is admitted, as
+/// for the value and the restricted value.
+#[test]
+fn a_gated_value_with_an_unknown_budget_admits_no_new_risk() {
+    let mut artifact = artifact(100.0, Some(errors(1e-6, 1e-6)));
+    let decision = decide(&artifact);
+    assert!(
+        matches!(&decision.choice, Choice::Intervene(id) if id == "post"),
+        "{decision:?}"
+    );
+    artifact
+        .gated_value
+        .as_mut()
+        .unwrap()
+        .value
+        .error
+        .online_step = None;
+    let decision = decide(&artifact);
+    assert!(
+        matches!(&decision.choice, Choice::Wait(id) if id == "keep"),
+        "{decision:?}"
+    );
+    assert!(artifact.validate().is_ok());
 }

@@ -2498,3 +2498,67 @@ fn a_face_posterior_keeps_its_flow_whatever_the_size_of_the_drift() {
     assert!(failures.is_empty(), "{failures:?}");
     assert!(lost.is_empty(), "{lost:?}");
 }
+
+// ---------------------------------------------------------------------------
+// The gated value's own error budget (fourth solver round, item 2).
+
+/// Releases `program` and checks Û's budget B_U: every term known and
+/// carrying its source, inside the artifact identity, and the gated policy
+/// from `mode` worth at least W − (B_W + B_U), the bound of `qvi::Gated`.
+fn gated_budget_case(name: &str, problem: &Finite, program: &Program, horizon: f64, mode: usize) {
+    let steps = 40_000;
+    let r = release_declaring(program, 0.002);
+    let u = &r.artifact.gated_value.as_ref().expect("gated value").value;
+    assert!(
+        u.error.unknown_terms().is_empty(),
+        "{name}: unknown gated budget terms {:?}",
+        u.error.unknown_terms()
+    );
+    u.error.validate().unwrap();
+    let b_u = u.error.total().unwrap();
+    let hash = mm_core::joint::controller::fingerprint(&r.artifact).unwrap();
+    let mut other = r.artifact.clone();
+    other
+        .gated_value
+        .as_mut()
+        .unwrap()
+        .value
+        .error
+        .interpolation
+        .as_mut()
+        .unwrap()
+        .money += 1.0;
+    assert_ne!(
+        mm_core::joint::controller::fingerprint(&other).unwrap(),
+        hash,
+        "{name}: the gated budget is outside the artifact identity"
+    );
+    let reference = problem.solve(horizon, steps);
+    let restricted = without_risk(problem, &r.artifact).solve(horizon, steps);
+    let (_, regret) = finite_regret(&r, problem, horizon, steps, &reference);
+    let gated = reference.value(0.0, mode) - regret[mode];
+    println!(
+        "{name}: B_V {:.3e} B_W {:.3e} B_U {b_u:.3e}; gated policy {gated:.4}; no-new-risk {:.4}",
+        r.total,
+        r.restricted_total,
+        restricted.value(0.0, mode)
+    );
+    assert!(
+        gated >= restricted.value(0.0, mode) - (r.restricted_total + b_u),
+        "{name}: the gated policy is worth {gated}, below W − (B_W + B_U) = {}",
+        restricted.value(0.0, mode) - (r.restricted_total + b_u)
+    );
+}
+/// Û gets its own budget B_U by the same three numerical estimates as V̂
+/// and Ŵ (refined mesh, halved step, widened axes, plus the split online
+/// substeps; the declared terms are the release's); it is part of the
+/// artifact and its hash, and the gated policy keeps W − (B_W + B_U).
+#[test]
+fn the_gated_value_carries_its_own_budget_and_bounds_the_gated_policy() {
+    let d = problem_d();
+    let program = finite_program(&d, &[2, 1, 0], &d_plan, D_HORIZON, D_STEP, D_REVIEW);
+    gated_budget_case("d", &d, &program, D_HORIZON, 0);
+    let e = problem_e();
+    let program = finite_program(&e, &[3, 2, 1, 0], &e_plan, E_HORIZON, E_STEP, E_REVIEW);
+    gated_budget_case("e", &e, &program, E_HORIZON, 1);
+}

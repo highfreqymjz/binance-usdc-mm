@@ -238,8 +238,9 @@ pub struct Artifact {
     /// gate admits there, solved with the gate bound `admission_bound`
     /// (B_V + B_W of the released budgets). The online decision ranks every
     /// candidate with Û, so it never counts on an action the gate refuses
-    /// later. `None` (or a bound other than the release's) admits no new
-    /// risk.
+    /// later. Its own error budget B_U is estimated like the other two
+    /// (`compile::estimate_release_errors`). `None`, a bound other than the
+    /// release's, or an unknown B_U admits no new risk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gated_value: Option<GatedValue>,
     pub binding: Binding,
@@ -593,10 +594,13 @@ impl Artifact {
             baseline: &self.baseline_action,
             value_bound,
             restricted,
+            // Û only when solved for this bound and with its own budget B_U
+            // known: B_U bounds the gated policy against the no-new-risk
+            // value (`qvi::Gated`); unknown, no new risk is admitted.
             gated: self.gated_bound().and_then(|bound| {
                 self.gated_value
                     .as_ref()
-                    .filter(|u| u.admission_bound == bound)
+                    .filter(|u| u.admission_bound == bound && u.value.error.total().is_some())
                     .map(|u| &u.value)
             }),
             increases_risk,
@@ -608,9 +612,10 @@ impl Artifact {
         Some(self.value.error.total()? + w)
     }
     /// The gated value Û (`qvi::Gated`) for the current budgets, solved on
-    /// the released mesh with `options` (its own error budget unknown
-    /// until estimated). `None` when either budget is unknown or there is
-    /// no restricted value: the gate then admits no new risk.
+    /// the released mesh with `options` (its own error budget B_U unknown
+    /// until estimated, and the gate admits no new risk until it is). `None`
+    /// when either budget is unknown or there is no restricted value: the
+    /// gate then admits no new risk.
     pub fn solve_gated(&self, options: &qvi::Options) -> Result<Option<GatedValue>> {
         let (Some(bound), Some(restricted)) = (self.gated_bound(), &self.restricted_value) else {
             return Ok(None);
