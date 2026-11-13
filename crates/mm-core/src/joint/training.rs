@@ -1637,3 +1637,92 @@ mod rewarm_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod pilot_wiring_tests {
+    use super::*;
+    use crate::joint::inference::PrivateEvidence;
+    use crate::joint::inference::tests::{budget, market, model};
+    use crate::joint::market::OrderKey;
+
+    /// Reviewer test for the wiring of the pilot gate inside `fit_aggregated`
+    /// (the binomial tests only cover `pilot_admits` in isolation).
+    ///
+    /// One batch reports the own lot filled by r = 0.83: a path matches iff
+    /// its fill happened, q = 1 - exp(-0.5 r) = 0.34, all matching paths have
+    /// equal weight, so ESS = K ~ Binomial(64, q) with N q = 21.7 next to the
+    /// gate K >= 22 (v = 1/K - 1/N <= 0.03). The pilot stream and the estimate
+    /// stream then disagree on admission for many seeds. The fit must be
+    /// admitted exactly when the PILOT stream admits the starting point:
+    /// never by the estimate's own count (selection on the estimate, bias
+    /// +0.13 nats here), never without a gate, never by both.
+    #[test]
+    fn aggregated_fit_is_admitted_by_the_pilot_stream_only() {
+        let initial = model();
+        let belief = Belief::new(&initial, market(), &budget()).unwrap();
+        let received = 0.83;
+        let observation = Observation {
+            local_sequence: 1,
+            received_at: received,
+            source_lower: received,
+            source_upper: received,
+            depth: vec![],
+            trades: vec![],
+            private: vec![PrivateEvidence {
+                key: OrderKey {
+                    id: 1,
+                    generation: 0,
+                },
+                cumulative: 1,
+            }],
+            source: "private".into(),
+            latency_features: vec![],
+        };
+        let paths = 64;
+        let admitted = |stream: u64| -> bool {
+            let mut b = rewarm(&belief, &initial).unwrap();
+            let d = b
+                .update(
+                    &initial,
+                    &observation,
+                    paths,
+                    &mut Random::new(stream),
+                    &budget(),
+                )
+                .unwrap();
+            1.0 / d.effective_samples - 1.0 / paths as f64 <= MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE
+        };
+        let options = FitOptions {
+            iterations: 1,
+            initial_step: 1e-3,
+            parameter_tolerance: 1e-4,
+            objective_tolerance: 0.0,
+        };
+        let (mut pilot_only, mut estimate_only) = (0, 0);
+        for seed in 0..24u64 {
+            let by_pilot = admitted(pilot_seed(seed));
+            let by_estimate = admitted(seed);
+            let fit = fit_aggregated(
+                &initial,
+                &belief,
+                std::slice::from_ref(&observation),
+                paths,
+                seed,
+                &options,
+                &budget(),
+            );
+            assert_eq!(
+                fit.is_ok(),
+                by_pilot,
+                "seed {seed}: pilot admits {by_pilot}, estimate stream admits {by_estimate}"
+            );
+            pilot_only += usize::from(by_pilot && !by_estimate);
+            estimate_only += usize::from(!by_pilot && by_estimate);
+        }
+        // Both disagreements occur, so the three wrong wirings are told apart.
+        assert!(
+            pilot_only > 0 && estimate_only > 0,
+            "{pilot_only} {estimate_only}"
+        );
+    }
+}
