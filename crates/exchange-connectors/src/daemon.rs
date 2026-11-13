@@ -2095,9 +2095,6 @@ pub(crate) fn run_stoppable(
                                     ),
                             );
                         }
-                        if engine.commit_due() || journal.with(|j| Ok(j.commit_due()))? {
-                            commit(&journal, &mut engine)?;
-                        }
                         if let Err(reason) = applied {
                             let private = record.kind.starts_with("private");
                             runlog.emit(

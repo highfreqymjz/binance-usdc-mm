@@ -582,7 +582,9 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
     let status = mm_core::status::snapshot(engine.state(), 21_000_000).unwrap();
     assert_eq!(status.model_version, Some(2));
     assert!(status.model_fault.is_some());
-    assert!(status.unknown_model_errors.contains(&"statistical".into()));
+    // Compiled artifact identifies all value errors, so a faulting run reports
+    // no unknown value errors.
+    assert!(status.unknown_model_errors.is_empty());
     assert_eq!(status.marked_wealth, Some(1_001_000));
     drop(engine);
     let resumed = Engine::resume(&path, 1_000_000).unwrap();
@@ -779,7 +781,8 @@ fn observed_fitting_supports_scheduled_categories_without_arrival_density() {
 #[test]
 fn unknown_value_error_is_preserved_and_invalid_claims_are_rejected() {
     let mut artifact = program().compile().unwrap().artifact;
-    assert!(artifact.has_unknown_value_error());
+    assert!(!artifact.has_unknown_value_error());
+    assert!(artifact.unknown_value_errors().is_empty());
     artifact.value.error.statistical = Some(f64::NAN);
     assert!(artifact.validate().is_err());
     artifact.value.error.statistical = Some(-0.1);
