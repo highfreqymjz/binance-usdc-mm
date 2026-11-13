@@ -377,6 +377,69 @@ fn rollout_settles_a_sweep_beyond_the_modelled_depth_adversely() {
     assert!(report.holdout.depth_support_exits > 0);
 }
 
+/// Review gap: the adverse settlement takes the minimum over the four
+/// subsets {none, all resting own bids, all resting own asks, both} filling
+/// at their limits (maker 0.001), the position closed at the worst
+/// supported price (bid_floor 98 long, ask_ceiling 102 short, taker 0.002);
+/// keeping only "none" passed every test because no fixture settled with
+/// resting orders. One own bid at 99 and one own ask at 101 rest when the
+/// first sweep leaves the modelled depth (cash 10 000, mark 100):
+///   long 1:  none 98 - 0.196 - 100 = -2.196, bids (long 2)
+///            -99.099 + 196 - 0.392 - 100 = -3.491, asks (flat) +0.899,
+///            both (long 1) -99.099 + 100.899 + 98 - 0.196 - 100 = -0.396;
+///   short 1: none -102 - 0.204 + 100 = -2.204, bids (flat) +0.901,
+///            asks (short 2) 100.899 - 204 - 0.408 + 100 = -3.509,
+///            both (short 1) -99.099 + 100.899 - 102 - 0.204 + 100 = -0.404,
+/// so the settlement is -3.491 (all bids fill) and -3.509 (all asks fill).
+#[test]
+fn adverse_settlement_fills_the_worst_subset_of_resting_orders() {
+    use mm_core::joint::{
+        control::{self, Decision, Delivered, Plan},
+        market::{OrderKey, Owner, Segment},
+    };
+    let (model, belief, budget, mut request) = sweeping_job();
+    let mut market = belief.hypotheses[0].market.clone();
+    let own = |id: u64| Segment {
+        owner: Owner::Own(OrderKey { id, generation: 0 }),
+        quantity: 1,
+    };
+    market.bids.get_mut(&99).unwrap().segments.insert(0, own(7));
+    market
+        .asks
+        .get_mut(&101)
+        .unwrap()
+        .segments
+        .insert(0, own(8));
+    let belief = Belief::new(&model, market, &budget).unwrap();
+    for (inventory, expected) in [(1, -3.491), (-1, -3.509)] {
+        request.simulation.initial_inventory = inventory;
+        request.simulation.initial_delivered.inventory = inventory;
+        let mut keep = |_: &Delivered| {
+            Ok(Decision {
+                plan: Plan::default(),
+                next_review: None,
+            })
+        };
+        let path = control::rollout(
+            &model,
+            &belief.hypotheses[0],
+            Plan::default(),
+            &request.simulation,
+            &mut keep,
+            1,
+            &budget,
+        )
+        .unwrap();
+        assert!(path.left_depth_support);
+        assert!(path.fills.is_empty(), "{:?}", path.fills);
+        assert!(
+            (path.objective - expected).abs() < 1e-9,
+            "inventory {inventory}: {} vs {expected}",
+            path.objective
+        );
+    }
+}
+
 /// Hard stop of `Simulation::path_bounds`: with one long lot the executable
 /// value is 99 - 100 - 0.198 = -1.198 at the first check. With R = 1 the
 /// path stops there, before the sweep that the unbounded path is settled
