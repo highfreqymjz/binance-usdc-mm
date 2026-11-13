@@ -367,6 +367,13 @@ impl Account {
         self.ledger.cash_product_atoms
     }
 
+    /// Cash for economic valuation: include all fee and funding residuals,
+    /// then round down once to a money atom. `cash()` remains the booked
+    /// balance; summing individually rounded bookings can drift by many atoms.
+    pub fn economic_cash(&self) -> Result<i128> {
+        self.ledger.risk_cash(self.contract.money_decimals)
+    }
+
     /// Book a fill; returns (trade id, fee atoms, fee residual).
     pub fn fill(
         &mut self,
@@ -410,7 +417,7 @@ impl Account {
     /// Wealth if the position were closed now against `book`.
     pub fn executable_wealth(&self, book: &Book) -> Result<i128> {
         let exit = exit_value(book, &self.contract, &self.fees, self.position_lots())?;
-        Ok(self.cash() + exit.proceeds_atoms - exit.taker_fee_atoms)
+        Ok(self.economic_cash()? + exit.proceeds_atoms - exit.taker_fee_atoms)
     }
 
     /// Wealth range if the position were closed now against `book`, the
@@ -418,9 +425,10 @@ impl Account {
     /// (low, high, extrapolated lots).
     pub fn wealth_range(&self, book: &Book, x: &DepthExtrapolation) -> Result<(i128, i128, i64)> {
         let r = exit_range(book, &self.contract, &self.fees, self.position_lots(), x)?;
+        let cash = self.economic_cash()?;
         Ok((
-            self.cash() + r.low.net_atoms(),
-            self.cash() + r.high.net_atoms(),
+            cash + r.low.net_atoms(),
+            cash + r.high.net_atoms(),
             r.extrapolated_lots,
         ))
     }

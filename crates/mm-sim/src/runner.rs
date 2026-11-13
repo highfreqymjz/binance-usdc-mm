@@ -155,13 +155,17 @@ pub struct Wealth {
     pub exit_delay_cash: i128,
     /// Signed cash of the closing market orders (fee excluded).
     pub exit_proceeds: i128,
+    /// Economic cash charged by the closing fees, including the change in
+    /// the cumulative residual's rounding at the close.
     pub exit_taker_fee: i128,
     pub operating_cost: i128,
     /// end_cash + exit_delay_cash + exit_proceeds - exit_taker_fee.
     pub resolved: i128,
     /// resolved - start - operating_cost.
     pub net: i128,
-    /// Fees on session fills (the exit fee is `exit_taker_fee`).
+    /// Booked fees on session fills (the exit fee is `exit_taker_fee`);
+    /// their cumulative residual is included in economic cash and in the
+    /// decomposition's `cash_rounding_adjustment_atoms`.
     pub fees: i128,
     pub funding: i128,
     /// Peak-to-trough drawdown of executable wealth,
@@ -205,9 +209,10 @@ pub struct Wealth {
 ///   arrived: the closing trades' distance from the mid, their taker fee
 ///   and the market's move while closing.
 ///
-/// `2 net = quoting + directional - 2 maker_fees + 2 funding + exit - 2
+/// `2 net = quoting + directional - 2 maker_fees + 2 funding + 2 rounding + exit - 2
 /// operating_cost` holds exactly, since `cash + Q m` at the exit start is
-/// the start cash less fees plus funding plus `(quoting + directional) / 2`.
+/// the start cash less booked fees plus booked funding and the aggregate
+/// rounding adjustment plus `(quoting + directional) / 2`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PnlDecomposition {
     pub quoting_half_atoms: i128,
@@ -215,6 +220,10 @@ pub struct PnlDecomposition {
     /// Fees of own fills until the exit request arrived (all maker).
     pub maker_fees_atoms: i128,
     pub funding_atoms: i128,
+    /// Economic cash minus booked cash at the exit request: all fee and
+    /// funding rounding residuals, conservatively rounded once to atoms.
+    #[serde(default)]
+    pub cash_rounding_adjustment_atoms: i128,
     pub exit_half_atoms: i128,
     pub operating_cost_atoms: i128,
     /// `int Q dt` until the exit request arrived, lot-nanoseconds: the
@@ -232,14 +241,18 @@ impl PnlDecomposition {
     /// Everything else: fees, funding, exit, operating cost.
     pub fn other_atoms(&self) -> f64 {
         self.exit_half_atoms as f64 / 2.0
-            + (self.funding_atoms - self.maker_fees_atoms - self.operating_cost_atoms) as f64
+            + (self.funding_atoms + self.cash_rounding_adjustment_atoms
+                - self.maker_fees_atoms
+                - self.operating_cost_atoms) as f64
     }
     /// Twice the sum of the parts, half atoms.
     pub fn twice_net(&self) -> i128 {
         self.quoting_half_atoms
             + self.directional_half_atoms
             + self.exit_half_atoms
-            + 2 * (self.funding_atoms - self.maker_fees_atoms - self.operating_cost_atoms)
+            + 2 * (self.funding_atoms + self.cash_rounding_adjustment_atoms
+                - self.maker_fees_atoms
+                - self.operating_cost_atoms)
     }
 }
 
@@ -927,7 +940,7 @@ fn run_path_inner(
         }
     }
     let position = run.account.position_lots();
-    let end_cash = run.account.cash();
+    let end_cash = run.account.economic_cash()?;
     let fees_before_exit = run.account.fees_atoms;
     let session_fill_lots = run.account.filled_lots;
     // The cancel-all and close request is sent at the session end and
@@ -941,13 +954,16 @@ fn run_path_inner(
     let exit_position = run.account.position_lots();
     let exit_mid_twice = run.venue.mid_twice()?;
     let exit_delay_fill_lots = run.account.filled_lots - session_fill_lots;
-    let exit_start_cash = run.account.cash();
+    let exit_start_cash = run.account.economic_cash()?;
+    let exit_start_booked_cash = run.account.cash();
+    let cash_rounding_adjustment_atoms = exit_start_cash - exit_start_booked_cash;
     let fees_before_close = run.account.fees_atoms;
     let exit_external_mid_twice = run.out.external_mid_twice;
     let exit_steps = run.close_position(process.as_mut())?;
-    let exit_taker_fee = run.account.fees_atoms - fees_before_close;
-    let resolved = run.account.cash();
-    let exit_proceeds = resolved - exit_start_cash + exit_taker_fee;
+    let resolved = run.account.economic_cash()?;
+    let booked_exit_fee = run.account.fees_atoms - fees_before_close;
+    let exit_proceeds = run.account.cash() - exit_start_booked_cash + booked_exit_fee;
+    let exit_taker_fee = exit_proceeds - (resolved - exit_start_cash);
     let operating_cost = account.operating_cost(spec.duration_ns)?;
     let start = account.start_cash_atoms;
     let mut drawdown = run.out.drawdown.ok_or("drawdown tracker missing")?;
@@ -960,6 +976,7 @@ fn run_path_inner(
         directional_half_atoms: run.out.directional_half_ticks * tick_lot,
         maker_fees_atoms: fees_before_close,
         funding_atoms: run.account.funding_atoms,
+        cash_rounding_adjustment_atoms,
         exit_half_atoms: 2 * (resolved - exit_start_cash)
             - i128::from(exit_position) * i128::from(exit_external_mid_twice) * tick_lot,
         operating_cost_atoms: operating_cost,
