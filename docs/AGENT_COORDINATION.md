@@ -2,15 +2,15 @@
 
 唯一目标：[最终设计](FINAL_SYSTEM_DESIGN.md)。当前证据：[实施状态](IMPLEMENTATION_STATUS.md)。本页只列未完成任务、归属与合并门；已通过的局部改动不再保留为待办。GitHub [#51](https://github.com/highfreqymjz/binance-usdc-mm/issues/51) 总控，#52–#58 为任务入口。
 
-**更新：2026-11-13**；共享基准 `integration/final-20261113` (SHA `2c8bca5`)，**三个协作分支已全部集成**：
+**更新：2026-11-13**；共享基准 `main` (SHA `12ace44`)，**三个协作分支已全部集成并推送到 `origin/main`**：
 
-- ✅ **集成 agent** (P7 runtime/kernel、P8 model/release、P9 oracle/feed、P10 solver/statistics/simulator)：`integration/system-20261113` + `integration/models-20261113` 已合并
-- ✅ **运行时 agent** (发送闸门竞态、执行/恢复/资金安全)：`fix/integration-dispatch-fence` 已合并
-- ✅ **仿真与文档 agent** (仿真账务、文档更新、旧 issue/PR 清理)：`agent/91-sim-rounding` 已合并
+- ✅ **集成 agent** (P7 runtime/kernel、P8 model/release、P9 oracle/feed、P10 solver/statistics/simulator)：`integration/system-20261113` + `integration/models-20261113` 已合并到 main
+- ✅ **运行时 agent** (发送闸门竞态、执行/恢复/资金安全)：`fix/integration-dispatch-fence` 已合并到 main
+- ✅ **仿真与文档 agent** (仿真账务、文档更新、旧 issue/PR 清理)：`agent/91-sim-rounding` 已合并到 main
 
 模型框架冻结；任务分配不授予真实账户或资金实验权限。
 
-## 本轮已完成的工程修复（已合并到 `integration/final-20261113`）
+## 本轮已完成的工程修复（已合并到 `main`）
 
 | 提交 | 内容 |
 |------|------|
@@ -21,8 +21,10 @@
 | `efd7553` | P8 模型管线合并，保留 main 财富、简化费用语义 |
 | `f24c8f8` | mm-sim 财富按累计精确现金残差估值 |
 | `2c8bca5` | 整合编译修复 |
+| `c58669c` | 清理 clippy/fmt 问题（移除未使用 review_ns、修正 negated comparisons、添加 ModelRebuild 类型别名、移除死代码） |
+| `216e0b6` | 升级 rustix 1.1.4 → 1.1.6，修复 RUSTSEC-2026-0486 |
 
-工程门当前全部绿色：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo check --workspace`、`cargo build --locked --release --workspace`、`scripts/smoke.sh`、`cargo doc -D warnings`、`cargo audit` 零漏洞。
+工程门当前全部绿色：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo build --locked --release --workspace`、`cargo doc -D warnings`、`cargo audit`（rustix 已修复 RUSTSEC-2026-0486；其余 `paste` unmaintained 警告无可用修复，可接受）。
 
 ## 当前未完成任务（按阻塞严重度）
 
@@ -58,19 +60,16 @@
 | 验收项 | 结果 | 备注 |
 |---|---|---|
 | `cargo build --locked --workspace` | 通过 | |
-| `cargo check --workspace` | 通过 | 仅 1 个 unused function warning |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | 通过 | |
 | `cargo fmt --all -- --check` | 通过 | |
 | `cargo doc -D warnings` | 通过 | |
 | `cargo build --locked --release --workspace` | 通过 | |
-| `cargo audit` | 零漏洞 | |
+| `cargo audit` | rustix RUSTSEC-2026-0486 已修复；其余 `paste` unmaintained 无可用修复 | |
 | `cargo test -p mm-sim` | 通过 | mm-sim 完成 |
 | `cargo test -p exchange-connectors --lib daemon::overload_tests` | 通过 | p4-hardening 验收通过 |
 | `cargo test -p exchange-connectors --lib daemon::public_restart_tests` | 通过 | p6 recovery 验收通过 |
 
 ---
 
-**整合分支**：`integration/final-20261113`  
-**最终 SHA**：`2c8bca5edc0fa346d38fab00b98a045a6b004eff`  
-**基准 main**：`origin/main` = `32e0e05` (PR #90)  
-**下一步**：由集成 agent 推送 PR 到 main，关闭已被替代的 issue/PR
+**基准 main**：`origin/main` = `12ace44`  
+**下一步**：按 P0–P2 未完成任务顺序处理 issue，并同步更新文档与设计
