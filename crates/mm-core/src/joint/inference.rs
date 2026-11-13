@@ -769,4 +769,136 @@ pub(crate) mod tests {
             "posterior {filled} vs exact {exact}"
         );
     }
+
+    fn batch(
+        sequence: u64,
+        received: f64,
+        source: f64,
+        private: Vec<PrivateEvidence>,
+    ) -> Observation {
+        Observation {
+            local_sequence: sequence,
+            received_at: received,
+            source_lower: source,
+            source_upper: source,
+            depth: vec![],
+            trades: vec![],
+            private,
+            source: if sequence == 9 {
+                "private".into()
+            } else {
+                "public".into()
+            },
+            latency_features: vec![],
+        }
+    }
+
+    /// Independent acceptance check (reviewer). Silence must telescope over
+    /// batches: after silent batches at r = 0.5 and r = 1 the weight of a
+    /// path filled at T is exp(-kappa (1 - T)), the same as one batch at
+    /// r = 1, so P(filled | silence to 1) is again 0.0990.
+    #[test]
+    fn silence_telescopes_over_several_batches() {
+        let model = model();
+        let mut belief = Belief::new(&model, market(), &budget()).unwrap();
+        let mut rng = Random::new(21);
+        for (sequence, r) in [(1, 0.5), (2, 1.0)] {
+            belief
+                .update(
+                    &model,
+                    &batch(sequence, r, r, vec![]),
+                    20_000,
+                    &mut rng,
+                    &budget(),
+                )
+                .unwrap();
+        }
+        let filled: f64 = belief
+            .hypotheses
+            .iter()
+            .filter(|h| h.market.cumulative(1).unwrap() > 0)
+            .map(|h| h.weight)
+            .sum();
+        let (l, k, r) = (FILL_RATE, NOTIFY_RATE, 1.0_f64);
+        let joint = l * (-k * r).exp() * (((k - l) * r).exp() - 1.0) / (k - l);
+        let exact = joint / (joint + (-l * r).exp());
+        assert!(
+            (filled - exact).abs() < 0.012,
+            "posterior {filled} vs exact {exact}"
+        );
+    }
+
+    /// Independent acceptance check (reviewer). A report received at r = 1
+    /// for a match stamped s = 0.8 has likelihood
+    ///   P(T <= s) * f(r - s),  f(d) = kappa exp(-kappa d),
+    /// under the filter's checkpoint semantics (cumulative fill at s equals
+    /// the reported one). An intermediate silent batch at 0.5 adds only its
+    /// own delivery density kappa (delay 0): the silence it charged to paths
+    /// filled before 0.5 must be removed when the report arrives, otherwise
+    /// those paths are penalised twice (once by exp(-H) and again by f).
+    /// The total evidence is then ln(kappa) larger than the one-batch value
+    /// and the posterior of the fill time is the prior restricted to T <= s.
+    #[test]
+    fn a_report_removes_the_silence_charged_before_it() {
+        let model = model();
+        let report = || {
+            vec![PrivateEvidence {
+                key: OrderKey {
+                    id: 1,
+                    generation: 0,
+                },
+                cumulative: 1,
+            }]
+        };
+        let (l, k) = (FILL_RATE, NOTIFY_RATE);
+        let exact = (-(-l * 0.8_f64).exp_m1()).ln() + k.ln() - k * 0.2;
+        let mut rng = Random::new(22);
+        let mut direct = Belief::new(&model, market(), &budget()).unwrap();
+        let one = direct
+            .update(
+                &model,
+                &batch(9, 1.0, 0.8, report()),
+                20_000,
+                &mut rng,
+                &budget(),
+            )
+            .unwrap()
+            .log_evidence;
+        assert!((one - exact).abs() < 0.05, "{one} vs {exact}");
+        let mut staged = Belief::new(&model, market(), &budget()).unwrap();
+        let silent = staged
+            .update(
+                &model,
+                &batch(1, 0.5, 0.5, vec![]),
+                20_000,
+                &mut rng,
+                &budget(),
+            )
+            .unwrap()
+            .log_evidence;
+        let reported = staged
+            .update(
+                &model,
+                &batch(9, 1.0, 0.8, report()),
+                20_000,
+                &mut rng,
+                &budget(),
+            )
+            .unwrap()
+            .log_evidence;
+        assert!(
+            (silent + reported - k.ln() - exact).abs() < 0.08,
+            "{} vs {exact}",
+            silent + reported - k.ln()
+        );
+        // Fill time posterior = prior restricted to T <= 0.8.
+        let early: f64 = staged
+            .hypotheses
+            .iter()
+            .filter(|h| h.market.fills.iter().any(|f| f.time <= 0.4))
+            .map(|h| h.weight)
+            .sum();
+        let expected = (-(-l * 0.4_f64).exp_m1()) / (-(-l * 0.8_f64).exp_m1());
+        assert!((early - expected).abs() < 0.03, "{early} vs {expected}");
+    }
 }

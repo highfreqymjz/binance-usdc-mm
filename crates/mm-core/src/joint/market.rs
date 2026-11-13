@@ -826,4 +826,39 @@ pub(crate) mod tests {
             assert!((join.exp() - 0.35 / z).abs() < 1e-12);
         }
     }
+
+    /// Independent acceptance check (reviewer): the state-conditional mark law
+    /// F(m) 1{m in support(state)} / Z(state) sums to one over every mark, for
+    /// additions at several spreads and for cancellations bounded by the
+    /// resting quantity, and every addition with positive probability is
+    /// applicable to the book.
+    #[test]
+    fn conditional_mark_law_sums_to_one_on_its_state_support() {
+        let law = adds().channels[0].marks.clone();
+        for spread in [1, 2, 3] {
+            let market = book(spread);
+            for kind in [EventKind::AddBid, EventKind::RemoveBid] {
+                assert!(mark_normalizer(&market, kind, &law).unwrap() > 0.0);
+                let mut total = 0.0;
+                for offset in [-1, 0, 1, 2] {
+                    for quantity in 1..=120 {
+                        let mark = Mark { quantity, offset };
+                        let p = mark_log_probability(&market, kind, &law, &mark)
+                            .unwrap()
+                            .exp();
+                        if p > 0.0 && kind == EventKind::AddBid {
+                            market
+                                .event_branches(kind, &mark, &cancel(), &budget())
+                                .unwrap();
+                        }
+                        total += p;
+                    }
+                }
+                assert!(
+                    (total - 1.0).abs() < 1e-9,
+                    "spread {spread} {kind:?}: mass {total}"
+                );
+            }
+        }
+    }
 }

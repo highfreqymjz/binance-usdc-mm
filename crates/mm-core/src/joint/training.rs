@@ -1172,3 +1172,47 @@ mod particle_tests {
         assert!(fit.log_likelihood_variance <= MAXIMUM_LOG_LIKELIHOOD_VARIANCE);
     }
 }
+
+#[cfg(test)]
+mod dense_tie_tests {
+    use super::tests::{budget, options, simulate, window};
+    use super::*;
+    use crate::joint::hawkes::tests::single;
+
+    /// Independent acceptance check (reviewer): a fast, busy stream where
+    /// millisecond rounding ties a few percent of the records (mu = 20/s,
+    /// branching n = A g = 0.48, beta = 30/s, so about 38 events/s). The
+    /// left-limit likelihood with the resolution cap must have a finite
+    /// optimum that still finds the kernel. Tied records do not excite each
+    /// other, which loses the shortest parent-child lags, so beta is biased
+    /// DOWN (about -15% here in an independent python fit); the tolerance
+    /// below states that measured error instead of hiding it.
+    #[test]
+    fn dense_millisecond_ties_recover_the_kernel_with_a_stated_bias() {
+        let truth = single(20.0, 0.6, 30.0, 0.25);
+        let end = 100.0;
+        let times: Vec<f64> = simulate(&truth, end, 13)
+            .into_iter()
+            .map(|t| (t * 1e3).floor() / 1e3)
+            .collect();
+        let ties = times.windows(2).filter(|w| w[0] == w[1]).count();
+        assert!(ties * 100 > times.len(), "{ties} ties in {}", times.len());
+        let start = single(30.0, 0.3, 10.0, 0.25);
+        let (fitted, fit) = fit_exact(
+            &start,
+            &[window(&times, end, 1e-3)],
+            0.0,
+            &options(300),
+            &budget(),
+        )
+        .unwrap();
+        assert!(fit.objective.is_finite());
+        let beta = fitted.beta[0];
+        let n = fitted.excitation[0][0][0] / (1.0 + fitted.channels[0].mark_scale);
+        let mu =
+            fitted.channels[0].cap * crate::joint::numeric::sigmoid(fitted.channels[0].weights[0]);
+        assert!(beta < 1e3 && (19.0..=36.0).contains(&beta), "beta {beta}");
+        assert!((n - 0.48).abs() < 0.08, "branching {n}");
+        assert!((mu - 20.0).abs() < 3.0, "baseline {mu}");
+    }
+}
