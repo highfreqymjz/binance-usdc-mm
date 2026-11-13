@@ -744,10 +744,30 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
     };
     let c = cells as f64;
     let snap = c * (1e-12 + 4.0 * (simplex + 2) as f64 * f64::EPSILON);
+    // Near a boundary level (0, or c for a single mass) the snap must not
+    // turn a real interior state into "outward drift": no-arrival filter
+    // drift is p_i' = p_i(h̄ − h_i), so p_i = 10^-13 decaying is an interior
+    // point whose mass never reaches 0, and the level beyond 0 does not
+    // exist. There the next level is the boundary itself and the distance
+    // is the exact remainder r = |x − level| (> 0): τ = r/|b| is the time
+    // the linear transport takes to reach the boundary, so the destination
+    // lies in the closed simplex. For filter drift |b| ≤ p_i·max|h̄ − h_i|
+    // and r = p_i (level 0) or 1 − p_i = Σ_{j≠i} p_j (level 1, where
+    // |b_i| = |Σ_{j≠i} b_j| ≤ Σ_{j≠i} p_j·max|h̄ − h_j|), so the rate
+    // |b|/r stays bounded by the hazard spread however small r is. Only a
+    // coordinate exactly on the boundary with outward drift (r = 0, a
+    // drift no posterior filter produces there) remains an error, as does a
+    // rate that overflows.
     let lattice_distance = |x: f64, b: f64| -> Option<f64> {
         let scaled = x * c;
         let nearest = scaled.round();
         let on_level = (scaled - nearest).abs() <= snap;
+        let at_boundary = (nearest == 0.0 && b < 0.0) || (nearest == c && b > 0.0);
+        if on_level && at_boundary {
+            let remainder = if b < 0.0 { scaled } else { c - scaled };
+            return (remainder > 0.0 && (b.abs() * c / remainder).is_finite())
+                .then_some(remainder / c);
+        }
         let target = if b > 0.0 {
             if on_level {
                 nearest + 1.0

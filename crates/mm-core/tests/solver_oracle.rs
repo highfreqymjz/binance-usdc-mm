@@ -2086,8 +2086,6 @@ fn a_posterior_on_the_face_survives_the_no_arrival_integration() {
 /// held at its level (its motion is below the snap), as the rounding drift
 /// of the implicit mass already is.
 #[test]
-#[ignore = "second review: at p = (1e-13, 0.3, ·) the only flow is dropped as outward drift and \
-            decide fails with 'no admissible online action'; at p = (1e-11, 0.3, ·) it decides"]
 fn the_online_decision_survives_a_posterior_within_the_snap_of_a_vertex() {
     use mm_core::joint::qvi::InformationModel;
     let model = three_state_filter();
