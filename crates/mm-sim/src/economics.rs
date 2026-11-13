@@ -12,8 +12,8 @@
 
 use crate::{
     runner::PathOutcome,
-    venue::Diagnostics,
     stats::{Conclusion, Summary, lower_bound, paired_lower_bound, summarize},
+    venue::Diagnostics,
 };
 use serde::{Deserialize, Serialize};
 use trading_types::Result;
@@ -26,7 +26,13 @@ pub struct StrategyResult {
     pub summary: Summary,
     pub lower_bound: Conclusion,
     pub worst_net: i128,
-    pub max_drawdown: i128,
+    /// Largest path drawdown; None when any path's drawdown is unknown
+    /// (see `runner::Wealth::max_drawdown`).
+    pub max_drawdown: Option<i128>,
+    /// Largest path drawdown over closable reviews: a lower bound.
+    pub max_drawdown_closable: i128,
+    /// Paths whose drawdown is unknown.
+    pub unknown_drawdown_paths: usize,
     pub mean_filled_lots: f64,
     pub mean_fees: f64,
     pub mean_funding: f64,
@@ -52,8 +58,17 @@ impl StrategyResult {
             max_drawdown: outcomes
                 .iter()
                 .map(|o| o.wealth.max_drawdown)
+                .collect::<Option<Vec<i128>>>()
+                .map(|v| v.into_iter().max().unwrap_or(0)),
+            max_drawdown_closable: outcomes
+                .iter()
+                .map(|o| o.wealth.max_drawdown_closable)
                 .max()
                 .unwrap_or(0),
+            unknown_drawdown_paths: outcomes
+                .iter()
+                .filter(|o| o.wealth.max_drawdown.is_none())
+                .count(),
             mean_filled_lots: outcomes.iter().map(|o| o.filled_lots as f64).sum::<f64>() / n,
             mean_fees: outcomes.iter().map(|o| o.wealth.fees as f64).sum::<f64>() / n,
             mean_funding: outcomes

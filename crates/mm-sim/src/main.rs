@@ -65,6 +65,14 @@ fn run() -> Result<(), String> {
                 usdc(s.worst_net as f64),
                 s.mean_filled_lots
             );
+            println!(
+                "  {:<20} max drawdown {} (at closable reviews {:.4}; unknown on {} paths)",
+                "",
+                s.max_drawdown
+                    .map_or("unknown".into(), |d| format!("{:.4}", usdc(d as f64))),
+                usdc(s.max_drawdown_closable as f64),
+                s.unknown_drawdown_paths
+            );
             let d = &s.diagnostics;
             println!(
                 "  {:<20} closed world: market lots {} pruned {} truncated {} crossing adds {} unfilled {}",

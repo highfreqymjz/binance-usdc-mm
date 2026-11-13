@@ -39,8 +39,11 @@ pub fn check(outcomes: &[PathOutcome]) -> Vec<Violation> {
         if o.filled_lots == 0 && (w.fees != 0 || o.end_position != 0) {
             fail("no fills, no fees and no position");
         }
-        if w.max_drawdown < 0 || w.exit_taker_fee < 0 {
+        if w.max_drawdown_closable < 0 || w.exit_taker_fee < 0 {
             fail("nonnegative costs");
+        }
+        if w.max_drawdown != (o.unclosable_reviews == 0).then_some(w.max_drawdown_closable) {
+            fail("drawdown known exactly when every review was closable");
         }
     }
     out

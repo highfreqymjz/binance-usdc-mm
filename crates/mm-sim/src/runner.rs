@@ -149,8 +149,13 @@ pub struct Wealth {
     pub fees: i128,
     pub funding: i128,
     /// Largest fall of executable wealth below the start, over reviews and
-    /// the end (0 if it never fell below).
-    pub max_drawdown: i128,
+    /// the end (0 if it never fell below). None when some review could not
+    /// be valued because the position exceeded the book's external depth:
+    /// that is when the loss is largest, so the drawdown is then unknown.
+    pub max_drawdown: Option<i128>,
+    /// The same maximum over the closable reviews and the end only: a lower
+    /// bound on the true drawdown, equal to it when `max_drawdown` is known.
+    pub max_drawdown_closable: i128,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,7 +175,7 @@ pub struct PathOutcome {
     pub cancels: u64,
     pub rejects: u64,
     /// Reviews at which the position could not be closed against the
-    /// book's external depth (drawdown then excludes that review).
+    /// book's external depth (the path's drawdown is then unknown).
     pub unclosable_reviews: u64,
     /// Mean age of the delivered book at reviews (review time minus the venue
     /// time of the snapshot), nanoseconds; None if no book was ever seen.
@@ -612,7 +617,8 @@ pub fn run_path(
             net: resolved - start - operating_cost,
             fees: fees_before_exit,
             funding: run.account.funding_atoms,
-            max_drawdown: (start - min_wealth).max(0),
+            max_drawdown: (run.out.unclosable_reviews == 0).then_some((start - min_wealth).max(0)),
+            max_drawdown_closable: (start - min_wealth).max(0),
         },
         end_position: position,
         exit_steps,
@@ -815,6 +821,43 @@ pub(crate) mod tests {
         assert!(charged > 0);
         let flat = run_path(&funded, &account(), &mut NoTrade, 1, 2).unwrap();
         assert_eq!(flat.wealth.funding, 0);
+    }
+
+    /// A review at which the position cannot be closed against the visible
+    /// external depth is the worst moment for the drawdown, so a path with
+    /// such a review has no known drawdown; what is known is the lower bound
+    /// over the closable reviews and the end.
+    #[test]
+    fn drawdown_is_unknown_when_a_review_was_unclosable() {
+        let s = crate::scenarios::matrix(60)
+            .into_iter()
+            .find(|s| s.id == "adversarial_trend")
+            .unwrap();
+        let (mut unknown, mut known) = (0, 0);
+        for seed in 0..3 {
+            let o = run_path(
+                &s.path,
+                &account(),
+                &mut Maker::fixed_spread(1, 5),
+                stream_seed(1, &s.id, seed, "market"),
+                stream_seed(1, &s.id, seed, "network"),
+            )
+            .unwrap();
+            let w = &o.wealth;
+            assert!(w.max_drawdown_closable >= 0);
+            assert!(w.max_drawdown_closable >= w.start - w.resolved);
+            if o.unclosable_reviews > 0 {
+                assert_eq!(w.max_drawdown, None, "{o:?}");
+                unknown += 1;
+            } else {
+                assert_eq!(w.max_drawdown, Some(w.max_drawdown_closable));
+                known += 1;
+            }
+        }
+        assert!(unknown > 0, "{known} paths, none with an unclosable review");
+        let flat = run_path(&spec(10), &account(), &mut NoTrade, 1, 2).unwrap();
+        assert_eq!(flat.unclosable_reviews, 0);
+        assert_eq!(flat.wealth.max_drawdown, Some(0));
     }
 
     /// A settlement the session never reaches is a configuration error, not
