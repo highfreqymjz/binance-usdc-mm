@@ -217,6 +217,9 @@ pub struct PnlDecomposition {
     pub funding_atoms: i128,
     pub exit_half_atoms: i128,
     pub operating_cost_atoms: i128,
+    /// `int Q dt` until the exit request arrived, lot-nanoseconds: the
+    /// exposure a drift of the mid acts on (see `economics::drift_parts`).
+    pub inventory_lot_ns: i128,
 }
 
 impl PnlDecomposition {
@@ -414,6 +417,9 @@ struct Counters {
     external_mid_twice: i64,
     quoting_half_ticks: i128,
     directional_half_ticks: i128,
+    /// `int Q dt` so far and the time it was last advanced to.
+    inventory_lot_ns: i128,
+    inventory_time: u64,
     market: MarketStats,
     samples: u64,
     /// Present when the caller asked for the step trace.
@@ -473,8 +479,21 @@ impl Run<'_> {
         }
     }
 
+    /// Advance `int Q dt` to `t` at the current position: the position
+    /// changes only at market events (own fills), so it was constant since
+    /// the last advance.
+    fn hold_until(&mut self, t: SimTime) -> Result<()> {
+        let dt =
+            t.0.checked_sub(self.out.inventory_time)
+                .ok_or("inventory integral ran backwards")?;
+        self.out.inventory_lot_ns += i128::from(self.account.position_lots()) * i128::from(dt);
+        self.out.inventory_time = t.0;
+        Ok(())
+    }
+
     fn on_applied(&mut self, a: Applied) -> Result<()> {
         let t = a.time;
+        self.hold_until(t)?;
         let own_fill = a.fills.iter().any(|f| f.maker_owner == Owner::Own);
         let mut by_price: BTreeMap<i64, (Side, i64)> = BTreeMap::new();
         for f in &a.fills {
@@ -918,6 +937,7 @@ fn run_path_inner(
         .deliver_at(Path::Request, end)?
         .ok_or("exit request lost")?;
     run.exit_latency(process.as_mut(), exit_started)?;
+    run.hold_until(exit_started)?;
     let exit_position = run.account.position_lots();
     let exit_mid_twice = run.venue.mid_twice()?;
     let exit_delay_fill_lots = run.account.filled_lots - session_fill_lots;
@@ -943,6 +963,7 @@ fn run_path_inner(
         exit_half_atoms: 2 * (resolved - exit_start_cash)
             - i128::from(exit_position) * i128::from(exit_external_mid_twice) * tick_lot,
         operating_cost_atoms: operating_cost,
+        inventory_lot_ns: run.out.inventory_lot_ns,
     };
     if decomposition.twice_net() != 2 * (resolved - start - operating_cost) {
         return Err("P&L decomposition does not add up to the net".into());
@@ -1448,6 +1469,45 @@ pub(crate) mod tests {
             held += o.decomposition.directional_half_atoms;
         }
         assert!(held > 0, "{held}");
+    }
+
+    /// The split records the inventory's time integral `int Q dt` until the
+    /// exit request arrives, which prices a calibrated drift: zero without
+    /// a position, and between reviews the position moves only by fills,
+    /// so the integral of the review-time positions (each held to the next
+    /// review, the last to the exit start) is within one review interval
+    /// per filled lot of it.
+    #[test]
+    fn the_split_records_the_inventory_time_integral() {
+        let a = account();
+        let flat = run_path(&spec(10), &a, &mut NoTrade, 1, 2).unwrap();
+        assert_eq!(flat.decomposition.inventory_lot_ns, 0);
+        // Bids fill readily in a decline.
+        let decline = crate::scenarios::matrix(30)
+            .into_iter()
+            .find(|s| s.id == "decline")
+            .unwrap();
+        for seed in 0..3 {
+            let (o, trace) =
+                run_path_traced(&decline.path, &a, &mut HoldLong, seed, seed + 9).unwrap();
+            let step = decline.path.review_interval_ns as i128;
+            let last = decline.path.warmup_ns as i128 + step * (trace.len() as i128 - 1);
+            let mut sampled: i128 = trace[..trace.len() - 1]
+                .iter()
+                .map(|s| i128::from(s.position) * step)
+                .sum();
+            sampled +=
+                i128::from(trace.last().unwrap().position) * (o.exit_started.0 as i128 - last);
+            let fills = i128::from(o.filled_lots + o.exit_delay_fill_lots);
+            let got = o.decomposition.inventory_lot_ns;
+            assert!(got > 0, "{got}");
+            assert!(
+                (got - sampled).abs() <= fills * step,
+                "{got} vs {sampled}, {fills} lots"
+            );
+            let span = o.exit_started.0 as i128 - decline.path.warmup_ns as i128;
+            assert!(got <= 5 * span);
+        }
     }
 
     /// Joins the best bid until long `BASELINE_MAX_LOTS` and holds.
