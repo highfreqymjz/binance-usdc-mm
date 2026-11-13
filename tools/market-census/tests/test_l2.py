@@ -799,9 +799,47 @@ class BinanceSource(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
         self.assertEqual(msgs[0]["method"], "SUBSCRIBE")
         self.assertEqual(msgs[0]["params"], [
-            "btcusdc@depth@100ms", "btcusdc@aggTrade", "btcusdc@bookTicker", "btcusdc@markPrice@1s",
-            "ethusdc@depth@100ms", "ethusdc@aggTrade", "ethusdc@bookTicker", "ethusdc@markPrice@1s"])
+            "btcusdc@depth@100ms", "btcusdc@bookTicker", "ethusdc@depth@100ms", "ethusdc@bookTicker"])
         self.assertEqual(src.expected_acks, 1)
+        self.assertEqual(src.url, "wss://fstream.binance.com/public/stream")
+
+    def test_market_route_carries_trades_and_mark_prices(self):
+        """The server sample on the legacy /stream route held 0 aggTrade and 0 markPriceUpdate
+        in 5.2 minutes; they are requested on /market."""
+        src = rl.BinanceFuturesMarket(["BTCUSDC"])
+        self.assertEqual(src.url, "wss://fstream.binance.com/market/stream")
+        self.assertEqual(src.subscribe_msgs(), [{"method": "SUBSCRIBE", "id": 1,
+                                                 "params": ["btcusdc@aggTrade", "btcusdc@markPrice@1s"]}])
+        self.assertEqual(src.check({"result": None, "id": 1}, 0), [])
+        self.assertEqual(src.acks, 1)
+
+    def test_market_route_aggregate_trade_id_gap(self):
+        src = rl.BinanceFuturesMarket(["BTCUSDC"])
+
+        def agg(a):
+            return {"stream": "btcusdc@aggTrade", "data": {"e": "aggTrade", "E": 1, "s": "BTCUSDC", "a": a,
+                                                           "p": "1.0", "q": "1", "f": a, "l": a, "T": 1, "m": True}}
+        self.assertEqual(src.check(agg(5), 0), [])
+        self.assertEqual(src.check(agg(6), 0), [])
+        self.assertEqual(src.check(agg(9), 0), [("gap", {"kind": "agg_trade_id", "s": "BTCUSDC", "expected": 7, "got": 9})])
+        src.on_connect()
+        self.assertEqual(src.check(agg(20), 0), [])            # new connection: no gap
+        self.assertEqual(lb.exchange_times("bm", agg(1)), [("aggTrade", "BTCUSDC", 10 ** 6)])
+
+    def test_bn_flag_records_both_routes(self):
+        import unittest.mock as um
+        seen = {}
+
+        def fake_run(coro):
+            coro.close()
+        with um.patch.object(rl.asyncio, "run", fake_run), \
+                um.patch.object(rl, "BinanceFutures", side_effect=lambda s: seen.setdefault("bn", s) and None), \
+                um.patch.object(rl, "BinanceFuturesMarket", side_effect=lambda s: seen.setdefault("bm", s) and None):
+            try:
+                rl.main(["--kf", "", "--cb", "", "--ks", "", "--bn", "BTCUSDC", "--out", tempfile.mkdtemp()])
+            except SystemExit:
+                pass
+        self.assertEqual(seen, {"bn": ["BTCUSDC"], "bm": ["BTCUSDC"]})
 
     def test_ack_counts_and_error_reply_is_a_sub_error(self):
         src = rl.BinanceFutures(["BTCUSDC"], fetch=lambda s: "{}")

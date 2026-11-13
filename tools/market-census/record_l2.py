@@ -54,7 +54,11 @@ DEFAULT_KF = ["PF_XBTUSD", "PF_ETHUSD", "PF_SOLUSD", "PF_XRPUSD",
               "PF_ZECUSD", "PF_HYPEUSD", "PF_NEARUSD", "PF_XMRUSD"]
 DEFAULT_CB = ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD"]
 DEFAULT_KS = ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"]
-BN_URL = "wss://fstream.binance.com/stream"
+# USD-M serves book data on /public and regular market data (aggTrade, markPrice) on /market;
+# the legacy /stream route delivered no aggTrade/markPriceUpdate at all in the 2026-11-13
+# server sample (5.2 min, 8 symbols, subscription acknowledged).
+BN_URL = "wss://fstream.binance.com/public/stream"
+BM_URL = "wss://fstream.binance.com/market/stream"
 BN_DEPTH = "https://fapi.binance.com/fapi/v1/depth?symbol=%s&limit=1000"
 BN_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 DEFAULT_BN = ["BTCUSDC", "ETHUSDC", "SOLUSDC", "XRPUSDC", "BNBUSDC", "DOGEUSDC", "BTCUSDT", "ETHUSDT"]
@@ -441,7 +445,8 @@ class BinanceFutures(Source):
     """USD-M futures public market streams (developers.binance.com, derivatives, USD-M,
     websocket market streams). Off by default; public data only, no key.
 
-    Streams per symbol: diff depth @100ms, aggTrade, bookTicker, markPrice@1s. Depth
+    Route /public, streams per symbol: diff depth @100ms and bookTicker (aggTrade and
+    markPrice live on /market, see BinanceFuturesMarket). Depth
     continuity: each event's ``pu`` must equal the previous event's ``u``. REST depth
     snapshots (limit 1000) are fetched by a helper thread after the first diff of a
     connection, after a gap, and every ``snap_every_s``; they are stored as ``snapshot``
@@ -468,7 +473,7 @@ class BinanceFutures(Source):
         params = []
         for sym in self.symbols:
             l = sym.lower()
-            params += [l + "@depth@100ms", l + "@aggTrade", l + "@bookTicker", l + "@markPrice@1s"]
+            params += [l + "@depth@100ms", l + "@bookTicker"]
         return [{"method": "SUBSCRIBE", "params": params, "id": 1}]
 
     def on_connect(self):
@@ -534,6 +539,51 @@ class BinanceFutures(Source):
             else:
                 self.stats["resyncs"] += 1
                 out.append(("snapshot", {"s": sym, "sw": sw, "sm": sm, "body": body}))
+        return out
+
+
+class BinanceFuturesMarket(Source):
+    """USD-M route /market: aggTrade and markPrice@1s per symbol (no book, no snapshot).
+
+    Aggregate trade ids ``a`` rise by exactly 1 per symbol on one connection; a jump is
+    written as a ``gap`` (kind ``agg_trade_id``). Mark price updates carry no sequence.
+    """
+    name = "bm"
+    url = BM_URL
+    ping_interval = None     # the server pings; the client library pongs
+
+    def __init__(self, symbols):
+        Source.__init__(self, symbols)
+        self.last_a = {}
+
+    def subscribe_msgs(self):
+        self.expected_acks = 1
+        params = []
+        for sym in self.symbols:
+            l = sym.lower()
+            params += [l + "@aggTrade", l + "@markPrice@1s"]
+        return [{"method": "SUBSCRIBE", "params": params, "id": 1}]
+
+    def on_connect(self):
+        Source.on_connect(self)
+        self.last_a = {}
+
+    def check(self, msg, w, raw=None):
+        out = []
+        if "id" in msg and "stream" not in msg:
+            if msg.get("result", 0) is None:
+                self.acks += 1
+            else:
+                self.stats["sub_errors"] += 1
+                out.append(("sub_error", {"msg": msg}))
+        d = msg.get("data")
+        if isinstance(d, dict) and d.get("e") == "aggTrade":
+            sym, a = d.get("s"), d.get("a")
+            last = self.last_a.get(sym)
+            if last is not None and a is not None and a != last + 1:
+                out.append(self._gap(kind="agg_trade_id", s=sym, expected=last + 1, got=a))
+            if a is not None and (last is None or a > last):
+                self.last_a[sym] = a
         return out
 
 
@@ -902,7 +952,7 @@ def main(argv=None):
     ap.add_argument("--kf", default=",".join(DEFAULT_KF), help="Kraken Futures products (max %d)" % MAX_KF)
     ap.add_argument("--cb", default=",".join(DEFAULT_CB), help="Coinbase products ('' to disable)")
     ap.add_argument("--ks", default=",".join(DEFAULT_KS), help="Kraken spot pairs ('' to disable)")
-    ap.add_argument("--bn", default="", help="Binance USD-M futures symbols ('default' = %s); off unless given" % ",".join(DEFAULT_BN))
+    ap.add_argument("--bn", default="", help="Binance USD-M futures symbols ('default' = %s); off unless given; records bn (/public) and bm (/market)" % ",".join(DEFAULT_BN))
     ap.add_argument("--no-ks-book", action="store_true", help="do not record the Kraken spot book")
     ap.add_argument("--stale", type=float, default=30.0, help="reconnect after this many silent seconds")
     ap.add_argument("--min-free-gb", type=float, default=2.0)
@@ -924,6 +974,7 @@ def main(argv=None):
     bn = DEFAULT_BN if a.bn.strip() == "default" else lst(a.bn)
     if bn:
         srcs.append(BinanceFutures(bn))
+        srcs.append(BinanceFuturesMarket(bn))
     if not srcs:
         ap.error("nothing to record")
     os.makedirs(a.out, exist_ok=True)

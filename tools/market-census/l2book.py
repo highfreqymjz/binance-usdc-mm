@@ -808,7 +808,7 @@ def exchange_times(src, msg):
         t = msg.get("type")
         if t in ("ticker", "match", "last_match", "heartbeat") and msg.get("time"):
             out.append((t, msg.get("product_id"), iso_ns(msg["time"])))
-    elif src == "bn":
+    elif src in ("bn", "bm"):
         d = msg.get("data")
         if isinstance(d, dict) and d.get("E") is not None:
             out.append((d.get("e"), d.get("s"), int(d["E"]) * 10 ** 6))
