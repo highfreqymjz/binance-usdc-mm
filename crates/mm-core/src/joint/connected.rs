@@ -297,7 +297,7 @@ pub fn status_quo_root(r: &Request) -> Result<&str> {
         .map(|c| c.id.as_str())
         .ok_or_else(|| "missing status-quo root (empty plan) for paired selection".into())
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Holdout {
     pub supported_paths: usize,
     pub unsupported_paths: usize,

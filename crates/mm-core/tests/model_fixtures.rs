@@ -119,3 +119,130 @@ fn controller_and_connected_select_on_holdout_values() {
         selected.holdout.objective_usdc
     );
 }
+
+fn two_root_job() -> (HiddenModel, Belief, Budget, Request) {
+    let value: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/structural-hawkes.json")).unwrap();
+    let job = &value["solve_connected"];
+    let model: HiddenModel = serde_json::from_value(job["model"].clone()).unwrap();
+    let belief: Belief = serde_json::from_value(job["belief"].clone()).unwrap();
+    let budget: Budget = serde_json::from_value(job["budget"].clone()).unwrap();
+    let mut request: Request = serde_json::from_value(job["request"].clone()).unwrap();
+    // A passive bid far behind 1000 resting lots, listed BEFORE the
+    // status-quo root.
+    let post: mm_core::joint::connected::Candidate = serde_json::from_value(serde_json::json!({
+        "id": "post",
+        "plan": {"commands": [{
+            "id": 1,
+            "after_ack": [],
+            "action": {"Post": {"key": {"id": 1, "generation": 1}, "side": 1, "price": 98, "lots": 1}}
+        }]}
+    }))
+    .unwrap();
+    request.actions[0].insert(0, post);
+    // Bucket the delivered source age so holdout observations fall inside
+    // the frozen policy's support.
+    request.observation_grid = Some(mm_core::joint::connected::ObservationGrid {
+        reference_tick: 1.0,
+        source_age_seconds: 1.0,
+    });
+    (model, belief, budget, request)
+}
+fn limits() -> mm_core::joint::controller::RiskLimits {
+    mm_core::joint::controller::RiskLimits {
+        path_hit_probability: 1.,
+        tail_alpha: 0.95,
+        maximum_loss_es: 1000.,
+        minimum_margin: 0.,
+        maximum_requests: 100,
+    }
+}
+fn identity() -> mm_core::joint::controller::Identity {
+    mm_core::joint::controller::Identity {
+        venue: "synthetic".into(),
+        account: "test".into(),
+        instrument: "test".into(),
+        settlement_currency: "USDC".into(),
+        rules_version: 1,
+        model_version: 1,
+        mandate_version: 1,
+    }
+}
+
+/// Review counterexample: one schedule, two root actions, a policy budget of
+/// one evaluation. The first listed root consumes it, the status-quo root is
+/// never evaluated, and no comparison has happened; a proposal must not be
+/// issued from the evaluated subset.
+#[test]
+fn controller_refuses_a_proposal_when_a_root_was_not_compared() {
+    use mm_core::joint::controller;
+    let (model, belief, budget, request) = two_root_job();
+    let result = controller::solve(
+        &identity(),
+        &model,
+        &belief,
+        std::slice::from_ref(&request),
+        &limits(),
+        1,
+        &budget,
+    );
+    match result {
+        Ok(p) => panic!(
+            "proposal from an incomplete root comparison: {:?}",
+            p.policy.solution.action[0]
+        ),
+        Err(e) => assert!(e.contains("before every root action"), "{e}"),
+    }
+    // Two evaluations are enough for one evaluation per root.
+    controller::solve(
+        &identity(),
+        &model,
+        &belief,
+        std::slice::from_ref(&request),
+        &limits(),
+        2,
+        &budget,
+    )
+    .unwrap();
+}
+
+/// With enough budget every root is compared against the status quo on the
+/// paired holdout paths; the proposal reports the baseline holdout and keeps
+/// the status quo unless a challenger is significantly better.
+#[test]
+fn controller_compares_every_root_with_the_status_quo() {
+    use mm_core::joint::{connected, controller};
+    let (model, belief, budget, request) = two_root_job();
+    let proposal = controller::solve(
+        &identity(),
+        &model,
+        &belief,
+        std::slice::from_ref(&request),
+        &limits(),
+        10,
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(proposal.baseline_holdout.unsupported_paths, 0);
+    let chosen = proposal.policy.solution.action[0].clone().unwrap();
+    match &proposal.improvement {
+        None => assert_eq!(chosen, "keep"),
+        Some(d) => {
+            assert_eq!(d.baseline, "keep");
+            assert!(d.difference_usdc > d.standard_errors_required * d.standard_error_usdc);
+            let paired =
+                connected::paired_improvement(&proposal.holdout, &proposal.baseline_holdout)
+                    .unwrap()
+                    .unwrap();
+            assert!((paired.0 - d.difference_usdc).abs() < 1e-12);
+        }
+    }
+    let report = connected::solve(&model, &belief, &request, &budget).unwrap();
+    assert_eq!(report.baseline, "keep");
+    assert_eq!(report.roots.len(), 2);
+    assert_eq!(
+        report.solution.action[0].as_deref(),
+        Some(chosen.as_str()),
+        "controller and connected must apply the same selection rule"
+    );
+}

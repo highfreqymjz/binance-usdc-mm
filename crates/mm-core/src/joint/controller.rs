@@ -248,6 +248,16 @@ pub struct Proposal {
     /// Schedules and root actions are compared on this, never on the
     /// optimistic in-sample tree value `policy.solution.value_usdc[0]`.
     pub holdout: connected::Holdout,
+    /// Holdout of the incumbent: the status-quo root of the first schedule.
+    #[serde(default)]
+    pub baseline_holdout: connected::Holdout,
+    /// Paired holdout improvement over the incumbent with its standard
+    /// error; None when the incumbent is retained.
+    #[serde(default)]
+    pub improvement: Option<connected::Improvement>,
+    /// Number of leading schedules whose every root action was compared.
+    #[serde(default)]
+    pub compared_schedules: usize,
 }
 /// Candidate schedules share one economic horizon. Review/TTL timing is selected
 /// by the same value objective as price/quantity/cancel actions.
@@ -261,9 +271,19 @@ pub struct Proposal {
 /// favours denser review schedules and continuation-rich roots. Therefore,
 /// per schedule and per root action, the continuation is searched in-sample
 /// with the root fixed, frozen, and valued on the disjoint `holdout_seeds`
-/// (unbiased for the frozen policy); the best holdout value wins. A frozen
-/// policy whose holdout paths leave its support is not comparable and is
-/// skipped (no partial mean).
+/// (unbiased for the frozen policy). The maximum of those holdout means is
+/// still optimistic, so the incumbent (the status-quo root of the first
+/// schedule) is replaced only by a significant paired holdout improvement
+/// (`connected::select_root`), on holdout seeds common to every schedule.
+///
+/// Completeness: a schedule counts only when every root action has been
+/// searched and valued; each root reserves at least one policy evaluation
+/// for every later root. If the budget, deadline or rollout capacity ends
+/// inside the first schedule no proposal is made; inside a later schedule
+/// the search stops and that schedule is discarded as a whole. A root whose
+/// search exhausted its domain without a feasible policy is evaluated (and
+/// infeasible); a search stopped by budget or deadline without an incumbent
+/// is not.
 pub fn solve(
     identity: &Identity,
     model: &HiddenModel,
@@ -282,6 +302,7 @@ pub fn solve(
     if maximum_policies == 0 {
         return Err("missing controller evaluation budget".into());
     }
+    let baseline = connected::status_quo_root(first)?.to_owned();
     let mut expires_at = first.expires_at;
     // Validate the complete declared comparison domain before a deadline or
     // budget can stop searching it. Unsearched entries cannot change economics.
@@ -292,6 +313,7 @@ pub fn solve(
         if fingerprint(&simulation)? != economics
             || fingerprint(&request.execution)? != fingerprint(&first.execution)?
             || request.seeds != first.seeds
+            || request.holdout_seeds != first.holdout_seeds
             || request.risk_loss_usdc != first.risk_loss_usdc
             || fingerprint(&request.observation_grid)? != fingerprint(&first.observation_grid)?
         {
@@ -306,11 +328,25 @@ pub fn solve(
     let deadline = std::time::Instant::now()
         .checked_add(duration)
         .ok_or("controller deadline overflow")?;
-    let mut best: Option<Proposal> = None;
+    struct Entry {
+        schedule: usize,
+        tree: CompiledTree,
+        result: super::anytime::SearchResult,
+        root: connected::RootValue,
+    }
+    let incomplete = |schedule: usize| -> Result<()> {
+        if schedule == 0 {
+            return Err("controller budget, deadline or rollout capacity ended before every root action of the first schedule was compared; no proposal".into());
+        }
+        Ok(())
+    };
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut compared_schedules = 0usize;
     let mut used_rollouts = 0usize;
     let mut used_policies = 0usize;
-    for request in schedules {
+    for (index, request) in schedules.iter().enumerate() {
         if used_policies >= maximum_policies || std::time::Instant::now() >= deadline {
+            incomplete(index)?;
             break;
         }
         let mut bounded = request.clone();
@@ -318,6 +354,7 @@ pub fn solve(
             .maximum_rollouts
             .min(first.maximum_rollouts.saturating_sub(used_rollouts));
         if bounded.maximum_rollouts == 0 {
+            incomplete(index)?;
             break;
         }
         let tree = match connected::compile_interruptible(model, belief, &bounded, budget, || {
@@ -332,6 +369,7 @@ pub fn solve(
                 ]
                 .contains(&e.as_str()) =>
             {
+                incomplete(index)?;
                 break;
             }
             Err(e) => return Err(e),
@@ -343,9 +381,17 @@ pub fn solve(
             return Err("total schedule rollout capacity exceeded".into());
         }
         let mut holdout_rollouts = tree.rollouts;
-        for root in tree.problem.nodes[0].actions.clone() {
-            let remaining = maximum_policies.saturating_sub(used_policies);
+        let roots = tree.problem.nodes[0].actions.clone();
+        let mut found = Vec::with_capacity(roots.len());
+        let mut complete = true;
+        for (k, root) in roots.iter().enumerate() {
+            // Reserve one evaluation for each later root of this schedule.
+            let later = roots.len() - k - 1;
+            let remaining = maximum_policies
+                .saturating_sub(used_policies)
+                .saturating_sub(later);
             if remaining == 0 || std::time::Instant::now() >= deadline {
+                complete = false;
                 break;
             }
             let mut fixed = tree.clone();
@@ -353,53 +399,80 @@ pub fn solve(
             let report = fixed.search_report(limits, remaining, deadline)?;
             used_policies += report.evaluated_policies;
             let Some(result) = report.best else {
-                continue;
+                if matches!(report.stop, super::anytime::StopReason::DomainExhausted) {
+                    continue; // searched completely: no feasible policy
+                }
+                complete = false;
+                break;
             };
-            let policy = result.policy;
             let holdout = match connected::assess(
                 model,
                 belief,
                 &bounded,
                 budget,
                 &fixed.problem,
-                &policy.solution,
+                &result.policy.solution,
                 &mut holdout_rollouts,
             ) {
                 Ok(h) => h,
-                Err(e) if e == "holdout rollout capacity exceeded" => break,
+                Err(e) if e == "holdout rollout capacity exceeded" => {
+                    complete = false;
+                    break;
+                }
                 Err(e) => return Err(e),
             };
-            let Some(value) = holdout
-                .objective_usdc
-                .filter(|_| holdout.unsupported_paths == 0)
-            else {
-                continue;
-            };
-            if best.as_ref().is_none_or(|b| {
-                b.holdout
-                    .objective_usdc
-                    .is_none_or(|incumbent| value > incumbent)
-            }) {
-                best = Some(Proposal {
-                    identity: identity.clone(),
-                    model_hash: model.fingerprint()?,
-                    belief_hash: fingerprint(belief)?,
-                    request_hash: fingerprint(request)?,
-                    limits: limits.clone(),
-                    tree: fixed,
-                    policy,
-                    request: request.clone(),
-                    search_stop: result.stop,
-                    finite_tree_gap: result.optimality_gap,
+            found.push(Entry {
+                schedule: index,
+                root: connected::RootValue {
+                    action: root.id.clone(),
+                    in_sample_usdc: result.policy.solution.value_usdc[0],
                     holdout,
-                });
-            }
+                    solution: result.policy.solution.clone(),
+                },
+                tree: fixed,
+                result,
+            });
         }
         used_rollouts = used_rollouts
             .checked_add(holdout_rollouts - tree.rollouts)
             .ok_or("rollout budget overflow")?;
+        if !complete {
+            incomplete(index)?;
+            break;
+        }
+        entries.extend(found);
+        compared_schedules += 1;
     }
-    best.ok_or_else(|| "no feasible schedule in declared control domain".into())
+    let base = entries
+        .iter()
+        .position(|e| e.schedule == 0 && e.root.action == baseline)
+        .ok_or("status-quo root has no feasible policy within the declared session risk mandate")?;
+    let baseline_holdout = entries[base].root.holdout.clone();
+    if baseline_holdout.unsupported_paths != 0 || baseline_holdout.objective_usdc.is_none() {
+        return Err(
+            "status-quo holdout leaves its frozen policy's support; no paired comparison".into(),
+        );
+    }
+    let values: Vec<connected::RootValue> = entries.iter().map(|e| e.root.clone()).collect();
+    let (chosen, improvement) = connected::select_root(&values, base)?;
+    let entry = entries.swap_remove(chosen);
+    let request = &schedules[entry.schedule];
+    Ok(Proposal {
+        identity: identity.clone(),
+        model_hash: model.fingerprint()?,
+        belief_hash: fingerprint(belief)?,
+        request_hash: fingerprint(request)?,
+        limits: limits.clone(),
+        tree: entry.tree,
+        policy: entry.result.policy,
+        request: request.clone(),
+        search_stop: entry.result.stop,
+        finite_tree_gap: entry.result.optimality_gap,
+        holdout: entry.root.holdout,
+        baseline_holdout,
+        improvement,
+        compared_schedules,
+    })
 }
 
 /// Exact finite integer-domain compilation. This only constructs legal plans;
