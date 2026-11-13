@@ -935,6 +935,28 @@ mod tests {
         let path = run(&bounds(0.4, 1.0)).unwrap();
         assert_eq!(path.objective, -0.5);
         assert_eq!(path.events, 1);
+        // Review supplement: the stop ends the path. With an operating cost
+        // of 0.1/s the stopped path is worth -0.5 - 0.1 * 0.1 = -0.51;
+        // continuing flat to the session end (t = 10) would cost another
+        // 0.99 and end at -1.5, below the floor.
+        let costly = rollout(
+            &p,
+            &state(Status::Absent, 0.0),
+            &post,
+            &policy(),
+            1,
+            0.1,
+            0.0,
+            Some(&bounds(0.4, 1.0)),
+            &budget(),
+        )
+        .unwrap();
+        assert!(
+            (costly.objective + 0.51).abs() < 1e-12,
+            "{}",
+            costly.objective
+        );
+        assert_eq!(costly.terminal.time, 0.1);
         let e = run(&bounds(0.4, 0.45)).unwrap_err();
         assert!(e.contains("floor"), "{e}");
         // Gains above the cap count as zero.

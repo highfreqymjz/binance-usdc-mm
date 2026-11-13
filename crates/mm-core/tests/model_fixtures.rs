@@ -530,3 +530,76 @@ fn controller_and_connected_do_not_select_on_in_sample_values() {
         keep.holdout.objective_usdc
     );
 }
+
+/// Review supplement: the positive side of the root selection, end to end.
+/// offer_job with takes at 6/s, 150 holdout paths and tight bounds (stop
+/// R = 1.5, floor F = 2, cap U = 0.5). keep is -1.198 on every path; the
+/// offer is -0.1 when a take fills it (113 of the 150 paths) and -1.198
+/// otherwise, so the paired difference is 1.098 or 0 with mean 0.82716 and
+/// sample variance 1.098^2 * (113 * 37 / 150^2) * 150 / 149 = 0.22555. The
+/// empirical Bernstein bound on the enforced range F + U = 2.5 at
+/// delta = 0.025 (independent arithmetic) is
+///   0.82716 - sqrt(2 * 0.22555 * ln 80 / 150) - 7 * 5 * ln 80 / (3 * 149)
+///   = 0.82716 - 0.11480 - 0.34311 = 0.36926 > 0,
+/// and the Clopper-Pearson hit bound of 0 hits in 150 is
+/// 1 - 0.025^(1/150) = 0.0243 <= 0.05, so both entry points replace the
+/// status quo and report the range F + U (the loss threshold R would report
+/// 1.5 and a bound of 0.5065). A hit limit below the hit bound (0.01) keeps
+/// the status quo, and a request whose hard stop is not its risk loss limit
+/// is refused.
+#[test]
+fn controller_and_connected_replace_the_status_quo_on_the_enforced_range() {
+    use mm_core::joint::{connected, control::PathBounds, controller};
+    let (mut model, belief, budget, mut request) = offer_job();
+    // Takes at 6/s: the offer stays unfilled on about 30% of paths.
+    model.parameters[0].channels[0].cap = 12.0;
+    let belief = Belief::new(&model, belief.hypotheses[0].market.clone(), &budget).unwrap();
+    request.holdout_seeds = (1000..1150).collect();
+    request.maximum_rollouts = 10_000;
+    request.risk_loss_usdc = 1.5;
+    request.simulation.path_bounds = Some(PathBounds {
+        stop_loss_usdc: 1.5,
+        loss_floor_usdc: 2.0,
+        gain_cap_usdc: 0.5,
+    });
+    let report = connected::solve(&model, &belief, &request, &budget).unwrap();
+    assert_eq!(report.solution.action[0].as_deref(), Some("offer"));
+    let improvement = report.improvement.as_ref().unwrap();
+    assert_eq!(improvement.range_usdc, 2.5);
+    assert!(
+        (improvement.lower_bound_usdc - 0.36926).abs() < 1e-4,
+        "{}",
+        improvement.lower_bound_usdc
+    );
+    assert!((improvement.difference_usdc - 0.82716).abs() < 1e-4);
+    assert!((improvement.risk_upper_bound - 0.0243).abs() < 1e-4);
+    let solve = |request: &connected::Request| {
+        controller::solve(
+            &identity(),
+            &model,
+            &belief,
+            std::slice::from_ref(request),
+            &limits(),
+            10,
+            &budget,
+        )
+    };
+    let proposal = solve(&request).unwrap();
+    assert_eq!(proposal.policy.solution.action[0].as_deref(), Some("offer"));
+    assert_eq!(proposal.improvement.as_ref().unwrap().range_usdc, 2.5);
+
+    // The request's own hit limit binds in both entry points.
+    let mut strict = request.clone();
+    strict.path_hit_probability = 0.01;
+    let report = connected::solve(&model, &belief, &strict, &budget).unwrap();
+    assert_eq!(report.solution.action[0].as_deref(), Some("keep"));
+    assert!(report.improvement.is_none());
+    let proposal = solve(&strict).unwrap();
+    assert_eq!(proposal.policy.solution.action[0].as_deref(), Some("keep"));
+    assert!(proposal.improvement.is_none());
+
+    // The hard stop must be the declared risk loss limit.
+    let mut loose = request.clone();
+    loose.risk_loss_usdc = 1.4;
+    assert!(connected::solve(&model, &belief, &loose, &budget).is_err());
+}

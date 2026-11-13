@@ -1421,6 +1421,37 @@ mod tests {
         assert!(d.lower_bound_usdc > 0.0 && d.lower_bound_usdc < d.difference_usdc);
     }
 
+    /// Review supplement: a path flagged below the declared loss floor
+    /// (`control::PathBounds`) makes the pair not comparable, on either
+    /// side, even when every drawn difference lies inside the range: the
+    /// flag says the law is not confined to the range the bound assumes.
+    #[test]
+    fn a_path_below_the_loss_floor_is_not_comparable() {
+        let gains: Vec<f64> = (0..200).map(|i| 0.5 + 0.01 * (i % 3) as f64).collect();
+        let zeros = vec![0.0; 200];
+        let clean = paired_improvement(&sampled(&gains), &sampled(&zeros), 1.0, 0.025).unwrap();
+        assert!(clean.unwrap().2 > 0.0);
+        let mut challenger = sampled(&gains);
+        challenger.paths[7].outside_bounds = true;
+        assert!(
+            paired_improvement(&challenger, &sampled(&zeros), 1.0, 0.025)
+                .unwrap()
+                .is_none()
+        );
+        let mut baseline = sampled(&zeros);
+        baseline.paths[7].outside_bounds = true;
+        assert!(
+            paired_improvement(&sampled(&gains), &baseline, 1.0, 0.025)
+                .unwrap()
+                .is_none()
+        );
+        let roots = [
+            root("keep", 0.0, sampled(&zeros)),
+            root("post", 0.5, challenger),
+        ];
+        assert_eq!(select_root(&roots, 0, 1.0, 1.0).unwrap().0, 0);
+    }
+
     /// Identical values have zero sample variance; the bound certifies
     /// nothing from them (mean - 0 penalty would otherwise pass).
     #[test]
