@@ -1104,6 +1104,78 @@ pub(crate) mod tests {
         );
     }
 
+    /// Independent check of rho against exact sums (scratch script
+    /// support_bound.py: Poisson(0.5) takes, mark law of thin(0.05), six
+    /// modelled lots, report silence exp(-5 (1 - first take))): for a silent
+    /// batch at r = 1, epsilon = 0.00265 and Z_in = 0.674, so
+    /// rho = epsilon / Z_in = 0.00393 (the dropped paths' true share is
+    /// 0.00043: the bound ignores their silence penalty). About 53 of the
+    /// 20 000 paths are dropped, so the estimate is within 50% of the exact
+    /// value (3.6 standard deviations).
+    #[test]
+    fn unsupported_evidence_ratio_matches_the_exact_value() {
+        let (model, book) = thin(0.05);
+        let mut belief = Belief::new(&model, book, &budget()).unwrap();
+        let mut rng = Random::new(17);
+        let d = belief
+            .update(&model, &silent(1.0), 20_000, &mut rng, &budget())
+            .unwrap();
+        assert!(
+            (d.unsupported_mass / 0.00265 - 1.0).abs() < 0.5,
+            "{}",
+            d.unsupported_mass
+        );
+        assert!(
+            (d.unsupported_evidence_ratio / 0.00393 - 1.0).abs() < 0.5,
+            "{}",
+            d.unsupported_evidence_ratio
+        );
+    }
+
+    /// Review counterexample (open): the bound is applied per update to the
+    /// paths dropped in that update only, and the dropped mass is then
+    /// forgotten. thin(0.08): batch 1 at r = 1 is silent, so rho_1 =
+    /// epsilon / Z_in = 0.0064 passes and the swept paths are discarded.
+    /// Batch 2 arrives at the same instant with the depth evidence of the
+    /// first counterexample (at most one lot left at 98). No path leaves
+    /// support in batch 2, so rho_2 = 0 and the update passes, although the
+    /// paths dropped in batch 1 explain the two batches together about as
+    /// well as the supported ones: exact sums give
+    /// P(swept | batch 1, batch 2) up to 0.51, against the reported bound
+    /// rho_1 / (1 + rho_1) = 0.0063. The posterior odds bound has to be
+    /// carried across updates,
+    ///   R_t = (R_{t-1} L_out,t + epsilon_t L_max,t) / Z_in,t,
+    /// with L_out,t the largest likelihood of batch t on a path that already
+    /// left (indicators at most 1, delivery density, refunds), failing
+    /// closed on R_t and reporting ln(1 + R_t) as the cumulative evidence
+    /// gap (sum_t ln(1 + rho_t) is not a bound on it).
+    #[test]
+    #[ignore = "open review finding: unsupported evidence is not carried across updates"]
+    fn unsupported_paths_dropped_earlier_still_bound_later_updates() {
+        let (model, book) = thin(0.08);
+        let mut belief = Belief::new(&model, book, &budget()).unwrap();
+        let mut rng = Random::new(5);
+        let first = belief
+            .update(&model, &silent(1.0), 20_000, &mut rng, &budget())
+            .unwrap();
+        assert!(first.unsupported_mass > 0.0);
+        let mut second = silent(1.0);
+        second.local_sequence = 2;
+        second.depth = vec![DepthEvidence {
+            side: 1,
+            price: 98,
+            lower: 0,
+            upper: 1,
+        }];
+        match belief.update(&model, &second, 20_000, &mut rng, &budget()) {
+            Err(e) => assert!(e.contains("unsupported"), "{e}"),
+            Ok(d) => panic!(
+                "accepted with rho = {} after dropping {} in the previous update",
+                d.unsupported_evidence_ratio, first.unsupported_mass
+            ),
+        }
+    }
+
     /// Two latent states at r = 1: own lot filled at T ~ Exp(lambda) (T < r)
     /// or not. No private report arrived by r, and a report follows a fill
     /// after Exp(kappa). Exactly,
