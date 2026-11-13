@@ -170,6 +170,31 @@ struct Rule {
 
 pub(crate) type WriteHook = Arc<dyn Fn(&Logged) + Send + Sync>;
 
+/// Where a write's process is killed (`Binance::kill_at`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KillMode {
+    /// The write never reaches the matching engine.
+    BeforeExecution,
+    /// The write executes; its answer never leaves (the client is gone).
+    AfterExecution,
+    /// The write executes and its whole answer is sent; nothing after it
+    /// (its private events included) reaches the client.
+    AfterAnswer,
+    /// The write never executes; instead the order it names
+    /// (`origClientOrderId`) is filled this many quantity atoms as maker,
+    /// as when an execution lands just as the client dies.
+    FillInstead(i64),
+}
+/// The kill of the client process at the first `method path` write: at its
+/// receipt, `snapshot` copies the client's files as they are on disk, then
+/// the double is partitioned (`State::partitioned`).
+pub(crate) struct KillAt {
+    pub method: String,
+    pub path: String,
+    pub mode: KillMode,
+    pub snapshot: Arc<dyn Fn() + Send + Sync>,
+}
+
 pub(crate) struct State {
     pub key: String,
     secret: Vec<u8>,
@@ -231,6 +256,17 @@ pub(crate) struct State {
     /// Last public aggregate trade id.
     aggregate_trade: u64,
     rules: VecDeque<Rule>,
+    /// The client process is gone (killed): every REST request is reset
+    /// unexecuted and unlogged, every stream connection ends and none is
+    /// accepted, until a test clears it for the restarted client.
+    pub partitioned: bool,
+    /// A kill at a write (`KillAt`), taken once.
+    pub kill_at: Option<KillAt>,
+    /// With `trade_lite`: an execution pushes only its TRADE_LITE; its
+    /// ORDER_TRADE_UPDATE (the one with the fee) and ACCOUNT_UPDATE are
+    /// held back here, never sent.
+    pub hold_after_lite: bool,
+    pub held: Vec<String>,
     /// Called on receipt of every verified write (order placement, cancel,
     /// amendment, countdown), before it is answered or executed.
     pub on_write: Option<WriteHook>,
@@ -294,6 +330,10 @@ impl Binance {
             order_count_10s: None,
             aggregate_trade: 5_933_014,
             rules: VecDeque::new(),
+            partitioned: false,
+            kill_at: None,
+            hold_after_lite: false,
+            held: vec![],
             on_write: None,
             log: vec![],
             weight: 0,
@@ -393,6 +433,17 @@ impl Binance {
         s.orders.insert(id, order.clone());
         let event = s.order_event(&order, "NEW", None);
         s.push(event);
+    }
+    /// Kills the client now: `snapshot` copies its files as they are on
+    /// disk at this instant, then the double is partitioned from it.
+    pub fn kill_now(&self, snapshot: &dyn Fn()) {
+        let mut s = self.state.lock().unwrap();
+        snapshot();
+        s.partitioned = true;
+    }
+    /// The restarted client may connect again.
+    pub fn heal(&self) {
+        self.state.lock().unwrap().partitioned = false;
     }
     /// Every stream connection reads and writes only at wall-clock
     /// multiples of `ms` (`ws::WsEdge::grid_ms`): inbound frames arrive in
@@ -582,9 +633,14 @@ impl State {
                 self.push(lite);
             }
             let event = self.order_event(&o, "TRADE", Some(&row));
-            self.push(event);
             let account = self.account_event();
-            self.push(account);
+            if self.trade_lite && self.hold_after_lite {
+                self.held.push(event);
+                self.held.push(account);
+            } else {
+                self.push(event);
+                self.push(account);
+            }
         }
     }
     /// TRADE_LITE of one execution (fewer fields, no fee).
@@ -730,6 +786,10 @@ fn signed(path: &str) -> bool {
 fn handle(state: &Mutex<State>, request: &Request) -> Reply {
     let mut s = state.lock().unwrap();
     s.tick();
+    if s.partitioned {
+        // The killed client's requests never reach the venue.
+        return Reply::json(200, "{}").with_fault(Fault::Reset);
+    }
     s.weight += 1;
     let at_ms = wall_ms();
     let parameters = parameters(&request.query);
@@ -781,6 +841,37 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
         );
         if write && let Some(hook) = s.on_write.clone() {
             hook(&entry);
+        }
+        if write
+            && s.kill_at
+                .as_ref()
+                .is_some_and(|k| k.method == request.method && k.path == request.path)
+        {
+            let kill = s.kill_at.take().unwrap();
+            (kill.snapshot)();
+            s.partitioned = true;
+            return match kill.mode {
+                KillMode::BeforeExecution => Reply::json(200, "{}").with_fault(Fault::Reset),
+                KillMode::AfterExecution => {
+                    answer(&mut s, request, &parameters, true).with_fault(Fault::Reset)
+                }
+                KillMode::AfterAnswer => answer(&mut s, request, &parameters, true),
+                KillMode::FillInstead(quantity) => {
+                    let client = parameters
+                        .get("origClientOrderId")
+                        .cloned()
+                        .unwrap_or_default();
+                    let open = s
+                        .orders
+                        .values()
+                        .find(|o| o.client_id == client && o.open())
+                        .map(|o| o.id);
+                    if let Some(id) = open {
+                        s.execute(id, quantity, true, true);
+                    }
+                    Reply::json(200, "{}").with_fault(Fault::Reset)
+                }
+            };
         }
         let rule = s
             .rules
@@ -1257,6 +1348,9 @@ fn new_order(s: &mut State, p: &BTreeMap<String, String>, push: bool) -> Reply {
 
 /// The stream routes of `demo-fstream.binance.com`.
 fn route(state: &Arc<Mutex<State>>, path: &str) -> Option<Box<dyn ws::Connection>> {
+    if state.lock().unwrap().partitioned {
+        return None;
+    }
     if path.starts_with("/public/stream?streams=") || path.starts_with("/market/stream?streams=") {
         return Some(Box::new(Market {
             state: state.clone(),
@@ -1311,6 +1405,9 @@ impl ws::Connection for Market {
             return Some(vec![]);
         }
         let mut s = self.state.lock().unwrap();
+        if s.partitioned {
+            return None;
+        }
         s.tick();
         let now = s.now_ms();
         let combined =
@@ -1387,8 +1484,11 @@ struct Private {
 }
 impl ws::Connection for Private {
     fn poll(&mut self) -> Option<Vec<String>> {
-        if self.state.lock().unwrap().private_generation != self.generation {
-            return None;
+        {
+            let s = self.state.lock().unwrap();
+            if s.private_generation != self.generation || s.partitioned {
+                return None;
+            }
         }
         Some(self.frames.try_iter().collect())
     }

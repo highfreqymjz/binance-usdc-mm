@@ -297,6 +297,20 @@ impl Run {
         config: ConfigFile,
         on_write: Option<crate::venue_double::binance::WriteHook>,
     ) -> Self {
+        Self::launch(venue, dir, config, on_write, false)
+    }
+    /// A run resumed (`--resume`) from the WALs and authority already in
+    /// `dir`: a restart of the service on what a previous process left.
+    pub fn resume(venue: Arc<Binance>, dir: tempfile::TempDir, config: ConfigFile) -> Self {
+        Self::launch(venue, dir, config, None, true)
+    }
+    fn launch(
+        venue: Arc<Binance>,
+        dir: tempfile::TempDir,
+        config: ConfigFile,
+        on_write: Option<crate::venue_double::binance::WriteHook>,
+        resume: bool,
+    ) -> Self {
         let slot = Slot::take();
         let stop = Arc::new(AtomicBool::new(false));
         let durable: Durable = Arc::default();
@@ -341,7 +355,7 @@ impl Run {
                 let calls = crate::auth::FROM_ENV_CALLS.with(std::cell::Cell::get);
                 let result = run_stoppable(
                     config,
-                    false,
+                    resume,
                     None,
                     None,
                     Arc::new(registry),
@@ -3193,3 +3207,6 @@ fn e2e_group_commit_writes_find_their_evidence_and_attempt_on_disk_unverified_li
     assert!(quoting_invariants(&finished) >= 2);
     assert!(finished.assert_evidence_before_send() >= 2);
 }
+
+#[path = "driver_e2e_kill_tests.rs"]
+mod kill;
