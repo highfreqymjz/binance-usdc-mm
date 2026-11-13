@@ -896,8 +896,18 @@ impl InformationModel for Model {
                 let mean_hazard: f64 = p.iter().zip(&hazard).map(|(p, h)| p * h).sum();
                 for i in 0..n {
                     dp[i] += p[i] * (mean_hazard - hazard[i]);
+                    // At p_i = 0 every outflow and hazard term has the factor
+                    // p_i = 0 and dp_i is the inflow Σ_k p_k A_ki ≥ 0 exactly
+                    // (a sum of nonnegative products); the max only maps a
+                    // −0 to +0. This holds for the implicit mass p_n too,
+                    // whose drift is passed as computed here (never as
+                    // −Σ_{i<n} dp_i, whose rounding is of order ε·h̄).
+                    if p[i] == 0.0 {
+                        dp[i] = dp[i].max(0.0);
+                    }
                 }
                 drift[..n - 1].copy_from_slice(&dp[..n - 1]);
+                let implicit_drift = (n > 1).then_some(dp[n - 1]);
                 for budget in &self.risk_budgets {
                     let b = state.coordinates[budget.axis];
                     if b < budget.minimum || b > budget.maximum {
@@ -920,6 +930,7 @@ impl InformationModel for Model {
                     variance,
                     jumps,
                     wealth_rate: self.expectation(state, &action.wealth_rate)? + hidden_reward,
+                    implicit_drift,
                 })
             })
             .collect()

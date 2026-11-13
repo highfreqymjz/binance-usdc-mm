@@ -34,6 +34,15 @@ pub struct Flow {
     pub variance: Vec<f64>,
     pub jumps: Vec<Jump>,
     pub wealth_rate: f64,
+    /// Drift of the implicit last posterior mass p_n = 1 − Σ_{i<n} p_i,
+    /// computed by the model from its own formula (for a point-process
+    /// filter b_n = Σ_i p_i A_in − p_n Σ_j A_nj + p_n(h̄ − h_n)), not as
+    /// −Σ_{i<n} b_i. Required on a posterior mesh (`simplex_prefix > 0`),
+    /// `None` elsewhere. At p_n = 0 the formula gives the inflow Σ_i p_i A_in
+    /// ≥ 0 exactly (every other term has the factor p_n = 0), so a mass on
+    /// the face never reads as moving outward, whatever the size of the
+    /// rounding of −Σ b_i.
+    pub implicit_drift: Option<f64>,
 }
 #[derive(Debug, Clone)]
 pub struct Intervention {
@@ -803,30 +812,50 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         .ok_or("outward drift at unresolved truncation boundary")?;
         transport_rate = transport_rate.max(b.abs() / distance);
     }
-    if simplex > 0 {
-        // The implicit drift is a computed sum: with the model's explicit
-        // drifts b_i each carrying a few ulps of relative rounding and
-        // fl(Σ b_i) adding γ_{d−1}·Σ|b_i| (γ_k = k·u/(1 − k·u), u = ε/2),
-        // the computed −Σ b_i differs from the model's real-arithmetic b_n by
-        // at most about (d + 2)·ε·Σ|b_i|. A value within 4(d + 2)·ε·Σ|b_i|
-        // (the margin the lattice snap uses) is that rounding, not a motion
-        // of p_n: on the face p_n = 0 with no inflow the real b_n is exactly
-        // 0 (filter drift p_n(h̄ − h_n) with p_n = 0), and a −1 ulp residue
-        // must not be read as outward drift. Treating it as 0 moves p_n by
-        // at most that residue times τ; the destination's prefix sum then
-        // exceeds 1 by at most a few ulps, which `simplex_weights` and
-        // `posterior_remainder` accept as the face (within `simplex_slack`).
-        let explicit = &flow.drift[..simplex];
-        let b_last = -explicit.iter().sum::<f64>();
-        let magnitude: f64 = explicit.iter().map(|b| b.abs()).sum();
-        let rounding = 4.0 * (simplex + 2) as f64 * f64::EPSILON * magnitude;
-        if b_last.abs() > rounding {
-            let x_last = 1.0 - state.coordinates[..simplex].iter().sum::<f64>();
-            let distance = lattice_distance(x_last.max(0.0), b_last)
+    // The implicit mass and its drift (third review of 80c7ae4/8e22cf3).
+    // The drift of p_n is the model's own b_n (`Flow::implicit_drift`), not
+    // the computed −Σ_{i<n} b_i: each b_i = p_i(h̄ − h_i) carries an
+    // absolute rounding of order ε·p_i·h̄ from the cancellation in h̄ − h_i,
+    // so −Σ b_i is off by about ε·h̄ whatever Σ|b_i| is, and no threshold
+    // relative to Σ|b_i| separates that residue from a motion of p_n (near a
+    // vertex, or with hazards of a small relative spread, the residue passed
+    // the old 4(d + 2)·ε·Σ|b_i| margin and, negative at p_n = 0, dropped the
+    // flow as an outward drift). The formula b_n = Σ_i p_i A_in − p_n Σ_j
+    // A_nj + p_n(h̄ − h_n) is exactly the inflow (≥ 0) at p_n = 0, so a face
+    // posterior keeps its flow; a negative b_n at p_n = 0 is a model that
+    // moves mass out of the simplex and stays an unsupported operator.
+    let implicit = if simplex > 0 {
+        let b_last = flow
+            .implicit_drift
+            .ok_or("posterior flow without the drift of its implicit mass")?;
+        if !b_last.is_finite() {
+            return Err("invalid drift".into());
+        }
+        let x_last = posterior_remainder(&state.coordinates[..simplex])
+            .ok_or("interpolation outside posterior simplex")?;
+        if b_last != 0.0 {
+            let distance = lattice_distance(x_last, b_last)
                 .ok_or("outward drift at unresolved truncation boundary")?;
             transport_rate = transport_rate.max(b_last.abs() / distance);
         }
-    }
+        // The computed Σ_{i≤n} b_i is 0 up to rounding (of order ε·h̄, not
+        // of order ε·Σ|b_i|). Over one transport step it moves the total
+        // mass by τ·Σ b; τ is capped so that this defect stays below
+        // MASS_DEFECT. Any τ is a consistent upwind step (rate 1/τ,
+        // displacement b·τ: the generator's first moment is b); a smaller τ
+        // only stops the destination before the next level. Near a vertex,
+        // where |b| → 0 and the level distance would make τ ~ cell/|b|, this
+        // keeps the rounding of b from dominating the destination.
+        const MASS_DEFECT: f64 = 1e-9;
+        let defect = (flow.drift[..simplex].iter().sum::<f64>() + b_last).abs();
+        transport_rate = transport_rate.max(defect / MASS_DEFECT);
+        Some((x_last, b_last))
+    } else {
+        if flow.implicit_drift.is_some() {
+            return Err("implicit posterior drift without a posterior mesh".into());
+        }
+        None
+    };
     if transport_rate > 0.0 {
         let mut destination = State {
             mode: state.mode,
@@ -843,6 +872,25 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
             if *x < 0.0 && *x * c >= -snap {
                 *x = 0.0;
             }
+        }
+        // All n masses move with the model's drifts: y_i = x_i + b_i·τ and
+        // y_n = x_n + b_n·τ. In real arithmetic Σ_{i≤n} b_i = 0 and Σ y = 1;
+        // in floating point Σ y = 1 + (Σ b)·τ + rounding, with (Σ b)·τ of
+        // order ε·h̄·τ, at most MASS_DEFECT by the cap on τ above). The
+        // prefix is stored as y_i / Σ y, so that the implied last mass is
+        // y_n / Σ y: on the face (x_n = 0, b_n = 0) the destination stays on
+        // the face exactly. A defect well above MASS_DEFECT is not rounding.
+        if let Some((x_last, b_last)) = implicit {
+            let mut y_last = x_last + b_last / transport_rate;
+            if y_last < 0.0 && y_last * c >= -snap {
+                y_last = 0.0;
+            }
+            let prefix = &mut destination.coordinates[..simplex];
+            let total = prefix.iter().sum::<f64>() + y_last;
+            if !total.is_finite() || y_last < 0.0 || (total - 1.0).abs() > 4e-9 {
+                return Err("posterior drift does not conserve probability mass".into());
+            }
+            prefix.iter_mut().for_each(|y| *y /= total);
         }
         // A face transport (p_n on 0, its rounding drift taken as 0) may end
         // with Σ_{i<d} p_i = 1 + O(ulps); that is the face p_n = 0, stored
@@ -2316,6 +2364,7 @@ mod tests {
             variance: vec![0.0, 0.0],
             jumps: vec![],
             wealth_rate: 0.0,
+            implicit_drift: Some(-0.09),
         };
         let row = super::row(&domain, &state, flow, 16).unwrap();
         assert_eq!(row.destinations.len(), 1);
@@ -2337,6 +2386,7 @@ mod tests {
             variance: vec![0.0, 0.0],
             jumps: vec![],
             wealth_rate: 0.0,
+            implicit_drift: Some(-0.02),
         };
         let row = super::row(&domain, &state, flow, 16).unwrap();
         assert!((row.rate - 0.2).abs() < 1e-9, "{}", row.rate);
@@ -2382,6 +2432,7 @@ mod tests {
                 variance: vec![0.0],
                 jumps,
                 wealth_rate,
+                implicit_drift: None,
             }])
         }
         fn interventions(&self, _: f64, _: &State) -> Result<Vec<Intervention>> {
@@ -2508,6 +2559,7 @@ mod tests {
                 variance: vec![0.0],
                 jumps,
                 wealth_rate: 0.0,
+                implicit_drift: None,
             }])
         }
         fn interventions(&self, _: f64, state: &State) -> Result<Vec<Intervention>> {

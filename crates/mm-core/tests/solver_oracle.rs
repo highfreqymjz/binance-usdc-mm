@@ -1915,6 +1915,7 @@ impl qvi::InformationModel for RampingFill {
             variance: vec![0.0],
             jumps,
             wealth_rate: 0.0,
+            implicit_drift: None,
         }])
     }
     fn interventions(&self, _: f64, _: &State) -> mm_core::Result<Vec<qvi::Intervention>> {
@@ -2227,6 +2228,7 @@ impl qvi::InformationModel for SlotByLevel {
             variance: vec![0.0],
             jumps,
             wealth_rate,
+            implicit_drift: None,
         }])
     }
     fn interventions(&self, _: f64, state: &State) -> mm_core::Result<Vec<qvi::Intervention>> {
@@ -2428,9 +2430,6 @@ fn the_gated_value_between_an_admitting_and_a_refusing_node_is_not_worse_than_ne
 /// there (or have the model pass b_n itself, computed as p_n(h̄ − h_n) +
 /// inflow, exactly 0 on the face).
 #[test]
-#[ignore = "review of 80c7ae4/8e22cf3: the rounding threshold 4(d+2)·eps·Σ|b_i| for the implicit \
-            drift ignores the cancellation in h̄ − h_i; face posteriors near a vertex and face \
-            nodes of models with a small relative hazard spread lose their flow"]
 fn a_face_posterior_keeps_its_flow_whatever_the_size_of_the_drift() {
     use mm_core::joint::qvi::InformationModel;
     let cells = 10;
