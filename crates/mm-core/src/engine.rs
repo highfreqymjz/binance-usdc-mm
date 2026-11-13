@@ -41,9 +41,35 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   the fee gate admits a quote that only reduces inventory on its own leg;
 ///   `AccountHealth` may carry `position_equity` (an isolated position's own
 ///   equity, held against maintenance plus the exit reserve).
+/// - 8: the same structure, three changes in what existing events do when
+///   applied, so a version 7 state replayed with this source could differ:
+///   the loss limit, consumed loss and admission wealth check use the exact
+///   cash (booked cash less the accumulated rounding residuals);
+///   `Event::Ticker`, `Event::PublicTrade` and `Event::OfficialMark` no
+///   longer clear the account health, and an official mark re-marks it
+///   (margin and loss judged at the latest mark, the safety interlock's
+///   view re-derived, consumed loss ratcheted); and reconciliation no
+///   longer reports a prepared placement never sent as
+///   `missing_known_order`.
 pub const STATE_VERSION: u32 = 8;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
+/// Halts an operator may release offline (`Event::ClearOperatorHalt`):
+/// Binance `ALGO_UPDATE`-family events (orders this system never places
+/// and the open-order reads cannot see) and `MARGIN_CALL`. No other halt.
+pub const OPERATOR_CLEARED_HALTS: [&str; 2] = ["external_algo_order", "margin_call"];
+fn check_operator_note(note: &str, what: &str) -> Result<()> {
+    if note.trim().is_empty()
+        || note.chars().count() > MAXIMUM_OPERATOR_NOTE_CHARS
+        || note.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{what} needs an operator note of 1 to {MAXIMUM_OPERATOR_NOTE_CHARS} printable \
+             characters"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -410,6 +436,16 @@ pub enum Event {
         blocked_until_ms: u64,
         note: String,
     },
+    /// Offline operator release of a halt that no reconciliation clears and
+    /// only an operator may (`OPERATOR_CLEARED_HALTS`), after checking the
+    /// account at the venue, with the operator's note. Refused for any
+    /// other halt and when `reason` is not latched. The account is locked
+    /// again (`reconciliation_required`): a complete reconciliation must
+    /// follow before any new risk.
+    ClearOperatorHalt {
+        reason: String,
+        note: String,
+    },
     CompleteSession,
     ExpireUnsent {
         now_ns: u64,
@@ -735,8 +771,105 @@ impl State {
                 .ok_or("quantity overflow")?,
         ))
     }
+    /// The latest mark: the official mark when it was received after the
+    /// account health, else the health's own.
+    fn latest_mark(&self) -> Option<i64> {
+        match (&self.health, &self.official_mark) {
+            (Some(h), Some(m)) if m.receive_ns > h.observed_ns => Some(m.price_atoms),
+            (Some(h), _) => Some(h.mark_price),
+            (None, m) => m.as_ref().map(|m| m.price_atoms),
+        }
+    }
+    /// The account health judged at the latest mark (`latest_mark`): the
+    /// mark-to-market loss since the health's mark is taken from its equity
+    /// and free margin, and so is any rise in the held position's margin;
+    /// a gain is never credited. A market frame thus never clears the
+    /// account health (FINAL_SYSTEM_DESIGN 15.6.1), and nothing that
+    /// depends on the mark is judged at an older one.
+    fn marked(&self, h: &AccountHealth) -> Result<AccountHealth> {
+        let mark = self.latest_mark().unwrap_or(h.mark_price);
+        let mut updated = h.clone();
+        if mark == h.mark_price {
+            return Ok(updated);
+        }
+        let decimals = self.config.contract.money_decimals;
+        let loss = self
+            .ledger
+            .trading_wealth(mark, decimals)?
+            .checked_sub(self.ledger.trading_wealth(h.mark_price, decimals)?)
+            .ok_or("mark change overflow")?
+            .min(0);
+        let held = self
+            .ledger
+            .position
+            .checked_abs()
+            .ok_or("position overflow")?;
+        let margin = |price| -> Result<i128> {
+            self.config
+                .contract
+                .required_margin(self.config.contract.notional(price, held)?)
+        };
+        let rise = margin(mark)?
+            .checked_sub(margin(h.mark_price)?)
+            .ok_or("margin change overflow")?
+            .max(0);
+        updated.mark_price = mark;
+        updated.equity = h.equity.checked_add(loss).ok_or("equity overflow")?;
+        updated.free_margin = h
+            .free_margin
+            .checked_add(loss)
+            .and_then(|m| m.checked_sub(rise))
+            .ok_or("free margin overflow")?;
+        updated.position_equity = h
+            .position_equity
+            .map(|own| own.checked_add(loss).ok_or("position equity overflow"))
+            .transpose()?;
+        Ok(updated)
+    }
+    /// The safety interlock's view of the account health at the latest mark.
+    fn safety_health(&self, h: &AccountHealth) -> Result<crate::safety::Health> {
+        let marked = self.marked(h)?;
+        let notional = self.config.contract.notional(
+            marked.mark_price,
+            self.ledger
+                .position
+                .checked_abs()
+                .ok_or("position overflow")?,
+        )?;
+        let (isolated_equity, maintenance_and_exit) = self.position_margin(&marked, notional)?;
+        Ok(crate::safety::Health {
+            observed_at_ms: h.observed_ns / 1_000_000,
+            public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
+            private_valid_until_ms: h.private_valid_until_ns / 1_000_000,
+            strategy_valid_until_ms: h.strategy_valid_until_ns / 1_000_000,
+            account_valid_until_ms: h.valid_until_ns / 1_000_000,
+            transport_valid_until_ms: h.transport_valid_until_ns / 1_000_000,
+            book_epoch: h.book_epoch,
+            book_sequence: h.book_sequence,
+            mark: marked.mark_price,
+            rules_version: self.config.contract.identity.rules_version,
+            isolated_equity,
+            maintenance_and_exit,
+            free_margin: marked.free_margin,
+        })
+    }
+    /// Loss already consumed at `mark`: it ratchets up and is never
+    /// replenished (`Safety::consumed_loss`).
+    fn consume_loss_at(&mut self, mark: i64) -> Result<()> {
+        let loss = self
+            .config
+            .initial_cash
+            .checked_sub(
+                self.ledger
+                    .trading_wealth(mark, self.config.contract.money_decimals)?,
+            )
+            .ok_or("loss overflow")?
+            .max(0);
+        self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
+        Ok(())
+    }
     fn check_risk(&self, now: u64) -> Result<()> {
-        let h = self.healthy(now)?;
+        let h = self.marked(self.healthy(now)?)?;
         let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
         if active.len() > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
@@ -762,7 +895,7 @@ impl State {
         if margin > h.equity || margin.saturating_sub(existing_margin) > h.free_margin {
             return Err("reachable prefix violates account margin".into());
         }
-        let (own, needed) = self.position_margin(h, position_notional)?;
+        let (own, needed) = self.position_margin(&h, position_notional)?;
         if own < needed {
             return Err("position equity below its margin requirement".into());
         }
@@ -1201,12 +1334,7 @@ impl State {
                     .ok_or("reduce quantity overflow")?;
                 self.check_reduce(intent.command.id, *side, quantity)?;
                 // Bookkeeping price of a market order; never sent to the venue.
-                let mark = self
-                    .health
-                    .as_ref()
-                    .map(|h| h.mark_price)
-                    .or(self.official_mark.as_ref().map(|m| m.price_atoms))
-                    .unwrap_or(0);
+                let mark = self.latest_mark().unwrap_or(0);
                 let price = if let Some(limit) = limit {
                     if !caps.reduce_only_limit {
                         return Err("reduce-only limit unsupported".into());
@@ -1286,6 +1414,67 @@ impl State {
     /// A prepared cancel, or a prepared reduce that the current position
     /// still admits. A reduce that a later trip or fill made unsafe waits for
     /// expiry instead of failing its send.
+    /// Whether an attempted write (admitted and durable, not yet handed to
+    /// its socket) still passes, at `now_ns` and on this state, every check
+    /// its `Event::Attempt` made: the intent unexpired under the same rules;
+    /// a reduce still opposing confirmed inventory; a post or amend within
+    /// the risk mandate on reconciled, usable facts, through the fee gate
+    /// and the price band at the current book and mark, not crossing the
+    /// current canonical book (post-only), with the independent health and
+    /// deadman gate armed and loss budget left. Nothing is reserved again.
+    /// A cancel always passes: it only lowers risk.
+    pub fn attempt_still_admissible(&self, command_id: u64, now_ns: u64) -> Result<()> {
+        let intent = self
+            .commands
+            .get(&command_id)
+            .ok_or("unknown attempted command")?;
+        if intent.status != CommandStatus::Attempted
+            || now_ns >= intent.expires_ns
+            || intent.rule_version != self.config.contract.identity.rules_version
+        {
+            return Err("stale or no longer attempted intent".into());
+        }
+        let action = &intent.command.action;
+        match action {
+            Action::Cancel { .. } => return Ok(()),
+            Action::Reduce { side, lots, .. } => {
+                let quantity = lots
+                    .checked_mul(self.config.contract.units().lot)
+                    .ok_or("reduce quantity overflow")?;
+                return self.check_reduce(command_id, *side, quantity);
+            }
+            Action::Post { .. } | Action::Amend { .. } => {}
+        }
+        self.check_risk(now_ns)?;
+        self.quote_gate(action, now_ns)?;
+        let (side, price) = self
+            .quote_side_price(action)?
+            .ok_or("quote without side or price")?;
+        let price = price
+            .checked_mul(self.config.contract.units().tick)
+            .ok_or("price overflow")?;
+        let bid = *self
+            .book
+            .bids
+            .last_key_value()
+            .ok_or("missing canonical bid")?
+            .0;
+        let ask = *self
+            .book
+            .asks
+            .first_key_value()
+            .ok_or("missing canonical ask")?
+            .0;
+        if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
+            return Err("post-only write would cross the current canonical book".into());
+        }
+        let mut safety = self.safety.clone();
+        safety.tick(now_ns / 1_000_000)?;
+        if !safety.healthy(self.config.contract.identity.rules_version) || !safety.armed() {
+            return Err("independent health/deadman gate is not armed".into());
+        }
+        safety.check_budget(&self.config.mandate)
+    }
     pub fn safety_sendable(&self, command_id: u64, now: u64) -> bool {
         let Some(intent) = self.commands.get(&command_id) else {
             return false;
@@ -2051,8 +2240,22 @@ impl State {
                 }
                 self.clock(mark.receive_ns)?;
                 self.official_mark = Some(mark.clone());
-                self.health = None;
-                self.safety.health = None;
+                // Not account evidence: the account health stays and is
+                // judged at this mark (`marked`), and so is the safety
+                // interlock's view of it, as an account health at this mark
+                // would be. Without the account health it rests on, the
+                // interlock's view goes.
+                self.consume_loss_at(mark.price_atoms)?;
+                if self.safety.health.is_some() {
+                    if let Some(h) = self.health.clone() {
+                        self.safety.health = Some(self.safety_health(&h)?);
+                        if self.safety.check_budget(&self.config.mandate).is_err() {
+                            self.halted.insert("risk_budget_exceeded".into());
+                        }
+                    } else {
+                        self.safety.health = None;
+                    }
+                }
                 let wealth = self
                     .ledger
                     .trading_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
@@ -2080,9 +2283,8 @@ impl State {
                 if trade.price <= 0 || trade.quantity <= 0 {
                     return Err("invalid public trade amount".into());
                 }
+                // Trade feed evidence only: account health is unaffected.
                 self.last_public_trade = Some(trade.clone());
-                self.health = None;
-                self.safety.health = None;
             }
             Event::Ticker(ticker) => {
                 self.clock(ticker.receive_ns)?;
@@ -2096,9 +2298,8 @@ impl State {
                 if ticker.bid <= 0 || ticker.ask <= 0 || ticker.bid >= ticker.ask {
                     return Err("crossed or invalid ticker".into());
                 }
+                // Top-of-book evidence only: account health is unaffected.
                 self.last_ticker = Some(ticker.clone());
-                self.health = None;
-                self.safety.health = None;
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
@@ -2442,39 +2643,11 @@ impl State {
                     return Err("invalid public/private/strategy health evidence".into());
                 }
                 self.safety.tick(h.observed_ns / 1_000_000)?;
-                let loss = self
-                    .config
-                    .initial_cash
-                    .checked_sub(
-                        self.ledger
-                            .trading_wealth(h.mark_price, self.config.contract.money_decimals)?,
-                    )
-                    .ok_or("loss overflow")?
-                    .max(0);
-                self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
-                let notional = self.config.contract.notional(
-                    h.mark_price,
-                    self.ledger
-                        .position
-                        .checked_abs()
-                        .ok_or("position overflow")?,
-                )?;
-                let (isolated_equity, maintenance_and_exit) = self.position_margin(h, notional)?;
-                self.safety.health = Some(crate::safety::Health {
-                    observed_at_ms: h.observed_ns / 1_000_000,
-                    public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
-                    private_valid_until_ms: h.private_valid_until_ns / 1_000_000,
-                    strategy_valid_until_ms: h.strategy_valid_until_ns / 1_000_000,
-                    account_valid_until_ms: h.valid_until_ns / 1_000_000,
-                    transport_valid_until_ms: h.transport_valid_until_ns / 1_000_000,
-                    book_epoch: h.book_epoch,
-                    book_sequence: h.book_sequence,
-                    mark: h.mark_price,
-                    rules_version: self.config.contract.identity.rules_version,
-                    isolated_equity,
-                    maintenance_and_exit,
-                    free_margin: h.free_margin,
-                });
+                self.consume_loss_at(h.mark_price)?;
+                // No official mark can be newer than this health (the clock
+                // is monotonic), so this is the health at its own mark.
+                self.health = Some(h.clone());
+                self.safety.health = Some(self.safety_health(h)?);
                 // Account facts are evidence. An exhausted loss or margin
                 // budget latches a reduce-tier halt; rejecting the facts
                 // would stop the service with the position still open.
@@ -2554,16 +2727,29 @@ impl State {
                 blocked_until_ms,
                 note,
             } => {
-                if note.trim().is_empty()
-                    || note.chars().count() > MAXIMUM_OPERATOR_NOTE_CHARS
-                    || note.chars().any(char::is_control)
-                {
+                check_operator_note(note, "cooldown clear")?;
+                self.requests.budget.clear_cooldown(*blocked_until_ms)?
+            }
+            Event::ClearOperatorHalt { reason, note } => {
+                check_operator_note(note, "halt clear")?;
+                if !OPERATOR_CLEARED_HALTS.contains(&reason.as_str()) {
                     return Err(format!(
-                        "cooldown clear needs an operator note of 1 to \
-                         {MAXIMUM_OPERATOR_NOTE_CHARS} printable characters"
+                        "halt {reason} is not released by an operator (only {}); nothing was \
+                         cleared",
+                        OPERATOR_CLEARED_HALTS.join(", ")
                     ));
                 }
-                self.requests.budget.clear_cooldown(*blocked_until_ms)?
+                if !self.halted.contains(reason) {
+                    return Err(format!("halt {reason} is not latched; nothing was cleared"));
+                }
+                self.halted.remove(reason);
+                self.reduce_halts.remove(reason);
+                // The operator checked the venue, not this kernel's account:
+                // a complete reconciliation must follow before new risk.
+                self.halted.insert("reconciliation_required".into());
+                self.health = None;
+                self.safety.health = None;
+                self.position_confirmed = false;
             }
             Event::ExpireUnsent { now_ns } => {
                 self.clock(*now_ns)?;
@@ -3875,6 +4061,10 @@ impl Engine {
     pub fn pending_records(&self) -> usize {
         self.journal.pending_records()
     }
+    /// Batch fsyncs of the core journal since it was opened (`Journal::fsyncs`).
+    pub fn journal_fsyncs(&self) -> u64 {
+        self.journal.fsyncs()
+    }
     /// Whether `event` may be group-committed. Only observations qualify:
     /// public market evidence, derived feed health and posterior updates.
     /// None of them is an external effect, and every external effect is
@@ -3895,6 +4085,20 @@ impl Engine {
                 | Event::BookDelta(_)
                 | Event::HealthSystem { .. }
                 | Event::ContinuousEvidence { .. } => true,
+                // Account-query bookkeeping (recovery reads): reads cannot
+                // change venue state, a restarted budget is not ready until
+                // its windows roll over (`RequestBudget::after_restart`), and
+                // a query worker is started only after its attempt is
+                // durable (`service::AsyncReads::launch`). Every later send's
+                // durable attempt, and every reconciliation, commits them
+                // first. Throttles and deadman records stay durable at once.
+                Event::ServiceAttempt(attempt) => attempt.kind == crate::service::Kind::Query,
+                Event::ServiceResponse { id, .. } | Event::ServiceResult { id, .. } => self
+                    .state
+                    .services
+                    .get(id)
+                    .is_some_and(|r| r.attempt.kind == crate::service::Kind::Query),
+                Event::RequestExclusiveWindows { .. } | Event::RequestObserved { .. } => true,
                 _ => false,
             }
     }

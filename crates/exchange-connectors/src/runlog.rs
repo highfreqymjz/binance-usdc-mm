@@ -230,6 +230,8 @@ pub enum Reason {
     ConnectionRotated,
     // Added with the bounded rate-limit cooldown and its operator release.
     RequestCooldownCleared,
+    /// An operator released `external_algo_order` or `margin_call` offline.
+    OperatorHaltCleared,
     // Added with the periodic venue clock check.
     ServerClockOutOfBounds,
     ServerClockCheckFailed,
@@ -459,6 +461,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::HaltServerClockOffset, "halt_server_clock_offset"),
     (Reason::FeeScheduleExpired, "fee_schedule_expired"),
     (Reason::DeadmanRenewalLost, "deadman_renewal_lost"),
+    (Reason::OperatorHaltCleared, "operator_halt_cleared"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;
@@ -1270,6 +1273,10 @@ pub struct Latency {
     started: Instant,
     stages: [Histogram; 5],
     batches: Batches,
+    /// WAL batch fsyncs (core, evidence) reported so far, and at the last
+    /// flush: each batch summary carries those of its window.
+    fsyncs: (u64, u64),
+    flushed_fsyncs: (u64, u64),
 }
 impl Latency {
     pub fn new(window_ms: u64) -> Self {
@@ -1278,7 +1285,13 @@ impl Latency {
             started: Instant::now(),
             stages: Default::default(),
             batches: Batches::default(),
+            fsyncs: (0, 0),
+            flushed_fsyncs: (0, 0),
         }
+    }
+    /// The WALs' batch fsync totals so far (`Journal::fsyncs`).
+    pub fn record_fsyncs(&mut self, core: u64, evidence: u64) {
+        self.fsyncs = (core, evidence);
     }
     /// Records one loop turn that drained `records` ingress records; idle
     /// turns (none drained) are not counted.
@@ -1329,8 +1342,17 @@ impl Latency {
                 Event::new(Category::Latency, Reason::IngressBatch)
                     .value("batches", b.batches)
                     .value("records", b.records)
-                    .value("max", b.max),
+                    .value("max", b.max)
+                    .value(
+                        "core_fsyncs",
+                        self.fsyncs.0.saturating_sub(self.flushed_fsyncs.0),
+                    )
+                    .value(
+                        "evidence_fsyncs",
+                        self.fsyncs.1.saturating_sub(self.flushed_fsyncs.1),
+                    ),
             );
+            self.flushed_fsyncs = self.fsyncs;
         }
         self.started = Instant::now();
     }

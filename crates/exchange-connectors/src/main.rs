@@ -132,6 +132,22 @@ enum Mode {
         #[arg(long)]
         note: String,
     },
+    /// Offline operator release of `external_algo_order` or `margin_call`
+    /// (the halts no reconciliation clears) after checking the account at
+    /// the venue. The service must be stopped. --confirm-halt must repeat
+    /// --halt; --note says what was checked. Any other halt is refused.
+    /// Writes a core WAL record and a runlog event, latches
+    /// reconciliation_required; sends nothing.
+    ClearOperatorHalt {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        halt: String,
+        #[arg(long)]
+        confirm_halt: String,
+        #[arg(long)]
+        note: String,
+    },
     /// Collect bounded public or private WebSocket evidence, with bounded reconnects.
     Capture {
         #[arg(long)]
@@ -466,6 +482,27 @@ fn run() -> Result<()> {
             let cleared = exchange_connectors::daemon::clear_request_cooldown(
                 &config,
                 *blocked_until_ms,
+                note,
+            )?;
+            write_json(&mut std::io::stdout().lock(), &cleared)
+        }
+        Mode::ClearOperatorHalt {
+            config,
+            halt,
+            confirm_halt,
+            note,
+        } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("CLI/config identity mismatch".into());
+            }
+            let cleared = exchange_connectors::daemon::clear_operator_halt(
+                &config,
+                halt,
+                confirm_halt,
                 note,
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)

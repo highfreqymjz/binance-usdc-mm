@@ -446,6 +446,22 @@ impl RequestBudget {
         time: TimeRange,
         purpose: Purpose,
     ) -> Result<u64> {
+        self.reserve_with(id, version, costs, time, purpose, false)
+    }
+    /// `reserve`, for a frame on an already established WebSocket
+    /// connection when `on_open_connection`: such a frame is not a request
+    /// to the venue's REST API, whose limits and IP bans (HTTP 429/418) the
+    /// throttle cooldown waits out, so the cooldown does not refuse it. Its
+    /// costs are still charged and checked like any other.
+    pub fn reserve_with(
+        &mut self,
+        id: &str,
+        version: u64,
+        costs: Costs,
+        time: TimeRange,
+        purpose: Purpose,
+        on_open_connection: bool,
+    ) -> Result<u64> {
         self.transact(|next| {
             if !next.ready || version != next.version {
                 return Err("request budget not ready or stale version".into());
@@ -459,7 +475,7 @@ impl RequestBudget {
             }
             next.validate_costs(&costs)?;
             next.advance(time)?;
-            if time.lower_ms < next.blocked_until_ms {
+            if !on_open_connection && time.lower_ms < next.blocked_until_ms {
                 return Err("venue throttle/ban cooldown active".into());
             }
             for (key, cost) in &costs {
@@ -544,12 +560,23 @@ impl RequestBudget {
         serial: u64,
         time: TimeRange,
     ) -> Result<()> {
+        self.begin_attempt_with(id, version, serial, time, false)
+    }
+    /// `begin_attempt`; `on_open_connection` as for `reserve_with`.
+    pub fn begin_attempt_with(
+        &mut self,
+        id: &str,
+        version: u64,
+        serial: u64,
+        time: TimeRange,
+        on_open_connection: bool,
+    ) -> Result<()> {
         self.transact(|next| {
             if !next.ready || version != next.version {
                 return Err("stale/unready request permit".into());
             }
             next.advance(time)?;
-            if time.lower_ms < next.blocked_until_ms {
+            if !on_open_connection && time.lower_ms < next.blocked_until_ms {
                 return Err("venue throttle/ban cooldown active".into());
             }
             let reservation = next

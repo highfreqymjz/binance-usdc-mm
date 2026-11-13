@@ -96,6 +96,9 @@ pub(crate) fn posting(config: &Config, side: i8, price: i64, lots: i64) -> Model
     json["numerical"]["end"] = serde_json::json!(60.0);
     json["numerical"]["time_step"] = serde_json::json!(0.1);
     json["numerical"]["maximum_steps"] = serde_json::json!(2_000);
+    // A review at most every 200 ms (the example asks for one every 10 ms,
+    // which saturates a debug-build reactor at 25 to 40 ms a decision).
+    json["maximum_review_seconds"] = serde_json::json!(0.2);
     // Valid for the whole run (the example expires after one second).
     json["expires_ns"] = serde_json::json!(1_000_000_000_000_000_000u64);
     let mut program: Program = serde_json::from_value(json).unwrap();

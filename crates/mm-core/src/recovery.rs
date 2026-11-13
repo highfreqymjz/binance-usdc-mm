@@ -3,6 +3,7 @@
 use crate::{
     Result,
     engine::{CommandStatus, State},
+    joint::control::Action,
     orders::Pending,
 };
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,37 @@ fn cash_agrees(state: &State, snapshot: &Snapshot) -> bool {
         (Some(d), Some(a)) if a >= 0 => d.checked_abs().is_some_and(|d| d <= a),
         _ => false,
     }
+}
+/// Whether the order is a placement no send was ever attempted for: still
+/// pending placement, and every command placing it (a post of its key, or
+/// the reduce that is it) prepared or waiting, with no request admitted.
+/// Such an order cannot be at the venue, so a listing without it is no
+/// difference. Once an attempt is durable (`Attempted`, `Unknown` or later,
+/// or an admitted request) the order may have reached the venue and must be
+/// found there; an unknown outcome is never taken as absence.
+fn never_sent(state: &State, order_id: u64) -> bool {
+    let Some(order) = state.orders.get(&order_id) else {
+        return false;
+    };
+    if order.order.pending != Pending::Place || order.order.filled != 0 {
+        return false;
+    }
+    let mut placing = state
+        .commands
+        .iter()
+        .filter(|(id, intent)| match &intent.command.action {
+            Action::Post { key, .. } => key.id == order_id,
+            Action::Reduce { .. } => **id == order_id,
+            Action::Cancel { .. } | Action::Amend { .. } => false,
+        })
+        .peekable();
+    placing.peek().is_some()
+        && placing.all(|(_, intent)| {
+            matches!(
+                intent.status,
+                CommandStatus::Prepared | CommandStatus::Waiting
+            ) && intent.request_serial.is_none()
+        })
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
@@ -143,7 +175,7 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
         }
     }
     for (id, order) in &state.orders {
-        if !order.order.terminal && !seen.contains_key(id) {
+        if !order.order.terminal && !seen.contains_key(id) && !never_sent(state, *id) {
             issues.push(format!("missing_known_order:{id}"));
         }
     }

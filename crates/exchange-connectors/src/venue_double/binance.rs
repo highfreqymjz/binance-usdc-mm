@@ -151,6 +151,14 @@ pub(crate) enum Inject {
     Transport { execute: bool, fault: Fault },
     /// The request executes normally and the answer is held this long.
     Late(Duration),
+    /// The order named by `origClientOrderId` is filled in full as maker
+    /// (its TRADE events pushed) just before the request is handled, as
+    /// when an execution races a cancel or an amendment.
+    FillFirst,
+    /// Every open order is cancelled by the venue (its CANCELED events
+    /// pushed) just before the request is handled, as when the countdown
+    /// runs out between two reads of one reconciliation cycle.
+    CancelAllFirst,
 }
 #[derive(Debug, Clone)]
 struct Rule {
@@ -161,6 +169,39 @@ struct Rule {
 }
 
 pub(crate) type WriteHook = Arc<dyn Fn(&Logged) + Send + Sync>;
+
+/// Depth frames at given offsets from `start` instead of the regular
+/// cadence (an open-loop replay of recorded arrival times).
+pub(crate) struct DepthSchedule {
+    pub start: std::time::Instant,
+    pub offsets_ns: Arc<Vec<u64>>,
+    /// Frames sent so far.
+    pub next: usize,
+}
+/// Where a write's process is killed (`Binance::kill_at`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KillMode {
+    /// The write never reaches the matching engine.
+    BeforeExecution,
+    /// The write executes; its answer never leaves (the client is gone).
+    AfterExecution,
+    /// The write executes and its whole answer is sent; nothing after it
+    /// (its private events included) reaches the client.
+    AfterAnswer,
+    /// The write never executes; instead the order it names
+    /// (`origClientOrderId`) is filled this many quantity atoms as maker,
+    /// as when an execution lands just as the client dies.
+    FillInstead(i64),
+}
+/// The kill of the client process at the first `method path` write: at its
+/// receipt, `snapshot` copies the client's files as they are on disk, then
+/// the double is partitioned (`State::partitioned`).
+pub(crate) struct KillAt {
+    pub method: String,
+    pub path: String,
+    pub mode: KillMode,
+    pub snapshot: Arc<dyn Fn() + Send + Sync>,
+}
 
 pub(crate) struct State {
     pub key: String,
@@ -174,7 +215,7 @@ pub(crate) struct State {
     pub income: Vec<Value>,
     /// Position quantity atoms (signed) and its cost (Σ price × quantity).
     pub position: i64,
-    cost: i128,
+    pub cost: i128,
     /// Settlement wallet, 1e-8.
     pub wallet: i128,
     pub bid: i64,
@@ -192,11 +233,50 @@ pub(crate) struct State {
     /// A post-only order that rests is filled in full as maker right after
     /// it is accepted (its NEW event, then the TRADE).
     pub fill_on_accept: bool,
+    /// When not empty: a post-only order that rests is filled as maker in
+    /// these quantity parts (atoms) right after it is accepted, one TRADE
+    /// event each (a partial fill, then the rest).
+    pub accept_parts: Vec<i64>,
+    /// The private events of this many next executions are not pushed: the
+    /// user data stream loses those deltas (history still has them).
+    pub drop_fill_events: u32,
+    /// Each execution also pushes a TRADE_LITE before its
+    /// ORDER_TRADE_UPDATE: the same trade twice on the user data stream.
+    pub trade_lite: bool,
+    /// Income history answers are padded with zero TRANSFER rows to exactly
+    /// the requested `limit`: every page is a full page.
+    pub full_income_pages: bool,
+    /// Listen-key keepalive interval the test's stream worker uses
+    /// (`Tuning::listen_key_renewal`); None keeps the service's.
+    pub listen_key_renewal_ms: Option<u64>,
+    /// When set, every answer carries `X-MBX-ORDER-COUNT-10S` with this
+    /// value: the venue reports the account's ten-second order count.
+    pub order_count_10s: Option<u64>,
     /// Interval of the book ticker, aggregate trade and mark frames.
     pub ticker_every_ms: u64,
+    /// Interval of the depth frames (50 ms unless a test sets another).
+    pub depth_every_ms: u64,
+    /// Wall ms at which each depth frame was written.
+    pub depth_sent_ms: Vec<u64>,
+    /// When set, depth frames follow it (`DepthSchedule`).
+    pub depth_schedule: Option<DepthSchedule>,
+    /// When set, every REST answer without another fault is held this long
+    /// before it is written: a slow host (CPU-starved client and server).
+    pub rest_latency: Option<Duration>,
     /// Last public aggregate trade id.
     aggregate_trade: u64,
     rules: VecDeque<Rule>,
+    /// The client process is gone (killed): every REST request is reset
+    /// unexecuted and unlogged, every stream connection ends and none is
+    /// accepted, until a test clears it for the restarted client.
+    pub partitioned: bool,
+    /// A kill at a write (`KillAt`), taken once.
+    pub kill_at: Option<KillAt>,
+    /// With `trade_lite`: an execution pushes only its TRADE_LITE; its
+    /// ORDER_TRADE_UPDATE (the one with the fee) and ACCOUNT_UPDATE are
+    /// held back here, never sent.
+    pub hold_after_lite: bool,
+    pub held: Vec<String>,
     /// Called on receipt of every verified write (order placement, cancel,
     /// amendment, countdown), before it is answered or executed.
     pub on_write: Option<WriteHook>,
@@ -248,9 +328,23 @@ impl Binance {
             private_generation: 0,
             depth_sequence: 1_000,
             ticker_every_ms: 1_000,
+            depth_every_ms: 50,
+            depth_sent_ms: vec![],
+            depth_schedule: None,
+            rest_latency: None,
             fill_on_accept: false,
+            accept_parts: vec![],
+            drop_fill_events: 0,
+            trade_lite: false,
+            full_income_pages: false,
+            listen_key_renewal_ms: None,
+            order_count_10s: None,
             aggregate_trade: 5_933_014,
             rules: VecDeque::new(),
+            partitioned: false,
+            kill_at: None,
+            hold_after_lite: false,
+            held: vec![],
             on_write: None,
             log: vec![],
             weight: 0,
@@ -308,6 +402,70 @@ impl Binance {
     }
     pub fn verified_all_signed(&self) -> bool {
         self.log().iter().all(|l| l.verified != Some(false))
+    }
+    /// The documented MARGIN_CALL event for this account's position.
+    pub fn margin_call(&self) {
+        let mut s = self.state.lock().unwrap();
+        let mut v = template(fixture!("MARGIN_CALL"));
+        v["E"] = json!(s.now_ms());
+        v["cw"] = json!(decimal(s.wallet, WALLET_DECIMALS));
+        let p = &mut v["p"][0];
+        p["s"] = json!(SYMBOL);
+        p["ps"] = json!("BOTH");
+        p["pa"] = json!(decimal(s.position.into(), QUANTITY_DECIMALS));
+        p["mt"] = json!("ISOLATED");
+        p["mp"] = json!(decimal(s.mark.into(), PRICE_DECIMALS));
+        let event = v.to_string();
+        s.push(event);
+    }
+    /// An order placed on the account by someone else (e.g. by hand on the
+    /// web site): a resting limit order with a foreign client id, its NEW
+    /// event pushed.
+    pub fn external_order(&self, side: i8, price: i64, quantity: i64) {
+        let mut s = self.state.lock().unwrap();
+        let now = s.now_ms();
+        let id = s.next_order;
+        s.next_order += 1;
+        let order = Order {
+            id,
+            client_id: format!("web_{id}"),
+            side,
+            price,
+            quantity,
+            executed: 0,
+            quote: 0,
+            status: "NEW",
+            kind: "LIMIT".into(),
+            time_in_force: "GTC".into(),
+            reduce_only: false,
+            time: now,
+            update_time: now,
+        };
+        s.orders.insert(id, order.clone());
+        let event = s.order_event(&order, "NEW", None);
+        s.push(event);
+    }
+    /// Kills the client now: `snapshot` copies its files as they are on
+    /// disk at this instant, then the double is partitioned from it.
+    pub fn kill_now(&self, snapshot: &dyn Fn()) {
+        let mut s = self.state.lock().unwrap();
+        snapshot();
+        s.partitioned = true;
+    }
+    /// The restarted client may connect again.
+    pub fn heal(&self) {
+        self.state.lock().unwrap().partitioned = false;
+    }
+    /// Every stream connection reads and writes only at wall-clock
+    /// multiples of `ms` (`ws::WsEdge::grid_ms`): inbound frames arrive in
+    /// bursts with quiet gaps. Formerly needed because any record revoked
+    /// an order write not yet at its socket; now such a write is only
+    /// rechecked (`Driver::revalidate_pending`). Records are not dropped,
+    /// only bunched.
+    pub fn quiet_bursts(&self, ms: u64) {
+        self.ws
+            .grid_ms
+            .store(ms, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -477,13 +635,42 @@ impl State {
         } else {
             "PARTIALLY_FILLED"
         };
-        if push {
+        if push && self.drop_fill_events > 0 {
+            self.drop_fill_events -= 1;
+        } else if push {
             let o = self.orders[&id].clone();
+            if self.trade_lite {
+                let lite = self.trade_lite_event(&o, &row);
+                self.push(lite);
+            }
             let event = self.order_event(&o, "TRADE", Some(&row));
-            self.push(event);
             let account = self.account_event();
-            self.push(account);
+            if self.trade_lite && self.hold_after_lite {
+                self.held.push(event);
+                self.held.push(account);
+            } else {
+                self.push(event);
+                self.push(account);
+            }
         }
+    }
+    /// TRADE_LITE of one execution (fewer fields, no fee).
+    fn trade_lite_event(&self, o: &Order, t: &TradeRow) -> String {
+        let mut v = template(fixture!("TRADE_LITE"));
+        let now = self.now_ms();
+        v["E"] = json!(now);
+        v["T"] = json!(now);
+        v["s"] = json!(SYMBOL);
+        v["q"] = json!(decimal(o.quantity.into(), QUANTITY_DECIMALS));
+        v["p"] = json!(decimal(o.price.into(), PRICE_DECIMALS));
+        v["m"] = json!(t.maker);
+        v["c"] = json!(o.client_id);
+        v["S"] = json!(if o.side > 0 { "BUY" } else { "SELL" });
+        v["L"] = json!(decimal(t.price.into(), PRICE_DECIMALS));
+        v["l"] = json!(decimal(t.quantity.into(), QUANTITY_DECIMALS));
+        v["t"] = json!(t.id);
+        v["i"] = json!(o.id);
+        v.to_string()
     }
     fn cancel_all(&mut self, push: bool) {
         let now = self.now_ms();
@@ -610,6 +797,10 @@ fn signed(path: &str) -> bool {
 fn handle(state: &Mutex<State>, request: &Request) -> Reply {
     let mut s = state.lock().unwrap();
     s.tick();
+    if s.partitioned {
+        // The killed client's requests never reach the venue.
+        return Reply::json(200, "{}").with_fault(Fault::Reset);
+    }
     s.weight += 1;
     let at_ms = wall_ms();
     let parameters = parameters(&request.query);
@@ -662,6 +853,37 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
         if write && let Some(hook) = s.on_write.clone() {
             hook(&entry);
         }
+        if write
+            && s.kill_at
+                .as_ref()
+                .is_some_and(|k| k.method == request.method && k.path == request.path)
+        {
+            let kill = s.kill_at.take().unwrap();
+            (kill.snapshot)();
+            s.partitioned = true;
+            return match kill.mode {
+                KillMode::BeforeExecution => Reply::json(200, "{}").with_fault(Fault::Reset),
+                KillMode::AfterExecution => {
+                    answer(&mut s, request, &parameters, true).with_fault(Fault::Reset)
+                }
+                KillMode::AfterAnswer => answer(&mut s, request, &parameters, true),
+                KillMode::FillInstead(quantity) => {
+                    let client = parameters
+                        .get("origClientOrderId")
+                        .cloned()
+                        .unwrap_or_default();
+                    let open = s
+                        .orders
+                        .values()
+                        .find(|o| o.client_id == client && o.open())
+                        .map(|o| o.id);
+                    if let Some(id) = open {
+                        s.execute(id, quantity, true, true);
+                    }
+                    Reply::json(200, "{}").with_fault(Fault::Reset)
+                }
+            };
+        }
         let rule = s
             .rules
             .iter()
@@ -700,13 +922,40 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
             Some(Inject::Late(hold)) => {
                 answer(&mut s, request, &parameters, true).with_fault(Fault::Delayed(hold))
             }
+            Some(Inject::FillFirst) => {
+                let client = parameters
+                    .get("origClientOrderId")
+                    .cloned()
+                    .unwrap_or_default();
+                let open = s
+                    .orders
+                    .values()
+                    .find(|o| o.client_id == client && o.open())
+                    .map(|o| (o.id, o.quantity - o.executed));
+                if let Some((id, rest)) = open {
+                    s.execute(id, rest, true, true);
+                }
+                answer(&mut s, request, &parameters, true)
+            }
+            Some(Inject::CancelAllFirst) => {
+                s.cancel_all(true);
+                answer(&mut s, request, &parameters, true)
+            }
         }
     })();
+    if let (Some(hold), Fault::Whole) = (s.rest_latency, &reply.fault) {
+        reply.fault = Fault::Delayed(hold);
+    }
     entry.status = reply.status;
     s.log.push(entry);
     reply
         .headers
         .push(("x-mbx-used-weight-1m".into(), s.weight.to_string()));
+    if let Some(count) = s.order_count_10s {
+        reply
+            .headers
+            .push(("x-mbx-order-count-10s".into(), count.to_string()));
+    }
     if request.path == "/fapi/v1/order" && request.method != "GET" {
         s.order_count += 1;
         reply
@@ -921,7 +1170,25 @@ fn answer(s: &mut State, request: &Request, p: &BTreeMap<String, String>, push: 
                 .collect();
             ok(Value::Array(window(rows, "time")))
         }
-        ("GET", "/fapi/v1/income") => ok(Value::Array(window(s.income.clone(), "time"))),
+        ("GET", "/fapi/v1/income") => {
+            let mut rows = window(s.income.clone(), "time");
+            if s.full_income_pages {
+                let limit: usize = p.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+                let at: u64 = p
+                    .get("startTime")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(now);
+                let mut padding = template(fixture!("income"))[0].clone();
+                padding["income"] = json!("0.00000000");
+                padding["asset"] = json!(ASSET);
+                padding["time"] = json!(at);
+                for k in rows.len()..limit {
+                    padding["tranId"] = json!(5_000_000_000u64 + k as u64);
+                    rows.push(padding.clone());
+                }
+            }
+            ok(Value::Array(rows))
+        }
         ("GET", "/fapi/v1/order") => {
             let client = p.get("origClientOrderId").cloned().unwrap_or_default();
             match s.orders.values().find(|o| o.client_id == client) {
@@ -1049,6 +1316,14 @@ fn new_order(s: &mut State, p: &BTreeMap<String, String>, push: bool) -> Reply {
     if time_in_force == "GTX" && s.fill_on_accept {
         s.execute(id, quantity, true, push);
     }
+    if time_in_force == "GTX" && !s.accept_parts.is_empty() {
+        for part in s.accept_parts.clone() {
+            let rest = s.orders[&id].quantity - s.orders[&id].executed;
+            if rest > 0 {
+                s.execute(id, part.min(rest), true, push);
+            }
+        }
+    }
     let taker = time_in_force == "IOC" || order.kind == "MARKET";
     if taker {
         // Fills at the touch against the venue's book, never more than
@@ -1084,6 +1359,9 @@ fn new_order(s: &mut State, p: &BTreeMap<String, String>, push: bool) -> Reply {
 
 /// The stream routes of `demo-fstream.binance.com`.
 fn route(state: &Arc<Mutex<State>>, path: &str) -> Option<Box<dyn ws::Connection>> {
+    if state.lock().unwrap().partitioned {
+        return None;
+    }
     if path.starts_with("/public/stream?streams=") || path.starts_with("/market/stream?streams=") {
         return Some(Box::new(Market {
             state: state.clone(),
@@ -1128,13 +1406,37 @@ impl ws::Connection for Market {
             }
             due
         };
-        let depth_due = self.public && due(&mut self.last_depth, 50);
-        let every = self.state.lock().unwrap().ticker_every_ms;
+        let (every, depth_every, scheduled) = {
+            let mut s = self.state.lock().unwrap();
+            let scheduled = match (&mut s.depth_schedule, self.public) {
+                (Some(schedule), true) => {
+                    let elapsed =
+                        u64::try_from(schedule.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let first = schedule.next;
+                    while schedule.next < schedule.offsets_ns.len()
+                        && schedule.offsets_ns[schedule.next] <= elapsed
+                    {
+                        schedule.next += 1;
+                    }
+                    Some(schedule.next - first)
+                }
+                _ => None,
+            };
+            (s.ticker_every_ms, s.depth_every_ms, scheduled)
+        };
+        let depth_due = match scheduled {
+            Some(due) => due > 0,
+            None => self.public && due(&mut self.last_depth, depth_every),
+        };
+        let depth_frames = scheduled.unwrap_or(1);
         let slow_due = due(&mut self.last_slow, every);
         if !depth_due && !slow_due {
             return Some(vec![]);
         }
         let mut s = self.state.lock().unwrap();
+        if s.partitioned {
+            return None;
+        }
         s.tick();
         let now = s.now_ms();
         let combined =
@@ -1142,8 +1444,11 @@ impl ws::Connection for Market {
         let bid = decimal(s.bid.into(), PRICE_DECIMALS);
         let ask = decimal(s.ask.into(), PRICE_DECIMALS);
         Some(if self.public {
+            // A replay sends one frame per due arrival; each covers the
+            // previous final id and the next one.
             if depth_due {
                 s.depth_sequence += 1;
+                s.depth_sent_ms.push(wall_ms());
             }
             let mut depth = template(fixture!("depthUpdate"));
             depth["E"] = json!(now);
@@ -1169,7 +1474,14 @@ impl ws::Connection for Market {
             ticker["A"] = json!("1.000");
             let mut frames = vec![];
             if depth_due {
-                frames.push(combined("btcusdc@depth@100ms", depth));
+                frames.push(combined("btcusdc@depth@100ms", depth.clone()));
+                for _ in 1..depth_frames {
+                    s.depth_sequence += 1;
+                    depth["U"] = json!(s.depth_sequence - 1);
+                    depth["u"] = json!(s.depth_sequence);
+                    depth["pu"] = json!(s.depth_sequence - 1);
+                    frames.push(combined("btcusdc@depth@100ms", depth.clone()));
+                }
             }
             if slow_due {
                 frames.push(combined("btcusdc@bookTicker", ticker));
@@ -1210,8 +1522,11 @@ struct Private {
 }
 impl ws::Connection for Private {
     fn poll(&mut self) -> Option<Vec<String>> {
-        if self.state.lock().unwrap().private_generation != self.generation {
-            return None;
+        {
+            let s = self.state.lock().unwrap();
+            if s.private_generation != self.generation || s.partitioned {
+                return None;
+            }
         }
         Some(self.frames.try_iter().collect())
     }
