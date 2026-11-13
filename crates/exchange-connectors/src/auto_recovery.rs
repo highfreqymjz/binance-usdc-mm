@@ -589,7 +589,12 @@ impl Recovery {
                         orders.push(found.clone());
                     }
                 }
-                let orders = merge_active(orders, &self.active_orders)?;
+                // An order the open orders listed that a later read has
+                // terminal changed during the reads: nothing is committed.
+                let Some(orders) = merge_active(orders, &self.active_orders)? else {
+                    self.stage = Stage::Done;
+                    return Ok(Progress::AccountChanged);
+                };
                 let clients: BTreeMap<_, _> = orders
                     .iter()
                     .filter_map(|o| {
@@ -1226,10 +1231,15 @@ fn close_venue_terminated(
 /// of treating absence as cancel. A terminal history order (e.g. a rejected
 /// placement) that shares a client id with a different live order would let
 /// recovery confirm the wrong one, so that is a contradiction too.
+///
+/// The live snapshot is read before the history and the individual lookups.
+/// The same order live in it and terminal in a later read (cancelled,
+/// filled or expired between the two reads) is the account changing during
+/// the cycle, not a contradiction: `None`, and the cycle commits nothing.
 fn merge_active(
     mut orders: Vec<crate::private::Order>,
     active: &[crate::private::Order],
-) -> Result<Vec<crate::private::Order>> {
+) -> Result<Option<Vec<crate::private::Order>>> {
     for active in active {
         if orders.iter().any(|o| {
             o.terminal
@@ -1244,14 +1254,14 @@ fn merge_active(
             .find(|o| o.exchange_order_id == active.exchange_order_id)
         {
             if old.terminal {
-                return Err("active order conflicts with terminal history".into());
+                return Ok(None);
             }
             *old = active.clone();
         } else {
             orders.push(active.clone());
         }
     }
-    Ok(orders)
+    Ok(Some(orders))
 }
 
 #[cfg(test)]
@@ -1281,10 +1291,17 @@ mod merge_tests {
         let history = vec![order("u-a", "a", false), order("u-old", "b", true)];
         let mut live = order("u-a", "a", false);
         live.filled = 1;
-        let merged = merge_active(history, &[live, order("u-c", "c", false)]).unwrap();
+        let merged = merge_active(history, &[live, order("u-c", "c", false)])
+            .unwrap()
+            .unwrap();
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].filled, 1);
-        assert!(merge_active(vec![order("u-a", "a", true)], &[order("u-a", "a", false)]).is_err());
+    }
+    #[test]
+    fn an_order_live_in_the_snapshot_and_terminal_in_a_later_read_changed_during_the_cycle() {
+        let merged =
+            merge_active(vec![order("u-a", "a", true)], &[order("u-a", "a", false)]).unwrap();
+        assert!(merged.is_none());
     }
 }
 
