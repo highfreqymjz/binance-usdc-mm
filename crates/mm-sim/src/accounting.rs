@@ -1,0 +1,358 @@
+//! Path accounting in money atoms on mm-core's exact ledger.
+//!
+//! Cash, fees, funding and operating cost are integers of `10^-money_decimals`
+//! settlement currency. Fees are signed (positive a cost, negative a rebate)
+//! and computed exactly from a rate in 1e-7 (millibasis points, the unit of
+//! `mm_core::contracts::FeeSchedule`), booked as whole atoms plus the exact
+//! residual the ledger carries. The target fee case is a Binance USDC
+//! perpetual: maker rate 0 and the taker rate an explicit input.
+//!
+//! Final wealth values open inventory at the price it can actually be
+//! closed at: walking the external depth of the true book (own orders are
+//! cancelled at the session end), which charges the half spread and impact,
+//! minus the taker fee on that notional. Not enough depth is an error, not a
+//! mid-price fallback.
+
+use crate::book::{Book, Side};
+use mm_core::{
+    contracts::FEE_RATE_DENOMINATOR,
+    ledger::{Ledger, Trade},
+};
+use serde::{Deserialize, Serialize};
+use trading_types::{RESIDUAL_DECIMALS, Result, Units};
+
+/// How simulated ticks and lots map to the contract's decimal units.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractSpec {
+    pub symbol: String,
+    pub price_decimals: u8,
+    pub quantity_decimals: u8,
+    /// Price atoms per tick and quantity atoms per lot.
+    pub tick_atoms: i64,
+    pub lot_atoms: i64,
+    pub money_decimals: u8,
+}
+
+impl ContractSpec {
+    /// A USDC-settled linear perpetual: price in 0.01 USDC ticks, 0.001
+    /// contract lots, money in 1e-6 USDC atoms.
+    pub fn usdc_linear() -> Self {
+        Self {
+            symbol: "SIMUSDC".into(),
+            price_decimals: 2,
+            quantity_decimals: 3,
+            tick_atoms: 1,
+            lot_atoms: 1,
+            money_decimals: 6,
+        }
+    }
+    fn units(&self) -> Units {
+        Units {
+            price_decimals: self.price_decimals,
+            quantity_decimals: self.quantity_decimals,
+            tick: self.tick_atoms,
+            lot: self.lot_atoms,
+        }
+    }
+    /// Money atoms per (price atom x quantity atom).
+    pub fn multiplier(&self) -> Result<i128> {
+        let scale = self.price_decimals + self.quantity_decimals;
+        if self.money_decimals < scale || self.money_decimals > 11 {
+            return Err("money scale must cover the notional and stay <= 11 decimals".into());
+        }
+        Ok(10i128.pow(u32::from(self.money_decimals - scale)))
+    }
+    /// Notional in money atoms of `lots` at `price` ticks.
+    pub fn notional(&self, price: i64, lots: i64) -> Result<i128> {
+        i128::from(price)
+            .checked_mul(i128::from(self.tick_atoms))
+            .and_then(|x| x.checked_mul(i128::from(lots)))
+            .and_then(|x| x.checked_mul(i128::from(self.lot_atoms)))
+            .and_then(|x| x.checked_mul(self.multiplier().ok()?))
+            .ok_or_else(|| "notional overflow".into())
+    }
+}
+
+/// Fee rates in 1e-7 (millibasis points). Maker may be zero or negative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeeRates {
+    pub maker_millibp: i64,
+    pub taker_millibp: i64,
+}
+
+impl FeeRates {
+    /// Binance USDC-margined perpetual maker rate 0; the taker rate must be
+    /// supplied (it depends on the account tier and is not assumed here).
+    pub fn binance_usdc_perpetual(taker_millibp: i64) -> Self {
+        Self {
+            maker_millibp: 0,
+            taker_millibp,
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.maker_millibp.abs() > 10_000_000 || !(0..=10_000_000).contains(&self.taker_millibp)
+        {
+            return Err("fee rate outside the supported domain".into());
+        }
+        Ok(())
+    }
+}
+
+/// `amount * rate / 1e7` as whole money atoms (nearest, ties away from zero)
+/// and the exact residual in 1e-18 money units.
+pub fn rate_amount(
+    amount_atoms: i128,
+    rate_millibp: i64,
+    money_decimals: u8,
+) -> Result<(i128, i128)> {
+    let fine_per_atom = 10i128.pow(u32::from(RESIDUAL_DECIMALS - money_decimals));
+    let fine = amount_atoms
+        .checked_mul(i128::from(rate_millibp))
+        .and_then(|x| x.checked_mul(fine_per_atom))
+        .ok_or("fee overflow")?;
+    if fine % FEE_RATE_DENOMINATOR != 0 {
+        return Err("fee not exact at the residual scale".into());
+    }
+    let fine = fine / FEE_RATE_DENOMINATOR;
+    let (q, r) = (fine / fine_per_atom, fine % fine_per_atom);
+    let atoms = if r.abs() * 2 >= fine_per_atom {
+        q + r.signum()
+    } else {
+        q
+    };
+    Ok((atoms, fine - atoms * fine_per_atom))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Liquidity {
+    Maker,
+    Taker,
+}
+
+/// Executable close of a position against the external depth of a book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitValue {
+    /// Signed cash from closing: positive when selling a long.
+    pub proceeds_atoms: i128,
+    pub taker_fee_atoms: i128,
+}
+
+pub fn exit_value(
+    book: &Book,
+    contract: &ContractSpec,
+    fees: &FeeRates,
+    position: i64,
+) -> Result<ExitValue> {
+    if position == 0 {
+        return Ok(ExitValue {
+            proceeds_atoms: 0,
+            taker_fee_atoms: 0,
+        });
+    }
+    let side = if position > 0 { Side::Bid } else { Side::Ask };
+    let mut left = position.abs();
+    let mut notional = 0i128;
+    for (price, _, external) in book.levels(side) {
+        let n = left.min(external);
+        notional += contract.notional(price, n)?;
+        left -= n;
+        if left == 0 {
+            break;
+        }
+    }
+    if left > 0 {
+        return Err("exit exceeds the book's external depth".into());
+    }
+    // Round the exit fee up: never understate a cost that is not yet paid.
+    let (mut fee, residual) = rate_amount(notional, fees.taker_millibp, contract.money_decimals)?;
+    if residual > 0 {
+        fee += 1;
+    }
+    Ok(ExitValue {
+        proceeds_atoms: if position > 0 { notional } else { -notional },
+        taker_fee_atoms: fee,
+    })
+}
+
+/// The true account of one strategy on one path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Account {
+    pub ledger: Ledger,
+    pub contract: ContractSpec,
+    pub fees: FeeRates,
+    pub start_cash: i128,
+    pub fees_atoms: i128,
+    pub funding_atoms: i128,
+    pub filled_lots: i64,
+    next_trade_id: u64,
+}
+
+impl Account {
+    pub fn new(contract: ContractSpec, fees: FeeRates, start_cash: i128) -> Result<Self> {
+        fees.validate()?;
+        contract.multiplier()?;
+        let ledger = Ledger::with_money_scale(
+            contract.symbol.clone(),
+            start_cash,
+            &contract.units(),
+            contract.money_decimals,
+        )?;
+        Ok(Self {
+            ledger,
+            contract,
+            fees,
+            start_cash,
+            fees_atoms: 0,
+            funding_atoms: 0,
+            filled_lots: 0,
+            next_trade_id: 1,
+        })
+    }
+
+    pub fn position_lots(&self) -> i64 {
+        self.ledger.position / self.contract.lot_atoms
+    }
+
+    pub fn cash(&self) -> i128 {
+        self.ledger.cash_product_atoms
+    }
+
+    /// Book a fill; returns (trade id, fee atoms, fee residual).
+    pub fn fill(
+        &mut self,
+        side: Side,
+        price: i64,
+        lots: i64,
+        liquidity: Liquidity,
+    ) -> Result<(u64, i128, i128)> {
+        let notional = self.contract.notional(price, lots)?;
+        let rate = match liquidity {
+            Liquidity::Maker => self.fees.maker_millibp,
+            Liquidity::Taker => self.fees.taker_millibp,
+        };
+        let (fee, residual) = rate_amount(notional, rate, self.contract.money_decimals)?;
+        let id = self.next_trade_id;
+        self.next_trade_id += 1;
+        self.ledger.trade(Trade {
+            symbol: self.contract.symbol.clone(),
+            id,
+            side: i64::from(side.sign()),
+            quantity: lots * self.contract.lot_atoms,
+            price: price * self.contract.tick_atoms,
+            fee: Some(fee),
+            fee_residual: residual,
+        })?;
+        self.fees_atoms += fee;
+        self.filled_lots += lots;
+        Ok((id, fee, residual))
+    }
+
+    /// Funding at `mark` ticks with `rate_millibp` (positive: longs pay).
+    pub fn funding(&mut self, id: &str, mark: i64, rate_millibp: i64) -> Result<(i128, i128)> {
+        let lots = self.position_lots();
+        let value = self.contract.notional(mark, lots.abs())? * i128::from(lots.signum());
+        let (paid, residual) = rate_amount(value, rate_millibp, self.contract.money_decimals)?;
+        self.ledger.cash_event(id.into(), -paid, -residual)?;
+        self.funding_atoms -= paid;
+        Ok((-paid, -residual))
+    }
+
+    /// Wealth if the position were closed now against `book`.
+    pub fn executable_wealth(&self, book: &Book) -> Result<i128> {
+        let exit = exit_value(book, &self.contract, &self.fees, self.position_lots())?;
+        Ok(self.cash() + exit.proceeds_atoms - exit.taker_fee_atoms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SimTime, book::Owner};
+
+    #[test]
+    fn rate_amount_is_exact_and_signed() {
+        // 1000 USDC = 1e9 atoms; 4 bp = 4_000 millibp.
+        assert_eq!(rate_amount(1_000_000_000, 4_000, 6).unwrap(), (400_000, 0));
+        assert_eq!(rate_amount(1_000_000_000, 0, 6).unwrap(), (0, 0));
+        assert_eq!(
+            rate_amount(1_000_000_000, -1_000, 6).unwrap(),
+            (-100_000, 0)
+        );
+        // 3 atoms x 1 bp = 0.0003 atoms -> 0 atoms, residual 0.0003e12.
+        assert_eq!(rate_amount(3, 1_000, 6).unwrap(), (0, 300_000_000));
+    }
+
+    #[test]
+    fn fills_book_cash_fee_and_position_in_atoms() {
+        let c = ContractSpec::usdc_linear();
+        let mut a = Account::new(c.clone(), FeeRates::binance_usdc_perpetual(4_000), 0).unwrap();
+        // Buy 2 lots at 100000 ticks (1000.00) as maker.
+        a.fill(Side::Bid, 100_000, 2, Liquidity::Maker).unwrap();
+        assert_eq!(a.position_lots(), 2);
+        assert_eq!(a.cash(), -c.notional(100_000, 2).unwrap());
+        assert_eq!(a.fees_atoms, 0);
+        a.fill(Side::Ask, 100_001, 2, Liquidity::Taker).unwrap();
+        let fee = rate_amount(c.notional(100_001, 2).unwrap(), 4_000, 6)
+            .unwrap()
+            .0;
+        assert!(fee > 0);
+        assert_eq!(a.cash(), c.notional(1, 2).unwrap() - fee);
+        // A maker rebate is negative fee and raises cash.
+        let mut r = Account::new(
+            c.clone(),
+            FeeRates {
+                maker_millibp: -500,
+                taker_millibp: 4_000,
+            },
+            0,
+        )
+        .unwrap();
+        r.fill(Side::Bid, 100_000, 1, Liquidity::Maker).unwrap();
+        assert!(r.fees_atoms < 0);
+        assert_eq!(r.cash(), -c.notional(100_000, 1).unwrap() - r.fees_atoms);
+    }
+
+    #[test]
+    fn exit_walks_external_depth_not_the_mid() {
+        let c = ContractSpec::usdc_linear();
+        let fees = FeeRates::binance_usdc_perpetual(4_000);
+        let mut b = Book::new();
+        b.submit_limit(1, Owner::External, Side::Bid, 99, 2, true, SimTime(0))
+            .unwrap();
+        b.submit_limit(2, Owner::External, Side::Bid, 97, 5, true, SimTime(0))
+            .unwrap();
+        b.submit_limit(3, Owner::Own, Side::Bid, 98, 9, true, SimTime(0))
+            .unwrap();
+        b.submit_limit(4, Owner::External, Side::Ask, 101, 5, true, SimTime(0))
+            .unwrap();
+        let e = exit_value(&b, &c, &fees, 4).unwrap();
+        // 2 at 99 and 2 at 97 (own lots at 98 are not exit liquidity).
+        assert_eq!(
+            e.proceeds_atoms,
+            c.notional(99, 2).unwrap() + c.notional(97, 2).unwrap()
+        );
+        assert!(e.proceeds_atoms < c.notional(100, 4).unwrap());
+        assert!(e.taker_fee_atoms > 0);
+        assert!(exit_value(&b, &c, &fees, 8).is_err());
+        let s = exit_value(&b, &c, &fees, -3).unwrap();
+        assert_eq!(s.proceeds_atoms, -c.notional(101, 3).unwrap());
+    }
+
+    #[test]
+    fn funding_is_paid_by_longs_at_positive_rates() {
+        let c = ContractSpec::usdc_linear();
+        let mut a = Account::new(c.clone(), FeeRates::binance_usdc_perpetual(4_000), 0).unwrap();
+        a.fill(Side::Bid, 100_000, 3, Liquidity::Maker).unwrap();
+        let before = a.cash();
+        let (delta, _) = a.funding("f1", 100_000, 1_000).unwrap();
+        assert_eq!(
+            delta,
+            -rate_amount(c.notional(100_000, 3).unwrap(), 1_000, 6)
+                .unwrap()
+                .0
+        );
+        assert!(delta < 0);
+        assert_eq!(a.cash(), before + delta);
+        assert_eq!(a.funding_atoms, delta);
+    }
+}
