@@ -111,7 +111,7 @@ fn program(engine: &Engine) -> Program {
     p["expires_ns"] = json!(u64::MAX);
     p["numerical"]["end"] = json!(10.0);
     p["numerical"]["time_step"] = json!(0.1);
-    p["numerical"]["maximum_steps"] = json!(1000);
+    p["numerical"]["maximum_steps"] = json!(100_000);
     let mut p: Program = serde_json::from_value(p).unwrap();
     p.identity = engine.state().config.contract.identity.clone();
     p.contract = Some(engine.state().config.contract.clone());
@@ -129,7 +129,7 @@ fn initial() -> InformationState {
         coordinates: vec![0.5, 0.0],
     }
 }
-/// (receive_ns, raw) of a short public recording.
+/// (receive_ns, raw) of a short public recording, 10 ms apart.
 fn recording() -> Vec<(u64, String)> {
     let trade = |q: &str, a: u64| {
         format!(
@@ -143,18 +143,18 @@ fn recording() -> Vec<(u64, String)> {
     };
     vec![
         (
-            1_000,
+            10_000_000,
             r#"{"lastUpdateId":10,"bids":[["99.0","1.000"]],"asks":[["101.0","1.000"]]}"#.into(),
         ),
-        (2_000, mark("100.5", "100.4")),
-        (3_000, trade("0.001", 1)),
-        (4_000, trade("0.005", 2)),
-        (5_000, mark("100.0", "101.5")),
+        (20_000_000, mark("100.5", "100.4")),
+        (30_000_000, trade("0.001", 1)),
+        (40_000_000, trade("0.005", 2)),
+        (50_000_000, mark("100.0", "101.5")),
         (
-            6_000,
+            60_000_000,
             r#"{"u":11,"s":"BTCUSDC","b":"99.0","B":"1.000","a":"101.0","A":"2.000"}"#.into(),
         ),
-        (7_000, trade("0.003", 3)),
+        (70_000_000, trade("0.003", 3)),
     ]
 }
 
@@ -368,4 +368,156 @@ fn an_evidence_wal_replays_like_its_recording_and_private_runs_are_refused() {
     )
     .unwrap_err();
     assert!(refused.contains("private"), "{refused}");
+}
+
+fn template(engine: &Engine) -> ReleaseBuild {
+    ReleaseBuild {
+        program: program(engine),
+        initial: initial(),
+        prior_evidence_hash: "0".repeat(64),
+        risk_resources: vec![],
+        support: support(),
+        batch_labels: labels(),
+        initial_flow: "keep".into(),
+        maximum_market_age_ns: 100_000_000,
+        recovery: None,
+        errors: serde_json::from_value(test_only_errors()).unwrap(),
+        observation_schema: Some(schema()),
+    }
+}
+fn exported(dir: &std::path::Path) -> Vec<u8> {
+    let (binding, config) = service();
+    let spec = Spec {
+        features: vec![Feature::Reference],
+        observation: vec![FeatureObservation::Conditioned],
+        initial: initial(),
+        initial_flow: "keep".into(),
+        support: support(),
+        maximum_market_age_ns: 100_000_000,
+        schema: Some(schema()),
+        batch_labels: Some(labels()),
+    };
+    let mut exporter = Exporter::new(binding, config, spec, &dir.join("export")).unwrap();
+    for (m, raw) in recording() {
+        exporter.public(raw.as_bytes(), m).unwrap();
+    }
+    serde_json::to_vec(&exporter.finish("l2_recording", "BTCUSDC", vec![]).unwrap()).unwrap()
+}
+
+#[test]
+fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers() {
+    use exchange_connectors::release_calibration::{ObservedPlan, Plan, calibrate};
+    use mm_core::joint::{
+        numeric::FitOptions,
+        observed_training::{Constraint, RateField, Transition},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = exported(dir.path());
+    let (_, config) = service();
+    let engine = Engine::create(&dir.path().join("wal"), config, 1 << 22).unwrap();
+    let plan = Plan {
+        template: template(&engine),
+        holdout_fraction: 0.4,
+        diffusion: vec![exchange_connectors::release_calibration::DiffusionTarget {
+            feature: 0,
+            apply_to: vec![],
+        }],
+        hawkes: None,
+        latency: vec![exchange_connectors::release_calibration::LatencyPlan {
+            name: "send_ack".into(),
+            prior: mm_core::joint::latency::Hazard {
+                knots: vec![0.0],
+                log_rates: vec![0.0],
+                coefficients: vec![],
+            },
+            samples: vec![],
+            ridge: 0.0,
+            options: FitOptions {
+                iterations: 10,
+                initial_step: 0.5,
+                parameter_tolerance: 1e-3,
+                objective_tolerance: 0.0,
+            },
+        }],
+        observed: Some(ObservedPlan {
+            parameters: vec![RateField {
+                constraint: Constraint::Nonnegative,
+                mode: 0,
+                flow: "keep".into(),
+                transition: Transition::Received {
+                    label: "trade_large".into(),
+                    source: 1,
+                    destination: 1,
+                },
+                coefficient: None,
+            }],
+            options: FitOptions {
+                iterations: 50,
+                initial_step: 0.5,
+                parameter_tolerance: 1e-2,
+                objective_tolerance: 0.0,
+            },
+            ridge: 0.0,
+            maximum_intervals: 1000,
+        }),
+    };
+    let (build, report) = calibrate(&plan, &bytes).unwrap();
+    let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+    let hash = mm_core::journal::hex(&digest);
+    assert_eq!(build.prior_evidence_hash, hash);
+    assert!(
+        build
+            .program
+            .calibration_version
+            .starts_with(&format!("fit-v1:dataset={}", &hash[..16])),
+        "{}",
+        build.program.calibration_version
+    );
+    // Public data has no own-order delay: the prior is kept and reported.
+    assert!(
+        report
+            .no_data
+            .iter()
+            .any(|n| n.contains("send_ack") && n.contains("conservative prior")),
+        "{:?}",
+        report.no_data
+    );
+    let observed = report.observed.as_ref().unwrap();
+    assert_eq!(observed.status, "fitted");
+    assert!(observed.holdout_log_likelihood.is_some());
+    let release = build.build().unwrap();
+    assert_eq!(release.prior_evidence_hash, hash);
+
+    // A template with another observation contract is refused.
+    let mut other = plan;
+    other.template.batch_labels.remove("ticker");
+    let refused = calibrate(&other, &bytes).unwrap_err();
+    assert!(refused.contains("observation contract"), "{refused}");
+}
+
+#[test]
+fn excitation_marks_come_from_the_recorded_quantities_of_each_label() {
+    use exchange_connectors::{
+        release_calibration::{HawkesChannelPlan, label_mark_quantities},
+        training_export::Dataset,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dataset: Dataset = serde_json::from_slice(&exported(dir.path())).unwrap();
+    let channels = [HawkesChannelPlan {
+        kind: mm_core::joint::hawkes::EventKind::ConsumeAsk,
+        aggressor_side: 1,
+    }];
+    let marks = label_mark_quantities(
+        &dataset,
+        &[
+            ("trade_small".into(), 0),
+            ("trade_large".into(), 0),
+            ("public_batch".into(), 0),
+        ],
+        &channels,
+    );
+    // One 1-lot trade; 5 and 3 lots; no trade records under public_batch.
+    assert_eq!((marks[0].quantity, marks[0].records), (1, 1));
+    assert_eq!((marks[1].quantity, marks[1].records), (4, 2));
+    assert_eq!(marks[2].status, "no_data");
 }

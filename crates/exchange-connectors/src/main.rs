@@ -176,6 +176,21 @@ enum Mode {
         #[arg(long)]
         wal: PathBuf,
     },
+    /// Offline: fit a release template's parameters on an exported dataset
+    /// and write the `build-release` request (with a generated
+    /// calibration_version bound to the dataset hash) and the fit report.
+    CalibrateRelease {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        dataset: PathBuf,
+        /// New file for the ReleaseBuild request.
+        #[arg(long)]
+        output: PathBuf,
+        /// New file for the fit report.
+        #[arg(long)]
+        report: PathBuf,
+    },
     /// Offline: replay a public recording (an evidence WAL, or one
     /// record_l2.py source file as decompressed ndjson, `-` for stdin)
     /// through the session and write observed training sequences with each
@@ -522,6 +537,29 @@ fn run() -> Result<()> {
                 *through,
             )?;
             write_json(&mut std::io::stdout().lock(), &written)
+        }
+        Mode::CalibrateRelease {
+            plan,
+            dataset,
+            output,
+            report,
+        } => {
+            let plan: exchange_connectors::release_calibration::Plan =
+                serde_json::from_slice(&read_bounded(plan, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let bytes = std::fs::read(dataset).map_err(|e| e.to_string())?;
+            let (build, fitted) =
+                exchange_connectors::release_calibration::calibrate(&plan, &bytes)?;
+            write_json(&mut create(output)?, &build)?;
+            write_json(&mut create(report)?, &fitted)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "calibration_version": fitted.calibration_version,
+                    "dataset_sha256": fitted.dataset_sha256,
+                    "no_data": fitted.no_data,
+                }),
+            )
         }
         Mode::ExportTraining {
             service,
