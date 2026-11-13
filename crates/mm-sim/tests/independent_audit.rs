@@ -396,13 +396,16 @@ fn path_wealth_equals_an_independent_recomputation() {
 /// The reference solution on examples small enough to do by hand.
 ///
 /// One step, flat, quoting both sides (s = 0.2, b = 0.3, half spread 1,
-/// maker fee 0.1, adverse 0.25, exit cost 0.25 + 0.15):
-///   s b 2 (h - f) + [s (1 - b) + b (1 - s)] ((h - f) - adverse - exit)
-///   = 0.06 * 1.8 + 0.38 * (0.9 - 0.25 - 0.4) = 0.203.
-/// Holding one lot and quoting only the ask: 0.3 * 0.9 + 0.7 * (-0.4)
-///   - 0.2 * 0.7 * 0.25 = -0.045 (the last term is the adverse move after a
-/// lone sell while still long); doing nothing is -0.4 - 0.035 + 0.06 = -0.375
-/// (a lone buy now moves the mid up with the lot still held).
+/// maker fee 0.1, adverse 0.25, exit cost 0.25 + 0.15): the value is
+/// `s b 2 (h - f) + [s (1 - b) + b (1 - s)] ((h - f) - adverse - exit)`
+/// `= 0.06 * 1.8 + 0.38 * (0.9 - 0.25 - 0.4) = 0.203`.
+///
+/// Holding one lot and quoting only the ask:
+/// `0.3 * 0.9 + 0.7 * (-0.4) + (-0.2 * 0.7 * 0.25) = -0.045`; the last term
+/// is the adverse move after a lone sell while still long. Doing nothing is
+/// `-0.4 - 0.035 + 0.06 = -0.375`: a lone buy now moves the mid up with the
+/// lot still held.
+///
 /// The three-step values come from a separate Python implementation.
 #[test]
 fn reference_solution_matches_hand_computation() {
