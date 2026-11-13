@@ -79,7 +79,7 @@ cd /path/to/mm && sudo deploy/bin/mm-preflight.sh --state-root /var/lib/mm --ins
 | 项 | 判定 |
 |---|---|
 | `time` | 有 `chronyc`：`Leap status` 为 `Normal` 且 `System time` 偏差 ≤ 0.1 s。没有 chrony：`timedatectl` 的 `NTPSynchronized=yes`（这时看不到偏差，建议装 chrony） |
-| `disk` | `--state-root` 所在盘剩余 ≥ 实例数 × `--gb-per-instance`（默认 70 GiB）+ `--census-gb`（默认 2 GiB）。70 GiB 的来历见第 11 节 |
+| `disk` | `--state-root` 所在盘剩余 ≥ 每实例需求 + `--census-gb`（默认 2 GiB）。每实例需求：给了 `--config FILE`（每个实例的 `config.json` 各给一次）就按该配置自己的上限算（`maximum_core_wal_bytes` + `maximum_evidence_wal_bytes` + 2 × `archive_retention.maximum_bytes` + `runlog.maximum_total_bytes`，向上取整到 GiB），缺任一上限即 FAIL；没给就按 实例数 × `--gb-per-instance`（默认 70 GiB，示例配置的上限）。依据和东京服务器的取值见第 11 节 |
 | `fds` | 硬上限 ≥ 4096，`fs.file-max` ≥ 65536（单元里另设 `LimitNOFILE=65536`） |
 | `python3` | ≥ 3.9 |
 | `smoke` | 在仓库目录以调用者身份跑 `scripts/smoke.sh BIN`（离线，合成数据）。需要仓库和同目录下的 `account-economics` 二进制；`--skip-smoke` 可跳过 |
@@ -247,6 +247,22 @@ journalctl -u mm-census@kraken --since -1h | grep progress   # 普查每 10 分�
 
   每个新归档的段交给这个命令离线压缩（不经 shell，单独线程，超时 kill）。实测 `gzip -6` 对 PF_XBTUSD 的一个 64 MiB 段：core 压到 1/3.3，evidence 压到 1/4.2。归档上限按压缩后的文件计。全量重放前要先解压回原名；`evidence-report` 不读压缩的段，会在 `not_read` 里列出它们。
 - 普查：30 个合约 5 天约 0.6 GB（见 `tools/market-census/README.md`），采集器在剩余空间低于 `--min-free-gb`（默认 2 GB）时自动停止。
+
+### 东京服务器（58 GB 盘，约 51 GB 空闲）的容量计划
+
+示例配置每个 WAL 的归档上限是 32 GiB，单实例稳态 68.3 GiB，放不进这台机器，所以那里**不能用默认的 70 GiB 准入**，而是把实例配置的上限调小，再让自检按配置算：
+
+- Binance BTCUSDC 公开行情流量（实测，本机录制 `server-bn/bn-20261113-05`，一小时）：`/public` 路由 1 169 501 帧（depth@100ms + bookTicker），`/market` 路由 58 861 帧（aggTrade + markPrice），合计约 123 万帧/小时，约 2 950 万帧/天（平均约 340 帧/秒）。
+- 每帧的 WAL 字节数还没有在 Binance 上实测。按上表 Kraken 的实测均值（core 每帧约 3 条 × 530 字节，evidence 约 450 字节，约 2 KB/帧）估，单实例约 **每天 59 GB 未压缩**；加 USDT 参考流后更多（USDT 流的帧率本机没有录制，未知）。所以一天的归档在这台机器上存不下，归档只做“最近几小时”的滚动保留，长期证据靠普查录制（压缩后传回）。上线后第一个 10 分钟用 `du -sh <实例>/{.,archive}` 实测，替换这里的估计。
+- 建议的每实例上限：原位 core 2 GiB + evidence 2 GiB，`archive_retention.maximum_bytes` = 8 GiB（每个 WAL，开 `archive_compression` gzip），runlog 256 MiB，合计 20.25 GiB → 自检按 21 GiB。
+- 普查录制：每天约 10–17 GB（统筹给的数，按最大值），在本机只留 1 天，确认传回后删除 → `--census-gb 17`。普查采集器自己的 `--min-free-gb` 停机线仍然有效。
+- 合计准入 21 + 17 = 38 GiB ≤ 51 GiB 空闲，余量约 13 GiB。命令：
+
+```bash
+sudo deploy/bin/mm-preflight.sh --config /var/lib/mm/binance-BTCUSDC/config.json --census-gb 17
+```
+
+  第二个实例（例如模型决策影子与录制影子并行）再加一个 `--config`；两个 21 GiB 实例加普查是 59 GiB，超过空闲空间，自检会 FAIL，这时要么把归档上限再降，要么不并行。自检不会跳过磁盘项。
 
 ## 12. 告警
 
