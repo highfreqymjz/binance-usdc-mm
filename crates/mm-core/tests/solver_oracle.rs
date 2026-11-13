@@ -1569,6 +1569,188 @@ fn problem_d_a_refused_post_is_not_worse_than_never_adding_risk() {
     );
 }
 
+// Problem e (second independent review of the gate fallback, a35134a): the
+// fallback to the restricted continuation applies only in a state that has
+// a refused risk-increasing candidate. A state with no such candidate keeps
+// the V̂ ranking, and V̂ there may still count on a post the gate refuses in
+// the state it leads to. With a cycle between the two states the loss is
+// paid on every turn:
+//
+//   state 0 "open"   (long, a request slot free): keep (−c per second),
+//                    post_ask (→ state 2), release (+r, → state 1);
+//   state 1 "closed" (long, no slot): keep (−c per second, the slot refills
+//                    at rate ρ → state 0), flatten (−s0, → state 3);
+//   state 2 "quoted" (long, ask resting): keep (−c per second, fill at rate
+//                    λ with reward g → state 3), flatten (−s, → state 3);
+//   state 3 flat.
+//
+// Far from the horizon (c = 1, λ = 1, g = 0.9, ρ = 5, r = 0.194,
+// s0 = 0.306, s = 0.5):
+//   V(2) = g − c/λ = −0.1,  V(0) = V(2) = −0.1 (post),
+//   V(1) = max(−s0, V(0) − c/ρ) = max(−0.306, −0.3) = −0.3 (keep),
+//   W(1) = max(−s0, W(0) − c/ρ) = −0.306 (flatten),  W(0) = r + W(1) = −0.112,
+// so V − W = 0.012 at "open", inside the gate bound: the post is refused
+// there and the fallback rightly takes "release" (the restricted policy).
+// At "closed" nothing adds risk, so the decision ranks by V̂ and keeps
+// (−0.3 against −0.306), waiting for the slot and the post that is refused
+// again. Each turn of closed → open → closed earns r − c/ρ = −0.006, about
+// five turns per second for ten seconds, where the no-new-risk policy
+// flattens at once for −0.306.
+const E_HORIZON: f64 = 10.0;
+const E_STEP: f64 = 0.01;
+const E_REVIEW: f64 = 0.01;
+const E_REFERENCE_STEPS: usize = 40_000;
+const E_COST: f64 = 1.0;
+const E_FILL_RATE: f64 = 1.0;
+const E_FILL_REWARD: f64 = 0.9;
+const E_REFILL_RATE: f64 = 5.0;
+const E_RELEASE: f64 = 0.194;
+const E_FLATTEN_CLOSED: f64 = 0.306;
+const E_FLATTEN_QUOTED: f64 = 0.5;
+fn problem_e() -> Finite {
+    let keep = |running: f64, jumps: Vec<Jump>| Hold {
+        id: "keep".into(),
+        running,
+        jumps,
+    };
+    Finite {
+        terminal: vec![
+            E_RELEASE - E_FLATTEN_CLOSED,
+            -E_FLATTEN_CLOSED,
+            -E_FLATTEN_QUOTED,
+            0.0,
+        ],
+        holds: vec![
+            vec![keep(-E_COST, vec![])],
+            vec![keep(
+                -E_COST,
+                vec![Jump {
+                    label: "refill".into(),
+                    rate: E_REFILL_RATE,
+                    to: 0,
+                    reward: 0.0,
+                }],
+            )],
+            vec![keep(
+                -E_COST,
+                vec![Jump {
+                    label: "ask_fill".into(),
+                    rate: E_FILL_RATE,
+                    to: 3,
+                    reward: E_FILL_REWARD,
+                }],
+            )],
+            vec![keep(0.0, vec![])],
+        ],
+        impulses: vec![
+            vec![
+                Impulse {
+                    id: "post_ask".into(),
+                    to: 2,
+                    reward: 0.0,
+                },
+                Impulse {
+                    id: "release".into(),
+                    to: 1,
+                    reward: E_RELEASE,
+                },
+            ],
+            vec![Impulse {
+                id: "flatten".into(),
+                to: 3,
+                reward: -E_FLATTEN_CLOSED,
+            }],
+            vec![Impulse {
+                id: "flatten".into(),
+                to: 3,
+                reward: -E_FLATTEN_QUOTED,
+            }],
+            vec![],
+        ],
+    }
+}
+fn e_plan(id: &str) -> Plan {
+    let key = OrderKey {
+        id: 2,
+        generation: 1,
+    };
+    let action = match id {
+        "post_ask" => Action::Post {
+            key,
+            side: -1,
+            price: 101,
+            lots: 1,
+        },
+        "release" => Action::Cancel { key },
+        "flatten" => Action::Reduce {
+            side: -1,
+            lots: 1,
+            limit: None,
+        },
+        other => panic!("unknown intervention {other}"),
+    };
+    Plan {
+        commands: vec![Command {
+            id: 1,
+            after_ack: vec![],
+            action,
+        }],
+    }
+}
+#[test]
+#[ignore = "second review of the gate fallback: a state with no risk-increasing candidate still \
+            ranks by V̂, which counts on a post the gate refuses in the next state; with a cycle \
+            between the two states the gated policy loses on every turn and ends far below the \
+            no-new-risk value (−0.484 against W = −0.306, bound 2(B_V + B_W) = 0.045)"]
+fn problem_e_waiting_for_a_refused_post_in_another_state_is_not_worse_than_never_adding_risk() {
+    let problem = problem_e();
+    let program = finite_program(
+        &problem,
+        &[3, 2, 1, 0],
+        &e_plan,
+        E_HORIZON,
+        E_STEP,
+        E_REVIEW,
+    );
+    let r = release_declaring(&program, 0.002);
+    let reference = problem.solve(E_HORIZON, E_REFERENCE_STEPS);
+    let restricted = without_risk(&problem, &r.artifact).solve(E_HORIZON, E_REFERENCE_STEPS);
+    let bound = r.total + r.restricted_total;
+    // Preconditions: the closed forms above, the post refused at "open"
+    // (V − W inside the bound) and the restricted policy flattening at
+    // "closed".
+    let delta = reference.value(0.0, 0) - restricted.value(0.0, 0);
+    assert!((delta - 0.012).abs() < 1e-4, "{delta}");
+    assert!(delta < bound, "{delta} {bound}");
+    assert!((restricted.value(0.0, 1) + E_FLATTEN_CLOSED).abs() < 1e-9);
+    assert!((reference.value(0.0, 1) + 0.3).abs() < 1e-3);
+    let open = decide(&r, 0.0, &finite_state(0, 100.0));
+    let closed = decide(&r, 0.0, &finite_state(1, 100.0));
+    println!(
+        "e: budget B_V {:.3e} B_W {:.3e}; V−W at open {delta:.4}; decisions at t=0: open {} \
+         closed {}",
+        r.total,
+        r.restricted_total,
+        chosen(&open),
+        chosen(&closed)
+    );
+    assert_ne!(chosen(&open), "post_ask", "the gate must refuse the post");
+    let (_, regret) = finite_regret(&r, &problem, E_HORIZON, E_REFERENCE_STEPS, &reference);
+    let gated = reference.value(0.0, 1) - regret[1];
+    println!(
+        "e: gated policy value from closed {gated:.4}; optimum {:.4}; no-new-risk {:.4}",
+        reference.value(0.0, 1),
+        restricted.value(0.0, 1)
+    );
+    assert!(
+        gated >= restricted.value(0.0, 1) - 2.0 * bound,
+        "the gated policy is worth {gated}, below the no-new-risk value {} by more than \
+         2(B_V + B_W) = {}",
+        restricted.value(0.0, 1),
+        2.0 * bound
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Independent review of the posterior transport fix (audit qvi.rs:335).
 
@@ -1819,5 +2001,75 @@ fn the_online_step_term_covers_the_freezing_of_a_time_dependent_generator() {
         richardson * observed >= largest,
         "online step term {} does not cover the freezing error {largest}",
         richardson * observed
+    );
+}
+
+/// Supplementary coverage (second independent review, audit
+/// belief_qvi.rs:435 / 667, the no-arrival half of the corrected
+/// statement): a posterior on the face p_n = 0 (a mark ruled the last
+/// hidden state out and no hidden transition returns to it) must survive
+/// the no-arrival integration. On the face Σ_{i<n} p_i = 1 and the filter
+/// drift sums to 0, so every RK4 stage keeps the sum at 1 up to rounding.
+/// `survive_with_log_likelihood` accepts a trial within `simplex_slack`
+/// (4nε) but projects only once, at the end: the rounding of the accepted
+/// steps accumulates in the running state, passes the slack after several
+/// hundred steps, and from then on every trial is "invalid posterior
+/// simplex", the step is halved without end and the call fails. The same
+/// integration from the interior prior never fails.
+#[test]
+#[ignore = "second review: rounding of the accepted RK4 steps accumulates on the face p_n = 0 \
+            (no projection between steps); with 1000 steps of 0.002 s and twice that capacity \
+            16 of 300 face posteriors end in 'no-arrival integration capacity exceeded'"]
+fn a_posterior_on_the_face_survives_the_no_arrival_integration() {
+    use mm_core::joint::belief_qvi::Propagation;
+    let model = three_state_model(&[
+        vec![0.52, 2.26, 0.0],
+        vec![0.66, 0.58, 0.0],
+        vec![1.9, 0.48, 0.0],
+    ]);
+    model.validate().unwrap();
+    let options = Propagation {
+        maximum_step: 0.002,
+        maximum_steps: 2000,
+        tolerance: 1e-8,
+    };
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut uniform = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut failures = Vec::new();
+    let trials = 300;
+    for trial in 0..trials {
+        let a = uniform();
+        let b = uniform() * (1.0 - a);
+        let prior = State {
+            mode: 0,
+            coordinates: vec![a, b],
+        };
+        // The control: the same integration from the interior.
+        model.survive(&prior, "keep", 0.0, 2.0, &options).unwrap();
+        let face = model.observe(&prior, "keep", "fill").unwrap();
+        assert!(model.probabilities(&face).unwrap()[2] <= 1e-15);
+        match model.survive(&face, "keep", 0.0, 2.0, &options) {
+            Ok(end) => {
+                let p = model.probabilities(&end).unwrap();
+                assert!(p[2] <= 1e-12, "{p:?}");
+            }
+            Err(error) => failures.push((trial, error)),
+        }
+    }
+    println!(
+        "face survival: {} of {trials} failed; first {:?}",
+        failures.len(),
+        failures.first()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {trials}: {:?}",
+        failures.len(),
+        failures.first()
     );
 }
