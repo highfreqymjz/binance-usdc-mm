@@ -2084,10 +2084,10 @@ fn a_posterior_on_the_face_survives_the_no_arrival_integration() {
 /// that level and then looks for the next level in the direction of the
 /// drift; below level 0 there is none, the flow is reported as "outward
 /// drift at unresolved truncation boundary" and dropped, and the decision
-/// has no candidate left. Correct: a coordinate within the snap of 0 (or of
-/// 1) moving outward does not bound the transport step and is held at its
-/// level (its motion is below the snap), as the rounding drift of the
-/// implicit mass already is.
+/// has no candidate left. Correct: a coordinate within the snap of level 0
+/// (or of level 1) moving outward does not bound the transport step and is
+/// held at its level (its motion is below the snap), as the rounding drift
+/// of the implicit mass already is.
 #[test]
 #[ignore = "second review: at p = (1e-13, 0.3, ·) the only flow is dropped as outward drift and \
             decide fails with 'no admissible online action'; at p = (1e-11, 0.3, ·) it decides"]
