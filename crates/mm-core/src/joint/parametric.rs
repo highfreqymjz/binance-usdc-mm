@@ -1,5 +1,21 @@
 //! Finite executable action templates use the same observed coordinates and
 //! self-financing fill prices as the compiled action-conditioned model.
+//!
+//! # Execution modes
+//!
+//! The discrete mode of the continuous model is the authoritative execution
+//! state: only the *active* orders (by side and rank, with their total,
+//! filled quantity and pending command), the unresolved commands (by kind
+//! and status) and, unless it is a bound feature, the inventory. Order and
+//! command identities, generations and prices are not part of it: prices
+//! are continuous coordinates (`Feature::SlotPrice`, `BestBid`, `BestAsk`)
+//! and terminal orders and resolved commands drop out. A [`Catalog`]
+//! enumerates every such state a release supports, so a release names a
+//! finite and complete mode set and the first fill no longer leaves it.
+//!
+//! An observation whose batch also changes the execution state carries the
+//! destination in its label: `"<base label>=><destination mode name>"`
+//! ([`execution_label`]). A label without the separator keeps the mode.
 use super::{
     compile::Program,
     control::{Action, Command, Plan},
@@ -92,6 +108,375 @@ pub struct Template {
 pub struct Execution {
     pub maximum_slots: usize,
     pub templates: Vec<Template>,
+    /// The finite execution mode set. Required by the release path for any
+    /// program that can send a command (`compile::Program::compile_release`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<Catalog>,
+}
+/// Separator between the base label and the destination mode name of an
+/// observation that changes the execution state.
+pub const EXECUTION_LABEL_SEPARATOR: &str = "=>";
+/// Label of a received batch `base` that moved the execution state to the
+/// catalog mode named `destination`.
+pub fn execution_label(base: &str, destination: &str) -> String {
+    format!("{base}{EXECUTION_LABEL_SEPARATOR}{destination}")
+}
+/// Most modes a catalog may enumerate.
+pub const MAXIMUM_CATALOG_MODES: usize = 4096;
+/// Generator of the finite execution mode set.
+///
+/// First version (a design limit, not a property of the venue): at most
+/// one active order per side, posted and cancelled only (no amend or
+/// reduce templates), the inventory carried by the mode (not a bound
+/// feature) within `[minimum_inventory_lots, maximum_inventory_lots]`, and
+/// the in-flight command statuses `Prepared` and `Attempted`. A command
+/// that times out (`Unknown`) already halts the kernel for
+/// reconciliation; its state is outside the catalog, so the model reports
+/// it as unsupported and adds no risk.
+///
+/// Per side and order total `T` lots the states are: empty; empty with an
+/// unresolved post (attempted) or cancel (prepared or attempted) whose
+/// order already completed; an order placed and not yet sent
+/// (`f = 0`); placed and sent, resting, or with a cancel prepared or sent,
+/// each for every filled quantity `0 <= f < T`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    /// Sides that may hold an order: 1 buys (bid), -1 sells (ask).
+    pub sides: Vec<i8>,
+    /// Order totals a template may post, in lots.
+    pub order_lots: Vec<i64>,
+    pub minimum_inventory_lots: i64,
+    pub maximum_inventory_lots: i64,
+}
+/// Kind of an unresolved command in an execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CommandKind {
+    Post,
+    Cancel,
+}
+impl CommandKind {
+    fn name(self) -> &'static str {
+        match self {
+            CommandKind::Post => "post",
+            CommandKind::Cancel => "cancel",
+        }
+    }
+}
+/// Pending command of an active order in an execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderPending {
+    Resting,
+    Place(CommandStatus),
+    Cancel(CommandStatus),
+}
+/// Execution state of one side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideState {
+    Empty,
+    /// No active order, and an unresolved command whose order already
+    /// completed (filled before its receipt).
+    Orphan(CommandKind, CommandStatus),
+    Order {
+        total_lots: i64,
+        filled_lots: i64,
+        pending: OrderPending,
+    },
+}
+impl SideState {
+    fn command(&self) -> Option<(CommandKind, CommandStatus)> {
+        match self {
+            SideState::Empty
+            | SideState::Order {
+                pending: OrderPending::Resting,
+                ..
+            } => None,
+            SideState::Orphan(kind, status) => Some((*kind, *status)),
+            SideState::Order {
+                pending: OrderPending::Place(status),
+                ..
+            } => Some((CommandKind::Post, *status)),
+            SideState::Order {
+                pending: OrderPending::Cancel(status),
+                ..
+            } => Some((CommandKind::Cancel, *status)),
+        }
+    }
+    fn name(&self) -> String {
+        let status = |s: &CommandStatus| format!("{s:?}").to_lowercase();
+        match self {
+            SideState::Empty => "empty".into(),
+            SideState::Orphan(kind, s) => format!("done+{}-{}", kind.name(), status(s)),
+            SideState::Order {
+                total_lots,
+                filled_lots,
+                pending,
+            } => {
+                let pending = match pending {
+                    OrderPending::Resting => "resting".into(),
+                    OrderPending::Place(s) => format!("place-{}", status(s)),
+                    OrderPending::Cancel(s) => format!("cancel-{}", status(s)),
+                };
+                format!("{filled_lots}/{total_lots}-{pending}")
+            }
+        }
+    }
+}
+/// One mode of a catalog: its name (used in execution labels), its
+/// signature (what [`Execution::signature`] returns for a matching
+/// engine state) and its contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogMode {
+    pub name: String,
+    pub signature: String,
+    pub inventory_lots: i64,
+    /// One entry per catalog side, in catalog order.
+    pub sides: Vec<(i8, SideState)>,
+}
+impl CatalogMode {
+    /// Unresolved commands of this mode.
+    pub fn commands(&self) -> usize {
+        self.sides
+            .iter()
+            .filter(|(_, s)| s.command().is_some())
+            .count()
+    }
+}
+type SlotKey = (i64, usize, i64, i64, crate::orders::Pending, bool);
+/// The one encoding of an execution mode, shared by the engine state
+/// ([`Execution::signature`]) and the catalog.
+fn encode(
+    inventory: Option<i64>,
+    slots: &[SlotKey],
+    mut pending: Vec<(&'static str, CommandStatus)>,
+) -> Result<String> {
+    pending.sort_by_key(|(category, status)| format!("{category}{status:?}"));
+    super::controller::fingerprint(&(inventory, slots, pending))
+}
+impl Catalog {
+    fn side_states(&self) -> Vec<SideState> {
+        use CommandStatus::{Attempted, Prepared};
+        let mut states = vec![
+            SideState::Empty,
+            SideState::Orphan(CommandKind::Post, Attempted),
+            SideState::Orphan(CommandKind::Cancel, Prepared),
+            SideState::Orphan(CommandKind::Cancel, Attempted),
+        ];
+        for &total_lots in &self.order_lots {
+            states.push(SideState::Order {
+                total_lots,
+                filled_lots: 0,
+                pending: OrderPending::Place(Prepared),
+            });
+            for filled_lots in 0..total_lots {
+                for pending in [
+                    OrderPending::Place(Attempted),
+                    OrderPending::Resting,
+                    OrderPending::Cancel(Prepared),
+                    OrderPending::Cancel(Attempted),
+                ] {
+                    states.push(SideState::Order {
+                        total_lots,
+                        filled_lots,
+                        pending,
+                    });
+                }
+            }
+        }
+        states
+    }
+    fn validate(&self) -> Result<()> {
+        let mut sides = self.sides.clone();
+        sides.sort_unstable();
+        sides.dedup();
+        let mut lots = self.order_lots.clone();
+        lots.sort_unstable();
+        lots.dedup();
+        if self.sides.is_empty()
+            || sides.len() != self.sides.len()
+            || self.sides.iter().any(|s| ![-1, 1].contains(s))
+            || self.order_lots.is_empty()
+            || lots.len() != self.order_lots.len()
+            || self.order_lots.iter().any(|l| *l <= 0 || *l > 1_000)
+            || self.minimum_inventory_lots > self.maximum_inventory_lots
+            || self.minimum_inventory_lots < -1_000_000
+            || self.maximum_inventory_lots > 1_000_000
+        {
+            return Err("invalid execution mode catalog".into());
+        }
+        Ok(())
+    }
+    /// Signature of the execution state `sides` at `inventory_lots`.
+    fn signature(
+        &self,
+        lot: i64,
+        inventory_lots: i64,
+        sides: &[(i8, SideState)],
+    ) -> Result<String> {
+        let atoms = |lots: i64| lots.checked_mul(lot).ok_or("catalog quantity overflow");
+        let mut slots = Vec::new();
+        let mut pending = Vec::new();
+        // Engine order: ask side (-1) before bid side (1).
+        let mut ordered = sides.to_vec();
+        ordered.sort_by_key(|(side, _)| *side);
+        for (side, state) in &ordered {
+            if let Some((kind, status)) = state.command() {
+                pending.push((kind.name(), status));
+            }
+            if let SideState::Order {
+                total_lots,
+                filled_lots,
+                pending: p,
+            } = state
+            {
+                let p = match p {
+                    OrderPending::Resting => crate::orders::Pending::None,
+                    OrderPending::Place(_) => crate::orders::Pending::Place,
+                    OrderPending::Cancel(_) => crate::orders::Pending::Cancel,
+                };
+                slots.push((
+                    i64::from(*side),
+                    0,
+                    atoms(*total_lots)?,
+                    atoms(*filled_lots)?,
+                    p,
+                    false,
+                ));
+            }
+        }
+        encode(Some(atoms(inventory_lots)?), &slots, pending)
+    }
+    fn name(inventory_lots: i64, sides: &[(i8, SideState)]) -> String {
+        let mut name = format!("inv{inventory_lots}");
+        for (side, state) in sides {
+            let tag = if *side == 1 { "bid" } else { "ask" };
+            name.push_str(&format!("|{tag}:{}", state.name()));
+        }
+        name
+    }
+    /// Every mode of the catalog, in its canonical order (inventory, then
+    /// side states in catalog order). Two states with the same signature
+    /// (an orphan command on either side) are one mode, the first kept.
+    pub fn modes(&self, lot: i64) -> Result<Vec<CatalogMode>> {
+        self.validate()?;
+        if lot <= 0 {
+            return Err("invalid catalog lot".into());
+        }
+        let states = self.side_states();
+        let count = (self.maximum_inventory_lots - self.minimum_inventory_lots + 1) as u128
+            * (states.len() as u128).pow(self.sides.len() as u32);
+        if count > MAXIMUM_CATALOG_MODES as u128 {
+            return Err(format!(
+                "execution mode catalog of {count} modes exceeds {MAXIMUM_CATALOG_MODES}"
+            ));
+        }
+        let mut modes = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for inventory_lots in self.minimum_inventory_lots..=self.maximum_inventory_lots {
+            let mut combinations: Vec<Vec<(i8, SideState)>> = vec![vec![]];
+            for side in &self.sides {
+                combinations = combinations
+                    .into_iter()
+                    .flat_map(|prefix| {
+                        states.iter().map(move |s| {
+                            let mut next = prefix.clone();
+                            next.push((*side, *s));
+                            next
+                        })
+                    })
+                    .collect();
+            }
+            for sides in combinations {
+                let signature = self.signature(lot, inventory_lots, &sides)?;
+                if seen.insert(signature.clone()) {
+                    modes.push(CatalogMode {
+                        name: Self::name(inventory_lots, &sides),
+                        signature,
+                        inventory_lots,
+                        sides,
+                    });
+                }
+            }
+        }
+        Ok(modes)
+    }
+    /// The mode right after `commands` of a template are prepared in
+    /// `mode`, or why the template is outside the catalog.
+    fn after(
+        &self,
+        mode: &CatalogMode,
+        commands: &[TemplateCommand],
+    ) -> Result<(i64, Vec<(i8, SideState)>)> {
+        let mut sides = mode.sides.clone();
+        for command in commands {
+            match &command.action {
+                TemplateAction::Post { side, lots, .. } => {
+                    if !self.order_lots.contains(lots) {
+                        return Err("post template lots outside the execution catalog".into());
+                    }
+                    let state = sides
+                        .iter_mut()
+                        .find(|(s, _)| s == side)
+                        .map(|(_, s)| s)
+                        .ok_or("post template side outside the execution catalog")?;
+                    if *state != SideState::Empty {
+                        return Err(
+                            "post template in a mode whose side is not empty (one order per side)"
+                                .into(),
+                        );
+                    }
+                    // A complete fill must stay inside the catalog inventory.
+                    let reach = mode
+                        .inventory_lots
+                        .checked_add(i64::from(*side) * lots)
+                        .ok_or("catalog inventory overflow")?;
+                    if reach < self.minimum_inventory_lots || reach > self.maximum_inventory_lots {
+                        return Err(
+                            "post template could fill beyond the execution catalog inventory"
+                                .into(),
+                        );
+                    }
+                    *state = SideState::Order {
+                        total_lots: *lots,
+                        filled_lots: 0,
+                        pending: OrderPending::Place(CommandStatus::Prepared),
+                    };
+                }
+                TemplateAction::Cancel { slot } => {
+                    let state = sides
+                        .iter_mut()
+                        .find(|(s, _)| *s == slot.side)
+                        .map(|(_, s)| s)
+                        .ok_or("cancel template side outside the execution catalog")?;
+                    match state {
+                        SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            pending: OrderPending::Resting,
+                        } if slot.index == 0 => {
+                            *state = SideState::Order {
+                                total_lots: *total_lots,
+                                filled_lots: *filled_lots,
+                                pending: OrderPending::Cancel(CommandStatus::Prepared),
+                            };
+                        }
+                        _ => {
+                            return Err(
+                                "cancel template in a mode without a resting order on its slot"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                TemplateAction::Amend { .. } | TemplateAction::Reduce { .. } => {
+                    return Err(
+                        "the execution catalog supports post and cancel templates only".into(),
+                    );
+                }
+            }
+        }
+        Ok((mode.inventory_lots, sides))
+    }
 }
 impl Slot {
     pub fn order<'a>(&self, state: &'a State) -> Result<(u64, &'a crate::engine::ManagedOrder)> {
@@ -200,7 +585,97 @@ impl Execution {
                 }
             }
         }
+        if self.catalog.is_some() {
+            self.validate_catalog(program)?;
+        }
         Ok(())
+    }
+    /// The catalog's modes for `program`, checked against it: the binding
+    /// names exactly these modes in this order, every intervention is a
+    /// template that moves to the mode its commands prepare, and every
+    /// observation keeps its mode unless its label names the destination.
+    pub fn validate_catalog(&self, program: &Program) -> Result<Vec<CatalogMode>> {
+        let catalog = self.catalog.as_ref().ok_or("execution catalog missing")?;
+        let lot = program
+            .contract
+            .as_ref()
+            .ok_or("execution catalog requires the contract units")?
+            .units()
+            .lot;
+        if program
+            .binding
+            .features
+            .iter()
+            .any(|f| matches!(f, Feature::Inventory))
+        {
+            return Err(
+                "execution catalog carries inventory in the mode; Inventory must not be a bound feature"
+                    .into(),
+            );
+        }
+        if self.maximum_slots != catalog.sides.len() {
+            return Err("execution catalog allows one active order per side".into());
+        }
+        let modes = catalog.modes(lot)?;
+        let signatures: Vec<_> = modes.iter().map(|m| m.signature.clone()).collect();
+        if program.binding.mode_signatures != signatures || program.modes.len() != modes.len() {
+            return Err(
+                "binding mode signatures are not the execution catalog (count, order or content)"
+                    .into(),
+            );
+        }
+        let index = |sides: &[(i8, SideState)], inventory: i64| -> Result<usize> {
+            let signature = catalog.signature(lot, inventory, sides)?;
+            signatures
+                .iter()
+                .position(|s| *s == signature)
+                .ok_or_else(|| "template destination outside the execution catalog".into())
+        };
+        for (m, mode) in program.modes.iter().enumerate() {
+            for intervention in &mode.interventions {
+                let template = self
+                    .templates
+                    .iter()
+                    .find(|t| t.mode == m && t.action_id == intervention.id)
+                    .ok_or("catalog intervention without an execution template")?;
+                let (inventory, sides) = catalog.after(&modes[m], &template.commands)?;
+                if intervention.reset.mode != index(&sides, inventory)? {
+                    return Err(
+                        "intervention does not reset to the mode its template prepares".into(),
+                    );
+                }
+            }
+            for flow in &mode.flows {
+                if self
+                    .templates
+                    .iter()
+                    .any(|t| t.mode == m && t.action_id == flow.id)
+                {
+                    return Err("a flow cannot carry an execution template".into());
+                }
+                for observation in flow
+                    .observations
+                    .iter()
+                    .chain(flow.scheduled.iter().flat_map(|s| &s.observations))
+                {
+                    let destination = match observation.label.split_once(EXECUTION_LABEL_SEPARATOR)
+                    {
+                        Some((_, name)) => modes
+                            .iter()
+                            .position(|c| c.name == name)
+                            .ok_or("execution label names a mode outside the catalog")?,
+                        None => m,
+                    };
+                    if observation.reset.mode != destination {
+                        return Err(
+                            "observation reset disagrees with the execution mode its label names"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(modes)
     }
     pub fn signature(&self, state: &State, features: &[Feature]) -> Result<String> {
         let active: Vec<_> = state
@@ -213,7 +688,7 @@ impl Execution {
         }
         // Slot rank is deterministic within side. Economic prices/inventory must
         // bind continuous coordinates, so administrative ids do not multiply modes.
-        let mut slots = Vec::new();
+        let mut slots: Vec<SlotKey> = Vec::new();
         for side in [-1, 1] {
             for (rank, (_, o)) in active
                 .iter()
@@ -253,8 +728,26 @@ impl Execution {
             };
             pending.push((category, c.status));
         }
-        pending.sort_by_key(|(category, status)| format!("{category}{status:?}"));
-        super::controller::fingerprint(&(inventory, slots, pending))
+        encode(inventory, &slots, pending)
+    }
+    /// Index and name of the catalog mode of the authoritative execution
+    /// state, or None without a catalog.
+    pub fn catalog_mode(
+        &self,
+        state: &State,
+        features: &[Feature],
+    ) -> Result<Option<(usize, String)>> {
+        let Some(catalog) = &self.catalog else {
+            return Ok(None);
+        };
+        let signature = self.signature(state, features)?;
+        let modes = catalog.modes(state.config.contract.units().lot)?;
+        let (index, mode) = modes
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.signature == signature)
+            .ok_or("authoritative execution state outside the execution catalog")?;
+        Ok(Some((index, mode.name.clone())))
     }
     pub fn instantiate(
         &self,
@@ -360,5 +853,164 @@ impl Execution {
         }
         plan.validate()?;
         Ok(Some(plan))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Config, Intent, ManagedOrder};
+
+    pub(super) fn state() -> State {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../examples/binance-service.json"))
+                .unwrap();
+        let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+        State::new(config).unwrap()
+    }
+    pub(super) fn features() -> Vec<Feature> {
+        vec![
+            Feature::BestBid,
+            Feature::SlotPrice { side: 1, index: 0 },
+            Feature::SlotPrice { side: -1, index: 0 },
+        ]
+    }
+    pub(super) fn order(
+        side: i64,
+        total: i64,
+        filled: i64,
+        pending: crate::orders::Pending,
+    ) -> ManagedOrder {
+        let mut order = crate::orders::Order::new(side, total).unwrap();
+        if filled > 0 {
+            order.fill(1, filled).unwrap();
+        }
+        order.pending = pending;
+        ManagedOrder {
+            order,
+            generation: 1,
+            price: 990,
+            reduce_only: false,
+        }
+    }
+    pub(super) fn intent(action: Action, status: CommandStatus) -> Intent {
+        Intent {
+            command: super::super::control::Command {
+                id: 0,
+                after_ack: vec![],
+                action,
+            },
+            status,
+            created_ns: 0,
+            expires_ns: 1,
+            rule_version: 1,
+            account_version: 0,
+            resolved_evidence: None,
+            receipt: None,
+            request_serial: None,
+            previous_price: None,
+        }
+    }
+    fn post(side: i8) -> Action {
+        Action::Post {
+            key: OrderKey {
+                id: 1,
+                generation: 1,
+            },
+            side,
+            price: 198,
+            lots: 2,
+        }
+    }
+    fn cancel() -> Action {
+        Action::Cancel {
+            key: OrderKey {
+                id: 1,
+                generation: 1,
+            },
+        }
+    }
+    fn execution(sides: Vec<i8>) -> Execution {
+        Execution {
+            maximum_slots: sides.len(),
+            templates: vec![],
+            catalog: Some(Catalog {
+                sides,
+                order_lots: vec![2],
+                minimum_inventory_lots: -2,
+                maximum_inventory_lots: 2,
+            }),
+        }
+    }
+
+    /// The catalog's signatures are the ones the engine state produces:
+    /// identities, generations, prices and terminal history do not enter.
+    #[test]
+    fn catalog_signature_is_the_engine_execution_signature() {
+        use crate::orders::Pending;
+        let execution = execution(vec![1, -1]);
+        let modes = execution.catalog.as_ref().unwrap().modes(1).unwrap();
+        let lookup = |state: &State| execution.catalog_mode(state, &features()).unwrap().unwrap();
+        let mut s = state();
+        // Old terminal orders and resolved commands are history.
+        let mut done = order(1, 2, 2, Pending::None);
+        done.order.close_if_filled();
+        s.orders.insert(7, done);
+        s.commands
+            .insert(3, intent(post(1), CommandStatus::Confirmed));
+        s.ledger.position = 2;
+        let (index, name) = lookup(&s);
+        assert_eq!(name, "inv2|bid:empty|ask:empty");
+        assert_eq!(modes[index].name, name);
+        // A resting bid partially filled, under any identity and price.
+        s.ledger.position = 1;
+        let mut live = order(1, 2, 1, Pending::None);
+        live.price = 12_345;
+        live.generation = 9;
+        s.orders.insert(42, live);
+        assert_eq!(lookup(&s).1, "inv1|bid:1/2-resting|ask:empty");
+        // An ask placed and sent, with its post command attempted.
+        s.orders.insert(43, order(-1, 2, 0, Pending::Place));
+        s.commands
+            .insert(4, intent(post(-1), CommandStatus::Attempted));
+        assert_eq!(lookup(&s).1, "inv1|bid:1/2-resting|ask:0/2-place-attempted");
+        // A cancel prepared on the bid.
+        s.orders.get_mut(&42).unwrap().order.pending = Pending::Cancel;
+        s.commands
+            .insert(5, intent(cancel(), CommandStatus::Prepared));
+        assert_eq!(
+            lookup(&s).1,
+            "inv1|bid:1/2-cancel-prepared|ask:0/2-place-attempted"
+        );
+        // The bid completes while its cancel is still pending: an orphan.
+        let bid = s.orders.get_mut(&42).unwrap();
+        bid.order.fill(2, 1).unwrap();
+        bid.order.close_if_filled();
+        s.ledger.position = 2;
+        assert_eq!(
+            lookup(&s).1,
+            "inv2|bid:done+cancel-prepared|ask:0/2-place-attempted"
+        );
+        // An orphan on either side of an otherwise empty book is one mode.
+        let mut t = state();
+        t.ledger.position = 2;
+        let mut gone = order(-1, 2, 2, Pending::Cancel);
+        gone.order.close_if_filled();
+        t.orders.insert(1, gone);
+        t.commands
+            .insert(1, intent(cancel(), CommandStatus::Attempted));
+        assert_eq!(lookup(&t).1, "inv2|bid:empty|ask:done+cancel-attempted");
+        // Outside the catalog: an unknown command, or a second bid.
+        s.commands
+            .insert(6, intent(post(1), CommandStatus::Unknown));
+        assert!(execution.catalog_mode(&s, &features()).is_err());
+        s.commands.remove(&6);
+        s.orders.insert(44, order(1, 2, 0, Pending::None));
+        assert!(execution.catalog_mode(&s, &features()).is_err());
+        // Without a catalog there is no catalog mode.
+        let plain = Execution {
+            catalog: None,
+            ..execution
+        };
+        assert_eq!(plain.catalog_mode(&state(), &features()).unwrap(), None);
     }
 }

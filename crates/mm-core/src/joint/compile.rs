@@ -488,6 +488,22 @@ impl Program {
                     | qvi_runtime::Feature::RiskBudget { .. }
             )
         });
+        // A release that can send a command names its modes through the
+        // parametric execution catalog: the legacy signature hashes every
+        // order ever placed (ids, absolute prices), so the first fill leaves
+        // the released modes and the model halts.
+        if self.modes.iter().any(|m| !m.interventions.is_empty())
+            && self
+                .execution
+                .as_ref()
+                .and_then(|e| e.catalog.as_ref())
+                .is_none()
+        {
+            return Err(
+                "a release that can send commands must declare the parametric execution catalog"
+                    .into(),
+            );
+        }
         if observed && self.binding.observation.len() != self.binding.features.len() {
             return Err(
                 "release must declare an observation rule (Conditioned or Predicted) for every bound feature"
