@@ -78,6 +78,14 @@ impl PathSpec {
         {
             return Err("invalid path timing".into());
         }
+        let end = self.session_end();
+        if self
+            .funding
+            .iter()
+            .any(|f| f.at.0 < self.warmup_ns || f.at >= end)
+        {
+            return Err("funding settlement outside the session [warmup, end)".into());
+        }
         Ok(())
     }
     pub fn session_end(&self) -> SimTime {
@@ -530,10 +538,9 @@ pub fn run_path(
     let end = spec.session_end();
     run.schedule(SimTime(0), Item::Publish);
     run.schedule(SimTime(spec.warmup_ns), Item::Review);
+    // `validate` rejects settlements outside [warmup, end).
     for (i, f) in spec.funding.iter().enumerate() {
-        if f.at.0 >= spec.warmup_ns && f.at < end {
-            run.schedule(f.at, Item::Funding(i));
-        }
+        run.schedule(f.at, Item::Funding(i));
     }
     run.schedule(end, Item::End);
     loop {
@@ -808,6 +815,35 @@ pub(crate) mod tests {
         assert!(charged > 0);
         let flat = run_path(&funded, &account(), &mut NoTrade, 1, 2).unwrap();
         assert_eq!(flat.wealth.funding, 0);
+    }
+
+    /// A settlement the session never reaches is a configuration error, not
+    /// something to drop silently.
+    #[test]
+    fn funding_outside_the_session_is_rejected() {
+        let s = spec(10);
+        for at in [
+            SimTime(0),
+            SimTime(s.warmup_ns - 1),
+            s.session_end(),
+            SimTime(s.session_end().0 + 1),
+        ] {
+            let mut bad = s.clone();
+            bad.funding.push(FundingEvent {
+                at,
+                rate_millibp: 1_000,
+            });
+            assert!(
+                run_path(&bad, &account(), &mut NoTrade, 1, 2).is_err(),
+                "{at:?}"
+            );
+        }
+        let mut ok = s.clone();
+        ok.funding.push(FundingEvent {
+            at: SimTime(s.warmup_ns),
+            rate_millibp: 1_000,
+        });
+        run_path(&ok, &account(), &mut NoTrade, 1, 2).unwrap();
     }
 
     #[test]
