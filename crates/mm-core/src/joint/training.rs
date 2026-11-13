@@ -458,9 +458,10 @@ pub struct MarginalFit {
     /// sum_t (1/ESS_t - 1/N). The objective is bias-corrected to second
     /// order; the omitted remainder is O(variance^2).
     pub log_likelihood_variance: f64,
-    /// Upper bound G = sum_t ln(1 + rho_t) on how far the in-support
-    /// log-likelihood at the optimum lies below the full one (paths leaving
-    /// the modelled depth; see `fit_aggregated`).
+    /// Upper bound G = ln(1 + R_T) on how far the in-support
+    /// log-likelihood of all batches at the optimum lies below the full one
+    /// (paths leaving the modelled depth; R_T is the out-of-support odds
+    /// carried to the last batch, see `fit_aggregated`).
     #[serde(default)]
     pub log_likelihood_support_gap: f64,
 }
@@ -468,8 +469,11 @@ pub struct MarginalFit {
 /// (delta-method) bias correction is used; beyond it the bias is not bounded
 /// by the expansion and the estimate is refused.
 pub const MAXIMUM_LOG_LIKELIHOOD_VARIANCE: f64 = 1.0;
-/// Largest total support gap G = sum_t ln(1 + rho_t) of a pilot run for
-/// which `fit_aggregated` scores a candidate (see there).
+/// Largest total support gap G = ln(1 + R_T) of a pilot run for which
+/// `fit_aggregated` scores a candidate (see there). Every update already
+/// fails closed above R = MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO, so G is at
+/// most ln(1.01) when this gate is reached; it is kept as an explicit
+/// check of the bound the fit reports.
 pub const MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP: f64 = 0.1;
 /// Bias-corrected log of an unbiased particle evidence estimate.
 ///
@@ -559,20 +563,28 @@ fn pilot_seed(seed: u64) -> u64 {
 /// being scored by a truncated estimate.
 ///
 /// Paths leaving the modelled depth support are dropped by `Belief::update`
-/// and each batch term is the in-support part ln Z_in. The prior dropped
-/// mass epsilon does not bound the error: the batch evidence satisfies
-///   0 <= ln Z_t - ln Z_in,t <= ln(1 + rho_t),  rho_t = epsilon_t L_max / Z_in,t
+/// and each batch term is the in-support part ln Z_in,t. The prior dropped
+/// mass epsilon does not bound the error, and neither does a per-batch
+/// ratio: a path dropped at batch s keeps explaining batches s+1..T. The
+/// update carries the out-of-support odds
+///   R_t = (R_{t-1} L_out,t + sum_dropped w_j L_j,t) / Z_in,t,  R_0 = 0,
 /// (`Diagnostics::unsupported_evidence_ratio`, at most
-/// MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO per batch or the update fails). The
-/// omitted part depends on the parameters, so the objective is uncertain by
-/// up to G = sum_t ln(1 + rho_t) nats and candidates are only resolved to
-/// that. The pilot run decides it, as it decides sufficiency: a candidate
-/// whose pilot G exceeds MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP is refused, and
-/// the estimate run's G is reported (`log_likelihood_support_gap`).
+/// MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO or the update fails), and the whole
+/// training set satisfies
+///   0 <= ln Z_1..T - sum_t ln Z_in,t <= ln(1 + R_T).
+/// The omitted part depends on the parameters, so the objective is
+/// uncertain by up to G = ln(1 + R_T) nats and candidates are only resolved
+/// to that. The pilot run decides it, as it decides sufficiency: a
+/// candidate whose pilot G exceeds MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP is
+/// refused, and the estimate run's G is reported
+/// (`log_likelihood_support_gap`).
 ///
 /// The hypothesis weights of `belief` are data for this fit, not parameters:
 /// the likelihood starts from the supplied particle weights, so
 /// `HiddenModel.prior` is not identified here and is returned unchanged.
+/// For the same reason both runs start from R_0 = 0: the objective is the
+/// likelihood of the batches given those weights, and odds the belief
+/// carried from its own earlier batches are not part of it.
 pub fn fit_aggregated(
     initial: &HiddenModel,
     belief: &Belief,
@@ -629,12 +641,14 @@ pub fn fit_aggregated(
         let model = decode_all(x)?;
         // Pilot: decides sufficiency and support only; its evidence is discarded.
         let mut pilot = rewarm(belief, &model)?;
+        pilot.unsupported_odds = 0.0;
         let mut pilot_rng = Random::new(pilot_seed(seed));
         let (mut pilot_variance, mut pilot_gap) = (0.0, 0.0);
         for observation in batches {
             let d = pilot.update(&model, observation, paths, &mut pilot_rng, budget)?;
             pilot_variance += pilot_admits(d.effective_samples, paths)?;
-            pilot_gap += d.log_evidence_gap_bound;
+            // Cumulative: ln(1 + R_t) of the batches so far.
+            pilot_gap = d.log_evidence_gap_bound;
         }
         if pilot_variance > MAXIMUM_LOG_LIKELIHOOD_VARIANCE {
             return Err("particle log-likelihood variance too large: increase paths".into());
@@ -647,6 +661,7 @@ pub fn fit_aggregated(
         }
         // Estimate: independent of the pilot given the parameters.
         let mut b = rewarm(belief, &model)?;
+        b.unsupported_odds = 0.0;
         let mut rng = Random::new(seed);
         let (mut loss, mut variance, mut gap) = (0.0, 0.0, 0.0);
         for observation in batches {
@@ -655,7 +670,7 @@ pub fn fit_aggregated(
                 corrected_log_evidence(d.log_evidence, d.effective_samples, paths)?;
             loss -= corrected;
             variance += v;
-            gap += d.log_evidence_gap_bound;
+            gap = d.log_evidence_gap_bound;
         }
         Ok((loss, variance, gap))
     };
@@ -1759,21 +1774,23 @@ mod pilot_wiring_tests {
         );
     }
 
-    /// Batches of 0.2 s on the thin book with a heavy consumption tail
-    /// (thin(0.4): P(q >= 6) = 0.025 per take), each observing the 5
-    /// external lots at 98 untouched. Per batch the dropped mass is about
-    /// 0.095 * 0.025 = 0.0024 and Z_in about 0.9, so rho_t is about 0.0026:
-    /// every update passes its own gate, but the in-support log-likelihood
-    /// of T batches is low by up to G = sum_t ln(1 + rho_t), about 0.026 for
-    /// T = 10 and 0.16 for T = 60. The fit reports G (equal to the replayed
-    /// sum on the estimate stream) and refuses a candidate whose pilot G
-    /// exceeds MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP.
+    /// Batches of 0.2 s on the thin book (thin(0.03): P(q >= 6) = 0.0019
+    /// per take), each observing the 5 external lots at 98 untouched. Per
+    /// batch the dropped mass is about 0.095 * 0.0019 = 1.8e-4 (one of the
+    /// 3000 paths is 3.3e-4) and Z_in about 0.9 of the delivery density f(0).
+    /// A swept path is not forgotten: its batch likelihood is bounded by the
+    /// delivery density alone (L_out,t = f(0)), so after the first drop the
+    /// carried odds grow as R_t = R_{t-1} / 0.9 + rho_t even in batches
+    /// that drop nothing, where a per-batch ratio would be 0. Every update
+    /// of T = 10 stays below MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO and the fit
+    /// reports G = ln(1 + R_T), equal to the replay of the estimate stream;
+    /// at T = 60 (R growing by 1/0.9 per batch) the update fails closed.
     #[test]
     fn aggregated_fit_carries_and_gates_the_support_gap() {
         use crate::joint::inference::{
             DepthEvidence, MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO, tests::thin,
         };
-        let (initial, book) = thin(0.4);
+        let (initial, book) = thin(0.03);
         let belief = Belief::new(&initial, book, &budget()).unwrap();
         let batches = |count: u64| -> Vec<Observation> {
             (1..=count)
@@ -1810,16 +1827,28 @@ mod pilot_wiring_tests {
             fit_aggregated(&initial, &belief, &short, paths, seed, &options, &budget()).unwrap();
         let mut b = rewarm(&belief, &fit.model).unwrap();
         let mut rng = Random::new(seed);
-        let mut replay = 0.0;
+        let (mut odds, mut masses) = (Vec::new(), Vec::new());
         for o in &short {
             let d = b.update(&fit.model, o, paths, &mut rng, &budget()).unwrap();
             assert!(d.unsupported_evidence_ratio <= MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO);
-            replay += d.unsupported_evidence_ratio.ln_1p();
+            assert_eq!(
+                d.log_evidence_gap_bound,
+                d.unsupported_evidence_ratio.ln_1p()
+            );
+            assert_eq!(b.unsupported_odds, d.unsupported_evidence_ratio);
+            odds.push(d.unsupported_evidence_ratio);
+            masses.push(d.unsupported_mass);
         }
-        assert!(
-            replay > 0.01 && replay < MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP,
-            "{replay}"
-        );
+        // Carried, never forgotten: in a batch that drops nothing the odds
+        // still grow by L_out,t / Z_in,t = f(0) / Z_in,t > 1.
+        let carried = (1..odds.len())
+            .filter(|&t| masses[t] == 0.0 && odds[t - 1] > 0.0)
+            .inspect(|&t| assert!(odds[t] > odds[t - 1] * 1.05, "{odds:?}"))
+            .count();
+        assert!(carried > 0, "{odds:?} {masses:?}");
+        let last = *odds.last().unwrap();
+        let replay = last.ln_1p();
+        assert!(replay > 0.0 && replay < MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP);
         assert!((fit.log_likelihood_support_gap - replay).abs() < 1e-12);
         let e = fit_aggregated(
             &initial,
@@ -1831,6 +1860,6 @@ mod pilot_wiring_tests {
             &budget(),
         )
         .unwrap_err();
-        assert!(e.contains("bias the likelihood"), "{e}");
+        assert!(e.contains("unsupported evidence bound exceeded"), "{e}");
     }
 }

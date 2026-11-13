@@ -83,6 +83,7 @@
         "particles": 0,
         "resampled_mass": 0.0
       },
+      "unsupported_odds": 0.0,
       "hypotheses": [
         {
           "checkpoints": [

@@ -187,24 +187,38 @@ pub struct Diagnostics {
     /// epsilon > MAXIMUM_UNSUPPORTED_MASS fail closed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unsupported_mass: f64,
-    /// rho = epsilon L_max / Z_in: an upper bound on the dropped paths'
-    /// share of the evidence relative to the in-support evidence. The prior
-    /// mass epsilon alone does not bound the posterior: an observation that
-    /// is unlikely in support (small Z_in) can be explained mostly by the
-    /// dropped paths. With Z = Z_in + Z_out and Z_out <= epsilon L_max,
-    ///   P(out of support | observation) = Z_out / Z <= rho / (1 + rho),
-    ///   0 <= ln Z - ln Z_in <= ln(1 + rho)   (`log_evidence_gap_bound`).
-    /// L_max is evaluated per dropped path from what is known at the cut:
+    /// R_t: an upper bound on the posterior odds, after this update, that
+    /// the latent path left the modelled depth at this or any earlier update
+    /// of the belief (`Belief::unsupported_odds`). The prior mass epsilon
+    /// alone does not bound the posterior: an observation that is unlikely
+    /// in support (small Z_in) can be explained mostly by paths that left,
+    /// and a path dropped earlier keeps explaining later batches after its
+    /// mass is gone from the particles. With I_t, O_t the joint in- and
+    /// out-of-support masses after t batches and R_t >= O_t / I_t,
+    ///   R_t = (R_{t-1} L_out,t + sum_dropped w_j L_j,t) / Z_in,t,
+    /// where Z_in,t = I_t / I_{t-1} is this update's in-support evidence,
+    /// L_j,t bounds the whole remaining likelihood of a path dropped now
+    /// (batch t and its private-report refunds), and L_out,t bounds the
+    /// batch-t likelihood of any path that already left. Then
+    ///   P(out of support | batches 1..t) = O_t / (I_t + O_t) <= R_t / (1 + R_t),
+    ///   0 <= ln Z_1..t - ln Z_in,1..t <= ln(1 + R_t)   (`log_evidence_gap_bound`)
+    /// for a belief created by `Belief::new` (R_0 = 0); a per-update
+    /// rho_t = epsilon_t L_max,t / Z_in,t is not such a bound, and neither
+    /// is sum_t ln(1 + rho_t).
+    ///
+    /// L_j,t is evaluated per dropped path from what is known at the cut:
     /// the depth, trade and private-cumulative indicators are bounded by 1,
     /// the delivery density and timestamp width are those of its own source
-    /// draw, and the private-report factor is bounded by its refunds
-    /// exp(H(previous - t_f)) of the reported fills before the previous
-    /// batch (silence penalties, including those of later unknown fills,
-    /// are at most 1). Updates
-    /// with rho > MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO fail closed.
+    /// draw, and every private-report factor from the cut on is bounded by
+    /// the refunds exp(H(previous - t_f)) of its unconfirmed fills before the
+    /// previous batch (`report_refund_bound`). L_out,t takes the indicators
+    /// and private factors as 1 and the largest delivery likelihood of the
+    /// batch's timestamp interval over all delivery laws. Updates with
+    /// R_t > MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO fail closed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unsupported_evidence_ratio: f64,
-    /// ln(1 + rho): the in-support log evidence is low by at most this.
+    /// ln(1 + R_t): the in-support log evidence of all batches so far is low
+    /// by at most this (cumulative, not per update).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub log_evidence_gap_bound: f64,
 }
@@ -215,10 +229,11 @@ fn is_zero(x: &f64) -> bool {
 /// depth support before a belief update fails closed (support error budget,
 /// as the CTMC `unsupported_mass`).
 pub const MAXIMUM_UNSUPPORTED_MASS: f64 = 0.01;
-/// Largest rho = epsilon L_max / Z_in (`Diagnostics::unsupported_evidence_ratio`)
+/// Largest carried out-of-support odds R_t
+/// (`Diagnostics::unsupported_evidence_ratio`, `Belief::unsupported_odds`)
 /// accepted by a belief update: the posterior out-of-support probability is
-/// then at most rho / (1 + rho) < 0.01 and the in-support log evidence is
-/// low by at most ln(1.01) = 0.00995 nats.
+/// then at most R / (1 + R) < 0.01 and the in-support log evidence of all
+/// batches so far is low by at most ln(1.01) = 0.00995 nats.
 pub const MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO: f64 = 0.01;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Belief {
@@ -227,6 +242,14 @@ pub struct Belief {
     pub available_at: f64,
     pub local_sequence: u64,
     pub diagnostics: Diagnostics,
+    /// R: upper bound on the posterior odds that the latent path has left
+    /// the modelled depth at some update so far, relative to the in-support
+    /// posterior held in `hypotheses` (see
+    /// `Diagnostics::unsupported_evidence_ratio`). 0 for a new belief; it is
+    /// carried across updates because a dropped path keeps explaining later
+    /// batches. Required in the serialized belief: a belief stored before
+    /// this field existed has unknown odds and does not load.
+    pub unsupported_odds: f64,
 }
 impl Hypothesis {
     /// Memory at `market.time` under `p`, conditioned on the whole retained
@@ -326,6 +349,9 @@ impl Belief {
         if self.kernel_sha256 != model.fingerprint()?
             || !self.available_at.is_finite()
             || self.hypotheses.len() > budget.states
+            || !self.unsupported_odds.is_finite()
+            || self.unsupported_odds < 0.0
+            || self.unsupported_odds > MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO
             || (positive_mass(&self.hypotheses.iter().map(|h| h.weight).collect::<Vec<_>>())? - 1.0)
                 .abs()
                 > budget.tolerance
@@ -407,6 +433,7 @@ impl Belief {
             available_at: time,
             local_sequence: 0,
             diagnostics: Diagnostics::default(),
+            unsupported_odds: 0.0,
         })
     }
     /// Atomic update: failure retains the old posterior. `paths` is a numerical
@@ -504,10 +531,17 @@ impl Belief {
             h.source_cursors.insert(observation.source.clone(), source);
         }
         let (weights, log_evidence) = normalize_log(&logs)?;
-        // Evidence bound of the dropped paths (see
+        // Out-of-support evidence bound (see
         // `Diagnostics::unsupported_evidence_ratio`), on the same scale as
-        // `logs` (weight times likelihood).
-        let mut log_out = f64::NEG_INFINITY;
+        // `logs` (weight times likelihood; the in-support posterior has
+        // mass 1). Paths that left at earlier updates: R_{t-1} L_out,t.
+        let mut log_out = if self.unsupported_odds > 0.0 {
+            self.unsupported_odds.ln()
+                + departed_likelihood_bound(model, &self.hypotheses, observation)?
+        } else {
+            f64::NEG_INFINITY
+        };
+        // Paths dropped by this update: w_j L_j,t.
         for h in &dropped {
             let lower = observation.source_lower.max(h.origin);
             if observation.source_upper < lower {
@@ -525,16 +559,14 @@ impl Belief {
                 entry: 0.0,
                 weight: 1.0,
             })?;
-            let refund = report_refund_bound(model, h, observation, self.available_at)?;
+            let refund = report_refund_bound(model, h, self.available_at)?;
             log_out = log_add(
                 log_out,
                 h.weight.ln() + delivery + refund + if width > 0.0 { width.ln() } else { 0.0 },
             );
         }
-        let unsupported_evidence_ratio = (log_out - log_evidence).exp();
-        if !unsupported_evidence_ratio.is_finite()
-            || unsupported_evidence_ratio > MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO
-        {
+        let unsupported_odds = (log_out - log_evidence).exp();
+        if !unsupported_odds.is_finite() || unsupported_odds > MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO {
             return Err(
                 "paths leaving the modelled depth may explain too much of this observation (unsupported evidence bound exceeded): expand support"
                     .into(),
@@ -554,14 +586,15 @@ impl Belief {
             maximum_normalized_weight,
             exhausted: effective_samples < 2.0,
             unsupported_mass,
-            unsupported_evidence_ratio,
-            log_evidence_gap_bound: unsupported_evidence_ratio.ln_1p(),
+            unsupported_evidence_ratio: unsupported_odds,
+            log_evidence_gap_bound: unsupported_odds.ln_1p(),
         };
         *rng = trial_rng;
         self.hypotheses = particles;
         self.available_at = observation.received_at;
         self.local_sequence = observation.local_sequence;
         self.diagnostics = diagnostics.clone();
+        self.unsupported_odds = unsupported_odds;
         Ok(diagnostics)
     }
 }
@@ -632,28 +665,26 @@ fn report_silence(
     }
     Ok(log)
 }
-/// Upper bound on the private-report factor of `report_silence` for a path
-/// whose continuation after its cut is unknown: the silence penalties are
-/// <= 0, and a refund +H(max(previous, t_f) - t_f) is charged only for a
-/// fill that this batch reports (its cumulative at most the reported one)
-/// and is nonzero only for a fill before `previous`, which the path already
-/// holds. Sums the refunds of every such fill not yet confirmed.
-fn report_refund_bound(
-    model: &HiddenModel,
-    h: &Hypothesis,
-    o: &Observation,
-    previous: f64,
-) -> Result<f64> {
+/// Upper bound on the product of all private-report factors of
+/// `report_silence`, from this batch on, for a path whose continuation after
+/// its cut is unknown. Per fill the factors from the batch after `previous`
+/// telescope to S(r_T - t_f) / S(max(previous, t_f) - t_f) while it stays
+/// unreported or to 1 / S(max(previous, t_f) - t_f) once a report covers
+/// it, both at most exp(H(max(previous, t_f) - t_f)): that refund is
+/// nonzero only for a fill before `previous`, which the path already holds,
+/// and fills after the cut contribute at most 1. Sums the refunds of every
+/// held fill not yet confirmed, whichever batch reports it, so the bound
+/// covers this and every later batch of the dropped path.
+fn report_refund_bound(model: &HiddenModel, h: &Hypothesis, previous: f64) -> Result<f64> {
     let mut log = 0.0;
-    for report in &o.private {
-        let id = report.key.id;
+    let ids: BTreeSet<u64> = h.market.fills.iter().map(|f| f.key.id).collect();
+    for id in ids {
         let confirmed = h
             .notified
             .get(&id)
             .copied()
             .unwrap_or(0)
             .max(h.market.initial_cumulative.get(&id).copied().unwrap_or(0));
-        let reported = report.cumulative.max(confirmed);
         let mut fills: Vec<_> = h.market.fills.iter().filter(|f| f.key.id == id).collect();
         fills.sort_by(|a, b| a.time.total_cmp(&b.time));
         let mut cumulative = h.market.initial_cumulative.get(&id).copied().unwrap_or(0);
@@ -661,7 +692,7 @@ fn report_refund_bound(
             cumulative = cumulative
                 .checked_add(f.quantity)
                 .ok_or("cumulative fill overflow")?;
-            if cumulative <= confirmed || cumulative > reported || f.time >= previous {
+            if cumulative <= confirmed || f.time >= previous {
                 continue;
             }
             let features = model
@@ -672,6 +703,51 @@ fn report_refund_bound(
         }
     }
     Ok(log)
+}
+/// ln L_out,t: upper bound on the likelihood of batch `o` for a path that
+/// left the modelled depth at an earlier update. Its state is unknown, so
+/// the depth, trade and private indicators are bounded by 1 and its
+/// private-report factors were bounded in full when it was dropped
+/// (`report_refund_bound`). What remains is the delivery term of the
+/// timestamp interval [lower, upper], lower = max(source_lower, origin):
+/// with a point timestamp the density f(r - lower); otherwise the in-support
+/// estimate width f(r - s), s uniform, has mean
+///   int_lower^upper f(r - s) ds = S(r - upper) - S(r - lower),
+/// so that integral is used. The source cursor (s at least the source's
+/// previous time) only shrinks the interval and is ignored. Maximized over
+/// every delivery law of the model and every origin of the belief.
+fn departed_likelihood_bound(
+    model: &HiddenModel,
+    hypotheses: &[Hypothesis],
+    o: &Observation,
+) -> Result<f64> {
+    let mut origins: Vec<f64> = hypotheses.iter().map(|h| h.origin).collect();
+    origins.sort_by(f64::total_cmp);
+    origins.dedup();
+    let mut bound = f64::NEG_INFINITY;
+    for origin in origins {
+        let lower = o.source_lower.max(origin);
+        if o.source_upper < lower {
+            continue;
+        }
+        let censor = if o.source_upper == lower {
+            Censor::Exact(o.received_at - lower)
+        } else {
+            Censor::Interval {
+                lower: o.received_at - o.source_upper,
+                upper: o.received_at - lower,
+            }
+        };
+        for d in &model.deliveries {
+            bound = bound.max(d.log_likelihood(&Sample {
+                features: o.latency_features.clone(),
+                censor: censor.clone(),
+                entry: 0.0,
+                weight: 1.0,
+            })?);
+        }
+    }
+    Ok(bound)
 }
 fn joint_observation(
     market: &Market,
@@ -1132,9 +1208,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Review counterexample (open): the bound is applied per update to the
-    /// paths dropped in that update only, and the dropped mass is then
-    /// forgotten. thin(0.08): batch 1 at r = 1 is silent, so rho_1 =
+    /// Review counterexample: a bound applied per update to the
+    /// paths dropped in that update only, forgetting the dropped mass
+    /// afterwards, fails. thin(0.08): batch 1 at r = 1 is silent, so rho_1 =
     /// epsilon / Z_in = 0.0064 passes and the swept paths are discarded.
     /// Batch 2 arrives at the same instant with the depth evidence of the
     /// first counterexample (at most one lot left at 98). No path leaves
@@ -1150,7 +1226,6 @@ pub(crate) mod tests {
     /// closed on R_t and reporting ln(1 + R_t) as the cumulative evidence
     /// gap (sum_t ln(1 + rho_t) is not a bound on it).
     #[test]
-    #[ignore = "open review finding: unsupported evidence is not carried across updates"]
     fn unsupported_paths_dropped_earlier_still_bound_later_updates() {
         let (model, book) = thin(0.08);
         let mut belief = Belief::new(&model, book, &budget()).unwrap();
