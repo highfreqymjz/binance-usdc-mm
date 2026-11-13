@@ -79,7 +79,7 @@ pub struct Options {
     pub maximum_branches: usize,
     pub cfl: f64,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Choice {
     Boundary,
     Terminal,
@@ -93,15 +93,212 @@ pub struct Slice {
     pub supported: Vec<bool>,
     pub policy: Vec<Choice>,
 }
+/// Money (settlement-currency) error budget of a released value function.
+///
+/// Every term is either unknown (`None`) or a number carried together with
+/// the evidence it came from ([`ErrorSource`]). There is no bare number: a
+/// value without a source cannot be represented, so an unknown error cannot
+/// be silently written as zero. The whole budget, sources included, is part
+/// of the artifact and therefore of its hash.
+///
+/// The numerical terms (interpolation, time discretization, state
+/// truncation) are *estimates* from re-solving the same model on a finer
+/// mesh, a halved time step and a wider domain (see
+/// `compile::Program::compile_release`). They are empirical, not proofs of a
+/// global bound. The other terms cannot be computed from the solver and must
+/// be declared by the release with an evidence hash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorBudget {
-    pub interpolation: Option<f64>,
-    pub time_discretization: Option<f64>,
-    pub state_truncation: Option<f64>,
-    pub action_restriction: Option<f64>,
-    pub belief_compression: Option<f64>,
-    pub statistical: Option<f64>,
-    pub structural: Option<f64>,
+    pub interpolation: Option<ErrorTerm>,
+    pub time_discretization: Option<ErrorTerm>,
+    pub state_truncation: Option<ErrorTerm>,
+    pub action_restriction: Option<ErrorTerm>,
+    pub belief_compression: Option<ErrorTerm>,
+    pub statistical: Option<ErrorTerm>,
+    pub structural: Option<ErrorTerm>,
+    /// Error from truncating the random number of events in a fixed physical
+    /// horizon (the certificate's `event_tail`), in the same money budget.
+    pub event_tail: Option<ErrorTerm>,
+}
+/// One error term: an upper estimate in money and where it came from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorTerm {
+    pub money: f64,
+    pub source: ErrorSource,
+}
+/// How an [`ErrorTerm`] was obtained. Every variant can be re-checked from
+/// the release inputs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ErrorSource {
+    /// Same model re-solved with every axis refined at its midpoints. The
+    /// change is the largest value difference at the refined nodes over the
+    /// released slice times; `money = factor * observed_change`.
+    GridRefinement {
+        nodes: usize,
+        refined_nodes: usize,
+        compared_points: usize,
+        observed_change: f64,
+        factor: f64,
+    },
+    /// Same model re-solved with the time step and the CFL number halved.
+    TimeStepHalving {
+        time_step: f64,
+        cfl: f64,
+        compared_points: usize,
+        observed_change: f64,
+        factor: f64,
+    },
+    /// Same model re-solved with the listed (truncated) axes widened on both
+    /// sides. An empty list means no axis is truncated (simplex and path-risk
+    /// axes are complete by construction), and the change is zero.
+    TruncationExtension {
+        extended_axes: Vec<usize>,
+        compared_points: usize,
+        observed_change: f64,
+        factor: f64,
+    },
+    /// A bound the solver cannot compute (statistical, structural, ...),
+    /// declared by the release. Must be strictly positive: a declared zero is
+    /// indistinguishable from an unknown written as zero.
+    Declared {
+        evidence_sha256: String,
+        description: String,
+    },
+}
+impl ErrorTerm {
+    pub fn validate(&self) -> Result<()> {
+        if !self.money.is_finite() || self.money < 0.0 {
+            return Err("error term is not a finite nonnegative money amount".into());
+        }
+        let measured = |compared: usize, change: f64, factor: f64, empty: bool| -> Result<()> {
+            if !change.is_finite()
+                || change < 0.0
+                || !factor.is_finite()
+                || factor < 1.0
+                || (compared == 0 && !(empty && change == 0.0))
+                // The money claimed may round, but never under-reports.
+                || self.money < factor * change * (1.0 - 1e-12)
+            {
+                return Err("error estimate does not match its measured change".into());
+            }
+            Ok(())
+        };
+        match &self.source {
+            ErrorSource::GridRefinement {
+                nodes,
+                refined_nodes,
+                compared_points,
+                observed_change,
+                factor,
+            } => {
+                if refined_nodes <= nodes {
+                    return Err("grid refinement did not refine the mesh".into());
+                }
+                measured(*compared_points, *observed_change, *factor, false)
+            }
+            ErrorSource::TimeStepHalving {
+                time_step,
+                cfl,
+                compared_points,
+                observed_change,
+                factor,
+            } => {
+                if !time_step.is_finite() || *time_step <= 0.0 || !cfl.is_finite() || *cfl <= 0.0 {
+                    return Err("invalid halved time step".into());
+                }
+                measured(*compared_points, *observed_change, *factor, false)
+            }
+            ErrorSource::TruncationExtension {
+                extended_axes,
+                compared_points,
+                observed_change,
+                factor,
+            } => measured(
+                *compared_points,
+                *observed_change,
+                *factor,
+                extended_axes.is_empty(),
+            ),
+            ErrorSource::Declared {
+                evidence_sha256,
+                description,
+            } => {
+                if self.money <= 0.0
+                    || evidence_sha256.len() != 64
+                    || !evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    || description.trim().is_empty()
+                {
+                    return Err(
+                        "declared error needs a positive bound, an evidence sha256 and a description"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+impl ErrorBudget {
+    /// Every term unknown: what a bare solve produces.
+    pub fn unknown() -> Self {
+        Self {
+            interpolation: None,
+            time_discretization: None,
+            state_truncation: None,
+            action_restriction: None,
+            belief_compression: None,
+            statistical: None,
+            structural: None,
+            event_tail: None,
+        }
+    }
+    pub fn terms(&self) -> [(&'static str, &Option<ErrorTerm>); 8] {
+        [
+            ("interpolation", &self.interpolation),
+            ("time_discretization", &self.time_discretization),
+            ("state_truncation", &self.state_truncation),
+            ("action_restriction", &self.action_restriction),
+            ("belief_compression", &self.belief_compression),
+            ("statistical", &self.statistical),
+            ("structural", &self.structural),
+            ("event_tail", &self.event_tail),
+        ]
+    }
+    pub fn unknown_terms(&self) -> Vec<&'static str> {
+        self.terms()
+            .into_iter()
+            .filter_map(|(name, term)| term.is_none().then_some(name))
+            .collect()
+    }
+    /// Known terms must be valid; unknown terms are allowed (they block new
+    /// risk at decision time instead).
+    pub fn validate(&self) -> Result<()> {
+        for (name, term) in self.terms() {
+            if let Some(term) = term {
+                term.validate()
+                    .map_err(|e| format!("invalid error certificate: {name}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+    /// Sum of all terms: a bound on the error of one action value Q, or None
+    /// when any term is unknown.
+    pub fn total(&self) -> Option<f64> {
+        let mut total = 0.0;
+        for (_, term) in self.terms() {
+            total += term.as_ref()?.money;
+        }
+        total.is_finite().then_some(total)
+    }
+    /// Bound on the error of a paired advantage Q(a) − Q(baseline): the sum
+    /// of the two Q errors (design 7.5, used when no direct bound of the
+    /// difference exists). None when any term is unknown.
+    pub fn paired_difference_bound(&self) -> Option<f64> {
+        self.total().map(|t| 2.0 * t)
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValueFunction {
@@ -154,7 +351,11 @@ impl Domain {
         }
         Ok(n)
     }
-    fn point(&self, index: usize) -> Result<State> {
+    /// Every mesh node, in index order.
+    pub fn nodes(&self) -> Result<Vec<State>> {
+        (0..self.size()?).map(|i| self.point(i)).collect()
+    }
+    pub fn point(&self, index: usize) -> Result<State> {
         let n = self.size()?;
         if index >= n {
             return Err("mesh index outside domain".into());
@@ -479,15 +680,7 @@ pub fn solve(
             policy: vec![Choice::Terminal; n],
         }],
         largest_exit_rate: 0.0,
-        error: ErrorBudget {
-            interpolation: None,
-            time_discretization: None,
-            state_truncation: None,
-            action_restriction: None,
-            belief_compression: None,
-            statistical: None,
-            structural: None,
-        },
+        error: ErrorBudget::unknown(),
     };
     let mut time = options.end;
     while time > options.start {
@@ -695,15 +888,26 @@ impl ValueFunction {
         if time > first.time + clock_tolerance || time < last.time - clock_tolerance {
             return Err("time outside value support".into());
         }
-        for slice in &self.slices {
-            if (time - slice.time).abs() <= clock_tolerance {
-                if !self_support(&self.domain, state, &slice.supported)? {
-                    return Err("state outside risk-feasible value support".into());
-                }
-                return self.domain.interpolate(state, &slice.value);
+        // Slice times strictly decrease: the slices within the clock
+        // tolerance form one run, and the first of them (in slice order) is
+        // the first slice not later than `time + tolerance`. The slice before
+        // it is also tried so that rounding of `time + tolerance` cannot skip
+        // the slice a linear scan would match first.
+        let first = self
+            .slices
+            .partition_point(|s| s.time > time + clock_tolerance);
+        if let Some(slice) = (first.saturating_sub(1)..=first)
+            .filter_map(|i| self.slices.get(i))
+            .find(|s| (time - s.time).abs() <= clock_tolerance)
+        {
+            if !self_support(&self.domain, state, &slice.supported)? {
+                return Err("state outside risk-feasible value support".into());
             }
+            return self.domain.interpolate(state, &slice.value);
         }
-        for pair in self.slices.windows(2) {
+        let after = self.slices.partition_point(|s| s.time > time);
+        if after >= 1 && after < self.slices.len() {
+            let pair = &self.slices[after - 1..=after];
             if pair[0].time > time && time > pair[1].time {
                 if !self_support(&self.domain, state, &pair[0].supported)?
                     || !self_support(&self.domain, state, &pair[1].supported)?
@@ -729,11 +933,12 @@ pub struct Decision {
     pub value: f64,
     pub continuation_value: f64,
     pub next_review: f64,
-    /// Paired action advantage of the chosen action over Keep: Q(S,a) - Q(S,Keep).
-    /// `None` when the chosen action is Keep itself or when advantage is unsupported.
+    /// Paired advantage of the chosen action over the released baseline:
+    /// Q(S,a) − Q(S,baseline). `None` when the baseline itself is chosen or
+    /// its value is unsupported.
     pub advantage: Option<f64>,
-    /// Certified upper bound on |Â - A| for the chosen action, computed under the
-    /// same model, configuration and information state. `None` means no bound.
+    /// Bound on |Â − A| used by the gate (twice the release error budget);
+    /// `None` when any error term is unknown. An estimate, not a proof.
     pub epsilon_a: Option<f64>,
 }
 
@@ -796,16 +1001,33 @@ impl ValueFunction {
     /// Recompute the maximization at the actual continuous state, instead of
     /// rounding to a neighboring mesh policy. Waiting uses the same positive
     /// generator stencil and interpolated future value as backward solution.
+    ///
+    /// Decision gate (design 7.5): every candidate is valued under the same
+    /// stencil, step and information state, and paired with the released
+    /// baseline action. A candidate that adds risk (`gate.increases_risk`) is
+    /// admissible only when `Q(a) − Q(baseline) − epsilon_difference > 0`;
+    /// with an unknown bound, an unsupported baseline or a nonpositive lower
+    /// bound it is not. Among admissible candidates the highest value wins
+    /// and the baseline wins every tie. The candidate set is the one the
+    /// offline solve used: a scheduled batch longer than `maximum_step` is an
+    /// error here (the build refuses such a release), not silently dropped.
     pub fn decide(
         &self,
         model: &impl InformationModel,
         time: f64,
         state: &State,
         maximum_step: f64,
+        gate: &Gate<'_>,
     ) -> Result<Decision> {
         let version = model.version()?;
         if version != self.model_version || !maximum_step.is_finite() || maximum_step <= 0.0 {
             return Err("invalid online QVI contract".into());
+        }
+        if gate
+            .epsilon_difference
+            .is_some_and(|e| !e.is_finite() || e < 0.0)
+        {
+            return Err("invalid paired advantage error bound".into());
         }
         let end = self.slices.first().ok_or("empty QVI value")?.time;
         self.value(time, state, &version)?;
@@ -847,9 +1069,10 @@ impl ValueFunction {
         }
         let center = self.value(time + dt, state, &version);
 
-        // Evaluate every waiting candidate under the same stencil, dt and
-        // information state so common numerical error cancels in pairing.
-        let mut candidates: Vec<ActionValue> = Vec::new();
+        // (choice, value, next review, supported) of every candidate, valued
+        // under the same stencil, dt and information state so that common
+        // numerical error cancels in pairing.
+        let mut candidates: Vec<(Choice, f64, f64, bool)> = Vec::new();
         for r in rows {
             let center = match &center {
                 Ok(v) => *v,
@@ -868,40 +1091,30 @@ impl ValueFunction {
                     Err(error) => return Err(error),
                 }
             }
-            candidates.push(ActionValue {
-                id: r.id.clone(),
-                value: candidate,
-                supported,
-            });
+            candidates.push((Choice::Wait(r.id), candidate, time + dt, supported));
         }
-        let mut next_review = time + dt;
         for batch in batches {
             if batch.duration > maximum_step {
-                continue;
+                return Err(
+                    "scheduled batch longer than the review bound: online and offline action sets differ"
+                        .into(),
+                );
             }
             if let Some(candidate) = self.batch_value(model, time, &batch)? {
-                candidates.push(ActionValue {
-                    id: batch.id.clone(),
-                    value: candidate,
-                    supported: true,
-                });
-                next_review = time + batch.duration;
+                candidates.push((
+                    Choice::Wait(batch.id.clone()),
+                    candidate,
+                    time + batch.duration,
+                    true,
+                ));
             }
         }
-
-        // Select the best supported candidate.
-        let mut value = f64::NEG_INFINITY;
-        let mut choice = Choice::Boundary;
-        for c in &candidates {
-            if !c.supported || !c.value.is_finite() {
-                continue;
-            }
-            if c.value > value {
-                value = c.value;
-                choice = Choice::Wait(c.id.clone());
+        let mut continuation_value = f64::NEG_INFINITY;
+        for (_, value, _, supported) in &candidates {
+            if *supported && value.is_finite() {
+                continuation_value = continuation_value.max(*value);
             }
         }
-        let continuation_value = value;
         let rank = model.intervention_rank(state)?;
         for action in model.interventions(time, state)? {
             let mut candidate = 0.0;
@@ -930,61 +1143,65 @@ impl ValueFunction {
             if (mass - 1.0).abs() > 1e-12 {
                 return Err("online intervention probability defect".into());
             }
-            candidates.push(ActionValue {
-                id: action.id.clone(),
-                value: candidate,
+            if supported {
+                finite(candidate)?;
+            }
+            candidates.push((
+                Choice::Intervene(action.id),
+                candidate,
+                time + dt,
                 supported,
-            });
-            if !supported {
+            ));
+        }
+
+        let id = |c: &Choice| match c {
+            Choice::Wait(id) | Choice::Intervene(id) => Some(id.clone()),
+            _ => None,
+        };
+        let baseline = candidates
+            .iter()
+            .find(|(c, value, _, supported)| {
+                *supported && value.is_finite() && id(c).as_deref() == Some(gate.baseline)
+            })
+            .map(|(_, value, _, _)| *value);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, (c, value, _, supported)) in candidates.iter().enumerate() {
+            if !*supported || !value.is_finite() {
                 continue;
             }
-            finite(candidate)?;
-            if candidate >= value {
-                value = candidate;
-                choice = Choice::Intervene(action.id);
-                next_review = time + dt;
+            let name = id(c).ok_or("candidate without an action identity")?;
+            let is_baseline = name == gate.baseline;
+            if !is_baseline && (gate.increases_risk)(&name)? {
+                let lower = baseline
+                    .zip(gate.epsilon_difference)
+                    .map(|(b, e)| value - b - e);
+                if !lower.is_some_and(|l| l > 0.0) {
+                    continue;
+                }
+            }
+            let better = match best {
+                None => true,
+                Some((j, v)) => {
+                    *value > v || (*value == v && is_baseline && id(&candidates[j].0) != Some(name))
+                }
+            };
+            if better {
+                best = Some((i, *value));
             }
         }
+        let (index, value) = best.ok_or("no admissible online action")?;
         finite(value)?;
+        let (choice, _, next_review, _) = candidates.swap_remove(index);
+        let chosen_is_baseline = id(&choice).as_deref() == Some(gate.baseline);
+        let advantage = match baseline {
+            Some(b) if !chosen_is_baseline => Some(value - b),
+            _ => None,
+        };
         let continuation_value = if continuation_value.is_finite() {
             continuation_value
         } else {
             value
         };
-
-        // Paired Action Advantage of the chosen action over Keep, computed under
-        // the same configuration so common error cancels. Keep itself has no
-        // advantage against itself.
-        let keep_value = candidates.iter().find(|c| c.id == "Keep").and_then(|c| {
-            if c.supported && c.value.is_finite() {
-                Some(c.value)
-            } else {
-                None
-            }
-        });
-        let (advantage, epsilon_a) = match (&choice, keep_value) {
-            (Choice::Wait(id) | Choice::Intervene(id), Some(kv)) if id != "Keep" => {
-                let chosen = candidates.iter().find(|c| &c.id == id).and_then(|c| {
-                    if c.supported && c.value.is_finite() {
-                        Some(c.value)
-                    } else {
-                        None
-                    }
-                });
-                match chosen {
-                    Some(cv) => {
-                        let a = cv - kv;
-                        // Bound |Â - A| conservatively by the sum of the two Q
-                        // operator errors when a tighter direct bound is unavailable.
-                        let ea = self.operator_error_sum(dt);
-                        (Some(a), Some(ea))
-                    }
-                    None => (None, None),
-                }
-            }
-            _ => (None, None),
-        };
-
         Ok(Decision {
             time,
             state: state.clone(),
@@ -993,17 +1210,20 @@ impl ValueFunction {
             continuation_value,
             next_review,
             advantage,
-            epsilon_a,
+            epsilon_a: gate.epsilon_difference,
         })
     }
-
-    /// Conservative upper bound on the sum of the two Q-operator errors used to
-    /// certify |Â - A|. Here it is derived from the CFL time step: the explicit
-    /// Euler stencil contributes at most `dt * largest_exit_rate` per candidate,
-    /// so pairing two candidates bounds the difference by `2 * dt * rate`.
-    fn operator_error_sum(&self, dt: f64) -> f64 {
-        2.0 * dt * self.largest_exit_rate
-    }
+}
+/// What the online decision pairs every candidate against.
+pub struct Gate<'a> {
+    /// Released baseline action (normally the flow that keeps resting
+    /// orders untouched). It never needs a positive lower bound.
+    pub baseline: &'a str,
+    /// Bound on |Â − A| of any paired advantage, in money; None = unknown,
+    /// which admits no risk-increasing candidate.
+    pub epsilon_difference: Option<f64>,
+    /// Whether the plan of the named action adds risk (posts or amends).
+    pub increases_risk: &'a dyn Fn(&str) -> Result<bool>,
 }
 
 fn self_support(domain: &Domain, state: &State, supported: &[bool]) -> Result<bool> {
@@ -1058,17 +1278,7 @@ pub fn solve_adaptive(
                 capacity = true;
                 break;
             }
-            let mut refined = Vec::with_capacity(size);
-            for cell in axis.windows(2) {
-                refined.push(cell[0]);
-                let midpoint = cell[0] + (cell[1] - cell[0]) / 2.0;
-                if midpoint == cell[0] || midpoint == cell[1] {
-                    return Err("continuous mesh refinement underflow".into());
-                }
-                refined.push(midpoint);
-            }
-            refined.push(*axis.last().ok_or("empty mesh axis")?);
-            *axis = refined;
+            *axis = refine_axis(axis)?;
         }
         if capacity || domain.size().is_err() {
             return Ok(AdaptiveValue {
@@ -1120,6 +1330,54 @@ pub fn solve_adaptive(
         last_grid_change: change,
         stabilized: false,
     })
+}
+
+/// The axis with a midpoint inserted in every cell.
+pub fn refine_axis(axis: &[f64]) -> Result<Vec<f64>> {
+    let mut refined = Vec::with_capacity(axis.len() * 2);
+    for cell in axis.windows(2) {
+        refined.push(cell[0]);
+        let midpoint = cell[0] + (cell[1] - cell[0]) / 2.0;
+        if midpoint == cell[0] || midpoint == cell[1] {
+            return Err("continuous mesh refinement underflow".into());
+        }
+        refined.push(midpoint);
+    }
+    refined.push(*axis.last().ok_or("empty mesh axis")?);
+    Ok(refined)
+}
+
+/// Largest |base − other| over `points`, at every slice time of `base`, for
+/// two solutions of the same model. Points outside the support of both are
+/// skipped. `None` when the support differs at some point (the comparison
+/// then says nothing about the error there), or when nothing was compared.
+pub fn largest_value_change(
+    base: &ValueFunction,
+    other: &ValueFunction,
+    points: &[State],
+) -> Result<Option<(f64, usize)>> {
+    if base.model_version != other.model_version {
+        return Err("value comparison across different models".into());
+    }
+    let version = &base.model_version;
+    let mut largest: f64 = 0.0;
+    let mut compared = 0;
+    for slice in &base.slices {
+        for point in points {
+            let a = base.value(slice.time, point, version);
+            let b = other.value(slice.time, point, version);
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    largest = largest.max(finite((a - b).abs())?);
+                    compared += 1;
+                }
+                (Err(a), Err(b)) if a.contains("value support") && b.contains("value support") => {}
+                (Err(e), _) | (_, Err(e)) if e.contains("value support") => return Ok(None),
+                (Err(e), _) | (_, Err(e)) => return Err(e),
+            }
+        }
+    }
+    Ok((compared > 0).then_some((largest, compared)))
 }
 
 fn unsupported_operator(error: &str) -> bool {

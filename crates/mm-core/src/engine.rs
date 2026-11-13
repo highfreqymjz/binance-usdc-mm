@@ -41,7 +41,26 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   the fee gate admits a quote that only reduces inventory on its own leg;
 ///   `AccountHealth` may carry `position_equity` (an isolated position's own
 ///   equity, held against maintenance plus the exit reserve).
-pub const STATE_VERSION: u32 = 8;
+/// - 9: `qvi::ErrorBudget` carries an `event_tail` term and every term is an
+///   `ErrorTerm` with its source (no bare number); the continuous
+///   `Artifact` names its `baseline_action`, and a continuous decision is
+///   gated on the paired advantage over it; `State` carries
+///   `continuous_batch_time`, and `ContinuousEvidence` on a scheduled flow
+///   counts labelled batches from it within the law's declared receipt
+///   jitter (side evidence does not step the law). The continuous
+///   `Artifact`'s parametric `Execution` may carry a mode `catalog`; after
+///   an intervention `ContinuousEvidence` is conditioned on the baseline
+///   flow only; `State` carries `continuous_likelihood` and the journal
+///   record of `ContinuousEvidence` its audit `log_likelihood`.
+///   `Config::fee_gate` may carry an `adverse_selection` admission table
+///   and the continuous `Artifact` an `adverse_selection_sha256` (audit
+///   C3; the same batch, so the version stays 9).
+/// - 10: the continuous `Artifact` may carry a receding-horizon `clock`
+///   (decisions at a fixed value time, reviews mapped back onto the kernel
+///   clock); `qvi_runtime::Feature` has `QuoteEdge`; an execution catalog
+///   names the side of every unresolved command and has a `post-waiting`
+///   side state, so catalog mode signatures differ from version 9's.
+pub const STATE_VERSION: u32 = 10;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 
@@ -100,31 +119,28 @@ impl PriceBandGate {
         Ok(())
     }
 }
-/// A post or amend that adds to the inventory (or may) is admitted only
-/// while its expected spread capture, half the round-trip spread it quotes
-/// around the canonical mid, strictly exceeds the maker fee of an eligible
-/// fee schedule plus this margin; it must also quote at least one whole
-/// tick of round-trip spread, a hard constraint even when a maker rebate
-/// larger than the margin would make a quote at the mid pay. A post or
-/// amend that can only reduce the inventory pays one maker fee, not a round
-/// trip: it is admitted while it is passive and worth more than exiting at
-/// the touch (half spread plus taker fee). Maker fees of zero and rebates
-/// are taken as given. The gate is static: it does not include adverse
-/// selection (the price moving against a fill), funding or the value of
-/// holding inventory, which the model must price. Withheld commands wait
-/// and lapse unsent; cancels and reduces are never gated.
+/// A risk-increasing post or amend needs spread capture plus the conservative
+/// post-fill displacement to exceed its maker fee and margin. A versioned
+/// adverse-selection table is required for such a quote; missing cells withhold it.
+/// A quote that can only reduce inventory preserves the single-leg comparison
+/// against taking the opposite touch, including taker fees. The model separately
+/// prices adverse selection and holding inventory for that reducing decision.
+/// Cancels and emergency reduces remain available independently of this gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FeeGate {
     pub enabled: bool,
     /// Added to the maker fee rate, in 1/1000 bp (100 = 0.1 bp).
     pub safety_margin_millibp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adverse_selection: Option<crate::joint::adverse_selection::GateTable>,
 }
 impl Default for FeeGate {
     fn default() -> Self {
         Self {
             enabled: true,
             safety_margin_millibp: 100,
+            adverse_selection: None,
         }
     }
 }
@@ -341,6 +357,13 @@ pub enum Event {
         /// from `time` (`seconds_ns`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         now_ns: Option<u64>,
+        /// Audit only, never an input: the log-likelihood of this batch as
+        /// the kernel computed it when it applied the event, written into
+        /// the journal record (`Engine::apply` fills it in). Replay
+        /// recomputes it into `State::continuous_likelihood` and ignores
+        /// this value. Callers pass None.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log_likelihood: Option<f64>,
     },
     ContinuousDecision {
         proposal: Box<crate::joint::qvi_runtime::Proposal>,
@@ -542,6 +565,15 @@ pub struct State {
     pub continuous_resources: Vec<f64>,
     pub continuous_state: Option<crate::joint::qvi::State>,
     pub continuous_time: Option<f64>,
+    /// Receive time of the last labelled model batch (or of the prior): the
+    /// clock a scheduled batch law counts its batches from. Unlike
+    /// `continuous_time`, side evidence and decisions do not move it.
+    pub continuous_batch_time: Option<f64>,
+    /// Log-likelihood record of the last continuous evidence and the
+    /// running total over this journal (audit and online misfit monitor;
+    /// no decision reads it).
+    #[serde(default)]
+    pub continuous_likelihood: Option<LikelihoodRecord>,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -569,6 +601,22 @@ pub struct State {
     #[serde(default)]
     pub reduce_retry_ns: u64,
 }
+/// Log-likelihood the released model gave the received evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LikelihoodRecord {
+    /// Receive time of the last evidence (model seconds).
+    pub time: f64,
+    pub flow_id: String,
+    pub label: Option<String>,
+    /// Log-likelihood of the last evidence: the no-event survival over the
+    /// gap plus the log intensity of its label, or the log probability of a
+    /// scheduled batch; 0 for side evidence on a scheduled law.
+    pub log_likelihood: f64,
+    /// Evidence events counted in this journal.
+    pub batches: u64,
+    /// Sum of `log_likelihood` over them.
+    pub cumulative: f64,
+}
 /// Halt latched once `MAXIMUM_REDUCE_REFUSALS` reduces have been refused as
 /// not reducing: cancel-only from then on, inventory left to an operator.
 pub const REDUCE_REFUSED_HALT: &str = "reduce_refused_repeatedly";
@@ -580,6 +628,9 @@ impl State {
         config.contract.validate()?;
         config.mandate.validate()?;
         config.price_band_gate.validate()?;
+        if let Some(table) = &config.fee_gate.adverse_selection {
+            table.validate()?;
+        }
         if config.maximum_orders == 0
             || config.maximum_commands == 0
             || config.maximum_frame_facts == 0
@@ -615,6 +666,8 @@ impl State {
             continuous_resources: Vec::new(),
             continuous_state: None,
             continuous_time: None,
+            continuous_batch_time: None,
+            continuous_likelihood: None,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -935,6 +988,29 @@ impl State {
         }
         Ok(())
     }
+    /// A model that books adverse selection must book the estimate the fee
+    /// gate admits quotes with: otherwise the decision and the admission
+    /// would disagree about the same fills.
+    fn check_adverse_selection_estimate(
+        &self,
+        artifact: &crate::joint::qvi_runtime::Artifact,
+    ) -> Result<()> {
+        let Some(estimate) = &artifact.adverse_selection_sha256 else {
+            return Ok(());
+        };
+        let gate = self
+            .config
+            .fee_gate
+            .adverse_selection
+            .as_ref()
+            .map(|t| &t.estimate_sha256);
+        if gate != Some(estimate) {
+            return Err(
+                "model release and fee gate name different adverse selection estimates".into(),
+            );
+        }
+        Ok(())
+    }
     /// Both quote admission gates (`fee_gate`, `price_band_gate`) for a
     /// post or amend at `now_ns`: checked when it is activated, when it is
     /// sent and by the scheduler, which withdraws a prepared quote that
@@ -997,7 +1073,6 @@ impl State {
         let Some((side, price)) = self.quote_side_price(action)? else {
             return Ok(());
         };
-        let side = i128::from(side);
         let schedule = self
             .config
             .contract
@@ -1026,12 +1101,12 @@ impl State {
                 .0,
         );
         // Twice the distance from the mid, in price atoms.
-        let twice_edge = side * (bid + ask - 2 * price);
+        let twice_edge = i128::from(side) * (bid + ask - 2 * price);
         let fee = schedule
             .maker_fee_millibp
             .checked_add(gate.safety_margin_millibp)
             .ok_or("fee gate margin overflow")?;
-        if self.quote_only_reduces(action, side)? {
+        if self.quote_only_reduces(action, i128::from(side))? {
             // The leg that opened the inventory is already paid; this one
             // pays one maker fee. It is admitted while it is passive and
             // worth more than exiting now, crossing the half spread and
@@ -1058,26 +1133,17 @@ impl State {
             }
             return Err("reducing quote worth less than exiting at the touch".into());
         }
-        // Twice the distance from the mid, in whole ticks (rounded down).
-        let spread_ticks = twice_edge / i128::from(tick);
-        if spread_ticks <= 0 {
-            return Err("quote at or through the mid earns no spread".into());
-        }
-        // The fee is charged on the lower leg of the implied round trip.
-        let lower = if side > 0 {
-            price
-        } else {
-            price - spread_ticks * i128::from(tick)
-        };
-        if !crate::contracts::half_spread_covers_maker_fee(
-            fee,
-            tick,
-            i64::try_from(lower).map_err(|_| "fee gate price overflow")?,
-            i64::try_from(spread_ticks).map_err(|_| "fee gate spread overflow")?,
-        )? {
-            return Err("expected spread capture below maker fee and margin".into());
-        }
-        Ok(())
+        let quantity = |level: Option<(&i64, &i64)>| level.map_or(0, |(_, q)| i128::from(*q));
+        crate::joint::adverse_selection::admit_passive_quote(
+            schedule.maker_fee_millibp,
+            gate.safety_margin_millibp,
+            gate.adverse_selection.as_ref(),
+            side,
+            price,
+            i128::from(tick),
+            (bid, quantity(self.book.bids.last_key_value())),
+            (ask, quantity(self.book.asks.first_key_value())),
+        )
     }
     /// Whether a post or amend on `side` can only reduce the inventory:
     /// it is against the position, and with every other live order on its
@@ -1305,6 +1371,11 @@ impl State {
         let Some(artifact) = &self.continuous else {
             return Ok(false);
         };
+        // A receding-horizon release's value time is not the kernel clock:
+        // its session lasts until the release expires.
+        if artifact.clock.is_some() {
+            return Ok(now >= artifact.expires_ns);
+        }
         let end = artifact
             .value
             .slices
@@ -1705,6 +1776,7 @@ impl State {
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.model_unavailable = None;
                 self.recovery = None;
@@ -1867,6 +1939,7 @@ impl State {
                 self.activate_ready(*now_ns)?;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.last_continuous = None;
                 self.model_outages = self
@@ -2009,6 +2082,7 @@ impl State {
                             .clone(),
                         options: observation.options.clone(),
                         now_ns: Some(frame.receive_ns),
+                        log_likelihood: None,
                     });
                     if let Err(reason) = update {
                         // Real fills/cash/book facts cannot be rolled back because
@@ -2173,11 +2247,17 @@ impl State {
                             .into(),
                     );
                 }
+                self.check_adverse_selection_estimate(artifact)?;
                 artifact.model.probabilities(initial)?;
                 artifact.value.domain.weights(initial)?;
+                // A receding-horizon release is valued at its decision time.
+                let value_time = artifact
+                    .clock
+                    .as_ref()
+                    .map_or(received.time, |c| c.decision_time);
                 artifact
                     .value
-                    .value(received.time, initial, &artifact.value.model_version)?;
+                    .value(value_time, initial, &artifact.value.model_version)?;
                 artifact.check_received(self, initial, received)?;
                 for (budget, remaining) in artifact
                     .model
@@ -2199,6 +2279,7 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
                 self.model_unavailable = None;
@@ -2229,9 +2310,14 @@ impl State {
                 }
                 artifact.model.probabilities(initial)?;
                 artifact.value.domain.weights(initial)?;
+                // A receding-horizon release is valued at its decision time.
+                let value_time = artifact
+                    .clock
+                    .as_ref()
+                    .map_or(received.time, |c| c.decision_time);
                 artifact
                     .value
-                    .value(received.time, initial, &artifact.value.model_version)?;
+                    .value(value_time, initial, &artifact.value.model_version)?;
                 artifact.check_received(self, initial, received)?;
                 for (budget, resource) in artifact
                     .model
@@ -2245,6 +2331,7 @@ impl State {
                 }
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
                 self.model_unavailable = None;
@@ -2255,6 +2342,7 @@ impl State {
                 risk_resources,
             } => {
                 artifact.validate()?;
+                self.check_adverse_selection_estimate(artifact)?;
                 if !artifact
                     .model
                     .identity
@@ -2276,6 +2364,7 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.model_unavailable = None;
             }
@@ -2285,6 +2374,7 @@ impl State {
                 received,
                 options,
                 now_ns,
+                ..
             } => {
                 let now = match now_ns {
                     Some(now) => *now,
@@ -2309,14 +2399,58 @@ impl State {
                 {
                     return Err("observation is conditioned on a different active flow".into());
                 }
-                let (next, _) = artifact.model.receive(
-                    initial,
-                    flow_id,
-                    start,
-                    received.time,
-                    label.as_deref(),
-                    options,
-                )?;
+                // After an intervention nothing but its commands was done:
+                // the law until the next decision is the released baseline.
+                if let Some(last) = &self.last_continuous
+                    && let crate::joint::qvi::Choice::Intervene(_) = &last.decision.choice
+                    && flow_id != &artifact.baseline_action
+                {
+                    return Err(
+                        "after an intervention the observation is conditioned on the baseline flow"
+                            .into(),
+                    );
+                }
+                // A scheduled batch law counts labelled batches: its clock is
+                // the last batch receipt, not the last evidence or decision,
+                // and side evidence (no label) carries no batch step.
+                let scheduled = artifact
+                    .model
+                    .modes
+                    .get(initial.mode)
+                    .and_then(|m| m.flows.iter().find(|f| &f.id == flow_id))
+                    .is_some_and(|f| f.scheduled.is_some());
+                let (next, log_likelihood) = match (scheduled, label.as_deref()) {
+                    (true, None) => (initial.clone(), 0.0),
+                    (true, Some(label)) => {
+                        let batch_start = self
+                            .continuous_batch_time
+                            .ok_or("scheduled batch clock missing")?;
+                        artifact.propagation_model().receive(
+                            initial,
+                            flow_id,
+                            batch_start,
+                            received.time,
+                            Some(label),
+                            options,
+                        )?
+                    }
+                    (false, label) => artifact.propagation_model().receive(
+                        initial,
+                        flow_id,
+                        start,
+                        received.time,
+                        label,
+                        options,
+                    )?,
+                };
+                if !log_likelihood.is_finite() {
+                    return Err("nonfinite evidence log-likelihood".into());
+                }
+                let batch_time = if label.is_some() {
+                    Some(received.time)
+                } else {
+                    self.continuous_batch_time
+                };
                 // Observation contract before support: the released value axes
                 // bound the received state, not the model's own prediction.
                 let next = artifact.condition(self, &next, received)?;
@@ -2330,6 +2464,19 @@ impl State {
                     .collect();
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(received.time);
+                self.continuous_batch_time = batch_time;
+                let (batches, cumulative) = self
+                    .continuous_likelihood
+                    .as_ref()
+                    .map_or((0, 0.0), |r| (r.batches, r.cumulative));
+                self.continuous_likelihood = Some(LikelihoodRecord {
+                    time: received.time,
+                    flow_id: flow_id.clone(),
+                    label: label.clone(),
+                    log_likelihood,
+                    batches: batches.checked_add(1).ok_or("evidence counter overflow")?,
+                    cumulative: cumulative + log_likelihood,
+                });
             }
             Event::ContinuousDecision {
                 proposal,
@@ -3020,6 +3167,7 @@ impl State {
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.health = None;
                 self.position_confirmed = false;
@@ -3960,6 +4108,27 @@ impl Engine {
     fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
+        // The journal record of an evidence event carries the
+        // log-likelihood the kernel just computed (audit, not an input).
+        let event = match event {
+            Event::ContinuousEvidence {
+                flow_id,
+                label,
+                received,
+                options,
+                ..
+            } => Event::ContinuousEvidence {
+                flow_id,
+                label,
+                received,
+                options,
+                log_likelihood: next
+                    .continuous_likelihood
+                    .as_ref()
+                    .map(|r| r.log_likelihood),
+            },
+            event => event,
+        };
         let class = self.journal_class(&event);
         let payload = wire(Some(&self.state), self.journal.format(), &event)?;
         let sequence = if self.deferrable(&event) {
@@ -4233,6 +4402,18 @@ fn first_ns_at(seconds: f64) -> Result<u64> {
     }
     Ok(ns)
 }
+/// The nanosecond at which a decision's review falls due. A review time is
+/// `decision time + step`, and the step bounded by the exit rate (`0.9 /
+/// rate`) is rarely a whole number of nanoseconds, so it is rounded up to
+/// the next one instead of being refused: `seconds_ns` would make the
+/// scheduler fail whenever a resting order meets no event before review.
+fn review_ns(seconds: f64) -> Result<u64> {
+    let nanos = (seconds * 1e9).ceil();
+    if !nanos.is_finite() || nanos < 0.0 || nanos >= u64::MAX as f64 {
+        return Err("decision review time cannot be represented in nanoseconds".into());
+    }
+    Ok(nanos as u64)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Work {
@@ -4369,11 +4550,18 @@ impl Engine {
         if safety.renewal_due() || !safety.armed() {
             return renewal_work(&safety);
         }
-        if self.state.continuous.is_some() {
-            let at_ns = if let Some(last) = &self.state.last_continuous {
-                first_ns_at(last.decision.next_review)?
-            } else {
-                now_ns
+        if let Some(artifact) = &self.state.continuous {
+            // A decision holds until its review, unless the execution mode it
+            // was taken for (after its own intervention) has since changed:
+            // an acknowledgement, fill or cancel is decided on at once.
+            let at_ns = match &self.state.last_continuous {
+                Some(last)
+                    if self.state.continuous_state.as_ref().map(|s| s.mode)
+                        == Some(decided_mode(artifact, &last.decision)?) =>
+                {
+                    first_ns_at(last.decision.next_review)?
+                }
+                _ => now_ns,
             };
             return Ok(if now_ns >= at_ns {
                 Work::DecideContinuous { at_ns: now_ns }
@@ -4387,6 +4575,23 @@ impl Engine {
     }
 }
 
+/// Execution mode a continuous decision leaves the posterior in: its own
+/// for a wait, the destination of its intervention.
+fn decided_mode(
+    artifact: &crate::joint::qvi_runtime::Artifact,
+    decision: &crate::joint::qvi::Decision,
+) -> Result<usize> {
+    match &decision.choice {
+        crate::joint::qvi::Choice::Intervene(id) => artifact
+            .model
+            .modes
+            .get(decision.state.mode)
+            .and_then(|m| m.interventions.iter().find(|i| &i.id == id))
+            .map(|i| i.reset.mode)
+            .ok_or_else(|| "decided intervention absent from the model".into()),
+        _ => Ok(decision.state.mode),
+    }
+}
 /// `RenewDeadman` when a renewal is due, else a wait until it is.
 fn renewal_work(safety: &crate::safety::Safety) -> Result<Work> {
     if safety.renewal_due() {

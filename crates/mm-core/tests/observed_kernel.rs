@@ -65,6 +65,7 @@ fn program() -> Program {
         risk_budgets: vec![],
         memory: vec![],
         joint_wealth: vec![],
+        adverse_selection: None,
         domain: Domain {
             axes: vec![vec![0., 0.5, 1.]],
             modes: 1,
@@ -86,8 +87,13 @@ fn program() -> Program {
             mode_signatures: vec!["a".repeat(64)],
             observation: vec![],
         },
+        baseline_action: "keep".into(),
         expires_ns: 1_000_000_000,
         maximum_review_seconds: 0.01,
+        edge_wealth: vec![],
+        edge_accounting: None,
+        edge_taper: vec![],
+        clock: None,
     }
 }
 #[test]
@@ -192,12 +198,14 @@ fn observed_fit_recovers_poisson_rate_from_events_and_censoring() {
             end: i as f64 * 0.5,
             flow: "keep".into(),
             label: Some("public_batch".into()),
+            features: vec![],
         })
         .collect::<Vec<_>>();
     received.push(Received {
         end: 5.5,
         flow: "keep".into(),
         label: None,
+        features: vec![],
     });
     let request = observed_training::Request {
         initial: model,
@@ -208,6 +216,8 @@ fn observed_fit_recovers_poisson_rate_from_events_and_censoring() {
             },
             start: 0.,
             received,
+            observation: vec![],
+            initial_features: vec![],
         }],
         parameters: vec![RateField {
             constraint: mm_core::joint::observed_training::Constraint::Nonnegative,
@@ -424,6 +434,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
                     tolerance: 1e-10
                 },
                 now_ns: None,
+                log_likelihood: None,
             })
             .is_err()
     );
@@ -442,6 +453,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
                     tolerance: 1e-10
                 },
                 now_ns: None,
+                log_likelihood: None,
             })
             .is_err()
     );
@@ -457,6 +469,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
                 tolerance: 1e-10,
             },
             now_ns: None,
+            log_likelihood: None,
         })
         .unwrap();
     assert!(
@@ -611,6 +624,7 @@ fn scheduled_program() -> Program {
     empty.wealth = vec![vec![constant(0.); 2]; 2];
     flow.scheduled = Some(ScheduledLaw {
         interval: 0.02,
+        receipt_jitter_seconds: 0.0,
         observations: vec![mark, empty],
     });
     p.numerical.end = 0.04;
@@ -653,7 +667,17 @@ fn scheduled_batch_is_a_joint_probability_law_with_no_poisson_clock() {
     let artifact = p.compile().unwrap().artifact;
     let decision = artifact
         .value
-        .decide(&artifact.model, 0., &state, 0.02)
+        .decide(
+            &artifact.model,
+            0.,
+            &state,
+            0.02,
+            &mm_core::joint::qvi::Gate {
+                baseline: &artifact.baseline_action,
+                epsilon_difference: None,
+                increases_risk: &|_: &str| Ok(false),
+            },
+        )
         .unwrap();
     assert!((decision.value + 1.).abs() < 1e-10);
     assert_eq!(decision.next_review, 0.02);
@@ -735,8 +759,11 @@ fn observed_fitting_supports_scheduled_categories_without_arrival_density() {
                     }
                     .into(),
                 ),
+                features: vec![],
             })
             .collect(),
+        observation: vec![],
+        initial_features: vec![],
     }];
     let fitted = observed_training::fit(&observed_training::Request {
         initial: model,
@@ -784,9 +811,41 @@ fn observed_fitting_supports_scheduled_categories_without_arrival_density() {
 fn unknown_value_error_is_preserved_and_invalid_claims_are_rejected() {
     let mut artifact = program().compile().unwrap().artifact;
     assert!(artifact.has_unknown_value_error());
-    artifact.value.error.statistical = Some(f64::NAN);
-    assert!(artifact.validate().is_err());
-    artifact.value.error.statistical = Some(-0.1);
+    use mm_core::joint::qvi::{ErrorSource, ErrorTerm};
+    let declared = |money: f64, hash: &str| {
+        Some(ErrorTerm {
+            money,
+            source: ErrorSource::Declared {
+                evidence_sha256: hash.into(),
+                description: "test-only".into(),
+            },
+        })
+    };
+    let hash = "a".repeat(64);
+    artifact.value.error.statistical = declared(0.5, &hash);
+    artifact.validate().unwrap();
+    for invalid in [
+        declared(f64::NAN, &hash),
+        declared(-0.1, &hash),
+        // A declared zero is an unknown written as zero.
+        declared(0.0, &hash),
+        // No inspectable evidence.
+        declared(0.5, ""),
+    ] {
+        artifact.value.error.statistical = invalid;
+        assert!(artifact.validate().is_err());
+    }
+    // A computed estimate may not claim less than factor * measured change.
+    artifact.value.error.statistical = Some(ErrorTerm {
+        money: 0.1,
+        source: ErrorSource::GridRefinement {
+            nodes: 3,
+            refined_nodes: 5,
+            compared_points: 5,
+            observed_change: 0.1,
+            factor: 2.0,
+        },
+    });
     assert!(artifact.validate().is_err());
 }
 
@@ -805,6 +864,17 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
         .notional(contract.units().tick, contract.units().lot)
         .unwrap() as f64
         / 10_f64.powi(i32::from(contract.money_decimals));
+    let mut contract = contract;
+    // Synthetic fee schedule (maker 0, taker 5 bp); not a venue's rates.
+    contract.fee_schedule = Some(
+        serde_json::from_value(serde_json::json!({
+            "venue": "binance", "instrument": "BTCUSDC", "account": "synthetic",
+            "source": "synthetic-only", "version": 1, "effective_ms": 1, "expires_ms": null,
+            "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
+            "fee_currency": "USDC", "eligible": true, "rounding_scale": 8
+        }))
+        .unwrap(),
+    );
     let mut p = program();
     p.identity = contract.identity.clone();
     p.contract = Some(contract);
@@ -841,6 +911,7 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
             destination: 1,
             weight: c(2.),
             fills: vec![FillLeg {
+                liquidity: Some(mm_core::joint::wealth::Liquidity::Maker),
                 price_axis: None,
                 fee_rate: None,
                 side: 1,
@@ -866,6 +937,26 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
     assert!((flows[0].jumps[0].wealth_change + 0.1).abs() < 1e-12);
     let mut invalid = p.clone();
     invalid.joint_wealth[0].paths[0].fills[0].lots = 2;
+    assert!(invalid.model().is_err());
+    // Fees come from the contract's schedule: a stated rate that differs,
+    // a missing role, a negative fixed fee or no schedule are refused.
+    let mut invalid = p.clone();
+    invalid.joint_wealth[0].paths[0].fills[0].fee_rate = Some(0.0005);
+    let refused = invalid.model().unwrap_err();
+    assert!(refused.contains("fee schedule"), "{refused}");
+    let mut matching = p.clone();
+    matching.joint_wealth[0].paths[0].fills[0].liquidity =
+        Some(mm_core::joint::wealth::Liquidity::Taker);
+    matching.joint_wealth[0].paths[0].fills[0].fee_rate = Some(0.0005);
+    matching.model().unwrap();
+    let mut invalid = p.clone();
+    invalid.joint_wealth[0].paths[0].fills[0].liquidity = None;
+    assert!(invalid.model().is_err());
+    let mut invalid = p.clone();
+    invalid.joint_wealth[0].paths[0].fills[0].fee = -0.1;
+    assert!(invalid.model().is_err());
+    let mut invalid = p.clone();
+    invalid.contract.as_mut().unwrap().fee_schedule = None;
     assert!(invalid.model().is_err());
     let mut invalid = p.clone();
     invalid.joint_wealth[0].wealth.tick_lot_value *= 10.;
@@ -963,6 +1054,7 @@ fn dynamic_execution_price_and_proportional_fee_obey_self_financing_identity() {
         nonlinear: vec![],
     };
     let fill = FillLeg {
+        liquidity: None,
         side: 1,
         lots: 1,
         price_ticks: 0.,

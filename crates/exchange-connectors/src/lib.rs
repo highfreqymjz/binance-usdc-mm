@@ -169,11 +169,18 @@ pub mod observation_bridge;
 
 pub mod wal_bench;
 
+pub mod binance_recording;
 pub mod evidence_report;
+pub mod passive_replay;
+pub mod release_calibration;
+pub mod release_template;
+pub mod training_export;
 
 #[cfg(test)]
 mod driver_e2e_tests;
 #[cfg(test)]
 mod production_entry_tests;
+#[cfg(test)]
+mod sim_venue_e2e_tests;
 #[cfg(test)]
 mod venue_double;

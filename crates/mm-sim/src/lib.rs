@@ -1,5 +1,15 @@
 //! Offline Market Simulation & Validation Engine.
 //!
+//! **Not evidence of anything (audit 2026-11-12, item 6 / B6).** This crate
+//! does not place its own orders (`net_increment` is identically
+//! `-start_wealth`), its baselines are fabricated (Simple Maker and
+//! Inventory Sensitive are fixed fractions, 0.5x and 0.7x, of the QVI mean),
+//! taker direction is a coin flip with no adverse selection, and every path
+//! shares one seed. Its output must not be used as acceptance, stage-gate or
+//! profitability evidence. Paired baselines on recorded data are
+//! `exchange-connectors paired-baseline`; adverse selection is
+//! `exchange-connectors markout-estimate`.
+//!
 //! Three complementary environments (Historical Replay / Synthetic Exchange /
 //! Fault Injection) that cannot substitute for each other. All random streams
 //! use `rand_chacha` with fixed seeds for reproducibility. This crate is an

@@ -233,7 +233,16 @@ pub struct MarkedObservation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduledLaw {
+    /// Nominal batch period (the venue's publication cadence), the
+    /// duration the offline solve uses for one batch.
     pub interval: f64,
+    /// Tolerated difference between the receive-time gap of two consecutive
+    /// labelled batches and `interval` (network/scheduling jitter of the
+    /// local receive clock). Online, each labelled batch is one step of the
+    /// law; a gap outside interval ± jitter (a late or missed batch) is
+    /// refused. Must be below interval / 2 so that one batch cannot pass for
+    /// zero or two.
+    pub receipt_jitter_seconds: f64,
     pub observations: Vec<MarkedObservation>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,6 +380,9 @@ impl Model {
                 if flow.scheduled.as_ref().is_some_and(|s| {
                     !s.interval.is_finite()
                         || s.interval <= 0.0
+                        || !s.receipt_jitter_seconds.is_finite()
+                        || s.receipt_jitter_seconds < 0.0
+                        || s.receipt_jitter_seconds >= s.interval / 2.0
                         || s.observations.is_empty()
                         || !flow.observations.is_empty()
                 }) {
@@ -495,7 +507,8 @@ impl Model {
             if !start.is_finite()
                 || !end.is_finite()
                 || end <= start
-                || ((end - start) - batch.interval).abs() > 1e-12 * batch.interval
+                || ((end - start) - batch.interval).abs()
+                    > batch.receipt_jitter_seconds.max(1e-12 * batch.interval)
             {
                 return Err("observation outside scheduled delivery interval".into());
             }

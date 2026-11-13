@@ -1,5 +1,8 @@
 //! Economic evidence: five-layer validation (chapter 14 §7).
 //!
+//! Not evidence: see the crate documentation (no own orders, fabricated
+//! baselines). Nothing here may be cited as acceptance.
+//!
 //! Layer 1: simulated resolved wealth per physical path.
 //! Layer 2: comparison against baselines (No Trade, Simple Maker, Inventory-sensitive).
 //! Layer 3: real-market calibration (joint law vs simulated joint law).

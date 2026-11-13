@@ -764,3 +764,223 @@ class ReviewGaps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------ Binance USD-M (offline only)
+BN_EXCERPT = os.path.join(FX, "bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson.gz")
+
+
+def bn_depth(s, U, u, pu, b=(), a=(), E=1000):
+    return {"stream": s.lower() + "@depth@100ms",
+            "data": {"e": "depthUpdate", "E": E, "T": E, "s": s, "U": U, "u": u, "pu": pu,
+                     "b": [list(x) for x in b], "a": [list(x) for x in a]}}
+
+
+def bn_snap(s, L, bids, asks, c=1):
+    body = json.dumps({"lastUpdateId": L, "E": 1, "T": 1, "bids": [list(x) for x in bids],
+                       "asks": [list(x) for x in asks]})
+    return mk("snapshot", c=c, s=s, sw=0, sm=0, body=body)
+
+
+class BinanceSource(unittest.TestCase):
+    """record_l2.BinanceFutures with a fake REST fetch; no request leaves the process."""
+
+    def wait_done(self, src):
+        import time
+        for _ in range(200):
+            if not src.done.empty():
+                return
+            time.sleep(0.01)
+        self.fail("fake snapshot fetch did not complete")
+
+    def test_subscribe_message_lists_every_stream_once(self):
+        src = rl.BinanceFutures(["BTCUSDC", "ETHUSDC"], fetch=lambda s: "{}")
+        msgs = src.subscribe_msgs()
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["method"], "SUBSCRIBE")
+        self.assertEqual(msgs[0]["params"], [
+            "btcusdc@depth@100ms", "btcusdc@bookTicker", "ethusdc@depth@100ms", "ethusdc@bookTicker"])
+        self.assertEqual(src.expected_acks, 1)
+        self.assertEqual(src.url, "wss://fstream.binance.com/public/stream")
+
+    def test_market_route_carries_trades_and_mark_prices(self):
+        """The server sample on the legacy /stream route held 0 aggTrade and 0 markPriceUpdate
+        in 5.2 minutes; they are requested on /market."""
+        src = rl.BinanceFuturesMarket(["BTCUSDC"])
+        self.assertEqual(src.url, "wss://fstream.binance.com/market/stream")
+        self.assertEqual(src.subscribe_msgs(), [{"method": "SUBSCRIBE", "id": 1,
+                                                 "params": ["btcusdc@aggTrade", "btcusdc@markPrice@1s"]}])
+        self.assertEqual(src.check({"result": None, "id": 1}, 0), [])
+        self.assertEqual(src.acks, 1)
+
+    def test_market_route_aggregate_trade_id_gap(self):
+        src = rl.BinanceFuturesMarket(["BTCUSDC"])
+
+        def agg(a):
+            return {"stream": "btcusdc@aggTrade", "data": {"e": "aggTrade", "E": 1, "s": "BTCUSDC", "a": a,
+                                                           "p": "1.0", "q": "1", "f": a, "l": a, "T": 1, "m": True}}
+        self.assertEqual(src.check(agg(5), 0), [])
+        self.assertEqual(src.check(agg(6), 0), [])
+        self.assertEqual(src.check(agg(9), 0), [("gap", {"kind": "agg_trade_id", "s": "BTCUSDC", "expected": 7, "got": 9})])
+        src.on_connect()
+        self.assertEqual(src.check(agg(20), 0), [])            # new connection: no gap
+        self.assertEqual(lb.exchange_times("bm", agg(1)), [("aggTrade", "BTCUSDC", 10 ** 6)])
+
+    def test_bn_flag_records_both_routes(self):
+        import unittest.mock as um
+        seen = {}
+
+        def fake_run(coro):
+            coro.close()
+        with um.patch.object(rl.asyncio, "run", fake_run), \
+                um.patch.object(rl, "BinanceFutures", side_effect=lambda s: seen.setdefault("bn", s) and None), \
+                um.patch.object(rl, "BinanceFuturesMarket", side_effect=lambda s: seen.setdefault("bm", s) and None):
+            try:
+                rl.main(["--kf", "", "--cb", "", "--ks", "", "--bn", "BTCUSDC", "--out", tempfile.mkdtemp()])
+            except SystemExit:
+                pass
+        self.assertEqual(seen, {"bn": ["BTCUSDC"], "bm": ["BTCUSDC"]})
+
+    def test_ack_counts_and_error_reply_is_a_sub_error(self):
+        src = rl.BinanceFutures(["BTCUSDC"], fetch=lambda s: "{}")
+        self.assertEqual(src.check({"result": None, "id": 1}, 0), [])
+        self.assertEqual(src.acks, 1)
+        out = src.check({"error": {"code": 2, "msg": "Invalid request"}, "id": 1}, 0)
+        self.assertEqual([k for k, _ in out], ["sub_error"])
+        self.assertEqual(src.stats["sub_errors"], 1)
+
+    def test_first_diff_requests_a_snapshot_and_marker_carries_the_raw_body(self):
+        calls = []
+        body = '{"lastUpdateId":10,"E":1,"T":1,"bids":[["1.0","2"]],"asks":[["1.1","3"]]}'
+        src = rl.BinanceFutures(["BTCUSDC"], fetch=lambda s: calls.append(s) or body)
+        self.assertEqual(src.check(bn_depth("BTCUSDC", 5, 8, 4), 1000), [])
+        self.wait_done(src)
+        out = src.check(bn_depth("BTCUSDC", 9, 12, 8), 2000)
+        self.assertEqual(calls, ["BTCUSDC"])
+        self.assertEqual([k for k, _ in out], ["snapshot"])
+        f = out[0][1]
+        self.assertEqual(f["s"], "BTCUSDC")
+        self.assertEqual(f["body"], body)                 # verbatim REST text
+        self.assertTrue(f["sw"] > 0 and f["sm"] > 0)
+
+    def test_pu_gap_is_marked_and_requests_a_new_snapshot(self):
+        calls = []
+        src = rl.BinanceFutures(["BTCUSDC"], fetch=lambda s: calls.append(s) or "{}")
+        src.check(bn_depth("BTCUSDC", 5, 8, 4), 1000)
+        self.wait_done(src)
+        src.check(bn_depth("BTCUSDC", 9, 12, 8), 2000)          # contiguous: drains the snapshot
+        out = src.check(bn_depth("BTCUSDC", 20, 25, 19), 3000)  # pu 19 != last u 12
+        self.assertIn(("gap", {"kind": "depth_pu", "s": "BTCUSDC", "expected": 12, "got": 19}), out)
+        self.wait_done(src)
+        self.assertEqual(calls, ["BTCUSDC", "BTCUSDC"])
+        self.assertEqual(src.stats["gaps"], 1)
+
+    def test_failed_snapshot_is_retried_after_30_seconds(self):
+        def fail(s):
+            raise OSError("HTTP 503")
+        src = rl.BinanceFutures(["BTCUSDC"], snap_every_s=900.0, fetch=fail)
+        w0 = 10 ** 18
+        src.check(bn_depth("BTCUSDC", 1, 2, 0), w0)
+        self.wait_done(src)
+        out = src.check(bn_depth("BTCUSDC", 3, 4, 2), w0 + 1)
+        self.assertEqual([k for k, _ in out], ["snapshot_failed"])
+        self.assertIn("503", out[0][1]["error"])
+        src.check(bn_depth("BTCUSDC", 5, 6, 4), w0 + 29 * 10 ** 9)
+        self.assertTrue(src.want.empty() and not src.pending)     # not yet
+        src.check(bn_depth("BTCUSDC", 7, 8, 6), w0 + 31 * 10 ** 9)
+        self.assertIn("BTCUSDC", src.pending)                     # retried
+
+    def test_periodic_snapshot_every_snap_every_s(self):
+        calls = []
+        src = rl.BinanceFutures(["BTCUSDC"], snap_every_s=900.0, fetch=lambda s: calls.append(s) or "{}")
+        w0 = 10 ** 18
+        src.check(bn_depth("BTCUSDC", 1, 2, 0), w0)
+        self.wait_done(src)
+        src.check(bn_depth("BTCUSDC", 3, 4, 2), w0 + 1)
+        src.check(bn_depth("BTCUSDC", 5, 6, 4), w0 + 899 * 10 ** 9)
+        self.assertEqual(calls, ["BTCUSDC"])
+        src.check(bn_depth("BTCUSDC", 7, 8, 6), w0 + 900 * 10 ** 9)
+        self.wait_done(src)
+        self.assertEqual(calls, ["BTCUSDC", "BTCUSDC"])
+
+    def test_reconnect_resets_continuity(self):
+        src = rl.BinanceFutures(["BTCUSDC"], fetch=lambda s: "{}")
+        src.check(bn_depth("BTCUSDC", 1, 2, 0), 1)
+        src.on_connect()
+        out = src.check(bn_depth("BTCUSDC", 50, 60, 49), 2)       # new connection: no gap
+        self.assertFalse([k for k, _ in out if k == "gap"])
+
+    def test_exchange_times_uses_event_time(self):
+        msg = bn_depth("BTCUSDC", 1, 2, 0, E=1794538881801)
+        self.assertEqual(lb.exchange_times("bn", msg), [("depthUpdate", "BTCUSDC", 1794538881801 * 10 ** 6)])
+
+
+class BinanceBook(unittest.TestCase):
+    def test_real_excerpt_bridges_snapshot_and_matches_book_ticker(self):
+        """Real DOGEUSDC messages from the 2026-11-13 server sample (see fixtures/SOURCES.md)."""
+        rep = lb.BNReplay(lb.iter_records([BN_EXCERPT]), symbols={"DOGEUSDC"})
+        kinds, tickers = [], 0
+        for ev in rep:
+            kinds.append(ev.kind)
+            if ev.kind == "ticker":
+                bids, asks = rep.top("DOGEUSDC", 1)
+                self.assertEqual((bids[0][0], asks[0][0]), (D(ev.d["b"]), D(ev.d["a"])))
+                tickers += 1
+        # 7 diffs received before the REST snapshot all end before lastUpdateId: dropped;
+        # the first diff after it spans lastUpdateId (U <= L <= u) and bridges.
+        self.assertEqual(kinds.count("drop"), 7)
+        self.assertEqual(rep.stats["deltas"], 12)
+        self.assertEqual(rep.stats["gaps"] + rep.stats["bridge_missing"], 0)
+        self.assertEqual(tickers, 7)
+        first = kinds.index("delta")
+        self.assertEqual(kinds[kinds.index("snapshot") + 1:first], ["drop"] * 7)
+        bids, asks = rep.top("DOGEUSDC", 3)
+        self.assertTrue(bids[0][0] < asks[0][0])
+
+    def test_buffered_diff_bridges_and_later_pu_must_chain(self):
+        S = "BTCUSDC"
+        recs = [rec(bn_depth(S, 1, 5, 0, b=[("10.0", "1")])),           # u < L: dropped
+                rec(bn_depth(S, 6, 12, 5, b=[("10.0", "4")])),          # U <= 10 <= u: bridge
+                bn_snap(S, 10, [("10.0", "3"), ("9.0", "1")], [("11.0", "2")]),
+                rec(bn_depth(S, 13, 14, 12, a=[("11.0", "0"), ("12.0", "5")])),
+                rec(bn_depth(S, 16, 17, 15, b=[("9.0", "0")]))]         # pu 15 != 14: gap
+        rep = lb.BNReplay(recs)
+        kinds = [e.kind for e in rep]
+        self.assertEqual(kinds, ["snapshot", "drop", "delta", "delta", "gap"])
+        self.assertFalse(rep.valid[S])
+        self.assertEqual(rep.books[S].top(2), ([(D("10.0"), D("4")), (D("9.0"), D("1"))], [(D("12.0"), D("5"))]))
+
+    def test_missing_bridge_invalidates_and_next_snapshot_recovers(self):
+        S = "BTCUSDC"
+        recs = [bn_snap(S, 10, [("10.0", "3")], [("11.0", "2")]),
+                rec(bn_depth(S, 12, 15, 11, b=[("10.0", "1")])),        # U 12 > L 10: no bridge
+                rec(bn_depth(S, 16, 20, 15, b=[("10.0", "2")])),        # buffered while invalid
+                bn_snap(S, 18, [("10.0", "7")], [("11.0", "2")]),        # bridges with 16..20
+                rec(bn_depth(S, 21, 22, 20, a=[("11.0", "1")]))]
+        rep = lb.BNReplay(recs)
+        kinds = [e.kind for e in rep]
+        self.assertEqual(kinds, ["snapshot", "bridge", "snapshot", "drop", "delta", "delta"])
+        self.assertTrue(rep.valid[S])
+        self.assertEqual(rep.books[S].top(1), ([(D("10.0"), D("2"))], [(D("11.0"), D("1"))]))
+
+    def test_periodic_snapshot_while_valid_is_a_check(self):
+        S = "BTCUSDC"
+        recs = [bn_snap(S, 10, [("10.0", "3")], [("11.0", "2")]),
+                rec(bn_depth(S, 9, 12, 8, b=[("10.0", "1")])),
+                bn_snap(S, 12, [("10.0", "1")], [("11.0", "2")]),
+                bn_snap(S, 12, [("10.0", "9")], [("11.0", "2")]),
+                bn_snap(S, 30, [("10.0", "9")], [("11.0", "2")])]
+        rep = lb.BNReplay(recs)
+        checks = [e.d for e in rep if e.kind == "check"]
+        self.assertEqual(checks, [(12, True), (12, False), (30, None)])
+        self.assertEqual(rep.stats["snapshots"], 1)
+
+    def test_connect_marker_invalidates(self):
+        S = "BTCUSDC"
+        recs = [bn_snap(S, 10, [("10.0", "3")], [("11.0", "2")]),
+                mk("connect", c=2),
+                rec(bn_depth(S, 11, 12, 10), c=2)]
+        rep = lb.BNReplay(recs)
+        list(rep)
+        self.assertFalse(rep.valid[S])
+        self.assertEqual(len(rep.buffer[S]), 1)

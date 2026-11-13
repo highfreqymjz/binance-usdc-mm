@@ -6,6 +6,7 @@ use super::{
     belief_qvi::{Affine, Model, Propagation},
     numeric::{Fit, FitOptions, minimize},
     qvi::State,
+    qvi_runtime::FeatureObservation,
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -19,13 +20,27 @@ pub struct Received {
     pub flow: String,
     /// None is an observed timer/censoring boundary with no received event.
     pub label: Option<String>,
+    /// Received value of every bound feature at `end`, as the live session
+    /// read it (`Artifact::observed_features`); None for an unobserved one.
+    /// Empty: no feature is observed (the legacy unconditioned path).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<Option<f64>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sequence {
+    /// The released prior before its first conditioning.
     pub initial: State,
     pub start: f64,
     pub received: Vec<Received>,
+    /// Observation rule of every bound feature (`Artifact::observation_rules`).
+    /// Required when any record carries features.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observation: Vec<FeatureObservation>,
+    /// Features received at `start`, conditioning `initial` as the live
+    /// prior is conditioned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_features: Vec<Option<f64>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Score {
@@ -33,7 +48,19 @@ pub struct Score {
     pub events: usize,
     pub intervals: usize,
     pub final_states: Vec<State>,
+    /// Log-likelihood of each received record, in order across sequences:
+    /// the value the live kernel records for the same batch
+    /// (`State::continuous_likelihood`).
+    #[serde(default)]
+    pub per_interval: Vec<f64>,
 }
+/// Scores observed sequences on the same information path as the live
+/// kernel (audit B3): each record's likelihood is computed from the posterior
+/// conditioned on every earlier received feature value, and the record's own
+/// features then condition the posterior through
+/// [`super::qvi_runtime::condition_values`]. A scheduled batch law is clocked
+/// by labelled batches only: an unlabelled record on it carries no batch step
+/// and no likelihood, only its features, as online.
 pub fn score(
     model: &Model,
     data: &[Sequence],
@@ -49,14 +76,22 @@ pub fn score(
         events: 0,
         intervals: 0,
         final_states: vec![],
+        per_interval: vec![],
     };
     for sequence in data {
         model.probabilities(&sequence.initial)?;
         if !sequence.start.is_finite() || sequence.received.is_empty() {
             return Err("invalid observed sequence".into());
         }
-        let mut state = sequence.initial.clone();
+        let condition = |state: &State, features: &[Option<f64>]| -> Result<State> {
+            if features.is_empty() {
+                return Ok(state.clone());
+            }
+            super::qvi_runtime::condition_values(model, &sequence.observation, state, features)
+        };
+        let mut state = condition(&sequence.initial, &sequence.initial_features)?;
         let mut time = sequence.start;
+        let mut batch_time = sequence.start;
         for received in &sequence.received {
             if !received.end.is_finite()
                 || received.end <= time
@@ -64,16 +99,31 @@ pub fn score(
             {
                 return Err("nonadvancing observation clock or interval capacity exceeded".into());
             }
-            let (next, likelihood) = model.receive(
-                &state,
-                &received.flow,
-                time,
-                received.end,
-                received.label.as_deref(),
-                options,
-            )?;
-            state = next;
+            let scheduled = model
+                .modes
+                .get(state.mode)
+                .and_then(|m| m.flows.iter().find(|f| f.id == received.flow))
+                .is_some_and(|f| f.scheduled.is_some());
+            let (next, likelihood) = match (scheduled, received.label.as_deref()) {
+                (true, None) => (state.clone(), 0.0),
+                (true, label) => model.receive(
+                    &state,
+                    &received.flow,
+                    batch_time,
+                    received.end,
+                    label,
+                    options,
+                )?,
+                (false, label) => {
+                    model.receive(&state, &received.flow, time, received.end, label, options)?
+                }
+            };
+            if received.label.is_some() {
+                batch_time = received.end;
+            }
+            state = condition(&next, &received.features)?;
             report.log_likelihood += likelihood;
+            report.per_interval.push(likelihood);
             if received.label.is_some() {
                 report.events += 1;
             }
@@ -123,10 +173,22 @@ pub struct RateField {
 }
 impl RateField {
     fn field<'a>(&self, model: &'a mut Model) -> Result<&'a mut f64> {
-        let flow = model
+        let flows = &mut model
             .modes
             .get_mut(self.mode)
-            .and_then(|m| m.flows.iter_mut().find(|f| f.id == self.flow))
+            .ok_or("unknown fitted local flow")?
+            .flows;
+        self.field_in(flows)
+    }
+    /// The addressed parameter among the flows of mode `self.mode` (of a
+    /// compiled model or of a compiler program before its attachments).
+    pub fn field_in<'a>(
+        &self,
+        flows: &'a mut [super::belief_qvi::FlowSpec],
+    ) -> Result<&'a mut f64> {
+        let flow = flows
+            .iter_mut()
+            .find(|f| f.id == self.flow)
             .ok_or("unknown fitted local flow")?;
         let (matrix, source, destination) = match &self.transition {
             Transition::Scheduled {

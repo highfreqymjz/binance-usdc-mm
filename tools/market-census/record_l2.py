@@ -24,11 +24,13 @@ import asyncio
 import gzip
 import json
 import os
+import queue
 import random
 import re
 import shutil
 import signal
 import sys
+import threading
 import time
 import urllib.request
 
@@ -52,9 +54,17 @@ DEFAULT_KF = ["PF_XBTUSD", "PF_ETHUSD", "PF_SOLUSD", "PF_XRPUSD",
               "PF_ZECUSD", "PF_HYPEUSD", "PF_NEARUSD", "PF_XMRUSD"]
 DEFAULT_CB = ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD"]
 DEFAULT_KS = ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"]
+# USD-M serves book data on /public and regular market data (aggTrade, markPrice) on /market;
+# the legacy /stream route delivered no aggTrade/markPriceUpdate at all in the 2026-11-13
+# server sample (5.2 min, 8 symbols, subscription acknowledged).
+BN_URL = "wss://fstream.binance.com/public/stream"
+BM_URL = "wss://fstream.binance.com/market/stream"
+BN_DEPTH = "https://fapi.binance.com/fapi/v1/depth?symbol=%s&limit=1000"
+BN_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
+DEFAULT_BN = ["BTCUSDC", "ETHUSDC", "SOLUSDC", "XRPUSDC", "BNBUSDC", "DOGEUSDC", "BTCUSDT", "ETHUSDT"]
 MAX_KF = 8
 # message kinds (l2book.exchange_times) whose exchange timestamp is the event time
-LAG_KINDS = frozenset(["book", "trade", "heartbeat", "match"])
+LAG_KINDS = frozenset(["book", "trade", "heartbeat", "match", "depthUpdate", "aggTrade"])
 
 
 def wall_ns():
@@ -431,6 +441,152 @@ class KrakenSpot(Source):
         return [("resync", {"s": s, "feed": "book"})]
 
 
+class BinanceFutures(Source):
+    """USD-M futures public market streams (developers.binance.com, derivatives, USD-M,
+    websocket market streams). Off by default; public data only, no key.
+
+    Route /public, streams per symbol: diff depth @100ms and bookTicker (aggTrade and
+    markPrice live on /market, see BinanceFuturesMarket). Depth
+    continuity: each event's ``pu`` must equal the previous event's ``u``. REST depth
+    snapshots (limit 1000) are fetched by a helper thread after the first diff of a
+    connection, after a gap, and every ``snap_every_s``; they are stored as ``snapshot``
+    markers carrying the fetch receive times (``sw``/``sm``) and the raw body, so the book
+    can be rebuilt offline with the documented U <= lastUpdateId <= u bridge.
+    """
+    name = "bn"
+    url = BN_URL
+    ping_interval = None     # the server pings every 3 minutes; the client library pongs
+
+    def __init__(self, symbols, snap_every_s=900.0, fetch=None):
+        Source.__init__(self, symbols)
+        self.last_u = {}
+        self.snap_every_s = snap_every_s
+        self.snap_at = {}
+        self.fetch = fetch or self._fetch
+        self.want = queue.Queue()
+        self.done = queue.Queue()
+        self.pending = set()
+        self.thread = None
+
+    def subscribe_msgs(self):
+        self.expected_acks = 1
+        params = []
+        for sym in self.symbols:
+            l = sym.lower()
+            params += [l + "@depth@100ms", l + "@bookTicker"]
+        return [{"method": "SUBSCRIBE", "params": params, "id": 1}]
+
+    def on_connect(self):
+        Source.on_connect(self)
+        self.last_u = {}
+        self.snap_at = {}
+
+    @staticmethod
+    def _fetch(sym):
+        req = urllib.request.Request(BN_DEPTH % sym, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.read().decode("utf-8")
+
+    def _worker(self):
+        while True:
+            sym = self.want.get()
+            try:
+                body = self.fetch(sym)
+                self.done.put((sym, wall_ns(), mono_ns(), body, None))
+            except Exception as e:  # noqa: BLE001
+                self.done.put((sym, wall_ns(), mono_ns(), None, repr(e)[:200]))
+            time.sleep(0.25)
+
+    def _request(self, sym, w):
+        if sym in self.pending:
+            return
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._worker, daemon=True)
+            self.thread.start()
+        self.pending.add(sym)
+        self.snap_at[sym] = w
+        self.want.put(sym)
+
+    def check(self, msg, w, raw=None):
+        out = []
+        if "id" in msg and "stream" not in msg:
+            if msg.get("result", 0) is None:
+                self.acks += 1
+            else:
+                self.stats["sub_errors"] += 1
+                out.append(("sub_error", {"msg": msg}))
+        d = msg.get("data")
+        if isinstance(d, dict) and d.get("e") == "depthUpdate":
+            sym = d.get("s")
+            last = self.last_u.get(sym)
+            pu, u = d.get("pu"), d.get("u")
+            gap = last is not None and pu is not None and pu != last
+            if gap:
+                out.append(self._gap(kind="depth_pu", s=sym, expected=last, got=pu))
+            self.last_u[sym] = u
+            at = self.snap_at.get(sym)
+            if gap or at is None or (w - at) / 1e9 >= self.snap_every_s:
+                self._request(sym, w)
+        while True:
+            try:
+                sym, sw, sm, body, err = self.done.get_nowait()
+            except queue.Empty:
+                break
+            self.pending.discard(sym)
+            if err is not None:
+                self.snap_at[sym] = w - int((self.snap_every_s - 30.0) * 1e9)   # retry in 30 s
+                out.append(("snapshot_failed", {"s": sym, "error": err}))
+            else:
+                self.stats["resyncs"] += 1
+                out.append(("snapshot", {"s": sym, "sw": sw, "sm": sm, "body": body}))
+        return out
+
+
+class BinanceFuturesMarket(Source):
+    """USD-M route /market: aggTrade and markPrice@1s per symbol (no book, no snapshot).
+
+    Aggregate trade ids ``a`` rise by exactly 1 per symbol on one connection; a jump is
+    written as a ``gap`` (kind ``agg_trade_id``). Mark price updates carry no sequence.
+    """
+    name = "bm"
+    url = BM_URL
+    ping_interval = None     # the server pings; the client library pongs
+
+    def __init__(self, symbols):
+        Source.__init__(self, symbols)
+        self.last_a = {}
+
+    def subscribe_msgs(self):
+        self.expected_acks = 1
+        params = []
+        for sym in self.symbols:
+            l = sym.lower()
+            params += [l + "@aggTrade", l + "@markPrice@1s"]
+        return [{"method": "SUBSCRIBE", "params": params, "id": 1}]
+
+    def on_connect(self):
+        Source.on_connect(self)
+        self.last_a = {}
+
+    def check(self, msg, w, raw=None):
+        out = []
+        if "id" in msg and "stream" not in msg:
+            if msg.get("result", 0) is None:
+                self.acks += 1
+            else:
+                self.stats["sub_errors"] += 1
+                out.append(("sub_error", {"msg": msg}))
+        d = msg.get("data")
+        if isinstance(d, dict) and d.get("e") == "aggTrade":
+            sym, a = d.get("s"), d.get("a")
+            last = self.last_a.get(sym)
+            if last is not None and a is not None and a != last + 1:
+                out.append(self._gap(kind="agg_trade_id", s=sym, expected=last + 1, got=a))
+            if a is not None and (last is None or a > last):
+                self.last_a[sym] = a
+        return out
+
+
 def _decimal(s):
     import decimal
     return decimal.Decimal(s)
@@ -796,6 +952,7 @@ def main(argv=None):
     ap.add_argument("--kf", default=",".join(DEFAULT_KF), help="Kraken Futures products (max %d)" % MAX_KF)
     ap.add_argument("--cb", default=",".join(DEFAULT_CB), help="Coinbase products ('' to disable)")
     ap.add_argument("--ks", default=",".join(DEFAULT_KS), help="Kraken spot pairs ('' to disable)")
+    ap.add_argument("--bn", default="", help="Binance USD-M futures symbols ('default' = %s); off unless given; records bn (/public) and bm (/market)" % ",".join(DEFAULT_BN))
     ap.add_argument("--no-ks-book", action="store_true", help="do not record the Kraken spot book")
     ap.add_argument("--stale", type=float, default=30.0, help="reconnect after this many silent seconds")
     ap.add_argument("--min-free-gb", type=float, default=2.0)
@@ -814,6 +971,10 @@ def main(argv=None):
         srcs.append(Coinbase(cb))
     if ks:
         srcs.append(KrakenSpot(ks, book=not a.no_ks_book))
+    bn = DEFAULT_BN if a.bn.strip() == "default" else lst(a.bn)
+    if bn:
+        srcs.append(BinanceFutures(bn))
+        srcs.append(BinanceFuturesMarket(bn))
     if not srcs:
         ap.error("nothing to record")
     os.makedirs(a.out, exist_ok=True)

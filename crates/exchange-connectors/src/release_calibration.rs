@@ -1,0 +1,690 @@
+//! Fitted model plus deployment parameters → a `ReleaseBuild` (audit A3).
+//!
+//! Input: an exported [`Dataset`] (its file's sha256 identifies it) and a
+//! [`Plan`]: the release template (program structure, support, labels,
+//! error inputs, recovery: the deployment parameters) and which of its
+//! parameters to fit. The tool runs the fitting entries of
+//! `mm_core::joint::fitting` on the dataset, writes the fitted values into
+//! the program, generates `calibration_version` from the dataset, plan and
+//! report hashes, sets `prior_evidence_hash` to the dataset hash, and emits
+//! the build request `build-release` takes, with a report of every fit
+//! (held-out likelihood, calibration, and which parameters had no data and
+//! kept the template's conservative prior). No fitted number is copied by
+//! hand.
+//!
+//! The dataset must have been exported under the template's own
+//! observation contract (features, rules, schema, labels, support): a
+//! mismatch is refused, since the records would then not be what the
+//! released model reads.
+use crate::{
+    Result,
+    training_export::{Annotation, Dataset},
+};
+use mm_core::{
+    contracts::ReleaseBuild,
+    joint::{
+        fitting::{
+            self, DiffusionFit, DiffusionRequest, EventWindow, HawkesFit, HawkesRequest,
+            LatencyFit, LatencyRequest, ProgramFit, ProgramFitRequest,
+        },
+        hawkes::EventKind,
+        latency::{Hazard, Sample},
+        numeric::FitOptions,
+        observed_training::RateField,
+    },
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    mm_core::journal::hex(&digest)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffusionTarget {
+    /// Index into the bound features.
+    pub feature: usize,
+    /// (mode, flow) whose drift/variance on the feature's axis receive the
+    /// fit; empty: report only.
+    #[serde(default)]
+    pub apply_to: Vec<(usize, String)>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HawkesChannelPlan {
+    pub kind: EventKind,
+    /// Public trades of this aggressor side (1 buy, -1 sell) are its events.
+    pub aggressor_side: i8,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HawkesPlan {
+    /// Index of the program's memory attachment that receives the fit.
+    pub memory: usize,
+    pub channels: Vec<HawkesChannelPlan>,
+    pub mark_edges: Vec<i64>,
+    pub cap_multiple: f64,
+    pub options: FitOptions,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatencyPlan {
+    pub name: String,
+    pub prior: Hazard,
+    /// Own-order delay samples. A public recording has none.
+    #[serde(default)]
+    pub samples: Vec<Sample>,
+    pub ridge: f64,
+    pub options: FitOptions,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedPlan {
+    pub parameters: Vec<RateField>,
+    pub options: FitOptions,
+    pub ridge: f64,
+    pub maximum_intervals: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub template: ReleaseBuild,
+    pub holdout_fraction: f64,
+    #[serde(default)]
+    pub diffusion: Vec<DiffusionTarget>,
+    #[serde(default)]
+    pub hawkes: Option<HawkesPlan>,
+    #[serde(default)]
+    pub latency: Vec<LatencyPlan>,
+    #[serde(default)]
+    pub observed: Option<ObservedPlan>,
+    /// Own-fill labels whose fill is valued against the mark displaced by
+    /// the adverse selection estimate (`markout-estimate`).
+    #[serde(default)]
+    pub adverse_selection: Option<AdverseSelectionPlan>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdverseSelectionTarget {
+    pub mode: usize,
+    pub flow: String,
+    pub label: String,
+    /// Side of the own fill: 1 our bid, -1 our ask.
+    pub side: i8,
+    /// Price of the order against its own touch when it was posted.
+    pub level_ticks: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdverseSelectionPlan {
+    pub resets: Vec<AdverseSelectionTarget>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdverseSelectionApplied {
+    pub label: String,
+    pub side: i8,
+    pub level_ticks: i64,
+    /// Gate-resolution from-fill cells of that side and level.
+    pub cells: usize,
+    /// Of those, without a lower bound (too few blocks): ignored.
+    pub cells_without_bound: usize,
+    /// The most adverse lower bound over those cells and every horizon.
+    pub displacement_bp: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkQuantity {
+    pub label: String,
+    pub status: String,
+    pub records: u64,
+    /// Mean traded lots of the label's records on the channel's side: the
+    /// excitation mark written into the program.
+    pub quantity: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Report {
+    pub dataset_sha256: String,
+    pub plan_sha256: String,
+    pub calibration_version: String,
+    /// Model time (s) of the one train/held-out split every fit used.
+    #[serde(default)]
+    pub split_time: Option<f64>,
+    pub diffusion: Vec<(usize, DiffusionFit)>,
+    pub hawkes: Option<HawkesFit>,
+    pub hawkes_marks: Vec<MarkQuantity>,
+    pub latency: Vec<(String, LatencyFit)>,
+    pub observed: Option<ProgramFitSummary>,
+    /// sha256 of the adverse selection estimate file, when one was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adverse_selection_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adverse_selection: Vec<AdverseSelectionApplied>,
+    /// Every parameter kept at the template value for lack of data.
+    pub no_data: Vec<String>,
+    pub caveats: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramFitSummary {
+    pub status: String,
+    pub train_records: usize,
+    pub holdout_records: usize,
+    pub train_log_likelihood: f64,
+    pub holdout_log_likelihood: Option<f64>,
+    pub holdout_template_log_likelihood: Option<f64>,
+    pub holdout_labels: BTreeMap<String, fitting::LabelCount>,
+    pub converged: Option<bool>,
+    pub parameters: Vec<f64>,
+}
+impl From<&ProgramFit> for ProgramFitSummary {
+    fn from(f: &ProgramFit) -> Self {
+        Self {
+            status: f.status.clone(),
+            train_records: f.train_records,
+            holdout_records: f.holdout_records,
+            train_log_likelihood: f.train_log_likelihood,
+            holdout_log_likelihood: f.holdout_log_likelihood,
+            holdout_template_log_likelihood: f.holdout_template_log_likelihood,
+            holdout_labels: f.holdout_labels.clone(),
+            converged: f.fit.as_ref().map(|f| f.converged),
+            parameters: f
+                .fit
+                .as_ref()
+                .map(|f| f.parameters.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The dataset's observation contract must be the template's.
+fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
+    let t = &plan.template;
+    let s = &dataset.spec;
+    let same = |a: &dyn erased::Json, b: &dyn erased::Json| a.json() == b.json();
+    if !same(&t.program.binding.features, &s.features)
+        || !same(&t.program.binding.observation, &s.observation)
+        || !same(&t.observation_schema, &s.schema)
+        || !same(&Some(t.batch_labels.clone()), &s.batch_labels)
+        || !same(&t.support, &s.support)
+        || t.initial_flow != s.initial_flow
+        || t.maximum_market_age_ns != s.maximum_market_age_ns
+    {
+        return Err(
+            "dataset was exported under another observation contract than the release template"
+                .into(),
+        );
+    }
+    Ok(())
+}
+mod erased {
+    pub trait Json {
+        fn json(&self) -> serde_json::Value;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn json(&self) -> serde_json::Value {
+            serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+        }
+    }
+}
+
+/// Hawkes events from the dataset: public trades by aggressor side, at the
+/// record's receive time, with their summed lots as the mark.
+fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<EventWindow> {
+    dataset
+        .sequences
+        .iter()
+        .zip(&dataset.annotations)
+        .filter_map(|(s, notes)| {
+            let end = s.received.last()?.end;
+            let mut events = Vec::new();
+            for (r, n) in s.received.iter().zip(notes) {
+                let Some(content) = &n.content else { continue };
+                for (c, plan) in channels.iter().enumerate() {
+                    let side = if plan.aggressor_side > 0 { 0 } else { 1 };
+                    if let Some(t) = &content.trades[side] {
+                        events.push((r.end, c, t.lots));
+                    }
+                }
+            }
+            Some(EventWindow {
+                start: s.start,
+                end,
+                events,
+            })
+        })
+        .collect()
+}
+/// Mean actual lots of the records of each received-mark label, on the
+/// side of its channel (audit A5: excitation by the observed mark, not a
+/// compile-time constant). Only records ending at or before `until` count
+/// (the calibration's training part: held-out records must not shape the
+/// model they are scored on).
+pub fn label_mark_quantities(
+    dataset: &Dataset,
+    marks: &[(String, usize)],
+    channels: &[HawkesChannelPlan],
+    until: Option<f64>,
+) -> Vec<MarkQuantity> {
+    marks
+        .iter()
+        .map(|(label, channel)| {
+            let side = channels
+                .get(*channel)
+                .map_or(0, |c| if c.aggressor_side > 0 { 0 } else { 1 });
+            let mut total = 0i64;
+            let mut n = 0u64;
+            for (s, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
+                for (r, Annotation { content, .. }) in s.received.iter().zip(notes) {
+                    if r.label.as_deref() == Some(label.as_str())
+                        && until.is_none_or(|u| r.end <= u)
+                        && let Some(t) = content.as_ref().and_then(|c| c.trades[side].as_ref())
+                    {
+                        total += t.lots;
+                        n += 1;
+                    }
+                }
+            }
+            MarkQuantity {
+                label: label.clone(),
+                status: if n == 0 {
+                    fitting::NO_DATA
+                } else {
+                    fitting::FITTED
+                }
+                .into(),
+                records: n,
+                quantity: if n == 0 {
+                    0
+                } else {
+                    ((total as f64 / n as f64).round() as i64).max(1)
+                },
+            }
+        })
+        .collect()
+}
+
+/// The model's adverse selection from an estimate file (`bytes` as
+/// written by `markout-estimate`): for each target, the most adverse
+/// worst-horizon lower bound of the estimate's from-fill cells of its side
+/// and level (every spread, imbalance and trade size pooled by taking the
+/// minimum; a cell without a bound is skipped, no bounded cell refuses).
+/// Conservative by construction: the release values a fill at the worst
+/// bounded cell it could come from.
+pub fn adverse_selection_resets(
+    plan: &AdverseSelectionPlan,
+    bytes: &[u8],
+) -> Result<(
+    mm_core::joint::compile::AdverseSelection,
+    Vec<AdverseSelectionApplied>,
+)> {
+    use mm_core::joint::compile::{AdverseSelection, AdverseSelectionReset};
+    let estimate: crate::passive_replay::Estimate =
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if estimate.format != crate::passive_replay::ESTIMATE_FORMAT {
+        return Err("not an adverse selection estimate".into());
+    }
+    let mut resets = Vec::new();
+    let mut applied = Vec::new();
+    for t in &plan.resets {
+        let cells: Vec<_> = estimate
+            .from_fill
+            .gate_cells
+            .iter()
+            .filter(|c| c.key.side == t.side && c.key.level_ticks == t.level_ticks)
+            .collect();
+        let bounded: Vec<f64> = cells.iter().filter_map(|c| c.worst_lower_bp()).collect();
+        let displacement_bp = bounded.iter().copied().reduce(f64::min).ok_or_else(|| {
+            format!(
+                "adverse selection estimate has no bounded cell for side {} level {}",
+                t.side, t.level_ticks
+            )
+        })?;
+        resets.push(AdverseSelectionReset {
+            mode: t.mode,
+            flow: t.flow.clone(),
+            label: t.label.clone(),
+            side: t.side,
+            displacement_bp,
+        });
+        applied.push(AdverseSelectionApplied {
+            label: t.label.clone(),
+            side: t.side,
+            level_ticks: t.level_ticks,
+            cells: cells.len(),
+            cells_without_bound: cells.len() - bounded.len(),
+            displacement_bp,
+        });
+    }
+    Ok((
+        AdverseSelection {
+            estimate_sha256: crate::passive_replay::sha256_hex(bytes),
+            resets,
+        },
+        applied,
+    ))
+}
+
+/// The calibration's time split: the `holdout_fraction` quantile of every
+/// record's end time over all sequences (`None` without records).
+pub fn split_time(dataset: &Dataset, holdout_fraction: f64) -> Result<Option<f64>> {
+    if !(holdout_fraction > 0.0 && holdout_fraction < 1.0) {
+        return Err("holdout fraction must be in (0, 1)".into());
+    }
+    let mut times: Vec<f64> = dataset
+        .sequences
+        .iter()
+        .flat_map(|s| s.received.iter().map(|r| r.end))
+        .collect();
+    if times.is_empty() {
+        return Ok(None);
+    }
+    times.sort_by(f64::total_cmp);
+    let k = ((times.len() as f64) * (1.0 - holdout_fraction)) as usize;
+    Ok(Some(times[k.saturating_sub(1)]))
+}
+
+/// Runs the plan on the dataset (`dataset_bytes` are the dataset file's
+/// bytes, which identify it). Returns the build request and the report.
+pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Report)> {
+    calibrate_with(plan, dataset_bytes, None)
+}
+/// As [`calibrate`], with the adverse selection estimate file the plan's
+/// `adverse_selection` targets read (required exactly when it has some).
+pub fn calibrate_with(
+    plan: &Plan,
+    dataset_bytes: &[u8],
+    adverse_selection: Option<&[u8]>,
+) -> Result<(ReleaseBuild, Report)> {
+    let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
+    if dataset.format != crate::training_export::FORMAT {
+        return Err("unknown training dataset format".into());
+    }
+    check_contract(plan, &dataset)?;
+    let dataset_sha256 = sha256_hex(dataset_bytes);
+    let plan_sha256 = sha256_hex(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
+    let mut build = plan.template.clone();
+    let offset = build.program.hidden_states - 1;
+    // One time split for every fit and every statistic of this
+    // calibration: records ending at or before it train, the rest are held
+    // out (audit review D: no fit or mark quantity reads held-out records,
+    // and all fits hold out the same span).
+    let split_time = split_time(&dataset, plan.holdout_fraction)?;
+    let mut no_data = Vec::new();
+    let mut caveats = vec![
+        "fitted on a replayed public recording; not verified against a live venue".to_string(),
+        "public data holds no own-order fills, queue outcomes or delays: those parameters keep the template's prior".to_string(),
+    ];
+
+    let mut diffusion = Vec::new();
+    for target in &plan.diffusion {
+        let series = dataset
+            .sequences
+            .iter()
+            .map(|s| {
+                let mut v = Vec::new();
+                if let Some(Some(x)) = s.initial_features.get(target.feature) {
+                    v.push((s.start, *x));
+                }
+                for r in &s.received {
+                    if let Some(Some(x)) = r.features.get(target.feature) {
+                        v.push((r.end, *x));
+                    }
+                }
+                v
+            })
+            .collect();
+        let fit = fitting::fit_diffusion(&DiffusionRequest {
+            series,
+            holdout_fraction: plan.holdout_fraction,
+            split_time,
+        })?;
+        if fit.status == fitting::NO_DATA {
+            no_data.push(format!("diffusion of feature {}", target.feature));
+        } else {
+            for (mode, flow) in &target.apply_to {
+                let f = build
+                    .program
+                    .modes
+                    .get_mut(*mode)
+                    .and_then(|m| m.flows.iter_mut().find(|f| &f.id == flow))
+                    .ok_or("diffusion target flow absent")?;
+                let axis = offset + target.feature;
+                f.drift
+                    .get_mut(axis)
+                    .ok_or("diffusion axis absent")?
+                    .intercept = fit.drift;
+                f.variance
+                    .get_mut(axis)
+                    .ok_or("diffusion axis absent")?
+                    .intercept = fit.variance;
+            }
+        }
+        diffusion.push((target.feature, fit));
+    }
+
+    let (mut hawkes, mut hawkes_marks) = (None, Vec::new());
+    if let Some(h) = &plan.hawkes {
+        let fit = fitting::fit_hawkes(&HawkesRequest {
+            kinds: h.channels.iter().map(|c| c.kind).collect(),
+            windows: hawkes_windows(&dataset, &h.channels),
+            mark_edges: h.mark_edges.clone(),
+            cap_multiple: h.cap_multiple,
+            holdout_fraction: plan.holdout_fraction,
+            options: h.options.clone(),
+            split_time,
+        })?;
+        let attachment = build
+            .program
+            .memory
+            .get_mut(h.memory)
+            .ok_or("Hawkes plan names an absent memory attachment")?;
+        match &fit.parameters {
+            Some(p) => {
+                if attachment.axes.len() != p.channels.len()
+                    || attachment.axes.iter().any(|a| a.len() != p.beta.len())
+                {
+                    return Err("memory attachment axes do not match the fitted Hawkes law".into());
+                }
+                attachment.parameters = p.clone();
+            }
+            None => no_data.push("Hawkes parameters".into()),
+        }
+        let marks: Vec<(String, usize)> = attachment
+            .received_marks
+            .iter()
+            .map(|(l, c, _)| (l.clone(), *c))
+            .collect();
+        hawkes_marks = label_mark_quantities(&dataset, &marks, &h.channels, split_time);
+        for (entry, q) in attachment.received_marks.iter_mut().zip(&hawkes_marks) {
+            if q.status == fitting::NO_DATA {
+                no_data.push(format!("excitation mark of label {}", q.label));
+            } else {
+                entry.2.quantity = q.quantity;
+            }
+        }
+        hawkes = Some(fit);
+    }
+
+    let mut latency = Vec::new();
+    for l in &plan.latency {
+        let fit = fitting::fit_latency(&LatencyRequest {
+            prior: l.prior.clone(),
+            samples: l.samples.clone(),
+            ridge: l.ridge,
+            holdout_fraction: plan.holdout_fraction,
+            options: l.options.clone(),
+        })?;
+        if fit.status == fitting::NO_DATA {
+            no_data.push(format!(
+                "delay hazard {}: no data, conservative prior kept",
+                l.name
+            ));
+        }
+        latency.push((l.name.clone(), fit));
+    }
+
+    let mut observed = None;
+    if let Some(o) = &plan.observed {
+        let fit = fitting::fit_program(&ProgramFitRequest {
+            program: build.program.clone(),
+            data: dataset.sequences.clone(),
+            parameters: o.parameters.clone(),
+            propagation: build.support.propagation(),
+            maximum_intervals: o.maximum_intervals,
+            options: o.options.clone(),
+            ridge: o.ridge,
+            holdout_fraction: plan.holdout_fraction,
+            split_time,
+        })?;
+        if fit.status == fitting::NO_DATA {
+            no_data.push("observed rate fields".into());
+        } else {
+            build.program = fit.program.clone();
+        }
+        observed = Some(ProgramFitSummary::from(&fit));
+    }
+    if plan.latency.is_empty() {
+        caveats.push("no delay hazard was declared for fitting".into());
+    }
+
+    let (adverse_selection_sha256, adverse_applied) =
+        match (&plan.adverse_selection, adverse_selection) {
+            (Some(p), Some(bytes)) => {
+                let (a, applied) = adverse_selection_resets(p, bytes)?;
+                let sha = a.estimate_sha256.clone();
+                build.program.adverse_selection = Some(a);
+                (Some(sha), applied)
+            }
+            (None, None) => (None, vec![]),
+            _ => {
+                return Err(
+                    "the plan's adverse selection targets and the estimate file go together".into(),
+                );
+            }
+        };
+    let mut report = Report {
+        split_time,
+        adverse_selection_sha256,
+        adverse_selection: adverse_applied,
+        dataset_sha256: dataset_sha256.clone(),
+        plan_sha256,
+        calibration_version: String::new(),
+        diffusion,
+        hawkes,
+        hawkes_marks,
+        latency,
+        observed,
+        no_data,
+        caveats,
+    };
+    let report_sha256 = sha256_hex(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
+    report.calibration_version = format!(
+        "fit-v1:dataset={}:plan={}:report={}",
+        &dataset_sha256[..16],
+        &report.plan_sha256[..16],
+        &report_sha256[..16]
+    );
+    if let Some(a) = &report.adverse_selection_sha256 {
+        report
+            .calibration_version
+            .push_str(&format!(":as={}", &a[..16]));
+    }
+    build.program.calibration_version = report.calibration_version.clone();
+    build.prior_evidence_hash = dataset_sha256;
+    Ok((build, report))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use mm_core::joint::adverse_selection::{self as a, CellKey, Measure, Sample};
+
+    pub(crate) fn estimate(samples: &[Sample]) -> Vec<u8> {
+        let options = a::Options {
+            horizons_s: vec![1.0, 5.0],
+            block_ns: 100,
+            z: 1.645,
+            prior_mean_bp: -3.0,
+            prior_samples: 10.0,
+            minimum_blocks: 3,
+            interval: (0.1, 0.9),
+            holdout_fraction: 0.3,
+        };
+        let e = crate::passive_replay::Estimate {
+            format: crate::passive_replay::ESTIMATE_FORMAT.into(),
+            inputs: vec![],
+            plan_sha256: "0".repeat(64),
+            plan: serde_json::from_value(serde_json::json!({
+                "sampling": {"symbol": "X", "tick": 1.0, "lot": 1.0, "order_lots": 1.0,
+                    "interval_ms": 1, "maximum_rest_ms": 1, "levels": [0], "match_ms": 1,
+                    "latency_ms": 0, "horizons_s": [1.0, 5.0],
+                    "bins": {"imbalance_permille": [], "spread_cap": 2, "volume_lots": [1.0]}},
+                "options": options,
+            }))
+            .unwrap(),
+            sampling: Default::default(),
+            from_placement: a::table(samples, Measure::FromPlacement, &options).unwrap(),
+            from_fill: a::table(samples, Measure::FromFill, &options).unwrap(),
+            from_price: None,
+            calibration_from_placement: a::calibrate(samples, Measure::FromPlacement, &options)
+                .unwrap(),
+            calibration_from_fill: a::calibrate(samples, Measure::FromFill, &options).unwrap(),
+            caveats: vec![],
+        };
+        serde_json::to_vec(&e).unwrap()
+    }
+    pub(crate) fn sample(spread: i64, t: u64, v: f64) -> Sample {
+        Sample {
+            key: CellKey {
+                side: 1,
+                level_ticks: 0,
+                spread_ticks: spread,
+                imbalance_bin: 0,
+                volume_bin: Some(0),
+                reference_bin: None,
+                hidden: None,
+                since_change_bin: None,
+            },
+            time_ns: t,
+            from_placement_bp: vec![v, v],
+            from_fill_bp: vec![v - 1.0, v - 2.0],
+            from_price_bp: vec![],
+        }
+    }
+
+    // Audit C3 / A3: the model's fill displacement comes from the estimate
+    // file (its sha256 bound), as the most adverse bounded cell.
+    #[test]
+    fn the_fill_displacement_is_read_from_the_estimate_not_typed() {
+        let mut samples: Vec<Sample> = (0..300).map(|i| sample(1, i * 50, 1.0)).collect();
+        samples.extend((0..300).map(|i| sample(2, i * 50, -2.0)));
+        // A third cell with too few blocks has no bound and is ignored.
+        samples.push(sample(3, 0, 50.0));
+        let bytes = estimate(&samples);
+        let plan = AdverseSelectionPlan {
+            resets: vec![AdverseSelectionTarget {
+                mode: 0,
+                flow: "keep".into(),
+                label: "fill".into(),
+                side: 1,
+                level_ticks: 0,
+            }],
+        };
+        let (adverse, applied) = adverse_selection_resets(&plan, &bytes).unwrap();
+        assert_eq!(
+            adverse.estimate_sha256,
+            crate::passive_replay::sha256_hex(&bytes)
+        );
+        assert_eq!(applied[0].cells, 3);
+        assert_eq!(applied[0].cells_without_bound, 1);
+        // Spread-2 cell, 5 s horizon: -4 bp shrunk a little toward -3,
+        // minus its error: below -4 and above -4.5.
+        let d = adverse.resets[0].displacement_bp;
+        assert!(d < -3.9 && d > -4.5, "{d}");
+        // A side without any bounded cell is refused.
+        let mut other = plan.clone();
+        other.resets[0].side = -1;
+        assert!(adverse_selection_resets(&other, &bytes).is_err());
+    }
+}

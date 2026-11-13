@@ -1,6 +1,6 @@
 //! Versioned continuous-value artifact and authoritative-state binding.
 use super::{
-    belief_qvi::{self, Model},
+    belief_qvi::Model,
     control::{Delivered, Plan},
     controller::{self, Identity},
     qvi::{self, InformationModel},
@@ -49,6 +49,33 @@ pub enum Feature {
     RiskBudget {
         index: usize,
     },
+    /// Mark-relative edge of one side's quote, in ticks:
+    /// `side * (official mark - price)`, where the price is that of the live
+    /// order in the side's first slot, or the side's best price in the
+    /// canonical book while the side has no live order. Positive: the quote
+    /// is on the favourable side of the mark (a bid below it, an ask above
+    /// it). The coordinate a template posts from and the price an own fill is
+    /// booked at (`compile::EdgeWealthAttachment`).
+    QuoteEdge {
+        side: i8,
+    },
+}
+/// Receding-horizon clock of a time-homogeneous release (audit A8 time
+/// axis). The value function is solved on `[start, end]` of model time;
+/// every online decision, whatever the kernel's clock, is taken at
+/// `decision_time` (the start, the longest time to go), and the decision's
+/// review time is translated back onto the kernel clock. This is exact for
+/// a model whose generator does not depend on time (every
+/// `belief_qvi::Model` is such a model: its operators ignore the time
+/// argument), and it is a receding-horizon approximation of the
+/// infinite-horizon problem, whose error is the release's `event_tail`
+/// term (horizon doubling, `compile::Estimate::Computed`). A release with a
+/// clock therefore runs for as long as `expires_ns` allows, not only over
+/// the solved horizon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clock {
+    pub decision_time: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -73,6 +100,181 @@ pub enum FeatureObservation {
     /// which is never compared against the receipt.
     Conditioned,
 }
+/// Received value of every feature in `features` (None for unobserved
+/// resources): what the live kernel conditions on, and what the training
+/// exporter records with each batch.
+pub fn observed_values(
+    features: &[Feature],
+    state: &EngineState,
+    delivered: &Delivered,
+) -> Result<Vec<Option<f64>>> {
+    let mut values = Vec::with_capacity(features.len());
+    for feature in features {
+        let observed = match feature {
+            Feature::SlotPrice { side, index } => Some(
+                super::parametric::Slot {
+                    side: *side,
+                    index: *index,
+                }
+                .order(state)
+                .map_or(0., |(_, o)| {
+                    o.price as f64 / state.config.contract.units().tick as f64
+                }),
+            ),
+            Feature::SlotUnfilledLots { side, index } => Some(
+                super::parametric::Slot {
+                    side: *side,
+                    index: *index,
+                }
+                .order(state)
+                .map_or(0., |(_, o)| {
+                    (o.order.total - o.order.filled) as f64
+                        / state.config.contract.units().lot as f64
+                }),
+            ),
+            Feature::Reference => Some(delivered.reference),
+            Feature::MarkPrice => Some(
+                state
+                    .official_mark
+                    .as_ref()
+                    .ok_or("official mark evidence missing")?
+                    .price_atoms as f64
+                    / state.config.contract.units().tick as f64,
+            ),
+            Feature::MarkReceiptAge => Some(
+                delivered.time
+                    - state
+                        .official_mark
+                        .as_ref()
+                        .ok_or("official mark evidence missing")?
+                        .receive_ns as f64
+                        / 1e9,
+            ),
+            Feature::BestBid | Feature::BestAsk => Some(
+                best_price(state, matches!(feature, Feature::BestBid))? as f64
+                    / state.config.contract.units().tick as f64,
+            ),
+            Feature::OrderPrice { order_id } => Some(state.orders.get(order_id).map_or(0.0, |o| {
+                o.price as f64 / state.config.contract.units().tick as f64
+            })),
+            Feature::OrderUnfilledLots { order_id } => {
+                Some(state.orders.get(order_id).map_or(0.0, |o| {
+                    if o.order.terminal {
+                        0.0
+                    } else {
+                        (o.order.total - o.order.filled) as f64
+                            / state.config.contract.units().lot as f64
+                    }
+                }))
+            }
+            Feature::IntentAge { command_id } => {
+                Some(if let Some(intent) = state.commands.get(command_id) {
+                    let age = delivered.time - intent.created_ns as f64 / 1e9;
+                    if !age.is_finite() || age < 0.0 {
+                        return Err("intent age predates durable creation".into());
+                    }
+                    age
+                } else {
+                    0.0
+                })
+            }
+            Feature::QuoteEdge { side } => {
+                if ![-1, 1].contains(side) {
+                    return Err("invalid quote edge side".into());
+                }
+                let tick = state.config.contract.units().tick as f64;
+                let mark = state
+                    .official_mark
+                    .as_ref()
+                    .ok_or("official mark evidence missing")?
+                    .price_atoms as f64
+                    / tick;
+                let live = super::parametric::Slot {
+                    side: *side,
+                    index: 0,
+                }
+                .order(state)
+                .ok()
+                .map(|(_, o)| o.price);
+                let price = match live {
+                    Some(price) => price,
+                    None => best_price(state, *side == 1)?,
+                };
+                Some(f64::from(*side) * (mark - price as f64 / tick))
+            }
+            Feature::Inventory => Some(delivered.inventory as f64),
+            Feature::Cash => Some(delivered.cash),
+            Feature::MarketAge => Some(delivered.time - delivered.market_source_time),
+            Feature::Time => Some(delivered.time),
+            _ => None,
+        };
+        values.push(observed);
+    }
+    Ok(values)
+}
+/// Best bid (`bid`) or ask of the canonical book in price atoms, only while
+/// the book is usable and the price inside its coverage.
+fn best_price(state: &EngineState, bid: bool) -> Result<i64> {
+    if let Some(h) = &state.system_health {
+        if !h.book.is_usable(state.clock_ns) {
+            return Err("canonical book invalid for observed feature".into());
+        }
+    } else if state.book.invalid.is_some() {
+        return Err("canonical book invalid for observed feature".into());
+    }
+    let value = if bid {
+        state.book.bids.last_key_value()
+    } else {
+        state.book.asks.first_key_value()
+    };
+    let (price, _) = value.ok_or("canonical best price missing")?;
+    let coverage = state
+        .book
+        .coverage
+        .as_ref()
+        .ok_or("canonical coverage missing")?;
+    if *price < coverage.bid_floor || *price > coverage.ask_ceiling {
+        return Err("best price outside canonical coverage".into());
+    }
+    Ok(*price)
+}
+/// The observation contract on its own (audit B3): online
+/// [`Artifact::condition`] and offline scoring and fitting
+/// ([`super::observed_training::score`]) both condition a propagated
+/// posterior through this function, so training and inference read the same
+/// information. `observed[i]` is the received value of bound feature `i`
+/// (None: not observed); conditioned coordinates take it, predicted ones
+/// must agree within their tolerance.
+pub fn condition_values(
+    model: &Model,
+    rules: &[FeatureObservation],
+    information: &qvi::State,
+    observed: &[Option<f64>],
+) -> Result<qvi::State> {
+    if rules.len() != observed.len() {
+        return Err("feature observation rule dimension mismatch".into());
+    }
+    let mut next = information.clone();
+    let offset = model.hidden_states - 1;
+    for (i, (observed, rule)) in observed.iter().zip(rules).enumerate() {
+        let Some(observed) = observed else { continue };
+        let coordinate = next
+            .coordinates
+            .get_mut(offset + i)
+            .ok_or("continuous information state dimension mismatch")?;
+        // A NaN distance is never within tolerance.
+        let agrees = |tolerance: f64| (*coordinate - observed).abs() <= tolerance;
+        if let FeatureObservation::Predicted { tolerance } = rule
+            && !agrees(*tolerance)
+        {
+            return Err(
+                "received feature outside joint reset/continuous observation support".into(),
+            );
+        }
+        *coordinate = *observed;
+    }
+    Ok(next)
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Artifact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,8 +284,33 @@ pub struct Artifact {
     pub model: Model,
     pub value: qvi::ValueFunction,
     pub binding: Binding,
+    /// Released baseline action every candidate is paired against: a flow
+    /// present in every mode, with no commands (it leaves orders as they
+    /// are). Risk-increasing candidates must beat it by more than the error
+    /// bound.
+    pub baseline_action: String,
+    /// sha256 of the adverse selection estimate the model books its own
+    /// fills with (`compile::AdverseSelection`); the kernel installs the
+    /// model only while its fee gate table names the same estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adverse_selection_sha256: Option<String>,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
+    /// Receding-horizon clock (see [`Clock`]); None: the value function's
+    /// time axis is the kernel clock in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<Clock>,
+    /// The artifact's identity hash and its model's version, computed once
+    /// (an installed artifact is never mutated): every decision used to
+    /// serialize and hash the whole artifact and model again, which for a
+    /// multi-megabyte value function costs more than a review interval.
+    /// Ephemeral; never part of release identity or WAL semantics.
+    #[serde(skip)]
+    pub identity_cache: std::sync::OnceLock<(String, String)>,
+    /// The model the kernel propagates the information state with between
+    /// evidence ([`Artifact::propagation_model`]); derived, ephemeral.
+    #[serde(skip)]
+    pub propagation_cache: std::sync::OnceLock<Model>,
     /// Ephemeral acceleration state; never part of release identity or WAL semantics.
     #[serde(skip)]
     pub value_cache: Option<value_cache::ValueCache>,
@@ -130,31 +357,87 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
         .collect();
     controller::fingerprint(&(state.ledger.position, orders, commands))
 }
+/// A model whose version is known: every operator is the model's, the
+/// version is the one computed once at the first decision.
+pub struct Versioned<'a> {
+    pub model: &'a Model,
+    pub version: &'a str,
+}
+impl qvi::InformationModel for Versioned<'_> {
+    fn version(&self) -> Result<String> {
+        Ok(self.version.to_owned())
+    }
+    fn viable(&self, time: f64, state: &qvi::State, terminal: bool) -> Result<bool> {
+        self.model.viable(time, state, terminal)
+    }
+    fn terminal(&self, time: f64, state: &qvi::State) -> Result<f64> {
+        self.model.terminal(time, state)
+    }
+    fn boundary(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
+        self.model.boundary(time, state)
+    }
+    fn flows(&self, time: f64, state: &qvi::State) -> Result<Vec<qvi::Flow>> {
+        self.model.flows(time, state)
+    }
+    fn batches(&self, time: f64, state: &qvi::State) -> Result<Vec<qvi::BatchAction>> {
+        self.model.batches(time, state)
+    }
+    fn interventions(&self, time: f64, state: &qvi::State) -> Result<Vec<qvi::Intervention>> {
+        self.model.interventions(time, state)
+    }
+    fn intervention_rank(&self, state: &qvi::State) -> Result<u64> {
+        self.model.intervention_rank(state)
+    }
+}
 impl Artifact {
-    pub fn build(
-        request: &belief_qvi::Request,
-        binding: Binding,
-        expires_ns: u64,
-        maximum_review_seconds: f64,
-    ) -> Result<Self> {
-        let value = request.solve()?;
-        let cache_capacity = value.domain.size().unwrap_or(1).clamp(100, 10_000);
-        if binding.features.len() + request.model.hidden_states - 1 != request.model.dimension
-            || binding.mode_signatures.len() != request.model.modes.len()
-            || !maximum_review_seconds.is_finite()
-            || maximum_review_seconds <= 0.0
-        {
-            return Err("continuous value binding dimension mismatch".into());
+    /// The artifact's identity hash (without the ephemeral caches) and its
+    /// model's version, computed once.
+    pub fn identity(&self) -> Result<(String, String)> {
+        if let Some(cached) = self.identity_cache.get() {
+            return Ok(cached.clone());
         }
-        Ok(Self {
-            execution: None,
-            contract_hash: None,
-            model: request.model.clone(),
-            value,
-            binding,
-            expires_ns,
-            maximum_review_seconds,
-            value_cache: Some(value_cache::ValueCache::new(cache_capacity)?),
+        let identity = Self {
+            value_cache: None,
+            identity_cache: std::sync::OnceLock::new(),
+            propagation_cache: std::sync::OnceLock::new(),
+            ..self.clone()
+        };
+        let computed = (
+            controller::fingerprint(&identity)?,
+            qvi::InformationModel::version(&self.model)?,
+        );
+        Ok(self.identity_cache.get_or_init(|| computed).clone())
+    }
+    /// The model the kernel propagates the information state with between
+    /// two evidence batches: the released model with the diffusion of every
+    /// `Conditioned` feature's axis set to zero. Between receipts a
+    /// conditioned coordinate follows the model's own (drift) propagation,
+    /// which is never compared with the receipt and is replaced by it, so
+    /// its variance shapes the value function but not the filter, and the
+    /// propagation refuses a diffusion without an observed path. Variance
+    /// on any other axis is kept (and refused there, as before). The
+    /// likelihood does not read the variance.
+    pub fn propagation_model(&self) -> &Model {
+        self.propagation_cache.get_or_init(|| {
+            let mut model = self.model.clone();
+            let offset = model.hidden_states - 1;
+            let rules = self.observation_rules();
+            for mode in &mut model.modes {
+                for flow in &mut mode.flows {
+                    for (i, rule) in rules.iter().enumerate() {
+                        if *rule == FeatureObservation::Conditioned
+                            && let Some(v) = flow.variance.get_mut(offset + i)
+                        {
+                            *v = super::belief_qvi::Affine {
+                                intercept: 0.0,
+                                coefficients: vec![0.0; v.coefficients.len()],
+                                nonlinear: vec![],
+                            };
+                        }
+                    }
+                }
+            }
+            model
         })
     }
     pub fn information_state(
@@ -186,116 +469,69 @@ impl Artifact {
             mode_signature(state)
         }
     }
-    fn rule(&self, feature: usize) -> FeatureObservation {
-        self.binding
-            .observation
-            .get(feature)
-            .cloned()
-            .unwrap_or(FeatureObservation::Predicted { tolerance: 0.0 })
+    /// Flow the next received evidence is conditioned on: that of the last
+    /// wait decision; after an intervention the released baseline (the
+    /// submitted commands are the whole action, nothing more is done until
+    /// the next decision); with no decision since the prior, the release's
+    /// `initial_flow`.
+    pub fn evidence_flow(&self, state: &EngineState, initial_flow: &str) -> String {
+        match state.last_continuous.as_ref().map(|p| &p.decision.choice) {
+            Some(qvi::Choice::Wait(id)) => id.clone(),
+            Some(qvi::Choice::Intervene(_)) => self.baseline_action.clone(),
+            _ => initial_flow.to_owned(),
+        }
+    }
+    /// Label of a received batch with released base label `base` (None:
+    /// deterministic side evidence or a clock tick). Without an execution
+    /// catalog, or while the authoritative execution state is still the
+    /// posterior's mode, it is `base`. When the batch moved the execution
+    /// state, it is `base=>destination` (an empty base for a change without
+    /// a received batch, such as an unsent command expiring), so that the
+    /// model's law, not the session, says which execution changes it
+    /// supports.
+    pub fn observation_label(
+        &self,
+        state: &EngineState,
+        base: Option<&str>,
+    ) -> Result<Option<String>> {
+        let (Some(execution), Some(posterior)) = (&self.execution, &state.continuous_state) else {
+            return Ok(base.map(str::to_owned));
+        };
+        let Some((mode, name)) = execution.catalog_mode(state, &self.binding.features)? else {
+            return Ok(base.map(str::to_owned));
+        };
+        if mode == posterior.mode {
+            return Ok(base.map(str::to_owned));
+        }
+        Ok(Some(super::parametric::execution_label(
+            base.unwrap_or(""),
+            &name,
+        )))
+    }
+    /// The observation rule of every bound feature, the legacy default
+    /// (exact prediction) filled in where the binding states none.
+    pub fn observation_rules(&self) -> Vec<FeatureObservation> {
+        (0..self.binding.features.len())
+            .map(|i| {
+                self.binding
+                    .observation
+                    .get(i)
+                    .cloned()
+                    .unwrap_or(FeatureObservation::Predicted { tolerance: 0.0 })
+            })
+            .collect()
     }
     /// Received value of every bound feature; None for unobserved resources.
+    /// The offline exporter records exactly these values with each batch.
+    pub fn observed_features(
+        &self,
+        state: &EngineState,
+        delivered: &Delivered,
+    ) -> Result<Vec<Option<f64>>> {
+        self.observed(state, delivered)
+    }
     fn observed(&self, state: &EngineState, delivered: &Delivered) -> Result<Vec<Option<f64>>> {
-        let mut values = Vec::with_capacity(self.binding.features.len());
-        for feature in &self.binding.features {
-            let observed = match feature {
-                Feature::SlotPrice { side, index } => Some(
-                    super::parametric::Slot {
-                        side: *side,
-                        index: *index,
-                    }
-                    .order(state)
-                    .map_or(0., |(_, o)| {
-                        o.price as f64 / state.config.contract.units().tick as f64
-                    }),
-                ),
-                Feature::SlotUnfilledLots { side, index } => Some(
-                    super::parametric::Slot {
-                        side: *side,
-                        index: *index,
-                    }
-                    .order(state)
-                    .map_or(0., |(_, o)| {
-                        (o.order.total - o.order.filled) as f64
-                            / state.config.contract.units().lot as f64
-                    }),
-                ),
-                Feature::Reference => Some(delivered.reference),
-                Feature::MarkPrice => Some(
-                    state
-                        .official_mark
-                        .as_ref()
-                        .ok_or("official mark evidence missing")?
-                        .price_atoms as f64
-                        / state.config.contract.units().tick as f64,
-                ),
-                Feature::MarkReceiptAge => Some(
-                    delivered.time
-                        - state
-                            .official_mark
-                            .as_ref()
-                            .ok_or("official mark evidence missing")?
-                            .receive_ns as f64
-                            / 1e9,
-                ),
-                Feature::BestBid | Feature::BestAsk => {
-                    if let Some(h) = &state.system_health {
-                        if !h.book.is_usable(state.clock_ns) {
-                            return Err("canonical book invalid for observed feature".into());
-                        }
-                    } else if state.book.invalid.is_some() {
-                        return Err("canonical book invalid for observed feature".into());
-                    }
-                    let value = if matches!(feature, Feature::BestBid) {
-                        state.book.bids.last_key_value()
-                    } else {
-                        state.book.asks.first_key_value()
-                    };
-                    let (price, _) = value.ok_or("canonical best price missing")?;
-                    let coverage = state
-                        .book
-                        .coverage
-                        .as_ref()
-                        .ok_or("canonical coverage missing")?;
-                    if *price < coverage.bid_floor || *price > coverage.ask_ceiling {
-                        return Err("best price outside canonical coverage".into());
-                    }
-                    Some(*price as f64 / state.config.contract.units().tick as f64)
-                }
-                Feature::OrderPrice { order_id } => {
-                    Some(state.orders.get(order_id).map_or(0.0, |o| {
-                        o.price as f64 / state.config.contract.units().tick as f64
-                    }))
-                }
-                Feature::OrderUnfilledLots { order_id } => {
-                    Some(state.orders.get(order_id).map_or(0.0, |o| {
-                        if o.order.terminal {
-                            0.0
-                        } else {
-                            (o.order.total - o.order.filled) as f64
-                                / state.config.contract.units().lot as f64
-                        }
-                    }))
-                }
-                Feature::IntentAge { command_id } => {
-                    Some(if let Some(intent) = state.commands.get(command_id) {
-                        let age = delivered.time - intent.created_ns as f64 / 1e9;
-                        if !age.is_finite() || age < 0.0 {
-                            return Err("intent age predates durable creation".into());
-                        }
-                        age
-                    } else {
-                        0.0
-                    })
-                }
-                Feature::Inventory => Some(delivered.inventory as f64),
-                Feature::Cash => Some(delivered.cash),
-                Feature::MarketAge => Some(delivered.time - delivered.market_source_time),
-                Feature::Time => Some(delivered.time),
-                _ => None,
-            };
-            values.push(observed);
-        }
-        Ok(values)
+        observed_values(&self.binding.features, state, delivered)
     }
     /// Applies the released observation contract to a propagated posterior.
     /// Conditioned coordinates take the received value; predicted ones must
@@ -306,26 +542,12 @@ impl Artifact {
         information: &qvi::State,
         delivered: &Delivered,
     ) -> Result<qvi::State> {
-        let mut next = information.clone();
-        let offset = self.model.hidden_states - 1;
-        for (i, observed) in self.observed(state, delivered)?.into_iter().enumerate() {
-            let Some(observed) = observed else { continue };
-            let coordinate = next
-                .coordinates
-                .get_mut(offset + i)
-                .ok_or("continuous information state dimension mismatch")?;
-            // A NaN distance is never within tolerance.
-            let agrees = |tolerance: f64| (*coordinate - observed).abs() <= tolerance;
-            if let FeatureObservation::Predicted { tolerance } = self.rule(i)
-                && !agrees(tolerance)
-            {
-                return Err(
-                    "received feature outside joint reset/continuous observation support".into(),
-                );
-            }
-            *coordinate = observed;
-        }
-        Ok(next)
+        condition_values(
+            &self.model,
+            &self.observation_rules(),
+            information,
+            &self.observed(state, delivered)?,
+        )
     }
     /// Deterministic causal prior after start, outage or restart: hidden law and
     /// unobserved coordinates from the release, spent path-risk resources from
@@ -404,89 +626,58 @@ impl Artifact {
         // D2 修复：制品语义身份不得随缓存命中/未命中计数而变化。对缓存置空
         // 后的不可变快照做指纹，使 lookup/insert 无副作用，冷/热缓存与
         // 禁用缓存产生完全一致的制品身份和安全结论。
-        let identity = Self {
-            value_cache: None,
-            ..self.clone()
+        let (artifact_hash, version) = self.identity()?;
+        let model = Versioned {
+            model: &self.model,
+            version: &version,
         };
-        let artifact_hash = controller::fingerprint(&identity)?;
-        let cached = self.value_cache.as_mut().and_then(|cache| {
-            cache
-                .lookup(
-                    &artifact_hash,
-                    information.mode,
-                    delivered.time,
-                    &self.value.domain,
-                    &information,
-                )
-                .ok()
-                .flatten()
-        });
-        let decision = if let Some(entry) = cached {
-            qvi::Decision {
-                time: delivered.time,
-                state: information.clone(),
-                choice: entry.choice,
-                value: entry.value,
-                continuation_value: entry.continuation_value,
-                next_review: entry.next_review,
-                advantage: None,
-                epsilon_a: None,
-            }
-        } else {
-            let decision = self.value.decide(
-                &self.model,
-                delivered.time,
+        // Every proposal goes through the decision gate. The value cache is
+        // not consulted: its entries cannot carry the paired advantage the
+        // gate needs, and its exact-time key never hit (audit A6).
+        let increases_risk = |id: &str| -> Result<bool> {
+            Ok(Self::adds_risk(&self.plan_for(
+                information.mode,
+                id,
                 &information,
-                self.maximum_review_seconds,
-            )?;
-            if let Some(cache) = &mut self.value_cache {
-                // The local decision operator supplies no separate operator-error
-                // certificate. The artifact's error contract remains authoritative.
-                let entry = value_cache::CacheEntry {
-                    time: delivered.time,
-                    mode: information.mode,
-                    coordinates: information
-                        .coordinates
-                        .iter()
-                        .map(|c| c.to_bits())
-                        .collect(),
-                    choice: decision.choice.clone(),
-                    value: decision.value,
-                    continuation_value: decision.continuation_value,
-                    operator_error_money: None,
-                    next_review: decision.next_review,
-                };
-                let _ = cache.insert(
-                    &artifact_hash,
-                    information.mode,
-                    delivered.time,
-                    &self.value.domain,
-                    &information,
-                    entry,
-                );
-            }
-            decision
+                state,
+            )?))
         };
+        let value_time = self
+            .clock
+            .as_ref()
+            .map_or(delivered.time, |c| c.decision_time);
+        let mut decision = self.value.decide(
+            &model,
+            value_time,
+            &information,
+            self.maximum_review_seconds,
+            &qvi::Gate {
+                baseline: &self.baseline_action,
+                epsilon_difference: self.value.error.paired_difference_bound(),
+                increases_risk: &increases_risk,
+            },
+        )?;
+        if self.clock.is_some() {
+            // Back onto the kernel clock: the review is the same span after
+            // the decision.
+            decision.next_review = delivered.time + (decision.next_review - value_time);
+            decision.time = delivered.time;
+            if !(decision.next_review > delivered.time) {
+                return Err("receding-horizon review does not advance the kernel clock".into());
+            }
+        }
         // D1 修复：缓存命中/未命中必须走同一最终风控门，命中不得提前绕过
         // increases_risk、mark/health 同步与 contract_hash 检查。
         let plan = match &decision.choice {
-            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => match &self.execution {
-                Some(execution) => execution
-                    .instantiate(information.mode, id, &information, state)?
-                    .unwrap_or(self.model.plan(information.mode, id)?),
-                None => self.model.plan(information.mode, id)?,
-            },
+            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => {
+                self.plan_for(information.mode, id, &information, state)?
+            }
             qvi::Choice::Boundary | qvi::Choice::Terminal => {
                 return Err("resolved boundary requires session exit lifecycle".into());
             }
         };
-        // Admission is identical for a cache hit, a miss, or disabled cache.
-        let increases_risk = plan.commands.iter().any(|c| {
-            matches!(
-                c.action,
-                super::control::Action::Post { .. } | super::control::Action::Amend { .. }
-            )
-        });
+        // Admission is identical whatever the decision path.
+        let increases_risk = Self::adds_risk(&plan);
         if increases_risk
             && (self.model.risk_budgets.is_empty()
                 || self.has_unknown_value_error()
@@ -522,20 +713,39 @@ impl Artifact {
             plan,
         })
     }
+    /// The plan the named action would send now.
+    fn plan_for(
+        &self,
+        mode: usize,
+        id: &str,
+        information: &qvi::State,
+        state: &EngineState,
+    ) -> Result<Plan> {
+        match &self.execution {
+            Some(execution) => match execution.instantiate(
+                mode,
+                id,
+                information,
+                state,
+                &self.binding.features,
+                self.model.hidden_states - 1,
+            )? {
+                Some(plan) => Ok(plan),
+                None => self.model.plan(mode, id),
+            },
+            None => self.model.plan(mode, id),
+        }
+    }
+    fn adds_risk(plan: &Plan) -> bool {
+        plan.commands.iter().any(|c| {
+            matches!(
+                c.action,
+                super::control::Action::Post { .. } | super::control::Action::Amend { .. }
+            )
+        })
+    }
     pub fn unknown_value_errors(&self) -> Vec<&'static str> {
-        let e = &self.value.error;
-        [
-            ("interpolation", e.interpolation),
-            ("time_discretization", e.time_discretization),
-            ("state_truncation", e.state_truncation),
-            ("action_restriction", e.action_restriction),
-            ("belief_compression", e.belief_compression),
-            ("statistical", e.statistical),
-            ("structural", e.structural),
-        ]
-        .into_iter()
-        .filter_map(|(name, value)| value.is_none().then_some(name))
-        .collect()
+        self.value.error.unknown_terms()
     }
     pub fn has_unknown_value_error(&self) -> bool {
         !self.unknown_value_errors().is_empty()
@@ -558,22 +768,17 @@ impl Artifact {
         {
             return Err("invalid artifact money-contract identity".into());
         }
-        let e = &self.value.error;
-        // D7：离线 artifact 可标记未知（None），但已给出的项必须有效。
-        for (name, value) in [
-            ("interpolation", e.interpolation),
-            ("time_discretization", e.time_discretization),
-            ("state_truncation", e.state_truncation),
-            ("action_restriction", e.action_restriction),
-            ("belief_compression", e.belief_compression),
-            ("statistical", e.statistical),
-            ("structural", e.structural),
-        ] {
-            if let Some(v) = value {
-                let invalid = !v.is_finite() || v < 0.0;
-                if invalid {
-                    return Err(format!("invalid error certificate: {name}"));
-                }
+        // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
+        self.value.error.validate()?;
+        for mode in &self.model.modes {
+            if !mode
+                .flows
+                .iter()
+                .any(|f| f.id == self.baseline_action && f.plan.commands.is_empty())
+            {
+                return Err(
+                    "released baseline action is not a command-free flow in every mode".into(),
+                );
             }
         }
         if self.value.model_version != self.model.version()?
@@ -602,6 +807,19 @@ impl Artifact {
             && self.binding.observation.len() != self.binding.features.len()
         {
             return Err("feature observation contract dimension mismatch".into());
+        }
+        if let Some(clock) = &self.clock {
+            let earliest = self.value.slices.last().map(|s| s.time);
+            let latest = self.value.slices.first().map(|s| s.time);
+            if earliest != Some(clock.decision_time)
+                || !latest.is_some_and(|l| l - clock.decision_time >= self.maximum_review_seconds)
+            {
+                return Err(
+                    "receding-horizon clock: the decision time must be the earliest released slice, \
+                     with the review bound released after it"
+                        .into(),
+                );
+            }
         }
         for (feature, rule) in self.binding.features.iter().zip(&self.binding.observation) {
             let unobserved = matches!(

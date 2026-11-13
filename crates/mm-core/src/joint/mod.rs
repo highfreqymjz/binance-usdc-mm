@@ -2,6 +2,7 @@
 //! model; conversion to exchange atoms is explicit at the boundary. Model output
 //! is not execution authorization. All resource truncations are reported or fail.
 pub mod adaptive;
+pub mod adverse_selection;
 pub mod artifact;
 pub mod connected;
 pub mod control;
@@ -67,6 +68,8 @@ pub mod certificate;
 pub mod anytime;
 
 pub mod observed_training;
+
+pub mod fitting;
 
 pub mod job;
 
