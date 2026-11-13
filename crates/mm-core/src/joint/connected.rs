@@ -234,7 +234,7 @@ pub fn risk_upper_bound(holdout: &Holdout, delta: f64) -> Result<Option<f64>> {
 /// The paired differences d_i = y_i^c - y_i^b are i.i.d. over seeds within
 /// a hypothesis h whatever the coupling between the two rollouts, and the
 /// target is D = sum_h w_h E[d | h]. A difference above the declared range R
-/// is clipped to R (E[min(d, R)] <= E[d], so a lower bound on the clipped
+/// is clipped to R (`E[min(d, R)] <= E[d]`, so a lower bound on the clipped
 /// mean bounds D from below); a difference below -R contradicts the declared
 /// range and makes the pair not comparable. Each hypothesis gets the
 /// Bernstein bound L_h at level delta/H, and
