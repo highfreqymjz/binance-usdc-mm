@@ -13,8 +13,8 @@
 //! family-wise false-rejection rate is then at most 5% only for normal
 //! P&L; for skewed P&L the skewness-corrected bound is approximate, and at
 //! this tail level (0.05 / 187) its per-bound rate under skewness -2 is
-//! 3.41 +- 0.02 times nominal at 40 paths, 1.68 at 100 and 1.28 at the
-//! default 200 (+- 0.01; `stats`), so up to about 17%, 8.4% or 6.4%
+//! 3.43 times nominal at 40 paths, 1.68 at 100 and 1.26 at the default
+//! 200 (+- 0.015; `stats`), so up to about 17%, 8.4% or 6.3%
 //! family-wise. For rare large losses the bound is not valid at all
 //! (see `stats`); the worst path and the loss limit speak to those.
 use mm_sim::{
@@ -78,7 +78,7 @@ fn run() -> Result<(), String> {
         "lower bounds at one-sided level {alpha:.2e} each (Bonferroni, family-wise {family_alpha} exact for normal P&L only); skewness-corrected t"
     );
     println!(
-        "  measured per-bound false-rejection rate at 0.05/187 under skewness -2: 3.41x nominal at 40 paths, 1.68x at 100, 1.28x at 200 (+-0.02; {paths} paths here){}",
+        "  measured per-bound false-rejection rate at 0.05/187 under skewness -2: 3.43x nominal at 40 paths, 1.68x at 100, 1.26x at 200 (+-0.015; {paths} paths here){}",
         if paths < DEFAULT_PATHS {
             "; fewer paths than the default overstate the table"
         } else {

@@ -12,10 +12,14 @@
 //! error under 0.02 points; an earlier independent simulation gave the
 //! plain t bound 16%, 13%, 11%, 9%). The correction is weaker deeper in the
 //! tail: at the runner's per-bound Bonferroni level 0.05 / 187 (2.7e-4)
-//! the rate is 3.41 +- 0.02 times nominal at n = 40, 1.68 +- 0.01 at
-//! n = 100 and 1.28 +- 0.01 at n = 200 (6e7, 4e7 and 3e7 samples); at the
-//! earlier level 0.05 / 153 it is 3.22, 1.64 and 1.26 (+- 0.01; an
-//! independent simulation gave 3.24, 1.67, 1.24 +- 0.03). The test
+//! the rate is 3.43 times nominal at n = 40, 1.68 at n = 100 and 1.26 at
+//! n = 200 (standard errors 0.015, 0.013 and 0.013 at the 6e7, 4e7 and
+//! 3e7 samples of `size_table`; an independent simulation at 1.8e8
+//! samples gave 3.437, 1.687, 1.262 and this code at three times the
+//! samples 3.432, 1.678, 1.258, each +- 0.013 at most); at the earlier
+//! level 0.05 / 153 it is 3.25, 1.64 and 1.25 (standard errors 0.013,
+//! 0.011, 0.011; the two larger runs gave 3.255, 1.641, 1.250 and 3.249,
+//! 1.637, 1.242). The test
 //! `size_table` (ignored by default) reproduces every number here. So the
 //! runner defaults to 200 paths and states the inflation it implies.
 //!
@@ -427,10 +431,10 @@ mod tests {
 
     /// The runner reads every bound at the Bonferroni level 0.05 / 187.
     /// At that tail level the skewness correction is not enough for few
-    /// paths: under H0 with skewness -2 the rate at n = 40 is 3.41 +- 0.02
+    /// paths: under H0 with skewness -2 the rate at n = 40 is 3.43 +- 0.015
     /// times nominal (`size_table`, 6e7 samples), so 187 bounds could give
-    /// up to about 17% family-wise, not 5%. At n = 200 it is 1.28 +- 0.01
-    /// (3e7 samples), about 6.4% family-wise. The runner's default path
+    /// up to about 17% family-wise, not 5%. At n = 200 it is 1.26 +- 0.013
+    /// (3e7 samples), about 6.3% family-wise. The runner's default path
     /// count is 200.
     #[test]
     fn size_at_the_family_level_needs_many_paths() {
@@ -587,7 +591,7 @@ mod tests {
             );
         }
         // Skewness -2 at the runner's level 0.05 / 187 and at 0.05 / 153.
-        for (level, quotes) in [(187.0, [3.41, 1.68, 1.28]), (153.0, [3.22, 1.64, 1.26])] {
+        for (level, quotes) in [(187.0, [3.43, 1.68, 1.26]), (153.0, [3.25, 1.64, 1.25])] {
             let alpha = 0.05 / level;
             for ((n, total), quoted) in [(40, 6e7), (100, 4e7), (200, 3e7)].into_iter().zip(quotes)
             {
