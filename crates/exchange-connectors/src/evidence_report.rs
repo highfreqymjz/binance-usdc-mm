@@ -141,6 +141,25 @@ fn discover(wal: &Path) -> Result<(Vec<Segment>, Vec<PathBuf>)> {
     Ok((found.into_values().collect(), not_read))
 }
 
+/// Segment files of one evidence WAL in chain order, for an offline reader
+/// that must see every record: a missing segment, or one only present
+/// compressed or renamed, is refused rather than bridged.
+pub(crate) fn segments(wal: &Path) -> Result<Vec<PathBuf>> {
+    let (found, not_read) = discover(wal)?;
+    if let Some(path) = not_read.first() {
+        return Err(format!(
+            "{}: segment not readable in place (compressed, renamed or duplicated); restore it first",
+            path.display()
+        ));
+    }
+    for (i, s) in found.iter().enumerate() {
+        if s.index != i as u64 {
+            return Err(format!("evidence WAL segment {i} missing"));
+        }
+    }
+    Ok(found.into_iter().map(|s| s.path).collect())
+}
+
 #[derive(Default)]
 struct Histogram(BTreeMap<i64, u64>);
 impl Histogram {

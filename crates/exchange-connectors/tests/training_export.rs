@@ -1,0 +1,371 @@
+//! The training exporter replays a recording to the same labels, clock and
+//! feature values the live session hands the model (audit A2). Synthetic
+//! model, documentation-shaped Binance messages and made-up quantities;
+//! not verified against a live venue.
+use exchange_connectors::{
+    execution::Binding,
+    observation_bridge::{ReleaseBuild, SupportDomain},
+    session::Session,
+    training_export::{Exporter, Spec, replay_l2},
+};
+use mm_core::{
+    engine::{Config, Engine},
+    joint::{
+        compile::Program,
+        observed_training::score,
+        qvi::State as InformationState,
+        qvi_runtime::{Feature, FeatureObservation, mode_signature},
+    },
+    observation::Schema,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+fn service() -> (Binding, Config) {
+    let example: Value =
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    (
+        serde_json::from_value(example["binding"].clone()).unwrap(),
+        serde_json::from_value(example["core"].clone()).unwrap(),
+    )
+}
+fn schema() -> Schema {
+    Schema {
+        version: "test-trade-volume-v1".into(),
+        trade_lots: vec![2],
+        fill_lots: vec![],
+        queue_lots: vec![],
+        imbalance: vec![],
+        external_deviation_ticks: None,
+    }
+}
+fn labels() -> BTreeMap<String, Option<String>> {
+    BTreeMap::from([
+        (
+            "mark+reference".to_string(),
+            Some("public_batch".to_string()),
+        ),
+        ("book_snapshot".into(), Some("public_batch".into())),
+        ("ticker".into(), Some("public_batch".into())),
+        ("trade|tb=at:v0".into(), Some("trade_small".into())),
+        ("trade|tb=at:v1".into(), Some("trade_large".into())),
+    ])
+}
+fn support() -> SupportDomain {
+    SupportDomain {
+        maximum_spread_ticks: 1_000_000,
+        maximum_order_lots: 1_000,
+        maximum_inventory_lots: 1_000,
+        // 400 ticks of 0.5: inside the reference value axis.
+        maximum_reference: 2_000,
+        maximum_official_mark: 100_000_000,
+        minimum_official_mark: 5,
+        ..SupportDomain::default()
+    }
+}
+fn widen(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            if let Some(Value::Array(c)) = map.get_mut("coefficients") {
+                c.push(json!(0.0));
+            }
+            for (_, x) in map.iter_mut() {
+                widen(x);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(widen),
+        _ => {}
+    }
+}
+/// The example model with the reference price (in ticks) as a
+/// conditioned feature and the two trade labels.
+fn program(engine: &Engine) -> Program {
+    let mut p: Value =
+        serde_json::from_str(include_str!("../../../examples/observed-local-model.json")).unwrap();
+    widen(&mut p);
+    p["dimension"] = json!(2);
+    let zero = json!({"intercept": 0.0, "coefficients": [0.0, 0.0], "nonlinear": []});
+    let flow = &mut p["modes"][0]["flows"][0];
+    flow["drift"].as_array_mut().unwrap().push(zero.clone());
+    flow["variance"].as_array_mut().unwrap().push(zero);
+    let mark = &mut flow["observations"][0];
+    mark["reset"]["scale"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(1.0));
+    mark["reset"]["shift"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(0.0));
+    let base = mark.clone();
+    for (label, rate) in [("trade_small", 1.0), ("trade_large", 9.0)] {
+        let mut m = base.clone();
+        m["label"] = json!(label);
+        m["kernel"][1][1]["intercept"] = json!(rate);
+        flow["observations"].as_array_mut().unwrap().push(m);
+    }
+    p["domain"]["axes"] = json!([[0.0, 0.5, 1.0], [0.0, 200.0, 400.0]]);
+    p["domain"]["maximum_nodes"] = json!(100);
+    p["binding"]["features"] = json!(["Reference"]);
+    p["binding"]["observation"] = json!(["Conditioned"]);
+    p["expires_ns"] = json!(u64::MAX);
+    p["numerical"]["end"] = json!(10.0);
+    p["numerical"]["time_step"] = json!(0.1);
+    p["numerical"]["maximum_steps"] = json!(1000);
+    let mut p: Program = serde_json::from_value(p).unwrap();
+    p.identity = engine.state().config.contract.identity.clone();
+    p.contract = Some(engine.state().config.contract.clone());
+    p.binding.mode_signatures = vec![mode_signature(engine.state()).unwrap()];
+    p
+}
+fn test_only_errors() -> Value {
+    let bound = || json!({"money": 1e-6, "evidence_sha256": "e".repeat(64), "description": "test-only: synthetic release"});
+    json!({"maximum_nodes": 10_000, "action_restriction": bound(), "belief_compression": bound(),
+        "statistical": bound(), "structural": bound(), "event_tail": bound()})
+}
+fn initial() -> InformationState {
+    InformationState {
+        mode: 0,
+        coordinates: vec![0.5, 0.0],
+    }
+}
+/// (receive_ns, raw) of a short public recording.
+fn recording() -> Vec<(u64, String)> {
+    let trade = |q: &str, a: u64| {
+        format!(
+            r#"{{"e":"aggTrade","E":5005,"s":"BTCUSDC","a":{a},"p":"101.0","q":"{q}","f":1,"l":1,"T":5005,"m":false}}"#
+        )
+    };
+    let mark = |p: &str, i: &str| {
+        format!(
+            r#"{{"e":"markPriceUpdate","s":"BTCUSDC","p":"{p}","i":"{i}","r":"0","T":1000,"E":100}}"#
+        )
+    };
+    vec![
+        (
+            1_000,
+            r#"{"lastUpdateId":10,"bids":[["99.0","1.000"]],"asks":[["101.0","1.000"]]}"#.into(),
+        ),
+        (2_000, mark("100.5", "100.4")),
+        (3_000, trade("0.001", 1)),
+        (4_000, trade("0.005", 2)),
+        (5_000, mark("100.0", "101.5")),
+        (
+            6_000,
+            r#"{"u":11,"s":"BTCUSDC","b":"99.0","B":"1.000","a":"101.0","A":"2.000"}"#.into(),
+        ),
+        (7_000, trade("0.003", 3)),
+    ]
+}
+
+#[test]
+fn exported_labels_clock_and_features_match_the_live_session() {
+    let (binding, config) = service();
+    let dir = tempfile::tempdir().unwrap();
+    // Online: the live session with the released model.
+    let mut engine = Engine::create(&dir.path().join("wal"), config.clone(), 1 << 22).unwrap();
+    let mut session = Session::new(binding.clone(), &engine, Default::default()).unwrap();
+    let release = ReleaseBuild {
+        program: program(&engine),
+        initial: initial(),
+        prior_evidence_hash: "a".repeat(64),
+        risk_resources: vec![],
+        support: support(),
+        batch_labels: labels(),
+        initial_flow: "keep".into(),
+        maximum_market_age_ns: 100_000_000,
+        recovery: None,
+        errors: serde_json::from_value(test_only_errors()).unwrap(),
+        observation_schema: Some(schema()),
+    }
+    .build()
+    .unwrap();
+    let model = release.artifact.model.clone();
+    session.configure_model(&mut engine, release).unwrap();
+    let mut prior = None;
+    let mut online = Vec::new();
+    for (receive_ns, raw) in recording() {
+        session
+            .public_at(&mut engine, raw.as_bytes(), receive_ns, receive_ns)
+            .unwrap();
+        assert!(
+            engine.state().model_fault.is_none(),
+            "{:?}",
+            engine.state().model_fault
+        );
+        let state = engine.state();
+        if prior.is_none() && state.continuous_state.is_some() {
+            prior = state.continuous_time;
+            continue;
+        }
+        if let Some(r) = &state.continuous_likelihood
+            && online
+                .last()
+                .is_none_or(|(t, ..): &(f64, _, _, _)| *t != r.time)
+        {
+            online.push((
+                r.time,
+                r.label.clone(),
+                r.log_likelihood,
+                state.continuous_state.as_ref().unwrap().coordinates[1],
+            ));
+        }
+    }
+    assert_eq!(online.len(), 5, "{online:?}");
+
+    // Offline: the exporter on the same recording, as record_l2.py lines.
+    let spec = Spec {
+        features: vec![Feature::Reference],
+        observation: vec![FeatureObservation::Conditioned],
+        initial: initial(),
+        initial_flow: "keep".into(),
+        support: support(),
+        maximum_market_age_ns: 100_000_000,
+        schema: Some(schema()),
+        batch_labels: Some(labels()),
+    };
+    let mut exporter = Exporter::new(binding, config, spec, &dir.path().join("export")).unwrap();
+    let lines: String = recording()
+        .into_iter()
+        .map(|(m, raw)| format!("{{\"c\":1,\"w\":{m},\"m\":{m},\"r\":{raw}}}\n"))
+        .collect();
+    replay_l2(&mut exporter, lines.as_bytes(), "BTCUSDC", None).unwrap();
+    let dataset = exporter.finish("l2_recording", "BTCUSDC", vec![]).unwrap();
+    assert_eq!(dataset.sequences.len(), 1, "{:?}", dataset.breaks);
+    let sequence = &dataset.sequences[0];
+    assert_eq!(Some(sequence.start), prior);
+    assert_eq!(sequence.received.len(), online.len());
+    for (r, (time, label, _, reference)) in sequence.received.iter().zip(&online) {
+        assert_eq!(r.end, *time);
+        assert_eq!(&r.label, label);
+        assert_eq!(r.flow, "keep");
+        assert_eq!(r.features, vec![Some(*reference)]);
+    }
+    // And the exported sequence scores the live per-batch log-likelihoods.
+    let propagation = support().propagation();
+    let scored = score(&model, &dataset.sequences, &propagation, 1000).unwrap();
+    for (a, (_, _, b, _)) in scored.per_interval.iter().zip(&online) {
+        assert!((a - b).abs() <= 1e-12, "offline {a}, online {b}");
+    }
+    // 1 lot in bin 0; 5 and 3 lots in bin 1.
+    assert_eq!(dataset.signatures.get("trade|tb=at:v0"), Some(&1));
+    assert_eq!(dataset.signatures.get("trade|tb=at:v1"), Some(&2));
+}
+
+#[test]
+fn a_signature_the_release_does_not_list_ends_the_sequence() {
+    let (binding, config) = service();
+    let dir = tempfile::tempdir().unwrap();
+    let mut map = labels();
+    map.remove("ticker");
+    let spec = Spec {
+        features: vec![Feature::Reference],
+        observation: vec![FeatureObservation::Conditioned],
+        initial: initial(),
+        initial_flow: "keep".into(),
+        support: support(),
+        maximum_market_age_ns: 100_000_000,
+        schema: Some(schema()),
+        batch_labels: Some(map),
+    };
+    let mut exporter = Exporter::new(binding, config, spec, &dir.path().join("export")).unwrap();
+    for (m, raw) in recording() {
+        exporter.public(raw.as_bytes(), m).unwrap();
+    }
+    let dataset = exporter.finish("l2_recording", "BTCUSDC", vec![]).unwrap();
+    assert_eq!(
+        dataset
+            .breaks
+            .get("received batch outside released observation schema"),
+        Some(&1)
+    );
+    // Before the ticker: a prior and 3 records. The last trade starts a new
+    // prior that receives no record, and an empty sequence is dropped.
+    assert_eq!(dataset.sequences.len(), 1);
+    assert_eq!(dataset.sequences[0].received.len(), 3);
+}
+
+#[test]
+fn an_evidence_wal_replays_like_its_recording_and_private_runs_are_refused() {
+    let (binding, config) = service();
+    let dir = tempfile::tempdir().unwrap();
+    let record = |kind: &str, receive_ns: u64, raw: Option<String>| {
+        json!({"Input": exchange_connectors::stream::Record {
+            venue: binding.venue,
+            environment: binding.environment,
+            symbol: "BTCUSDC".into(),
+            connection: 1,
+            receive_ns,
+            kind: kind.into(),
+            payload: Value::Null,
+            raw,
+        }})
+    };
+    let wal = dir.path().join("evidence.wal");
+    let mut journal = mm_core::journal::Journal::create(&wal, 1 << 20).unwrap();
+    journal
+        .append(&json!({"Initialize": {"binding_hash": "0"}}))
+        .unwrap();
+    for (m, raw) in recording() {
+        journal.append(&record("public", m, Some(raw))).unwrap();
+    }
+    drop(journal);
+    let spec = || Spec {
+        features: vec![Feature::Reference],
+        observation: vec![FeatureObservation::Conditioned],
+        initial: initial(),
+        initial_flow: "keep".into(),
+        support: support(),
+        maximum_market_age_ns: 100_000_000,
+        schema: Some(schema()),
+        batch_labels: Some(labels()),
+    };
+    let mut exporter = Exporter::new(
+        binding.clone(),
+        config.clone(),
+        spec(),
+        &dir.path().join("a"),
+    )
+    .unwrap();
+    let inputs = exchange_connectors::training_export::replay_evidence_wal(
+        &mut exporter,
+        &wal,
+        1 << 20,
+        None,
+    )
+    .unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].sha256.len(), 64);
+    let from_wal = exporter.finish("evidence_wal", "BTCUSDC", inputs).unwrap();
+    let mut exporter = Exporter::new(
+        binding.clone(),
+        config.clone(),
+        spec(),
+        &dir.path().join("b"),
+    )
+    .unwrap();
+    for (m, raw) in recording() {
+        exporter.public(raw.as_bytes(), m).unwrap();
+    }
+    let direct = exporter.finish("l2_recording", "BTCUSDC", vec![]).unwrap();
+    assert_eq!(
+        serde_json::to_value(&from_wal.sequences).unwrap(),
+        serde_json::to_value(&direct.sequences).unwrap()
+    );
+
+    let private = dir.path().join("private.wal");
+    let mut journal = mm_core::journal::Journal::create(&private, 1 << 20).unwrap();
+    journal
+        .append(&record("private", 10, Some("{}".into())))
+        .unwrap();
+    drop(journal);
+    let mut exporter = Exporter::new(binding, config, spec(), &dir.path().join("c")).unwrap();
+    let refused = exchange_connectors::training_export::replay_evidence_wal(
+        &mut exporter,
+        &private,
+        1 << 20,
+        None,
+    )
+    .unwrap_err();
+    assert!(refused.contains("private"), "{refused}");
+}

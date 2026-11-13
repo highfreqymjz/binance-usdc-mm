@@ -176,6 +176,31 @@ enum Mode {
         #[arg(long)]
         wal: PathBuf,
     },
+    /// Offline: replay a public recording (an evidence WAL, or one
+    /// record_l2.py source file as decompressed ndjson, `-` for stdin)
+    /// through the session and write observed training sequences with each
+    /// record's received features. Prints the dataset's sha256. Never
+    /// connects or authenticates.
+    ExportTraining {
+        /// Service config whose `binding` and `core` the replay kernel uses.
+        #[arg(long)]
+        service: PathBuf,
+        /// Export spec (`training_export::Spec`).
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long, conflicts_with = "l2", required_unless_present = "l2")]
+        evidence_wal: Option<PathBuf>,
+        #[arg(long)]
+        l2: Option<PathBuf>,
+        /// New file for the dataset JSON.
+        #[arg(long)]
+        output: PathBuf,
+        /// Scratch directory (must not exist) for the replay kernel's journal.
+        #[arg(long)]
+        scratch: PathBuf,
+        #[arg(long)]
+        maximum_records: Option<u64>,
+    },
     /// Offline WAL write benchmark of the disk under --dir: the service's
     /// journal path (evidence plus core WAL, evidence fsync barrier, group
     /// commit, segment rotation) for --records records, then its files are
@@ -497,6 +522,78 @@ fn run() -> Result<()> {
                 *through,
             )?;
             write_json(&mut std::io::stdout().lock(), &written)
+        }
+        Mode::ExportTraining {
+            service,
+            spec,
+            evidence_wal,
+            l2,
+            output,
+            scratch,
+            maximum_records,
+        } => {
+            use exchange_connectors::training_export as export;
+            let service: serde_json::Value =
+                serde_json::from_slice(&read_bounded(service, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let binding: exchange_connectors::execution::Binding =
+                serde_json::from_value(service["binding"].clone()).map_err(|e| e.to_string())?;
+            if binding.venue != cli.venue
+                || binding.environment != cli.environment
+                || binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("export CLI/config identity mismatch".into());
+            }
+            let core: mm_core::engine::Config =
+                serde_json::from_value(service["core"].clone()).map_err(|e| e.to_string())?;
+            let spec: export::Spec =
+                serde_json::from_slice(&read_bounded(spec, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let mut exporter = export::Exporter::new(binding, core, spec, scratch)?;
+            let (kind, inputs) = if let Some(wal) = evidence_wal {
+                let inputs = export::replay_evidence_wal(
+                    &mut exporter,
+                    wal,
+                    cli.maximum_bytes,
+                    *maximum_records,
+                )?;
+                ("evidence_wal", inputs)
+            } else {
+                let path = l2.as_ref().ok_or("--l2 or --evidence-wal required")?;
+                let name = path.display().to_string();
+                let input: Box<dyn std::io::Read> = if name == "-" {
+                    Box::new(std::io::stdin().lock())
+                } else {
+                    Box::new(std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?)
+                };
+                let mut hashed = export::Hashed::new(input);
+                export::replay_l2(
+                    &mut exporter,
+                    std::io::BufReader::new(&mut hashed),
+                    &cli.symbol,
+                    *maximum_records,
+                )?;
+                ("l2_recording", vec![hashed.finish(&name)])
+            };
+            let dataset = exporter.finish(kind, &cli.symbol, inputs)?;
+            let bytes = serde_json::to_vec(&dataset).map_err(|e| e.to_string())?;
+            let mut file = create(output)?;
+            file.write_all(&bytes).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "dataset_sha256": mm_core::journal::hex(&digest),
+                    "bytes": bytes.len(),
+                    "sequences": dataset.sequences.len(),
+                    "records": dataset.sequences.iter().map(|s| s.received.len()).sum::<usize>(),
+                    "replayed": dataset.replayed,
+                    "signatures": dataset.signatures,
+                    "breaks": dataset.breaks,
+                    "refused": dataset.refused,
+                }),
+            )
         }
         Mode::EvidenceReport { wal } => {
             let report = exchange_connectors::evidence_report::run(

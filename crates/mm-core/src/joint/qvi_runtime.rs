@@ -73,6 +73,114 @@ pub enum FeatureObservation {
     /// which is never compared against the receipt.
     Conditioned,
 }
+/// Received value of every feature in `features` (None for unobserved
+/// resources): what the live kernel conditions on, and what the training
+/// exporter records with each batch.
+pub fn observed_values(
+    features: &[Feature],
+    state: &EngineState,
+    delivered: &Delivered,
+) -> Result<Vec<Option<f64>>> {
+    let mut values = Vec::with_capacity(features.len());
+    for feature in features {
+        let observed = match feature {
+            Feature::SlotPrice { side, index } => Some(
+                super::parametric::Slot {
+                    side: *side,
+                    index: *index,
+                }
+                .order(state)
+                .map_or(0., |(_, o)| {
+                    o.price as f64 / state.config.contract.units().tick as f64
+                }),
+            ),
+            Feature::SlotUnfilledLots { side, index } => Some(
+                super::parametric::Slot {
+                    side: *side,
+                    index: *index,
+                }
+                .order(state)
+                .map_or(0., |(_, o)| {
+                    (o.order.total - o.order.filled) as f64
+                        / state.config.contract.units().lot as f64
+                }),
+            ),
+            Feature::Reference => Some(delivered.reference),
+            Feature::MarkPrice => Some(
+                state
+                    .official_mark
+                    .as_ref()
+                    .ok_or("official mark evidence missing")?
+                    .price_atoms as f64
+                    / state.config.contract.units().tick as f64,
+            ),
+            Feature::MarkReceiptAge => Some(
+                delivered.time
+                    - state
+                        .official_mark
+                        .as_ref()
+                        .ok_or("official mark evidence missing")?
+                        .receive_ns as f64
+                        / 1e9,
+            ),
+            Feature::BestBid | Feature::BestAsk => {
+                if let Some(h) = &state.system_health {
+                    if !h.book.is_usable(state.clock_ns) {
+                        return Err("canonical book invalid for observed feature".into());
+                    }
+                } else if state.book.invalid.is_some() {
+                    return Err("canonical book invalid for observed feature".into());
+                }
+                let value = if matches!(feature, Feature::BestBid) {
+                    state.book.bids.last_key_value()
+                } else {
+                    state.book.asks.first_key_value()
+                };
+                let (price, _) = value.ok_or("canonical best price missing")?;
+                let coverage = state
+                    .book
+                    .coverage
+                    .as_ref()
+                    .ok_or("canonical coverage missing")?;
+                if *price < coverage.bid_floor || *price > coverage.ask_ceiling {
+                    return Err("best price outside canonical coverage".into());
+                }
+                Some(*price as f64 / state.config.contract.units().tick as f64)
+            }
+            Feature::OrderPrice { order_id } => Some(state.orders.get(order_id).map_or(0.0, |o| {
+                o.price as f64 / state.config.contract.units().tick as f64
+            })),
+            Feature::OrderUnfilledLots { order_id } => {
+                Some(state.orders.get(order_id).map_or(0.0, |o| {
+                    if o.order.terminal {
+                        0.0
+                    } else {
+                        (o.order.total - o.order.filled) as f64
+                            / state.config.contract.units().lot as f64
+                    }
+                }))
+            }
+            Feature::IntentAge { command_id } => {
+                Some(if let Some(intent) = state.commands.get(command_id) {
+                    let age = delivered.time - intent.created_ns as f64 / 1e9;
+                    if !age.is_finite() || age < 0.0 {
+                        return Err("intent age predates durable creation".into());
+                    }
+                    age
+                } else {
+                    0.0
+                })
+            }
+            Feature::Inventory => Some(delivered.inventory as f64),
+            Feature::Cash => Some(delivered.cash),
+            Feature::MarketAge => Some(delivered.time - delivered.market_source_time),
+            Feature::Time => Some(delivered.time),
+            _ => None,
+        };
+        values.push(observed);
+    }
+    Ok(values)
+}
 /// The observation contract on its own (audit B3): online
 /// [`Artifact::condition`] and offline scoring and fitting
 /// ([`super::observed_training::score`]) both condition a propagated
@@ -264,107 +372,7 @@ impl Artifact {
         self.observed(state, delivered)
     }
     fn observed(&self, state: &EngineState, delivered: &Delivered) -> Result<Vec<Option<f64>>> {
-        let mut values = Vec::with_capacity(self.binding.features.len());
-        for feature in &self.binding.features {
-            let observed = match feature {
-                Feature::SlotPrice { side, index } => Some(
-                    super::parametric::Slot {
-                        side: *side,
-                        index: *index,
-                    }
-                    .order(state)
-                    .map_or(0., |(_, o)| {
-                        o.price as f64 / state.config.contract.units().tick as f64
-                    }),
-                ),
-                Feature::SlotUnfilledLots { side, index } => Some(
-                    super::parametric::Slot {
-                        side: *side,
-                        index: *index,
-                    }
-                    .order(state)
-                    .map_or(0., |(_, o)| {
-                        (o.order.total - o.order.filled) as f64
-                            / state.config.contract.units().lot as f64
-                    }),
-                ),
-                Feature::Reference => Some(delivered.reference),
-                Feature::MarkPrice => Some(
-                    state
-                        .official_mark
-                        .as_ref()
-                        .ok_or("official mark evidence missing")?
-                        .price_atoms as f64
-                        / state.config.contract.units().tick as f64,
-                ),
-                Feature::MarkReceiptAge => Some(
-                    delivered.time
-                        - state
-                            .official_mark
-                            .as_ref()
-                            .ok_or("official mark evidence missing")?
-                            .receive_ns as f64
-                            / 1e9,
-                ),
-                Feature::BestBid | Feature::BestAsk => {
-                    if let Some(h) = &state.system_health {
-                        if !h.book.is_usable(state.clock_ns) {
-                            return Err("canonical book invalid for observed feature".into());
-                        }
-                    } else if state.book.invalid.is_some() {
-                        return Err("canonical book invalid for observed feature".into());
-                    }
-                    let value = if matches!(feature, Feature::BestBid) {
-                        state.book.bids.last_key_value()
-                    } else {
-                        state.book.asks.first_key_value()
-                    };
-                    let (price, _) = value.ok_or("canonical best price missing")?;
-                    let coverage = state
-                        .book
-                        .coverage
-                        .as_ref()
-                        .ok_or("canonical coverage missing")?;
-                    if *price < coverage.bid_floor || *price > coverage.ask_ceiling {
-                        return Err("best price outside canonical coverage".into());
-                    }
-                    Some(*price as f64 / state.config.contract.units().tick as f64)
-                }
-                Feature::OrderPrice { order_id } => {
-                    Some(state.orders.get(order_id).map_or(0.0, |o| {
-                        o.price as f64 / state.config.contract.units().tick as f64
-                    }))
-                }
-                Feature::OrderUnfilledLots { order_id } => {
-                    Some(state.orders.get(order_id).map_or(0.0, |o| {
-                        if o.order.terminal {
-                            0.0
-                        } else {
-                            (o.order.total - o.order.filled) as f64
-                                / state.config.contract.units().lot as f64
-                        }
-                    }))
-                }
-                Feature::IntentAge { command_id } => {
-                    Some(if let Some(intent) = state.commands.get(command_id) {
-                        let age = delivered.time - intent.created_ns as f64 / 1e9;
-                        if !age.is_finite() || age < 0.0 {
-                            return Err("intent age predates durable creation".into());
-                        }
-                        age
-                    } else {
-                        0.0
-                    })
-                }
-                Feature::Inventory => Some(delivered.inventory as f64),
-                Feature::Cash => Some(delivered.cash),
-                Feature::MarketAge => Some(delivered.time - delivered.market_source_time),
-                Feature::Time => Some(delivered.time),
-                _ => None,
-            };
-            values.push(observed);
-        }
-        Ok(values)
+        observed_values(&self.binding.features, state, delivered)
     }
     /// Applies the released observation contract to a propagated posterior.
     /// Conditioned coordinates take the received value; predicted ones must

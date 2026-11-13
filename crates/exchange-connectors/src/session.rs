@@ -49,6 +49,27 @@ pub struct Session {
     /// (`expire_fee_schedule`): no quote is decided again until a restart.
     #[serde(skip)]
     fee_schedule_expired: Option<String>,
+    /// Offline training export only (`training_export`): records the
+    /// signature and content of every committed batch. Read-only: it never
+    /// changes what is applied or decided.
+    #[serde(skip)]
+    tap: Option<ObservationTap>,
+}
+/// Signature and content of each batch the session committed, in order, as
+/// the model would have been handed them (audit A2). The schema is the one
+/// a release would declare; without one the signature is the legacy
+/// fact-type signature.
+#[derive(Clone, Debug, Default)]
+pub struct ObservationTap {
+    pub schema: Option<mm_core::observation::Schema>,
+    pub batches: Vec<TappedBatch>,
+}
+#[derive(Clone, Debug)]
+pub struct TappedBatch {
+    pub signature: String,
+    /// None when the batch content could not be quantized.
+    pub content: Option<mm_core::observation::Content>,
+    pub apply_ns: u64,
 }
 /// Halt of a Binance MARGIN_CALL. Not cleared by reconciliation.
 pub const MARGIN_CALL_HALT: &str = "margin_call";
@@ -112,6 +133,7 @@ impl Session {
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
             fee_schedule_expired: None,
+            tap: None,
         })
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
@@ -441,10 +463,10 @@ impl Session {
         facts: &[mm_core::input::Fact],
         kinds: Option<&str>,
     ) -> Result<String> {
-        let schema = self
-            .model
-            .as_ref()
-            .and_then(|m| m.observation_schema.as_ref());
+        let schema = match &self.model {
+            Some(m) => m.observation_schema.as_ref(),
+            None => self.tap.as_ref().and_then(|t| t.schema.as_ref()),
+        };
         match schema {
             None => {
                 Ok(kinds.map_or_else(|| observation_bridge::batch_signature(facts), str::to_owned))
@@ -457,6 +479,18 @@ impl Session {
                 Ok(schema.signature(&content))
             }
         }
+    }
+    /// Starts (Some) or stops recording committed batches; returns the
+    /// previous recorder with what it collected.
+    pub fn set_observation_tap(&mut self, tap: Option<ObservationTap>) -> Option<ObservationTap> {
+        std::mem::replace(&mut self.tap, tap)
+    }
+    /// Takes the batches recorded since the last call.
+    pub fn take_tapped(&mut self) -> Vec<TappedBatch> {
+        self.tap
+            .as_mut()
+            .map(|t| std::mem::take(&mut t.batches))
+            .unwrap_or_default()
     }
     /// All registered adapters, including synthetic sources, use this boundary.
     pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
@@ -481,12 +515,24 @@ impl Session {
         let signature = self
             .signature(engine.state(), &frame.facts, None)
             .unwrap_or_else(|e| format!("unquantized:{e}"));
+        let content = self
+            .tap
+            .is_some()
+            .then(|| mm_core::observation::content(engine.state(), &frame.facts).ok())
+            .flatten();
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
             public_transport,
         })?;
         if !repeated {
+            if let Some(tap) = &mut self.tap {
+                tap.batches.push(TappedBatch {
+                    signature: signature.clone(),
+                    content,
+                    apply_ns,
+                });
+            }
             self.refresh_health(engine, apply_ns)?;
             self.observe_model(engine, Some(&signature), apply_ns)?;
             self.refresh_health(engine, apply_ns)?;
@@ -945,7 +991,9 @@ impl Session {
         engine.apply(Event::Receipt(
             receipt.ok_or("status does not prove command; UNKNOWN retained")?,
         ))?;
-        let signature = self.signature(engine.state(), &[], Some("receipt"))?;
+        let signature = self
+            .signature(engine.state(), &[], Some("receipt"))
+            .unwrap_or_else(|e| format!("unquantized:{e}"));
         self.observe_model(engine, Some(&signature), engine.state().clock_ns)?;
         Ok(())
     }
@@ -992,7 +1040,9 @@ impl Session {
                     options,
                     clock,
                 )?;
-                let signature = self.signature(engine.state(), &[], Some("receipt"))?;
+                let signature = self
+                    .signature(engine.state(), &[], Some("receipt"))
+                    .unwrap_or_else(|e| format!("unquantized:{e}"));
                 self.observe_model(engine, Some(&signature), clock.now_ns()?)?;
                 Ok(Step::Sent(outcome))
             }
