@@ -346,7 +346,7 @@ fn venue_step(core: &mut Core, walk: &mut Walk, trade: &mut u64) -> String {
     let choice = walk.next(3);
     if choice == 0
         && let Some((order, filled)) = live.first()
-        && filled + 1 <= support::ORDER_LOTS
+        && *filled < support::ORDER_LOTS
     {
         *trade += 1;
         core.fill(*order, *trade);
