@@ -19,14 +19,18 @@ pub mod generators;
 pub mod matching;
 pub mod network;
 pub mod oracle;
+pub mod process;
 pub mod scenarios;
+pub mod venue;
 pub mod world;
 
 use serde::{Deserialize, Serialize};
 use trading_types::Result;
 
 /// Reproducible, simulation-local clock in nanoseconds.
-#[derive(Debug, Clone, Copy, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub struct SimTime(pub u64);
 
 /// Nanoseconds per second; the only place the simulator converts units of time.
