@@ -10,6 +10,7 @@
 //! engineering correctness, decision correctness, and economic effectiveness.
 
 pub mod acceptance;
+pub mod book;
 pub mod economics;
 pub mod evidence;
 pub mod experiment;
