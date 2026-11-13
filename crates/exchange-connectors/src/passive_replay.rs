@@ -33,6 +33,7 @@ use crate::Result;
 use mm_core::joint::adverse_selection::{Bins, CellKey, Sample};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use trading_types::Units;
 
 /// Kraken book trades (block and termination trades do not execute
 /// against the book).
@@ -407,11 +408,315 @@ impl Replay {
     }
 }
 
+/// A replayed event stream with the book it maintains: a Kraken Futures
+/// recording ([`KrakenFeed`]) or a Binance USD-M one ([`BinanceFeed`]).
+pub trait Feed {
+    /// Events of the next input unit (a recording line or record); `None`
+    /// at the end. The book already reflects them.
+    fn next_events(&mut self) -> Result<Option<Vec<Stamped>>>;
+    fn book(&self) -> &Book;
+    fn valid(&self) -> bool;
+    fn stats(&self) -> BTreeMap<String, u64>;
+}
+
+/// [`Replay`] over the lines of a Kraken Futures recording.
+pub struct KrakenFeed<R> {
+    lines: std::io::Lines<R>,
+    pub replay: Replay,
+}
+impl<R: std::io::BufRead> KrakenFeed<R> {
+    pub fn new(reader: R, symbol: &str, tick: f64) -> Result<Self> {
+        Ok(Self {
+            lines: reader.lines(),
+            replay: Replay::new(symbol, tick)?,
+        })
+    }
+}
+impl<R: std::io::BufRead> Feed for KrakenFeed<R> {
+    fn next_events(&mut self) -> Result<Option<Vec<Stamped>>> {
+        match self.lines.next() {
+            None => Ok(None),
+            Some(line) => {
+                let line = line.map_err(|e| e.to_string())?;
+                self.replay.line(&line).map(Some)
+            }
+        }
+    }
+    fn book(&self) -> &Book {
+        &self.replay.book
+    }
+    fn valid(&self) -> bool {
+        self.replay.valid
+    }
+    fn stats(&self) -> BTreeMap<String, u64> {
+        self.replay.stats.clone()
+    }
+}
+
+/// A Binance USD-M recording (`bn` and `bnm` files, see
+/// [`crate::binance_recording`]) through the production decoder
+/// ([`crate::market::MarketAdapter`]: `lastUpdateId`/`U`/`u`/`pu`
+/// continuity, canonical `mm_core::facts::Book`). The replay book is a
+/// copy of the canonical one in ticks (prices) and base units
+/// (quantities), updated from the decoded facts only; every snapshot
+/// replaces it with the canonical book.
+///
+/// Event clock: the venue's transaction time `T` of depth updates,
+/// aggregate trades and snapshots, made monotonic (running maximum); mark
+/// prices take the clock as it stands. Aggregate trades fill and advance
+/// queues by their non-RPI quantity `nq` (RPI orders are not in the
+/// visible book; the conservative choice), the total `q` when absent.
+pub struct BinanceFeed<P, M> {
+    reader: crate::binance_recording::Reader<P, M>,
+    adapter: crate::market::MarketAdapter,
+    book: Book,
+    units: Units,
+    clock: u64,
+    stats: BTreeMap<String, u64>,
+}
+impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
+    pub fn new(public: P, market: M, symbol: &str, units: Units) -> Result<Self> {
+        units.validate()?;
+        let adapter = crate::market::MarketAdapter::new(
+            crate::Venue::Binance,
+            crate::binance_recording::identity(symbol),
+            units.clone(),
+            1_000_000,
+        )?;
+        Ok(Self {
+            reader: crate::binance_recording::Reader::new(public, market, symbol),
+            adapter,
+            book: Book::default(),
+            units,
+            clock: 0,
+            stats: BTreeMap::new(),
+        })
+    }
+    /// The canonical book the decoder holds.
+    pub fn canonical(&self) -> &mm_core::facts::Book {
+        self.adapter.book()
+    }
+    fn count(&mut self, key: &str) {
+        *self.stats.entry(key.into()).or_default() += 1;
+    }
+    fn ticks(&self, atoms: i64) -> i64 {
+        atoms / self.units.tick
+    }
+    fn quantity(&self, atoms: i64) -> f64 {
+        atoms as f64 / 10f64.powi(i32::from(self.units.quantity_decimals))
+    }
+    fn mirror(&mut self) {
+        let canonical = self.adapter.book();
+        let mut book = Book::default();
+        for (p, q) in canonical.bids.iter() {
+            book.bids.insert(self.ticks(*p), self.quantity(*q));
+        }
+        for (p, q) in canonical.asks.iter() {
+            book.asks.insert(self.ticks(*p), self.quantity(*q));
+        }
+        self.book = book;
+    }
+    fn stamp(&mut self, raw: &[u8], key: &str) -> u64 {
+        let ms = std::str::from_utf8(raw).ok().and_then(|text| {
+            let at = text.find(key)? + key.len();
+            let rest = &text[at..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end].parse::<u64>().ok()
+        });
+        if let Some(ms) = ms {
+            self.clock = self.clock.max(ms);
+        }
+        self.clock
+    }
+}
+impl<P: std::io::BufRead, M: std::io::BufRead> Feed for BinanceFeed<P, M> {
+    fn next_events(&mut self) -> Result<Option<Vec<Stamped>>> {
+        use crate::binance_recording::Record;
+        let invalid = self.adapter.book().invalid.is_some();
+        let Some(record) = self.reader.next(invalid)? else {
+            for (k, v) in &self.reader.report.lines {
+                self.stats.insert(k.clone(), *v);
+            }
+            for (k, v) in &self.reader.report.markers {
+                self.stats.insert(format!("marker_{k}"), *v);
+            }
+            let r = self.reader.report.clone();
+            self.stats.insert("snapshots_used".into(), r.snapshots_used);
+            self.stats.insert(
+                "snapshots_unused_while_valid".into(),
+                r.snapshots_unused_while_valid,
+            );
+            self.stats
+                .insert("frames_held_dropped".into(), r.frames_held_dropped);
+            return Ok(None);
+        };
+        let t = self.clock;
+        match record {
+            Record::Disconnect { receive_ns } => {
+                self.adapter.disconnect();
+                self.count("disconnects");
+                Ok(Some(vec![Stamped {
+                    t,
+                    rx: receive_ns / 1_000_000,
+                    event: Event::Invalid,
+                }]))
+            }
+            Record::MarketGap { receive_ns, reason } => {
+                // Trades were missed: every live estimate stops (Invalid);
+                // the book itself is still known (Snapshot re-arms).
+                self.count(&format!("market_gap_{reason}"));
+                let rx = receive_ns / 1_000_000;
+                let mut out = vec![Stamped {
+                    t,
+                    rx,
+                    event: Event::Invalid,
+                }];
+                if self.valid() {
+                    out.push(Stamped {
+                        t,
+                        rx,
+                        event: Event::Snapshot,
+                    });
+                }
+                Ok(Some(out))
+            }
+            Record::Public {
+                raw, receive_ns, ..
+            } => {
+                let rx = receive_ns / 1_000_000;
+                let frame = match self.adapter.decode(&raw, receive_ns) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => return Ok(Some(vec![])),
+                    Err(e) => {
+                        self.count(&format!("refused: {e}"));
+                        return Ok(Some(vec![]));
+                    }
+                };
+                let mut out = Vec::new();
+                for fact in &frame.facts {
+                    match fact {
+                        mm_core::input::Fact::BookSnapshot(_) => {
+                            self.count("snapshots");
+                            let t = self.stamp(&raw, "\"T\":");
+                            self.mirror();
+                            out.push(Stamped {
+                                t,
+                                rx,
+                                event: Event::Snapshot,
+                            });
+                        }
+                        mm_core::input::Fact::BookDelta(d) => {
+                            self.count("deltas");
+                            let t = self.stamp(&raw, "\"T\":");
+                            for (side, levels) in [(1i8, &d.bids), (-1i8, &d.asks)] {
+                                for l in levels {
+                                    let price = self.ticks(l.price);
+                                    let qty = self.quantity(l.quantity);
+                                    let old = self.book.set(side, price, qty);
+                                    out.push(Stamped {
+                                        t,
+                                        rx,
+                                        event: Event::Delta(side, price, qty, old),
+                                    });
+                                }
+                            }
+                        }
+                        mm_core::input::Fact::PublicTrade(p) => {
+                            self.count("trades");
+                            let trade = binance_protocol::AggTrade::parse(&raw)?;
+                            let t = self.clock.max(trade.transaction_ms);
+                            self.clock = t;
+                            let total = self.quantity(p.quantity);
+                            let qty = match &trade.normal_quantity {
+                                Some(n) => {
+                                    let q = n.atoms as f64 / 10f64.powi(i32::from(n.scale));
+                                    if q < total {
+                                        self.count("trades_with_rpi_quantity");
+                                    }
+                                    q
+                                }
+                                None => total,
+                            };
+                            out.push(Stamped {
+                                t,
+                                rx,
+                                event: Event::Trade {
+                                    price: self.ticks(p.price),
+                                    qty,
+                                    taker: if p.side > 0 { 1 } else { -1 },
+                                    book_trade: true,
+                                    snapshot: false,
+                                },
+                            });
+                        }
+                        mm_core::input::Fact::OfficialMark(m) => {
+                            // Publication times do not move the clock (a
+                            // later E would make earlier trades look old).
+                            let t = self.clock;
+                            out.push(Stamped {
+                                t,
+                                rx,
+                                event: Event::Mark(m.price_atoms as f64 / self.units.tick as f64),
+                            });
+                        }
+                        mm_core::input::Fact::BookInvalid(reason) => {
+                            self.count(&format!("book_invalid: {reason}"));
+                            out.push(Stamped {
+                                t: self.clock,
+                                rx,
+                                event: Event::Invalid,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Some(out))
+            }
+        }
+    }
+    fn book(&self) -> &Book {
+        &self.book
+    }
+    fn valid(&self) -> bool {
+        let b = self.adapter.book();
+        b.invalid.is_none() && b.coverage.is_some()
+    }
+    fn stats(&self) -> BTreeMap<String, u64> {
+        self.stats.clone()
+    }
+}
+
+/// Where a hypothetical order is assumed to stand in its price level's
+/// queue. Our order is not in the recorded feed, so its position is
+/// unknown; the two outer models bracket it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueModel {
+    /// `QueueEstimate` of `l2book.py`: behind everything visible at
+    /// placement; level decreases not explained by a trade within
+    /// `match_ms` are cancellations, charged to the queue behind us first.
+    #[default]
+    Estimate,
+    /// Behind everything visible at placement, and only trades at our
+    /// price move us forward (no cancellation ahead of us ever counts).
+    /// Fewest fills, and the fills that remain are the ones that ate the
+    /// whole visible level: the unfavourable bound of the per-fill value.
+    Back,
+    /// First in the queue: every trade at our price fills us. Most fills,
+    /// including those that only touched the level: the favourable bound
+    /// of the per-fill value (not of the total, which also scales with the
+    /// number of fills).
+    Front,
+}
+
 /// Conservative queue position of one hypothetical resting order
-/// (`QueueEstimate` of `l2book.py`). Times in ms: `t` exchange, `rx`
-/// local receive.
+/// (`QueueEstimate` of `l2book.py`, or one of the bounds of
+/// [`QueueModel`]). Times in ms: `t` exchange, `rx` local receive.
 #[derive(Debug, Clone)]
 pub struct Queue {
+    pub model: QueueModel,
     pub side: i8,
     pub price: i64,
     pub qty: f64,
@@ -426,13 +731,29 @@ pub struct Queue {
 const EPS: f64 = 1e-12;
 impl Queue {
     pub fn new(side: i8, price: i64, qty: f64, t0: u64, level: f64, match_ms: u64) -> Self {
+        Self::with_model(QueueModel::Estimate, side, price, qty, t0, level, match_ms)
+    }
+    pub fn with_model(
+        model: QueueModel,
+        side: i8,
+        price: i64,
+        qty: f64,
+        t0: u64,
+        level: f64,
+        match_ms: u64,
+    ) -> Self {
         Self {
+            model,
             side,
             price,
             qty,
             t0,
             level,
-            ahead: level,
+            ahead: if model == QueueModel::Front {
+                0.0
+            } else {
+                level
+            },
             filled: 0.0,
             match_ms,
             pend_trade: VecDeque::new(),
@@ -478,7 +799,9 @@ impl Queue {
         self.expire(rx);
         let d = new_qty - self.level;
         self.level = new_qty;
-        if d < 0.0 {
+        // The bounds never move us on a decrease: Back counts trades only,
+        // Front has nothing ahead.
+        if d < 0.0 && self.model == QueueModel::Estimate {
             let mut dec = -d;
             while dec > EPS {
                 let Some(front) = self.pend_trade.front_mut() else {
@@ -620,7 +943,9 @@ impl Mids {
 pub struct SamplingOptions {
     pub symbol: String,
     /// Price tick and lot size of the instrument (Kraken `tickSize`,
-    /// `10^-contractValueTradePrecision`).
+    /// `10^-contractValueTradePrecision`). For a Binance recording the tick
+    /// is `units.tick` atoms (prices arrive in ticks) and `lot` is the
+    /// quantity unit order sizes and trade-size bins are counted in.
     pub tick: f64,
     pub lot: f64,
     /// Order size in lots.
@@ -635,6 +960,20 @@ pub struct SamplingOptions {
     pub latency_ms: u64,
     pub horizons_s: Vec<f64>,
     pub bins: Bins,
+    /// Queue position assumed for the hypothetical orders.
+    #[serde(default)]
+    pub queue: QueueModel,
+    /// Binance only: the instrument's integer units (price and quantity
+    /// decimals, tick and lot in atoms) the production decoder needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<Units>,
+    /// Exchange-time window (ms) of the decisions. A sample whose longest
+    /// horizon ends at or after `until_ms` is dropped, so that no estimate
+    /// reads prices of a later (held-out) segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -645,12 +984,22 @@ pub struct SamplingReport {
     pub abandoned: u64,
     pub invalidated: u64,
     pub dropped_horizon: u64,
+    /// Samples dropped because a horizon ended at or after `until_ms`.
+    #[serde(default)]
+    pub dropped_window: u64,
     pub samples: u64,
     /// Per side and level (`"<side>:<level>"`): exchange ms the live
     /// hypothetical orders rested, and how many of them were filled. Their
     /// ratio is the replayed fill intensity under the queue estimate.
     pub rest_ms: BTreeMap<String, u64>,
     pub fills: BTreeMap<String, u64>,
+    /// Visible quantity at the order's price when it went live, summed per
+    /// side and level, with the count (their ratio is the mean level size
+    /// the queue model starts behind), in base units.
+    #[serde(default)]
+    pub level_quantity_sum: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub level_quantity_count: BTreeMap<String, u64>,
     pub first_t_ms: Option<u64>,
     pub last_t_ms: Option<u64>,
     pub replay: BTreeMap<String, u64>,
@@ -674,14 +1023,22 @@ struct Markout {
     key: CellKey,
     placed_t: u64,
     fill_t: u64,
+    price: f64,
     mid0: f64,
     mid_fill: f64,
     from_placement: Vec<Option<f64>>,
     from_fill: Vec<Option<f64>>,
+    from_price: Vec<Option<f64>>,
 }
 
 /// Cell of a quote decided now (side, level against own touch).
-fn cell(book: &Book, side: i8, level: i64, bins: &Bins) -> Option<(CellKey, i64)> {
+fn cell(
+    book: &Book,
+    side: i8,
+    level: i64,
+    bins: &Bins,
+    since_change_ms: Option<u64>,
+) -> Option<(CellKey, i64)> {
     let (bid, bq) = book.best_bid()?;
     let (ask, aq) = book.best_ask()?;
     let spread = ask - bid;
@@ -702,6 +1059,7 @@ fn cell(book: &Book, side: i8, level: i64, bins: &Bins) -> Option<(CellKey, i64)
             volume_bin: None,
             reference_bin: bins.reference_bin(None),
             hidden: None,
+            since_change_bin: bins.since_change_bin(since_change_ms),
         },
         price,
     ))
@@ -721,10 +1079,18 @@ pub fn fill_intensity(report: &SamplingReport, side: i8, level: i64) -> Option<f
     let ms = *report.rest_ms.get(&k)?;
     (ms > 0).then(|| *report.fills.get(&k).unwrap_or(&0) as f64 / (ms as f64 / 1_000.0))
 }
-/// Replays `reader` and emits one [`Sample`] per filled hypothetical order
-/// whose every horizon could be marked.
+/// Replays a Kraken Futures recording `reader` and emits one [`Sample`]
+/// per filled hypothetical order whose every horizon could be marked.
 pub fn sample(
     reader: impl std::io::BufRead,
+    options: &SamplingOptions,
+) -> Result<(Vec<Sample>, SamplingReport)> {
+    let mut feed = KrakenFeed::new(reader, &options.symbol, options.tick)?;
+    sample_feed(&mut feed, options)
+}
+/// [`sample`] on any [`Feed`].
+pub fn sample_feed(
+    feed: &mut (impl Feed + ?Sized),
     options: &SamplingOptions,
 ) -> Result<(Vec<Sample>, SamplingReport)> {
     options.bins.validate()?;
@@ -744,7 +1110,8 @@ pub fn sample(
         .map(|h| (h * 1_000.0).round() as u64)
         .collect();
     let longest = *horizons_ms.iter().max().unwrap_or(&0);
-    let mut replay = Replay::new(&options.symbol, options.tick)?;
+    let in_window =
+        |t: u64| options.from_ms.is_none_or(|f| t >= f) && options.until_ms.is_none_or(|u| t < u);
     let mut mids = Mids::new(longest + 10_000);
     let mut report = SamplingReport::default();
     let mut pending: Vec<Pending> = Vec::new();
@@ -752,6 +1119,10 @@ pub fn sample(
     let mut markouts: VecDeque<Markout> = VecDeque::new();
     let mut samples = Vec::new();
     let mut next_sample: Option<u64> = None;
+    // Exchange time the touch mid last changed (None: unknown, e.g.
+    // right after the book became valid).
+    let mut last_change: Option<u64> = None;
+    let mut last_mid: Option<f64> = None;
     let qty = options.order_lots * options.lot;
     let resolve = |markouts: &mut VecDeque<Markout>,
                    mids: &Mids,
@@ -769,6 +1140,7 @@ pub fn sample(
                     if let Some(mid) = mids.at(m.fill_t + ms) {
                         m.from_placement[h] = Some(side * (mid - m.mid0) / m.mid0 * 1e4);
                         m.from_fill[h] = Some(side * (mid - m.mid_fill) / m.mid_fill * 1e4);
+                        m.from_price[h] = Some(side * (mid - m.price) / m.price * 1e4);
                     }
                 }
             }
@@ -776,12 +1148,15 @@ pub fn sample(
             let expired = now >= m.fill_t + longest;
             if complete || expired || end {
                 let m = markouts.remove(i).expect("index in range");
-                if complete {
+                if complete && options.until_ms.is_some_and(|u| m.fill_t + longest >= u) {
+                    report.dropped_window += 1;
+                } else if complete {
                     samples.push(Sample {
                         key: m.key,
                         time_ns: m.placed_t * 1_000_000,
                         from_placement_bp: m.from_placement.into_iter().flatten().collect(),
                         from_fill_bp: m.from_fill.into_iter().flatten().collect(),
+                        from_price_bp: m.from_price.into_iter().flatten().collect(),
                     });
                     report.samples += 1;
                 } else {
@@ -792,9 +1167,8 @@ pub fn sample(
             }
         }
     };
-    for line in reader.lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        for e in replay.line(&line)? {
+    while let Some(events) = feed.next_events()? {
+        for e in events {
             if matches!(e.event, Event::Mark(_)) {
                 continue;
             }
@@ -803,7 +1177,7 @@ pub fn sample(
                 report.first_t_ms.get_or_insert(e.t);
                 report.last_t_ms = Some(e.t);
             }
-            let valid = replay.valid;
+            let valid = feed.valid();
             if matches!(e.event, Event::Invalid | Event::End) {
                 // The level is unknown: every live estimate stops.
                 report.invalidated += (live.len() + pending.len()) as u64;
@@ -813,6 +1187,8 @@ pub fn sample(
                 live.clear();
                 pending.clear();
                 mids.push(e.t, None);
+                last_change = None;
+                last_mid = None;
                 // Markouts whose horizon has not been reached are lost.
                 resolve(&mut markouts, &mids, e.t, &mut samples, &mut report, true);
                 continue;
@@ -839,10 +1215,12 @@ pub fn sample(
                             key,
                             placed_t: l.queue.t0,
                             fill_t: e.t,
+                            price: l.queue.price as f64,
                             mid0: l.mid0,
                             mid_fill,
                             from_placement: vec![None; horizons_ms.len()],
                             from_fill: vec![None; horizons_ms.len()],
+                            from_price: vec![None; horizons_ms.len()],
                         });
                     } else {
                         report.dropped_horizon += 1;
@@ -857,7 +1235,13 @@ pub fn sample(
                 }
                 k += 1;
             }
-            let mid = if valid { replay.book.mid() } else { None };
+            let mid = if valid { feed.book().mid() } else { None };
+            if mid.is_some() && last_mid.is_some() && mid != last_mid {
+                last_change = Some(e.t);
+            }
+            if mid.is_some() {
+                last_mid = mid;
+            }
             mids.push(e.t, mid);
             resolve(&mut markouts, &mids, e.t, &mut samples, &mut report, false);
             if !valid {
@@ -872,20 +1256,26 @@ pub fn sample(
                 }
                 let p = pending.swap_remove(k);
                 let price = p.price;
-                let bid = replay.book.best_bid().map_or(i64::MIN, |b| b.0);
-                let ask = replay.book.best_ask().map_or(i64::MAX, |a| a.0);
+                let book = feed.book();
+                let bid = book.best_bid().map_or(i64::MIN, |b| b.0);
+                let ask = book.best_ask().map_or(i64::MAX, |a| a.0);
                 if (p.side > 0 && price >= ask) || (p.side < 0 && price <= bid) {
                     report.refused_marketable += 1;
                     continue;
                 }
                 report.placed += 1;
+                let level = book.quantity(p.side, price);
+                let lk = format!("{}:{}", p.key.side, p.key.level_ticks);
+                *report.level_quantity_sum.entry(lk.clone()).or_default() += level;
+                *report.level_quantity_count.entry(lk).or_default() += 1;
                 live.push(Live {
-                    queue: Queue::new(
+                    queue: Queue::with_model(
+                        options.queue,
                         p.side,
                         price,
                         qty,
                         e.t,
-                        replay.book.quantity(p.side, price),
+                        level,
                         options.match_ms,
                     ),
                     key: p.key,
@@ -894,11 +1284,17 @@ pub fn sample(
             }
             // New decisions on the sampling grid.
             let due = next_sample.is_none_or(|n| e.t >= n);
-            if due && let Some(mid0) = mid {
+            if due
+                && in_window(e.t)
+                && let Some(mid0) = mid
+            {
                 next_sample = Some(e.t - e.t % options.interval_ms + options.interval_ms);
+                let since = last_change.map(|c| e.t - c.min(e.t));
                 for side in [1i8, -1] {
                     for &level in &options.levels {
-                        if let Some((key, price)) = cell(&replay.book, side, level, &options.bins) {
+                        if let Some((key, price)) =
+                            cell(feed.book(), side, level, &options.bins, since)
+                        {
                             pending.push(Pending {
                                 decided: e.t,
                                 side,
@@ -918,7 +1314,7 @@ pub fn sample(
     for l in &live {
         rested(&mut report, &l.key, now - l.queue.t0.min(now), false);
     }
-    report.replay = replay.stats;
+    report.replay = feed.stats();
     Ok((samples, report))
 }
 
@@ -942,6 +1338,10 @@ pub struct Estimate {
     pub from_placement: mm_core::joint::adverse_selection::Table,
     /// Displacement from the fill mid (what a model fill is valued with).
     pub from_fill: mm_core::joint::adverse_selection::Table,
+    /// Per-fill edge before fees against the order's price (half spread
+    /// plus displacement); absent in estimates written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_price: Option<mm_core::joint::adverse_selection::Table>,
     pub calibration_from_placement: mm_core::joint::adverse_selection::Calibration,
     pub calibration_from_fill: mm_core::joint::adverse_selection::Calibration,
     pub caveats: Vec<String>,
@@ -954,12 +1354,20 @@ pub fn estimate(
     reader: impl std::io::BufRead,
     plan: &EstimatePlan,
 ) -> Result<(Estimate, Vec<Sample>)> {
+    let mut feed = KrakenFeed::new(reader, &plan.sampling.symbol, plan.sampling.tick)?;
+    estimate_feed(&mut feed, plan)
+}
+/// [`estimate`] on any [`Feed`].
+pub fn estimate_feed(
+    feed: &mut (impl Feed + ?Sized),
+    plan: &EstimatePlan,
+) -> Result<(Estimate, Vec<Sample>)> {
     use mm_core::joint::adverse_selection::{self as a, Measure};
     plan.options.validate()?;
     if plan.options.horizons_s != plan.sampling.horizons_s {
         return Err("estimate horizons differ from the sampling horizons".into());
     }
-    let (samples, report) = sample(reader, &plan.sampling)?;
+    let (samples, report) = sample_feed(feed, &plan.sampling)?;
     let plan_bytes = serde_json::to_vec(plan).map_err(|e| e.to_string())?;
     let estimate = Estimate {
         format: ESTIMATE_FORMAT.into(),
@@ -969,10 +1377,11 @@ pub fn estimate(
         sampling: report,
         from_placement: a::table(&samples, Measure::FromPlacement, &plan.options)?,
         from_fill: a::table(&samples, Measure::FromFill, &plan.options)?,
+        from_price: Some(a::table(&samples, Measure::FromPrice, &plan.options)?),
         calibration_from_placement: a::calibrate(&samples, Measure::FromPlacement, &plan.options)?,
         calibration_from_fill: a::calibrate(&samples, Measure::FromFill, &plan.options)?,
         caveats: vec![
-            "Hypothetical orders on a public replay under the conservative queue estimate of tools/market-census/l2book.py: no own queue position, no market impact, no own toxicity (audit D2).".into(),
+            format!("Hypothetical orders on a public replay under the {:?} queue model (Estimate: l2book.py; Back: behind all visible, trades only; Front: first in queue): no market impact, no own toxicity (audit D2).", plan.sampling.queue),
             "Mid-price displacement of the touch mid, not the venue's official mark.".into(),
             "hidden is not conditioned (no filtered posterior per fill); reference_bin is absent without a reference source.".into(),
             "Replay results are not production evidence; not verified against a live venue.".into(),
@@ -1047,16 +1456,15 @@ pub fn release_decisions(
         epsilon_difference: Some(0.0),
         increases_risk: &adds,
     };
-    let mut replay = Replay::new(symbol, tick)?;
+    let mut replay = KrakenFeed::new(reader, symbol, tick)?;
     let mut report = DecisionReport {
         epsilon_a: epsilon,
         ..Default::default()
     };
     let mut mark: Option<f64> = None;
     let mut next: Option<u64> = None;
-    for line in reader.lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        for e in replay.line(&line)? {
+    while let Some(events) = replay.next_events()? {
+        for e in events {
             if let Event::Mark(m) = e.event {
                 mark = Some(m);
             }
@@ -1064,10 +1472,10 @@ pub fn release_decisions(
                 mark = None;
                 continue;
             }
-            if !replay.valid || next.is_some_and(|n| e.t < n) || e.t == 0 {
+            if !replay.valid() || next.is_some_and(|n| e.t < n) || e.t == 0 {
                 continue;
             }
-            let (Some((bid, _)), Some(m)) = (replay.book.best_bid(), mark) else {
+            let (Some((bid, _)), Some(m)) = (replay.book().best_bid(), mark) else {
                 continue;
             };
             next = Some(e.t - e.t % interval_ms + interval_ms);
@@ -1120,6 +1528,71 @@ pub enum Strategy {
     /// the given fee and adverse selection table: a side is quoted only
     /// while the gate admits it. Not the released model's decision.
     Gated,
+    /// The fixed-spread rule filtered by an offline [`ScenarioTable`]:
+    /// a side is quoted only while its scenario cell's conservative
+    /// per-fill edge (against the order's price) exceeds the maker fee and
+    /// the margin. Research only; the kernel has no such gate.
+    ScenarioGated,
+}
+
+/// Offline admission by scenario cell (estimate `from_price` scenario
+/// cells: worst lower bound over the horizons of the per-fill edge before
+/// fees, bp). A cell without a bound is absent: never quoted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScenarioTable {
+    pub estimate_sha256: String,
+    pub bins: Bins,
+    pub cells: BTreeMap<CellKey, f64>,
+}
+impl ScenarioTable {
+    /// From an estimate file's bytes.
+    pub fn of(bytes: &[u8]) -> Result<Self> {
+        let estimate: Estimate = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if estimate.format != ESTIMATE_FORMAT {
+            return Err("not an adverse selection estimate".into());
+        }
+        let table = estimate
+            .from_price
+            .ok_or("the estimate has no from-price table")?;
+        let cells = table
+            .scenario_cells
+            .iter()
+            .filter_map(|c| Some((c.key.clone(), c.worst_lower_bp()?)))
+            .collect();
+        Ok(Self {
+            estimate_sha256: sha256_hex(bytes),
+            bins: estimate.plan.sampling.bins,
+            cells,
+        })
+    }
+    fn admits(
+        &self,
+        book: &Book,
+        side: i8,
+        since_change_ms: Option<u64>,
+        maker_fee_millibp: i64,
+        margin_millibp: i64,
+    ) -> bool {
+        let Some((key, _)) = cell(book, side, 0, &self.bins, since_change_ms) else {
+            return false;
+        };
+        self.cells
+            .get(&key)
+            .is_some_and(|lower| *lower * 1_000.0 > (maker_fee_millibp + margin_millibp) as f64)
+    }
+}
+
+fn default_taker_fee_millibp() -> i64 {
+    4_000
+}
+fn default_block_lengths() -> Vec<usize> {
+    vec![1, 5, 15, 30]
+}
+fn default_queue_models() -> Vec<QueueModel> {
+    vec![QueueModel::Estimate]
+}
+fn default_horizons() -> Vec<f64> {
+    vec![1.0, 5.0, 60.0]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1135,15 +1608,31 @@ pub struct PairedOptions {
     pub latency_ms: u64,
     /// One cost basis for every strategy.
     pub maker_fee_millibp: i64,
-    /// Cost of closing the final inventory, per leg, besides half the spread.
+    /// Taker fee of every forced close (end of the replay, fills assumed
+    /// while the book was unknown). An input assumption, not an account
+    /// rate; default 4 bp.
+    #[serde(default = "default_taker_fee_millibp")]
     pub taker_fee_millibp: i64,
     pub gate_margin_millibp: i64,
     /// Accounting block for the paired differences and the bootstrap.
     pub block_ms: u64,
     pub bootstrap: usize,
     pub seed: u64,
-    /// Markout horizon of the per-fill net value.
+    /// Markout horizon of the headline per-fill net value.
     pub markout_s: f64,
+    /// Horizons of the per-fill net values reported besides it.
+    #[serde(default = "default_horizons")]
+    pub per_fill_horizons_s: Vec<f64>,
+    /// Block lengths (in accounting blocks) of the circular block
+    /// bootstrap; the headline interval is the widest of them.
+    #[serde(default = "default_block_lengths")]
+    pub bootstrap_block_lengths: Vec<usize>,
+    /// Every strategy runs under each queue model.
+    #[serde(default = "default_queue_models")]
+    pub queue_models: Vec<QueueModel>,
+    /// Binance only: the production decoder's integer units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<Units>,
     /// Exchange time window (ms) the strategies quote in; outside it they
     /// only keep marking.
     #[serde(default)]
@@ -1175,22 +1664,42 @@ struct Fill {
 #[derive(Debug, Clone)]
 struct Run {
     strategy: Strategy,
+    queue: QueueModel,
     orders: Book2,
     /// Lots.
     inventory: f64,
     /// Quote currency (price unit x base quantity), fees included.
     cash: f64,
     fees: f64,
+    taker_fees: f64,
     fills: Vec<Fill>,
+    /// Fills assumed while the book was unknown, not yet closed (lots).
+    blind_lots: f64,
+    blind_fills: u64,
+    /// Cash of closing blind fills at the worst visible price, against
+    /// marking them at the mid when they were assumed (quote currency).
+    blind_cost: f64,
     posts: u64,
     refused_marketable: u64,
     gate_refusals: u64,
     /// Marked wealth at the end of each block.
     marks: Vec<f64>,
+    /// Exchange ms spent at each inventory, in orders.
+    inventory_ms: BTreeMap<i64, u64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerFill {
+    pub horizon_s: f64,
+    /// Mean per-fill value at the horizon against the fill price net of the
+    /// maker fee, bp, with its time-block standard error.
+    pub net_bp: Option<f64>,
+    pub net_se_bp: Option<f64>,
+    pub marked: usize,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyReport {
     pub strategy: Strategy,
+    pub queue: QueueModel,
     pub posts: u64,
     pub refused_marketable: u64,
     /// Events at which the gate withheld a side (an evaluation count, not
@@ -1199,36 +1708,58 @@ pub struct StrategyReport {
     pub fills: usize,
     pub buys: usize,
     pub sells: usize,
+    /// Fills assumed because the book became unknown with the order
+    /// resting (or in flight), and what closing them cost.
+    pub blind_fills: u64,
+    pub blind_close_cost: f64,
     pub final_inventory_lots: f64,
     /// Marked to the last mid, fees paid; quote currency.
     pub marked_wealth: f64,
     pub fees: f64,
-    /// Marked wealth less closing the final inventory at half the spread
-    /// plus the taker fee.
+    pub taker_fees: f64,
+    /// Marked wealth less closing the final inventory by sweeping the last
+    /// valid book plus the taker fee.
     pub wealth_after_exit: f64,
-    /// Mean per-fill value at the markout horizon net of the maker fee, bp
-    /// of the fill price, with its time-block standard error.
+    pub wealth_after_exit_per_hour: f64,
+    pub fills_per_hour: f64,
+    /// Headline: per-fill value at `markout_s` net of the maker fee, bp.
     pub per_fill_net_bp: Option<f64>,
     pub per_fill_net_se_bp: Option<f64>,
     pub per_fill_marked: usize,
+    pub per_fill: Vec<PerFill>,
+    /// Share of the window's exchange time at each inventory (in orders).
+    pub inventory_time_share: BTreeMap<i64, f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapInterval {
+    pub block_length: usize,
+    pub interval_95: Option<(f64, f64)>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedDifference {
     pub strategy: Strategy,
     pub baseline: Strategy,
+    pub queue: QueueModel,
     pub blocks: usize,
     /// Mean per-block wealth difference (strategy - baseline), quote
-    /// currency per block, with the 2.5 % / 97.5 % block bootstrap bounds.
+    /// currency per block, with the widest 2.5 % / 97.5 % circular block
+    /// bootstrap bounds over `by_block_length`.
     pub mean_per_block: f64,
+    pub per_hour: f64,
     pub bootstrap_95: Option<(f64, f64)>,
+    pub by_block_length: Vec<BootstrapInterval>,
     /// Sum over the replayed window (not extrapolated to any other span).
     pub total: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedReport {
     pub window_ms: (u64, u64),
+    pub hours: f64,
     pub blocks: usize,
     pub block_ms: u64,
+    pub maker_fee_millibp: i64,
+    /// Input assumption, not an account rate.
+    pub taker_fee_millibp_assumed: i64,
     pub strategies: Vec<StrategyReport>,
     pub paired: Vec<PairedDifference>,
     pub replay: BTreeMap<String, u64>,
@@ -1236,18 +1767,24 @@ pub struct PairedReport {
 }
 
 impl Run {
-    fn new(strategy: Strategy) -> Self {
+    fn new(strategy: Strategy, queue: QueueModel) -> Self {
         Self {
             strategy,
+            queue,
             orders: Book2::default(),
             inventory: 0.0,
             cash: 0.0,
             fees: 0.0,
+            taker_fees: 0.0,
             fills: vec![],
+            blind_lots: 0.0,
+            blind_fills: 0,
+            blind_cost: 0.0,
             posts: 0,
             refused_marketable: 0,
             gate_refusals: 0,
             marks: vec![],
+            inventory_ms: BTreeMap::new(),
         }
     }
     fn slot(&mut self, side: i8) -> &mut Option<Resting> {
@@ -1274,18 +1811,40 @@ impl SplitMix {
     }
 }
 /// 2.5 % and 97.5 % quantiles of the mean of `values` resampled with
-/// replacement (`values` are block totals, so this is a block bootstrap).
+/// replacement one value at a time (block length 1).
 pub fn bootstrap_mean_95(values: &[f64], resamples: usize, seed: u64) -> Option<(f64, f64)> {
-    if values.len() < 2 || resamples < 40 {
+    circular_block_bootstrap_95(values, 1, resamples, seed)
+}
+/// 2.5 % and 97.5 % quantiles of the mean of the series `values` under
+/// the circular block bootstrap (Politis and Romano): each resample
+/// concatenates blocks of `block_length` consecutive values starting at
+/// uniformly drawn positions, wrapping around, cut to the series length.
+/// Longer blocks keep more of the serial dependence (inventory carried
+/// across accounting blocks); `None` when the series is shorter than two
+/// blocks.
+pub fn circular_block_bootstrap_95(
+    values: &[f64],
+    block_length: usize,
+    resamples: usize,
+    seed: u64,
+) -> Option<(f64, f64)> {
+    let n = values.len();
+    if block_length == 0 || n < 2 * block_length || resamples < 40 {
         return None;
     }
-    let mut rng = SplitMix(seed);
+    let mut rng = SplitMix(seed ^ (block_length as u64).wrapping_mul(0x5851_F42D));
     let mut means: Vec<f64> = (0..resamples)
         .map(|_| {
-            (0..values.len())
-                .map(|_| values[rng.below(values.len())])
-                .sum::<f64>()
-                / values.len() as f64
+            let mut sum = 0.0;
+            let mut taken = 0;
+            while taken < n {
+                let start = rng.below(n);
+                for k in 0..block_length.min(n - taken) {
+                    sum += values[(start + k) % n];
+                }
+                taken += block_length.min(n - taken);
+            }
+            sum / n as f64
         })
         .collect();
     means.sort_by(f64::total_cmp);
@@ -1293,13 +1852,63 @@ pub fn bootstrap_mean_95(values: &[f64], resamples: usize, seed: u64) -> Option<
     Some((q(0.025), q(0.975)))
 }
 
-/// Replays `reader` once and runs every strategy on the same events, with
-/// one cost basis. `gate` is required for [`Strategy::Gated`].
+/// Average price of taking `quantity` (base units) from `book` on the
+/// side opposite to `side` (a sell of a long: bids, descending), and
+/// whether the visible depth covered it (the rest is priced at the last
+/// level reached, one tick worse per further lot is not assumed).
+fn sweep(book: &Book, side: i8, quantity: f64) -> Option<(f64, bool)> {
+    let levels: Box<dyn Iterator<Item = (&i64, &f64)>> = if side > 0 {
+        Box::new(book.bids.iter().rev())
+    } else {
+        Box::new(book.asks.iter())
+    };
+    let mut left = quantity;
+    let mut cost = 0.0;
+    let mut last = None;
+    for (p, q) in levels {
+        let take = left.min(*q);
+        cost += take * *p as f64;
+        left -= take;
+        last = Some(*p);
+        if left <= EPS {
+            return Some((cost / quantity, true));
+        }
+    }
+    // Uncovered remainder at the worst level seen (an underestimate of the
+    // cost; flagged).
+    let p = last? as f64;
+    Some(((cost + left * p) / quantity, false))
+}
+
+/// Replays a Kraken Futures recording `reader` once and runs every
+/// strategy on the same events, with one cost basis. `gate` is required
+/// for [`Strategy::Gated`], `scenario` for [`Strategy::ScenarioGated`].
 pub fn paired(
     reader: impl std::io::BufRead,
     options: &PairedOptions,
     strategies: &[Strategy],
     gate: Option<&mm_core::joint::adverse_selection::GateTable>,
+) -> Result<PairedReport> {
+    let mut feed = KrakenFeed::new(reader, &options.symbol, options.tick)?;
+    paired_feed(&mut feed, options, strategies, gate, None)
+}
+
+/// [`paired`] on any [`Feed`]. Unfavourable assumptions, all stated in the
+/// report:
+/// - Orders are hypothetical (no impact) under each of the queue models.
+/// - When the book becomes unknown (disconnect, sequence gap, missed
+///   trades) every resting or in-flight order is assumed filled at its
+///   price; once a book is visible again that position is closed by
+///   taking liquidity at the worse of the last touch before and the sweep
+///   price after, paying the taker fee.
+/// - At the end the inventory is closed by sweeping the last valid book
+///   (never at an assumed zero spread), paying the taker fee.
+pub fn paired_feed(
+    feed: &mut (impl Feed + ?Sized),
+    options: &PairedOptions,
+    strategies: &[Strategy],
+    gate: Option<&mm_core::joint::adverse_selection::GateTable>,
+    scenario: Option<&ScenarioTable>,
 ) -> Result<PairedReport> {
     if options.block_ms == 0
         || options.order_lots <= 0.0
@@ -1307,6 +1916,14 @@ pub fn paired(
         || options.maximum_inventory_lots < options.order_lots
         || options.markout_s.is_nan()
         || options.markout_s <= 0.0
+        || options
+            .per_fill_horizons_s
+            .iter()
+            .any(|h| h.is_nan() || *h <= 0.0)
+        || options.taker_fee_millibp < 0
+        || options.bootstrap_block_lengths.is_empty()
+        || options.bootstrap_block_lengths.contains(&0)
+        || options.queue_models.is_empty()
         || strategies.is_empty()
     {
         return Err("invalid paired baseline options".into());
@@ -1314,30 +1931,52 @@ pub fn paired(
     if strategies.contains(&Strategy::Gated) && gate.is_none() {
         return Err("the gated strategy needs an adverse selection table".into());
     }
-    let markout_ms = (options.markout_s * 1_000.0).round() as u64;
-    let mut replay = Replay::new(&options.symbol, options.tick)?;
+    if strategies.contains(&Strategy::ScenarioGated) && scenario.is_none() {
+        return Err("the scenario-gated strategy needs an estimate".into());
+    }
     let mut mids = Mids::new(u64::MAX / 4);
-    let mut runs: Vec<Run> = strategies.iter().map(|s| Run::new(*s)).collect();
+    let mut runs: Vec<Run> = options
+        .queue_models
+        .iter()
+        .flat_map(|q| strategies.iter().map(move |s| Run::new(*s, *q)))
+        .collect();
     let qty = options.order_lots * options.lot;
+    let taker = options.taker_fee_millibp as f64 / 1e7;
+    let maker = options.maker_fee_millibp as f64 / 1e7;
     let mut first: Option<u64> = None;
     let mut last_t = 0;
     let mut last_mid: Option<f64> = None;
     let mut block_end: Option<u64> = None;
     let mut blocks = 0usize;
+    // The last valid book, and whether the book is unknown since then.
+    let mut last_valid: Option<Book> = None;
+    let mut blind = false;
+    let mut last_change: Option<u64> = None;
+    let mut inventory_clock: Option<u64> = None;
     let in_window =
         |t: u64| options.from_ms.is_none_or(|f| t >= f) && options.until_ms.is_none_or(|u| t < u);
     let mark = |run: &Run, mid: f64| run.cash + run.inventory * options.lot * mid * options.tick;
-    for line in reader.lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        for e in replay.line(&line)? {
+    while let Some(events) = feed.next_events()? {
+        for e in events {
             if matches!(e.event, Event::Mark(_)) {
                 continue;
             }
             let t = e.t;
             last_t = t;
-            if first.is_none() && replay.valid && in_window(t) {
+            if first.is_none() && feed.valid() && in_window(t) {
                 first = Some(t);
                 block_end = Some(t + options.block_ms);
+                inventory_clock = Some(t);
+            }
+            // Time at each inventory (in orders) while in the window.
+            if let Some(c) = inventory_clock
+                && t > c
+            {
+                for run in &mut runs {
+                    let k = (run.inventory / options.order_lots).round() as i64;
+                    *run.inventory_ms.entry(k).or_default() += t - c;
+                }
+                inventory_clock = in_window(t).then_some(t);
             }
             // Blocks close on the last mid before their end.
             while let (Some(end), Some(mid)) = (block_end, last_mid) {
@@ -1355,11 +1994,39 @@ pub fn paired(
                 }
             }
             if matches!(e.event, Event::Invalid | Event::End) {
-                // Unknown book: every order is assumed cancelled at once
-                // (optimistic for the strategies: no fill while blind).
+                // Unknown book: every resting or in-flight order is assumed
+                // filled at its price (unfavourable: the fills a blind
+                // order gets are the adverse ones), to be closed at the
+                // worst visible price once the book is known again.
                 for run in &mut runs {
-                    run.orders = Book2::default();
+                    for side in [1i8, -1] {
+                        let Some(order) = run.slot(side).take() else {
+                            continue;
+                        };
+                        let remaining = order.queue.as_ref().map_or(qty, Queue::remaining);
+                        if remaining <= EPS {
+                            continue;
+                        }
+                        let notional = remaining * order.price as f64 * options.tick;
+                        let fee = notional * maker;
+                        run.cash -= f64::from(side) * notional + fee;
+                        run.fees += fee;
+                        let lots = f64::from(side) * remaining / options.lot;
+                        run.inventory += lots;
+                        run.blind_lots += lots;
+                        run.blind_fills += 1;
+                        if let Some(mid) = last_mid {
+                            // Marked at the mid now; the close settles the rest.
+                            run.blind_cost -=
+                                lots * options.lot * (mid - order.price as f64) * options.tick;
+                        }
+                    }
                 }
+                if !blind {
+                    last_valid = last_valid.or_else(|| Some(feed.book().clone()));
+                }
+                blind = true;
+                last_change = None;
                 mids.push(t, None);
                 continue;
             }
@@ -1379,7 +2046,7 @@ pub fn paired(
                                 *slot = None;
                             }
                             let notional = f * price as f64 * options.tick;
-                            let fee = notional * options.maker_fee_millibp as f64 / 1e7;
+                            let fee = notional * maker;
                             run.cash -= f64::from(side) * notional + fee;
                             run.fees += fee;
                             run.inventory += f64::from(side) * lots;
@@ -1392,27 +2059,75 @@ pub fn paired(
                     }
                 }
             }
-            let mid = if replay.valid {
-                replay.book.mid()
-            } else {
-                None
-            };
+            let valid = feed.valid();
+            let mid = if valid { feed.book().mid() } else { None };
+            if mid.is_some() && last_mid.is_some() && mid != last_mid && !blind {
+                last_change = Some(t);
+            }
             mids.push(t, mid);
             if mid.is_some() {
                 last_mid = mid;
             }
-            if !replay.valid {
+            if !valid || mid.is_none() {
                 continue;
             }
-            let (Some((bid, bq)), Some((ask, aq))) =
-                (replay.book.best_bid(), replay.book.best_ask())
-            else {
+            // The book is known again: close what was assumed filled while
+            // it was not, at the worse of the touch before and the sweep now.
+            if blind {
+                let before = last_valid.take();
+                for run in &mut runs {
+                    // Only the part of the blind fills that adds to the
+                    // position is exposure to close; a blind fill that
+                    // reduced the position leaves nothing to close.
+                    let close = if run.blind_lots * run.inventory > 0.0 {
+                        run.blind_lots.signum() * run.blind_lots.abs().min(run.inventory.abs())
+                    } else {
+                        0.0
+                    };
+                    run.blind_lots = close;
+                    if run.blind_lots.abs() <= EPS {
+                        run.blind_lots = 0.0;
+                        continue;
+                    }
+                    let side = if run.blind_lots > 0.0 { 1i8 } else { -1 };
+                    let quantity = run.blind_lots.abs() * options.lot;
+                    let now = sweep(feed.book(), side, quantity).map(|x| x.0);
+                    let then = before.as_ref().and_then(|b| {
+                        if side > 0 {
+                            b.best_bid().map(|x| x.0 as f64)
+                        } else {
+                            b.best_ask().map(|x| x.0 as f64)
+                        }
+                    });
+                    let price = match (now, then) {
+                        (Some(a), Some(b)) if side > 0 => a.min(b),
+                        (Some(a), Some(b)) => a.max(b),
+                        (Some(a), None) | (None, Some(a)) => a,
+                        (None, None) => continue,
+                    };
+                    let notional = quantity * price * options.tick;
+                    let fee = notional * taker;
+                    run.cash += f64::from(side) * notional - fee;
+                    run.taker_fees += fee;
+                    if let Some(m) = mid {
+                        run.blind_cost +=
+                            run.blind_lots * options.lot * (m - price) * options.tick + fee;
+                    }
+                    run.inventory -= run.blind_lots;
+                    run.blind_lots = 0.0;
+                }
+                blind = false;
+            }
+            let book = feed.book();
+            let (Some((bid, bq)), Some((ask, aq))) = (book.best_bid(), book.best_ask()) else {
                 continue;
             };
+            let since = last_change.map(|c| t - c.min(t));
             let quoting = in_window(t);
             for run in &mut runs {
                 // Activate posts in flight.
                 for side in [1i8, -1] {
+                    let model = run.queue;
                     let slot = run.slot(side);
                     if let Some(order) = slot
                         && order.queue.is_none()
@@ -1422,12 +2137,13 @@ pub fn paired(
                             *slot = None;
                             run.refused_marketable += 1;
                         } else {
-                            order.queue = Some(Queue::new(
+                            order.queue = Some(Queue::with_model(
+                                model,
                                 side,
                                 order.price,
                                 qty,
                                 t,
-                                replay.book.quantity(side, order.price),
+                                book.quantity(side, order.price),
                                 options.match_ms,
                             ));
                         }
@@ -1476,6 +2192,22 @@ pub fn paired(
                                 None
                             }
                         }
+                        Strategy::ScenarioGated => {
+                            if scenario.is_some_and(|s| {
+                                s.admits(
+                                    book,
+                                    side,
+                                    since,
+                                    options.maker_fee_millibp,
+                                    options.gate_margin_millibp,
+                                )
+                            }) {
+                                Some(touch)
+                            } else {
+                                run.gate_refusals += 1;
+                                None
+                            }
+                        }
                     }
                 };
                 let wants = [(1i8, desired(1)), (-1i8, desired(-1))];
@@ -1500,31 +2232,69 @@ pub fn paired(
                     }
                 }
             }
+            last_valid = None;
         }
     }
     let first = first.ok_or("no valid book in the replay window")?;
     let final_mid = last_mid.ok_or("no mid in the replay")?;
-    // The last, partial block closes at the end of the replay.
-    if block_end.is_some() {
+    let end_t = options.until_ms.map_or(last_t, |u| u.min(last_t));
+    if let Some(c) = inventory_clock
+        && end_t > c
+    {
         for run in &mut runs {
-            let w = mark(run, final_mid);
+            let k = (run.inventory / options.order_lots).round() as i64;
+            *run.inventory_ms.entry(k).or_default() += end_t - c;
+        }
+    }
+    // Close the whole inventory on the last book that was valid (a blind
+    // remainder at the worse of its touch and that sweep, as above).
+    let final_book = if feed.valid() {
+        Some(feed.book().clone())
+    } else {
+        last_valid.clone()
+    };
+    let exit_value = |run: &Run| -> Result<(f64, f64)> {
+        if run.inventory.abs() <= EPS {
+            return Ok((0.0, 0.0));
+        }
+        let book = final_book
+            .as_ref()
+            .ok_or("no valid book to close the final inventory on")?;
+        let side = if run.inventory > 0.0 { 1i8 } else { -1 };
+        let quantity = run.inventory.abs() * options.lot;
+        let (price, _) = sweep(book, side, quantity).ok_or("empty book at the end")?;
+        let notional = quantity * price * options.tick;
+        let fee = notional * taker;
+        // Cash received (sell) or paid (buy) at the sweep, against marking
+        // the inventory at the final mid.
+        let cost = f64::from(side) * quantity * (final_mid - price) * options.tick + fee;
+        Ok((cost, fee))
+    };
+    // The last, partial block closes at the end of the replay, after the
+    // forced close.
+    let exits: Vec<(f64, f64)> = runs.iter().map(exit_value).collect::<Result<_>>()?;
+    if block_end.is_some() || blocks == 0 {
+        for (run, (cost, _)) in runs.iter_mut().zip(&exits) {
+            let w = mark(run, final_mid) - cost;
             run.marks.push(w);
         }
         blocks += 1;
+    } else {
+        for (run, (cost, _)) in runs.iter_mut().zip(&exits) {
+            if let Some(last) = run.marks.last_mut() {
+                *last -= cost;
+            }
+        }
     }
-    let touch_half_spread = |b: &Book| {
-        b.best_bid()
-            .zip(b.best_ask())
-            .map(|((b, _), (a, _))| (a - b) as f64 / 2.0)
-            .unwrap_or(0.0)
-    };
-    let half = touch_half_spread(&replay.book);
-    let markout = |run: &Run| -> (Option<f64>, Option<f64>, usize) {
+    let hours = (end_t.saturating_sub(first)) as f64 / 3.6e6;
+    let per_hour = |x: f64| if hours > 0.0 { x / hours } else { f64::NAN };
+    let per_fill = |run: &Run, horizon_s: f64| -> PerFill {
+        let ms = (horizon_s * 1_000.0).round() as u64;
         let mut values = Vec::new();
         let mut blocks_of = Vec::new();
         for f in &run.fills {
-            if let Some(mid) = mids.at(f.t + markout_ms)
-                && f.t + markout_ms <= last_t
+            if let Some(mid) = mids.at(f.t + ms)
+                && f.t + ms <= last_t
             {
                 let v = f64::from(f.side) * (mid - f.price as f64) / f.price as f64 * 1e4
                     - options.maker_fee_millibp as f64 / 1_000.0;
@@ -1533,35 +2303,60 @@ pub fn paired(
             }
         }
         if values.is_empty() {
-            return (None, None, 0);
+            return PerFill {
+                horizon_s,
+                net_bp: None,
+                net_se_bp: None,
+                marked: 0,
+            };
         }
         let m = values.iter().sum::<f64>() / values.len() as f64;
         let se = mm_core::joint::adverse_selection::block_standard_error(&values, &blocks_of);
-        (Some(m), se, values.len())
+        PerFill {
+            horizon_s,
+            net_bp: Some(m),
+            net_se_bp: se,
+            marked: values.len(),
+        }
     };
     let strategies_report: Vec<StrategyReport> = runs
         .iter()
-        .map(|run| {
+        .zip(&exits)
+        .map(|(run, (cost, fee))| {
             let marked = mark(run, final_mid);
-            let exit_notional = run.inventory.abs() * options.lot * final_mid * options.tick;
-            let exit = run.inventory.abs() * options.lot * half * options.tick
-                + exit_notional * options.taker_fee_millibp as f64 / 1e7;
-            let (net, se, n) = markout(run);
+            let headline = per_fill(run, options.markout_s);
+            let total_ms: u64 = run.inventory_ms.values().sum();
             StrategyReport {
                 strategy: run.strategy,
+                queue: run.queue,
                 posts: run.posts,
                 refused_marketable: run.refused_marketable,
                 gate_refusals: run.gate_refusals,
                 fills: run.fills.len(),
                 buys: run.fills.iter().filter(|f| f.side > 0).count(),
                 sells: run.fills.iter().filter(|f| f.side < 0).count(),
+                blind_fills: run.blind_fills,
+                blind_close_cost: run.blind_cost,
                 final_inventory_lots: run.inventory,
                 marked_wealth: marked,
                 fees: run.fees,
-                wealth_after_exit: marked - exit,
-                per_fill_net_bp: net,
-                per_fill_net_se_bp: se,
-                per_fill_marked: n,
+                taker_fees: run.taker_fees + fee,
+                wealth_after_exit: marked - cost,
+                wealth_after_exit_per_hour: per_hour(marked - cost),
+                fills_per_hour: per_hour(run.fills.len() as f64),
+                per_fill_net_bp: headline.net_bp,
+                per_fill_net_se_bp: headline.net_se_bp,
+                per_fill_marked: headline.marked,
+                per_fill: options
+                    .per_fill_horizons_s
+                    .iter()
+                    .map(|h| per_fill(run, *h))
+                    .collect(),
+                inventory_time_share: run
+                    .inventory_ms
+                    .iter()
+                    .map(|(k, ms)| (*k, *ms as f64 / total_ms.max(1) as f64))
+                    .collect(),
             }
         })
         .collect();
@@ -1580,34 +2375,63 @@ pub fn paired(
     let mut paired = Vec::new();
     for (i, a) in runs.iter().enumerate() {
         for b in runs.iter().take(i) {
+            if a.queue != b.queue {
+                continue;
+            }
             let (da, db) = (increments(a), increments(b));
             let d: Vec<f64> = da.iter().zip(&db).map(|(x, y)| x - y).collect();
             if d.is_empty() {
                 continue;
             }
+            let by_block_length: Vec<BootstrapInterval> = options
+                .bootstrap_block_lengths
+                .iter()
+                .map(|l| BootstrapInterval {
+                    block_length: *l,
+                    interval_95: circular_block_bootstrap_95(
+                        &d,
+                        *l,
+                        options.bootstrap,
+                        options.seed,
+                    ),
+                })
+                .collect();
+            let widest = by_block_length
+                .iter()
+                .filter_map(|b| b.interval_95)
+                .reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)));
+            let total: f64 = d.iter().sum();
             paired.push(PairedDifference {
                 strategy: a.strategy,
                 baseline: b.strategy,
+                queue: a.queue,
                 blocks: d.len(),
-                mean_per_block: d.iter().sum::<f64>() / d.len() as f64,
-                bootstrap_95: bootstrap_mean_95(&d, options.bootstrap, options.seed),
-                total: d.iter().sum(),
+                mean_per_block: total / d.len() as f64,
+                per_hour: per_hour(total),
+                bootstrap_95: widest,
+                by_block_length,
+                total,
             });
         }
     }
     Ok(PairedReport {
-        window_ms: (first, last_t),
+        window_ms: (first, end_t),
+        hours,
         blocks,
         block_ms: options.block_ms,
+        maker_fee_millibp: options.maker_fee_millibp,
+        taker_fee_millibp_assumed: options.taker_fee_millibp,
         strategies: strategies_report,
         paired,
-        replay: replay.stats,
+        replay: feed.stats(),
         caveats: vec![
-            "Upper bound: the hypothetical orders are not in the replayed queue and have no market impact; our own queue position, toxicity and impact are unknown (audit D2).".into(),
-            "Fills follow the conservative queue estimate of tools/market-census/l2book.py; a post is live only after latency_ms and a cancel takes latency_ms.".into(),
-            "Totals cover the replayed window only; no per-day or annual figure is implied.".into(),
+            "Hypothetical orders: not in the replayed queue, no market impact; our own queue position, toxicity and impact are unknown (audit D2). Front is the favourable and Back the unfavourable bound of the per-fill value; neither bounds the total, which also scales with the number of fills.".into(),
+            "A post is live only after latency_ms and a cancel takes latency_ms.".into(),
+            "While the book is unknown every resting or in-flight order is assumed filled at its price and closed, once a book is visible, at the worse of the touch before and the sweep after, paying the taker fee.".into(),
+            "The final inventory is closed by sweeping the last valid book and paying the taker fee; the taker fee is an input assumption (taker_fee_millibp_assumed), not an account rate.".into(),
+            "Totals and per-hour figures cover the replayed window only; no per-day or annual figure is implied.".into(),
             "Replay or synthetic results are not production evidence; not verified against a live venue.".into(),
-            "Gated is the fixed-spread rule filtered by the kernel admission gate, not the released model's decision.".into(),
+            "Gated is the fixed-spread rule filtered by the kernel admission gate, not the released model's decision; ScenarioGated filters by an offline scenario table the kernel does not have.".into(),
         ],
     })
 }
@@ -1758,6 +2582,7 @@ mod tests {
             spread_cap: 2,
             volume_lots: vec![5.0],
             reference_bp: vec![],
+            since_change_ms: vec![],
         }
     }
     fn sampling() -> SamplingOptions {
@@ -1773,6 +2598,10 @@ mod tests {
             latency_ms: 0,
             horizons_s: vec![1.0, 2.0],
             bins: bins(),
+            queue: QueueModel::Estimate,
+            units: None,
+            from_ms: None,
+            until_ms: None,
         }
     }
 
@@ -1866,6 +2695,10 @@ mod tests {
             bootstrap: 200,
             seed: 1,
             markout_s: 1.0,
+            per_fill_horizons_s: vec![1.0],
+            bootstrap_block_lengths: vec![1, 2],
+            queue_models: vec![QueueModel::Estimate],
+            units: None,
             from_ms: None,
             until_ms: None,
         }
@@ -1923,7 +2756,7 @@ mod tests {
             .find(|d| d.strategy == Strategy::Gated && d.baseline == Strategy::FixedSpread)
             .unwrap();
         assert!(d.total > 0.0);
-        assert!(r.caveats.iter().any(|c| c.contains("Upper bound")));
+        assert!(r.caveats.iter().any(|c| c.contains("Hypothetical orders")));
         // A favourable cell admits the touch, and the gated rule then
         // trades like the fixed-spread one.
         let table = gate(20_000);
@@ -1944,5 +2777,285 @@ mod tests {
         let (lo, hi) = bootstrap_mean_95(&v, 1_000, 7).unwrap();
         assert!(lo < 4.5 && 4.5 < hi && hi - lo < 2.0, "{lo} {hi}");
         assert!(bootstrap_mean_95(&[1.0], 1_000, 7).is_none());
+    }
+
+    // Queue bounds: Front is filled by the first trade at its price; Back
+    // only once trades have eaten everything visible at placement, never
+    // advanced by cancellations; Estimate charges cancellations not
+    // matched by a trade to the queue behind first, then ahead.
+    #[test]
+    fn the_queue_bounds_bracket_the_estimate() {
+        let mut front = Queue::with_model(QueueModel::Front, 1, 100, 1.0, 0, 10.0, 100);
+        assert_eq!(front.on_trade(1, 100, 0.5, -1, true, 1), 0.5);
+        let mut back = Queue::with_model(QueueModel::Back, 1, 100, 1.0, 0, 10.0, 100);
+        let mut estimate = Queue::new(1, 100, 1.0, 0, 10.0, 100);
+        for q in [&mut back, &mut estimate] {
+            // 8 cancelled (no trade within match_ms), then 3 trade.
+            q.on_level(2.0, 10);
+            q.finish(10);
+        }
+        assert_eq!(back.ahead(), 10.0);
+        assert_eq!(estimate.ahead(), 2.0);
+        assert_eq!(estimate.on_trade(500, 100, 3.0, -1, true, 500), 1.0);
+        assert_eq!(back.on_trade(500, 100, 3.0, -1, true, 500), 0.0);
+        assert_eq!(back.ahead(), 7.0);
+        // A trade through the price fills every model.
+        assert_eq!(back.on_trade(600, 99, 0.1, -1, true, 600), 1.0);
+    }
+
+    // The circular block bootstrap on a series with long runs: one-value
+    // blocks ignore the runs and give a narrower interval than long ones.
+    #[test]
+    fn longer_bootstrap_blocks_widen_the_interval_of_a_dependent_series() {
+        let v: Vec<f64> = (0..120)
+            .map(|i| if (i / 20) % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let short = circular_block_bootstrap_95(&v, 1, 2_000, 3).unwrap();
+        let long = circular_block_bootstrap_95(&v, 20, 2_000, 3).unwrap();
+        assert!(
+            long.1 - long.0 > 1.5 * (short.1 - short.0),
+            "{short:?} {long:?}"
+        );
+        assert!(circular_block_bootstrap_95(&v, 61, 2_000, 3).is_none());
+    }
+
+    // An order resting when the book becomes unknown is assumed filled. The
+    // part of those fills that adds to the position is closed at the worse
+    // of the touch before and the book after, paying the taker fee; a fill
+    // that flattens the position leaves nothing to close.
+    #[test]
+    fn blind_fills_are_charged_against_the_strategy() {
+        let gap = || {
+            serde_json::json!({"c": 1, "w": 2_000_000_000u64, "m": 2_000_000_000u64, "mk": "gap"})
+                .to_string()
+        };
+        let mut o = paired_options();
+        o.maker_fee_millibp = 0;
+        o.taker_fee_millibp = 4_000;
+        o.maximum_inventory_lots = 1.0;
+        let run = |lines: Vec<String>, strategy: Strategy, gate: Option<&GateTable>| {
+            let r = paired(
+                std::io::Cursor::new(lines.join("\n")),
+                &o,
+                &[strategy],
+                gate,
+            )
+            .unwrap();
+            assert_eq!(r.taker_fee_millibp_assumed, 4_000);
+            r.strategies[0].clone()
+        };
+        // Both sides resting from flat: both assumed filled, flat again.
+        let fixed = run(
+            vec![
+                line(
+                    snap(1, &[(10_000.0, 2.0)], &[(10_001.0, 2.0)], 1_000),
+                    1_000,
+                ),
+                line(delta(2, "buy", 9_999.0, 2.0, 1_100), 1_100),
+                gap(),
+                line(snap(10, &[(9_990.0, 2.0)], &[(9_991.0, 2.0)], 3_000), 3_000),
+            ],
+            Strategy::FixedSpread,
+            None,
+        );
+        assert_eq!((fixed.blind_fills, fixed.fills), (2, 0));
+        assert!(fixed.final_inventory_lots.abs() < 1e-12);
+        assert!((fixed.wealth_after_exit - 1.0).abs() < 1e-9, "{fixed:?}");
+        // Long 1 from a measured fill; the ask is assumed filled blind and
+        // flattens: bought 10000, sold 10001, nothing to close.
+        let fixed = run(
+            vec![
+                line(
+                    snap(1, &[(10_000.0, 2.0)], &[(10_001.0, 2.0)], 1_000),
+                    1_000,
+                ),
+                line(delta(2, "buy", 9_998.0, 1.0, 1_010), 1_010),
+                line(trade(1, "sell", 10_000.0, 5.0, 1_050), 1_050),
+                line(delta(3, "buy", 9_997.0, 1.0, 1_100), 1_100),
+                gap(),
+                line(snap(10, &[(9_990.0, 2.0)], &[(9_992.0, 2.0)], 3_000), 3_000),
+            ],
+            Strategy::FixedSpread,
+            None,
+        );
+        assert_eq!((fixed.fills, fixed.blind_fills), (1, 1));
+        assert!(fixed.final_inventory_lots.abs() < 1e-12);
+        assert!((fixed.wealth_after_exit - 1.0).abs() < 1e-9, "{fixed:?}");
+        // Only the bid admitted: it is assumed filled blind and closed at
+        // 9990 (the book after; worse than the 10000 touch before), 4 bp.
+        let mut bid_only = gate(20_000);
+        bid_only.cells.retain(|c| c.side > 0);
+        let gated = run(
+            vec![
+                line(
+                    snap(1, &[(10_000.0, 2.0)], &[(10_001.0, 2.0)], 1_000),
+                    1_000,
+                ),
+                line(delta(2, "buy", 9_998.0, 1.0, 1_010), 1_010),
+                gap(),
+                line(
+                    snap(10, &[(9_990.0, 2.0)], &[(10_001.0, 2.0)], 3_000),
+                    3_000,
+                ),
+            ],
+            Strategy::Gated,
+            Some(&bid_only),
+        );
+        assert_eq!((gated.fills, gated.blind_fills), (0, 1));
+        assert!(gated.final_inventory_lots.abs() < 1e-12, "{gated:?}");
+        let expected = -10.0 - 9_990.0 * 4e-4;
+        assert!(
+            (gated.wealth_after_exit - expected).abs() < 1e-6,
+            "{gated:?}"
+        );
+    }
+
+    // The end of the replay closes a long by selling into the bids of the
+    // last book (sweeping two levels), paying the taker fee.
+    #[test]
+    fn the_final_inventory_is_swept_at_the_taker_fee() {
+        let lines = [
+            line(
+                snap(
+                    1,
+                    &[(10_000.0, 0.5), (9_998.0, 5.0)],
+                    &[(10_002.0, 2.0)],
+                    1_000,
+                ),
+                1_000,
+            ),
+            line(delta(2, "buy", 9_997.0, 1.0, 1_010), 1_010),
+            line(trade(1, "sell", 9_999.0, 5.0, 1_050), 1_050),
+            line(delta(3, "sell", 10_003.0, 2.0, 1_100), 1_100),
+        ];
+        let mut o = paired_options();
+        o.maker_fee_millibp = 0;
+        o.taker_fee_millibp = 4_000;
+        let r = paired(
+            std::io::Cursor::new(lines.join("\n")),
+            &o,
+            &[Strategy::FixedSpread],
+            None,
+        )
+        .unwrap();
+        let fixed = &r.strategies[0];
+        assert_eq!(fixed.fills, 1);
+        assert_eq!(fixed.final_inventory_lots, 1.0);
+        // Bought 1 at 10000 (filled through); sells 0.5 at 10000 and 0.5 at
+        // 9998 (average 9999, the 9997 level is not reached); fee 4 bp of 9999.
+        let expected = -1.0 - 9_999.0 * 4e-4;
+        assert!(
+            (fixed.wealth_after_exit - expected).abs() < 1e-6,
+            "{fixed:?}"
+        );
+        assert!(fixed.wealth_after_exit < fixed.marked_wealth);
+    }
+
+    // A real Binance DOGEUSDC excerpt through the production decoder: the
+    // replay book is the canonical book after every record, the bridge to
+    // the snapshot holds, and a removed diff invalidates the book.
+    #[test]
+    fn the_binance_feed_mirrors_the_production_book() {
+        const DOGE: &str = include_str!(
+            "../tests/fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson"
+        );
+        let units = Units {
+            price_decimals: 6,
+            quantity_decimals: 0,
+            tick: 10,
+            lot: 1,
+        };
+        let check = |text: String| -> (u64, u64, bool) {
+            let mut feed = BinanceFeed::new(
+                std::io::Cursor::new(text),
+                std::io::Cursor::new(String::new()),
+                "DOGEUSDC",
+                units.clone(),
+            )
+            .unwrap();
+            let (mut deltas, mut invalid) = (0, 0);
+            while let Some(events) = feed.next_events().unwrap() {
+                for e in &events {
+                    match e.event {
+                        Event::Delta(..) => deltas += 1,
+                        Event::Invalid => invalid += 1,
+                        _ => {}
+                    }
+                }
+                if feed.valid() {
+                    let c = feed.canonical();
+                    let bids: Vec<(i64, f64)> =
+                        c.bids.iter().map(|(p, q)| (p / 10, *q as f64)).collect();
+                    let mine: Vec<(i64, f64)> =
+                        feed.book().bids.iter().map(|(p, q)| (*p, *q)).collect();
+                    assert_eq!(bids, mine);
+                    let asks: Vec<(i64, f64)> =
+                        c.asks.iter().map(|(p, q)| (p / 10, *q as f64)).collect();
+                    let mine: Vec<(i64, f64)> =
+                        feed.book().asks.iter().map(|(p, q)| (*p, *q)).collect();
+                    assert_eq!(asks, mine);
+                }
+            }
+            (deltas, invalid, feed.valid())
+        };
+        let (deltas, invalid, valid) = check(DOGE.to_owned());
+        assert!(deltas > 50, "{deltas}");
+        assert_eq!(invalid, 0);
+        assert!(valid);
+        // Remove one diff after the snapshot marker: a pu gap there.
+        let lines: Vec<&str> = DOGE.lines().collect();
+        let marker = lines
+            .iter()
+            .position(|l| l.contains("\"mk\":\"snapshot\""))
+            .unwrap();
+        let last_diff = lines
+            .iter()
+            .rposition(|l| l.contains("depthUpdate"))
+            .unwrap();
+        assert!(last_diff > marker + 2);
+        let cut: Vec<&str> = lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != last_diff - 1 || !lines[*i].contains("depthUpdate"))
+            .map(|(_, l)| *l)
+            .collect();
+        let (_, invalid, valid) = check(cut.join("\n"));
+        assert!(invalid >= 1 || lines[last_diff - 1].contains("bookTicker"));
+        let _ = valid;
+    }
+
+    // Decisions outside [from_ms, until_ms) are not taken, and a fill whose
+    // horizon reaches until_ms is dropped (no estimate reads a later
+    // segment's prices). The time since the last mid change is binned.
+    #[test]
+    fn the_sampling_window_keeps_the_estimate_off_later_prices() {
+        let lines = [
+            line(snap(1, &[(100.0, 2.0)], &[(101.0, 2.0)], 1_000), 1_000),
+            line(delta(2, "buy", 100.0, 2.0, 1_100), 1_100),
+            line(trade(1, "sell", 100.0, 3.0, 1_200), 1_200),
+            line(delta(3, "buy", 100.0, 0.0, 1_201), 1_201),
+            line(delta(4, "buy", 99.0, 4.0, 1_202), 1_202),
+            line(delta(5, "sell", 100.0, 1.0, 1_203), 1_203),
+            line(delta(6, "sell", 101.0, 0.0, 1_204), 1_204),
+            line(delta(7, "buy", 98.0, 1.0, 3_500), 3_500),
+        ];
+        let text = lines.join("\n");
+        let mut o = sampling();
+        o.until_ms = Some(3_000);
+        let (samples, report) = sample(std::io::Cursor::new(text.clone()), &o).unwrap();
+        assert!(samples.is_empty());
+        assert_eq!(report.dropped_window, 1, "{report:?}");
+        let mut o = sampling();
+        o.from_ms = Some(1_500);
+        let (samples, _) = sample(std::io::Cursor::new(text.clone()), &o).unwrap();
+        assert!(samples.iter().all(|s| s.time_ns >= 1_500_000_000));
+        let mut o = sampling();
+        o.bins.since_change_ms = vec![100];
+        let (samples, _) = sample(std::io::Cursor::new(text), &o).unwrap();
+        // The only fill was decided right after the snapshot: unknown.
+        assert_eq!(samples[0].key.since_change_bin, None);
+        assert_eq!(samples[0].from_price_bp.len(), 2);
+        // Edge from the order's price 100 to the mid 99.5 at both horizons.
+        assert!((samples[0].from_price_bp[0] - (-0.5 / 100.0 * 1e4)).abs() < 1e-9);
     }
 }

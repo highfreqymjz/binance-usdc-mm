@@ -591,6 +591,7 @@ pub(crate) mod tests {
             sampling: Default::default(),
             from_placement: a::table(samples, Measure::FromPlacement, &options).unwrap(),
             from_fill: a::table(samples, Measure::FromFill, &options).unwrap(),
+            from_price: None,
             calibration_from_placement: a::calibrate(samples, Measure::FromPlacement, &options)
                 .unwrap(),
             calibration_from_fill: a::calibrate(samples, Measure::FromFill, &options).unwrap(),
@@ -608,10 +609,12 @@ pub(crate) mod tests {
                 volume_bin: Some(0),
                 reference_bin: None,
                 hidden: None,
+                since_change_bin: None,
             },
             time_ns: t,
             from_placement_bp: vec![v, v],
             from_fill_bp: vec![v - 1.0, v - 2.0],
+            from_price_bp: vec![],
         }
     }
 

@@ -459,15 +459,69 @@ pub fn replay_l2(
                 continue;
             }
         };
-        let product = serde_json::from_slice::<serde_json::Value>(&raw)
-            .ok()
+        let message = serde_json::from_slice::<serde_json::Value>(&raw).ok();
+        let product = message
+            .as_ref()
             .and_then(|r| r["product_id"].as_str().map(str::to_owned));
         if product.is_some_and(|p| p != symbol) {
+            continue;
+        }
+        // A delta never revalidates an invalid book (only a snapshot does),
+        // and production restarts the connection instead of feeding it more
+        // deltas: committing one BookInvalid frame per delta until the
+        // recorder's resubscription made long invalid stretches the
+        // dominant export cost. Skipped, counted; the dataset is unchanged
+        // (an unhealthy book yields no record either way).
+        if exporter.engine.state().book.invalid.is_some()
+            && message
+                .as_ref()
+                .is_some_and(|r| r["feed"].as_str() == Some("book"))
+        {
+            count(&mut exporter.breaks, "skipped_book_delta_while_invalid");
             continue;
         }
         exporter.public(&raw, m)?;
     }
     Ok(())
+}
+
+/// Replays a Binance USD-M recording (the `bn` and `bnm` source files of
+/// one recorder run, decompressed) through [`crate::binance_recording`]:
+/// merged by receive clock, one symbol, depth held until a REST snapshot
+/// (production snapshot discipline), every message verbatim into the
+/// session. A `/public` disconnect is a session disconnect; missed trades
+/// (`/market` reconnect, aggregate id gap) end the sequence, since the
+/// observation stream is incomplete there.
+pub fn replay_binance(
+    exporter: &mut Exporter,
+    public: impl std::io::BufRead,
+    market: impl std::io::BufRead,
+    symbol: &str,
+    maximum_records: Option<u64>,
+) -> Result<crate::binance_recording::ReaderReport> {
+    use crate::binance_recording::{Reader, Record};
+    let mut reader = Reader::new(public, market, symbol);
+    loop {
+        if maximum_records.is_some_and(|m| exporter.replayed >= m) {
+            count(&mut exporter.breaks, "maximum_records_reached");
+            break;
+        }
+        let invalid = exporter.engine.state().book.invalid.is_some();
+        let Some(record) = reader.next(invalid)? else {
+            break;
+        };
+        match record {
+            Record::Public {
+                raw, receive_ns, ..
+            } => exporter.public(&raw, receive_ns)?,
+            Record::Disconnect { .. } => {
+                exporter.disconnect()?;
+                count(&mut exporter.breaks, "public_disconnect");
+            }
+            Record::MarketGap { reason, .. } => exporter.restart(&format!("market_gap_{reason}")),
+        }
+    }
+    Ok(reader.report)
 }
 
 /// Replays an evidence WAL of a public run (all segments in chain order,

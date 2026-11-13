@@ -196,15 +196,20 @@ enum Mode {
         adverse_selection: Option<PathBuf>,
     },
     /// Offline: adverse selection of hypothetical passive orders on a
-    /// record_l2.py Kraken Futures recording (decompressed ndjson, `-` for
-    /// stdin). Writes the estimate, and the kernel's fee gate table naming
-    /// the estimate file's sha256. Never connects or authenticates.
+    /// record_l2.py recording (decompressed ndjson, `-` for stdin): Kraken
+    /// Futures (`--l2`), or Binance USD-M (`--l2` the `bn` file, `--market`
+    /// the `bnm` file, through the production decoder). Writes the
+    /// estimate, and the kernel's fee gate table naming the estimate file's
+    /// sha256. Never connects or authenticates.
     MarkoutEstimate {
         /// `passive_replay::EstimatePlan`.
         #[arg(long)]
         plan: PathBuf,
         #[arg(long)]
         l2: PathBuf,
+        /// Binance: the `/market` source file (aggTrade, markPrice).
+        #[arg(long)]
+        market: Option<PathBuf>,
         /// New file for the estimate.
         #[arg(long)]
         output: PathBuf,
@@ -238,19 +243,26 @@ enum Mode {
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
     },
-    /// Offline: paired baselines on one record_l2.py Kraken Futures
-    /// recording: no-trade, fixed-spread, inventory-sensitive and the
-    /// gated rule with one cost basis, with block bootstrap intervals of the
-    /// paired differences. Upper bound (no own queue or impact).
+    /// Offline: paired baselines on one record_l2.py recording (Kraken
+    /// Futures `--l2`; Binance USD-M `--l2` bn and `--market` bnm):
+    /// no-trade, fixed-spread, inventory-sensitive, the gated rule and the
+    /// scenario-gated rule with one cost basis, under each queue model,
+    /// with circular block bootstrap intervals of the paired differences.
+    /// Hypothetical orders (no impact).
     PairedBaseline {
         /// `passive_replay::PairedOptions`.
         #[arg(long)]
         options: PathBuf,
         #[arg(long)]
         l2: PathBuf,
+        #[arg(long)]
+        market: Option<PathBuf>,
         /// Admission table (`markout-estimate --gate`) for the gated rule.
         #[arg(long)]
         gate: Option<PathBuf>,
+        /// Estimate (`markout-estimate --output`) for the scenario-gated rule.
+        #[arg(long)]
+        estimate: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -270,6 +282,10 @@ enum Mode {
         evidence_wal: Option<PathBuf>,
         #[arg(long)]
         l2: Option<PathBuf>,
+        /// Binance: the recording's `/market` source file (`bnm`, aggTrade
+        /// and markPrice); `--l2` is then the `bn` file.
+        #[arg(long, requires = "l2")]
+        market: Option<PathBuf>,
         /// New file for the dataset JSON.
         #[arg(long)]
         output: PathBuf,
@@ -338,6 +354,60 @@ fn now_ms() -> Result<u64> {
             .as_millis(),
     )
     .map_err(|_| "system clock overflow".into())
+}
+/// Opens a recording (`-`: stdin) with its running sha256 and runs `f` on
+/// the venue's replay feed; the inputs read are appended to `inputs`.
+#[allow(clippy::too_many_arguments)]
+fn with_feed<T>(
+    venue: Venue,
+    symbol: &str,
+    tick: f64,
+    units: Option<&exchange_connectors::Units>,
+    l2: &PathBuf,
+    market: Option<&PathBuf>,
+    inputs: &mut Vec<exchange_connectors::training_export::Input>,
+    f: impl FnOnce(&mut dyn exchange_connectors::passive_replay::Feed) -> Result<T>,
+) -> Result<T> {
+    use exchange_connectors::{passive_replay, training_export::Hashed};
+    let open = |p: &PathBuf| -> Result<Box<dyn std::io::Read>> {
+        Ok(if p.as_os_str() == "-" {
+            Box::new(std::io::stdin().lock())
+        } else {
+            Box::new(std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?)
+        })
+    };
+    let mut public = Hashed::new(open(l2)?);
+    let result = match venue {
+        Venue::Kraken => {
+            if market.is_some() {
+                return Err("--market is a Binance input".into());
+            }
+            let mut feed = passive_replay::KrakenFeed::new(
+                std::io::BufReader::with_capacity(1 << 20, &mut public),
+                symbol,
+                tick,
+            )?;
+            f(&mut feed)
+        }
+        Venue::Binance => {
+            let market = market.ok_or("Binance replay needs --market (the bnm file)")?;
+            let units = units.ok_or("Binance replay needs the instrument units")?;
+            let mut other = Hashed::new(open(market)?);
+            let r = {
+                let mut feed = passive_replay::BinanceFeed::new(
+                    std::io::BufReader::with_capacity(1 << 20, &mut public),
+                    std::io::BufReader::with_capacity(1 << 20, &mut other),
+                    symbol,
+                    units.clone(),
+                )?;
+                f(&mut feed)
+            };
+            inputs.push(other.finish(&market.display().to_string()));
+            r
+        }
+    };
+    inputs.insert(0, public.finish(&l2.display().to_string()));
+    result
 }
 fn write_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *out, value).map_err(|e| e.to_string())?;
@@ -604,25 +674,29 @@ fn run() -> Result<()> {
         Mode::MarkoutEstimate {
             plan,
             l2,
+            market,
             output,
             gate,
         } => {
-            use exchange_connectors::{passive_replay, training_export::Hashed};
+            use exchange_connectors::passive_replay;
             let plan: passive_replay::EstimatePlan =
                 serde_json::from_slice(&read_bounded(plan, cli.maximum_bytes)?)
                     .map_err(|e| e.to_string())?;
-            let name = l2.display().to_string();
-            let source: Box<dyn std::io::Read> = if name == "-" {
-                Box::new(std::io::stdin().lock())
-            } else {
-                Box::new(std::fs::File::open(l2).map_err(|e| e.to_string())?)
-            };
-            let mut hashed = Hashed::new(source);
-            let (mut estimate, _) = passive_replay::estimate(
-                std::io::BufReader::with_capacity(1 << 20, &mut hashed),
-                &plan,
+            if plan.sampling.symbol != cli.symbol {
+                return Err("plan symbol differs from --symbol".into());
+            }
+            let mut inputs = Vec::new();
+            let mut estimate = with_feed(
+                cli.venue,
+                &plan.sampling.symbol,
+                plan.sampling.tick,
+                plan.sampling.units.as_ref(),
+                l2,
+                market.as_ref(),
+                &mut inputs,
+                |feed| passive_replay::estimate_feed(feed, &plan).map(|x| x.0),
             )?;
-            estimate.inputs = vec![hashed.finish(&name)];
+            estimate.inputs = inputs;
             let bytes = serde_json::to_vec_pretty(&estimate).map_err(|e| e.to_string())?;
             std::io::Write::write_all(&mut create(output)?, &bytes).map_err(|e| e.to_string())?;
             let table = passive_replay::gate_of(&bytes)?;
@@ -691,7 +765,9 @@ fn run() -> Result<()> {
         Mode::PairedBaseline {
             options,
             l2,
+            market,
             gate,
+            estimate,
             output,
         } => {
             use exchange_connectors::passive_replay::{self, Strategy};
@@ -705,6 +781,15 @@ fn run() -> Result<()> {
                         .map_err(|e| e.to_string())
                 })
                 .transpose()?;
+            let scenario = estimate
+                .as_ref()
+                .map(|p| {
+                    passive_replay::ScenarioTable::of(&std::fs::read(p).map_err(|e| e.to_string())?)
+                })
+                .transpose()?;
+            if options.symbol != cli.symbol {
+                return Err("options symbol differs from --symbol".into());
+            }
             let mut strategies = vec![
                 Strategy::NoTrade,
                 Strategy::FixedSpread,
@@ -713,18 +798,34 @@ fn run() -> Result<()> {
             if table.is_some() {
                 strategies.push(Strategy::Gated);
             }
-            let source: Box<dyn std::io::Read> = if l2.as_os_str() == "-" {
-                Box::new(std::io::stdin().lock())
-            } else {
-                Box::new(std::fs::File::open(l2).map_err(|e| e.to_string())?)
-            };
-            let report = passive_replay::paired(
-                std::io::BufReader::with_capacity(1 << 20, source),
-                &options,
-                &strategies,
-                table.as_ref(),
+            if scenario.is_some() {
+                strategies.push(Strategy::ScenarioGated);
+            }
+            let mut inputs = Vec::new();
+            let report = with_feed(
+                cli.venue,
+                &options.symbol,
+                options.tick,
+                options.units.as_ref(),
+                l2,
+                market.as_ref(),
+                &mut inputs,
+                |feed| {
+                    passive_replay::paired_feed(
+                        feed,
+                        &options,
+                        &strategies,
+                        table.as_ref(),
+                        scenario.as_ref(),
+                    )
+                },
             )?;
-            write_json(&mut create(output)?, &report)?;
+            write_json(
+                &mut create(output)?,
+                &serde_json::json!({"inputs": inputs, "report": report,
+                    "gate_sha256": table.as_ref().map(|t| t.estimate_sha256.clone()),
+                    "scenario_estimate_sha256": scenario.as_ref().map(|s| s.estimate_sha256.clone())}),
+            )?;
             Ok(())
         }
         Mode::CalibrateRelease {
@@ -763,6 +864,7 @@ fn run() -> Result<()> {
             spec,
             evidence_wal,
             l2,
+            market,
             output,
             scratch,
             maximum_records,
@@ -802,13 +904,44 @@ fn run() -> Result<()> {
                     Box::new(std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?)
                 };
                 let mut hashed = export::Hashed::new(input);
-                export::replay_l2(
-                    &mut exporter,
-                    std::io::BufReader::new(&mut hashed),
-                    &cli.symbol,
-                    *maximum_records,
-                )?;
-                ("l2_recording", vec![hashed.finish(&name)])
+                if cli.venue == Venue::Binance {
+                    let other = market
+                        .as_ref()
+                        .ok_or("a Binance recording needs --market (the bnm file)")?;
+                    let mut market_hashed = export::Hashed::new(
+                        std::fs::File::open(other)
+                            .map_err(|e| format!("{}: {e}", other.display()))?,
+                    );
+                    let report = export::replay_binance(
+                        &mut exporter,
+                        std::io::BufReader::with_capacity(1 << 20, &mut hashed),
+                        std::io::BufReader::with_capacity(1 << 20, &mut market_hashed),
+                        &cli.symbol,
+                        *maximum_records,
+                    )?;
+                    eprintln!(
+                        "{}",
+                        serde_json::to_string(&report).map_err(|e| e.to_string())?
+                    );
+                    (
+                        "binance_l2_recording",
+                        vec![
+                            hashed.finish(&name),
+                            market_hashed.finish(&other.display().to_string()),
+                        ],
+                    )
+                } else {
+                    if market.is_some() {
+                        return Err("--market is a Binance input".into());
+                    }
+                    export::replay_l2(
+                        &mut exporter,
+                        std::io::BufReader::new(&mut hashed),
+                        &cli.symbol,
+                        *maximum_records,
+                    )?;
+                    ("l2_recording", vec![hashed.finish(&name)])
+                }
             };
             let dataset = exporter.finish(kind, &cli.symbol, inputs)?;
             let bytes = serde_json::to_vec(&dataset).map_err(|e| e.to_string())?;

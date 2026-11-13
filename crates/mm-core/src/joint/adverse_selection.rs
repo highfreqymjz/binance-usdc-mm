@@ -62,13 +62,31 @@ pub struct CellKey {
     pub reference_bin: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<usize>,
+    /// Time since the touch mid last changed, at admission, binned by
+    /// `Bins::since_change_ms` (`None` without edges). Observable before
+    /// quoting, but not a kernel gate dimension: the gate pools it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_change_bin: Option<usize>,
 }
 impl CellKey {
-    /// The admission gate's cell: unknowable dimensions pooled.
+    /// The admission gate's cell: unknowable dimensions pooled, and the
+    /// dimensions the kernel's gate table does not carry.
     pub fn gate(&self) -> Self {
         Self {
             volume_bin: None,
             reference_bin: None,
+            hidden: None,
+            since_change_bin: None,
+            ..self.clone()
+        }
+    }
+    /// The scenario cell: every dimension observable before the quote is
+    /// posted (side, level, spread, imbalance, time since the last mid
+    /// change), the size of the filling trade and the hidden state pooled.
+    /// An offline research resolution, not a kernel gate.
+    pub fn scenario(&self) -> Self {
+        Self {
+            volume_bin: None,
             hidden: None,
             ..self.clone()
         }
@@ -91,6 +109,10 @@ pub struct Bins {
     /// source: `reference_bin` stays `None`).
     #[serde(default)]
     pub reference_bp: Vec<f64>,
+    /// Edges of the time since the last mid change in ms, increasing,
+    /// positive (none: `since_change_bin` stays `None`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub since_change_ms: Vec<u64>,
 }
 impl Bins {
     pub fn validate(&self) -> Result<()> {
@@ -106,6 +128,8 @@ impl Bins {
             || !increasing_f(&self.volume_lots)
             || self.volume_lots.iter().any(|v| *v <= 0.0)
             || !increasing_f(&self.reference_bp)
+            || !self.since_change_ms.windows(2).all(|w| w[0] < w[1])
+            || self.since_change_ms.first() == Some(&0)
         {
             return Err("invalid adverse selection bins".into());
         }
@@ -135,6 +159,13 @@ impl Bins {
     pub fn reference_bin(&self, deviation_bp: Option<f64>) -> Option<usize> {
         deviation_bp.map(|d| self.reference_bp.iter().filter(|e| d >= **e).count())
     }
+    /// `None` without edges or without a known last change.
+    pub fn since_change_bin(&self, since_ms: Option<u64>) -> Option<usize> {
+        if self.since_change_ms.is_empty() {
+            return None;
+        }
+        since_ms.map(|d| self.since_change_ms.iter().filter(|e| d >= **e).count())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +177,11 @@ pub struct Sample {
     /// One value per horizon, bp, positive in the order's favour.
     pub from_placement_bp: Vec<f64>,
     pub from_fill_bp: Vec<f64>,
+    /// Mid at fill + h against the order's own price: the per-fill edge
+    /// before fees (half spread captured plus displacement). Empty when
+    /// the source did not record it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_price_bp: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +189,15 @@ pub struct Sample {
 pub enum Measure {
     FromPlacement,
     FromFill,
+    /// Per-fill edge before fees, against the order's price.
+    FromPrice,
+}
+fn value(s: &Sample, measure: Measure, h: usize) -> f64 {
+    match measure {
+        Measure::FromPlacement => s.from_placement_bp[h],
+        Measure::FromFill => s.from_fill_bp[h],
+        Measure::FromPrice => s.from_price_bp[h],
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,8 +305,12 @@ pub struct Table {
     pub measure: Measure,
     /// Full-resolution cells.
     pub cells: Vec<CellEstimate>,
-    /// Gate-resolution cells (pooled over volume, reference, hidden).
+    /// Gate-resolution cells (pooled over volume, reference, hidden and
+    /// the time since the last mid change).
     pub gate_cells: Vec<CellEstimate>,
+    /// Scenario cells ([`CellKey::scenario`]): every pre-quote dimension.
+    #[serde(default)]
+    pub scenario_cells: Vec<CellEstimate>,
 }
 impl Table {
     pub fn gate_cell(&self, key: &CellKey) -> Option<&CellEstimate> {
@@ -323,13 +372,7 @@ fn cell_estimate(
         .iter()
         .enumerate()
         .map(|(h, horizon_s)| {
-            let values: Vec<f64> = samples
-                .iter()
-                .map(|s| match measure {
-                    Measure::FromPlacement => s.from_placement_bp[h],
-                    Measure::FromFill => s.from_fill_bp[h],
-                })
-                .collect();
+            let values: Vec<f64> = samples.iter().map(|s| value(s, measure, h)).collect();
             let m = mean(&values);
             let se = block_standard_error(&values, &blocks);
             let weight = n / (n + options.prior_samples);
@@ -371,15 +414,18 @@ fn group<'a>(
     cells
 }
 
-fn check(samples: &[Sample], options: &Options) -> Result<()> {
+fn check(samples: &[Sample], measure: Measure, options: &Options) -> Result<()> {
     options.validate()?;
     let h = options.horizons_s.len();
     if samples.iter().any(|s| {
         s.from_placement_bp.len() != h
             || s.from_fill_bp.len() != h
+            || (measure == Measure::FromPrice && s.from_price_bp.len() != h)
+            || (!s.from_price_bp.is_empty() && s.from_price_bp.len() != h)
             || s.from_placement_bp
                 .iter()
                 .chain(&s.from_fill_bp)
+                .chain(&s.from_price_bp)
                 .any(|v| !v.is_finite())
             || !matches!(s.key.side, 1 | -1)
     }) {
@@ -390,7 +436,7 @@ fn check(samples: &[Sample], options: &Options) -> Result<()> {
 
 /// Cells of `samples` at both resolutions for one measure.
 pub fn table(samples: &[Sample], measure: Measure, options: &Options) -> Result<Table> {
-    check(samples, options)?;
+    check(samples, measure, options)?;
     let build = |cells: BTreeMap<CellKey, Vec<&Sample>>| {
         cells
             .into_iter()
@@ -401,13 +447,14 @@ pub fn table(samples: &[Sample], measure: Measure, options: &Options) -> Result<
         measure,
         cells: build(group(samples.iter(), |k| k.clone())),
         gate_cells: build(group(samples.iter(), CellKey::gate)),
+        scenario_cells: build(group(samples.iter(), CellKey::scenario)),
     })
 }
 
 /// Fit gate-resolution cells on the earlier samples and score the later
 /// ones (see the module documentation).
 pub fn calibrate(samples: &[Sample], measure: Measure, options: &Options) -> Result<Calibration> {
-    check(samples, options)?;
+    check(samples, measure, options)?;
     let mut ordered: Vec<&Sample> = samples.iter().collect();
     ordered.sort_by_key(|s| s.time_ns);
     let split = ((ordered.len() as f64) * (1.0 - options.holdout_fraction)).floor() as usize;
@@ -437,10 +484,7 @@ pub fn calibrate(samples: &[Sample], measure: Measure, options: &Options) -> Res
         .iter()
         .enumerate()
         .map(|(h, horizon_s)| {
-            let value = |s: &Sample| match measure {
-                Measure::FromPlacement => s.from_placement_bp[h],
-                Measure::FromFill => s.from_fill_bp[h],
-            };
+            let value = |s: &Sample| value(s, measure, h);
             let mut fills = 0;
             let mut inside = 0;
             let mut log_score = 0.0;
@@ -538,6 +582,7 @@ impl GateTable {
             spread_cap: self.bins.spread_cap,
             volume_lots: vec![],
             reference_bp: vec![],
+            since_change_ms: vec![],
         };
         bins.validate()?;
         let hex = self.estimate_sha256.len() == 64
@@ -585,6 +630,7 @@ impl GateTable {
             spread_cap: self.bins.spread_cap,
             volume_lots: vec![],
             reference_bp: vec![],
+            since_change_ms: vec![],
         };
         let imbalance = bins.imbalance_bin(bid.1 as f64, ask.1 as f64)?;
         let spread = bins.spread_bin(spread);
@@ -705,6 +751,7 @@ mod tests {
             volume_bin: Some(volume),
             reference_bin: None,
             hidden: None,
+            since_change_bin: None,
         }
     }
     fn sample(side: i8, volume: usize, t: u64, v: f64) -> Sample {
@@ -713,6 +760,7 @@ mod tests {
             time_ns: t,
             from_placement_bp: vec![v, v],
             from_fill_bp: vec![v + 1.0, v + 1.0],
+            from_price_bp: vec![],
         }
     }
 
@@ -769,6 +817,7 @@ mod tests {
             spread_cap: 3,
             volume_lots: vec![1.0, 10.0],
             reference_bp: vec![],
+            since_change_ms: vec![],
         };
         let sha = "ab".repeat(32);
         let gate = gate_table(&t, &bins, &sha).unwrap();
@@ -794,6 +843,7 @@ mod tests {
             spread_cap: 3,
             volume_lots: vec![1.0],
             reference_bp: vec![],
+            since_change_ms: vec![],
         };
         // (6 - 4) / 10 = 200 permille: at the edge counts as above it.
         assert_eq!(bins.imbalance_bin(6.0, 4.0), Some(2));
