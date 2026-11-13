@@ -230,3 +230,16 @@ fn offline_scoring_of_a_jittered_scheduled_sequence_equals_the_kernel() {
             .coordinates
     );
 }
+
+/// Independent review test: a declared receipt jitter must stay below half
+/// the batch interval (a wider tolerance could not tell a missed batch from
+/// a late one), and must be a finite nonnegative number.
+#[test]
+fn a_jitter_tolerance_of_half_the_interval_or_more_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::create(&dir.path().join("wal"), config(), 1 << 22).unwrap();
+    assert!(program(&engine, 0.049).compile().is_ok());
+    for jitter in [0.05, 0.08, -0.001, f64::NAN] {
+        assert!(program(&engine, jitter).compile().is_err(), "{jitter}");
+    }
+}
