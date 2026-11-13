@@ -924,7 +924,18 @@ fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
             finished.diagnostics
         );
     }
-    // A cycle is given up only by the stop (the one in flight then).
+    // A cycle is given up only by the stop (the one in flight then), or
+    // because it ran out its whole time bound (measured: a slow cycle on a
+    // loaded machine, 2.58 s for 28 reads in a full-workspace run, not one
+    // restarted by a frame).
+    let bound_ns = finished
+        .config
+        .execution
+        .as_ref()
+        .unwrap()
+        .recovery
+        .maximum_cycle_ms
+        * 1_000_000;
     let abandoned: Vec<_> = runlog_lines(finished.dir.path())
         .into_iter()
         .filter(|l| l["reason"] == "recovery_abandoned")
@@ -932,7 +943,9 @@ fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
     assert!(
         abandoned
             .iter()
-            .all(|l| l["detail"] == crate::driver::STOP_ABANDONED),
+            .all(|l| l["detail"] == crate::driver::STOP_ABANDONED
+                || (l["detail"] == "recovery cycle exceeded declared time bound"
+                    && l["values"]["duration_ns"].as_u64().unwrap() >= bound_ns)),
         "{abandoned:?}\n{}",
         finished.diagnostics
     );
