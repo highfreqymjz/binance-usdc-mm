@@ -327,10 +327,7 @@ fn an_advantage_exactly_at_the_bound_keeps() {
     let advantage = decide(&probe).advantage.unwrap();
     // Budget total = advantage / 2 exactly, so epsilon = advantage.
     let at_bound = artifact(100.0, Some(errors(advantage / 2.0, 0.0)));
-    assert_eq!(
-        at_bound.value.error.total(),
-        Some(advantage)
-    );
+    assert_eq!(at_bound.value.error.total(), Some(advantage));
     let decision = decide(&at_bound);
     assert!(
         matches!(&decision.choice, Choice::Wait(id) if id == "keep"),

@@ -1691,6 +1691,7 @@ impl<'a> ReleaseDecider<'a> {
     }
     /// Desired order price per side (bid, ask) after deciding, or why the
     /// state is unsupported.
+    #[allow(clippy::too_many_arguments)]
     fn decide(
         &self,
         epsilon: Option<f64>,

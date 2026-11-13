@@ -235,7 +235,7 @@ pub fn fit_mean_reverting(request: &DiffusionRequest) -> Result<MeanRevertingFit
         .map(|(_, dt, x, dx)| (dx - (a + b * x) * dt).powi(2) / dt)
         .sum::<f64>()
         / (train.len() - 2) as f64;
-    if !(b < 0.0) || !(variance > 0.0 && variance.is_finite()) {
+    if b.is_nan() || b >= 0.0 || !(variance > 0.0 && variance.is_finite()) {
         return Ok(MeanRevertingFit {
             train_increments: train.len(),
             ..empty
@@ -350,7 +350,7 @@ pub fn fit_mean_reverting_sampled(
     let sxx: f64 = train.iter().map(|p| (p.1 - mx).powi(2)).sum();
     let sxy: f64 = train.iter().map(|p| (p.1 - mx) * (p.2 - my)).sum();
     empty.train_increments = train.len();
-    if train.len() < 10 || !(sxx > 0.0) {
+    if train.len() < 10 || sxx.is_nan() || sxx <= 0.0 {
         return Ok(empty);
     }
     let b = sxy / sxx;

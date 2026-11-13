@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 /// received joint mark. Wealth belongs to the same row; no independent fill or
 /// price predictor is attached after compilation.
 pub type Flow = FlowSpec;
+
+/// Closure used to rebuild a model for error estimation on a domain.
+pub type ModelRebuild<'a> = dyn Fn(&qvi::Domain) -> Result<Model> + 'a;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModeSpec {
@@ -468,8 +471,14 @@ pub fn estimate_errors(
     maximum_review_seconds: f64,
     estimation: &ErrorEstimation,
 ) -> Result<qvi::ErrorBudget> {
-    estimate_errors_with(model, &|_| Ok(model.clone()), value, options,
-        maximum_review_seconds, estimation)
+    estimate_errors_with(
+        model,
+        &|_| Ok(model.clone()),
+        value,
+        options,
+        maximum_review_seconds,
+        estimation,
+    )
 }
 /// The release error budgets of `artifact`: that of its value
 /// ([`estimate_errors`]) and, when it carries one, that of its no-new-risk
@@ -496,11 +505,14 @@ fn estimate_related_errors(
     artifact: &mut qvi_runtime::Artifact,
     options: &qvi::Options,
     estimation: &ErrorEstimation,
-    rebuild: Option<&dyn Fn(&qvi::Domain) -> Result<Model>>,
+    rebuild: Option<&ModelRebuild<'_>>,
 ) -> Result<()> {
     let review = artifact.maximum_review_seconds;
     let rebuilt = |domain: &qvi::Domain| -> Result<Model> {
-        match rebuild { Some(build) => build(domain), None => Ok(artifact.model.clone()) }
+        match rebuild {
+            Some(build) => build(domain),
+            None => Ok(artifact.model.clone()),
+        }
     };
     if let Some(restricted) = &artifact.restricted_value {
         let admits =
@@ -510,13 +522,26 @@ fn estimate_related_errors(
             admits: &admits,
         };
         let risk_axes = artifact.model.risk_budgets.iter().map(|b| b.axis).collect();
-        let error =
-            estimate_model_errors(&model, &risk_axes, restricted, options, review, estimation,
-                &|domain, numerical| {
-                    let rebuilt = rebuilt(domain)?;
-                    qvi::solve(&qvi::Restricted { model: &rebuilt, admits: &admits }, domain, numerical)
-                })
-                .map_err(|e| format!("restricted value: {e}"))?;
+        let error = estimate_model_errors(
+            &model,
+            &risk_axes,
+            restricted,
+            options,
+            review,
+            estimation,
+            &|domain, numerical| {
+                let rebuilt = rebuilt(domain)?;
+                qvi::solve(
+                    &qvi::Restricted {
+                        model: &rebuilt,
+                        admits: &admits,
+                    },
+                    domain,
+                    numerical,
+                )
+            },
+        )
+        .map_err(|e| format!("restricted value: {e}"))?;
         artifact
             .restricted_value
             .as_mut()
@@ -553,9 +578,19 @@ fn estimate_related_errors(
             review,
             estimation,
             &|domain, numerical| {
-                let rebuilt = match rebuild { Some(build) => build(domain)?, None => artifact.model.clone() };
-                let gated_model = qvi::Gated::new(&rebuilt, &artifact.value, restricted,
-                    gated.admission_bound, review, &artifact.baseline_action, &risk)?;
+                let rebuilt = match rebuild {
+                    Some(build) => build(domain)?,
+                    None => artifact.model.clone(),
+                };
+                let gated_model = qvi::Gated::new(
+                    &rebuilt,
+                    &artifact.value,
+                    restricted,
+                    gated.admission_bound,
+                    review,
+                    &artifact.baseline_action,
+                    &risk,
+                )?;
                 qvi::solve(&gated_model, domain, numerical)
             },
         )
@@ -580,9 +615,15 @@ pub fn estimate_errors_with(
     estimation: &ErrorEstimation,
 ) -> Result<qvi::ErrorBudget> {
     let risk_axes = model.risk_budgets.iter().map(|b| b.axis).collect();
-    estimate_model_errors(model, &risk_axes, value, options,
-        maximum_review_seconds, estimation,
-        &|domain, numerical| qvi::solve(&rebuild(domain)?, domain, numerical))
+    estimate_model_errors(
+        model,
+        &risk_axes,
+        value,
+        options,
+        maximum_review_seconds,
+        estimation,
+        &|domain, numerical| qvi::solve(&rebuild(domain)?, domain, numerical),
+    )
 }
 fn estimate_model_errors(
     model: &impl qvi::InformationModel,

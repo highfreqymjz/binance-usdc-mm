@@ -50,7 +50,9 @@ mod support;
 
 use mm_core::joint::{
     belief_qvi::{Affine, FlowSpec, InterventionSpec, MarkedObservation, Reset},
-    compile::{DeclaredBound, ErrorEstimation, Estimate, ModeSpec, Program, estimate_release_errors},
+    compile::{
+        DeclaredBound, ErrorEstimation, Estimate, ModeSpec, Program, estimate_release_errors,
+    },
     control::{Action, Command, Plan},
     controller::Identity,
     market::OrderKey,

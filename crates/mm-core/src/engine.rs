@@ -4632,19 +4632,6 @@ fn first_ns_at(seconds: f64) -> Result<u64> {
     }
     Ok(ns)
 }
-/// The nanosecond at which a decision's review falls due. A review time is
-/// `decision time + step`, and the step bounded by the exit rate (`0.9 /
-/// rate`) is rarely a whole number of nanoseconds, so it is rounded up to
-/// the next one instead of being refused: `seconds_ns` would make the
-/// scheduler fail whenever a resting order meets no event before review.
-fn review_ns(seconds: f64) -> Result<u64> {
-    let nanos = (seconds * 1e9).ceil();
-    if !nanos.is_finite() || nanos < 0.0 || nanos >= u64::MAX as f64 {
-        return Err("decision review time cannot be represented in nanoseconds".into());
-    }
-    Ok(nanos as u64)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Work {
     Reconcile,

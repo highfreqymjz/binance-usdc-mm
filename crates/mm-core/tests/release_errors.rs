@@ -174,14 +174,7 @@ fn an_unknown_error_input_builds_a_release_that_adds_no_risk() {
     json["errors"]["structural"] = serde_json::json!({"unknown": "no own fills (audit D2)"});
     let release = build(json).unwrap();
     assert_eq!(release.artifact.unknown_value_errors(), vec!["structural"]);
-    assert!(
-        release
-            .artifact
-            .value
-            .error
-            .total()
-            .is_none()
-    );
+    assert!(release.artifact.value.error.total().is_none());
     release.validate().unwrap();
     let mut json = example();
     json["errors"]["structural"] = serde_json::json!({"unknown": " "});

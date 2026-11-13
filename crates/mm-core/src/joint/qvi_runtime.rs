@@ -725,7 +725,7 @@ impl Artifact {
             // the decision.
             decision.next_review = delivered.time + (decision.next_review - value_time);
             decision.time = delivered.time;
-            if !(decision.next_review > delivered.time) {
+            if decision.next_review <= delivered.time {
                 return Err("receding-horizon review does not advance the kernel clock".into());
             }
         }
