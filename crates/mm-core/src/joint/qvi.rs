@@ -1428,6 +1428,88 @@ impl ValueFunction {
         }
         Ok((compared > 0).then_some((largest, compared)))
     }
+    /// (choice, value, next review, supported) of every candidate at
+    /// `(time, state)` valued with this value function as the
+    /// continuation: each flow held for `dt` (exact hold integral), each
+    /// scheduled batch, each same-time intervention.
+    #[allow(clippy::too_many_arguments)]
+    fn candidates(
+        &self,
+        model: &impl InformationModel,
+        version: &str,
+        time: f64,
+        state: &State,
+        dt: f64,
+        maximum_step: f64,
+        batches: &[BatchAction],
+    ) -> Result<Vec<(Choice, f64, f64, bool)>> {
+        // (choice, value, next review, supported) of every candidate.
+        let mut candidates: Vec<(Choice, f64, f64, bool)> = Vec::new();
+        for (id, value) in self.hold_values(model, version, time, state, time + dt, false)? {
+            candidates.push((
+                Choice::Wait(id),
+                value.unwrap_or(f64::NAN),
+                time + dt,
+                value.is_some(),
+            ));
+        }
+        for batch in batches {
+            if batch.duration > maximum_step {
+                return Err(
+                    "scheduled batch longer than the review bound: online and offline action sets differ"
+                        .into(),
+                );
+            }
+            if let Some(candidate) = self.batch_value(model, time, batch)? {
+                candidates.push((
+                    Choice::Wait(batch.id.clone()),
+                    candidate,
+                    time + batch.duration,
+                    true,
+                ));
+            }
+        }
+        let rank = model.intervention_rank(state)?;
+        for action in model.interventions(time, state)? {
+            let mut candidate = 0.0;
+            let mut mass = 0.0;
+            let mut supported = true;
+            for (probability, destination, reward) in action.outcomes {
+                if !probability.is_finite()
+                    || probability <= 0.0
+                    || !reward.is_finite()
+                    || model.intervention_rank(&destination)? >= rank
+                {
+                    return Err("invalid online intervention law/rank".into());
+                }
+                for (node, _) in self.domain.weights(&destination)? {
+                    if model.intervention_rank(&self.domain.point(node)?)? >= rank {
+                        return Err("interpolated intervention creates resource cycle".into());
+                    }
+                }
+                mass += probability;
+                match self.value(time, &destination, version) {
+                    Ok(next) => candidate += probability * (reward + next),
+                    Err(error) if error.contains("value support") => supported = false,
+                    Err(error) => return Err(error),
+                }
+            }
+            if (mass - 1.0).abs() > 1e-12 {
+                return Err("online intervention probability defect".into());
+            }
+            if supported {
+                finite(candidate)?;
+            }
+            candidates.push((
+                Choice::Intervene(action.id),
+                candidate,
+                time + dt,
+                supported,
+            ));
+        }
+
+        Ok(candidates)
+    }
     /// Recompute the maximization at the actual continuous state, instead of
     /// rounding to a neighboring mesh policy. Waiting is valued by the exact
     /// hold integral of `hold_values` over the review step.
@@ -1438,7 +1520,10 @@ impl ValueFunction {
     /// value (see the derivation at the gate below); with an unknown bound,
     /// no or an unsupported restricted value, or a nonpositive lower bound
     /// it is not. Among admissible candidates the highest value wins and
-    /// the baseline wins every tie. The candidate set is the one the
+    /// the baseline wins every tie. When the gate refuses a risk-increasing
+    /// candidate and admits none, the no-new-risk candidates are valued
+    /// with Ŵ as the continuation instead of V̂ (the restricted problem's
+    /// own policy; `value` is then Q̂_Ŵ of the choice). The candidate set is the one the
     /// offline solve used: a scheduled batch longer than `maximum_step` is an
     /// error here (the build refuses such a release), not silently dropped.
     pub fn decide(
@@ -1495,77 +1580,8 @@ impl ValueFunction {
             return Err("online QVI step underflow".into());
         }
 
-        // (choice, value, next review, supported) of every candidate.
-        let mut candidates: Vec<(Choice, f64, f64, bool)> = Vec::new();
-        for (id, value) in self.hold_values(model, &version, time, state, time + dt, false)? {
-            candidates.push((
-                Choice::Wait(id),
-                value.unwrap_or(f64::NAN),
-                time + dt,
-                value.is_some(),
-            ));
-        }
-        for batch in batches {
-            if batch.duration > maximum_step {
-                return Err(
-                    "scheduled batch longer than the review bound: online and offline action sets differ"
-                        .into(),
-                );
-            }
-            if let Some(candidate) = self.batch_value(model, time, &batch)? {
-                candidates.push((
-                    Choice::Wait(batch.id.clone()),
-                    candidate,
-                    time + batch.duration,
-                    true,
-                ));
-            }
-        }
-        let mut continuation_value = f64::NEG_INFINITY;
-        for (_, value, _, supported) in &candidates {
-            if *supported && value.is_finite() {
-                continuation_value = continuation_value.max(*value);
-            }
-        }
-        let rank = model.intervention_rank(state)?;
-        for action in model.interventions(time, state)? {
-            let mut candidate = 0.0;
-            let mut mass = 0.0;
-            let mut supported = true;
-            for (probability, destination, reward) in action.outcomes {
-                if !probability.is_finite()
-                    || probability <= 0.0
-                    || !reward.is_finite()
-                    || model.intervention_rank(&destination)? >= rank
-                {
-                    return Err("invalid online intervention law/rank".into());
-                }
-                for (node, _) in self.domain.weights(&destination)? {
-                    if model.intervention_rank(&self.domain.point(node)?)? >= rank {
-                        return Err("interpolated intervention creates resource cycle".into());
-                    }
-                }
-                mass += probability;
-                match self.value(time, &destination, &version) {
-                    Ok(next) => candidate += probability * (reward + next),
-                    Err(error) if error.contains("value support") => supported = false,
-                    Err(error) => return Err(error),
-                }
-            }
-            if (mass - 1.0).abs() > 1e-12 {
-                return Err("online intervention probability defect".into());
-            }
-            if supported {
-                finite(candidate)?;
-            }
-            candidates.push((
-                Choice::Intervene(action.id),
-                candidate,
-                time + dt,
-                supported,
-            ));
-        }
-
+        let candidates =
+            self.candidates(model, &version, time, state, dt, maximum_step, &batches)?;
         let id = |c: &Choice| match c {
             Choice::Wait(id) | Choice::Intervene(id) => Some(id.clone()),
             _ => None,
@@ -1585,7 +1601,7 @@ impl ValueFunction {
         // the bound). Unknown bounds or an unsupported Ŵ admit no new risk.
         let restricted = match gate.restricted {
             Some((w, bound)) => match w.value(time, state, &version) {
-                Ok(v) => Some((finite(v)?, bound)),
+                Ok(v) => Some((w, finite(v)?, bound)),
                 Err(error) if error.contains("value support") => None,
                 Err(error) => return Err(error),
             },
@@ -1593,37 +1609,106 @@ impl ValueFunction {
         };
         let epsilon = gate
             .value_bound
-            .zip(restricted.map(|(_, b)| b))
+            .zip(restricted.map(|(_, _, b)| b))
             .map(|(v, w)| v + w);
-        let mut best: Option<(usize, f64)> = None;
-        for (i, (c, value, _, supported)) in candidates.iter().enumerate() {
-            if !*supported || !value.is_finite() {
+        // Highest supported candidate (the baseline wins ties); a
+        // risk-increasing one only when `admit` passes it. Returns the
+        // index, its value and whether it adds risk.
+        let select = |candidates: &[(Choice, f64, f64, bool)],
+                      admit: &dyn Fn(f64) -> bool|
+         -> Result<Option<(usize, f64, bool)>> {
+            let mut best: Option<(usize, f64, bool)> = None;
+            for (i, (c, value, _, supported)) in candidates.iter().enumerate() {
+                if !*supported || !value.is_finite() {
+                    continue;
+                }
+                let name = id(c).ok_or("candidate without an action identity")?;
+                let is_baseline = name == gate.baseline;
+                let risky = !is_baseline && (gate.increases_risk)(&name)?;
+                if risky && !admit(*value) {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((j, v, _)) => {
+                        *value > v
+                            || (*value == v && is_baseline && id(&candidates[j].0) != Some(name))
+                    }
+                };
+                if better {
+                    best = Some((i, *value, risky));
+                }
+            }
+            Ok(best)
+        };
+        let admitted = |value: f64| {
+            restricted
+                .zip(epsilon)
+                .is_some_and(|((_, w, _), e)| value - w - e > 0.0)
+        };
+        // (some risk-increasing candidate admitted, some refused)
+        let mut any_admitted = false;
+        let mut any_refused = false;
+        for (c, value, _, ok) in &candidates {
+            if !*ok || !value.is_finite() {
                 continue;
             }
             let name = id(c).ok_or("candidate without an action identity")?;
-            let is_baseline = name == gate.baseline;
-            if !is_baseline && (gate.increases_risk)(&name)? {
-                let lower = restricted.zip(epsilon).map(|((w, _), e)| value - w - e);
-                if !lower.is_some_and(|l| l > 0.0) {
-                    continue;
+            if name != gate.baseline && (gate.increases_risk)(&name)? {
+                if admitted(*value) {
+                    any_admitted = true;
+                } else {
+                    any_refused = true;
                 }
-            }
-            let better = match best {
-                None => true,
-                Some((j, v)) => {
-                    *value > v || (*value == v && is_baseline && id(&candidates[j].0) != Some(name))
-                }
-            };
-            if better {
-                best = Some((i, *value));
             }
         }
-        let (index, value) = best.ok_or("no admissible online action")?;
+        // Fallback (independent review of T06 defect 2): when the gate
+        // refuses a risk-increasing candidate and admits none, the remaining
+        // candidates must not be valued with V̂: V̂(t + h, ·) assumes the
+        // refused action is taken at the next review, so
+        //   H_keep[V̂] ≈ V̂(t + h, s) − c·h  >  r_b + V̂(dest_b)
+        // whenever V − W > c·h, and the policy keeps waiting for a post
+        // that is never admitted (value −8.71 against W = −0.5 in the
+        // review's problem d). The policy that never adds risk is the
+        // restricted problem's own: argmax over the no-new-risk candidates
+        // b of Q̂_Ŵ(b), every hold integral, batch and intervention
+        // continued with Ŵ (the same operators with Ŵ in place of V̂), so
+        // its error is that of Ŵ (B_W). Q̂_Ŵ(b) ≤ Ŵ(s) up to that error,
+        // with equality for the restricted optimum. Without a supported Ŵ
+        // (no new risk is admitted either) the V̂ ranking of the no-risk
+        // candidates is the only information and is kept. A state with no
+        // risk-increasing candidate at all (e.g. orders already resting)
+        // keeps the V̂ ranking too: switching to Ŵ there would forgo
+        // re-quoting that the gate may admit later (problem b's regret rose
+        // from 4e-4 to 0.13 when the fallback applied everywhere). This
+        // fallback does not by itself prove V_gated ≥ W − error; that would
+        // need admission on a one-step improvement of W,
+        // r_a + Ŵ(dest_a) − Ŵ(s) > 2·B_W, a stricter gate left to the
+        // coordinator.
+        let mut choice_set = candidates;
+        let mut best = select(&choice_set, &admitted)?;
+        if any_refused
+            && !any_admitted
+            && let Some((w, _, _)) = restricted
+        {
+            let fallback =
+                w.candidates(model, &version, time, state, dt, maximum_step, &batches)?;
+            if let Some(found) = select(&fallback, &|_| false)? {
+                choice_set = fallback;
+                best = Some(found);
+            }
+        }
+        let continuation_value = choice_set
+            .iter()
+            .filter(|(c, value, _, ok)| matches!(c, Choice::Wait(_)) && *ok && value.is_finite())
+            .map(|(_, value, _, _)| *value)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let (index, value, _) = best.ok_or("no admissible online action")?;
         finite(value)?;
-        let (choice, _, next_review, _) = candidates.swap_remove(index);
+        let (choice, _, next_review, _) = choice_set.swap_remove(index);
         let chosen_is_baseline = id(&choice).as_deref() == Some(gate.baseline);
         let advantage = match restricted {
-            Some((w, _)) if !chosen_is_baseline => Some(value - w),
+            Some((_, w, _)) if !chosen_is_baseline => Some(value - w),
             _ => None,
         };
         let continuation_value = if continuation_value.is_finite() {

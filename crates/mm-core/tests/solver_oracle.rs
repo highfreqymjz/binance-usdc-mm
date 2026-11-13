@@ -194,6 +194,28 @@ fn decide(r: &Released, t: f64, state: &State) -> qvi::Decision {
         )
         .unwrap()
 }
+/// The decision of the released restricted value Ŵ alone, with no new
+/// risk admitted: the gate's no-new-risk fallback. `None` without a
+/// restricted value or where it has no support.
+fn restricted_decision(r: &Released, t: f64, state: &State) -> Option<qvi::Decision> {
+    let a = &r.artifact;
+    let w = a.restricted_value.as_ref()?;
+    let mode = state.mode;
+    let increases_risk = |id: &str| -> mm_core::Result<bool> { Ok(adds_risk(a, mode, id)) };
+    w.decide(
+        &a.model,
+        t,
+        state,
+        a.maximum_review_seconds,
+        &qvi::Gate {
+            baseline: &a.baseline_action,
+            value_bound: None,
+            restricted: None,
+            increases_risk: &increases_risk,
+        },
+    )
+    .ok()
+}
 fn chosen(decision: &qvi::Decision) -> String {
     match &decision.choice {
         Choice::Wait(id) | Choice::Intervene(id) => id.clone(),
@@ -218,10 +240,12 @@ struct Ranking {
 impl Ranking {
     /// `restricted` is the reference no-new-risk value W(t, state) and
     /// `restricted_bound` its release budget B_W.
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         what: String,
         candidates: &[(String, f64, bool)],
+        reported: &[(String, f64)],
         restricted: f64,
         decision: &qvi::Decision,
         bound: f64,
@@ -236,9 +260,17 @@ impl Ranking {
                 .1
         };
         let q_chosen = value_of(&id);
+        // The reported value against the reference value of the chosen
+        // candidate under the continuation `decide` used (Q_V, or Q_W in
+        // the gate's no-new-risk fallback).
+        let q_reported = reported
+            .iter()
+            .find(|c| c.0 == id)
+            .unwrap_or_else(|| panic!("{what}: production action {id} not in reference"))
+            .1;
         self.max_decision_value_error = self
             .max_decision_value_error
-            .max((decision.value - q_chosen).abs());
+            .max((decision.value - q_reported).abs());
         if candidates.len() < 2 {
             return;
         }
@@ -398,6 +430,24 @@ fn finite_ranking(
         for m in 0..problem.modes() {
             let decision = decide(r, t, &finite_state(m, 100.0));
             let d = decision.next_review - t;
+            // When the gate refuses new risk and admits none, `decide`
+            // values the no-new-risk candidates with the restricted
+            // continuation Ŵ (the restricted problem's own policy): its
+            // reported value then estimates Q_W of the choice, not Q_V. That
+            // fallback is exactly the decision Ŵ itself makes with no risk
+            // admitted, recognised here by identical choice and value.
+            let fallback = restricted_decision(r, t, &finite_state(m, 100.0))
+                .is_some_and(|w| chosen(&w) == chosen(&decision) && w.value == decision.value);
+            let continued = if fallback { restricted } else { reference };
+            let reported: Vec<(String, f64)> = problem.holds[m]
+                .iter()
+                .map(|h| (h.id.clone(), continued.hold_value(h, m, t, d)))
+                .chain(
+                    problem.impulses[m]
+                        .iter()
+                        .map(|i| (i.id.clone(), i.reward + continued.value(t, i.to))),
+                )
+                .collect();
             let mut candidates: Vec<(String, f64, bool)> = problem.holds[m]
                 .iter()
                 .map(|h| {
@@ -418,6 +468,7 @@ fn finite_ranking(
             ranking.add(
                 format!("t={t:.2} mode={m}"),
                 &candidates,
+                &reported,
                 restricted.value(t, m),
                 &decision,
                 r.total,
@@ -1166,10 +1217,14 @@ fn problem_c_hidden_regime_pomdp_matches_the_belief_grid_reference() {
                     )
                 })
                 .collect();
-            // No action of problem c adds risk: W is the value itself.
+            // No action of problem c adds risk: W is the value itself (and
+            // the gate never falls back).
+            let reported: Vec<(String, f64)> =
+                candidates.iter().map(|c| (c.0.clone(), c.1)).collect();
             ranking.add(
                 format!("t={t:.2} p={p:.3}"),
                 &candidates,
+                &reported,
                 reference.value(t, p),
                 &decision,
                 r.total,
@@ -1425,7 +1480,7 @@ fn d_plan(id: &str) -> Plan {
         }],
     }
 }
-/// Independent review finding (open): when the gate refuses a
+/// Independent review finding (fixed): when the gate refuses a
 /// risk-increasing action whose proven advantage is inside the bound, the
 /// decision falls back to the best remaining candidate *valued with the
 /// unrestricted continuation* V̂, which assumes the refused action will be
@@ -1438,9 +1493,6 @@ fn d_plan(id: &str) -> Plan {
 /// it is proven better than never adding it": the gated policy must be
 /// worth at least the no-new-risk value W, up to the bounds.
 #[test]
-#[ignore = "open defect (independent review of T06 defect 2): a gate refusal falls back to \
-            candidates valued with the unrestricted continuation, so the policy waits for a \
-            post that is never admitted: value about -8.7 from long, against W = -0.5"]
 fn problem_d_a_refused_post_is_not_worse_than_never_adding_risk() {
     let problem = problem_d();
     let program = finite_program(&problem, &[2, 1, 0], &d_plan, D_HORIZON, D_STEP, D_REVIEW);
