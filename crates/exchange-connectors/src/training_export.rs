@@ -405,8 +405,8 @@ pub fn dataset_to_training_request(
     ridge: f64,
     scheduled_pseudocount: f64,
 ) -> mm_core::Result<mm_core::joint::observed_training::Request> {
-    use mm_core::joint::observed_training::{Constraint, RateField, Transition};
     use mm_core::joint::belief_qvi::Model;
+    use mm_core::joint::observed_training::{Constraint, RateField, Transition};
 
     let spec = &dataset.spec;
 

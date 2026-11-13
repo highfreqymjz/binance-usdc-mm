@@ -1522,7 +1522,13 @@ pub fn solve(
                         }
                         let flows = model.flows(at, state)?;
                         for flow in &flows {
-                            let row = row(domain, state, flow.clone(), options.maximum_branches, &truncated)?;
+                            let row = row(
+                                domain,
+                                state,
+                                flow.clone(),
+                                options.maximum_branches,
+                                &truncated,
+                            )?;
                             maximum = maximum.max(row.rate);
                         }
                         let scheduled = model.batches(at, state)?;
@@ -1631,8 +1637,13 @@ pub fn solve(
                     }
                     let flows = model.flows(at, state)?;
                     for flow in &flows {
-                        let row =
-                            row(domain, state, flow.clone(), options.maximum_branches, &truncated)?;
+                        let row = row(
+                            domain,
+                            state,
+                            flow.clone(),
+                            options.maximum_branches,
+                            &truncated,
+                        )?;
                         maximum = maximum.max(row.rate);
                     }
                     let scheduled = model.batches(at, state)?;
@@ -1657,9 +1668,7 @@ pub fn solve(
             }
             let at = earlier(dt);
 
-            let previous_slice_ref = previous_slice
-                .as_ref()
-                .ok_or("missing terminal slice")?;
+            let previous_slice_ref = previous_slice.as_ref().ok_or("missing terminal slice")?;
             let previous = &previous_slice_ref.value;
             let mut values = vec![f64::NEG_INFINITY; n];
             let mut supported = vec![false; n];
@@ -1805,7 +1814,8 @@ pub fn solve(
                             supported_outcomes = false;
                             continue;
                         }
-                        value += probability * (reward + domain.interpolate(&destination, &values)?);
+                        value +=
+                            probability * (reward + domain.interpolate(&destination, &values)?);
                     }
                     if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
                         return Err("intervention law is not normalized".into());

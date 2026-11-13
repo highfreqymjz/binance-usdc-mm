@@ -3508,13 +3508,14 @@ fn face_and_vertex_posteriors_of_three_to_six_hidden_states_keep_their_flow() {
                 let largest = hazards.iter().cloned().fold(0.0, f64::max);
                 let horizon = 2.0 / largest;
                 let label = format!("n={n} hazards={hazards:?} transitions={transitions}");
-                let value = match qvi::solve(&model, &domain, &options(horizon, horizon / 4.0), None) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        problems.push(format!("{label}: solve: {error}"));
-                        continue;
-                    }
-                };
+                let value =
+                    match qvi::solve(&model, &domain, &options(horizon, horizon / 4.0), None) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            problems.push(format!("{label}: solve: {error}"));
+                            continue;
+                        }
+                    };
                 let earliest = value.slices.last().unwrap();
                 let lost = domain
                     .nodes()
