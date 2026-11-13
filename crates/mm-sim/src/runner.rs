@@ -138,10 +138,14 @@ pub fn stream_seed(base: u64, scenario: &str, path: u64, stream: &str) -> u64 {
 pub struct Wealth {
     pub start: i128,
     pub end_cash: i128,
+    /// Cash from own quotes filled between the session end and the arrival
+    /// of the exit request (their maker fees included).
+    pub exit_delay_cash: i128,
+    /// Signed cash of the closing market orders (fee excluded).
     pub exit_proceeds: i128,
     pub exit_taker_fee: i128,
     pub operating_cost: i128,
-    /// end_cash + exit_proceeds - exit_taker_fee.
+    /// end_cash + exit_delay_cash + exit_proceeds - exit_taker_fee.
     pub resolved: i128,
     /// resolved - start - operating_cost.
     pub net: i128,
@@ -166,6 +170,14 @@ pub struct PathOutcome {
     pub wealth: Wealth,
     /// Position at the session end, before the closing trades.
     pub end_position: i64,
+    /// When the session-end cancel-all and close request reached the venue
+    /// (session end plus the request latency).
+    pub exit_started: SimTime,
+    /// Own lots filled while that request was in flight.
+    pub exit_delay_fill_lots: i64,
+    /// Position and twice the mid when the close started.
+    pub exit_position: i64,
+    pub exit_mid_twice: i64,
     /// Market steps the closing trades needed (0 when flat at the end).
     pub exit_steps: u32,
     /// Own lots filled during the session (closing trades excluded).
@@ -257,7 +269,7 @@ impl Run<'_> {
     }
 
     fn in_session(&self, t: SimTime) -> bool {
-        t.0 >= self.spec.warmup_ns
+        t.0 >= self.spec.warmup_ns && t < self.spec.session_end()
     }
 
     fn on_applied(&mut self, a: Applied) -> Result<()> {
@@ -450,7 +462,34 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Session-end disposition: cancel own resting orders, then close the
+    /// Between the session end and the arrival of the exit request at
+    /// `until`: the market runs, own resting orders can still be filled,
+    /// and requests already in flight arrive in their order. Nothing else
+    /// queued (reviews, deliveries) matters any more.
+    fn exit_latency(&mut self, process: &mut dyn MarketProcess, until: SimTime) -> Result<()> {
+        loop {
+            let next = self
+                .queue
+                .iter()
+                .find(|(_, item)| matches!(item, Item::Arrive { .. }))
+                .map(|(k, _)| *k)
+                .filter(|k| k.0 <= until);
+            let target = next.map_or(until, |k| k.0);
+            while let Some(a) = process.step(&mut self.venue, target)? {
+                self.on_applied(a)?;
+            }
+            self.venue.advance(target)?;
+            let Some(key) = next else {
+                return Ok(());
+            };
+            if let Some(Item::Arrive { client_id, intent }) = self.queue.remove(&key) {
+                self.arrive(key.0, client_id, intent)?;
+            }
+        }
+    }
+
+    /// Disposition once the exit request has arrived: cancel own resting
+    /// orders, then close the
     /// position with own market orders against the true book, paying the
     /// taker fee and the book's actual prices. When the external depth is
     /// not enough, the market keeps running in 100 ms steps (no new own
@@ -595,10 +634,22 @@ pub fn run_path(
     let end_cash = run.account.cash();
     let fees_before_exit = run.account.fees_atoms;
     let session_fill_lots = run.account.filled_lots;
+    // The cancel-all and close request is sent at the session end and
+    // arrives after the request latency (after any request in flight).
+    let exit_started = run
+        .network
+        .deliver_at(Path::Request, end)?
+        .ok_or("exit request lost")?;
+    run.exit_latency(process.as_mut(), exit_started)?;
+    let exit_position = run.account.position_lots();
+    let exit_mid_twice = run.venue.mid_twice()?;
+    let exit_delay_fill_lots = run.account.filled_lots - session_fill_lots;
+    let exit_start_cash = run.account.cash();
+    let fees_before_close = run.account.fees_atoms;
     let exit_steps = run.close_position(process.as_mut())?;
-    let exit_taker_fee = run.account.fees_atoms - fees_before_exit;
+    let exit_taker_fee = run.account.fees_atoms - fees_before_close;
     let resolved = run.account.cash();
-    let exit_proceeds = resolved - end_cash + exit_taker_fee;
+    let exit_proceeds = resolved - exit_start_cash + exit_taker_fee;
     let operating_cost = account.operating_cost(spec.duration_ns)?;
     let start = account.start_cash_atoms;
     let min_wealth = run.out.min_wealth.map_or(resolved, |m| m.min(resolved));
@@ -610,6 +661,7 @@ pub fn run_path(
         wealth: Wealth {
             start,
             end_cash,
+            exit_delay_cash: exit_start_cash - end_cash,
             exit_proceeds,
             exit_taker_fee,
             operating_cost,
@@ -621,6 +673,10 @@ pub fn run_path(
             max_drawdown_closable: (start - min_wealth).max(0),
         },
         end_position: position,
+        exit_started,
+        exit_delay_fill_lots,
+        exit_position,
+        exit_mid_twice,
         exit_steps,
         filled_lots: session_fill_lots,
         reviews: run.out.reviews,
@@ -821,6 +877,50 @@ pub(crate) mod tests {
         assert!(charged > 0);
         let flat = run_path(&funded, &account(), &mut NoTrade, 1, 2).unwrap();
         assert_eq!(flat.wealth.funding, 0);
+    }
+
+    /// The session-end cancel-all and close is a request like any other: it
+    /// reaches the venue after the request latency, and until then the
+    /// resting own quotes can still be filled (not a zero-latency exit).
+    #[test]
+    fn the_exit_takes_the_request_latency() {
+        let s = PathSpec {
+            network: network(150),
+            ..spec(20)
+        };
+        let end = s.session_end();
+        let mut late_fills = 0;
+        for seed in 0..30 {
+            let o = run_path(
+                &s,
+                &account(),
+                &mut Maker::fixed_spread(1, 5),
+                seed,
+                seed + 9,
+            )
+            .unwrap();
+            assert!(
+                o.exit_started.0 >= end.0 + 150_000_000,
+                "{:?}",
+                o.exit_started
+            );
+            let w = &o.wealth;
+            assert_eq!(
+                w.resolved,
+                w.end_cash + w.exit_delay_cash + w.exit_proceeds - w.exit_taker_fee
+            );
+            if o.exit_delay_fill_lots == 0 {
+                assert_eq!(o.exit_position, o.end_position);
+                assert_eq!(w.exit_delay_cash, 0);
+            } else {
+                assert_ne!(w.exit_delay_cash, 0);
+            }
+            late_fills += o.exit_delay_fill_lots;
+        }
+        assert!(
+            late_fills > 0,
+            "no quote was ever hit during the exit latency"
+        );
     }
 
     /// A review at which the position cannot be closed against the visible

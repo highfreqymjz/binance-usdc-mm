@@ -296,7 +296,8 @@ fn fee(amount: i128, rate: i128) -> i128 {
 /// plain integer arithmetic: 1 tick x 1 lot = 1e-5 USDC = 10 atoms.
 ///
 ///   end_cash = start - sum(sign * price * lots * 10) - sum(maker fees)
-///   net      = end_cash + exit_proceeds - exit_fee - start - operating cost
+///   net      = end_cash + exit_delay_cash + exit_proceeds - exit_fee
+///              - start - operating cost
 ///
 /// and the exit is at executable prices: a long is sold below the mid, a
 /// short bought back above it, with a taker fee of at least rate x notional.
@@ -337,10 +338,19 @@ fn path_wealth_equals_an_independent_recomputation() {
             assert_eq!(w.funding, 0);
             assert_eq!(
                 w.net,
-                w.end_cash + w.exit_proceeds - w.exit_taker_fee - w.start - w.operating_cost,
+                w.end_cash + w.exit_delay_cash + w.exit_proceeds
+                    - w.exit_taker_fee
+                    - w.start
+                    - w.operating_cost,
                 "{}",
                 scenario.id
             );
+            // Fills while the exit request is in flight change the position
+            // the close starts from; without them nothing changes.
+            if o.exit_delay_fill_lots == 0 {
+                assert_eq!(o.exit_position, o.end_position, "{}", scenario.id);
+                assert_eq!(w.exit_delay_cash, 0, "{}", scenario.id);
+            }
             if k % 2 == 0 {
                 // Everything was delivered before the last review: rebuild
                 // the account from the strategy's record alone.
@@ -361,7 +371,7 @@ fn path_wealth_equals_an_independent_recomputation() {
                 assert_eq!(w.end_cash, w.start + cash - fees, "{}", scenario.id);
                 checked_fills += lots;
             }
-            let q = i128::from(o.end_position);
+            let q = i128::from(o.exit_position);
             if q == 0 {
                 assert_eq!((w.exit_proceeds, w.exit_taker_fee), (0, 0));
                 continue;
@@ -371,7 +381,7 @@ fn path_wealth_equals_an_independent_recomputation() {
             // The exit may happen after the market moved for a few steps
             // (`exit_steps`), so allow one modelled window (12 ticks) there.
             let slack = if o.exit_steps == 0 { 0 } else { 12 };
-            let at_mid_twice = q * i128::from(o.market.end_mid_twice) * 10;
+            let at_mid_twice = q * i128::from(o.exit_mid_twice) * 10;
             assert!(
                 2 * w.exit_proceeds < at_mid_twice + 2 * q.abs() * slack * 10,
                 "{}: exit at or above the mid: {o:?}",

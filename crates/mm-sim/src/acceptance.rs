@@ -30,7 +30,7 @@ pub fn check(outcomes: &[PathOutcome]) -> Vec<Violation> {
             fail("reconciled fills equal true fills");
         }
         let w = &o.wealth;
-        if w.resolved != w.end_cash + w.exit_proceeds - w.exit_taker_fee {
+        if w.resolved != w.end_cash + w.exit_delay_cash + w.exit_proceeds - w.exit_taker_fee {
             fail("resolved wealth identity");
         }
         if w.net != w.resolved - w.start - w.operating_cost {
