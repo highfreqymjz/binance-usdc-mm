@@ -236,8 +236,29 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
         })
         .collect()
 }
-fn superposed_residuals(p: &Parameters, window: &EventWindow) -> Result<Vec<f64>> {
-    let mut memory = Memory::empty(p, window.start)?;
+/// Time-rescaling residuals of `window`, with the memory at `window.start`
+/// conditioned on `prior`: the recorded events of the same stream from
+/// `prior_start` up to `window.start` (empty for a window that starts the
+/// record).
+fn superposed_residuals(
+    p: &Parameters,
+    window: &EventWindow,
+    prior_start: f64,
+    prior: &[(f64, usize, i64)],
+) -> Result<Vec<f64>> {
+    let mut memory = Memory::empty(p, prior_start)?;
+    for (t, c, q) in prior {
+        memory.advance(p, *t)?;
+        memory.excite(
+            p,
+            *c,
+            &Mark {
+                quantity: *q,
+                offset: 0,
+            },
+        )?;
+    }
+    memory.advance(p, window.start)?;
     let mut residuals = Vec::new();
     for (t, c, q) in &window.events {
         residuals.push(memory.integrated_rate(p, &[1.0], *t)?);
@@ -256,8 +277,13 @@ fn superposed_residuals(p: &Parameters, window: &EventWindow) -> Result<Vec<f64>
 /// Exponential Hawkes with one decay rate shared by all channels, a
 /// constant baseline per channel (`cap · sigmoid(w)`, feature vector `[1]`),
 /// nonnegative excitation and a fitted mark scale per channel. Marks are
-/// the actual event quantities. Held-out windows start with empty memory
-/// at the cutoff (their first events are slightly under-excited).
+/// the actual event quantities. A held-out window that continues a recorded
+/// window after the cutoff is conditioned on that window's events before
+/// the cutoff: by the chain rule of the point-process likelihood,
+///   ln L(split, end | F_split) = ln L(start, end) - ln L(start, split),
+/// instead of restarting from rest at the cutoff (h(split) = 0, which
+/// under-excites its first events by about n Lambda / beta). Windows that
+/// start the record are still scored from rest at their start.
 pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     check_fraction(request.holdout_fraction)?;
     let n = request.kinds.len();
@@ -304,15 +330,20 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
             train.push(EventWindow {
                 start: w.start,
                 end: split,
-                events: a,
+                events: a.clone(),
             });
         }
         if w.end > split {
-            holdout.push(EventWindow {
-                start: split,
-                end: w.end,
-                events: b,
-            });
+            // (held-out part, start of the record, its events before split)
+            holdout.push((
+                EventWindow {
+                    start: split,
+                    end: w.end,
+                    events: b,
+                },
+                w.start,
+                a,
+            ));
         }
     }
     let exposure: f64 = train.iter().map(|w| w.end - w.start).sum();
@@ -378,7 +409,28 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     start.extend(quantities.iter().map(|q| median(q).ln()));
     let fit = minimize(&start, &request.options, |x| nll(&decode(x)?, &train))?;
     let parameters = decode(&fit.parameters)?;
-    let holdout_events: usize = holdout.iter().map(|w| w.events.len()).sum();
+    let holdout_events: usize = holdout.iter().map(|(w, _, _)| w.events.len()).sum();
+    // Conditional held-out log-likelihood: full record minus its training part.
+    let conditional_ll = |p: &Parameters| -> Result<f64> {
+        let mut ll = 0.0;
+        for (w, start, before) in &holdout {
+            let full = EventWindow {
+                start: *start,
+                end: w.end,
+                events: before.iter().chain(&w.events).copied().collect(),
+            };
+            ll -= nll(p, std::slice::from_ref(&full))?;
+            if w.start > *start {
+                let prefix = EventWindow {
+                    start: *start,
+                    end: w.start,
+                    events: before.clone(),
+                };
+                ll += nll(p, std::slice::from_ref(&prefix))?;
+            }
+        }
+        Ok(ll)
+    };
     let (holdout_ll, poisson_ll, calibration) = if holdout_events == 0 {
         (None, None, None)
     } else {
@@ -392,12 +444,12 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
             c.weights[0] = logit(r / cap);
         }
         let mut residuals = Vec::new();
-        for w in &holdout {
-            residuals.extend(superposed_residuals(&parameters, w)?);
+        for (w, start, before) in &holdout {
+            residuals.extend(superposed_residuals(&parameters, w, *start, before)?);
         }
         (
-            Some(-nll(&parameters, &holdout)?),
-            Some(-nll(&poisson, &holdout)?),
+            Some(conditional_ll(&parameters)?),
+            Some(conditional_ll(&poisson)?),
             super::training::time_rescaling(&residuals).ok(),
         )
     };
@@ -410,7 +462,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         holdout_log_likelihood: holdout_ll,
         holdout_poisson_log_likelihood: poisson_ll,
         holdout_calibration: calibration,
-        note: "one shared decay; constant baselines; held-out windows start with empty memory"
+        note: "one shared decay; constant baselines; held-out windows conditioned on their record before the cutoff; records start from rest"
             .into(),
     })
 }
@@ -854,6 +906,52 @@ mod tests {
             "{:?} vs {:?}",
             fit.holdout_log_likelihood,
             fit.holdout_poisson_log_likelihood
+        );
+    }
+
+    /// Review #3/#10 on the calibration path: a held-out window starts at
+    /// the split of a recorded window whose earlier events are known. Scored
+    /// from rest (h(split) = 0) it misses their inherited excitation. By the
+    /// chain rule of the point-process likelihood,
+    ///   ln L(holdout | F_split) = ln L(start, end) - ln L(start, split),
+    /// which the warmed holdout likelihood must reproduce exactly.
+    #[test]
+    fn hawkes_holdout_is_conditioned_on_the_window_before_the_split() {
+        let mut events = Vec::new();
+        for b in 0..200 {
+            for k in 0..5 {
+                events.push((b as f64 * 2.0 + k as f64 * 0.01, 0, 1 + (k % 3) as i64));
+            }
+        }
+        let request = HawkesRequest {
+            kinds: vec![EventKind::ConsumeAsk],
+            windows: vec![EventWindow {
+                start: 0.0,
+                end: 400.0,
+                events: events.clone(),
+            }],
+            mark_edges: vec![2, 3],
+            cap_multiple: 5.0,
+            holdout_fraction: 0.3,
+            options: FitOptions {
+                iterations: 40,
+                ..options()
+            },
+        };
+        let fit = fit_hawkes(&request).unwrap();
+        let p = fit.parameters.unwrap();
+        let mut times: Vec<f64> = events.iter().map(|e| e.0).collect();
+        times.sort_by(f64::total_cmp);
+        let split = times[((times.len() as f64) * 0.7) as usize - 1];
+        let before: Vec<_> = events.iter().copied().filter(|e| e.0 <= split).collect();
+        let nll = |end: f64, ev: &[(f64, usize, i64)]| {
+            crate::joint::hawkes::exact_nll(&p, &[1.0], 0.0, end, &exact_events(ev)).unwrap()
+        };
+        let chain = -(nll(400.0, &events) - nll(split, &before));
+        let holdout = fit.holdout_log_likelihood.unwrap();
+        assert!(
+            (holdout - chain).abs() < 1e-6 * chain.abs().max(1.0),
+            "{holdout} vs {chain}"
         );
     }
 
