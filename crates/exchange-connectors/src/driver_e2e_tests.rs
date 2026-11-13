@@ -372,7 +372,7 @@ impl Run {
             .venue
             .log()
             .iter()
-            .map(|l| format!("{} {} {}", l.method, l.path, l.status))
+            .map(|l| format!("{} {} {} at {}", l.method, l.path, l.status, l.at_ms))
             .collect();
         let mut runlog = String::new();
         if let Ok(entries) = std::fs::read_dir(self.dir.path().join("runlog")) {
@@ -1896,8 +1896,11 @@ fn peek(run: &Run) -> Option<Engine> {
 /// rejected `not-sent`, and the synthetic release (no mode for that state)
 /// halts new risk for the rest of the run. The bursts make that rare, not
 /// impossible: a dispatch held back by a recovery read in flight starts at
-/// any moment. Such a run is checked to have sent no order write and is
-/// replaced by a fresh one, at most three times; any other outcome fails.
+/// any moment. A run whose synthetic model halted new risk before any bid
+/// was prepared (a market gap after a public reconnection on a loaded
+/// machine) is treated the same way. Such a run is checked to have sent no
+/// order write and is replaced by a fresh one, at most three times; any
+/// other outcome fails.
 fn quoting_run(
     lots: i64,
     setup: impl Fn(&Binance),
@@ -1929,23 +1932,38 @@ fn quoting_run(
                 .iter()
                 .any(|l| l["command"] == 1 && l["values"]["sent"] == 0)
         };
-        run.wait_with("the bid or its revocation", |run| {
-            run.venue.count("POST", "/fapi/v1/order") >= 1 || revoked(run)
+        // A model halt before the bid was decided: on a loaded machine a
+        // public reconnection can leave a market gap the synthetic model
+        // cannot integrate (`no-arrival integration capacity exceeded`),
+        // and it halts new risk for the rest of the run.
+        let model_halted =
+            |run: &Run| !lines_of(run.dir.path(), "halt_model_observation_unsupported").is_empty();
+        run.wait_with("the bid, its revocation or a model halt", |run| {
+            run.venue.count("POST", "/fapi/v1/order") >= 1 || revoked(run) || model_halted(run)
         });
         if run.venue.count("POST", "/fapi/v1/order") >= 1 {
             return run;
         }
         let engine = peek(&run).unwrap();
-        let evidence = engine.state().commands[&1]
-            .resolved_evidence
-            .clone()
-            .unwrap_or_default();
-        assert_eq!(
-            evidence,
-            "not-sent:asynchronous write permit revoked before send",
-            "{}",
-            run.diagnostics()
-        );
+        if revoked(&run) {
+            let evidence = engine.state().commands[&1]
+                .resolved_evidence
+                .clone()
+                .unwrap_or_default();
+            assert_eq!(
+                evidence,
+                "not-sent:asynchronous write permit revoked before send",
+                "{}",
+                run.diagnostics()
+            );
+        } else {
+            // Halted before any bid: no command was ever prepared.
+            assert!(
+                !engine.state().commands.contains_key(&1),
+                "{}",
+                run.diagnostics()
+            );
+        }
         let finished = run.finish();
         assert!(
             finished
@@ -1956,9 +1974,9 @@ fn quoting_run(
             "{}",
             finished.diagnostics
         );
-        eprintln!("attempt {attempt}: the bid was revoked before it was sent; a fresh run");
+        eprintln!("attempt {attempt}: no bid was sent (revoked or model halt); a fresh run");
     }
-    panic!("the bid was revoked before it was sent in four runs");
+    panic!("no bid was sent in four runs");
 }
 /// The first request of `method path` the double logged.
 fn first(finished: &Finished, method: &str, path: &str) -> Logged {
