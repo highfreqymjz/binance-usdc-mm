@@ -2,7 +2,7 @@
 //! time selection. No action labels or order-size/spread coefficients are fitted.
 use super::{
     Budget,
-    hawkes::{ExactEvent, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_with_context},
+    hawkes::{ExactEvent, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_conditional},
     inference::{Belief, HiddenModel, Observation},
     numeric::{Fit, FitOptions, Random, minimize},
 };
@@ -23,6 +23,11 @@ pub struct EventWindow {
     /// constrained to beta_k <= 1/time_resolution: a kernel faster than the
     /// record granularity is not identified by the data.
     pub time_resolution: f64,
+    /// Recorded events before `origin` (time ordered, strictly earlier). They
+    /// set the memory h(origin) and never enter the likelihood; without them
+    /// the window is scored as if it started from rest (h(origin)=0).
+    #[serde(default)]
+    pub warmup: Vec<ExactEvent>,
 }
 /// Largest identifiable decay rate over a training set: 1/max resolution.
 fn decay_cap(resolutions: impl Iterator<Item = f64>) -> Result<f64> {
@@ -136,11 +141,12 @@ pub fn fit_exact(
         let mut nll = 0.0;
         for w in windows {
             nll += w.weight
-                * exact_nll_with_context(
+                * exact_nll_conditional(
                     &p,
                     &w.initial_features,
                     w.origin,
                     w.end,
+                    &w.warmup,
                     &w.events,
                     w.initial_mark_context.as_ref(),
                 )?;
@@ -452,11 +458,12 @@ pub fn select_structure(
         let mut validation_nll = 0.0;
         for w in &valid {
             validation_nll += w.weight
-                * exact_nll_with_context(
+                * exact_nll_conditional(
                     &parameters,
                     &w.initial_features,
                     w.origin,
                     w.end,
+                    &w.warmup,
                     &w.events,
                     w.initial_mark_context.as_ref(),
                 )?;
@@ -703,6 +710,7 @@ mod tests {
                 .collect(),
             weight: 1.0,
             time_resolution: resolution,
+            warmup: Vec::new(),
         }
     }
     pub(crate) fn budget() -> Budget {
@@ -765,6 +773,67 @@ mod tests {
                 &budget()
             )
             .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use super::tests::{budget, options, simulate, window};
+    use super::*;
+    use crate::joint::hawkes::tests::single;
+
+    /// Short windows cut from one stationary path (mu=1, n=A*g=0.3, beta=1,
+    /// W=2s). Scored from rest, each window misses about n*Lambda/beta
+    /// inherited events, so the fitted baseline is biased up by O(n/(beta W));
+    /// conditioning each window on its 20s of preceding records (warm-up,
+    /// truncation exp(-20) in h) makes the product of window likelihoods the
+    /// full-path likelihood, so the estimate equals the long-window MLE.
+    #[test]
+    fn warm_up_removes_cold_start_baseline_bias() {
+        let truth = single(1.0, 0.6, 1.0, 1.0);
+        let end = 4000.0;
+        let times = simulate(&truth, end, 11);
+        let width = 2.0;
+        let mut cold = Vec::new();
+        let mut warm = Vec::new();
+        let mut origin = 20.0;
+        while origin + width <= end {
+            let inside: Vec<f64> = times
+                .iter()
+                .copied()
+                .filter(|t| *t >= origin && *t < origin + width)
+                .map(|t| t - origin)
+                .collect();
+            let before: Vec<f64> = times
+                .iter()
+                .copied()
+                .filter(|t| *t < origin && *t >= origin - 20.0)
+                .map(|t| t - origin)
+                .collect();
+            let mut w = window(&inside, width, 1e-6);
+            cold.push(w.clone());
+            w.warmup = window(&before, 0.0, 1e-6).events;
+            warm.push(w);
+            origin += width;
+        }
+        let start = single(1.0, 0.6, 1.0, 1.0);
+        let fit = |windows: &[EventWindow]| {
+            let (p, _) = fit_exact(&start, windows, 0.0, &options(300), &budget()).unwrap();
+            p.channels[0].cap * crate::joint::numeric::sigmoid(p.channels[0].weights[0])
+        };
+        let mu_cold = fit(&cold);
+        let mu_warm = fit(&warm);
+        // Reference: the same records scored as one window from t=0, whose
+        // own cold start is only O(n/(beta*T)) with T=4000s.
+        let mu_long = fit(&[window(&times, end, 1e-6)]);
+        assert!(
+            (mu_warm - mu_long).abs() < 0.02,
+            "warm-up windows should reproduce the full-path MLE: {mu_warm} vs {mu_long}"
+        );
+        assert!(
+            mu_cold > mu_long + 0.2,
+            "cold start should inflate the baseline: {mu_cold} vs {mu_long}"
         );
     }
 }

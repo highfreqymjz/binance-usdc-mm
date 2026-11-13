@@ -437,11 +437,57 @@ pub fn exact_nll_with_context(
     events: &[ExactEvent],
     initial_context: Option<&MarkContext>,
 ) -> Result<f64> {
+    exact_nll_conditional(
+        p,
+        initial_features,
+        origin,
+        end,
+        &[],
+        events,
+        initial_context,
+    )
+}
+
+/// Memory at `origin` conditional on the recorded pre-window history:
+///   h_jk(origin) = sum_{t_i < origin, channel j} beta_k g_i exp(-beta_k (origin - t_i)).
+/// `warmup` events only excite; they never enter the likelihood. History before
+/// the first warm-up record is still omitted; its contribution to h decays as
+/// exp(-beta_min * (origin - first warm-up time)), so the warm-up must span
+/// many 1/beta_min (or the window must genuinely start from rest).
+pub fn warmed_memory(p: &Parameters, origin: f64, warmup: &[ExactEvent]) -> Result<Memory> {
+    let start = warmup.first().map_or(origin, |e| e.time);
+    let mut memory = Memory::empty(p, start)?;
+    for e in warmup {
+        if !e.time.is_finite() || e.time < memory.time || e.time >= origin {
+            return Err("warm-up events must be ordered and strictly before the window".into());
+        }
+        memory.advance(p, e.time)?;
+        memory.excite(p, e.channel, &e.mark)?;
+    }
+    memory.advance(p, origin)?;
+    Ok(memory)
+}
+
+/// `exact_nll_with_context` conditioned on the pre-window history F_origin
+/// (see `warmed_memory`). With h(origin)=0 every window misses the
+/// excitation inherited from earlier events, about n*Lambda/beta events per
+/// window (n branching ratio, Lambda total rate), which the fit absorbs into
+/// the baseline: a relative baseline bias of order n/(beta*W) for windows of
+/// length W.
+pub fn exact_nll_conditional(
+    p: &Parameters,
+    initial_features: &[f64],
+    origin: f64,
+    end: f64,
+    warmup: &[ExactEvent],
+    events: &[ExactEvent],
+    initial_context: Option<&MarkContext>,
+) -> Result<f64> {
     p.validate(0.0, 10000)?;
     let mut context = initial_context.cloned().unwrap_or_else(|| MarkContext {
         bounds: vec![None; p.channels.len()],
     });
-    let mut memory = Memory::empty(p, origin)?;
+    let mut memory = warmed_memory(p, origin, warmup)?;
     let mut features = initial_features.to_vec();
     // Left-limit baseline features of the current timestamp batch.
     let mut batch_features = features.clone();
