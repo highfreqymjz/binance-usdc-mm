@@ -262,6 +262,7 @@ fn a_program_fit_improves_the_held_out_likelihood_over_its_template() {
         },
         ridge: 0.0,
         holdout_fraction: 0.25,
+        split_time: None,
     })
     .unwrap();
     assert_eq!(fit.status, FITTED);

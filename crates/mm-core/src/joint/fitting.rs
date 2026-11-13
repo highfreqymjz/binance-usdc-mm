@@ -37,6 +37,11 @@ fn check_fraction(f: f64) -> Result<()> {
 pub struct DiffusionRequest {
     pub series: Vec<Vec<(f64, f64)>>,
     pub holdout_fraction: f64,
+    /// One time cutoff shared with the other fits of one calibration
+    /// (train: at or before it). Absent: the `holdout_fraction` quantile of
+    /// this request's own times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_time: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffusionFit {
@@ -94,7 +99,9 @@ pub fn fit_diffusion(request: &DiffusionRequest) -> Result<DiffusionFit> {
     }
     let mut times: Vec<f64> = increments.iter().map(|i| i.0).collect();
     times.sort_by(f64::total_cmp);
-    let cutoff = times[((times.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1];
+    let cutoff = request.split_time.unwrap_or_else(|| {
+        times[((times.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1]
+    });
     let (train, holdout): (Vec<&(f64, f64, f64)>, Vec<_>) =
         increments.iter().partition(|i| i.0 <= cutoff);
     let total_dt: f64 = train.iter().map(|i| i.1).sum();
@@ -159,6 +166,9 @@ pub struct HawkesRequest {
     pub cap_multiple: f64,
     pub holdout_fraction: f64,
     pub options: FitOptions,
+    /// As [`DiffusionRequest::split_time`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_time: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HawkesFit {
@@ -295,7 +305,9 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         return Ok(empty("fewer than four events per channel"));
     }
     all.sort_by(f64::total_cmp);
-    let cutoff = all[((all.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1];
+    let cutoff = request.split_time.unwrap_or_else(|| {
+        all[((all.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1]
+    });
     let (mut train, mut holdout) = (Vec::new(), Vec::new());
     for w in &request.windows {
         let split = cutoff.clamp(w.start, w.end);
@@ -497,6 +509,10 @@ pub struct ProgramFitRequest {
     pub ridge: f64,
     /// The last fraction of every sequence's records is held out.
     pub holdout_fraction: f64,
+    /// When present, instead: every record ending after this time is held
+    /// out (one time split shared with the other fits of a calibration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_time: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LabelCount {
@@ -637,7 +653,10 @@ pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
     let cut: Vec<usize> = request
         .data
         .iter()
-        .map(|s| ((s.received.len() as f64) * (1.0 - request.holdout_fraction)).floor() as usize)
+        .map(|s| match request.split_time {
+            Some(t) => s.received.partition_point(|r| r.end <= t),
+            None => ((s.received.len() as f64) * (1.0 - request.holdout_fraction)).floor() as usize,
+        })
         .collect();
     let train: Vec<Sequence> = request
         .data
@@ -790,6 +809,7 @@ mod tests {
         let fit = fit_diffusion(&DiffusionRequest {
             series: vec![series],
             holdout_fraction: 0.3,
+            split_time: None,
         })
         .unwrap();
         assert_eq!(fit.status, FITTED);
@@ -800,9 +820,31 @@ mod tests {
         let none = fit_diffusion(&DiffusionRequest {
             series: vec![vec![(0.0, 1.0)]],
             holdout_fraction: 0.3,
+            split_time: None,
         })
         .unwrap();
         assert_eq!(none.status, NO_DATA);
+    }
+
+    // A shared split time overrides each fit's own quantile: increments
+    // ending after it are held out whatever the holdout fraction says.
+    #[test]
+    fn a_shared_split_time_decides_what_is_held_out() {
+        let series = vec![(0..101).map(|i| (i as f64, (i % 7) as f64)).collect::<Vec<_>>()];
+        let own = fit_diffusion(&DiffusionRequest {
+            series: series.clone(),
+            holdout_fraction: 0.3,
+            split_time: None,
+        })
+        .unwrap();
+        let shared = fit_diffusion(&DiffusionRequest {
+            series,
+            holdout_fraction: 0.3,
+            split_time: Some(50.0),
+        })
+        .unwrap();
+        assert_eq!(own.train_increments, 70);
+        assert_eq!((shared.train_increments, shared.holdout_increments), (50, 50));
     }
 
     #[test]
@@ -825,6 +867,7 @@ mod tests {
             cap_multiple: 5.0,
             holdout_fraction: 0.3,
             options: options(),
+            split_time: None,
         })
         .unwrap();
         assert_eq!(fit.status, FITTED);

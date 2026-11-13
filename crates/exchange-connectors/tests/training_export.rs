@@ -516,9 +516,28 @@ fn excitation_marks_come_from_the_recorded_quantities_of_each_label() {
             ("public_batch".into(), 0),
         ],
         &channels,
+        None,
     );
     // One 1-lot trade; 5 and 3 lots; no trade records under public_batch.
     assert_eq!((marks[0].quantity, marks[0].records), (1, 1));
     assert_eq!((marks[1].quantity, marks[1].records), (4, 2));
     assert_eq!(marks[2].status, "no_data");
+    // Held-out records do not shape the mark: with the split before the
+    // second large trade only the first one counts.
+    let large: Vec<f64> = dataset
+        .sequences
+        .iter()
+        .flat_map(|s| s.received.iter())
+        .filter(|r| r.label.as_deref() == Some("trade_large"))
+        .map(|r| r.end)
+        .collect();
+    assert_eq!(large.len(), 2);
+    let marks = label_mark_quantities(
+        &dataset,
+        &[("trade_large".into(), 0)],
+        &channels,
+        Some(large[0]),
+    );
+    assert_eq!(marks[0].records, 1);
+    assert!(marks[0].quantity == 5 || marks[0].quantity == 3);
 }

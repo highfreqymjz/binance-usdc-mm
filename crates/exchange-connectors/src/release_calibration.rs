@@ -148,6 +148,9 @@ pub struct Report {
     pub dataset_sha256: String,
     pub plan_sha256: String,
     pub calibration_version: String,
+    /// Model time (s) of the one train/held-out split every fit used.
+    #[serde(default)]
+    pub split_time: Option<f64>,
     pub diffusion: Vec<(usize, DiffusionFit)>,
     pub hawkes: Option<HawkesFit>,
     pub hawkes_marks: Vec<MarkQuantity>,
@@ -254,11 +257,14 @@ fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<Even
 }
 /// Mean actual lots of the records of each received-mark label, on the
 /// side of its channel (audit A5: excitation by the observed mark, not a
-/// compile-time constant).
+/// compile-time constant). Only records ending at or before `until` count
+/// (the calibration's training part: held-out records must not shape the
+/// model they are scored on).
 pub fn label_mark_quantities(
     dataset: &Dataset,
     marks: &[(String, usize)],
     channels: &[HawkesChannelPlan],
+    until: Option<f64>,
 ) -> Vec<MarkQuantity> {
     marks
         .iter()
@@ -271,6 +277,7 @@ pub fn label_mark_quantities(
             for (s, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
                 for (r, Annotation { content, .. }) in s.received.iter().zip(notes) {
                     if r.label.as_deref() == Some(label.as_str())
+                        && until.is_none_or(|u| r.end <= u)
                         && let Some(t) = content.as_ref().and_then(|c| c.trades[side].as_ref())
                     {
                         total += t.lots;
@@ -358,6 +365,25 @@ pub fn adverse_selection_resets(
     ))
 }
 
+/// The calibration's time split: the `holdout_fraction` quantile of every
+/// record's end time over all sequences (`None` without records).
+pub fn split_time(dataset: &Dataset, holdout_fraction: f64) -> Result<Option<f64>> {
+    if !(holdout_fraction > 0.0 && holdout_fraction < 1.0) {
+        return Err("holdout fraction must be in (0, 1)".into());
+    }
+    let mut times: Vec<f64> = dataset
+        .sequences
+        .iter()
+        .flat_map(|s| s.received.iter().map(|r| r.end))
+        .collect();
+    if times.is_empty() {
+        return Ok(None);
+    }
+    times.sort_by(f64::total_cmp);
+    let k = ((times.len() as f64) * (1.0 - holdout_fraction)) as usize;
+    Ok(Some(times[k.saturating_sub(1)]))
+}
+
 /// Runs the plan on the dataset (`dataset_bytes` are the dataset file's
 /// bytes, which identify it). Returns the build request and the report.
 pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Report)> {
@@ -379,6 +405,11 @@ pub fn calibrate_with(
     let plan_sha256 = sha256_hex(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
     let mut build = plan.template.clone();
     let offset = build.program.hidden_states - 1;
+    // One time split for every fit and every statistic of this
+    // calibration: records ending at or before it train, the rest are held
+    // out (audit review D: no fit or mark quantity reads held-out records,
+    // and all fits hold out the same span).
+    let split_time = split_time(&dataset, plan.holdout_fraction)?;
     let mut no_data = Vec::new();
     let mut caveats = vec![
         "fitted on a replayed public recording; not verified against a live venue".to_string(),
@@ -406,6 +437,7 @@ pub fn calibrate_with(
         let fit = fitting::fit_diffusion(&DiffusionRequest {
             series,
             holdout_fraction: plan.holdout_fraction,
+            split_time,
         })?;
         if fit.status == fitting::NO_DATA {
             no_data.push(format!("diffusion of feature {}", target.feature));
@@ -440,6 +472,7 @@ pub fn calibrate_with(
             cap_multiple: h.cap_multiple,
             holdout_fraction: plan.holdout_fraction,
             options: h.options.clone(),
+            split_time,
         })?;
         let attachment = build
             .program
@@ -462,7 +495,7 @@ pub fn calibrate_with(
             .iter()
             .map(|(l, c, _)| (l.clone(), *c))
             .collect();
-        hawkes_marks = label_mark_quantities(&dataset, &marks, &h.channels);
+        hawkes_marks = label_mark_quantities(&dataset, &marks, &h.channels, split_time);
         for (entry, q) in attachment.received_marks.iter_mut().zip(&hawkes_marks) {
             if q.status == fitting::NO_DATA {
                 no_data.push(format!("excitation mark of label {}", q.label));
@@ -502,6 +535,7 @@ pub fn calibrate_with(
             options: o.options.clone(),
             ridge: o.ridge,
             holdout_fraction: plan.holdout_fraction,
+            split_time,
         })?;
         if fit.status == fitting::NO_DATA {
             no_data.push("observed rate fields".into());
@@ -530,6 +564,7 @@ pub fn calibrate_with(
             }
         };
     let mut report = Report {
+        split_time,
         adverse_selection_sha256,
         adverse_selection: adverse_applied,
         dataset_sha256: dataset_sha256.clone(),
