@@ -14,7 +14,7 @@ use mm_sim::{
     accounting::{ContractSpec, FeeRates},
     experiment::{ExperimentConfig, per_test_alpha, run_experiment},
     runner::AccountSpec,
-    scenarios::matrix,
+    scenarios::{CANCEL_LAW_PAIRS, matrix},
     stats::Conclusion,
 };
 
@@ -62,6 +62,7 @@ fn run() -> Result<(), String> {
     println!(
         "lower bounds at one-sided level {alpha:.2e} each (family-wise {family_alpha} over all scenarios, Bonferroni); skewness-corrected t, approximate for skewed P&L"
     );
+    let mut means: Vec<(String, Vec<(String, f64)>)> = Vec::new();
     for scenario in scenarios {
         let out = run_experiment(&ExperimentConfig {
             scenario,
@@ -71,6 +72,13 @@ fn run() -> Result<(), String> {
             alpha,
         })?;
         let r = &out.record;
+        means.push((
+            r.scenario_id.clone(),
+            r.results
+                .iter()
+                .map(|s| (s.strategy.clone(), s.summary.mean))
+                .collect(),
+        ));
         println!(
             "[{}] config {} within path loss limit: {}",
             r.scenario_id,
@@ -125,6 +133,28 @@ fn run() -> Result<(), String> {
                 p.baseline,
                 usdc(p.mean_difference),
                 p.conclusion.rejects_nonpositive()
+            );
+        }
+    }
+    println!(
+        "cancellation-law sensitivity (same seeds; uniform vs from the back of the queue; a range of two assumptions, not a confidence interval):"
+    );
+    for (base, tail) in CANCEL_LAW_PAIRS {
+        let get = |id: &str| {
+            means
+                .iter()
+                .find(|(s, _)| s == id)
+                .map(|(_, m)| m.clone())
+                .ok_or(format!("scenario {id} missing"))
+        };
+        let (b, t) = (get(base)?, get(tail)?);
+        for ((name, x), (_, y)) in b.iter().zip(&t) {
+            println!(
+                "  {base:<18} {name:<20} mean uniform {:.4} tail {:.4} range [{:.4}, {:.4}]",
+                usdc(*x),
+                usdc(*y),
+                usdc(x.min(*y)),
+                usdc(x.max(*y))
             );
         }
     }

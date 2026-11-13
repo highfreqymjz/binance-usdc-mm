@@ -28,6 +28,7 @@ fn venue() -> Venue {
         levels: 6,
         lots_per_level: 20,
         window: 12,
+        cancel_law: mm_sim::book::CancelLaw::Uniform,
     })
     .unwrap()
 }

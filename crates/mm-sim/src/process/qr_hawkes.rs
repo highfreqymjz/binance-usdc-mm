@@ -32,7 +32,10 @@
 //! closed-world rules, whose amounts every result reports and a test bounds
 //! per scenario (`scenarios`).
 //! Cancellation odds by age and queue rank are zero here, for which the
-//! simulator's uniform lot sampling is the exact production law.
+//! simulator's uniform lot sampling is the exact production law. The
+//! `*_tail_cancels` scenarios replace it with cancellation from the back of
+//! the queue (`book::CancelLaw::Tail`) as a sensitivity end; those are no
+//! longer the production law.
 //!
 //! Model times are `f64` seconds (the parameters are per second); the venue
 //! clock is integer nanoseconds and each event time is converted once.
@@ -576,6 +579,7 @@ pub(crate) mod tests {
             levels: 6,
             lots_per_level: 20,
             window: 12,
+            cancel_law: crate::book::CancelLaw::Uniform,
         })
         .unwrap()
     }

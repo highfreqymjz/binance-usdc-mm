@@ -44,7 +44,7 @@ pub fn tests_per_experiment() -> usize {
 
 /// Per-bound level that keeps the family-wise error of every bound over
 /// `experiments` experiments at most `family_alpha` (Bonferroni): reading
-/// 14 scenarios x 6 bounds each at 5% would show about four spurious
+/// 17 scenarios x 6 bounds each at 5% would show about five spurious
 /// rejections when nothing works.
 pub fn per_test_alpha(family_alpha: f64, experiments: usize) -> Result<f64> {
     if !(family_alpha > 0.0 && family_alpha < 0.5) || experiments == 0 {
@@ -157,7 +157,8 @@ mod tests {
         let m = matrix(15).len();
         let a = per_test_alpha(0.05, m).unwrap();
         assert!((a * (m * per) as f64 - 0.05).abs() < 1e-15);
-        assert!((a - 0.05 / 84.0).abs() < 1e-15, "{a}");
+        // 17 scenarios (14 plus 3 cancellation-law variants) x 6 bounds.
+        assert!((a - 0.05 / 102.0).abs() < 1e-15, "{a}");
         assert!(per_test_alpha(0.05, 0).is_err());
         assert!(per_test_alpha(0.0, m).is_err());
     }

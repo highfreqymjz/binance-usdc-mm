@@ -11,10 +11,13 @@
 //!   resting prices, best first, and rests its remainder;
 //! - market (IOC) orders fill what the book holds and report the rest as
 //!   unfilled; nothing is mutated before the available depth is known;
-//! - external cancellations remove external lots only, drawn uniformly
-//!   without replacement among the external lots of the level (the
-//!   production cancellation law with zero age/rank odds); own orders are
-//!   never touched by them;
+//! - external cancellations remove external lots only; own orders are never
+//!   touched by them. Under [`CancelLaw::Uniform`] (the default) the lots
+//!   are drawn uniformly without replacement among the external lots of the
+//!   level (the production cancellation law with zero age/rank odds); under
+//!   [`CancelLaw::Tail`] they leave from the back of the queue, the
+//!   pessimistic end for a resting own order (its queue advances by a
+//!   cancellation only once nothing external is left behind it);
 //! - cancelling an order that is no longer live returns `None`; it is a
 //!   normal outcome (filled or already cancelled), not an error;
 //! - an own aggressor never trades with an own resting order (self-trade
@@ -53,6 +56,16 @@ impl Side {
             Side::Ask => Side::Bid,
         }
     }
+}
+
+/// Which external lots an external cancellation of a level removes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CancelLaw {
+    /// Each external lot of the level equally likely.
+    #[default]
+    Uniform,
+    /// From the back of the queue: lots behind own orders first.
+    Tail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -391,6 +404,21 @@ impl Book {
         lots: i64,
         rng: &mut Random,
     ) -> Result<i64> {
+        self.remove_external_with(side, price, lots, CancelLaw::Uniform, rng)
+    }
+
+    /// As [`Book::remove_external`] under the given law. `Tail` needs no
+    /// randomness but draws (and discards) the same uniforms as `Uniform`,
+    /// so the generating process's stream stays aligned across laws and
+    /// the two ends are compared on the same market seeds.
+    pub fn remove_external_with(
+        &mut self,
+        side: Side,
+        price: i64,
+        lots: i64,
+        law: CancelLaw,
+        rng: &mut Random,
+    ) -> Result<i64> {
         if lots <= 0 {
             return Err("external removal needs a positive quantity".into());
         }
@@ -400,17 +428,39 @@ impl Book {
         }
         let book = self.side_mut(side);
         let level = book.get_mut(&price).ok_or("missing level")?;
-        let mut pool = available;
-        for _ in 0..lots {
-            let mut u = ((rng.uniform() * pool as f64).floor() as i64).min(pool - 1);
-            for order in level.iter_mut().filter(|o| o.owner == Owner::External) {
-                if u < order.remaining {
-                    order.remaining -= 1;
-                    break;
+        match law {
+            CancelLaw::Uniform => {
+                let mut pool = available;
+                for _ in 0..lots {
+                    let mut u = ((rng.uniform() * pool as f64).floor() as i64).min(pool - 1);
+                    for order in level.iter_mut().filter(|o| o.owner == Owner::External) {
+                        if u < order.remaining {
+                            order.remaining -= 1;
+                            break;
+                        }
+                        u -= order.remaining;
+                    }
+                    pool -= 1;
                 }
-                u -= order.remaining;
             }
-            pool -= 1;
+            CancelLaw::Tail => {
+                for _ in 0..lots {
+                    rng.uniform();
+                }
+                let mut left = lots;
+                for order in level
+                    .iter_mut()
+                    .rev()
+                    .filter(|o| o.owner == Owner::External)
+                {
+                    let n = left.min(order.remaining);
+                    order.remaining -= n;
+                    left -= n;
+                    if left == 0 {
+                        break;
+                    }
+                }
+            }
         }
         let mut gone = Vec::new();
         level.retain(|o| {
@@ -651,6 +701,35 @@ mod tests {
         let p = first as f64 / n as f64;
         // Binomial sd = sqrt(0.25 * 0.75 / n) ~ 0.003.
         assert!((p - 0.25).abs() < 0.015, "{p}");
+    }
+
+    /// The pessimistic end of the cancellation law: external lots leave
+    /// from the back of the queue, so the quantity ahead of an own order
+    /// shrinks only once everything behind it has gone.
+    #[test]
+    fn tail_cancellation_removes_lots_behind_own_orders_first() {
+        let mut b = Book::new();
+        let t = SimTime(0);
+        b.submit_limit(1, Owner::External, Side::Bid, 10, 10, true, t)
+            .unwrap();
+        b.submit_limit(50, Owner::Own, Side::Bid, 10, 1, true, t)
+            .unwrap();
+        b.submit_limit(2, Owner::External, Side::Bid, 10, 3, true, t)
+            .unwrap();
+        b.submit_limit(3, Owner::External, Side::Bid, 10, 2, true, t)
+            .unwrap();
+        let mut rng = Random::new(5);
+        b.remove_external_with(Side::Bid, 10, 5, CancelLaw::Tail, &mut rng)
+            .unwrap();
+        assert_eq!(b.queue_ahead(50), Some(10));
+        assert!(!b.is_live(2) && !b.is_live(3));
+        b.remove_external_with(Side::Bid, 10, 2, CancelLaw::Tail, &mut rng)
+            .unwrap();
+        assert_eq!(b.queue_ahead(50), Some(8));
+        assert_eq!(b.order(50).unwrap().remaining, 1);
+        b.check().unwrap();
+        // The uniform law is the default and is what `remove_external` does.
+        assert_eq!(CancelLaw::default(), CancelLaw::Uniform);
     }
 
     #[test]

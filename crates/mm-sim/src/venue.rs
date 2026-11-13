@@ -7,7 +7,7 @@
 
 use crate::{
     SimTime,
-    book::{Book, Fill, Owner, Side, Submission},
+    book::{Book, CancelLaw, Fill, Owner, Side, Submission},
 };
 use mm_core::joint::numeric::Random;
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,9 @@ pub struct VenueConfig {
     /// External liquidity more than this many ticks behind its side's best
     /// price is outside the modelled window and removed.
     pub window: i64,
+    /// Which external lots external cancellations remove (`Uniform` is the
+    /// G1 law; `Tail` is the pessimistic end for resting own orders).
+    pub cancel_law: CancelLaw,
 }
 
 impl VenueConfig {
@@ -125,6 +128,7 @@ pub struct Venue {
     pub mark: i64,
     pub time: SimTime,
     pub window: i64,
+    pub cancel_law: CancelLaw,
     next_external_id: u64,
     next_own_id: u64,
     pub diagnostics: Diagnostics,
@@ -139,6 +143,7 @@ impl Venue {
             mark: config.reference,
             time: SimTime(0),
             window: config.window,
+            cancel_law: config.cancel_law,
             next_external_id: EXTERNAL_ID_BASE,
             next_own_id: 1,
             diagnostics: Diagnostics::default(),
@@ -377,7 +382,8 @@ impl Venue {
                 price,
                 quantity,
             } => {
-                self.book.remove_external(*side, *price, *quantity, rng)?;
+                self.book
+                    .remove_external_with(*side, *price, *quantity, self.cancel_law, rng)?;
             }
             Exogenous::Market { side, quantity } => {
                 let e = self.book.market(Owner::External, *side, *quantity, time)?;
@@ -427,6 +433,7 @@ mod tests {
             levels: 6,
             lots_per_level: 20,
             window: 12,
+            cancel_law: CancelLaw::Uniform,
         })
         .unwrap()
     }

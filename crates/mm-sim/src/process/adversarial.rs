@@ -264,6 +264,7 @@ mod tests {
             levels: 6,
             lots_per_level: 20,
             window: 12,
+            cancel_law: crate::book::CancelLaw::Uniform,
         })
         .unwrap()
     }

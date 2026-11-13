@@ -25,6 +25,9 @@ fn operating_cost_is_a_required_input_and_is_printed() {
         stdout.contains("operating cost 250 atoms/s"),
         "the operating cost is not stated: {stdout}"
     );
+    // The queue-law sensitivity range is part of the output.
+    assert!(stdout.contains("cancellation-law sensitivity"), "{stdout}");
+    assert!(stdout.contains("adversarial        fixed spread"), "{stdout}");
     let missing = mm_sim(&["4000"]);
     assert_eq!(missing.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("operating-cost"));

@@ -9,6 +9,7 @@
 
 use crate::{
     SimTime,
+    book::CancelLaw,
     delivery::{Fault, FaultWindow, Latency, NetworkConfig},
     process::{adversarial::AdversarialSpec, qr_hawkes::QrHawkesSpec},
     runner::{FundingEvent, PathSpec, ProcessSpec},
@@ -36,6 +37,7 @@ pub fn base_venue() -> VenueConfig {
         levels: 6,
         lots_per_level: 20,
         window: 12,
+        cancel_law: CancelLaw::Uniform,
     }
 }
 
@@ -99,8 +101,45 @@ fn scenario(id: &str, description: &str, path: PathSpec) -> Scenario {
     }
 }
 
+/// Cancellation-law sensitivity pairs `(base, tail variant)`. External
+/// cancellations are uniform over a level's external lots in every other
+/// scenario (G1's law has zero age and rank odds), which advances an own
+/// quote's queue position as often as a lot ahead of it is drawn; real
+/// cancellations concentrate at the back of the queue. Each tail variant
+/// is its base with cancellations taken from the back (lots behind own
+/// orders first), the pessimistic end, so the pair brackets the effect of
+/// the queue assumption on the same market seeds.
+pub const CANCEL_LAW_PAIRS: [(&str, &str); 3] = [
+    ("normal", "normal_tail_cancels"),
+    ("liquidity_drought", "liquidity_drought_tail_cancels"),
+    ("adversarial", "adversarial_tail_cancels"),
+];
+
 /// The matrix with sessions of `seconds`.
 pub fn matrix(seconds: u64) -> Vec<Scenario> {
+    let mut m = base_matrix(seconds);
+    for (base, tail) in CANCEL_LAW_PAIRS {
+        let b = m
+            .iter()
+            .find(|s| s.id == base)
+            .expect("cancel-law pair names a base scenario")
+            .clone();
+        let mut path = b.path.clone();
+        path.venue.cancel_law = CancelLaw::Tail;
+        m.push(Scenario {
+            id: tail.into(),
+            description: format!(
+                "{}; external cancellations from the back of the queue (pessimistic end)",
+                b.description
+            ),
+            path,
+            max_path_loss_atoms: b.max_path_loss_atoms,
+        });
+    }
+    m
+}
+
+fn base_matrix(seconds: u64) -> Vec<Scenario> {
     let d = QrHawkesSpec::default();
     let mid = 5 * S + seconds * S / 2;
     let window = |fault| FaultWindow {
@@ -392,6 +431,7 @@ mod tests {
     /// leaves a third or more of the flow's size behind the window, and in
     /// G3 the snipes are cut by the keep-a-lot rule.
     fn closed_world_limits(id: &str) -> (f64, f64) {
+        let id = id.strip_suffix("_tail_cancels").unwrap_or(id);
         match id {
             // pruned 7%, truncated 0
             "normal" | "funding_window" | "latency_spike" | "outage" | "public_loss"
@@ -450,6 +490,44 @@ mod tests {
                 s.id
             );
             assert_eq!(total.unfilled_market_lots, 0, "{}: {total:?}", s.id);
+        }
+    }
+
+    /// The cancellation-law sensitivity pairs: each tail variant is its
+    /// base scenario with external cancellations taken from the back of
+    /// the queue, and nothing else differs; on the same seeds the law
+    /// changes the makers' outcomes. The effect on P&L is not monotone
+    /// (measured over 20 paths x 60 s, fixed spread: normal 1424 vs 1257
+    /// fills, adversarial net -0.030 vs -0.022 USDC in total), so the pair
+    /// is a sensitivity range, not a bound.
+    #[test]
+    fn tail_cancellation_variants_change_only_the_queue_law() {
+        let m = matrix(20);
+        let get = |id: &str| m.iter().find(|s| s.id == id).unwrap();
+        for (base, tail) in CANCEL_LAW_PAIRS {
+            let (b, t) = (get(base), get(tail));
+            assert_eq!(b.path.venue.cancel_law, CancelLaw::Uniform);
+            assert_eq!(t.path.venue.cancel_law, CancelLaw::Tail);
+            let mut same = t.path.clone();
+            same.venue.cancel_law = CancelLaw::Uniform;
+            assert_eq!(same, b.path, "{tail} differs from {base} beyond the law");
+            assert_eq!(t.max_path_loss_atoms, b.max_path_loss_atoms);
+            let outcomes = |s: &Scenario| -> Vec<(i64, i128)> {
+                (0..4)
+                    .map(|p| {
+                        let o = run_path(
+                            &s.path,
+                            &account(),
+                            &mut Maker::fixed_spread(1, 5),
+                            stream_seed(1, base, p, "market"),
+                            stream_seed(1, base, p, "network"),
+                        )
+                        .unwrap();
+                        (o.filled_lots, o.wealth.net)
+                    })
+                    .collect()
+            };
+            assert_ne!(outcomes(b), outcomes(t), "{base}: the law changed nothing");
         }
     }
 

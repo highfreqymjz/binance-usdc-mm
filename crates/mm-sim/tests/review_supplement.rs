@@ -43,6 +43,7 @@ fn closed_world_counters_count_exactly() {
         levels: 6,
         lots_per_level: 20,
         window: 6,
+        cancel_law: mm_sim::book::CancelLaw::Uniform,
     })
     .unwrap();
     let mut rng = Random::new(1);
