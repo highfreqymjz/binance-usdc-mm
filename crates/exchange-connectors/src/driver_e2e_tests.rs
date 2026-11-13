@@ -723,22 +723,32 @@ fn e2e_fault_recovery_read_connection_reset_is_retried_not_fatal_unverified_live
         "REST transport failed; mutation outcome unknown",
     );
 }
-/// Every answer held 200 ms (well within the 600 ms request timeout):
-/// a full cycle's 17 or more reads in sequence take at least 3.4 s, past
-/// maximum_cycle_ms (2550 ms), whatever the machine's speed. Once a cycle
-/// was abandoned for it the answers are prompt again and a later cycle
-/// completes. (It used to hold two reads 800 ms each against a 1400 ms
-/// bound.)
+/// Every answer held 200 ms (well within the 600 ms request timeout) and
+/// every income page full, so the income history is read page after page
+/// to its budget of 10: at least 2 s of reads in sequence on top of the
+/// cycle's other waves, past maximum_cycle_ms (2550 ms), whatever the
+/// machine's speed (a full cycle's other reads go in parallel waves; a
+/// uniform delay alone no longer makes it overrun). Once a cycle was
+/// abandoned for it the answers are prompt again and a later cycle
+/// completes.
 #[test]
 fn e2e_fault_slow_recovery_cycle_is_retried_not_fatal_unverified_live() {
     let venue = Binance::start(INITIAL_WALLET);
-    venue.state.lock().unwrap().rest_latency = Some(Duration::from_millis(200));
+    {
+        let mut s = venue.state.lock().unwrap();
+        s.rest_latency = Some(Duration::from_millis(200));
+        s.full_income_pages = true;
+    }
     survives(
         venue,
         "GET",
         "/fapi/v3/account",
         "recovery cycle exceeded declared time bound",
-        |venue| venue.state.lock().unwrap().rest_latency = None,
+        |venue| {
+            let mut s = venue.state.lock().unwrap();
+            s.rest_latency = None;
+            s.full_income_pages = false;
+        },
     );
 }
 
@@ -1211,9 +1221,10 @@ fn e2e_binance_termination_signal_flag_ends_with_a_clean_stop_record_unverified_
 /// stop unclean, correctly. `halt_private_connection_lost` in those logs is
 /// the trip the service writes once the stop's wait is over, with the
 /// book's `service_stopped` (one commit), not a private connection lost
-/// before the final check. Here, after a clean first recovery, every REST
-/// answer is held 200 ms, so the stop's cycle (17 or more reads in
-/// sequence) cannot fit the bound: the stop waits the whole bound, is
+/// before the final check. Here, after a clean first recovery, every
+/// account read is held past the request timeout (reads now go in parallel
+/// waves, so a uniform delay no longer makes a cycle overrun), so no cycle
+/// can complete within the bound: the stop waits the whole bound, is
 /// unclean, and the private trip comes only with the final commit.
 /// Loopback, not verified against the live venue.
 #[test]
@@ -1227,7 +1238,12 @@ fn e2e_a_stop_whose_final_cycle_overruns_is_unclean_and_trips_private_last_unver
     run.wait("the deadman armed", |v| {
         v.count("POST", "/fapi/v1/countdownCancelAll") >= 1
     });
-    run.venue.state.lock().unwrap().rest_latency = Some(Duration::from_millis(200));
+    run.venue.inject(
+        "GET",
+        "/fapi/v3/account",
+        1_000,
+        Inject::Late(Duration::from_millis(1_000)),
+    );
     let finished = run.finish();
     let report = finished.report();
     assert!(
@@ -1692,7 +1708,7 @@ fn e2e_light_refreshes_renew_health_between_full_cycles_unverified_live() {
     assert!(venue.count("GET", "/fapi/v3/account") >= 2 * full + lights);
     // Full cycles at least full_spacing_ms apart (lower bound, measured),
     // until the stop: a clean stop runs one full cycle at once. Measured
-    // causally at the double: a full cycle's first read is exchangeInfo, and
+    // causally at the double: a full cycle's first read is a proof read (below), and
     // the cycle started after the last recovery read before it (that read's
     // cycle had ended). So the next full cycle's first read comes at least
     // the spacing after that earlier read. (The gap between two first reads
@@ -1723,8 +1739,19 @@ fn e2e_light_refreshes_renew_health_between_full_cycles_unverified_live() {
         .filter(|l| l.method == "GET" && recovery_paths.contains(&l.path.as_str()))
         .filter(|l| l.at_ms < stop_ms)
         .collect();
+    // A full cycle starts with its proof wave (account and symbol modes,
+    // with the rules and the commission rate when due), read together and
+    // by full cycles only: its first read is a proof read after a read of
+    // another kind.
+    let proof = [
+        "/fapi/v1/exchangeInfo",
+        "/fapi/v1/accountConfig",
+        "/fapi/v1/symbolConfig",
+        "/fapi/v1/commissionRate",
+    ];
+    let is_proof = |i: usize| proof.contains(&reads[i].path.as_str());
     let firsts: Vec<usize> = (0..reads.len())
-        .filter(|i| reads[*i].path == "/fapi/v1/exchangeInfo")
+        .filter(|i| is_proof(*i) && (*i == 0 || !is_proof(*i - 1)))
         .collect();
     assert!(firsts.len() >= 2, "{}", finished.diagnostics);
     let spacing = light.full_spacing_ms;
@@ -3011,5 +3038,44 @@ fn e2e_quotes_reach_the_venue_under_a_frame_every_10_ms_unverified_live() {
             .count();
         assert!(depth_before >= 1, "run {attempt}: no frame near the write");
         quoting_invariants(&finished);
+    }
+}
+
+/// Full reconciliation cycles of a flat, idle account on the double:
+/// requests and duration of each completed full cycle (runlog
+/// `recovery_completed`, not light). Prints them (`--nocapture`) and checks
+/// that each full cycle completed within the configured cycle bound.
+/// Loopback, not verified against the live venue.
+#[test]
+fn e2e_full_cycle_reads_and_duration_are_measured_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let bound_ms = config.execution.as_ref().unwrap().recovery.maximum_cycle_ms;
+    let mut run = Run::start(venue, dir, config);
+    run.wait_with("three full cycles", |run| {
+        completions(&runlog_lines(run.dir.path()))
+            .iter()
+            .filter(|(light, _)| !light)
+            .count()
+            >= 3
+    });
+    let finished = run.finish();
+    let lines = runlog_lines(finished.dir.path());
+    let full: Vec<(u64, u64)> = lines
+        .iter()
+        .filter(|l| l["reason"] == "recovery_completed" && l["values"]["light"] != 1)
+        .map(|l| {
+            (
+                l["values"]["requests"].as_u64().unwrap(),
+                l["values"]["duration_ns"].as_u64().unwrap() / 1_000_000,
+            )
+        })
+        .collect();
+    eprintln!("full cycles (requests, ms): {full:?}");
+    assert!(full.len() >= 3, "{}", finished.diagnostics);
+    for (requests, ms) in &full {
+        assert!(*requests > 0);
+        assert!(*ms < bound_ms, "{ms} ms\n{}", finished.diagnostics);
     }
 }

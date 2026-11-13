@@ -3964,6 +3964,20 @@ impl Engine {
                 | Event::BookDelta(_)
                 | Event::HealthSystem { .. }
                 | Event::ContinuousEvidence { .. } => true,
+                // Account-query bookkeeping (recovery reads): reads cannot
+                // change venue state, a restarted budget is not ready until
+                // its windows roll over (`RequestBudget::after_restart`), and
+                // a query worker is started only after its attempt is
+                // durable (`service::AsyncReads::launch`). Every later send's
+                // durable attempt, and every reconciliation, commits them
+                // first. Throttles and deadman records stay durable at once.
+                Event::ServiceAttempt(attempt) => attempt.kind == crate::service::Kind::Query,
+                Event::ServiceResponse { id, .. } | Event::ServiceResult { id, .. } => self
+                    .state
+                    .services
+                    .get(id)
+                    .is_some_and(|r| r.attempt.kind == crate::service::Kind::Query),
+                Event::RequestExclusiveWindows { .. } | Event::RequestObserved { .. } => true,
                 _ => false,
             }
     }

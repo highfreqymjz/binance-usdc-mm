@@ -309,7 +309,9 @@ pub fn history_page(
     Ok(rows)
 }
 
-/// Exactly one read can be in flight. Workers own only transport inputs; every
+/// Up to `capacity` reads can be in flight (one by default: the protection
+/// writer; recovery reads use `with_capacity`). Workers own only transport
+/// inputs; every
 /// budget debit, raw response and completion remains on the engine writer.
 pub(crate) struct WriteAuthority {
     pub path: std::path::PathBuf,
@@ -326,19 +328,38 @@ pub(crate) struct PendingRead {
     accounting_upper_ms: u64,
     receiver: std::sync::mpsc::Receiver<Result<Response>>,
     permit: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// The worker of a read whose attempt is not yet durable: started by
+    /// `launch` after one commit of every staged attempt.
+    staged: Option<Box<dyn FnOnce() + Send>>,
 }
-#[derive(Default)]
 pub(crate) struct AsyncReads {
-    pending: Option<PendingRead>,
+    pending: Vec<PendingRead>,
     completed_id: Option<u64>,
+    capacity: usize,
+}
+impl Default for AsyncReads {
+    fn default() -> Self {
+        Self::with_capacity(1)
+    }
 }
 pub(crate) const READ_PENDING: &str = "recovery read pending";
 impl AsyncReads {
-    pub fn needs_admission(&self) -> bool {
-        self.pending.is_none()
+    /// Independent reads in flight at once, at most `capacity` (at least 1);
+    /// each is admitted, reserved and journaled on its own.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            completed_id: None,
+            capacity: capacity.max(1),
+        }
+    }
+    /// Whether `wire` would start a new read (none of it is in flight).
+    pub fn needs_admission(&self, wire: &WireRequest) -> Result<bool> {
+        let request_hash = fingerprint(wire)?;
+        Ok(!self.pending.iter().any(|p| p.request_hash == request_hash))
     }
     pub fn cancel_unsent(&self) {
-        if let Some(pending) = &self.pending {
+        for pending in &self.pending {
             let _ = pending.permit.compare_exchange(
                 0,
                 2,
@@ -349,14 +370,34 @@ impl AsyncReads {
     }
     pub fn abandon(&mut self, engine: &mut Engine) -> Result<()> {
         self.cancel_unsent();
-        if let Some(pending) = &mut self.pending
-            && !pending.abandoned
-        {
-            engine.apply(Event::ServiceResult {
-                id: pending.id,
-                evidence_hash: None,
-            })?;
-            pending.abandoned = true;
+        for pending in &mut self.pending {
+            if !pending.abandoned {
+                engine.apply(Event::ServiceResult {
+                    id: pending.id,
+                    evidence_hash: None,
+                })?;
+                pending.abandoned = true;
+            }
+        }
+        // A staged read was never started: nothing can still answer it.
+        self.pending.retain(|p| p.staged.is_none());
+        Ok(())
+    }
+    /// Starts the staged reads: first one commit makes every staged attempt
+    /// (and every record before it) durable, so no read leaves before its
+    /// reservation is on disk, and the reads of one wave share that fsync.
+    pub fn launch(&mut self, engine: &mut Engine) -> Result<()> {
+        if self.pending.iter().all(|p| p.staged.is_none()) {
+            return Ok(());
+        }
+        engine.commit_pending()?;
+        for pending in &mut self.pending {
+            if let Some(worker) = pending.staged.take() {
+                std::thread::Builder::new()
+                    .name("recovery-read".into())
+                    .spawn(worker)
+                    .map_err(|_| "unable to start recovery read worker")?;
+            }
         }
         Ok(())
     }
@@ -364,9 +405,7 @@ impl AsyncReads {
         self.completed_id
     }
     pub fn write_pending(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|p| p.kind == Kind::Deadman)
+        self.pending.iter().any(|p| p.kind == Kind::Deadman)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn poll(
@@ -382,27 +421,39 @@ impl AsyncReads {
         write: Option<WriteAuthority>,
     ) -> Result<Response> {
         let request_hash = fingerprint(wire)?;
-        if let Some(pending) = &self.pending {
-            if pending.abandoned {
-                match pending.receiver.try_recv() {
-                    Err(std::sync::mpsc::TryRecvError::Empty) => return Err(READ_PENDING.into()),
-                    _ => {
-                        self.pending = None;
-                        return Err(READ_PENDING.into());
-                    }
-                }
-            }
-            if pending.request_hash != request_hash {
+        // An abandoned read keeps its slot until its worker has ended.
+        let mut ended = false;
+        self.pending.retain(|p| {
+            let keep = !p.abandoned
+                || matches!(
+                    p.receiver.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                );
+            ended |= !keep;
+            keep
+        });
+        if ended || self.pending.iter().any(|p| p.abandoned) {
+            return Err(READ_PENDING.into());
+        }
+        let slot = self
+            .pending
+            .iter()
+            .position(|p| p.request_hash == request_hash);
+        if slot.is_none() && self.pending.len() >= self.capacity {
+            if self.capacity == 1 {
                 return Err("recovery read changed while in flight".into());
             }
-            let result = match pending.receiver.try_recv() {
+            return Err(READ_PENDING.into());
+        }
+        if let Some(slot) = slot {
+            let result = match self.pending[slot].receiver.try_recv() {
                 Ok(result) => result,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return Err(READ_PENDING.into()),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Err("recovery read worker lost".into())
                 }
             };
-            let pending = self.pending.take().ok_or("read absent")?;
+            let pending = self.pending.remove(slot);
             self.completed_id = Some(pending.id);
             match result {
                 Ok(response) => {
@@ -518,51 +569,60 @@ impl AsyncReads {
             // Reads cannot mutate venue state. Do not hold the authority file
             // lock across slow network I/O and thereby prevent lease renewal.
             drop(guard);
-            std::thread::Builder::new()
-                .name("recovery-read".into())
-                .spawn(move || {
-                    let result = (|| {
-                        if std::time::Instant::now() >= deadline {
-                            Err("read admission expired".into())
+            let worker = move || {
+                let result = (|| {
+                    if std::time::Instant::now() >= deadline {
+                        Err("read admission expired".into())
+                    } else {
+                        let _guard = if let Some(mut proof) = write {
+                            let authority = mm_core::fencing::Authority::open(
+                                &proof.path,
+                                proof.maximum_bytes,
+                            )?;
+                            Some(authority.guard(
+                                &proof.owner,
+                                proof.term,
+                                &proof.clock.fencing_sample()?,
+                                timeout_ns,
+                            )?)
                         } else {
-                            let _guard = if let Some(mut proof) = write {
-                                let authority = mm_core::fencing::Authority::open(
-                                    &proof.path,
-                                    proof.maximum_bytes,
-                                )?;
-                                Some(authority.guard(
-                                    &proof.owner,
-                                    proof.term,
-                                    &proof.clock.fencing_sample()?,
-                                    timeout_ns,
-                                )?)
-                            } else {
-                                None
-                            };
-                            if worker_permit
-                                .compare_exchange(
-                                    0,
-                                    1,
-                                    std::sync::atomic::Ordering::SeqCst,
-                                    std::sync::atomic::Ordering::SeqCst,
-                                )
-                                .is_err()
-                            {
-                                return Err("service permit revoked before write".into());
-                            }
-                            client.request(
-                                &wire.method,
-                                &wire.path,
-                                &wire.parameters,
-                                credentials.as_ref(),
-                                timestamp,
+                            None
+                        };
+                        if worker_permit
+                            .compare_exchange(
+                                0,
+                                1,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
                             )
+                            .is_err()
+                        {
+                            return Err("service permit revoked before write".into());
                         }
-                    })();
-                    let _ = sender.send(result);
-                })
-                .map_err(|_| "unable to start recovery read worker")?;
-            self.pending = Some(PendingRead {
+                        client.request(
+                            &wire.method,
+                            &wire.path,
+                            &wire.parameters,
+                            credentials.as_ref(),
+                            timestamp,
+                        )
+                    }
+                })();
+                let _ = sender.send(result);
+            };
+            // An attempt still pending in the journal (a deferred query
+            // attempt) is staged until `launch` has made it durable; a
+            // durable one (every deadman attempt) starts at once.
+            let staged = if engine.pending_records() > 0 {
+                Some(Box::new(worker) as Box<dyn FnOnce() + Send>)
+            } else {
+                std::thread::Builder::new()
+                    .name("recovery-read".into())
+                    .spawn(worker)
+                    .map_err(|_| "unable to start recovery read worker")?;
+                None
+            };
+            self.pending.push(PendingRead {
                 abandoned: false,
                 kind,
                 id,
@@ -570,6 +630,7 @@ impl AsyncReads {
                 accounting_upper_ms: options.accounting_time.upper_ms,
                 receiver,
                 permit,
+                staged,
             });
             Err(READ_PENDING.into())
         }
@@ -614,7 +675,7 @@ mod async_tests {
         let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
         let mut reads = AsyncReads {
             completed_id: None,
-            pending: Some(PendingRead {
+            pending: vec![PendingRead {
                 abandoned: false,
                 kind: Kind::Query,
                 id: 1,
@@ -622,7 +683,9 @@ mod async_tests {
                 accounting_upper_ms: 1000,
                 receiver,
                 permit: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
-            }),
+                staged: None,
+            }],
+            capacity: 1,
         };
         let sequence = engine.state().sequence;
         let started = std::time::Instant::now();
@@ -660,7 +723,7 @@ mod async_tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         // A disconnected epoch keeps its single occupied slot until the old
         // worker finishes; its result can never become evidence for a new run.
-        reads.pending.as_mut().unwrap().abandoned = true;
+        reads.pending[0].abandoned = true;
         _sender.send(Err("old epoch response".into())).unwrap();
         let options = DispatchOptions {
             accounting_time: mm_core::request_budget::TimeRange {
@@ -690,7 +753,76 @@ mod async_tests {
                 .unwrap_err(),
             READ_PENDING
         );
-        assert!(reads.pending.is_none());
+        assert!(reads.pending.is_empty());
         assert_eq!(engine.state().sequence, sequence);
+    }
+    /// A staged read starts only from `launch`, and only after the commit
+    /// that makes every pending record (its own deferred attempt included)
+    /// durable: the worker finds them on disk.
+    #[test]
+    fn a_staged_read_starts_only_after_its_attempt_is_on_disk() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        let config = serde_json::from_value(fixture["core"].clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal");
+        let mut engine = Engine::create(&path, config, 1 << 20).unwrap();
+        engine
+            .set_group_commit(Some(mm_core::journal::GroupCommit {
+                maximum_records: usize::MAX,
+                maximum_bytes: usize::MAX,
+                maximum_age: std::time::Duration::from_secs(3600),
+            }))
+            .unwrap();
+        let event = Event::RequestObserved {
+            time: mm_core::request_budget::TimeRange {
+                lower_ms: 0,
+                upper_ms: 1,
+            },
+            used: Default::default(),
+        };
+        assert!(engine.deferrable(&event));
+        engine.apply(event).unwrap();
+        assert_eq!(engine.pending_records(), 1);
+        let durable_before = mm_core::journal::Journal::read(&path, 1 << 20)
+            .unwrap()
+            .len();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let watched = path.clone();
+        let mut reads = AsyncReads::with_capacity(2);
+        reads.pending.push(PendingRead {
+            abandoned: false,
+            kind: Kind::Query,
+            id: 1,
+            request_hash: "a".repeat(64),
+            accounting_upper_ms: 1,
+            receiver,
+            permit: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            staged: Some(Box::new(move || {
+                let rows = mm_core::journal::Journal::read(&watched, 1 << 20)
+                    .unwrap()
+                    .len();
+                let _ = sender.send(Ok(Response {
+                    continuation_token: None,
+                    complete: rows == durable_before + 1,
+                    status: 200,
+                    body: vec![],
+                    retry_after_seconds: None,
+                    counters: Default::default(),
+                }));
+            })),
+        });
+        // Not started: nothing can answer before `launch`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(reads.pending[0].receiver.try_recv().is_err());
+        reads.launch(&mut engine).unwrap();
+        assert_eq!(engine.pending_records(), 0);
+        assert!(reads.pending[0].staged.is_none());
+        let answer = reads.pending[0]
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(answer.complete, "the worker ran before the commit");
     }
 }

@@ -200,6 +200,61 @@ pub trait Io {
         pager: &mut Pager,
     ) -> Result<Vec<Value>>;
     fn now_ns(&mut self) -> Result<u64>;
+    /// Starts the reads staged by `query`/`page` in this step, after one
+    /// commit makes their attempts durable (`service::AsyncReads::launch`).
+    /// Synchronous transports have nothing to start.
+    fn launch(&mut self, _engine: &mut Engine) -> Result<()> {
+        Ok(())
+    }
+}
+/// The answers of one wave of reads, by position; a tolerated refusal is
+/// an answer too.
+type Answers = Vec<Option<std::result::Result<Response, String>>>;
+/// One wave of independent reads: every read of `queries` not yet answered
+/// is sent (each admitted, reserved and journaled on its own; in flight
+/// together up to the reader's capacity) and what came back is collected.
+/// `Ok(true)` once each is answered. A read the request budget refused is
+/// tried again at a later step; when nothing else of the wave is in flight
+/// the refusal is returned, and the driver waits as before. An error
+/// `tolerate` accepts is that read's answer; any other error ends the cycle.
+fn read_wave(
+    engine: &mut Engine,
+    binding: &Binding,
+    io: &mut impl Io,
+    queries: &[(Query, Option<String>)],
+    answers: &mut Answers,
+    tolerate: impl Fn(&str) -> bool,
+) -> Result<bool> {
+    if answers.len() != queries.len() {
+        *answers = vec![None; queries.len()];
+    }
+    let mut waiting = false;
+    let mut refused = None;
+    for (answer, (query, client_id)) in answers.iter_mut().zip(queries) {
+        if answer.is_some() || refused.is_some() {
+            continue;
+        }
+        match io.query(engine, binding, *query, client_id.as_deref()) {
+            Ok(response) => *answer = Some(Ok(response)),
+            Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+            Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
+            Err(reason) if tolerate(&reason) => *answer = Some(Err(reason)),
+            Err(reason) => return Err(reason),
+        }
+    }
+    if let Some(reason) = refused
+        && !waiting
+    {
+        return Err(reason);
+    }
+    Ok(answers.iter().all(Option::is_some))
+}
+/// The response of an answered read that could not be refused.
+fn answered(answers: &Answers, index: usize) -> Result<&Response> {
+    match answers.get(index) {
+        Some(Some(Ok(response))) => Ok(response),
+        _ => Err("recovery read answer absent".into()),
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
@@ -209,21 +264,19 @@ pub enum Progress {
 }
 #[derive(Clone, Copy)]
 enum Stage {
-    Instrument,
-    /// Binance only: account permission and modes, then the symbol's margin
-    /// type, before any balance is read.
-    AccountConfig,
-    SymbolConfig,
-    /// Binance with a bound fee schedule: the account's actual commission.
-    Commission,
+    /// Together: the instrument rules (when due), and on Binance the
+    /// account permission and modes, the symbol's margin type and, with a
+    /// bound fee schedule, the account's actual commission; all before any
+    /// balance is read.
+    Proof,
+    /// Together: account and positions, before the listings.
     AccountBefore,
-    PositionsBefore,
-    ActiveOrders,
-    History,
+    /// Together: open orders and one history shard per kind at a time.
+    Listing,
+    /// Together: the individual order lookups.
     Lookups,
+    /// Together: account and positions after the listings, and the mark.
     AccountAfter,
-    PositionsAfter,
-    Mark,
     Commit,
     Done,
 }
@@ -240,7 +293,6 @@ pub struct Recovery {
     positions_after: Option<Response>,
     /// Remaining (kind, since, before) shards; `None` until planned.
     plan: Option<VecDeque<(Kind, u64, u64)>>,
-    pager: Option<Pager>,
     /// Client ids still to query individually (Binance pre-window orders).
     lookups: Option<Vec<String>>,
     lookup_orders: Vec<crate::private::Order>,
@@ -266,6 +318,20 @@ pub struct Recovery {
     /// Whether this cycle reads the commission rate (when a fee schedule is
     /// bound); `without_commission` turns it off.
     read_commission: bool,
+    /// Whether this cycle reads the instrument rules; `without_rules`
+    /// turns it off.
+    read_rules: bool,
+    proof: Answers,
+    before: Answers,
+    after: Answers,
+    lookup_answers: Answers,
+    open_orders_read: bool,
+    /// History pagers in flight, at most one per kind.
+    pagers: Vec<Pager>,
+    /// Evidence hashes of completed history shards, by plan position.
+    history_hashes: BTreeMap<usize, Vec<String>>,
+    /// Plan position of each pager in flight.
+    pager_slots: Vec<usize>,
 }
 /// Private source cursors (kernel frame counts) of `state`, excluding the
 /// recovery's own history source.
@@ -309,7 +375,7 @@ impl Recovery {
         binding.validate()?;
         Ok(Self {
             policy,
-            stage: Stage::Instrument,
+            stage: Stage::Proof,
             started_ns,
             end_ms,
             account_config: None,
@@ -319,7 +385,6 @@ impl Recovery {
             account_after: None,
             positions_after: None,
             plan: None,
-            pager: None,
             lookups: None,
             lookup_orders: vec![],
             order_rows: vec![],
@@ -332,7 +397,28 @@ impl Recovery {
             transport_after_reads: None,
             incomplete: BTreeSet::new(),
             read_commission: true,
+            read_rules: true,
+            proof: vec![],
+            before: vec![],
+            after: vec![],
+            lookup_answers: vec![],
+            open_orders_read: false,
+            pagers: vec![],
+            history_hashes: BTreeMap::new(),
+            pager_slots: vec![],
         })
+    }
+    /// This cycle does not read the instrument rules: a recent cycle proved
+    /// them (`LightPolicy::commission_refresh_ms`). A rule change in between
+    /// can only make the venue refuse an order (a filter violation), never
+    /// let one through.
+    pub fn without_rules(mut self) -> Self {
+        self.read_rules = false;
+        self
+    }
+    /// Whether this cycle reads the instrument rules.
+    pub fn reads_rules(&self) -> bool {
+        self.read_rules
     }
     /// This cycle does not read the commission rate: a recent one proved the
     /// bound fee schedule (`LightPolicy::commission_refresh_ms`).
@@ -344,7 +430,23 @@ impl Recovery {
     pub fn reads_commission(&self) -> bool {
         self.read_commission
     }
+    /// One step of the cycle: the reads of the current wave are sent or
+    /// collected, and the staged ones started after one commit of their
+    /// attempts (`Io::launch`), whatever the step's outcome.
     pub fn step(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        io: &mut impl Io,
+        strategy_valid_until_ns: Option<u64>,
+    ) -> Result<Progress> {
+        let result = self.step_reads(engine, session, io, strategy_valid_until_ns);
+        let launched = io.launch(engine);
+        let progress = result?;
+        launched?;
+        Ok(progress)
+    }
+    fn step_reads(
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
@@ -363,172 +465,21 @@ impl Recovery {
             return Err("recovery cycle exceeded declared time bound".into());
         }
         let binding = &session.binding.clone();
+        // A wave whose reads all came back at once (a synchronous
+        // transport, or answers already waiting) moves on in the same step;
+        // the commit is judged at a later step, at its own clock reading.
+        if !matches!(self.stage, Stage::Commit | Stage::Done) {
+            loop {
+                let before = std::mem::discriminant(&self.stage);
+                self.read_stage(engine, binding, io)?;
+                if std::mem::discriminant(&self.stage) == before
+                    || matches!(self.stage, Stage::Commit)
+                {
+                    return Ok(Progress::Pending);
+                }
+            }
+        }
         match self.stage {
-            Stage::Instrument => {
-                if self.plan.is_none() {
-                    let since =
-                        history_since(binding.venue, &self.policy, engine.state(), self.end_ms)?;
-                    let mut plan = VecDeque::new();
-                    for kind in [Kind::Orders, Kind::Fills, Kind::Cash] {
-                        for (a, b) in crate::history::windows(binding.venue, since, self.end_ms)? {
-                            plan.push_back((kind, a, b));
-                        }
-                    }
-                    self.plan = Some(plan);
-                }
-                let r = io.query(engine, binding, Query::Instruments, None)?;
-                crate::instrument::validate_orders(
-                    binding,
-                    &r.body,
-                    engine.state().config.maximum_orders,
-                )?;
-                self.hashes.push(crate::hash(&r.body));
-                self.stage = if binding.venue == Venue::Binance {
-                    Stage::AccountConfig
-                } else {
-                    Stage::AccountBefore
-                };
-            }
-            Stage::AccountConfig => {
-                self.config_updates_at_proof = Some(config_updates(engine.state()));
-                self.account_config =
-                    Some(io.query(engine, binding, Query::AccountConfig, None)?);
-                self.stage = Stage::SymbolConfig;
-            }
-            Stage::SymbolConfig => {
-                let symbol = io.query(engine, binding, Query::SymbolConfig, None)?;
-                let account = self
-                    .account_config
-                    .as_ref()
-                    .ok_or("account config absent")?;
-                self.hashes.extend(crate::account::binance_mode(
-                    binding,
-                    &account.body,
-                    &symbol.body,
-                )?);
-                // Without a schedule the fee gate already withholds quotes.
-                self.stage = if binding.contract.fee_schedule.is_some() && self.read_commission {
-                    Stage::Commission
-                } else {
-                    Stage::AccountBefore
-                };
-            }
-            Stage::Commission => {
-                let r = io.query(engine, binding, Query::Commission, None)?;
-                let schedule = binding
-                    .contract
-                    .fee_schedule
-                    .as_ref()
-                    .ok_or("fee schedule absent")?;
-                crate::fees::check_schedule(
-                    schedule,
-                    crate::fees::binance_commission(binding, &r.body)?,
-                )?;
-                self.hashes.push(crate::hash(&r.body));
-                self.stage = Stage::AccountBefore;
-            }
-            Stage::AccountBefore => {
-                if self.watermarks_before.is_none() {
-                    self.watermarks_before = Some(private_cursors(engine.state()));
-                }
-                self.account_before = Some(io.query(engine, binding, Query::Account, None)?);
-                self.stage = Stage::PositionsBefore;
-            }
-            Stage::PositionsBefore => {
-                self.positions_before = Some(io.query(engine, binding, Query::Positions, None)?);
-                self.stage = Stage::ActiveOrders;
-            }
-            Stage::ActiveOrders => {
-                let response = io.query(engine, binding, Query::OpenOrders, None)?;
-                self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
-                self.hashes.push(crate::hash(&response.body));
-                self.stage = Stage::History;
-            }
-            Stage::History => {
-                if self.pager.is_none() {
-                    let plan = self.plan.as_mut().ok_or("history plan absent")?;
-                    let Some((kind, since, before)) = plan.pop_front() else {
-                        self.stage = Stage::Lookups;
-                        return Ok(Progress::Pending);
-                    };
-                    self.pager = Some(Pager::new(
-                        binding.clone(),
-                        kind,
-                        since,
-                        before,
-                        self.policy.maximum_pages,
-                    )?);
-                }
-                let pager = self.pager.as_mut().ok_or("history pager absent")?;
-                if !pager.complete && pager.pages >= pager.maximum_pages {
-                    // Read to the page budget, not to the end: the kernel is
-                    // told this kind is not complete and does not reconcile.
-                    self.incomplete.insert(kind_name(pager.kind));
-                    self.pager = None;
-                    return Ok(Progress::Pending);
-                }
-                let rows = io.page(engine, binding, pager)?;
-                match pager.kind {
-                    Kind::Orders => self.order_rows.extend(rows),
-                    Kind::Fills => self.fill_rows.extend(rows),
-                    Kind::Cash => self.cash_rows.extend(rows),
-                }
-                if pager.complete {
-                    self.hashes.extend(pager.evidence_hashes.clone());
-                    self.pager = None;
-                }
-            }
-            Stage::Lookups => {
-                if self.lookups.is_none() {
-                    self.lookups = Some(lookup_candidates(
-                        binding,
-                        engine.state(),
-                        &history_facts::orders(binding, &self.order_rows)?,
-                        &self.active_orders,
-                    )?);
-                }
-                let lookups = self.lookups.as_mut().ok_or("lookups absent")?;
-                let Some(client_id) = lookups.last().cloned() else {
-                    self.stage = Stage::AccountAfter;
-                    return Ok(Progress::Pending);
-                };
-                match io.query(engine, binding, Query::Order, Some(&client_id)) {
-                    Ok(r) => {
-                        for order in crate::reconcile::order_status(binding, &r.body)? {
-                            if order.client_id.as_deref() == Some(client_id.as_str()) {
-                                self.hashes.push(order.evidence_hash.clone());
-                                self.lookup_orders.push(order);
-                            }
-                        }
-                    }
-                    // A rejected/not-found status is no evidence either way; the
-                    // order stays unreconciled and blocks this cycle's commit.
-                    Err(reason) if reason == LOOKUP_REJECTED => {}
-                    Err(reason) => return Err(reason),
-                }
-                lookups.pop();
-            }
-            Stage::AccountAfter => {
-                self.account_after = Some(io.query(engine, binding, Query::Account, None)?);
-                self.stage = Stage::PositionsAfter;
-            }
-            Stage::PositionsAfter => {
-                self.positions_after = Some(io.query(engine, binding, Query::Positions, None)?);
-                self.transport_after_reads = Some(
-                    engine
-                        .state()
-                        .source_sequences
-                        .get("private/transport")
-                        .map_or(0, |(n, _)| *n),
-                );
-                self.stage = Stage::Mark;
-            }
-            Stage::Mark => {
-                let r = io.query(engine, binding, Query::Mark, None)?;
-                self.hashes.push(crate::hash(&r.body));
-                self.mark = Some(decode_mark(binding, &r.body)?);
-                self.stage = Stage::Commit;
-            }
             Stage::Commit => {
                 if !session.private_ready() {
                     return Ok(Progress::Pending);
@@ -760,11 +711,281 @@ impl Recovery {
                     )?;
                 }
                 self.stage = Stage::Done;
-                return Ok(Progress::Recovered);
+                Ok(Progress::Recovered)
             }
-            Stage::Done => return Ok(Progress::Recovered),
+            Stage::Done => Ok(Progress::Recovered),
+            _ => Ok(Progress::Pending),
         }
-        Ok(Progress::Pending)
+    }
+}
+
+impl Recovery {
+    /// The reads of the current stage; moves to the next stage once they are
+    /// all answered. `Pending` while any is in flight.
+    fn read_stage(
+        &mut self,
+        engine: &mut Engine,
+        binding: &Binding,
+        io: &mut impl Io,
+    ) -> Result<()> {
+        match self.stage {
+            Stage::Proof => {
+                if self.plan.is_none() {
+                    let since =
+                        history_since(binding.venue, &self.policy, engine.state(), self.end_ms)?;
+                    let mut plan = VecDeque::new();
+                    for kind in [Kind::Orders, Kind::Fills, Kind::Cash] {
+                        for (a, b) in crate::history::windows(binding.venue, since, self.end_ms)? {
+                            plan.push_back((kind, a, b));
+                        }
+                    }
+                    self.plan = Some(plan);
+                }
+                let mut queries = vec![];
+                if self.read_rules {
+                    queries.push((Query::Instruments, None));
+                }
+                if binding.venue == Venue::Binance {
+                    if self.config_updates_at_proof.is_none() {
+                        self.config_updates_at_proof = Some(config_updates(engine.state()));
+                    }
+                    queries.push((Query::AccountConfig, None));
+                    queries.push((Query::SymbolConfig, None));
+                    // Without a schedule the fee gate already withholds quotes.
+                    if binding.contract.fee_schedule.is_some() && self.read_commission {
+                        queries.push((Query::Commission, None));
+                    }
+                }
+                if !read_wave(engine, binding, io, &queries, &mut self.proof, |_| false)? {
+                    return Ok(());
+                }
+                let mut at = 0;
+                if self.read_rules {
+                    let r = answered(&self.proof, at)?;
+                    crate::instrument::validate_orders(
+                        binding,
+                        &r.body,
+                        engine.state().config.maximum_orders,
+                    )?;
+                    self.hashes.push(crate::hash(&r.body));
+                    at += 1;
+                }
+                if binding.venue == Venue::Binance {
+                    let account = answered(&self.proof, at)?;
+                    let symbol = answered(&self.proof, at + 1)?;
+                    self.hashes.extend(crate::account::binance_mode(
+                        binding,
+                        &account.body,
+                        &symbol.body,
+                    )?);
+                    self.account_config = Some(account.clone());
+                    at += 2;
+                    if binding.contract.fee_schedule.is_some() && self.read_commission {
+                        let r = answered(&self.proof, at)?;
+                        let schedule = binding
+                            .contract
+                            .fee_schedule
+                            .as_ref()
+                            .ok_or("fee schedule absent")?;
+                        crate::fees::check_schedule(
+                            schedule,
+                            crate::fees::binance_commission(binding, &r.body)?,
+                        )?;
+                        self.hashes.push(crate::hash(&r.body));
+                    }
+                }
+                self.stage = Stage::AccountBefore;
+            }
+            Stage::AccountBefore => {
+                if self.watermarks_before.is_none() {
+                    self.watermarks_before = Some(private_cursors(engine.state()));
+                }
+                let queries = [(Query::Account, None), (Query::Positions, None)];
+                if !read_wave(engine, binding, io, &queries, &mut self.before, |_| false)? {
+                    return Ok(());
+                }
+                self.account_before = Some(answered(&self.before, 0)?.clone());
+                self.positions_before = Some(answered(&self.before, 1)?.clone());
+                self.stage = Stage::Listing;
+            }
+            Stage::Listing => {
+                let mut waiting = false;
+                let mut refused = None;
+                if !self.open_orders_read {
+                    match io.query(engine, binding, Query::OpenOrders, None) {
+                        Ok(response) => {
+                            self.active_orders =
+                                crate::reconcile::open_orders(binding, &response.body)?;
+                            self.hashes.push(crate::hash(&response.body));
+                            self.open_orders_read = true;
+                        }
+                        Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+                        Err(reason) if crate::driver::budget_refused(&reason) => {
+                            refused = Some(reason)
+                        }
+                        Err(reason) => return Err(reason),
+                    }
+                }
+                // One pager per kind at a time; each kind's shards in order.
+                let plan: Vec<_> = self
+                    .plan
+                    .as_ref()
+                    .ok_or("history plan absent")?
+                    .iter()
+                    .copied()
+                    .collect();
+                for (slot, (kind, since, before)) in plan.into_iter().enumerate() {
+                    if self.pager_slots.contains(&slot)
+                        || self.history_hashes.contains_key(&slot)
+                        || self
+                            .pagers
+                            .iter()
+                            .any(|p| kind_name(p.kind) == kind_name(kind))
+                    {
+                        continue;
+                    }
+                    // Earlier shards of this kind are done (one at a time).
+                    self.pagers.push(Pager::new(
+                        binding.clone(),
+                        kind,
+                        since,
+                        before,
+                        self.policy.maximum_pages,
+                    )?);
+                    self.pager_slots.push(slot);
+                }
+                let mut index = 0;
+                while index < self.pagers.len() {
+                    let slot = self.pager_slots[index];
+                    let pager = &mut self.pagers[index];
+                    if !pager.complete && pager.pages >= pager.maximum_pages {
+                        // Read to the page budget, not to the end: the kernel
+                        // is told this kind is not complete and does not
+                        // reconcile.
+                        self.incomplete.insert(kind_name(pager.kind));
+                        self.history_hashes.insert(slot, vec![]);
+                        self.pagers.remove(index);
+                        self.pager_slots.remove(index);
+                        continue;
+                    }
+                    if refused.is_some() {
+                        index += 1;
+                        continue;
+                    }
+                    match io.page(engine, binding, pager) {
+                        Ok(rows) => {
+                            match pager.kind {
+                                Kind::Orders => self.order_rows.extend(rows),
+                                Kind::Fills => self.fill_rows.extend(rows),
+                                Kind::Cash => self.cash_rows.extend(rows),
+                            }
+                            if pager.complete {
+                                self.history_hashes
+                                    .insert(slot, pager.evidence_hashes.clone());
+                                self.pagers.remove(index);
+                                self.pager_slots.remove(index);
+                                continue;
+                            }
+                            // Its next page goes at the next step.
+                            waiting = true;
+                        }
+                        Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+                        Err(reason) if crate::driver::budget_refused(&reason) => {
+                            refused = Some(reason)
+                        }
+                        Err(reason) => return Err(reason),
+                    }
+                    index += 1;
+                }
+                if let Some(reason) = refused
+                    && !waiting
+                {
+                    return Err(reason);
+                }
+                let shards = self.plan.as_ref().map_or(0, VecDeque::len);
+                if !self.open_orders_read || self.history_hashes.len() < shards {
+                    return Ok(());
+                }
+                for hashes in std::mem::take(&mut self.history_hashes).into_values() {
+                    self.hashes.extend(hashes);
+                }
+                self.stage = Stage::Lookups;
+            }
+            Stage::Lookups => {
+                if self.lookups.is_none() {
+                    self.lookups = Some(lookup_candidates(
+                        binding,
+                        engine.state(),
+                        &history_facts::orders(binding, &self.order_rows)?,
+                        &self.active_orders,
+                    )?);
+                }
+                let queries: Vec<_> = self
+                    .lookups
+                    .as_ref()
+                    .ok_or("lookups absent")?
+                    .iter()
+                    .map(|client_id| (Query::Order, Some(client_id.clone())))
+                    .collect();
+                // A rejected/not-found status is no evidence either way; the
+                // order stays unreconciled and blocks this cycle's commit.
+                if !read_wave(
+                    engine,
+                    binding,
+                    io,
+                    &queries,
+                    &mut self.lookup_answers,
+                    |r| r == LOOKUP_REJECTED,
+                )? {
+                    return Ok(());
+                }
+                for (answer, (_, client_id)) in self.lookup_answers.iter().zip(&queries) {
+                    let (Some(Ok(r)), Some(client_id)) = (answer, client_id) else {
+                        continue;
+                    };
+                    for order in crate::reconcile::order_status(binding, &r.body)? {
+                        if order.client_id.as_deref() == Some(client_id.as_str()) {
+                            self.hashes.push(order.evidence_hash.clone());
+                            self.lookup_orders.push(order);
+                        }
+                    }
+                }
+                self.stage = Stage::AccountAfter;
+            }
+            Stage::AccountAfter => {
+                let queries = [
+                    (Query::Account, None),
+                    (Query::Positions, None),
+                    (Query::Mark, None),
+                ];
+                let done = read_wave(engine, binding, io, &queries, &mut self.after, |_| false)?;
+                // The private transport cursor once both account reads are
+                // in: the commit waits for a frame after it.
+                if self.transport_after_reads.is_none()
+                    && self.after.first().is_some_and(Option::is_some)
+                    && self.after.get(1).is_some_and(Option::is_some)
+                {
+                    self.transport_after_reads = Some(
+                        engine
+                            .state()
+                            .source_sequences
+                            .get("private/transport")
+                            .map_or(0, |(n, _)| *n),
+                    );
+                }
+                if !done {
+                    return Ok(());
+                }
+                self.account_after = Some(answered(&self.after, 0)?.clone());
+                self.positions_after = Some(answered(&self.after, 1)?.clone());
+                let mark = answered(&self.after, 2)?;
+                self.hashes.push(crate::hash(&mark.body));
+                self.mark = Some(decode_mark(binding, &mark.body)?);
+                self.stage = Stage::Commit;
+            }
+            Stage::Commit | Stage::Done => {}
+        }
+        Ok(())
     }
 }
 
@@ -941,10 +1162,8 @@ pub enum RefreshProgress {
 }
 #[derive(Clone, Copy)]
 enum RefreshStage {
-    Account,
-    Positions,
-    ActiveOrders,
-    Mark,
+    /// Together: account, positions, open orders and the mark.
+    Reads,
     Commit,
     Done,
 }
@@ -970,6 +1189,7 @@ pub struct Refresh {
     mark: Option<i64>,
     cursors_before: Option<BTreeMap<String, u64>>,
     transport_after_reads: Option<u64>,
+    answers: Answers,
 }
 impl Refresh {
     pub fn new(binding: &Binding, policy: Policy, started_ns: u64) -> Result<Self> {
@@ -980,7 +1200,7 @@ impl Refresh {
         }
         Ok(Self {
             policy,
-            stage: RefreshStage::Account,
+            stage: RefreshStage::Reads,
             started_ns,
             account: None,
             positions: None,
@@ -989,6 +1209,7 @@ impl Refresh {
             mark: None,
             cursors_before: None,
             transport_after_reads: None,
+            answers: vec![],
         })
     }
     fn escalate(engine: &mut Engine, reason: String) -> Result<RefreshProgress> {
@@ -997,7 +1218,22 @@ impl Refresh {
         })?;
         Ok(RefreshProgress::Escalate(reason))
     }
+    /// One step; the staged reads are started after one commit of their
+    /// attempts (`Io::launch`), whatever the step's outcome.
     pub fn step(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        io: &mut impl Io,
+        strategy_valid_until_ns: Option<u64>,
+    ) -> Result<RefreshProgress> {
+        let result = self.step_reads(engine, session, io, strategy_valid_until_ns);
+        let launched = io.launch(engine);
+        let progress = result?;
+        launched?;
+        Ok(progress)
+    }
+    fn step_reads(
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
@@ -1017,7 +1253,7 @@ impl Refresh {
         }
         let binding = &session.binding.clone();
         match self.stage {
-            RefreshStage::Account => {
+            RefreshStage::Reads => {
                 if self.cursors_before.is_none() {
                     if let Err(reason) = refresh_refusal(engine.state(), session, &self.policy, now)
                     {
@@ -1026,28 +1262,35 @@ impl Refresh {
                     }
                     self.cursors_before = Some(account_cursors(engine.state()));
                 }
-                self.account = Some(io.query(engine, binding, Query::Account, None)?);
-                self.stage = RefreshStage::Positions;
-            }
-            RefreshStage::Positions => {
-                self.positions = Some(io.query(engine, binding, Query::Positions, None)?);
-                self.stage = RefreshStage::ActiveOrders;
-            }
-            RefreshStage::ActiveOrders => {
-                let response = io.query(engine, binding, Query::OpenOrders, None)?;
+                let queries = [
+                    (Query::Account, None),
+                    (Query::Positions, None),
+                    (Query::OpenOrders, None),
+                    (Query::Mark, None),
+                ];
+                let done = read_wave(engine, binding, io, &queries, &mut self.answers, |_| false)?;
+                // The private transport cursor once the account reads are
+                // in: the commit waits for a frame after it.
+                if self.transport_after_reads.is_none()
+                    && self.answers.iter().take(3).all(Option::is_some)
+                {
+                    self.transport_after_reads = Some(
+                        engine
+                            .state()
+                            .source_sequences
+                            .get("private/transport")
+                            .map_or(0, |(n, _)| *n),
+                    );
+                }
+                if !done {
+                    return Ok(RefreshProgress::Pending);
+                }
+                self.account = Some(answered(&self.answers, 0)?.clone());
+                self.positions = Some(answered(&self.answers, 1)?.clone());
+                let response = answered(&self.answers, 2)?;
                 self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
                 self.hashes.push(crate::hash(&response.body));
-                self.transport_after_reads = Some(
-                    engine
-                        .state()
-                        .source_sequences
-                        .get("private/transport")
-                        .map_or(0, |(n, _)| *n),
-                );
-                self.stage = RefreshStage::Mark;
-            }
-            RefreshStage::Mark => {
-                let r = io.query(engine, binding, Query::Mark, None)?;
+                let r = answered(&self.answers, 3)?;
                 self.hashes.push(crate::hash(&r.body));
                 self.mark = Some(decode_mark(binding, &r.body)?);
                 self.stage = RefreshStage::Commit;

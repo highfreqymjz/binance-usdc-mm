@@ -1253,3 +1253,91 @@ fn an_unsent_post_is_rechecked_on_the_latest_book_not_revoked_by_a_frame() {
         .unwrap_err();
     assert!(crossed.contains("cross"), "{crossed}");
 }
+
+/// Recovery-query bookkeeping (attempt, raw response, result, observed
+/// usage, exclusive windows) waits in the group commit instead of being
+/// fsynced per read; a send that may depend on it (an order write's
+/// `Attempt`, here) is durable only after all of it is on disk before it.
+/// A deadman attempt and a throttle stay durable at once.
+#[test]
+fn query_records_wait_for_one_commit_that_precedes_every_dependent_write() {
+    use mm_core::journal::{GroupCommit, Journal};
+    let b = binding(Venue::Binance);
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = reconciled(&b, dir.path());
+    post(&mut state);
+    let path = dir.path().join("wal");
+    let mut engine = Engine::from_state(&path, state, 1 << 20).unwrap();
+    engine
+        .set_group_commit(Some(GroupCommit {
+            maximum_records: usize::MAX,
+            maximum_bytes: usize::MAX,
+            maximum_age: std::time::Duration::from_secs(3600),
+        }))
+        .unwrap();
+    let on_disk = || Journal::read(&path, 1 << 20).unwrap().len();
+    let base = on_disk();
+    let attempt = |id, kind| {
+        Event::ServiceAttempt(mm_core::service::Attempt {
+            id,
+            kind,
+            request_hash: "a".repeat(64),
+            now_ns: 1,
+            accounting_time: TIME,
+        })
+    };
+    for id in [1, 2] {
+        let event = attempt(id, mm_core::service::Kind::Query);
+        assert!(engine.deferrable(&event));
+        engine.apply(event).unwrap();
+        let response = Event::ServiceResponse {
+            id,
+            raw: "{}".into(),
+        };
+        assert!(engine.deferrable(&response));
+        engine.apply(response).unwrap();
+        let result = Event::ServiceResult {
+            id,
+            evidence_hash: Some("b".repeat(64)),
+        };
+        assert!(engine.deferrable(&result));
+        engine.apply(result).unwrap();
+    }
+    assert_eq!(engine.pending_records(), 6);
+    assert_eq!(on_disk(), base, "query records were fsynced one by one");
+    let deadman = attempt(3, mm_core::service::Kind::Deadman);
+    assert!(!engine.deferrable(&deadman));
+    assert!(!engine.deferrable(&Event::RequestThrottled {
+        upper_server_ms: 2,
+        retry_after_ms: Some(1000),
+        ban: false,
+    }));
+    engine.take_command(POST, 2, TIME).unwrap();
+    let rows = Journal::read(&path, 1 << 20).unwrap();
+    assert_eq!(rows.len(), base + 7);
+    assert!(rows.last().unwrap().payload.get("Attempt").is_some());
+    let deferred: Vec<_> = rows[base..base + 6]
+        .iter()
+        .map(|r| {
+            r.payload
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        deferred,
+        [
+            "ServiceAttempt",
+            "ServiceResponse",
+            "ServiceResult",
+            "ServiceAttempt",
+            "ServiceResponse",
+            "ServiceResult"
+        ]
+    );
+    assert_eq!(engine.pending_records(), 0);
+}

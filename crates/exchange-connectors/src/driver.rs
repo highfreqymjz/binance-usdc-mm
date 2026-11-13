@@ -100,6 +100,8 @@ pub struct Driver {
     last_full_started_ns: Option<u64>,
     /// When a full cycle last proved the commission rate.
     last_commission_ns: Option<u64>,
+    /// When a full cycle last proved the instrument rules.
+    last_rules_ns: Option<u64>,
     /// Start of the last light refresh: light refreshes start at most once
     /// per `refresh_ms`, even when health is cleared in between.
     last_light_started_ns: Option<u64>,
@@ -263,12 +265,13 @@ impl Driver {
             full_required: true,
             last_full_started_ns: None,
             last_commission_ns: None,
+            last_rules_ns: None,
             last_light_started_ns: None,
             last_recovery_ns: 0,
             refresh_forced_for: None,
             renewal_deferred_until_ns: 0,
             backoff: RecoveryBackoff::default(),
-            reads: crate::service::AsyncReads::default(),
+            reads: crate::service::AsyncReads::with_capacity(RECOVERY_READS_IN_FLIGHT),
             protection: crate::service::AsyncReads::default(),
             dispatch: None,
             config,
@@ -773,6 +776,14 @@ impl Driver {
     /// light refreshes; with them, when no full cycle of this run proved it
     /// within `commission_refresh_ms`.
     fn commission_due(&self, now: u64) -> Result<bool> {
+        self.proof_due(self.last_commission_ns, now)
+    }
+    /// The instrument rules are re-read on the commission's schedule; every
+    /// full cycle reads them when light refreshes are not configured.
+    fn rules_due(&self, now: u64) -> Result<bool> {
+        self.proof_due(self.last_rules_ns, now)
+    }
+    fn proof_due(&self, last: Option<u64>, now: u64) -> Result<bool> {
         let Some(light) = &self.config.recovery.light else {
             return Ok(true);
         };
@@ -780,9 +791,7 @@ impl Driver {
             .commission_refresh_ms
             .checked_mul(1_000_000)
             .ok_or("commission refresh overflow")?;
-        Ok(self
-            .last_commission_ns
-            .is_none_or(|at| now.saturating_sub(at) >= period))
+        Ok(last.is_none_or(|at| now.saturating_sub(at) >= period))
     }
     /// The cycle in flight, if any, is given up (`detail` says why): its
     /// runlog record, marked `light` for a light refresh.
@@ -1099,6 +1108,9 @@ impl Driver {
                         if !self.commission_due(now)? {
                             recovery = recovery.without_commission();
                         }
+                        if !self.rules_due(now)? {
+                            recovery = recovery.without_rules();
+                        }
                         self.recovery = Some(recovery);
                         self.last_full_started_ns = Some(now);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
@@ -1237,6 +1249,9 @@ impl Driver {
                         self.full_required = false;
                         if recovery.reads_commission() {
                             self.last_commission_ns = Some(now);
+                        }
+                        if recovery.reads_rules() {
+                            self.last_rules_ns = Some(now);
                         }
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
                     }
@@ -1382,6 +1397,9 @@ pub(crate) fn defer_uncovered_write(reason: String) -> Result<u64> {
         Err(reason)
     }
 }
+/// Independent recovery reads in flight at once (`AsyncReads`); each is
+/// still admitted by the request budget on its own.
+pub(crate) const RECOVERY_READS_IN_FLIGHT: usize = 4;
 /// Pause before a quote write that did not fit its deadlines is retried.
 const WRITE_DEFER_NS: u64 = 10_000_000;
 /// Pause before a renewal the request budget refused is tried again.
@@ -1555,6 +1573,11 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
     fn now_ns(&mut self) -> Result<u64> {
         self.clock.now_ns()
     }
+    fn launch(&mut self, engine: &mut Engine) -> Result<()> {
+        self.reads
+            .as_mut()
+            .map_or(Ok(()), |reads| reads.launch(engine))
+    }
     fn query(
         &mut self,
         engine: &mut Engine,
@@ -1563,10 +1586,13 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         client_id: Option<&str>,
     ) -> Result<crate::rest::Response> {
         let options = self.options()?;
+        let (wire, private) =
+            self.client
+                .query_wire(query, &binding.contract.identity.instrument, client_id)?;
         if self
             .reads
             .as_ref()
-            .is_none_or(|reads| reads.needs_admission())
+            .map_or(Ok(true), |reads| reads.needs_admission(&wire))?
         {
             engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
                 time: options.accounting_time,
@@ -1584,9 +1610,6 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
             term: self.term,
             timestamp_ms: options.timestamp_ms,
         };
-        let (wire, private) =
-            self.client
-                .query_wire(query, &binding.contract.identity.instrument, client_id)?;
         self.reads.as_mut().ok_or("async reader absent")?.poll(
             engine,
             binding,
@@ -1606,10 +1629,11 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         pager: &mut crate::history::Pager,
     ) -> Result<Vec<serde_json::Value>> {
         let options = self.options()?;
+        let wire = pager.request()?;
         if self
             .reads
             .as_ref()
-            .is_none_or(|reads| reads.needs_admission())
+            .map_or(Ok(true), |reads| reads.needs_admission(&wire))?
         {
             engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
                 time: options.accounting_time,
@@ -1626,7 +1650,6 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
             term: self.term,
             timestamp_ms: options.timestamp_ms,
         };
-        let wire = pager.request()?;
         let response = self.reads.as_mut().ok_or("async reader absent")?.poll(
             engine,
             binding,
