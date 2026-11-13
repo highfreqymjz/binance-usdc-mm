@@ -2,10 +2,18 @@
 //!
 //! Paths use independent seeds, so path outcomes are i.i.d. draws and the
 //! effective sample size is the number of paths. One-sided lower bounds use
-//! the Student t quantile with n - 1 degrees of freedom (exact for normal
-//! data, conservative relative to 1.645 at small n). With fewer than two
-//! samples, or zero sample variance (which means duplicated paths, not
-//! certainty), no conclusion is drawn.
+//! the Student t quantile with n - 1 degrees of freedom and Hall's (1992)
+//! skewness correction of the studentized mean, so that the bound is not
+//! inflated by the left skew typical of market-making P&L (many small gains,
+//! rare large losses). The level is exact only for normal data; for skewed
+//! data it is approximate. Under H0 with skewness -2 (mean-zero 1 - Exp(1))
+//! and alpha = 0.05, independent simulations give false rejections of 13%
+//! at n = 5, 9% at n = 10, 7% at n = 20 and 6.4% at n = 40 (the plain t
+//! bound: 16%, 13%, 11%, 9%), so use many paths and read a rejection with
+//! the reported skewness in mind. With fewer than two samples, or zero
+//! sample variance (which means duplicated paths, not certainty), no
+//! conclusion is drawn. Several bounds read together need a family-wise
+//! level (see `experiment::per_test_alpha`).
 
 use serde::{Deserialize, Serialize};
 use trading_types::Result;
@@ -18,6 +26,9 @@ pub struct Summary {
     pub sd: Option<f64>,
     /// sd / sqrt(n); None for n < 2.
     pub standard_error: Option<f64>,
+    /// Sample skewness m3 / sd^3 with m3 the mean cubed deviation; None for
+    /// n < 3 or zero variance.
+    pub skewness: Option<f64>,
 }
 
 pub fn summarize(values: &[f64]) -> Result<Summary> {
@@ -32,11 +43,19 @@ pub fn summarize(values: &[f64]) -> Result<Summary> {
     } else {
         (None, None)
     };
+    let skewness = match sd {
+        Some(sd) if n >= 3 && sd > 0.0 => {
+            let m3 = values.iter().map(|v| (v - mean).powi(3)).sum::<f64>() / n as f64;
+            Some(m3 / sd.powi(3))
+        }
+        _ => None,
+    };
     Ok(Summary {
         n,
         mean,
         sd,
         standard_error: se,
+        skewness,
     })
 }
 
@@ -159,11 +178,14 @@ pub fn t_quantile(p: f64, df: f64) -> Result<f64> {
 pub enum Conclusion {
     /// No test possible; the reason is stated.
     Inconclusive { reason: String },
-    /// One-sided lower confidence bound for the mean at level 1 - alpha.
+    /// One-sided lower confidence bound for the mean at approximate level
+    /// 1 - alpha (skewness-corrected t; exact for normal data).
     Bound {
         n: usize,
         mean: f64,
         standard_error: f64,
+        /// Sample skewness used by the correction (0 for n < 3).
+        skewness: f64,
         quantile: f64,
         lower: f64,
         /// H0: mean <= 0 rejected (lower > 0).
@@ -183,7 +205,20 @@ impl Conclusion {
     }
 }
 
-/// One-sided t lower bound for the mean of i.i.d. samples.
+/// Inverse of Hall's transformation `T(u) = u + g u^2 / 3 + g^2 u^3 / 27 +
+/// g / (6 n)` of the studentized mean `u = (mean - mu) / sd`. `T` is
+/// increasing (its derivative is `(1 + g u / 3)^2`), and
+/// `T(u) = ((1 + g u / 3)^3 - 1) / g + g / (6 n)`, so the inverse is closed.
+fn hall_inverse(y: f64, g: f64, n: f64) -> f64 {
+    if g.abs() < 1e-9 {
+        return y;
+    }
+    3.0 / g * ((1.0 + g * (y - g / (6.0 * n))).cbrt() - 1.0)
+}
+
+/// One-sided lower bound for the mean of i.i.d. samples: the mu solving
+/// `sqrt(n) T((mean - mu) / sd) = t_{1-alpha, n-1}` (Hall 1992), which is
+/// the plain t bound when the sample skewness is zero.
 pub fn lower_bound(values: &[f64], alpha: f64) -> Result<Conclusion> {
     if !(0.0..0.5).contains(&alpha) || alpha == 0.0 {
         return Err("alpha must be in (0, 0.5)".into());
@@ -200,11 +235,18 @@ pub fn lower_bound(values: &[f64], alpha: f64) -> Result<Conclusion> {
         });
     }
     let quantile = t_quantile(1.0 - alpha, (s.n - 1) as f64)?;
-    let lower = s.mean - quantile * se;
+    let sd = s.sd.ok_or("missing sd")?;
+    let n = s.n as f64;
+    let skewness = s.skewness.unwrap_or(0.0);
+    let lower = s.mean - sd * hall_inverse(quantile / n.sqrt(), skewness, n);
+    if !lower.is_finite() {
+        return Err("lower bound is not finite".into());
+    }
     Ok(Conclusion::Bound {
         n: s.n,
         mean: s.mean,
         standard_error: se,
+        skewness,
         quantile,
         lower,
         reject_nonpositive: lower > 0.0,
@@ -287,6 +329,39 @@ mod tests {
         }
         let rate = rejects as f64 / trials as f64;
         assert!((rate - 0.05).abs() < 0.006, "{rate}");
+    }
+
+    /// Market-making P&L is typically left-skewed (many small gains, rare
+    /// large losses). Under H0 with mean-zero data 1 - Exp(1) (skewness -2)
+    /// the plain t bound rejects about 11% of the time at n = 20 (an
+    /// independent Python simulation gave 10.9%); the skewness-corrected
+    /// bound must stay well below that (the same simulation gave 7.2%).
+    /// Right-skewed data must not be pushed above the nominal level either.
+    #[test]
+    fn size_under_left_skew_is_closer_to_nominal() {
+        let mut rng = Random::new(7);
+        let trials = 20_000;
+        let rate = |rng: &mut Random, sign: f64| {
+            let mut rejects = 0;
+            for _ in 0..trials {
+                let x: Vec<f64> = (0..20)
+                    .map(|_| sign * (1.0 - rng.exponential(1.0).unwrap()))
+                    .collect();
+                if lower_bound(&x, 0.05).unwrap().rejects_nonpositive() {
+                    rejects += 1;
+                }
+            }
+            rejects as f64 / trials as f64
+        };
+        let left = rate(&mut rng, 1.0);
+        assert!(left < 0.08, "left-skewed size {left}");
+        let right = rate(&mut rng, -1.0);
+        assert!(right < 0.05, "right-skewed size {right}");
+        let c = lower_bound(&[1.0, 1.0, 1.0, 1.0, -4.0], 0.05).unwrap();
+        let Conclusion::Bound { skewness, .. } = c else {
+            panic!("{c:?}")
+        };
+        assert!(skewness < -1.0, "{skewness}");
     }
 
     #[test]

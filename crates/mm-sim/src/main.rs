@@ -1,9 +1,14 @@
 //! Offline scenario runner. Usage: `mm-sim <taker-fee-millibp> [paths] [seconds]`.
 //! The maker fee is 0 (Binance USDC perpetual); the taker fee is a required
 //! input (1 bp = 1000). Results describe the simulated worlds only.
+//!
+//! Every lower bound printed (3 per scenario plus 3 paired, over the whole
+//! matrix) uses the Bonferroni level `0.05 / (scenarios x 6)`, so the
+//! family-wise false-rejection rate is about 5% or less (approximate for
+//! skewed P&L, see `stats`).
 use mm_sim::{
     accounting::{ContractSpec, FeeRates},
-    experiment::{ExperimentConfig, run_experiment},
+    experiment::{ExperimentConfig, per_test_alpha, run_experiment},
     runner::AccountSpec,
     scenarios::matrix,
     stats::Conclusion,
@@ -21,7 +26,7 @@ fn run() -> Result<(), String> {
     let taker: i64 = args[1].parse().map_err(|_| "invalid taker fee")?;
     let paths: usize = args
         .get(2)
-        .map_or(Ok(20), |a| a.parse())
+        .map_or(Ok(40), |a| a.parse())
         .map_err(|_| "invalid paths")?;
     let seconds: u64 = args
         .get(3)
@@ -36,16 +41,22 @@ fn run() -> Result<(), String> {
     println!(
         "mm-sim: simulated worlds only; not evidence of real profit; production policy not evaluated."
     );
+    let scenarios = matrix(seconds);
+    let family_alpha = 0.05;
+    let alpha = per_test_alpha(family_alpha, scenarios.len())?;
     println!(
         "maker fee 0, taker fee {taker} millibp, {paths} paths x {seconds} s per scenario, USDC per path"
     );
-    for scenario in matrix(seconds) {
+    println!(
+        "lower bounds at one-sided level {alpha:.2e} each (family-wise {family_alpha} over all scenarios, Bonferroni); skewness-corrected t, approximate for skewed P&L"
+    );
+    for scenario in scenarios {
         let out = run_experiment(&ExperimentConfig {
             scenario,
             account: account.clone(),
             paths,
             seed: 42,
-            alpha: 0.05,
+            alpha,
         })?;
         let r = &out.record;
         println!("[{}] config {}", r.scenario_id, &r.config_sha256[..12]);
@@ -55,12 +66,15 @@ fn run() -> Result<(), String> {
                 Conclusion::Inconclusive { reason } => format!("n/a ({reason})"),
             };
             println!(
-                "  {:<20} mean {:>9.4} se {:>8} lower95 {} worst {:.4} fills {:.1}",
+                "  {:<20} mean {:>9.4} se {:>8} skew {:>6} lower {} worst {:.4} fills {:.1}",
                 s.strategy,
                 usdc(s.summary.mean),
                 s.summary
                     .standard_error
                     .map_or("n/a".into(), |e| format!("{:.4}", usdc(e))),
+                s.summary
+                    .skewness
+                    .map_or("n/a".into(), |g| format!("{g:.2}")),
                 lb,
                 usdc(s.worst_net as f64),
                 s.mean_filled_lots

@@ -33,6 +33,25 @@ pub fn baselines() -> Vec<Box<dyn Strategy>> {
     ]
 }
 
+/// Paired comparisons each experiment reports (see `run_experiment`).
+pub const PAIRED_COMPARISONS: usize = 3;
+
+/// Bounds one experiment reports: one per baseline plus the paired ones.
+pub fn tests_per_experiment() -> usize {
+    baselines().len() + PAIRED_COMPARISONS
+}
+
+/// Per-bound level that keeps the family-wise error of every bound over
+/// `experiments` experiments at most `family_alpha` (Bonferroni): reading
+/// 14 scenarios x 6 bounds each at 5% would show about four spurious
+/// rejections when nothing works.
+pub fn per_test_alpha(family_alpha: f64, experiments: usize) -> Result<f64> {
+    if !(family_alpha > 0.0 && family_alpha < 0.5) || experiments == 0 {
+        return Err("family alpha must be in (0, 0.5) over at least one experiment".into());
+    }
+    Ok(family_alpha / (experiments * tests_per_experiment()) as f64)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExperimentOutput {
     pub outcomes: Vec<Vec<PathOutcome>>,
@@ -67,6 +86,7 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
         paired(&results[2], &results[0], config.alpha)?,
         paired(&results[2], &results[1], config.alpha)?,
     ];
+    debug_assert_eq!(pairs.len(), PAIRED_COMPARISONS);
     let verdict = Verdict::new(&results, config.scenario.max_path_loss_atoms);
     let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
     Ok(ExperimentOutput {
@@ -124,6 +144,21 @@ mod tests {
         // Not a scaled copy of another result.
         assert_ne!(r[1].nets, r[2].nets);
         assert!(!out.record.verdict.production_policy_evaluated);
+    }
+
+    /// The runner reads 6 bounds per scenario over the whole matrix; the
+    /// per-bound level keeps their family-wise error at the stated level.
+    #[test]
+    fn family_wise_level_covers_every_reported_bound() {
+        let out = run_experiment(&config(2)).unwrap();
+        let per = out.record.results.len() + out.record.paired.len();
+        assert_eq!(per, tests_per_experiment());
+        let m = matrix(15).len();
+        let a = per_test_alpha(0.05, m).unwrap();
+        assert!((a * (m * per) as f64 - 0.05).abs() < 1e-15);
+        assert!((a - 0.05 / 84.0).abs() < 1e-15, "{a}");
+        assert!(per_test_alpha(0.05, 0).is_err());
+        assert!(per_test_alpha(0.0, m).is_err());
     }
 
     /// Every result carries the closed-world counters of its own paths.
