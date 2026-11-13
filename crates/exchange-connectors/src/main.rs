@@ -212,6 +212,19 @@ enum Mode {
         #[arg(long)]
         gate: PathBuf,
     },
+    /// Offline: the one-bid-slot catalog release template (post and
+    /// cancel) as a `calibrate-release` plan, with the complete-fill
+    /// intensity of a resting join bid read from an adverse selection
+    /// estimate's replay.
+    ReleaseTemplate {
+        /// `release_template::TemplateInput`.
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        estimate: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Offline: paired baselines on one record_l2.py Kraken Futures
     /// recording: no-trade, fixed-spread, inventory-sensitive and the
     /// gated rule with one cost basis, with block bootstrap intervals of the
@@ -607,6 +620,31 @@ fn run() -> Result<()> {
                     "estimate_sha256": table.estimate_sha256,
                     "samples": estimate.sampling.samples,
                     "gate_cells": table.cells.len(),
+                }),
+            )
+        }
+        Mode::ReleaseTemplate {
+            input,
+            estimate,
+            output,
+        } => {
+            use exchange_connectors::{passive_replay, release_template};
+            let input: release_template::TemplateInput =
+                serde_json::from_slice(&read_bounded(input, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let bytes = std::fs::read(estimate).map_err(|e| e.to_string())?;
+            let e: passive_replay::Estimate =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let rate = passive_replay::fill_intensity(&e.sampling, 1, 0)
+                .ok_or("the estimate has no resting join bids")?;
+            let plan = release_template::template(&input, rate)?;
+            write_json(&mut create(output)?, &plan)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "fill_rate_per_s": rate,
+                    "estimate_sha256": passive_replay::sha256_hex(&bytes),
+                    "modes": plan.template.program.modes.len(),
                 }),
             )
         }

@@ -630,6 +630,11 @@ pub struct SamplingReport {
     pub invalidated: u64,
     pub dropped_horizon: u64,
     pub samples: u64,
+    /// Per side and level (`"<side>:<level>"`): exchange ms the live
+    /// hypothetical orders rested, and how many of them were filled. Their
+    /// ratio is the replayed fill intensity under the queue estimate.
+    pub rest_ms: BTreeMap<String, u64>,
+    pub fills: BTreeMap<String, u64>,
     pub first_t_ms: Option<u64>,
     pub last_t_ms: Option<u64>,
     pub replay: BTreeMap<String, u64>,
@@ -686,6 +691,20 @@ fn cell(book: &Book, side: i8, level: i64, bins: &Bins) -> Option<(CellKey, i64)
     ))
 }
 
+fn rested(report: &mut SamplingReport, key: &CellKey, ms: u64, filled: bool) {
+    let k = format!("{}:{}", key.side, key.level_ticks);
+    *report.rest_ms.entry(k.clone()).or_default() += ms;
+    if filled {
+        *report.fills.entry(k).or_default() += 1;
+    }
+}
+/// Replayed fill intensity per second of hypothetical orders of `side` at
+/// `level` (fills over rested seconds); `None` without rest time.
+pub fn fill_intensity(report: &SamplingReport, side: i8, level: i64) -> Option<f64> {
+    let k = format!("{side}:{level}");
+    let ms = *report.rest_ms.get(&k)?;
+    (ms > 0).then(|| *report.fills.get(&k).unwrap_or(&0) as f64 / (ms as f64 / 1_000.0))
+}
 /// Replays `reader` and emits one [`Sample`] per filled hypothetical order
 /// whose every horizon could be marked.
 pub fn sample(
@@ -769,6 +788,9 @@ pub fn sample(
             if matches!(e.event, Event::Invalid | Event::End) {
                 // The level is unknown: every live estimate stops.
                 report.invalidated += (live.len() + pending.len()) as u64;
+                for l in &live {
+                    rested(&mut report, &l.key, e.t - l.queue.t0.min(e.t), false);
+                }
                 live.clear();
                 pending.clear();
                 mids.push(e.t, None);
@@ -786,6 +808,7 @@ pub fn sample(
                 if f > 0.0 && l.queue.done() {
                     let l = live.swap_remove(k);
                     report.filled += 1;
+                    rested(&mut report, &l.key, e.t - l.queue.t0.min(e.t), true);
                     let volume = match &e.event {
                         Event::Trade { qty, .. } => qty / options.lot,
                         _ => 0.0,
@@ -808,7 +831,8 @@ pub fn sample(
                     continue;
                 }
                 if e.t > l.queue.t0 + options.maximum_rest_ms {
-                    live.swap_remove(k);
+                    let l = live.swap_remove(k);
+                    rested(&mut report, &l.key, e.t - l.queue.t0.min(e.t), false);
                     report.abandoned += 1;
                     continue;
                 }
@@ -872,6 +896,9 @@ pub fn sample(
     let now = report.last_t_ms.unwrap_or(0);
     resolve(&mut markouts, &mids, now, &mut samples, &mut report, true);
     report.abandoned += (live.len() + pending.len()) as u64;
+    for l in &live {
+        rested(&mut report, &l.key, now - l.queue.t0.min(now), false);
+    }
     report.replay = replay.stats;
     Ok((samples, report))
 }
@@ -1651,6 +1678,9 @@ mod tests {
         assert_eq!(s.key.spread_ticks, 1);
         assert_eq!(s.key.imbalance_bin, 1);
         assert_eq!(s.key.volume_bin, Some(0));
+        // Live from 1100 to the fill at 1200: one fill in 0.1 s.
+        assert_eq!(report.rest_ms["1:0"], 100);
+        assert_eq!(fill_intensity(&report, 1, 0), Some(10.0));
         // Mid at fill 100.5 -> 99.5 after; displacement -1/100.5 * 1e4.
         let expected = -1.0 / 100.5 * 1e4;
         assert!((s.from_placement_bp[0] - expected).abs() < 1e-9, "{s:?}");

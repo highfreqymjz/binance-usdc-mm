@@ -561,11 +561,11 @@ pub fn calibrate_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mm_core::joint::adverse_selection::{self as a, CellKey, Measure, Sample};
 
-    fn estimate(samples: &[Sample]) -> Vec<u8> {
+    pub(crate) fn estimate(samples: &[Sample]) -> Vec<u8> {
         let options = a::Options {
             horizons_s: vec![1.0, 5.0],
             block_ns: 100,
@@ -598,7 +598,7 @@ mod tests {
         };
         serde_json::to_vec(&e).unwrap()
     }
-    fn sample(spread: i64, t: u64, v: f64) -> Sample {
+    pub(crate) fn sample(spread: i64, t: u64, v: f64) -> Sample {
         Sample {
             key: CellKey {
                 side: 1,
