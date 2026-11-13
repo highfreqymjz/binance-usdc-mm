@@ -79,7 +79,7 @@ pub struct Options {
     pub maximum_branches: usize,
     pub cfl: f64,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Choice {
     Boundary,
     Terminal,

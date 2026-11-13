@@ -72,9 +72,44 @@ fn bid(mode: &CatalogMode) -> SideState {
     mode.sides[0].1
 }
 /// Execution states one private batch can move the bid side to (an
-/// order FSM step: send, receipt, fill, rejection, expiry), with the
-/// inventory after it.
+/// order FSM step: send, receipt, fill, rejection, expiry; a send and its
+/// immediate response arrive as one batch), with the inventory after it.
 pub fn successors(mode: &CatalogMode) -> Vec<(i64, SideState)> {
+    use mm_core::engine::CommandStatus::{Attempted, Prepared};
+    let sent = match bid(mode) {
+        SideState::Order {
+            total_lots,
+            filled_lots,
+            pending: OrderPending::Place(Prepared),
+        } => Some(SideState::Order {
+            total_lots,
+            filled_lots,
+            pending: OrderPending::Place(Attempted),
+        }),
+        SideState::Order {
+            total_lots,
+            filled_lots,
+            pending: OrderPending::Cancel(Prepared),
+        } => Some(SideState::Order {
+            total_lots,
+            filled_lots,
+            pending: OrderPending::Cancel(Attempted),
+        }),
+        _ => None,
+    };
+    let mut next = step(mode);
+    if let Some(sent) = sent {
+        let mut attempted = mode.clone();
+        attempted.sides[0].1 = sent;
+        for s in step(&attempted) {
+            if !next.contains(&s) {
+                next.push(s);
+            }
+        }
+    }
+    next
+}
+fn step(mode: &CatalogMode) -> Vec<(i64, SideState)> {
     use CommandKind::{Cancel, Post};
     use mm_core::engine::CommandStatus::{Attempted, Prepared};
     let inventory = mode.inventory_lots;
@@ -191,7 +226,8 @@ fn cancelling(filled_lots: i64) -> SideState {
 /// Program whose modes are the catalog's. Posts are offered from an empty
 /// bid at inventory 0 and 2; a cancel of a resting, unfilled bid at
 /// inventory 2. A live order earns a synthetic running reward, so posting
-/// now beats waiting; the cancel carries a synthetic reward.
+/// now beats waiting, except a resting unfilled bid at inventory 2, which
+/// costs one, so it is cancelled.
 pub fn program(config: &Config) -> Program {
     let catalog = catalog();
     let modes = catalog.modes(config.contract.units().lot).unwrap();
@@ -301,7 +337,7 @@ pub fn program(config: &Config) -> Program {
                 id: "cancel".into(),
                 plan: Plan::default(),
                 reset: identity(destination),
-                wealth: c(50.0),
+                wealth: c(0.0),
             });
             templates.push(Template {
                 mode: m,
@@ -324,7 +360,13 @@ pub fn program(config: &Config) -> Program {
                 hidden_wealth: vec![vec![c(0.0)]],
                 drift: vec![c(0.0); DIMENSION],
                 variance: vec![c(0.0); DIMENSION],
-                wealth_rate: vec![c(if active(state) { 10.0 } else { 0.0 })],
+                wealth_rate: vec![c(if mode.inventory_lots == 2 && state == resting(0) {
+                    -5.0
+                } else if active(state) {
+                    10.0
+                } else {
+                    0.0
+                })],
                 observations,
             }],
             interventions,
@@ -408,7 +450,7 @@ pub fn program(config: &Config) -> Program {
         },
         baseline_action: "keep".into(),
         expires_ns: 1_000_000_000_000_000_000,
-        maximum_review_seconds: 0.5,
+        maximum_review_seconds: 1.5,
     }
 }
 /// Test-only error budget inputs: every declared term 1e-6 with a
@@ -476,4 +518,15 @@ pub fn build(program: Program) -> mm_core::Result<ModelRelease> {
         errors: test_only_errors(),
     }
     .build()
+}
+/// Adds a second, command-free flow "idle" to the mode a post at
+/// inventory 0 prepares (public and unchanged private batches only).
+pub fn with_idle_flow(program: &mut Program) {
+    let modes = catalog().modes(1).unwrap();
+    let placed = find(&modes, 0, placed()).unwrap();
+    let mut idle = program.modes[placed].flows[0].clone();
+    idle.id = "idle".into();
+    idle.observations.truncate(2);
+    idle.wealth_rate = vec![c(0.0)];
+    program.modes[placed].flows.push(idle);
 }

@@ -41,7 +41,10 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   gated on the paired advantage over it; `State` carries
 ///   `continuous_batch_time`, and `ContinuousEvidence` on a scheduled flow
 ///   counts labelled batches from it within the law's declared receipt
-///   jitter (side evidence does not step the law).
+///   jitter (side evidence does not step the law). The continuous
+///   `Artifact`'s parametric `Execution` may carry a mode `catalog`; after
+///   an intervention `ContinuousEvidence` is conditioned on the baseline
+///   flow only.
 pub const STATE_VERSION: u32 = 9;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
@@ -2207,6 +2210,17 @@ impl State {
                 {
                     return Err("observation is conditioned on a different active flow".into());
                 }
+                // After an intervention nothing but its commands was done:
+                // the law until the next decision is the released baseline.
+                if let Some(last) = &self.last_continuous
+                    && let crate::joint::qvi::Choice::Intervene(_) = &last.decision.choice
+                    && flow_id != &artifact.baseline_action
+                {
+                    return Err(
+                        "after an intervention the observation is conditioned on the baseline flow"
+                            .into(),
+                    );
+                }
                 // A scheduled batch law counts labelled batches: its clock is
                 // the last batch receipt, not the last evidence or decision,
                 // and side evidence (no label) carries no batch step.
@@ -4241,11 +4255,18 @@ impl Engine {
         if safety.renewal_due() || !safety.armed() {
             return renewal_work(&safety);
         }
-        if self.state.continuous.is_some() {
-            let at_ns = if let Some(last) = &self.state.last_continuous {
-                seconds_ns(last.decision.next_review)?
-            } else {
-                now_ns
+        if let Some(artifact) = &self.state.continuous {
+            // A decision holds until its review, unless the execution mode it
+            // was taken for (after its own intervention) has since changed:
+            // an acknowledgement, fill or cancel is decided on at once.
+            let at_ns = match &self.state.last_continuous {
+                Some(last)
+                    if self.state.continuous_state.as_ref().map(|s| s.mode)
+                        == Some(decided_mode(artifact, &last.decision)?) =>
+                {
+                    seconds_ns(last.decision.next_review)?
+                }
+                _ => now_ns,
             };
             return Ok(if now_ns >= at_ns {
                 Work::DecideContinuous { at_ns: now_ns }
@@ -4259,6 +4280,23 @@ impl Engine {
     }
 }
 
+/// Execution mode a continuous decision leaves the posterior in: its own
+/// for a wait, the destination of its intervention.
+fn decided_mode(
+    artifact: &crate::joint::qvi_runtime::Artifact,
+    decision: &crate::joint::qvi::Decision,
+) -> Result<usize> {
+    match &decision.choice {
+        crate::joint::qvi::Choice::Intervene(id) => artifact
+            .model
+            .modes
+            .get(decision.state.mode)
+            .and_then(|m| m.interventions.iter().find(|i| &i.id == id))
+            .map(|i| i.reset.mode)
+            .ok_or_else(|| "decided intervention absent from the model".into()),
+        _ => Ok(decision.state.mode),
+    }
+}
 /// `RenewDeadman` when a renewal is due, else a wait until it is.
 fn renewal_work(safety: &crate::safety::Safety) -> Result<Work> {
     if safety.renewal_due() {

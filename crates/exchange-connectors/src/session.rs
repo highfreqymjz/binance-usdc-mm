@@ -281,7 +281,7 @@ impl Session {
                     }
                     return Ok(());
                 }
-                let label = match signature {
+                let base = match signature {
                     Some(s) => config
                         .batch_labels
                         .get(s)
@@ -289,15 +289,11 @@ impl Session {
                         .clone(),
                     None => None,
                 };
-                let flow_id = engine
-                    .state()
-                    .last_continuous
-                    .as_ref()
-                    .and_then(|p| match &p.decision.choice {
-                        mm_core::joint::qvi::Choice::Wait(id) => Some(id.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| config.initial_flow.clone());
+                // The label names the execution change the batch caused, and
+                // the flow is the one the last decision left active (the
+                // baseline after an intervention, not the initial flow).
+                let label = artifact.observation_label(engine.state(), base.as_deref())?;
+                let flow_id = artifact.evidence_flow(engine.state(), &config.initial_flow);
                 engine.apply(Event::ContinuousEvidence {
                     flow_id,
                     label,

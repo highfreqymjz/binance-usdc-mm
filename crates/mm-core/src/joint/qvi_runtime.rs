@@ -165,6 +165,45 @@ impl Artifact {
             mode_signature(state)
         }
     }
+    /// Flow the next received evidence is conditioned on: that of the last
+    /// wait decision; after an intervention the released baseline (the
+    /// submitted commands are the whole action, nothing more is done until
+    /// the next decision); with no decision since the prior, the release's
+    /// `initial_flow`.
+    pub fn evidence_flow(&self, state: &EngineState, initial_flow: &str) -> String {
+        match state.last_continuous.as_ref().map(|p| &p.decision.choice) {
+            Some(qvi::Choice::Wait(id)) => id.clone(),
+            Some(qvi::Choice::Intervene(_)) => self.baseline_action.clone(),
+            _ => initial_flow.to_owned(),
+        }
+    }
+    /// Label of a received batch with released base label `base` (None:
+    /// deterministic side evidence or a clock tick). Without an execution
+    /// catalog, or while the authoritative execution state is still the
+    /// posterior's mode, it is `base`. When the batch moved the execution
+    /// state, it is `base=>destination` (an empty base for a change without
+    /// a received batch, such as an unsent command expiring), so that the
+    /// model's law, not the session, says which execution changes it
+    /// supports.
+    pub fn observation_label(
+        &self,
+        state: &EngineState,
+        base: Option<&str>,
+    ) -> Result<Option<String>> {
+        let (Some(execution), Some(posterior)) = (&self.execution, &state.continuous_state) else {
+            return Ok(base.map(str::to_owned));
+        };
+        let Some((mode, name)) = execution.catalog_mode(state, &self.binding.features)? else {
+            return Ok(base.map(str::to_owned));
+        };
+        if mode == posterior.mode {
+            return Ok(base.map(str::to_owned));
+        }
+        Ok(Some(super::parametric::execution_label(
+            base.unwrap_or(""),
+            &name,
+        )))
+    }
     fn rule(&self, feature: usize) -> FeatureObservation {
         self.binding
             .observation
