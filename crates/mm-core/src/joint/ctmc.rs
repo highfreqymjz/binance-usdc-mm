@@ -153,6 +153,25 @@ pub fn build_conditional(
         reward_rates: rewards,
     })
 }
+/// P(N > k) for N ~ Poisson(mu), mu <= 1, summed directly from the
+/// first omitted term so that small tails keep full relative precision.
+fn poisson_tail(mu: f64, k: usize) -> f64 {
+    if k == 0 {
+        return -(-mu).exp_m1();
+    }
+    let mut term = (-mu).exp();
+    for i in 1..=k + 1 {
+        term *= mu / i as f64;
+    }
+    let mut total = 0.0;
+    let mut i = k + 1;
+    while term > total * 1e-17 && term > 0.0 {
+        total += term;
+        i += 1;
+        term *= mu / i as f64;
+    }
+    total
+}
 fn key(market: &Market) -> Result<String> {
     let mut m = market.clone();
     // Cumulative public trade records are observation bookkeeping, not queue
@@ -236,10 +255,7 @@ impl SparseGenerator {
         let mut error = 0.0;
         let mut used = 0;
         let mut reward = 0.0;
-        // Log normalization factor applied to probability mass. `0.0` means no
-        // scaling was applied; strongly negative values signal probability mass
-        // underflowed toward zero and the result should be treated as unreliable.
-        let mut log_scale = 0.0_f64;
+        let log_scale = 0.0_f64;
         let max_reward_rate = self
             .reward_rates
             .iter()
@@ -247,23 +263,33 @@ impl SparseGenerator {
             .fold(0.0, f64::max);
         let mut omitted_first_moment = 0.0;
         for _ in 0..segments {
+            // Over one segment of length tau = mu/nu, with N ~ Poisson(mu),
+            //   E[int_0^tau r(X_s) ds] = (1/nu) sum_j (p P^j r) P(N > j),
+            // from int_0^tau e^{-nu s}(nu s)^j/j! ds = P(N > j)/nu. Truncating
+            // at K omits at most (max|r|/nu) sum_{j>K} P(N > j)
+            //   = (max|r|/nu) E[(N-K-1)^+] <= (max|r|/nu) mu P(N > K).
+            // Unlike sum_n w_n (1/nu) sum_{j<n} p P^j r, the j = 0 term
+            // r_0 P(N > 0)/nu ~ r_0 tau survives a K = 0 truncation.
             let mut state = probability.clone();
-            let mut path_reward = reward;
             let mut weight = (-mu).exp();
             let mut out: Vec<f64> = state.iter().map(|p| p * weight).collect();
-            let mut out_reward = path_reward * weight;
+            let mut segment_reward = 0.0;
             let mut k = 0;
             loop {
-                // Geometric majorant of the Poisson tail, not 1-cumulative_mass
-                // subtraction, which loses significance for tight tolerances.
+                let rate: f64 = state
+                    .iter()
+                    .zip(&self.reward_rates)
+                    .map(|(p, r)| p * r)
+                    .sum();
+                segment_reward += rate * poisson_tail(mu, k) / nu;
+                // Geometric majorant of the Poisson tail P(N > k), not
+                // 1-cumulative_mass subtraction, which loses significance.
                 let next_weight = weight * mu / (k + 1) as f64;
                 let ratio = mu / (k + 2) as f64;
                 let bound = next_weight / (1.0 - ratio);
                 if bound <= local {
                     error += bound;
-                    // E[N 1{N>k}] = mu P(N>=k). The retained kth
-                    // weight plus the tail majorant bounds P(N>=k).
-                    omitted_first_moment += mu * (weight + bound) / nu;
+                    omitted_first_moment += mu * bound / nu;
                     break;
                 }
                 if used == products {
@@ -272,34 +298,20 @@ impl SparseGenerator {
                 used += 1;
                 k += 1;
                 let mut next = vec![0.0; n];
-                let mut next_reward = path_reward;
                 for i in 0..n {
                     next[i] += state[i] * (1.0 - exits[i] / nu);
                     for (j, rate) in &self.rows[i] {
                         next[*j] += state[i] * rate / nu;
                     }
-                    next_reward += state[i] * self.reward_rates[i] / nu;
                 }
                 state = next;
-                path_reward = next_reward;
                 weight = next_weight;
-                // Track log-scale of probability mass to detect underflow. If all
-                // retained mass is below subnormal range, `out` sums to ~0 while
-                // log_scale records the true decay.
-                let mass: f64 = out.iter().sum();
-                if mass > 0.0 && mass.is_finite() && mass < 1e-300 {
-                    log_scale += mass.ln();
-                    for p in out.iter_mut() {
-                        *p /= mass;
-                    }
-                }
                 for (i, p) in state.iter().enumerate() {
                     out[i] += weight * p;
                 }
-                out_reward += weight * path_reward;
             }
             probability = out;
-            reward = out_reward;
+            reward += segment_reward;
         }
         let reward_error_bound = max_reward_rate * (dt * error + omitted_first_moment);
         if !reward.is_finite() || !reward_error_bound.is_finite() {
@@ -429,4 +441,44 @@ pub fn build_kernel(
         budget,
         reward,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0 -> 1 at rate 1, reward rate 5 in state 0, state 1 absorbing:
+    ///   E[int_0^t r(X_s) ds] = 5 (1 - e^{-t}).
+    fn two_state() -> SparseGenerator {
+        SparseGenerator {
+            states: vec![],
+            rows: vec![BTreeMap::from([(1, 1.0)]), BTreeMap::new()],
+            outside: 1,
+            reward_rates: vec![5.0, 0.0],
+        }
+    }
+
+    /// With nu*dt below the tolerance the Poisson sum stops at K = 0 and the
+    /// estimator sum_n w_n (1/nu) sum_{j<n} pi P^j r has an empty reward
+    /// term, returning 0 for a true value of about r_0 dt. The estimator
+    /// (1/nu) sum_{j<=K} pi P^j r P(N > j) keeps the first term.
+    #[test]
+    fn short_steps_keep_their_reward() {
+        let g = two_state();
+        for (dt, tolerance) in [(1e-4, 1e-3), (1e-7, 1e-3), (0.5, 1e-3), (3.0, 1e-9)] {
+            let p = g.propagate(dt, tolerance, 10_000).unwrap();
+            let exact = 5.0 * -(-dt as f64).exp_m1();
+            let error = (p.expected_reward - exact).abs();
+            assert!(
+                error <= p.reward_error_bound + 1e-15,
+                "dt {dt}: {} vs {exact}",
+                p.expected_reward
+            );
+            assert!(
+                error <= 1e-3 * exact,
+                "dt {dt}: {} vs {exact}",
+                p.expected_reward
+            );
+        }
+    }
 }
