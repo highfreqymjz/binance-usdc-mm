@@ -1336,6 +1336,65 @@ pub(crate) mod tests {
         assert_eq!(r.bound(), None);
     }
 
+    /// Review: for any wealth series consistent with the observed points
+    /// (exact where closable, anywhere in [low, high] where not), the true
+    /// peak-to-trough drawdown lies between the closable lower bound and the
+    /// reported bound; the bound is attained by some consistent series.
+    #[test]
+    fn review_the_drawdown_bound_covers_every_consistent_series() {
+        use mm_core::joint::numeric::Random;
+        let mut rng = Random::new(77);
+        let mut pick = |n: i128| ((rng.uniform() * n as f64) as i128).min(n - 1);
+        let truth = |w: &[i128]| {
+            let (mut peak, mut dd) = (w[0], 0);
+            for v in w {
+                peak = peak.max(*v);
+                dd = dd.max(peak - v);
+            }
+            dd
+        };
+        let (mut loose, mut tight) = (0, 0);
+        for _ in 0..2_000 {
+            let mut d = Drawdown::new(0);
+            // (low, high) per point; low == high where exact.
+            let mut points = vec![(0, 0)];
+            for _ in 0..(1 + pick(12)) {
+                let low = pick(2_001) - 1_000;
+                if pick(3) == 0 {
+                    let high = low + pick(500);
+                    d.observe_range(low, high);
+                    points.push((low, high));
+                } else {
+                    d.observe(low);
+                    points.push((low, low));
+                }
+            }
+            let bound = d.bound().unwrap();
+            let mut worst = 0;
+            for _ in 0..40 {
+                let w: Vec<i128> = points
+                    .iter()
+                    .map(|(l, h)| match pick(3) {
+                        0 => *l,
+                        1 => *h,
+                        _ => l + pick(h - l + 1),
+                    })
+                    .collect();
+                let dd = truth(&w);
+                assert!(d.max <= dd && dd <= bound, "{points:?} {w:?}");
+                worst = worst.max(dd);
+            }
+            // The bound is the supremum over series that may take a point's
+            // high as a peak and its low as a later trough: reached when a
+            // range point's own high and low are not both needed.
+            let exact: Vec<i128> = points.iter().map(|p| p.0).collect();
+            assert!(truth(&exact) <= bound);
+            loose += usize::from(worst < bound);
+            tight += usize::from(worst == bound);
+        }
+        assert!(loose > 0 && tight > 0, "{loose} {tight}");
+    }
+
     /// The P&L split adds up to the net exactly on every path (the runner
     /// checks it), and its parts mean what they say: no trade has only the
     /// operating cost; quoting at the touch buys below and sells above the

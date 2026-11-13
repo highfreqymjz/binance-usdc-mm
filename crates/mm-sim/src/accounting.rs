@@ -567,6 +567,94 @@ mod tests {
         assert!(exit_range(&b, &c, &fees, 10, &DepthExtrapolation { lots: 0, ..x }).is_err());
     }
 
+    /// Review: the range brackets the executable value of every book that
+    /// meets the stated depth assumption. Random visible books (external
+    /// lots within the window, own lots mixed in), random positions beyond
+    /// the visible depth and random densities; the open world adds
+    /// external lots beyond the window, the j-th no further out than the
+    /// curve puts it. `exit_value` on that open book (the real walk) must
+    /// lie in [low, high]; with the lots exactly on the curve it equals
+    /// low, fee included. Long and short.
+    #[test]
+    fn review_exit_range_brackets_every_book_meeting_the_assumption() {
+        use mm_core::joint::numeric::Random;
+        let c = ContractSpec::usdc_linear();
+        let fees = FeeRates::binance_usdc_perpetual(4_000);
+        let mut rng = Random::new(20261113);
+        let mut pick = |n: i64| ((rng.uniform() * n as f64) as i64).min(n - 1);
+        let mut strictly_inside = 0;
+        for case in 0..600 {
+            let long = case % 2 == 0;
+            let (side, away) = if long {
+                (Side::Bid, -1)
+            } else {
+                (Side::Ask, 1)
+            };
+            let x = DepthExtrapolation {
+                window: 1 + pick(12),
+                lots: 1 + pick(6),
+                per_ticks: 1 + pick(14),
+            };
+            let best = 5_000 + pick(100);
+            let mut b = Book::new();
+            let mut id = 0;
+            let mut add = |b: &mut Book, owner, price, lots| {
+                id += 1;
+                b.submit_limit(id, owner, side, price, lots, true, SimTime(0))
+                    .unwrap();
+            };
+            add(&mut b, Owner::External, best, 1 + pick(3));
+            let (mut visible, mut deepest) = (b.levels(side)[0].2, best);
+            for k in 1..=x.window {
+                match pick(4) {
+                    0 => {
+                        let n = 1 + pick(3);
+                        add(&mut b, Owner::External, best + away * k, n);
+                        visible += n;
+                        deepest = best + away * k;
+                    }
+                    1 => add(&mut b, Owner::Own, best + away * k, 1 + pick(4)),
+                    _ => {}
+                }
+            }
+            let extra = 1 + pick(7);
+            let q = visible + extra;
+            let position = if long { q } else { -q };
+            assert!(exit_value(&b, &c, &fees, position).is_err());
+            let r = exit_range(&b, &c, &fees, position, &x).unwrap();
+            assert_eq!(r.extrapolated_lots, extra);
+            let start = best + away * (x.window + 1);
+            assert!((deepest - best).abs() <= x.window);
+            // The curve itself: the worst book the assumption allows.
+            let mut curve = b.clone();
+            let mut open = b.clone();
+            for j in 1..=extra {
+                add(&mut curve, Owner::External, start + away * x.offset(j), 1);
+                // Anywhere from one tick beyond the window to the curve.
+                let off = pick(x.offset(j) + 1);
+                add(&mut open, Owner::External, start + away * off, 1);
+            }
+            // More liquidity than the assumption needs changes nothing worse.
+            add(&mut open, Owner::External, start + away * 400, 9);
+            let on_curve = exit_value(&curve, &c, &fees, position).unwrap();
+            assert_eq!(on_curve, r.low, "case {case}");
+            let real = exit_value(&open, &c, &fees, position).unwrap();
+            assert!(r.low.net_atoms() <= real.net_atoms(), "case {case}");
+            assert!(real.net_atoms() <= r.high.net_atoms(), "case {case}");
+            strictly_inside += usize::from(
+                r.low.net_atoms() < real.net_atoms() && real.net_atoms() < r.high.net_atoms(),
+            );
+            // Never better than the mid of the visible touch, fee or not.
+            let mid_value = c.notional(best, q).unwrap();
+            if long {
+                assert!(r.high.net_atoms() < mid_value);
+            } else {
+                assert!(r.high.net_atoms() < -mid_value);
+            }
+        }
+        assert!(strictly_inside > 100, "{strictly_inside}");
+    }
+
     #[test]
     fn funding_is_paid_by_longs_at_positive_rates() {
         let c = ContractSpec::usdc_linear();
