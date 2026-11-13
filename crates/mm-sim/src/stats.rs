@@ -8,9 +8,15 @@
 //! rare large losses). The level is exact only for normal data; for skewed
 //! data it is approximate. Under H0 with skewness -2 (mean-zero 1 - Exp(1))
 //! and alpha = 0.05, independent simulations give false rejections of 13%
-//! at n = 5, 9% at n = 10, 7% at n = 20 and 6.4% at n = 40 (the plain t
-//! bound: 16%, 13%, 11%, 9%), so use many paths and read a rejection with
-//! the reported skewness in mind. With fewer than two samples, or zero
+//! at n = 5, 9% at n = 10, 7% at n = 20 and 6.0% at n = 40 (the plain t
+//! bound: 16%, 13%, 11%, 9%). The correction is weaker deeper in the tail:
+//! at the runner's per-bound Bonferroni level 0.05 / 102 (4.9e-4) the
+//! rate is about 3.0x nominal at n = 40, 1.7x at n = 100 and 1.1x at
+//! n = 200 (this crate's simulation, 1e6 / 4e5 / 4e5 samples; an
+//! independent one at 0.05 / 84 gave 2.7x, 1.5x, 1.15x), so the runner
+//! defaults to 200 paths and states the inflation it implies.
+//!
+//! With fewer than two samples, or zero
 //! sample variance (which means duplicated paths, not certainty), no
 //! conclusion is drawn. Several bounds read together need a family-wise
 //! level (see `experiment::per_test_alpha`).
@@ -224,6 +230,17 @@ pub fn lower_bound(values: &[f64], alpha: f64) -> Result<Conclusion> {
         return Err("alpha must be in (0, 0.5)".into());
     }
     let s = summarize(values)?;
+    if s.n < 2 {
+        return Ok(Conclusion::Inconclusive {
+            reason: "fewer than two independent samples".into(),
+        });
+    }
+    let quantile = t_quantile(1.0 - alpha, (s.n - 1) as f64)?;
+    bound_from(s, quantile)
+}
+
+/// The bound for a summary given the t quantile `t_{1-alpha, n-1}`.
+fn bound_from(s: Summary, quantile: f64) -> Result<Conclusion> {
     let Some(se) = s.standard_error else {
         return Ok(Conclusion::Inconclusive {
             reason: "fewer than two independent samples".into(),
@@ -234,7 +251,6 @@ pub fn lower_bound(values: &[f64], alpha: f64) -> Result<Conclusion> {
             reason: "zero sample variance: samples are duplicates, not evidence".into(),
         });
     }
-    let quantile = t_quantile(1.0 - alpha, (s.n - 1) as f64)?;
     let sd = s.sd.ok_or("missing sd")?;
     let n = s.n as f64;
     let skewness = s.skewness.unwrap_or(0.0);
@@ -362,6 +378,60 @@ mod tests {
             panic!("{c:?}")
         };
         assert!(skewness < -1.0, "{skewness}");
+    }
+
+    /// Rejection rate of the bound under H0 at level `alpha` with `n`
+    /// samples from `draw` (mean zero), over `trials` samples.
+    fn size(
+        n: usize,
+        alpha: f64,
+        trials: usize,
+        seed: u64,
+        draw: impl Fn(&mut Random) -> f64,
+    ) -> f64 {
+        let q = t_quantile(1.0 - alpha, (n - 1) as f64).unwrap();
+        let mut rng = Random::new(seed);
+        let mut rejects = 0;
+        let mut x = vec![0.0; n];
+        for _ in 0..trials {
+            for v in x.iter_mut() {
+                *v = draw(&mut rng);
+            }
+            if bound_from(summarize(&x).unwrap(), q)
+                .unwrap()
+                .rejects_nonpositive()
+            {
+                rejects += 1;
+            }
+        }
+        rejects as f64 / trials as f64
+    }
+
+    fn left_skewed(rng: &mut Random) -> f64 {
+        1.0 - rng.exponential(1.0).unwrap()
+    }
+
+    /// The runner reads every bound at the Bonferroni level 0.05 / 102.
+    /// At that tail level the skewness correction is not enough for few
+    /// paths: under H0 with skewness -2 the rate at n = 40 is about 3.0x
+    /// nominal (1e6 samples in release; an independent simulation gave
+    /// 2.7x at 0.05 / 84), so 102 bounds could give up to about 15%
+    /// family-wise, not 5%. At n = 200 it is about 1.1x (4e5 samples:
+    /// 1.07 +- 0.08). The runner's default path count is therefore 200.
+    #[test]
+    fn size_at_the_family_level_needs_many_paths() {
+        let alpha = 0.05 / 102.0;
+        let few = size(40, alpha, 120_000, 11, left_skewed);
+        assert!(few > 2.0 * alpha, "n = 40: {few} vs {alpha}");
+        let many = size(
+            crate::experiment::DEFAULT_PATHS,
+            alpha,
+            60_000,
+            12,
+            left_skewed,
+        );
+        assert!(many < 1.6 * alpha, "n = 200: {many} vs {alpha}");
+        assert!(crate::experiment::DEFAULT_PATHS >= 200);
     }
 
     #[test]

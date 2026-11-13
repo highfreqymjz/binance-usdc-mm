@@ -7,12 +7,15 @@
 //! simulated worlds only.
 //!
 //! Every lower bound printed (3 per scenario plus 3 paired, over the whole
-//! matrix) uses the Bonferroni level `0.05 / (scenarios x 6)`, so the
-//! family-wise false-rejection rate is about 5% or less (approximate for
-//! skewed P&L, see `stats`).
+//! matrix) uses the Bonferroni level `0.05 / (scenarios x 6)`. The
+//! family-wise false-rejection rate is then at most 5% only for normal
+//! P&L; for skewed P&L the skewness-corrected bound is approximate, and at
+//! this tail level its per-bound rate under skewness -2 is about 3.0x
+//! nominal at 40 paths and 1.1x at the default 200 (so up to about 15% or
+//! 5.5% family-wise).
 use mm_sim::{
     accounting::{ContractSpec, FeeRates},
-    experiment::{ExperimentConfig, per_test_alpha, run_experiment},
+    experiment::{DEFAULT_PATHS, ExperimentConfig, per_test_alpha, run_experiment},
     runner::AccountSpec,
     scenarios::{CANCEL_LAW_PAIRS, matrix},
     stats::Conclusion,
@@ -38,7 +41,7 @@ fn run() -> Result<(), String> {
         .ok_or("invalid operating cost: atoms per second, nonnegative")?;
     let paths: usize = args
         .get(3)
-        .map_or(Ok(40), |a| a.parse())
+        .map_or(Ok(DEFAULT_PATHS), |a| a.parse())
         .map_err(|_| "invalid paths")?;
     let seconds: u64 = args
         .get(4)
@@ -60,7 +63,15 @@ fn run() -> Result<(), String> {
         "maker fee 0, taker fee {taker} millibp, operating cost {operating_cost} atoms/s, {paths} paths x {seconds} s per scenario, USDC per path"
     );
     println!(
-        "lower bounds at one-sided level {alpha:.2e} each (family-wise {family_alpha} over all scenarios, Bonferroni); skewness-corrected t, approximate for skewed P&L"
+        "lower bounds at one-sided level {alpha:.2e} each (Bonferroni, family-wise {family_alpha} exact for normal P&L only); skewness-corrected t"
+    );
+    println!(
+        "  measured per-bound false-rejection rate at this level under skewness -2: 3.0x nominal at 40 paths, 1.7x at 100, 1.1x at 200 ({paths} paths here){}",
+        if paths < DEFAULT_PATHS {
+            "; fewer paths than the default overstate the table"
+        } else {
+            ""
+        }
     );
     let mut means: Vec<(String, Vec<(String, f64)>)> = Vec::new();
     for scenario in scenarios {
