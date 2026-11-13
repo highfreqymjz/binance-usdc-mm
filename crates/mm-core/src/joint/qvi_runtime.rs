@@ -233,6 +233,15 @@ pub struct Artifact {
     /// no action of the model can add risk (Ŵ would equal the value).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restricted_value: Option<qvi::ValueFunction>,
+    /// The gated value Û (`qvi::Gated`): the problem with every no-new-risk
+    /// action and, at each (t, s), only the risk-increasing actions the
+    /// gate admits there, solved with the gate bound `admission_bound`
+    /// (B_V + B_W of the released budgets). The online decision ranks every
+    /// candidate with Û, so it never counts on an action the gate refuses
+    /// later. `None` (or a bound other than the release's) admits no new
+    /// risk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gated_value: Option<GatedValue>,
     pub binding: Binding,
     /// Released baseline action every candidate is paired against: a flow
     /// present in every mode, with no commands (it leaves orders as they
@@ -249,6 +258,12 @@ pub struct Artifact {
     /// Ephemeral acceleration state; never part of release identity or WAL semantics.
     #[serde(skip)]
     pub value_cache: Option<value_cache::ValueCache>,
+}
+/// Û with the gate bound it was solved for (see `Artifact::gated_value`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatedValue {
+    pub admission_bound: f64,
+    pub value: qvi::ValueFunction,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
@@ -569,15 +584,51 @@ impl Artifact {
     /// baseline action, the value budget total and the restricted value
     /// with its budget total.
     pub fn gate<'a>(&'a self, increases_risk: &'a dyn Fn(&str) -> Result<bool>) -> qvi::Gate<'a> {
+        let value_bound = self.value.error.total();
+        let restricted = self
+            .restricted_value
+            .as_ref()
+            .and_then(|w| w.error.total().map(|b| (w, b)));
         qvi::Gate {
             baseline: &self.baseline_action,
-            value_bound: self.value.error.total(),
-            restricted: self
-                .restricted_value
-                .as_ref()
-                .and_then(|w| w.error.total().map(|b| (w, b))),
+            value_bound,
+            restricted,
+            gated: self.gated_bound().and_then(|bound| {
+                self.gated_value
+                    .as_ref()
+                    .filter(|u| u.admission_bound == bound)
+                    .map(|u| &u.value)
+            }),
             increases_risk,
         }
+    }
+    /// B_V + B_W, the gate bound, when both budgets are known.
+    fn gated_bound(&self) -> Option<f64> {
+        let w = self.restricted_value.as_ref()?.error.total()?;
+        Some(self.value.error.total()? + w)
+    }
+    /// The gated value Û (`qvi::Gated`) for the current budgets, solved on
+    /// the released mesh with `options` (its own error budget unknown
+    /// until estimated). `None` when either budget is unknown or there is
+    /// no restricted value: the gate then admits no new risk.
+    pub fn solve_gated(&self, options: &qvi::Options) -> Result<Option<GatedValue>> {
+        let (Some(bound), Some(restricted)) = (self.gated_bound(), &self.restricted_value) else {
+            return Ok(None);
+        };
+        let risk = |state: &qvi::State, id: &str| self.adds_risk_offline(state.mode, id);
+        let model = qvi::Gated::new(
+            &self.model,
+            &self.value,
+            restricted,
+            bound,
+            self.maximum_review_seconds,
+            &self.baseline_action,
+            &risk,
+        )?;
+        Ok(Some(GatedValue {
+            admission_bound: bound,
+            value: qvi::solve(&model, &self.value.domain, options)?,
+        }))
     }
     /// Whether action `id` of `mode` adds risk, decided from the release
     /// alone (no engine state): the commands of its execution template when
@@ -683,6 +734,29 @@ impl Artifact {
                 })
             {
                 return Err("restricted value is not of the released model and mesh".into());
+            }
+        }
+        if let Some(gated) = &self.gated_value {
+            let u = &gated.value;
+            u.error.validate()?;
+            if self.restricted_value.is_none()
+                || !gated.admission_bound.is_finite()
+                || gated.admission_bound < 0.0
+                || u.model_version != self.value.model_version
+                || u.domain.axes != self.value.domain.axes
+                || u.domain.modes != self.value.domain.modes
+                || u.domain.simplex_prefix != self.value.domain.simplex_prefix
+                || u.slices.is_empty()
+                || u.slices.windows(2).any(|s| s[0].time <= s[1].time)
+                || u.slices[0].time != self.value.slices[0].time
+                || u.slices.iter().any(|s| {
+                    !s.time.is_finite()
+                        || s.value.len() != s.supported.len()
+                        || s.value.len() != s.policy.len()
+                        || s.value.iter().any(|v| !v.is_finite())
+                })
+            {
+                return Err("gated value is not of the released model and mesh".into());
             }
         }
         for mode in &self.model.modes {

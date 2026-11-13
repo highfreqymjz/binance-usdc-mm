@@ -74,11 +74,14 @@ fn errors(interpolation: f64, rest: f64) -> ErrorBudget {
     }
 }
 fn artifact(reward: f64, error: Option<ErrorBudget>) -> Artifact {
-    let mut artifact = program(reward).compile().unwrap().artifact;
+    let program = program(reward);
+    let mut artifact = program.compile().unwrap().artifact;
     if let Some(error) = error {
         artifact.value.error = error.clone();
         // The no-new-risk value gets the same test-only budget.
         artifact.restricted_value.as_mut().unwrap().error = error;
+        // The gated value is solved for these budgets (as the release does).
+        artifact.gated_value = artifact.solve_gated(&program.numerical).unwrap();
     }
     artifact
 }
@@ -167,6 +170,7 @@ fn a_tie_with_the_baseline_keeps() {
                 baseline: "keep",
                 value_bound: None,
                 restricted: None,
+                gated: None,
                 increases_risk: &never,
             },
         )

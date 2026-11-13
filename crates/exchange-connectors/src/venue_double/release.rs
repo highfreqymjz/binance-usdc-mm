@@ -204,6 +204,8 @@ pub(crate) fn posting(config: &Config, side: i8, price: i64, lots: i64) -> Model
     if let Some(restricted) = artifact.restricted_value.as_mut() {
         restricted.error = test_only_error_budget(1e-6);
     }
+    // The gated value for these budgets (as the release solves it).
+    artifact.gated_value = artifact.solve_gated(&program.numerical).unwrap();
     let release = ModelRelease {
         schema_version: 1,
         artifact_hash: fingerprint(&artifact).unwrap(),

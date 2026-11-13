@@ -668,6 +668,7 @@ fn scheduled_batch_is_a_joint_probability_law_with_no_poisson_clock() {
                 baseline: &artifact.baseline_action,
                 value_bound: None,
                 restricted: None,
+                gated: None,
                 increases_risk: &|_: &str| Ok(false),
             },
         )

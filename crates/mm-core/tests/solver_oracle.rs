@@ -212,6 +212,7 @@ fn restricted_decision(r: &Released, t: f64, state: &State) -> Option<qvi::Decis
             baseline: &a.baseline_action,
             value_bound: None,
             restricted: None,
+            gated: None,
             increases_risk: &increases_risk,
         },
     )
@@ -431,12 +432,12 @@ fn finite_ranking(
         for m in 0..problem.modes() {
             let decision = decide(r, t, &finite_state(m, 100.0));
             let d = decision.next_review - t;
-            // When the gate refuses new risk and admits none, `decide`
-            // values the no-new-risk candidates with the restricted
-            // continuation Ŵ (the restricted problem's own policy): its
-            // reported value then estimates Q_W of the choice, not Q_V. That
-            // fallback is exactly the decision Ŵ itself makes with no risk
-            // admitted, recognised here by identical choice and value.
+            // `decide` ranks with the gated continuation Û (the problem
+            // with the gate's admissions): where the gate admits every
+            // action that matters downstream U = V and the reported value
+            // estimates Q_V; where it admits none U = W and the decision is
+            // the one Ŵ itself makes with no risk admitted, recognised here
+            // by identical choice and value (then compared with Q_W).
             let fallback = restricted_decision(r, t, &finite_state(m, 100.0))
                 .is_some_and(|w| chosen(&w) == chosen(&decision) && w.value == decision.value);
             let continued = if fallback { restricted } else { reference };
@@ -1698,10 +1699,6 @@ fn e_plan(id: &str) -> Plan {
     }
 }
 #[test]
-#[ignore = "second review of the gate fallback: a state with no risk-increasing candidate still \
-            ranks by V̂, which counts on a post the gate refuses in the next state; with a cycle \
-            between the two states the gated policy loses on every turn and ends far below the \
-            no-new-risk value (−0.484 against W = −0.306, bound 2(B_V + B_W) = 0.045)"]
 fn problem_e_waiting_for_a_refused_post_in_another_state_is_not_worse_than_never_adding_risk() {
     let problem = problem_e();
     let program = finite_program(
@@ -1966,6 +1963,7 @@ fn the_online_step_term_covers_the_freezing_of_a_time_dependent_generator() {
                     baseline: "keep",
                     value_bound: None,
                     restricted: None,
+                    gated: None,
                     increases_risk: &never,
                 },
             )
@@ -2103,6 +2101,7 @@ fn the_online_decision_survives_a_posterior_within_the_snap_of_a_vertex() {
         baseline: "keep",
         value_bound: None,
         restricted: None,
+        gated: None,
         increases_risk: &never,
     };
     let mut failures = Vec::new();

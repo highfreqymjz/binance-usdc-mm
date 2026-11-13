@@ -237,6 +237,10 @@ pub fn estimate_release_errors(
             .ok_or("restricted value vanished")?
             .error = error;
     }
+    // The gated value Û depends on the gate bound B_V + B_W, so it is
+    // solved once both budgets are final (`qvi::Gated`); with either
+    // unknown there is none and the gate admits no new risk.
+    artifact.gated_value = artifact.solve_gated(options)?;
     Ok(())
 }
 fn estimate_model_errors(
@@ -887,6 +891,7 @@ impl Program {
             model,
             value,
             restricted_value: None,
+            gated_value: None,
             binding: self.binding.clone(),
             baseline_action: self.baseline_action.clone(),
             adverse_selection_sha256: self

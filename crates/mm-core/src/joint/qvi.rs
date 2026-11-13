@@ -1584,10 +1584,11 @@ impl ValueFunction {
     /// value (see the derivation at the gate below); with an unknown bound,
     /// no or an unsupported restricted value, or a nonpositive lower bound
     /// it is not. Among admissible candidates the highest value wins and
-    /// the baseline wins every tie. When the gate refuses a risk-increasing
-    /// candidate and admits none, the no-new-risk candidates are valued
-    /// with Ŵ as the continuation instead of V̂ (the restricted problem's
-    /// own policy; `value` is then Q̂_Ŵ of the choice). The candidate set is the one the
+    /// the baseline wins every tie. Every candidate is ranked with the
+    /// gated value Û as continuation (`value` is Q̂_U of the choice), so the
+    /// ranking never counts on an action the gate refuses later; without Û
+    /// no new risk is admitted and Ŵ is the continuation (`value` is then
+    /// Q̂_Ŵ of the choice). `advantage` is Q̂_V − Ŵ. The candidate set is the one the
     /// offline solve used: a scheduled batch longer than `maximum_step` is an
     /// error here (the build refuses such a release), not silently dropped.
     pub fn decide(
@@ -1676,10 +1677,10 @@ impl ValueFunction {
             .zip(restricted.map(|(_, _, b)| b))
             .map(|(v, w)| v + w);
         // Highest supported candidate (the baseline wins ties); a
-        // risk-increasing one only when `admit` passes it. Returns the
-        // index, its value and whether it adds risk.
+        // risk-increasing one only when `admit(name, value)` passes it.
+        // Returns the index, its value and whether it adds risk.
         let select = |candidates: &[(Choice, f64, f64, bool)],
-                      admit: &dyn Fn(f64) -> bool|
+                      admit: &dyn Fn(&str, f64) -> bool|
          -> Result<Option<(usize, f64, bool)>> {
             let mut best: Option<(usize, f64, bool)> = None;
             for (i, (c, value, _, supported)) in candidates.iter().enumerate() {
@@ -1689,7 +1690,7 @@ impl ValueFunction {
                 let name = id(c).ok_or("candidate without an action identity")?;
                 let is_baseline = name == gate.baseline;
                 let risky = !is_baseline && (gate.increases_risk)(&name)?;
-                if risky && !admit(*value) {
+                if risky && !admit(&name, *value) {
                     continue;
                 }
                 let better = match best {
@@ -1705,62 +1706,67 @@ impl ValueFunction {
             }
             Ok(best)
         };
-        let admitted = |value: f64| {
-            restricted
-                .zip(epsilon)
-                .is_some_and(|((_, w, _), e)| value - w - e > 0.0)
-        };
-        // (some risk-increasing candidate admitted, some refused)
-        let mut any_admitted = false;
-        let mut any_refused = false;
-        for (c, value, _, ok) in &candidates {
-            if !*ok || !value.is_finite() {
-                continue;
-            }
-            let name = id(c).ok_or("candidate without an action identity")?;
-            if name != gate.baseline && (gate.increases_risk)(&name)? {
-                if admitted(*value) {
-                    any_admitted = true;
-                } else {
-                    any_refused = true;
+        // The admitted risk-increasing candidates: Q̂_V(a) − Ŵ − ε > 0.
+        let mut admitted = std::collections::BTreeSet::new();
+        if let (Some((_, w, _)), Some(e)) = (restricted, epsilon) {
+            for (c, value, _, ok) in &candidates {
+                let name = id(c).ok_or("candidate without an action identity")?;
+                if *ok
+                    && value.is_finite()
+                    && name != gate.baseline
+                    && (gate.increases_risk)(&name)?
+                    && value - w - e > 0.0
+                {
+                    admitted.insert(name);
                 }
             }
         }
-        // Fallback (independent review of T06 defect 2): when the gate
-        // refuses a risk-increasing candidate and admits none, the remaining
-        // candidates must not be valued with V̂: V̂(t + h, ·) assumes the
-        // refused action is taken at the next review, so
-        //   H_keep[V̂] ≈ V̂(t + h, s) − c·h  >  r_b + V̂(dest_b)
-        // whenever V − W > c·h, and the policy keeps waiting for a post
-        // that is never admitted (value −8.71 against W = −0.5 in the
-        // review's problem d). The policy that never adds risk is the
-        // restricted problem's own: argmax over the no-new-risk candidates
-        // b of Q̂_Ŵ(b), every hold integral, batch and intervention
-        // continued with Ŵ (the same operators with Ŵ in place of V̂), so
-        // its error is that of Ŵ (B_W). Q̂_Ŵ(b) ≤ Ŵ(s) up to that error,
-        // with equality for the restricted optimum. Without a supported Ŵ
-        // (no new risk is admitted either) the V̂ ranking of the no-risk
-        // candidates is the only information and is kept. A state with no
-        // risk-increasing candidate at all (e.g. orders already resting)
-        // keeps the V̂ ranking too: switching to Ŵ there would forgo
-        // re-quoting that the gate may admit later (problem b's regret rose
-        // from 4e-4 to 0.13 when the fallback applied everywhere). This
-        // fallback does not by itself prove V_gated ≥ W − error; that would
-        // need admission on a one-step improvement of W,
-        // r_a + Ŵ(dest_a) − Ŵ(s) > 2·B_W, a stricter gate left to the
-        // coordinator.
-        let mut choice_set = candidates;
-        let mut best = select(&choice_set, &admitted)?;
-        if any_refused
-            && !any_admitted
-            && let Some((w, _, _)) = restricted
-        {
-            let fallback =
-                w.candidates(model, &version, time, state, dt, maximum_step, &batches)?;
-            if let Some(found) = select(&fallback, &|_| false)? {
-                choice_set = fallback;
+        // Ranking continuation (second review of T06 defect 2). The gate
+        // decides which risk-increasing candidates may be taken; the
+        // continuation every candidate is ranked with must be that of the
+        // policy the gate lets the system follow, or the ranking counts on
+        // actions the gate refuses later. V̂ assumes every action is
+        // available: in a state without a risk candidate, V̂ ranks waiting
+        // for a post above the no-new-risk exit although the gate refuses
+        // that post in the next state, and a cycle between the two states
+        // loses r − c/ρ per turn (review problem e). The released gated
+        // value Û (the problem with only no-new-risk actions and the gate's
+        // admissions A(t, s), see `Gated`) is that continuation: every
+        // candidate b is valued Q̂_U(b), hold integrals, batches and
+        // interventions continued with Û (the same operators), and the
+        // highest admissible one wins. U ≥ W, since never adding risk is
+        // feasible in U. Without Û (absent, or solved with another bound)
+        // no new risk is admitted and the candidates are ranked with Ŵ (the
+        // restricted problem's own policy); without a supported Ŵ either,
+        // with V̂ and no new risk (no other information).
+        let mut choice_set = candidates.clone();
+        let mut best = None;
+        if let (Some(u), Some(_), Some(_)) = (gate.gated, restricted, epsilon) {
+            if u.model_version != self.model_version
+                || u.domain.axes != self.domain.axes
+                || u.domain.modes != self.domain.modes
+                || u.domain.simplex_prefix != self.domain.simplex_prefix
+            {
+                return Err("gated value of another model or mesh".into());
+            }
+            let ranked = u.candidates(model, &version, time, state, dt, maximum_step, &batches)?;
+            if let Some(found) = select(&ranked, &|name, _| admitted.contains(name))? {
+                choice_set = ranked;
                 best = Some(found);
             }
+        }
+        if best.is_none()
+            && let Some((w, _, _)) = restricted
+        {
+            let ranked = w.candidates(model, &version, time, state, dt, maximum_step, &batches)?;
+            if let Some(found) = select(&ranked, &|_, _| false)? {
+                choice_set = ranked;
+                best = Some(found);
+            }
+        }
+        if best.is_none() {
+            choice_set = candidates.clone();
+            best = select(&choice_set, &|_, _| false)?;
         }
         let continuation_value = choice_set
             .iter()
@@ -1771,8 +1777,13 @@ impl ValueFunction {
         finite(value)?;
         let (choice, _, next_review, _) = choice_set.swap_remove(index);
         let chosen_is_baseline = id(&choice).as_deref() == Some(gate.baseline);
+        // The advantage the gate measured: Q̂_V(choice) − Ŵ (the reported
+        // `value` is that of the ranking continuation).
         let advantage = match restricted {
-            Some((_, w, _)) if !chosen_is_baseline => Some(value - w),
+            Some((_, w, _)) if !chosen_is_baseline => candidates
+                .iter()
+                .find(|(c, q, _, ok)| *c == choice && *ok && q.is_finite())
+                .map(|(_, q, _, _)| q - w),
             _ => None,
         };
         let continuation_value = if continuation_value.is_finite() {
@@ -1805,6 +1816,11 @@ pub struct Gate<'a> {
     /// actions that add no risk) and its own error bound; None = absent or
     /// unknown, which admits no risk-increasing candidate.
     pub restricted: Option<(&'a ValueFunction, f64)>,
+    /// The released gated value Û (see [`Gated`]), solved with the bound
+    /// `value_bound + restricted.1` this gate uses: the continuation every
+    /// candidate is ranked with. None admits no risk-increasing candidate
+    /// (the candidates are then ranked with Ŵ).
+    pub gated: Option<&'a ValueFunction>,
     /// Whether the plan of the named action adds risk (posts or amends).
     pub increases_risk: &'a dyn Fn(&str) -> Result<bool>,
 }
@@ -1850,6 +1866,203 @@ impl<M: InformationModel> InformationModel for Restricted<'_, M> {
         let mut kept = Vec::new();
         for intervention in self.model.interventions(time, state)? {
             if (self.admits)(state, &intervention.id)? {
+                kept.push(intervention);
+            }
+        }
+        Ok(kept)
+    }
+    fn intervention_rank(&self, state: &State) -> Result<u64> {
+        self.model.intervention_rank(state)
+    }
+}
+
+/// The risk-increasing actions the decision gate admits at (t, s): those a
+/// with Q̂_V(t, s, a) − Ŵ(t, s) − bound > 0, Q̂_V the online candidate
+/// values of `value` (review step `review`) and Ŵ the no-new-risk value.
+/// Empty where Ŵ or the state has no support. Identities only.
+#[allow(clippy::too_many_arguments)]
+fn gate_admissions(
+    value: &ValueFunction,
+    restricted: &ValueFunction,
+    bound: f64,
+    model: &impl InformationModel,
+    time: f64,
+    state: &State,
+    review: f64,
+    baseline: &str,
+    increases_risk: &dyn Fn(&str) -> Result<bool>,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut admitted = std::collections::BTreeSet::new();
+    let end = value.slices.first().ok_or("empty QVI value")?.time;
+    let dt = review.min(end - time);
+    if dt <= 0.0 || time + dt == time {
+        return Ok(admitted);
+    }
+    let version = model.version()?;
+    let w = match restricted.value(time, state, &version) {
+        Ok(w) => finite(w)?,
+        Err(error) if error.contains("value support") => return Ok(admitted),
+        Err(error) => return Err(error),
+    };
+    let batches = model.batches(time, state)?;
+    let candidates = match value.candidates(model, &version, time, state, dt, review, &batches) {
+        Ok(c) => c,
+        Err(error) if error.contains("value support") => return Ok(admitted),
+        Err(error) => return Err(error),
+    };
+    for (choice, q, _, supported) in candidates {
+        let (Choice::Wait(id) | Choice::Intervene(id)) = choice else {
+            continue;
+        };
+        if supported
+            && q.is_finite()
+            && id != baseline
+            && increases_risk(&id)?
+            && q - w - bound > 0.0
+        {
+            admitted.insert(id);
+        }
+    }
+    Ok(admitted)
+}
+/// The gate's own problem U (second review of T06 defect 2): `model` with
+/// every action that adds no risk and, at (t, s), only the risk-increasing
+/// actions the gate admits there, A(t, s) = {a : Q̂_V(a) − Ŵ(t, s) >
+/// B_V + B_W} (the online admission rule evaluated with the released V̂
+/// and Ŵ; see `gate_admissions`).
+///
+/// Why the online ranking needs it. V̂ assumes every action is available
+/// later; where the gate refuses an action, V̂ still counts on it. Ranking
+/// by V̂ in a state without risk candidates can then wait for a post the
+/// gate refuses in the state it leads to, and with a cycle between the two
+/// the loss repeats on every turn, unbounded by B (review problem e:
+/// gated value −0.484 against W = −0.306 with 2(B_V + B_W) = 0.045).
+/// Ranking every candidate by Û instead, the continuation the policy is
+/// valued with is that of the policy actually followed (the gate's
+/// admissions included), so no refused action is counted on. Because the
+/// no-new-risk actions are always admitted, the restricted policy is
+/// feasible in U and U ≥ W (with the monotone scheme a max over a superset
+/// of the actions, so Û ≥ Ŵ node by node as well); and U ≤ V.
+pub struct Gated<'a, M> {
+    pub model: &'a M,
+    pub value: &'a ValueFunction,
+    pub restricted: &'a ValueFunction,
+    /// B_V + B_W, the bound the online gate uses.
+    pub bound: f64,
+    /// The online review step (`maximum_review_seconds`).
+    pub review: f64,
+    pub baseline: &'a str,
+    /// Whether action `id` adds risk at `state` (offline rule).
+    pub increases_risk: &'a dyn Fn(&State, &str) -> Result<bool>,
+    /// The admissions of the last (time, state) asked: the solver asks
+    /// flows, batches and interventions of a node in turn.
+    last: std::cell::RefCell<Option<(f64, State, std::collections::BTreeSet<String>)>>,
+}
+impl<'a, M: InformationModel> Gated<'a, M> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        model: &'a M,
+        value: &'a ValueFunction,
+        restricted: &'a ValueFunction,
+        bound: f64,
+        review: f64,
+        baseline: &'a str,
+        increases_risk: &'a dyn Fn(&State, &str) -> Result<bool>,
+    ) -> Result<Self> {
+        if !bound.is_finite() || bound < 0.0 || !review.is_finite() || review <= 0.0 {
+            return Err("invalid gated problem contract".into());
+        }
+        if restricted.model_version != value.model_version
+            || restricted.domain.axes != value.domain.axes
+            || restricted.domain.modes != value.domain.modes
+            || restricted.domain.simplex_prefix != value.domain.simplex_prefix
+        {
+            return Err("restricted value of another model or mesh".into());
+        }
+        Ok(Self {
+            model,
+            value,
+            restricted,
+            bound,
+            review,
+            baseline,
+            increases_risk,
+            last: std::cell::RefCell::new(None),
+        })
+    }
+    fn admits(&self, time: f64, state: &State, id: &str) -> Result<bool> {
+        if id == self.baseline || !(self.increases_risk)(state, id)? {
+            return Ok(true);
+        }
+        let cached = self
+            .last
+            .borrow()
+            .as_ref()
+            .filter(|(t, s, _)| {
+                t.to_bits() == time.to_bits()
+                    && s.mode == state.mode
+                    && s.coordinates.len() == state.coordinates.len()
+                    && s.coordinates
+                        .iter()
+                        .zip(&state.coordinates)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+            })
+            .map(|(_, _, a)| a.contains(id));
+        if let Some(admitted) = cached {
+            return Ok(admitted);
+        }
+        let risk = |name: &str| (self.increases_risk)(state, name);
+        let admitted = gate_admissions(
+            self.value,
+            self.restricted,
+            self.bound,
+            self.model,
+            time,
+            state,
+            self.review,
+            self.baseline,
+            &risk,
+        )?;
+        let answer = admitted.contains(id);
+        *self.last.borrow_mut() = Some((time, state.clone(), admitted));
+        Ok(answer)
+    }
+}
+impl<M: InformationModel> InformationModel for Gated<'_, M> {
+    fn version(&self) -> Result<String> {
+        self.model.version()
+    }
+    fn viable(&self, time: f64, state: &State, terminal: bool) -> Result<bool> {
+        self.model.viable(time, state, terminal)
+    }
+    fn terminal(&self, time: f64, state: &State) -> Result<f64> {
+        self.model.terminal(time, state)
+    }
+    fn boundary(&self, time: f64, state: &State) -> Result<Option<f64>> {
+        self.model.boundary(time, state)
+    }
+    fn flows(&self, time: f64, state: &State) -> Result<Vec<Flow>> {
+        let mut kept = Vec::new();
+        for flow in self.model.flows(time, state)? {
+            if self.admits(time, state, &flow.id)? {
+                kept.push(flow);
+            }
+        }
+        Ok(kept)
+    }
+    fn batches(&self, time: f64, state: &State) -> Result<Vec<BatchAction>> {
+        let mut kept = Vec::new();
+        for batch in self.model.batches(time, state)? {
+            if self.admits(time, state, &batch.id)? {
+                kept.push(batch);
+            }
+        }
+        Ok(kept)
+    }
+    fn interventions(&self, time: f64, state: &State) -> Result<Vec<Intervention>> {
+        let mut kept = Vec::new();
+        for intervention in self.model.interventions(time, state)? {
+            if self.admits(time, state, &intervention.id)? {
                 kept.push(intervention);
             }
         }
@@ -2236,6 +2449,7 @@ mod tests {
                     baseline: "keep",
                     value_bound: None,
                     restricted: None,
+                    gated: None,
                     increases_risk: &never,
                 },
             )
@@ -2356,7 +2570,17 @@ mod tests {
             coordinates: vec![0.5],
         };
         let posts = |id: &str| Ok(id == "post");
+        let risk = |_: &State, id: &str| Ok(id == "post");
         let decide = |step: f64, value_bound: Option<f64>, restricted_bound: Option<f64>| {
+            // The gated value is solved with the bound this gate uses.
+            let gated = value_bound
+                .zip(restricted_bound)
+                .map(|(v, w)| {
+                    let model = Gated::new(&Post, &value, &restricted, v + w, step, "keep", &risk)?;
+                    solve(&model, &domain, &options)
+                })
+                .transpose()
+                .unwrap();
             value
                 .decide(
                     &Post,
@@ -2367,6 +2591,7 @@ mod tests {
                         baseline: "keep",
                         value_bound,
                         restricted: restricted_bound.map(|b| (&restricted, b)),
+                        gated: gated.as_ref(),
                         increases_risk: &posts,
                     },
                 )

@@ -54,7 +54,11 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `Artifact` may carry a `restricted_value` (the no-new-risk value the
 ///   decision gate compares risk-increasing actions with), and
 ///   `qvi::Decision::advantage`/`epsilon_a` are taken against it.
-pub const STATE_VERSION: u32 = 10;
+/// - 11: the continuous `Artifact` may carry a `gated_value` (the gated
+///   value Û with the gate bound it was solved for, `qvi::Gated`): the
+///   continuation the online decision ranks every candidate with; without
+///   it no new risk is admitted.
+pub const STATE_VERSION: u32 = 11;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 
