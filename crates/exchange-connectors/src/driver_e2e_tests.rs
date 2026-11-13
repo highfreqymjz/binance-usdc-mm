@@ -814,22 +814,20 @@ fn e2e_fault_deadman_receipt_after_the_delivery_budget_is_lost_not_armed_unverif
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
     let mut config = config(dir.path());
-    // The receipt is held 200 ms past the delivery budget (500 ms): this
-    // test keeps a 1000 ms request timeout and admission bound, so the held
-    // answer is not a timeout, and the cycle bound that fits them (800 +
-    // 1750 + 400 + 2 × 1000 = 4950 < 5000).
-    config.timeout_ms = 1_000;
-    let execution = config.execution.as_mut().unwrap();
-    execution.maximum_admission_ms = 1_000;
-    execution.recovery.maximum_cycle_ms = 1_750;
+    // The receipt is held 100 ms past a 300 ms delivery budget, inside the
+    // test's 600 ms request timeout (so it is a late answer, not a
+    // timeout). It used to be held 700 ms past the example's 500 ms with a
+    // 1000 ms timeout, which needs the shorter 1750 ms cycle bound: on a
+    // loaded run no cycle fitted that (1.8 s each) and the stop was unclean.
+    config.core.safety_policy.delivery_budget_ms = 300;
     config.validate().unwrap();
     let budget = config.core.safety_policy.delivery_budget_ms;
-    assert!(budget + 200 < config.timeout_ms);
+    assert!(budget + 100 + 200 <= config.timeout_ms);
     venue.inject(
         "POST",
         "/fapi/v1/countdownCancelAll",
         1,
-        Inject::Late(Duration::from_millis(budget + 200)),
+        Inject::Late(Duration::from_millis(budget + 100)),
     );
     let mut run = Run::start(venue, dir, config);
     run.wait_runlog("deadman_renewal_lost", 1);
