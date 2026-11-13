@@ -854,37 +854,35 @@ pub fn compile_interruptible(
                     });
                 }
             }
-            {
-                for (obs, mut samples) in groups {
-                    if p.nodes.len() >= r.maximum_nodes {
-                        return Err("connected node capacity exceeded".into());
-                    }
-                    let mass = samples.iter().map(|s| s.weight).sum::<f64>();
-                    if !mass.is_finite() || mass <= 0.0 {
-                        return Err("invalid posterior mass".into());
-                    }
-                    for s in &mut samples {
-                        s.weight /= mass;
-                    }
-                    let dest = p.nodes.len();
-                    p.nodes.push(Node {
-                        time_ns: ns(r.review_times[work.stage + 1], belief.available_at)?,
-                        actions: Vec::new(),
-                        terminal_usdc: None,
-                    });
-                    pending.push(Some(Pending {
-                        stage: work.stage + 1,
-                        prefix: prefix.clone(),
-                        scenarios: samples,
-                    }));
-                    branches.push(Branch {
-                        probability: mass,
-                        next: dest,
-                        observation: obs,
-                        reward_usdc: 0.0,
-                        risk_hit: false,
-                    });
+            for (obs, mut samples) in groups {
+                if p.nodes.len() >= r.maximum_nodes {
+                    return Err("connected node capacity exceeded".into());
                 }
+                let mass = samples.iter().map(|s| s.weight).sum::<f64>();
+                if !mass.is_finite() || mass <= 0.0 {
+                    return Err("invalid posterior mass".into());
+                }
+                for s in &mut samples {
+                    s.weight /= mass;
+                }
+                let dest = p.nodes.len();
+                p.nodes.push(Node {
+                    time_ns: ns(r.review_times[work.stage + 1], belief.available_at)?,
+                    actions: Vec::new(),
+                    terminal_usdc: None,
+                });
+                pending.push(Some(Pending {
+                    stage: work.stage + 1,
+                    prefix: prefix.clone(),
+                    scenarios: samples,
+                }));
+                branches.push(Branch {
+                    probability: mass,
+                    next: dest,
+                    observation: obs,
+                    reward_usdc: 0.0,
+                    risk_hit: false,
+                });
             }
             p.nodes[node].actions.push(Action {
                 id: candidate.id.clone(),
