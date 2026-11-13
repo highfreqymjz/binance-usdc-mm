@@ -19,7 +19,9 @@
 //! samples 3.432, 1.678, 1.258, each +- 0.013 at most); at the earlier
 //! level 0.05 / 153 it is 3.25, 1.64 and 1.25 (standard errors 0.013,
 //! 0.011, 0.011; the two larger runs gave 3.255, 1.641, 1.250 and 3.249,
-//! 1.637, 1.242). The test
+//! 1.637, 1.242). At its default samples and fixed seeds `size_table`
+//! measures 3.405, 1.678, 1.281 and 3.223, 1.637, 1.258, each within two
+//! standard errors of the larger runs quoted here. The test
 //! `size_table` (ignored by default) reproduces every number here. So the
 //! runner defaults to 200 paths and states the inflation it implies.
 //!
