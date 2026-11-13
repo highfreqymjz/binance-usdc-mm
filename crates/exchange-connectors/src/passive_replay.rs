@@ -1511,9 +1511,11 @@ pub fn validate(
     {
         return Err("estimate and control were not sampled with the same plan".into());
     }
-    if let (Some(a), Some(b)) = (e.sampling.last_t_ms, c.sampling.first_t_ms)
-        && a >= b
-    {
+    // The estimation window ends (`until_ms`, or its last event) no later
+    // than the control window starts (`from_ms`, or its first event).
+    let estimate_end = ps.until_ms.or(e.sampling.last_t_ms.map(|t| t + 1));
+    let control_start = pc.from_ms.or(c.sampling.first_t_ms);
+    if !matches!((estimate_end, control_start), (Some(a), Some(b)) if a <= b) {
         return Err("the control replay does not start after the estimation replay".into());
     }
     let (Some(et), Some(ct)) = (&e.from_price, &c.from_price) else {
@@ -3335,5 +3337,16 @@ mod tests {
             .is_err()
         );
         assert!(validate(&e, &estimate_bytes(&good, 0, QueueModel::Back), 0, 100).is_err());
+        // Windows decide when the recordings overlap at a file boundary:
+        // the estimate ends at 30 s, the control decides from 30 s on.
+        let mut est: Estimate = serde_json::from_slice(&e).unwrap();
+        est.plan.sampling.until_ms = Some(30_000);
+        let mut ctl: Estimate =
+            serde_json::from_slice(&estimate_bytes(&good, 19_000, QueueModel::Back)).unwrap();
+        ctl.plan.sampling.from_ms = Some(30_000);
+        let bytes = |x: &Estimate| serde_json::to_vec(x).unwrap();
+        assert!(validate(&bytes(&est), &bytes(&ctl), 0, 100).is_ok());
+        ctl.plan.sampling.from_ms = Some(29_999);
+        assert!(validate(&bytes(&est), &bytes(&ctl), 0, 100).is_err());
     }
 }
