@@ -219,7 +219,13 @@ pub struct TieImputation {
     /// Approximate relative bias of the fitted decay from the imputation,
     /// interpolated linearly in beta delta through the checks above
     /// ((0, 0), (0.5, -0.05), (1, -0.12)); 0 when no record is tied. A
-    /// reference magnitude for the user, not a correction.
+    /// reference magnitude for the user, not a correction. It depends on
+    /// beta delta only, but the actual bias also depends on how many records
+    /// share a cell (`tied_share`): an independent check of the production
+    /// fit (mu = 20/s, branching 0.6, four seeds) gave -13.3% (+-1.3%) at
+    /// beta delta = 1 with 10 ms stamps and -8.7% (+-0.9%) with 1 ms stamps,
+    /// and -4.8% / -4.0% at beta delta = 0.5, so the reference can be off
+    /// by a few percentage points either way.
     pub approximate_decay_bias: f64,
 }
 /// Linear interpolation of the reference decay bias of the tie imputation.
