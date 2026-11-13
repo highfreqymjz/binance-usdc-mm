@@ -845,6 +845,17 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
         .notional(contract.units().tick, contract.units().lot)
         .unwrap() as f64
         / 10_f64.powi(i32::from(contract.money_decimals));
+    let mut contract = contract;
+    // Synthetic fee schedule (maker 0, taker 5 bp); not a venue's rates.
+    contract.fee_schedule = Some(
+        serde_json::from_value(serde_json::json!({
+            "venue": "binance", "instrument": "BTCUSDC", "account": "synthetic",
+            "source": "synthetic-only", "version": 1, "effective_ms": 1, "expires_ms": null,
+            "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
+            "fee_currency": "USDC", "eligible": true, "rounding_scale": 8
+        }))
+        .unwrap(),
+    );
     let mut p = program();
     p.identity = contract.identity.clone();
     p.contract = Some(contract);
@@ -881,6 +892,7 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
             destination: 1,
             weight: c(2.),
             fills: vec![FillLeg {
+                liquidity: Some(mm_core::joint::wealth::Liquidity::Maker),
                 price_axis: None,
                 fee_rate: None,
                 side: 1,
@@ -906,6 +918,26 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
     assert!((flows[0].jumps[0].wealth_change + 0.1).abs() < 1e-12);
     let mut invalid = p.clone();
     invalid.joint_wealth[0].paths[0].fills[0].lots = 2;
+    assert!(invalid.model().is_err());
+    // Fees come from the contract's schedule: a stated rate that differs,
+    // a missing role, a negative fixed fee or no schedule are refused.
+    let mut invalid = p.clone();
+    invalid.joint_wealth[0].paths[0].fills[0].fee_rate = Some(0.0005);
+    let refused = invalid.model().unwrap_err();
+    assert!(refused.contains("fee schedule"), "{refused}");
+    let mut matching = p.clone();
+    matching.joint_wealth[0].paths[0].fills[0].liquidity =
+        Some(mm_core::joint::wealth::Liquidity::Taker);
+    matching.joint_wealth[0].paths[0].fills[0].fee_rate = Some(0.0005);
+    matching.model().unwrap();
+    let mut invalid = p.clone();
+    invalid.joint_wealth[0].paths[0].fills[0].liquidity = None;
+    assert!(invalid.model().is_err());
+    let mut invalid = p.clone();
+    invalid.joint_wealth[0].paths[0].fills[0].fee = -0.1;
+    assert!(invalid.model().is_err());
+    let mut invalid = p.clone();
+    invalid.contract.as_mut().unwrap().fee_schedule = None;
     assert!(invalid.model().is_err());
     let mut invalid = p.clone();
     invalid.joint_wealth[0].wealth.tick_lot_value *= 10.;
@@ -1003,6 +1035,7 @@ fn dynamic_execution_price_and_proportional_fee_obey_self_financing_identity() {
         nonlinear: vec![],
     };
     let fill = FillLeg {
+        liquidity: None,
         side: 1,
         lots: 1,
         price_ticks: 0.,

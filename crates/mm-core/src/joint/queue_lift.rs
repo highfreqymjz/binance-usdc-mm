@@ -194,6 +194,7 @@ impl QueueLift {
                     .ok_or("queue engine lost fill prefix")?
                     .iter()
                     .map(|f| FillLeg {
+                        liquidity: Some(super::wealth::Liquidity::Maker),
                         price_axis: None,
                         fee_rate: None,
                         side: f.side,

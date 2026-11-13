@@ -269,7 +269,7 @@
     "maximum_inventory_lots": 1000,
     "minimum_reference": 1,
     "maximum_reference": 100000000,
-    "minimum_official_mark": 1,
+    "minimum_official_mark": 5,
     "maximum_official_mark": 100000000,
     "max_step_seconds": 0.01,
     "max_steps": 100,

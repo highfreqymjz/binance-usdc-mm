@@ -1855,6 +1855,7 @@ pub fn sweep_reduce(
                     let fee = notional * money.taker_fee;
                     cash_delta -= f64::from(side) * notional + fee;
                     fills.push(super::wealth::FillLeg {
+                        liquidity: Some(super::wealth::Liquidity::Taker),
                         price_axis: None,
                         fee_rate: None,
                         side,

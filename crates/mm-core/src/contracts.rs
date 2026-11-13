@@ -373,6 +373,12 @@ pub struct SupportDomain {
     /// Settlement-currency budget for the observation projection only.
     pub maximum_money_projection_error: f64,
 }
+/// Largest support bound a release may declare: every bound must be exactly
+/// representable as an `f64` (the model's coordinates). `i64::MAX`-style
+/// "unbounded" sentinels are refused.
+pub const MAXIMUM_SUPPORT_BOUND: i64 = 1 << 53;
+/// Unbounded placeholder for observation-only sessions (no model). A model
+/// release refuses it: see [`SupportDomain::validate_release`].
 impl Default for SupportDomain {
     fn default() -> Self {
         Self {
@@ -410,6 +416,77 @@ impl SupportDomain {
             || self.maximum_money_projection_error < 0.
         {
             return Err("invalid calibrated observation support".into());
+        }
+        Ok(())
+    }
+    /// The checks a model release adds: every bound finite in the sense of
+    /// [`MAXIMUM_SUPPORT_BOUND`], order quantities inside the contract's
+    /// LIMIT rules and the official mark inside its price range, and every
+    /// observed price/inventory range inside the value function's axis for
+    /// that feature (a state the support admits must be one the model was
+    /// solved on).
+    pub fn validate_release(&self, artifact: &Artifact, contract: Option<&Contract>) -> Result<()> {
+        self.validate()?;
+        for (name, value) in [
+            ("maximum_spread_ticks", self.maximum_spread_ticks),
+            ("maximum_order_lots", self.maximum_order_lots),
+            ("maximum_inventory_lots", self.maximum_inventory_lots),
+            ("maximum_reference", self.maximum_reference),
+            ("maximum_official_mark", self.maximum_official_mark),
+        ] {
+            if value > MAXIMUM_SUPPORT_BOUND {
+                return Err(format!("release support {name} is unbounded"));
+            }
+        }
+        if let Some(contract) = contract {
+            let units = contract.units();
+            if self
+                .maximum_order_lots
+                .checked_mul(units.lot)
+                .is_none_or(|q| q > contract.limits.max_quantity)
+            {
+                return Err("release support order size exceeds the contract maximum".into());
+            }
+            if contract.limits.max_price != 0
+                && self.maximum_official_mark > contract.limits.max_price
+                || self.minimum_official_mark < contract.limits.min_price
+            {
+                return Err("release support mark range outside the contract price rules".into());
+            }
+            let offset = artifact.model.hidden_states - 1;
+            let tick = units.tick as f64;
+            for (i, feature) in artifact.binding.features.iter().enumerate() {
+                let range = match feature {
+                    crate::joint::qvi_runtime::Feature::Reference => Some((
+                        self.minimum_reference as f64 / tick,
+                        self.maximum_reference as f64 / tick,
+                    )),
+                    crate::joint::qvi_runtime::Feature::MarkPrice => Some((
+                        self.minimum_official_mark as f64 / tick,
+                        self.maximum_official_mark as f64 / tick,
+                    )),
+                    crate::joint::qvi_runtime::Feature::Inventory => Some((
+                        -(self.maximum_inventory_lots as f64),
+                        self.maximum_inventory_lots as f64,
+                    )),
+                    _ => None,
+                };
+                if let Some((low, high)) = range {
+                    let axis = artifact
+                        .value
+                        .domain
+                        .axes
+                        .get(offset + i)
+                        .ok_or("feature axis outside value domain")?;
+                    if low < axis[0] || high > axis[axis.len() - 1] {
+                        return Err(format!(
+                            "release support for {feature:?} exceeds the value domain [{}, {}]",
+                            axis[0],
+                            axis[axis.len() - 1]
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -542,7 +619,7 @@ pub struct ModelRecovery {
 impl ModelRelease {
     pub fn validate(&self) -> Result<()> {
         self.artifact.validate()?;
-        self.support.validate()?;
+        self.support.validate_release(&self.artifact, None)?;
         if self.schema_version != 1
             || self.artifact_hash != crate::joint::controller::fingerprint(&self.artifact)?
             || self.artifact.contract_hash.is_none()
@@ -635,6 +712,8 @@ impl ReleaseBuild {
             return Err("release requires explicit contract and units".into());
         }
         let artifact = self.program.compile_release(&self.errors)?.artifact;
+        self.support
+            .validate_release(&artifact, self.program.contract.as_ref())?;
         let unknown = artifact.unknown_value_errors();
         if !unknown.is_empty() {
             return Err(format!("release error budget incomplete: {unknown:?}"));

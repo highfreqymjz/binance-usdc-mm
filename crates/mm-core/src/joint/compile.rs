@@ -273,6 +273,47 @@ pub fn estimate_errors(
     budget.validate()?;
     Ok(budget)
 }
+/// Fill legs with their proportional fee rate taken from the contract's fee
+/// schedule (maker or taker by the leg's liquidity role). A leg that states
+/// another rate, has no role, or books a negative fixed fee is refused, and
+/// so is any fill without a fee schedule: the model's fees must be the
+/// contract's. The schedule (with its version) is inside the contract
+/// fingerprint, so the artifact identity changes with it.
+fn contract_fills(
+    contract: &crate::contracts::Contract,
+    fills: &[super::wealth::FillLeg],
+) -> Result<Vec<super::wealth::FillLeg>> {
+    if fills.is_empty() {
+        return Ok(Vec::new());
+    }
+    let schedule = contract
+        .fee_schedule
+        .as_ref()
+        .ok_or("model fills require the contract fee schedule")?;
+    fills
+        .iter()
+        .map(|fill| {
+            let millibp = match fill.liquidity {
+                Some(super::wealth::Liquidity::Maker) => schedule.maker_fee_millibp,
+                Some(super::wealth::Liquidity::Taker) => schedule.taker_fee_millibp,
+                None => return Err("model fill leg lacks its liquidity role".into()),
+            };
+            let rate = millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
+            if fill
+                .fee_rate
+                .is_some_and(|r| r.is_nan() || (r - rate).abs() > 1e-15 * rate.abs().max(1e-6))
+            {
+                return Err("model fill fee rate differs from the contract fee schedule".into());
+            }
+            if !fill.fee.is_finite() || fill.fee < 0.0 {
+                return Err("model fill books a negative or invalid fixed fee".into());
+            }
+            let mut fill = fill.clone();
+            fill.fee_rate = Some(rate);
+            Ok(fill)
+        })
+        .collect()
+}
 fn flow_mut<'a>(model: &'a mut Model, mode: usize, id: &str) -> Result<&'a mut FlowSpec> {
     model
         .modes
@@ -397,12 +438,13 @@ impl Program {
                 return Err("joint physical transition defined twice".into());
             }
             for path in &attachment.paths {
+                let fills = contract_fills(contract, &path.fills)?;
                 let reward = attachment.wealth.transition_affine(
                     self.dimension,
                     (attachment.mode, path.source),
                     (mark.reset.mode, path.destination),
                     &mark_after,
-                    &path.fills,
+                    &fills,
                     path.settled_cash,
                 )?;
                 let rate = mark
@@ -477,11 +519,7 @@ impl Program {
             .iter()
             .flat_map(|m| &m.flows)
             .filter_map(|f| f.scheduled.as_ref())
-            .any(|b| {
-                b.interval.partial_cmp(&self.maximum_review_seconds)
-                    != Some(std::cmp::Ordering::Less)
-                    && b.interval != self.maximum_review_seconds
-            })
+            .any(|b| b.interval.is_nan() || b.interval > self.maximum_review_seconds)
         {
             return Err(
                 "scheduled batch interval exceeds maximum_review_seconds: online and offline action sets would differ"

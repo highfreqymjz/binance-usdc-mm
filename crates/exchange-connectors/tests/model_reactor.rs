@@ -55,7 +55,16 @@ fn setup() -> (tempfile::TempDir, Engine, Session, ModelRelease) {
         },
         prior_evidence_hash: "a".repeat(64),
         risk_resources: vec![],
-        support: SupportDomain::default(),
+        // Bounded synthetic support (an unbounded one is refused).
+        support: SupportDomain {
+            maximum_spread_ticks: 1_000_000,
+            maximum_order_lots: 1_000,
+            maximum_inventory_lots: 1_000,
+            maximum_reference: 100_000_000,
+            maximum_official_mark: 100_000_000,
+            minimum_official_mark: 5,
+            ..SupportDomain::default()
+        },
         batch_labels: BTreeMap::from([
             ("mark+reference".into(), Some("public_batch".into())),
             ("book_snapshot".into(), Some("public_batch".into())),

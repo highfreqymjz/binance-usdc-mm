@@ -122,6 +122,9 @@ impl Session {
         {
             return Err("release contract identity mismatch".into());
         }
+        release
+            .support
+            .validate_release(&release.artifact, Some(&engine.state().config.contract))?;
         if let Some(active) = &engine.state().continuous {
             if mm_core::joint::controller::fingerprint(active)? != release.artifact_hash {
                 return Err("resume release differs from WAL model".into());

@@ -209,7 +209,16 @@ pub(crate) fn posting(config: &Config, side: i8, price: i64, lots: i64) -> Model
         },
         prior_evidence_hash: "b".repeat(64),
         risk_resources: vec![1.],
-        support: SupportDomain::default(),
+        // Bounded synthetic support (an unbounded one is refused).
+        support: SupportDomain {
+            maximum_spread_ticks: 1_000_000,
+            maximum_order_lots: 1_000,
+            maximum_inventory_lots: 1_000,
+            maximum_reference: 1 << 40,
+            maximum_official_mark: 1 << 40,
+            minimum_official_mark: config.contract.limits.min_price.max(1),
+            ..SupportDomain::default()
+        },
         batch_labels: MARKET_BATCHES
             .iter()
             .map(|s| ((*s).to_owned(), Some("public_batch".to_owned())))
