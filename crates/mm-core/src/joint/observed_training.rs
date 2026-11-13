@@ -251,7 +251,47 @@ pub struct Request {
     pub propagation: Propagation,
     pub maximum_intervals: usize,
     pub options: FitOptions,
+    /// Ridge on rate parameters (hidden generator and received-mark
+    /// intensities, whose survival term identifies their scale). It never
+    /// acts on scheduled batch weights; see `scheduled_pseudocount`.
     pub ridge: f64,
+    /// Dirichlet pseudo-count alpha per scheduled label and source state:
+    /// the objective adds -alpha * sum_e ln P_e(source) for every source row
+    /// with a fitted scheduled weight, i.e. alpha extra observations of every
+    /// label. This smooths labels never seen in training away from P = 0.
+    #[serde(default)]
+    pub scheduled_pseudocount: f64,
+}
+/// Scheduled batch probabilities at zero features,
+///   P_e(i) = sum_j W_e,ij.intercept / sum_e' sum_k W_e',ik.intercept,
+/// for one (mode, flow, source) row.
+fn scheduled_probabilities(
+    model: &Model,
+    mode: usize,
+    flow: &str,
+    source: usize,
+) -> Result<Vec<f64>> {
+    let law = model
+        .modes
+        .get(mode)
+        .and_then(|m| m.flows.iter().find(|f| f.id == flow))
+        .and_then(|f| f.scheduled.as_ref())
+        .ok_or("fitted flow has no scheduled law")?;
+    let mass = law
+        .observations
+        .iter()
+        .map(|m| {
+            m.kernel
+                .get(source)
+                .map(|row| row.iter().map(|a| a.intercept).sum::<f64>())
+                .ok_or_else(|| "unknown scheduled source state".to_string())
+        })
+        .collect::<Result<Vec<f64>>>()?;
+    let total: f64 = mass.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err("scheduled row has no batch mass".into());
+    }
+    Ok(mass.iter().map(|m| m / total).collect())
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fitted {
@@ -270,8 +310,50 @@ pub fn fit(request: &Request) -> Result<Fitted> {
             != request.parameters.len()
         || !request.ridge.is_finite()
         || request.ridge < 0.
+        || !request.scheduled_pseudocount.is_finite()
+        || request.scheduled_pseudocount < 0.
     {
         return Err("invalid observed fitting parameters or regularizer".into());
+    }
+    // A scheduled row enters the likelihood only through
+    // P_e(i) = W_e,i / sum_e' W_e',i, which is invariant to scaling the row.
+    // If every intercept of a row is free that scale is not identified (and a
+    // ridge would slide it to zero without changing P), so one reference
+    // weight per row must stay fixed.
+    let mut rows = BTreeSet::new();
+    for p in &request.parameters {
+        if let Transition::Scheduled { source, .. } = &p.transition {
+            rows.insert((p.mode, p.flow.clone(), *source));
+        }
+    }
+    for (mode, flow, source) in &rows {
+        let law = request
+            .initial
+            .modes
+            .get(*mode)
+            .and_then(|m| m.flows.iter().find(|f| &f.id == flow))
+            .and_then(|f| f.scheduled.as_ref())
+            .ok_or("fitted flow has no scheduled law")?;
+        let all_free = law.observations.iter().all(|m| {
+            (0..m.kernel.get(*source).map_or(0, Vec::len)).all(|destination| {
+                request.parameters.iter().any(|p| {
+                    p.mode == *mode
+                        && &p.flow == flow
+                        && p.coefficient.is_none()
+                        && p.transition
+                            == Transition::Scheduled {
+                                label: m.label.clone(),
+                                source: *source,
+                                destination,
+                            }
+                })
+            })
+        });
+        if all_free {
+            return Err(
+                "scheduled row scale is not identified: keep one reference weight fixed".into(),
+            );
+        }
     }
     score(
         &request.initial,
@@ -320,12 +402,25 @@ pub fn fit(request: &Request) -> Result<Fitted> {
             request.maximum_intervals,
         )?
         .log_likelihood;
+        let mut prior = 0.0;
+        if request.scheduled_pseudocount > 0.0 {
+            for (mode, flow, source) in &rows {
+                for p in scheduled_probabilities(&model, *mode, flow, *source)? {
+                    if p <= 0.0 {
+                        return Err("smoothed scheduled label has zero probability".into());
+                    }
+                    prior -= request.scheduled_pseudocount * p.ln();
+                }
+            }
+        }
         Ok(-likelihood
+            + prior
             + request.ridge
                 * request
                     .parameters
                     .iter()
                     .zip(values)
+                    .filter(|(p, _)| !matches!(p.transition, Transition::Scheduled { .. }))
                     .map(|(p, v)| {
                         if p.constraint == Constraint::Nonnegative {
                             v.powi(4)
