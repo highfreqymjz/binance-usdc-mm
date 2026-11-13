@@ -9,6 +9,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use trading_types::Result;
 
+/// Error of a take that consumes more than the modelled depth. Callers that
+/// carry an explicit out-of-support mass (CTMC overflow state, particle
+/// beliefs) match it; everyone else fails closed on it.
+pub const UNKNOWN_DEPTH: &str = "service reaches unknown depth: expand support";
+/// Errors meaning a transition left the modelled depth support: a take
+/// beyond the known levels (`UNKNOWN_DEPTH`) or one that empties a side, so
+/// the next best price is unknown.
+pub fn leaves_depth_support(error: &str) -> bool {
+    matches!(
+        error,
+        UNKNOWN_DEPTH
+            | "unknown best bid after coverage exhaustion"
+            | "unknown best ask after coverage exhaustion"
+    )
+}
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OrderKey {
     pub id: u64,
@@ -82,13 +97,15 @@ impl Market {
     pub fn mark_context(&self, p: &Parameters) -> Result<MarkContext> {
         let mut bounds = Vec::with_capacity(p.channels.len());
         for c in &p.channels {
-            bounds.push(
-                if matches!(c.kind, EventKind::RemoveBid | EventKind::RemoveAsk) {
+            bounds.push(match c.kind {
+                EventKind::RemoveBid | EventKind::RemoveAsk => {
                     Some(cancellation_bounds(self, c.kind, &c.marks)?)
-                } else {
-                    None
-                },
-            );
+                }
+                EventKind::AddBid | EventKind::AddAsk => {
+                    Some(addition_bounds(self, c.kind, &c.marks)?)
+                }
+                _ => None,
+            });
         }
         Ok(MarkContext { bounds })
     }
@@ -329,7 +346,7 @@ impl Market {
         }
         book.retain(|_, l| !l.segments.is_empty());
         if left > 0 {
-            return Err("service reaches unknown depth: expand support".into());
+            return Err(UNKNOWN_DEPTH.into());
         }
         self.best()?;
         Ok(())
@@ -558,15 +575,60 @@ fn cancellation_bounds(
     }
     Ok(bounds)
 }
+/// Legal support of an external addition in the current book: the offset is
+/// relative to the same-side best quote, and the resulting price must stay
+/// inside declared coverage and must not cross the opposite best quote
+/// (bid + offset < ask, ask + offset > bid). Quantity is unbounded on a legal
+/// offset (bound i64::MAX) and zero on an illegal one, so the shared
+/// `MarkLaw::bounded_*` machinery gives F(m) 1{legal}/Z with Z = F(legal).
+///
+/// Convention (design 5.2): the channel intensity is the intensity of LEGAL
+/// additions; sampling, likelihood and compensator all use the conditional
+/// law F/Z, and the channel is closed when Z = 0.
+fn addition_bounds(
+    market: &Market,
+    kind: EventKind,
+    law: &super::hawkes::MarkLaw,
+) -> Result<BTreeMap<i64, i64>> {
+    let (bid, ask) = market.best()?;
+    let side: i8 = if kind == EventKind::AddBid { 1 } else { -1 };
+    let anchor = if side == 1 { bid } else { ask };
+    let mut bounds = BTreeMap::new();
+    for offset in law.bins.iter().map(|b| b.offset).chain([law.tail_offset]) {
+        let legal = anchor.checked_add(offset).is_some_and(|price| {
+            price > 0
+                && if side == 1 {
+                    price >= market.bid_floor && price < ask
+                } else {
+                    price <= market.ask_ceiling && price > bid
+                }
+        });
+        bounds.insert(offset, if legal { i64::MAX } else { 0 });
+    }
+    Ok(bounds)
+}
+fn support_bounds(
+    market: &Market,
+    kind: EventKind,
+    law: &super::hawkes::MarkLaw,
+) -> Result<Option<BTreeMap<i64, i64>>> {
+    Ok(match kind {
+        EventKind::RemoveBid | EventKind::RemoveAsk => {
+            Some(cancellation_bounds(market, kind, law)?)
+        }
+        EventKind::AddBid | EventKind::AddAsk => Some(addition_bounds(market, kind, law)?),
+        _ => None,
+    })
+}
 pub fn mark_normalizer(
     market: &Market,
     kind: EventKind,
     law: &super::hawkes::MarkLaw,
 ) -> Result<f64> {
-    if !matches!(kind, EventKind::RemoveBid | EventKind::RemoveAsk) {
-        return Ok(1.0);
+    match support_bounds(market, kind, law)? {
+        Some(bounds) => law.bounded_mass(&bounds),
+        None => Ok(1.0),
     }
-    law.bounded_mass(&cancellation_bounds(market, kind, law)?)
 }
 pub fn mark_log_probability(
     market: &Market,
@@ -574,10 +636,10 @@ pub fn mark_log_probability(
     law: &super::hawkes::MarkLaw,
     mark: &Mark,
 ) -> Result<f64> {
-    if !matches!(kind, EventKind::RemoveBid | EventKind::RemoveAsk) {
-        return Ok(law.log_probability(mark));
+    match support_bounds(market, kind, law)? {
+        Some(bounds) => law.bounded_log_probability(mark, &bounds),
+        None => Ok(law.log_probability(mark)),
     }
-    law.bounded_log_probability(mark, &cancellation_bounds(market, kind, law)?)
 }
 pub fn conditioned_rates(p: &Parameters, memory: &Memory, market: &Market) -> Result<Vec<f64>> {
     let enabled = market.mark_context(p)?.enabled(p)?;
@@ -645,4 +707,173 @@ pub fn next_event(
         }
     }
     Err("thinning event budget exhausted".into())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::joint::hawkes::{Channel, MarkBin, MarkLaw};
+
+    pub(crate) fn level(quantity: i64) -> Level {
+        Level {
+            segments: vec![Segment {
+                owner: Owner::External { born: 0.0 },
+                quantity,
+            }],
+        }
+    }
+    /// Best bid 99, best ask 99 + spread.
+    pub(crate) fn book(spread: i64) -> Market {
+        Market {
+            time: 0.0,
+            bids: BTreeMap::from([(98, level(5)), (99, level(5))]),
+            asks: BTreeMap::from([(99 + spread, level(5)), (100 + spread, level(5))]),
+            bid_floor: 90,
+            ask_ceiling: 120,
+            reference: 100.0,
+            mark_price: 100.0,
+            fills: vec![],
+            initial_cumulative: BTreeMap::new(),
+            known_orders: BTreeSet::new(),
+            trades: BTreeMap::new(),
+        }
+    }
+    /// AddBid at the best bid (offset 0, F=0.35+0.5 tail) or one tick
+    /// inside the spread (offset 1, F=0.15).
+    pub(crate) fn adds() -> Parameters {
+        Parameters {
+            beta: vec![1.0],
+            excitation: vec![vec![vec![0.0]]],
+            channels: vec![Channel {
+                kind: EventKind::AddBid,
+                cap: 2.0,
+                weights: vec![0.0; 8],
+                mark_scale: 1.0,
+                marks: MarkLaw {
+                    bins: vec![
+                        MarkBin {
+                            lower: 1,
+                            upper: 1,
+                            offset: 0,
+                            probability: 0.35,
+                        },
+                        MarkBin {
+                            lower: 1,
+                            upper: 1,
+                            offset: 1,
+                            probability: 0.15,
+                        },
+                    ],
+                    tail_start: 2,
+                    tail_probability: 0.5,
+                    tail_success: 0.5,
+                    tail_offset: 0,
+                },
+            }],
+        }
+    }
+    fn budget() -> Budget {
+        Budget {
+            events: 10_000,
+            states: 1000,
+            iterations: 1000,
+            tolerance: 1e-9,
+        }
+    }
+    fn cancel() -> Cancellation {
+        Cancellation {
+            age_coefficient: 0.0,
+            rank_coefficient: 0.0,
+        }
+    }
+
+    /// Legal-intensity convention (design 5.2): the Add mark law is
+    /// F(m) 1{m legal in state}/Z(state) with Z = F(legal set), and the
+    /// channel closes when Z = 0. At a one-tick spread an improving bid
+    /// (offset 1) is illegal, so Z = 0.85 and every draw must be applicable;
+    /// at a two-tick spread it is legal with probability 0.15. Sampling and
+    /// the likelihood must use the same conditional law.
+    #[test]
+    fn additions_are_drawn_and_scored_on_their_legal_support() {
+        let p = adds();
+        let mut rng = Random::new(3);
+        for (spread, improving) in [(1, 0.0), (2, 0.15)] {
+            let market = book(spread);
+            let mut count = 0usize;
+            let draws = 4000;
+            for _ in 0..draws {
+                let mut memory = Memory::empty(&p, 0.0).unwrap();
+                let e = next_event(&p, &mut memory, &market, 1e9, &mut rng, &budget())
+                    .unwrap()
+                    .unwrap();
+                market
+                    .event_branches(EventKind::AddBid, &e.mark, &cancel(), &budget())
+                    .unwrap();
+                count += usize::from(e.mark.offset == 1);
+            }
+            let share = count as f64 / draws as f64;
+            assert!((share - improving).abs() < 0.02, "spread {spread}: {share}");
+            let lp = mark_log_probability(
+                &market,
+                EventKind::AddBid,
+                &p.channels[0].marks,
+                &Mark {
+                    quantity: 1,
+                    offset: 1,
+                },
+            )
+            .unwrap();
+            assert!(
+                (lp.exp() - improving).abs() < 1e-12,
+                "spread {spread}: {lp}"
+            );
+            let join = mark_log_probability(
+                &market,
+                EventKind::AddBid,
+                &p.channels[0].marks,
+                &Mark {
+                    quantity: 1,
+                    offset: 0,
+                },
+            )
+            .unwrap();
+            let z = 1.0 - 0.15 + improving;
+            assert!((join.exp() - 0.35 / z).abs() < 1e-12);
+        }
+    }
+
+    /// Independent acceptance check (reviewer): the state-conditional mark law
+    /// F(m) 1{m in support(state)} / Z(state) sums to one over every mark, for
+    /// additions at several spreads and for cancellations bounded by the
+    /// resting quantity, and every addition with positive probability is
+    /// applicable to the book.
+    #[test]
+    fn conditional_mark_law_sums_to_one_on_its_state_support() {
+        let law = adds().channels[0].marks.clone();
+        for spread in [1, 2, 3] {
+            let market = book(spread);
+            for kind in [EventKind::AddBid, EventKind::RemoveBid] {
+                assert!(mark_normalizer(&market, kind, &law).unwrap() > 0.0);
+                let mut total = 0.0;
+                for offset in [-1, 0, 1, 2] {
+                    for quantity in 1..=120 {
+                        let mark = Mark { quantity, offset };
+                        let p = mark_log_probability(&market, kind, &law, &mark)
+                            .unwrap()
+                            .exp();
+                        if p > 0.0 && kind == EventKind::AddBid {
+                            market
+                                .event_branches(kind, &mark, &cancel(), &budget())
+                                .unwrap();
+                        }
+                        total += p;
+                    }
+                }
+                assert!(
+                    (total - 1.0).abs() < 1e-9,
+                    "spread {spread} {kind:?}: mass {total}"
+                );
+            }
+        }
+    }
 }

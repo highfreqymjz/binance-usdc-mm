@@ -299,7 +299,7 @@ $B calibrate-release --plan plan.json --dataset dataset.json --output build.json
 - Hawkes：共享一个衰减率、每通道常数基线、非负激发、每通道拟合标记尺度；标记用事件的实际手数；报告留出段对数似然、同数据的泊松对照、时间重标定统计。程序里每个成交标签的激发量取该标签记录的实际平均手数，不再是编译期常数。
 - 延迟风险率：给了样本才拟合；没有样本时原样返回先验，`status = "no_data"`，报告的 `no_data` 列表里写明“无数据、取保守先验”。
 - 观测模型速率：在编译程序的层面拟合，每个候选都重新挂上记忆和联合财富；报告训练/留出对数似然、模板参数下的留出对数似然、留出段每个标签的观测次数与模型期望次数。
-- `prior_evidence_hash` 设为数据集文件的 sha256；`calibration_version` 由流程生成：`fit-v1:dataset=<前16位>:plan=<前16位>:report=<前16位>`。
+- `prior_evidence_hash` 设为数据集文件的 sha256；`calibration_version` 由流程生成：`fit-v3:dataset=<前16位>:plan=<前16位>:report=<前16位>`（v2 起 Hawkes 衰减率上限为 1/max(时间戳分辨率, 执行延迟)、同刻记录在格内插补；v3 起时间戳分辨率识别非十进网格，如 4ms）。
 
 ### 3. 评分与构建
 

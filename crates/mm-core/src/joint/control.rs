@@ -134,6 +134,144 @@ pub struct Simulation {
     pub funding: Vec<Funding>,
     /// Continuing operation subtracts g*elapsed; None means a finite session.
     pub average_reward_rate: Option<f64>,
+    /// Hard stop and declared value range of every rollout path; see
+    /// `PathBounds`. None: paths are unbounded (no comparison may then rely
+    /// on a range).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_bounds: Option<PathBounds>,
+}
+/// Per-path value range enforced by the simulation on every path it draws:
+/// a drawn paired difference of two policies lies in [-(F + U), F + U] or
+/// the comparison refuses (empirical Bernstein bounds need a true range; a
+/// loss threshold is not one). Paths that are not drawn are not checked: one
+/// event after the last check can still take a path below -F, so the
+/// population range is [-L_max, U] with L_max = `worst_path_loss` >= F, and
+/// comparisons charge the excess L_max - F (`tail_excess`).
+///
+/// * Hard stop R: after every simulated event the path's executable value
+///   v = close value - initial wealth - g * elapsed is checked (close value:
+///   cash plus the external book walk of the position with the taker fee,
+///   minimised over whether the resting own orders fill at their limits;
+///   the worst supported price when the book does not cover the position).
+///   At v <= -R the path is closed at that value and ends (`stopped`).
+/// * Loss floor F >= R: the declared lower end of the range. A path can
+///   only end below -R by the one event that crossed the stop; if it ends
+///   below -F the declared range is violated and the path is flagged
+///   (`outside_bounds`); comparisons then refuse (they never clip a loss).
+/// * Gain cap U: the objective counts gains above U as zero
+///   (min(objective, U)), a conservative valuation of every policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathBounds {
+    pub stop_loss_usdc: f64,
+    pub loss_floor_usdc: f64,
+    pub gain_cap_usdc: f64,
+}
+impl PathBounds {
+    pub fn validate(&self) -> Result<()> {
+        if !(self.stop_loss_usdc.is_finite()
+            && self.loss_floor_usdc.is_finite()
+            && self.gain_cap_usdc.is_finite()
+            && self.stop_loss_usdc > 0.0
+            && self.loss_floor_usdc >= self.stop_loss_usdc
+            && self.gain_cap_usdc > 0.0)
+        {
+            return Err(
+                "invalid path bounds: need 0 < stop <= floor and a positive gain cap".into(),
+            );
+        }
+        Ok(())
+    }
+    /// Range of a drawn paired path difference: |d| <= F + U.
+    pub fn difference_range(&self) -> f64 {
+        self.loss_floor_usdc + self.gain_cap_usdc
+    }
+    /// L_max: a lower bound -L_max on the objective of every path `rollout`
+    /// can resolve from these hypotheses under `config`, drawn or not.
+    ///
+    /// The stop is checked at the top of every loop iteration of `run_path`,
+    /// so a path is resolved from a checked state with value v > -R at most
+    /// one iteration later (natural end, hard stop at the next check, or the
+    /// adverse settlement of an event leaving the modelled depth). With Q the
+    /// inventory limit (`risk` keeps -Q <= inventory - sells and
+    /// inventory + buys <= Q, so |inventory|, every resting-fill subset
+    /// position <= Q and resting bids, asks and their sum <= 2Q), u the tick
+    /// lot value, every book and own price in [b, a] = [bid_floor,
+    /// ask_ceiling] (fixed along a path), Delta = a - b, m = |maker fee|,
+    /// t = taker fee, compare every settlement with the anchor
+    /// A = cash + inventory * b * u. A subset fills its resting orders at
+    /// their limits (maker fee) and closes the position q at prices in
+    /// [b, a] with the taker fee, so every settlement value S (book walk,
+    /// worst supported price, or the cash of a flat end) satisfies
+    ///   A - D1 <= S <= A + D2,
+    ///   D1 = 3 Q Delta u + (2m + t) Q a u,  D2 = 3 Q Delta u + 2m Q a u.
+    /// In one iteration A changes only by own fills of one market event at
+    /// their limits (at most 2Q lots), reduce sweeps (at most Q lots, prices
+    /// in [b, a], taker fee), operating cost over at most
+    /// T = resolution_end - start, and at most one funding payment
+    /// (|inventory| mark u |rate| <= Q mark u rho); the objective also pays
+    /// max(g, 0) T. Hence one iteration lowers v by at most
+    ///   J = D1 + D2 + 3 Q Delta u + (2m + t) Q a u + (cost + max(g, 0)) T
+    ///       + Q mark u rho,
+    /// and at the start v_0 = S_0 - (cash + inventory mark u) >= -D1 - Q |mark - b| u.
+    /// L_max = max(R + J, D1 + Q |mark - b| u), maximised over the
+    /// hypotheses' markets. A conservative bound from the contract alone: it
+    /// does not use which events the model can actually produce.
+    pub fn worst_path_loss<'a>(
+        &self,
+        config: &Simulation,
+        markets: impl IntoIterator<Item = &'a Market>,
+    ) -> Result<f64> {
+        let q = config.constraints.max_absolute_inventory as f64;
+        let money = &config.money;
+        let (u, m, t) = (money.tick_lot_value, money.maker_fee.abs(), money.taker_fee);
+        let g = config.average_reward_rate.unwrap_or(0.0).max(0.0);
+        let rho = config
+            .funding
+            .iter()
+            .flat_map(|f| f.rates.iter().map(|(r, _)| r.abs()))
+            .fold(0.0, f64::max);
+        let mut worst = f64::NEG_INFINITY;
+        for market in markets {
+            let (b, a) = (market.bid_floor as f64, market.ask_ceiling as f64);
+            let delta = a - b;
+            let span = config.resolution_end - market.time;
+            let d1 = 3.0 * q * delta * u + (2.0 * m + t) * q * a * u;
+            let d2 = 3.0 * q * delta * u + 2.0 * m * q * a * u;
+            let step = d1
+                + d2
+                + 3.0 * q * delta * u
+                + (2.0 * m + t) * q * a * u
+                + (money.operating_cost_per_second + g) * span
+                + q * market.mark_price.abs() * u * rho;
+            let start = d1 + q * (market.mark_price - b).abs() * u;
+            worst = worst.max((self.stop_loss_usdc + step).max(start));
+        }
+        if !worst.is_finite() || worst < 0.0 {
+            return Err("worst path loss is not bounded by the simulation contract".into());
+        }
+        Ok(worst)
+    }
+    /// (L_max - F)^+: how far below the declared floor an undrawn path can
+    /// end (`worst_path_loss`), charged by `connected::paired_improvement`.
+    pub fn tail_excess<'a>(
+        &self,
+        config: &Simulation,
+        markets: impl IntoIterator<Item = &'a Market>,
+    ) -> Result<f64> {
+        Ok((self.worst_path_loss(config, markets)? - self.loss_floor_usdc).max(0.0))
+    }
+    /// Apply the floor flag and the gain cap to a resolved path.
+    fn apply(&self, mut path: PathValue) -> PathValue {
+        if path.objective < -self.loss_floor_usdc || path.objective.is_nan() {
+            path.outside_bounds = true;
+        }
+        if path.objective > self.gain_cap_usdc {
+            path.truncated_gain_usdc = path.objective - self.gain_cap_usdc;
+            path.objective = self.gain_cap_usdc;
+        }
+        path
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delivered {
@@ -219,6 +357,20 @@ pub struct PathValue {
     pub fills: BTreeMap<u64, i64>,
     pub inventory_at_horizon: i64,
     pub conditional_markout: BTreeMap<u64, f64>,
+    /// The path's next market event left the modelled depth (a take beyond
+    /// the known levels or one emptying a side) and the path was settled by
+    /// the adverse rule of `run_path` instead of continuing.
+    #[serde(default)]
+    pub left_depth_support: bool,
+    /// Ended by the hard stop of `Simulation::path_bounds`.
+    #[serde(default)]
+    pub stopped: bool,
+    /// The objective lies below the declared loss floor (`PathBounds`).
+    #[serde(default)]
+    pub outside_bounds: bool,
+    /// Gain above the cap that the objective counts as zero.
+    #[serde(default)]
+    pub truncated_gain_usdc: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExecutionEvent {
@@ -352,6 +504,9 @@ impl Simulation {
         }
         for l in &self.latency {
             l.validate()?;
+        }
+        if let Some(b) = &self.path_bounds {
+            b.validate()?;
         }
         let mut last = start;
         for f in &self.funding {
@@ -645,6 +800,82 @@ impl<'a> World<'a> {
         }
         Ok(())
     }
+    /// Settlement value of a path whose next event leaves the modelled
+    /// depth, where the continuation (the book beyond the known levels) is
+    /// unknown. Adverse to the policy within the model's price support
+    /// [bid_floor, ask_ceiling]: every subset among {all resting own bids,
+    /// all resting own asks} may still fill at its limit price (maker fee),
+    /// and the resulting position is closed at the worst supported price
+    /// (a long at bid_floor, a short at ask_ceiling) paying the taker fee;
+    /// the minimum over the four subsets is returned. Commands still in
+    /// flight are not filled (they are not resting at the cut).
+    fn adverse_settlement(&self) -> Result<f64> {
+        self.settlement(true)
+    }
+    /// Hard-stop settlement (`PathBounds`): as `adverse_settlement`, but the
+    /// position of each subset is closed by walking the current external
+    /// book (`Market::close_cash`, taker fee) when it covers it, and at the
+    /// worst supported price otherwise.
+    fn stop_settlement(&self) -> Result<f64> {
+        self.settlement(false)
+    }
+    fn settlement(&self, at_support_bound: bool) -> Result<f64> {
+        let unit = self.config.money.tick_lot_value;
+        let m = &self.h.market;
+        let mut resting = [(0_i64, 0.0_f64), (0_i64, 0.0_f64)];
+        for (index, book) in [&m.bids, &m.asks].into_iter().enumerate() {
+            for (price, level) in book {
+                for segment in &level.segments {
+                    if let Owner::Own(_) = &segment.owner {
+                        let r = &mut resting[index];
+                        r.0 =
+                            r.0.checked_add(segment.quantity)
+                                .ok_or("exposure overflow")?;
+                        r.1 += *price as f64 * segment.quantity as f64 * unit;
+                    }
+                }
+            }
+        }
+        let maker = self.config.money.maker_fee;
+        let taker = self.config.money.taker_fee;
+        let mut worst = f64::INFINITY;
+        for (bids, asks) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut inventory, mut cash) = (self.inventory, self.cash);
+            if bids {
+                inventory = inventory
+                    .checked_add(resting[0].0)
+                    .ok_or("inventory overflow")?;
+                cash -= resting[0].1 + resting[0].1 * maker;
+            }
+            if asks {
+                inventory = inventory
+                    .checked_sub(resting[1].0)
+                    .ok_or("inventory overflow")?;
+                cash += resting[1].1 - resting[1].1 * maker;
+            }
+            let walked = if at_support_bound {
+                None
+            } else {
+                m.close_cash(inventory).ok()
+            };
+            let gross = match walked {
+                Some(c) => c * unit,
+                None => {
+                    let price = if inventory >= 0 {
+                        m.bid_floor
+                    } else {
+                        m.ask_ceiling
+                    };
+                    price as f64 * inventory as f64 * unit
+                }
+            };
+            worst = worst.min(cash + gross - gross.abs() * taker);
+        }
+        if !worst.is_finite() {
+            return Err("adverse settlement overflow".into());
+        }
+        Ok(worst)
+    }
     fn find_order(&self, key: &OrderKey) -> Option<(i8, i64)> {
         for (side, book) in [(1, &self.h.market.bids), (-1, &self.h.market.asks)] {
             for (p, l) in book {
@@ -911,7 +1142,10 @@ pub fn rollout_from(
         budget,
         None,
     )? {
-        RunResult::Resolved(value) => Ok(value),
+        RunResult::Resolved(value) => Ok(match &config.path_bounds {
+            Some(bounds) => bounds.apply(value),
+            None => value,
+        }),
         RunResult::Paused(_) => Err("unexpected paused rollout".into()),
     }
 }
@@ -1052,6 +1286,38 @@ fn run_path(
             horizon_wealth = Some(w.mark_wealth()?);
             horizon_inventory = w.inventory;
         }
+        // Hard stop, checked on the state reached so far (the start and
+        // after every event) before the next event is simulated.
+        if stop_at.is_none()
+            && let Some(bounds) = &config.path_bounds
+        {
+            let close = w.stop_settlement()?;
+            let value = close
+                - initial_wealth
+                - config.average_reward_rate.unwrap_or(0.0) * (w.h.market.time - start);
+            if value <= -bounds.stop_loss_usdc {
+                w.maximum_loss = w
+                    .maximum_loss
+                    .max((config.constraints.protected_wealth - close).max(0.0));
+                let horizon = horizon_wealth.unwrap_or(close);
+                let inventory = if horizon_wealth.is_some() {
+                    horizon_inventory
+                } else {
+                    0
+                };
+                let mut path = resolve(
+                    &w,
+                    hypothesis,
+                    start,
+                    initial_wealth,
+                    (horizon, inventory),
+                    close,
+                    false,
+                );
+                path.stopped = true;
+                return Ok(RunResult::Resolved(path));
+            }
+        }
         if w.h.market.time >= config.continuation_end {
             w.terminal = true;
             w.terminal_cancel()?;
@@ -1134,12 +1400,44 @@ fn run_path(
         {
             let p = &model.parameters[w.h.parameter];
             w.h.market.time = e.time;
-            let branches = w.h.market.event_branches(
+            let branches = match w.h.market.event_branches(
                 p.channels[e.channel].kind,
                 &e.mark,
                 &model.cancellations[w.h.parameter],
                 budget,
-            )?;
+            ) {
+                Ok(b) => b,
+                // Explicit out-of-support branch (as the CTMC overflow state
+                // and the belief's dropped paths): the continuation beyond
+                // the known depth is unknown, so the path ends here and is
+                // settled adversely (`adverse_settlement`) and flagged,
+                // instead of failing every path of the evaluation. A
+                // propagation to a posterior boundary (`stop_at`) has no
+                // settlement and still fails.
+                Err(error) if stop_at.is_some() && super::market::leaves_depth_support(&error) => {
+                    w.cash -= (w.h.market.time - before) * config.money.operating_cost_per_second;
+                    let settled = w.adverse_settlement()?;
+                    w.maximum_loss = w
+                        .maximum_loss
+                        .max((config.constraints.protected_wealth - settled).max(0.0));
+                    let horizon = horizon_wealth.unwrap_or(settled);
+                    let inventory = if horizon_wealth.is_some() {
+                        horizon_inventory
+                    } else {
+                        0
+                    };
+                    return Ok(RunResult::Resolved(resolve(
+                        &w,
+                        hypothesis,
+                        start,
+                        initial_wealth,
+                        (horizon, inventory),
+                        settled,
+                        true,
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
             let i = w
                 .queue_rng
                 .categorical(&branches.iter().map(|x| x.1).collect::<Vec<_>>())?;
@@ -1203,6 +1501,27 @@ fn run_path(
     }
     let horizon_wealth = horizon_wealth.ok_or("horizon not reached")?;
     let final_wealth = w.cash;
+    Ok(RunResult::Resolved(resolve(
+        &w,
+        hypothesis,
+        start,
+        initial_wealth,
+        (horizon_wealth, horizon_inventory),
+        final_wealth,
+        false,
+    )))
+}
+/// Path value of a resolved rollout ending with `final_wealth` in cash.
+fn resolve(
+    w: &World<'_>,
+    hypothesis: &Hypothesis,
+    start: f64,
+    initial_wealth: f64,
+    (horizon_wealth, horizon_inventory): (f64, i64),
+    final_wealth: f64,
+    left_depth_support: bool,
+) -> PathValue {
+    let config = w.config;
     let wealth_delta = horizon_wealth - initial_wealth;
     let continuation_value = final_wealth - horizon_wealth;
     let objective = wealth_delta + continuation_value
@@ -1221,7 +1540,7 @@ fn run_path(
     for (id, v) in &mut markout {
         *v /= volume[id] as f64;
     }
-    Ok(RunResult::Resolved(PathValue {
+    PathValue {
         wealth_delta,
         continuation_value,
         objective,
@@ -1231,7 +1550,11 @@ fn run_path(
         fills,
         inventory_at_horizon: horizon_inventory,
         conditional_markout: markout,
-    }))
+        left_depth_support,
+        stopped: false,
+        outside_bounds: false,
+        truncated_gain_usdc: 0.0,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1242,6 +1565,10 @@ pub struct Evaluation {
     pub minimum_margin_headroom: f64,
     pub samples: usize,
     pub fill_distribution: BTreeMap<u64, BTreeMap<i64, f64>>,
+    /// Posterior-weighted share of paths settled on leaving the modelled
+    /// depth (`PathValue::left_depth_support`).
+    #[serde(default)]
+    pub depth_support_exit_probability: f64,
 }
 pub fn evaluate(
     model: &HiddenModel,
@@ -1262,6 +1589,7 @@ pub fn evaluate(
     let mut minimum_margin = f64::INFINITY;
     let mut tail: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
     let mut paths = Vec::new();
+    let mut depth_support_exit_probability = 0.0;
     for h in &belief.hypotheses {
         for seed in seeds {
             let mut policy = policy_factory();
@@ -1276,6 +1604,9 @@ pub fn evaluate(
             )?;
             let weight = h.weight / seeds.len() as f64;
             weights += weight;
+            if result.left_depth_support {
+                depth_support_exit_probability += weight;
+            }
             mean += weight * result.objective;
             second += weight * result.objective * result.objective;
             minimum_margin = minimum_margin.min(result.minimum_margin_headroom);
@@ -1326,6 +1657,7 @@ pub fn evaluate(
         minimum_margin_headroom: minimum_margin,
         samples: paths.len(),
         fill_distribution,
+        depth_support_exit_probability,
     })
 }
 
@@ -1471,91 +1803,6 @@ impl ValueGrid {
         }
         Ok((value, self.empirical_error))
     }
-}
-
-/// Paired differences under each posterior parameter. The seed defines a valid
-/// coupling of two correct marginal simulators; action-dependent RNG consumption
-/// does not imply identical future events. SE is measured from the actual pairs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairedEvaluation {
-    pub mean: f64,
-    pub standard_error: f64,
-    pub parameter_differences: BTreeMap<usize, super::decision::Estimate>,
-    pub robust_lower_difference: f64,
-}
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_difference(
-    model: &HiddenModel,
-    belief: &Belief,
-    candidate: &Plan,
-    baseline: &Plan,
-    config: &Simulation,
-    seeds: &[u64],
-    mut policy_factory: impl FnMut() -> Box<dyn Policy>,
-    standard_error_multiple: f64,
-    budget: &Budget,
-) -> Result<PairedEvaluation> {
-    belief.validate(model, budget)?;
-    if seeds.len() < 2
-        || seeds.iter().collect::<BTreeSet<_>>().len() != seeds.len()
-        || !standard_error_multiple.is_finite()
-        || standard_error_multiple < 0.0
-    {
-        return Err("invalid paired evaluation contract".into());
-    }
-    let mut mixtures = vec![0.0; seeds.len()];
-    let mut parameter_values: BTreeMap<usize, (f64, Vec<f64>)> = BTreeMap::new();
-    for h in &belief.hypotheses {
-        let entry = parameter_values
-            .entry(h.parameter)
-            .or_insert((0.0, vec![0.0; seeds.len()]));
-        entry.0 += h.weight;
-        for (i, seed) in seeds.iter().enumerate() {
-            let mut a_policy = policy_factory();
-            let mut b_policy = policy_factory();
-            let a = rollout(
-                model,
-                h,
-                candidate.clone(),
-                config,
-                &mut |s: &Delivered| a_policy.decide(s),
-                *seed,
-                budget,
-            )?;
-            let b = rollout(
-                model,
-                h,
-                baseline.clone(),
-                config,
-                &mut |s: &Delivered| b_policy.decide(s),
-                *seed,
-                budget,
-            )?;
-            let d = a.objective - b.objective;
-            mixtures[i] += h.weight * d;
-            entry.1[i] += h.weight * d;
-        }
-    }
-    let overall = super::decision::estimate(&mixtures)?;
-    let mut parameter_differences = BTreeMap::new();
-    let mut lower = f64::INFINITY;
-    for (k, (mass, mut values)) in parameter_values {
-        if mass <= 0.0 {
-            continue;
-        }
-        for v in &mut values {
-            *v /= mass;
-        }
-        let e = super::decision::estimate(&values)?;
-        lower = lower.min(e.mean - standard_error_multiple * e.standard_error);
-        parameter_differences.insert(k, e);
-    }
-    Ok(PairedEvaluation {
-        mean: overall.mean,
-        standard_error: overall.standard_error,
-        parameter_differences,
-        robust_lower_difference: lower,
-    })
 }
 
 impl ExecutionState {

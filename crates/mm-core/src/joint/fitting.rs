@@ -474,6 +474,13 @@ pub struct EventWindow {
     pub end: f64,
     /// (time, channel, marked quantity in lots), time-ordered.
     pub events: Vec<(f64, usize, i64)>,
+    /// Recorded events of the same stream strictly before `start`, time
+    /// ordered. They only set the memory h(start) (`hawkes::warmed_memory`)
+    /// and never enter the likelihood; empty means the record starts from
+    /// rest (h(start) = 0, which under-excites its first events by about
+    /// n Lambda / beta).
+    #[serde(default)]
+    pub warmup: Vec<(f64, usize, i64)>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -490,6 +497,15 @@ pub struct HawkesRequest {
     /// As [`DiffusionRequest::split_time`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_time: Option<f64>,
+    /// Recording time resolution delta in seconds (timestamp granularity).
+    /// Records sharing a timestamp are imputed inside their cell as in
+    /// `hawkes::spread_tied_times`.
+    pub time_resolution: f64,
+    /// Execution latency in seconds. The decay is constrained to
+    /// beta <= 1 / max(time_resolution, execution_latency): a kernel faster
+    /// than the record granularity is not identified, and one faster than
+    /// the latency cannot be acted on.
+    pub execution_latency: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HawkesFit {
@@ -504,7 +520,53 @@ pub struct HawkesFit {
     /// Time-rescaling of the held-out superposed process: compensator
     /// increments between events are Exp(1) under the fitted law.
     pub holdout_calibration: Option<super::training::Calibration>,
+    /// Within-cell imputation of tied records and its residual bias.
+    #[serde(default)]
+    pub tie_imputation: Option<TieImputation>,
     pub note: String,
+}
+/// What the fit did with records sharing a timestamp.
+///
+/// Tied records are placed at their expected within-cell positions
+/// (`hawkes::spread_tied_times`); this replaces latent lags by their
+/// expectations and is an approximation, not the interval-censored
+/// likelihood. Independent simulation checks (mu = 20/s, branching 0.6,
+/// records floored to delta) left a decay bias of about -5% at
+/// beta delta = 0.5 and about -12% at beta delta = 1 (about 0 at
+/// beta delta = 0.05); the branching ratio and baseline were within 2%.
+/// The decay cap keeps beta delta <= 1.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TieImputation {
+    pub time_resolution: f64,
+    pub execution_latency: f64,
+    /// 1 / max(time_resolution, execution_latency).
+    pub decay_cap: f64,
+    /// Fitted beta times time_resolution.
+    pub beta_times_resolution: f64,
+    /// Records (training and held-out) that share their timestamp with
+    /// another record of the same window.
+    pub tied_records: usize,
+    pub tied_share: f64,
+    /// Approximate relative bias of the fitted decay from the imputation,
+    /// interpolated linearly in beta delta through the checks above
+    /// ((0, 0), (0.5, -0.05), (1, -0.12)); 0 when no record is tied. A
+    /// reference magnitude for the user, not a correction. It depends on
+    /// beta delta only, but the actual bias also depends on how many records
+    /// share a cell (`tied_share`): an independent check of the production
+    /// fit (mu = 20/s, branching 0.6, four seeds) gave -13.3% (+-1.3%) at
+    /// beta delta = 1 with 10 ms stamps and -8.7% (+-0.9%) with 1 ms stamps,
+    /// and -4.8% / -4.0% at beta delta = 0.5, so the reference can be off
+    /// by a few percentage points either way.
+    pub approximate_decay_bias: f64,
+}
+/// Linear interpolation of the reference decay bias of the tie imputation.
+fn reference_tie_bias(beta_delta: f64) -> f64 {
+    let x = beta_delta.clamp(0.0, 1.0);
+    if x <= 0.5 {
+        -0.05 * x / 0.5
+    } else {
+        -0.05 - 0.07 * (x - 0.5) / 0.5
+    }
 }
 fn logit(p: f64) -> f64 {
     (p / (1.0 - p)).ln()
@@ -552,6 +614,11 @@ fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
     law.validate()?;
     Ok(law)
 }
+/// `events` with tied times imputed inside their cells (`resolution`,
+/// window end `end`), as in the training fits.
+fn imputed(events: &[(f64, usize, i64)], resolution: f64, end: f64) -> Result<Vec<ExactEvent>> {
+    super::hawkes::spread_tied_events(&exact_events(events), resolution, end)
+}
 fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
     events
         .iter()
@@ -567,34 +634,79 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
         })
         .collect()
 }
-fn superposed_residuals(p: &Parameters, window: &EventWindow) -> Result<Vec<f64>> {
-    let mut memory = Memory::empty(p, window.start)?;
+/// Time-rescaling residuals of the (imputed) held-out `events` from
+/// `split`, with the memory conditioned on `prior`: every (imputed) event of
+/// the same stream before `split`, warm-up included.
+fn superposed_residuals(
+    p: &Parameters,
+    split: f64,
+    prior: &[ExactEvent],
+    events: &[ExactEvent],
+) -> Result<Vec<f64>> {
+    let mut memory = Memory::empty(p, prior.first().map_or(split, |e| e.time))?;
+    for e in prior {
+        memory.advance(p, e.time)?;
+        memory.excite(p, e.channel, &e.mark)?;
+    }
+    memory.advance(p, split)?;
     let mut residuals = Vec::new();
-    for (t, c, q) in &window.events {
-        residuals.push(memory.integrated_rate(p, &[1.0], *t)?);
-        memory.advance(p, *t)?;
-        memory.excite(
-            p,
-            *c,
-            &Mark {
-                quantity: *q,
-                offset: 0,
-            },
-        )?;
+    for e in events {
+        residuals.push(memory.integrated_rate(p, &[1.0], e.time)?);
+        memory.advance(p, e.time)?;
+        memory.excite(p, e.channel, &e.mark)?;
     }
     Ok(residuals)
+}
+/// Records of `events` sharing their time with another one.
+fn tied(events: &[(f64, usize, i64)]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < events.len() {
+        let mut j = i + 1;
+        while j < events.len() && events[j].0 == events[i].0 {
+            j += 1;
+        }
+        if j - i > 1 {
+            n += j - i;
+        }
+        i = j;
+    }
+    n
 }
 /// Exponential Hawkes with one decay rate shared by all channels, a
 /// constant baseline per channel (`cap · sigmoid(w)`, feature vector `[1]`),
 /// nonnegative excitation and a fitted mark scale per channel. Marks are
-/// the actual event quantities. Held-out windows start with empty memory
-/// at the cutoff (their first events are slightly under-excited).
+/// the actual event quantities.
+///
+/// * Decay: beta <= 1 / max(time_resolution, execution_latency); faster
+///   candidates are rejected.
+/// * Ties: records sharing a timestamp are imputed at their expected
+///   within-cell positions exactly as in the training fits
+///   (`hawkes::spread_tied_times`, cells cut at the training split), for
+///   the training objective, the held-out likelihood and the residuals.
+///   This is an approximation; its residual decay bias (about -5% at
+///   beta delta = 0.5, -12% at beta delta = 1) is reported in
+///   `HawkesFit::tie_imputation`.
+/// * Memory: every window starts from the memory warmed by its `warmup`
+///   records (`hawkes::exact_nll_conditional`), in training and held out;
+///   a window without warm-up starts from rest.
+/// * Held out: a window that continues a recorded window after the cutoff
+///   is conditioned on that window's events before the cutoff by the chain
+///   rule of the point-process likelihood (below) instead of restarting
+///   from rest at the cutoff.
+///
+/// Chain rule: ln L(split, end | F_split) = ln L(start, end) - ln L(start, split).
 pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     check_fraction(request.holdout_fraction)?;
     let n = request.kinds.len();
     if n == 0 || request.cap_multiple.is_nan() || request.cap_multiple <= 1.0 {
         return Err("Hawkes fit needs channels and a cap multiple above 1".into());
     }
+    let (resolution, latency) = (request.time_resolution, request.execution_latency);
+    if !(resolution.is_finite() && resolution > 0.0 && latency.is_finite() && latency >= 0.0) {
+        return Err("Hawkes fit needs a positive time resolution and a latency".into());
+    }
+    let decay_cap = 1.0 / resolution.max(latency);
     let mut all: Vec<f64> = Vec::new();
     for w in &request.windows {
         if w.end.is_nan()
@@ -606,6 +718,10 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
             || w.events
                 .iter()
                 .any(|e| e.0 < w.start || e.0 > w.end || e.1 >= n || e.2 <= 0)
+            || w.warmup.windows(2).any(|e| e[1].0 < e[0].0)
+            || w.warmup
+                .iter()
+                .any(|e| !e.0.is_finite() || e.0 >= w.start || e.1 >= n || e.2 <= 0)
         {
             return Err("invalid Hawkes event window".into());
         }
@@ -620,6 +736,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         holdout_log_likelihood: None,
         holdout_poisson_log_likelihood: None,
         holdout_calibration: None,
+        tie_imputation: None,
         note: note.into(),
     };
     if all.len() < 4 * n {
@@ -629,29 +746,51 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     let cutoff = request.split_time.unwrap_or_else(|| {
         all[((all.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1]
     });
+    // Imputed events per record: warm-up (cells cut at the record start),
+    // the part up to the split (cut at the split) and the rest (cut at the
+    // record end), so the prefix of the full record is the training window.
+    struct Part {
+        start: f64,
+        split: f64,
+        end: f64,
+        warmup: Vec<ExactEvent>,
+        before: Vec<ExactEvent>,
+        after: Vec<ExactEvent>,
+    }
     let (mut train, mut holdout) = (Vec::new(), Vec::new());
+    let mut tied_records = 0;
     for w in &request.windows {
         let split = cutoff.clamp(w.start, w.end);
         let (a, b): (Vec<_>, Vec<_>) = w.events.iter().partition(|e| e.0 <= split);
+        tied_records += tied(&w.events);
+        let part = Part {
+            start: w.start,
+            split,
+            end: w.end,
+            warmup: imputed(&w.warmup, resolution, w.start)?,
+            before: imputed(&a, resolution, split)?,
+            after: imputed(&b, resolution, w.end)?,
+        };
         if split > w.start {
-            train.push(EventWindow {
-                start: w.start,
-                end: split,
-                events: a,
-            });
+            train.push((
+                EventWindow {
+                    start: w.start,
+                    end: split,
+                    events: a,
+                    warmup: Vec::new(),
+                },
+                part.warmup.clone(),
+                part.before.clone(),
+            ));
         }
         if w.end > split {
-            holdout.push(EventWindow {
-                start: split,
-                end: w.end,
-                events: b,
-            });
+            holdout.push(part);
         }
     }
-    let exposure: f64 = train.iter().map(|w| w.end - w.start).sum();
+    let exposure: f64 = train.iter().map(|(w, _, _)| w.end - w.start).sum();
     let mut counts = vec![0usize; n];
     let mut quantities = vec![Vec::new(); n];
-    for w in &train {
+    for (w, _, _) in &train {
         for (_, c, q) in &w.events {
             counts[*c] += 1;
             quantities[*c].push(*q);
@@ -674,6 +813,9 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     // x = [w_c (n), ln β, sqrt a_ej (n²), ln scale_c (n)]
     let decode = |x: &[f64]| -> Result<Parameters> {
         let beta = x[n].exp();
+        if beta > decay_cap {
+            return Err("decay faster than the time resolution or the latency".into());
+        }
         let p = Parameters {
             beta: vec![beta],
             excitation: (0..n)
@@ -692,26 +834,41 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         p.validate(0.0, 10000)?;
         Ok(p)
     };
-    let nll = |p: &Parameters, windows: &[EventWindow]| -> Result<f64> {
-        windows.iter().try_fold(0.0, |acc, w| {
-            Ok(
-                acc + super::hawkes::exact_nll(
-                    p,
-                    &[1.0],
-                    w.start,
-                    w.end,
-                    &exact_events(&w.events),
-                )?,
-            )
+    // Negative log-likelihood of (imputed) events on (origin, end] from the
+    // memory warmed by `warmup`.
+    let nll = |p: &Parameters,
+               origin: f64,
+               end: f64,
+               warmup: &[ExactEvent],
+               events: &[ExactEvent]|
+     -> Result<f64> {
+        super::hawkes::exact_nll_conditional(p, &[1.0], origin, end, warmup, events, None)
+    };
+    let train_nll = |p: &Parameters| -> Result<f64> {
+        train.iter().try_fold(0.0, |acc, (w, warmup, events)| {
+            Ok(acc + nll(p, w.start, w.end, warmup, events)?)
         })
     };
     let mut start: Vec<f64> = rates.iter().map(|r| logit(r / cap)).collect();
-    start.push(0.0);
+    // Start at beta = 1 or half the cap, whichever is smaller.
+    start.push((0.5 * decay_cap).ln().min(0.0));
     start.extend(std::iter::repeat_n((0.1 / n as f64).sqrt(), n * n));
     start.extend(quantities.iter().map(|q| median(q).ln()));
-    let fit = minimize(&start, &request.options, |x| nll(&decode(x)?, &train))?;
+    let fit = minimize(&start, &request.options, |x| train_nll(&decode(x)?))?;
     let parameters = decode(&fit.parameters)?;
-    let holdout_events: usize = holdout.iter().map(|w| w.events.len()).sum();
+    let holdout_events: usize = holdout.iter().map(|h| h.after.len()).sum();
+    // Conditional held-out log-likelihood: full record minus its training part.
+    let conditional_ll = |p: &Parameters| -> Result<f64> {
+        let mut ll = 0.0;
+        for h in &holdout {
+            let full: Vec<ExactEvent> = h.before.iter().chain(&h.after).cloned().collect();
+            ll -= nll(p, h.start, h.end, &h.warmup, &full)?;
+            if h.split > h.start {
+                ll += nll(p, h.start, h.split, &h.warmup, &h.before)?;
+            }
+        }
+        Ok(ll)
+    };
     let (holdout_ll, poisson_ll, calibration) = if holdout_events == 0 {
         (None, None, None)
     } else {
@@ -725,26 +882,45 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
             c.weights[0] = logit(r / cap);
         }
         let mut residuals = Vec::new();
-        for w in &holdout {
-            residuals.extend(superposed_residuals(&parameters, w)?);
+        for h in &holdout {
+            let prior: Vec<ExactEvent> = h.warmup.iter().chain(&h.before).cloned().collect();
+            residuals.extend(superposed_residuals(
+                &parameters,
+                h.split,
+                &prior,
+                &h.after,
+            )?);
         }
         (
-            Some(-nll(&parameters, &holdout)?),
-            Some(-nll(&poisson, &holdout)?),
+            Some(conditional_ll(&parameters)?),
+            Some(conditional_ll(&poisson)?),
             super::training::time_rescaling(&residuals).ok(),
         )
     };
     Ok(HawkesFit {
         status: FITTED.into(),
-        parameters: Some(parameters),
         fit: Some(fit),
         train_events: counts.iter().sum(),
         holdout_events,
         holdout_log_likelihood: holdout_ll,
         holdout_poisson_log_likelihood: poisson_ll,
         holdout_calibration: calibration,
-        note: "one shared decay; constant baselines; held-out windows start with empty memory"
+        tie_imputation: Some(TieImputation {
+            time_resolution: resolution,
+            execution_latency: latency,
+            decay_cap,
+            beta_times_resolution: parameters.beta[0] * resolution,
+            tied_records,
+            tied_share: tied_records as f64 / all.len() as f64,
+            approximate_decay_bias: if tied_records == 0 {
+                0.0
+            } else {
+                reference_tie_bias(parameters.beta[0] * resolution)
+            },
+        }),
+        note: "one shared decay capped at 1/max(resolution, latency); constant baselines; tied records imputed inside their cells (approximate, see tie_imputation); windows start from their warm-up memory (from rest without warm-up); held-out windows conditioned on their record before the cutoff"
             .into(),
+        parameters: Some(parameters),
     })
 }
 
@@ -971,6 +1147,9 @@ pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
         return Err("invalid program fitting parameters or regularizer".into());
     }
     let template = request.program.model()?;
+    // Scheduled batch weights are identified only up to a row scale (see
+    // `observed_training::scheduled_rows`): refuse an all-free row.
+    super::observed_training::scheduled_rows(&template, &request.parameters)?;
     let cut: Vec<usize> = request
         .data
         .iter()
@@ -1058,7 +1237,23 @@ pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
             request.maximum_intervals,
         )?
         .log_likelihood;
-        Ok(-ll + request.ridge * x.iter().map(|v| v * v).sum::<f64>())
+        // Ridge on rate fields only: a scheduled weight changes the
+        // likelihood only through P_e = W_e / sum W, so penalising it drives
+        // the row scale (and with a fixed reference weight the fitted label
+        // probabilities) toward zero instead of shrinking an identified rate.
+        let shrink: f64 = request
+            .parameters
+            .iter()
+            .zip(x)
+            .filter(|(p, _)| {
+                !matches!(
+                    p.transition,
+                    super::observed_training::Transition::Scheduled { .. }
+                )
+            })
+            .map(|(_, v)| v * v)
+            .sum();
+        Ok(-ll + request.ridge * shrink)
     })?;
     let (program, model) = decode(&fit.parameters)?;
     let train_ll = score(
@@ -1190,12 +1385,15 @@ mod tests {
                 start: 0.0,
                 end: 400.0,
                 events,
+                warmup: vec![],
             }],
             mark_edges: vec![2, 3],
             cap_multiple: 5.0,
             holdout_fraction: 0.3,
             options: options(),
             split_time: None,
+            time_resolution: 1e-3,
+            execution_latency: 0.0,
         })
         .unwrap();
         assert_eq!(fit.status, FITTED);
@@ -1207,6 +1405,206 @@ mod tests {
             fit.holdout_log_likelihood,
             fit.holdout_poisson_log_likelihood
         );
+    }
+
+    /// Review #3/#10 on the calibration path: a held-out window starts at
+    /// the split of a recorded window whose earlier events are known. Scored
+    /// from rest (h(split) = 0) it misses their inherited excitation. By the
+    /// chain rule of the point-process likelihood,
+    ///   ln L(holdout | F_split) = ln L(start, end) - ln L(start, split),
+    /// which the warmed holdout likelihood must reproduce exactly.
+    #[test]
+    fn hawkes_holdout_is_conditioned_on_the_window_before_the_split() {
+        let mut events = Vec::new();
+        for b in 0..200 {
+            for k in 0..5 {
+                events.push((b as f64 * 2.0 + k as f64 * 0.01, 0, 1 + (k % 3) as i64));
+            }
+        }
+        let request = HawkesRequest {
+            kinds: vec![EventKind::ConsumeAsk],
+            windows: vec![EventWindow {
+                start: 0.0,
+                end: 400.0,
+                events: events.clone(),
+                warmup: vec![],
+            }],
+            mark_edges: vec![2, 3],
+            cap_multiple: 5.0,
+            holdout_fraction: 0.3,
+            options: FitOptions {
+                iterations: 40,
+                ..options()
+            },
+            time_resolution: 1e-3,
+            execution_latency: 0.0,
+        };
+        let fit = fit_hawkes(&request).unwrap();
+        let p = fit.parameters.unwrap();
+        let mut times: Vec<f64> = events.iter().map(|e| e.0).collect();
+        times.sort_by(f64::total_cmp);
+        let split = times[((times.len() as f64) * 0.7) as usize - 1];
+        let before: Vec<_> = events.iter().copied().filter(|e| e.0 <= split).collect();
+        let nll = |end: f64, ev: &[(f64, usize, i64)]| {
+            crate::joint::hawkes::exact_nll(&p, &[1.0], 0.0, end, &exact_events(ev)).unwrap()
+        };
+        let chain = -(nll(400.0, &events) - nll(split, &before));
+        let holdout = fit.holdout_log_likelihood.unwrap();
+        assert!(
+            (holdout - chain).abs() < 1e-6 * chain.abs().max(1.0),
+            "{holdout} vs {chain}"
+        );
+    }
+
+    fn bursts() -> Vec<(f64, usize, i64)> {
+        let mut events = Vec::new();
+        for b in 0..200 {
+            for k in 0..5 {
+                events.push((b as f64 * 2.0 + k as f64 * 0.01, 0, 1 + (k % 3) as i64));
+            }
+        }
+        events
+    }
+    fn request(
+        windows: Vec<EventWindow>,
+        resolution: f64,
+        latency: f64,
+        iterations: usize,
+    ) -> HawkesRequest {
+        HawkesRequest {
+            kinds: vec![EventKind::ConsumeAsk],
+            windows,
+            mark_edges: vec![2, 3],
+            cap_multiple: 5.0,
+            holdout_fraction: 0.3,
+            options: FitOptions {
+                iterations,
+                ..options()
+            },
+            time_resolution: resolution,
+            execution_latency: latency,
+        }
+    }
+
+    /// The decay is capped at 1 / max(time_resolution, execution_latency):
+    /// bursts 10 ms apart pull beta far above 20/s when unconstrained.
+    #[test]
+    fn hawkes_decay_respects_resolution_and_latency() {
+        let window = || EventWindow {
+            start: 0.0,
+            end: 400.0,
+            events: bursts(),
+            warmup: vec![],
+        };
+        let free = fit_hawkes(&request(vec![window()], 1e-4, 0.0, 400)).unwrap();
+        assert!(free.parameters.unwrap().beta[0] > 30.0);
+        for (resolution, latency, cap) in [(0.05, 0.0, 20.0), (1e-4, 0.1, 10.0)] {
+            let fit = fit_hawkes(&request(vec![window()], resolution, latency, 400)).unwrap();
+            let beta = fit.parameters.unwrap().beta[0];
+            assert!(beta <= cap * (1.0 + 1e-12), "{beta} > {cap}");
+            let ties = fit.tie_imputation.unwrap();
+            assert_eq!(ties.decay_cap, cap);
+            assert_eq!(ties.tied_records, 0);
+            assert_eq!(ties.approximate_decay_bias, 0.0);
+        }
+    }
+
+    /// Records floored to 20 ms tie inside each burst. The fit imputes them
+    /// exactly as the training fits do (`spread_tied_events` with the cell
+    /// cut at the split): its objective is the conditional likelihood of
+    /// the imputed training events, and the held-out likelihood is the chain
+    /// rule on the imputed record. The residual bias is reported.
+    #[test]
+    fn hawkes_ties_are_imputed_as_in_training_and_reported() {
+        let floored: Vec<(f64, usize, i64)> = bursts()
+            .into_iter()
+            .map(|(t, c, q)| ((t / 0.02).floor() * 0.02, c, q))
+            .collect();
+        let req = request(
+            vec![EventWindow {
+                start: 0.0,
+                end: 400.0,
+                events: floored.clone(),
+                warmup: vec![],
+            }],
+            0.02,
+            0.0,
+            40,
+        );
+        let fit = fit_hawkes(&req).unwrap();
+        let p = fit.parameters.clone().unwrap();
+        let mut times: Vec<f64> = floored.iter().map(|e| e.0).collect();
+        times.sort_by(f64::total_cmp);
+        let split = times[((times.len() as f64) * 0.7) as usize - 1];
+        let (a, b): (Vec<_>, Vec<_>) = floored.iter().partition(|e| e.0 <= split);
+        let before = imputed(&a, 0.02, split).unwrap();
+        let after = imputed(&b, 0.02, 400.0).unwrap();
+        let nll = |end: f64, events: &[ExactEvent]| {
+            crate::joint::hawkes::exact_nll_conditional(&p, &[1.0], 0.0, end, &[], events, None)
+                .unwrap()
+        };
+        let objective = fit.fit.as_ref().unwrap().objective;
+        assert!((objective - nll(split, &before)).abs() < 1e-9 * objective.abs());
+        let full: Vec<ExactEvent> = before.iter().chain(&after).cloned().collect();
+        let chain = -(nll(400.0, &full) - nll(split, &before));
+        let holdout = fit.holdout_log_likelihood.unwrap();
+        assert!(
+            (holdout - chain).abs() < 1e-6 * chain.abs(),
+            "{holdout} vs {chain}"
+        );
+        // Scored without imputation the objective differs.
+        let batched =
+            crate::joint::hawkes::exact_nll(&p, &[1.0], 0.0, split, &exact_events(&a)).unwrap();
+        assert!((batched - objective).abs() > 1.0);
+        let ties = fit.tie_imputation.unwrap();
+        assert!(ties.tied_records > 0 && ties.tied_share > 0.5);
+        assert!(ties.beta_times_resolution <= 1.0 + 1e-12);
+        assert!(ties.approximate_decay_bias < 0.0 && ties.approximate_decay_bias >= -0.12);
+        assert!((reference_tie_bias(0.5) + 0.05).abs() < 1e-15);
+        assert!((reference_tie_bias(1.0) + 0.12).abs() < 1e-15);
+    }
+
+    /// A window with recorded events before its start is scored from the
+    /// memory those events leave (training objective), not from rest.
+    #[test]
+    fn hawkes_training_starts_from_the_warmed_memory() {
+        let events = bursts();
+        // The window starts inside a burst (100.00 .. 100.04): its first
+        // events are excited by the two before the start.
+        let origin = 100.015;
+        let (warm, rest): (Vec<_>, Vec<_>) = events.iter().partition(|e| e.0 < origin);
+        let fit = fit_hawkes(&request(
+            vec![EventWindow {
+                start: origin,
+                end: 400.0,
+                events: rest.clone(),
+                warmup: warm.clone(),
+            }],
+            1e-3,
+            0.0,
+            40,
+        ))
+        .unwrap();
+        let p = fit.parameters.unwrap();
+        let mut times: Vec<f64> = rest.iter().map(|e| e.0).collect();
+        times.sort_by(f64::total_cmp);
+        let split = times[((times.len() as f64) * 0.7) as usize - 1];
+        let a: Vec<_> = rest.iter().copied().filter(|e| e.0 <= split).collect();
+        let nll = |warmup: &[(f64, usize, i64)]| {
+            crate::joint::hawkes::exact_nll_conditional(
+                &p,
+                &[1.0],
+                origin,
+                split,
+                &exact_events(warmup),
+                &exact_events(&a),
+                None,
+            )
+            .unwrap()
+        };
+        let objective = fit.fit.unwrap().objective;
+        assert!((objective - nll(&warm)).abs() < 1e-9 * objective.abs());
+        assert!((objective - nll(&[])).abs() > 0.1);
     }
 
     #[test]

@@ -184,9 +184,20 @@ impl Lift {
                         fills,
                         *cash,
                     )?;
+                    // Same cash law as the reward (wealth.rs):
+                    //   cash' = cash + settled - sum (side*lots + fee_rate*lots) u p - fee.
+                    // A leg priced off a state coordinate (price_axis) has a
+                    // state-dependent cash change that a constant booked cash
+                    // cannot represent, so it is refused here.
                     let mut inventory = source.inventory;
                     let mut account_cash = source.cash + cash;
                     for fill in fills {
+                        if fill.price_axis.is_some() {
+                            return Err(
+                                "settlement leg priced off a coordinate has no constant cash"
+                                    .into(),
+                            );
+                        }
                         inventory = inventory
                             .checked_add(
                                 i64::from(fill.side)
@@ -194,7 +205,7 @@ impl Lift {
                                     .ok_or("settlement inventory overflow")?,
                             )
                             .ok_or("settlement inventory overflow")?;
-                        account_cash -= f64::from(fill.side)
+                        account_cash -= (f64::from(fill.side) + fill.fee_rate.unwrap_or(0.0))
                             * fill.lots as f64
                             * fill.price_ticks
                             * self.wealth.tick_lot_value
@@ -371,5 +382,40 @@ mod tests {
             invalid.cash_tolerance = tolerance;
             assert!(invalid.attach(&mut flow()).is_err(), "{tolerance}");
         }
+    }
+
+    /// The ledger check must use the same cash law as the reward
+    /// (wealth.rs): cash change = -(side*lots + fee_rate*lots)*u*price - fee.
+    /// Buying 1 lot at 100 ticks, u = 0.01, fee_rate 0.0004 costs 1.0004; a
+    /// destination booked without the proportional fee (-1.0) disagrees with
+    /// the value function and must be refused. A leg priced off a state
+    /// coordinate has no constant cash to compare and is refused too.
+    #[test]
+    fn settlement_check_includes_proportional_fees_and_refuses_coordinate_prices() {
+        let make = |destination_cash: f64, price_axis: Option<usize>| {
+            let mut l = lift(0.0);
+            l.states = vec![state(0, 10.0), state(1, destination_cash)];
+            l.wealth = LinearWealth {
+                tick_lot_value: 0.01,
+                mark_axis: 0,
+                inventory: vec![vec![0, 1]],
+            };
+            l.edges[0].effect = Effect::Settlement {
+                fills: vec![FillLeg {
+                    liquidity: None,
+                    price_axis,
+                    fee_rate: Some(0.0004),
+                    side: 1,
+                    lots: 1,
+                    price_ticks: 100.0,
+                    fee: 0.0,
+                }],
+                cash: 0.0,
+            };
+            l
+        };
+        make(10.0 - 1.0004, None).attach(&mut flow()).unwrap();
+        assert!(make(10.0 - 1.0, None).attach(&mut flow()).is_err());
+        assert!(make(10.0 - 1.0004, Some(0)).attach(&mut flow()).is_err());
     }
 }

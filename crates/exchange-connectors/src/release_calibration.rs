@@ -68,6 +68,9 @@ pub struct HawkesPlan {
     pub mark_edges: Vec<i64>,
     pub cap_multiple: f64,
     pub options: FitOptions,
+    /// Execution latency in seconds of the deployment: the fitted decay is
+    /// capped at 1 / max(timestamp resolution, latency).
+    pub execution_latency_seconds: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -228,8 +231,84 @@ mod erased {
     }
 }
 
+/// Timestamp precision of the dataset's record times: the coarsest decade
+/// 10^-k (k = 0..=9) of which every time is an integer multiple (within the
+/// f64 spacing of the times, 8 ulp of the largest one), times the greatest
+/// common divisor of the times in units of that decade, so that a
+/// non-decimal clock (4 ms, 25 ms) is not read as the finer decade (which
+/// would loosen the decay cap 1 / resolution). A decade below 4 times that
+/// spacing (about 1e-5 s at epoch seconds) cannot be told apart from finer
+/// stamps; the ladder stops at the last decade above it, which is coarser
+/// than the true precision and so the safe side (it lowers the decay cap),
+/// and no divisor is taken there.
+pub fn timestamp_resolution(times: &[f64]) -> Result<f64> {
+    if times.iter().any(|t| !t.is_finite()) {
+        return Err("nonfinite record time".into());
+    }
+    let largest = times.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+    let spacing = 8.0 * f64::EPSILON * largest.max(1.0);
+    let mut resolution = 1.0;
+    for k in 0..=9 {
+        let candidate = 10f64.powi(-k);
+        if candidate < 4.0 * spacing {
+            break;
+        }
+        resolution = candidate;
+        let multiple = times.iter().all(|t| {
+            let q = t / candidate;
+            (q - q.round()).abs() * candidate <= spacing
+        });
+        if multiple {
+            let divisor = times
+                .iter()
+                .map(|t| (t / candidate).round().abs() as u64)
+                .fold(0_u64, |a, b| {
+                    let (mut a, mut b) = (a, b);
+                    while b != 0 {
+                        (a, b) = (b, a % b);
+                    }
+                    a
+                });
+            if divisor > 1 {
+                resolution = candidate * divisor as f64;
+            }
+            break;
+        }
+    }
+    Ok(resolution)
+}
+
+/// The Hawkes fit request `calibrate` runs for `h` on `dataset`: the events
+/// of `hawkes_windows`, the timestamp resolution of every record time
+/// (`timestamp_resolution` over the sequence starts and record ends) and
+/// the plan's execution latency, which together set the decay cap
+/// 1 / max(resolution, latency).
+pub fn hawkes_request(
+    h: &HawkesPlan,
+    dataset: &Dataset,
+    holdout_fraction: f64,
+) -> Result<HawkesRequest> {
+    let times: Vec<f64> = dataset
+        .sequences
+        .iter()
+        .flat_map(|s| std::iter::once(s.start).chain(s.received.iter().map(|r| r.end)))
+        .collect();
+    Ok(HawkesRequest {
+        kinds: h.channels.iter().map(|c| c.kind).collect(),
+        windows: hawkes_windows(dataset, &h.channels),
+        mark_edges: h.mark_edges.clone(),
+        cap_multiple: h.cap_multiple,
+        holdout_fraction,
+        options: h.options.clone(),
+        time_resolution: timestamp_resolution(&times)?,
+        execution_latency: h.execution_latency_seconds,
+    })
+}
 /// Hawkes events from the dataset: public trades by aggressor side, at the
-/// record's receive time, with their summed lots as the mark.
+/// record's receive time, with their summed lots as the mark. A record's
+/// events before its start are unknown (each sequence starts after a break
+/// or at the recording start), so windows carry no warm-up and start from
+/// rest.
 fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<EventWindow> {
     dataset
         .sequences
@@ -251,6 +330,7 @@ fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<Even
                 start: s.start,
                 end,
                 events,
+                warmup: Vec::new(),
             })
         })
         .collect()
@@ -465,15 +545,18 @@ pub fn calibrate_with(
 
     let (mut hawkes, mut hawkes_marks) = (None, Vec::new());
     if let Some(h) = &plan.hawkes {
-        let fit = fitting::fit_hawkes(&HawkesRequest {
-            kinds: h.channels.iter().map(|c| c.kind).collect(),
-            windows: hawkes_windows(&dataset, &h.channels),
-            mark_edges: h.mark_edges.clone(),
-            cap_multiple: h.cap_multiple,
-            holdout_fraction: plan.holdout_fraction,
-            options: h.options.clone(),
-            split_time,
-        })?;
+        let mut request = hawkes_request(h, &dataset, plan.holdout_fraction)?;
+        request.split_time = split_time;
+        let fit = fitting::fit_hawkes(&request)?;
+        if let Some(t) = fit.tie_imputation.as_ref().filter(|t| t.tied_records > 0) {
+            caveats.push(format!(
+                "Hawkes: {} records share timestamps at resolution {} s and were imputed inside their cells; approximate decay bias {:.1}% at beta*delta = {:.2}",
+                t.tied_records,
+                t.time_resolution,
+                100.0 * t.approximate_decay_bias,
+                t.beta_times_resolution
+            ));
+        }
         let attachment = build
             .program
             .memory
@@ -579,8 +662,15 @@ pub fn calibrate_with(
         caveats,
     };
     let report_sha256 = sha256_hex(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
+    // fit-v3: the timestamp resolution is the decade times the common
+    // divisor of the record times, so a non-decimal clock (4 ms) is no
+    // longer read as the finer decade (`timestamp_resolution`).
+    // fit-v2: Hawkes fits cap the decay at 1/max(timestamp resolution,
+    // execution latency), impute tied records inside their cells and report
+    // it (HawkesPlan.execution_latency_seconds, HawkesFit.tie_imputation).
+    // fit-v1 fits had neither.
     report.calibration_version = format!(
-        "fit-v1:dataset={}:plan={}:report={}",
+        "fit-v3:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]
@@ -686,5 +776,59 @@ pub(crate) mod tests {
         let mut other = plan.clone();
         other.resets[0].side = -1;
         assert!(adverse_selection_resets(&other, &bytes).is_err());
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::timestamp_resolution;
+
+    /// The resolution is the coarsest decade every record time is a
+    /// multiple of, and never finer than the f64 spacing of the times.
+    #[test]
+    fn timestamp_resolution_follows_the_data_precision() {
+        let epoch = 1_731_000_000.0;
+        let ms: Vec<f64> = (0..50).map(|i| epoch + i as f64 * 0.137).collect();
+        assert_eq!(timestamp_resolution(&ms).unwrap(), 1e-3);
+        let tenth: Vec<f64> = (0..50).map(|i| epoch + i as f64 * 0.7).collect();
+        assert_eq!(timestamp_resolution(&tenth).unwrap(), 0.1);
+        let seconds: Vec<f64> = (0..50).map(|i| epoch + i as f64).collect();
+        assert_eq!(timestamp_resolution(&seconds).unwrap(), 1.0);
+        // Nanosecond stamps at epoch seconds: the f64 spacing (8 ulp) is
+        // about 3e-6 s, so no decade below 1e-5 is claimed.
+        let ns: Vec<f64> = (0..50)
+            .map(|i| (1_731_000_000_000_000_000u64 + i * 123_457) as f64 / 1e9)
+            .collect();
+        let r = timestamp_resolution(&ns).unwrap();
+        assert!((1e-5..=1e-4).contains(&r), "{r}");
+        // Small relative times keep their full precision: multiples of
+        // 1.3 us (13 units of the 1e-7 decade).
+        let us: Vec<f64> = (0..50).map(|i| i as f64 * 1.3e-6).collect();
+        let r = timestamp_resolution(&us).unwrap();
+        assert!((r - 1.3e-6).abs() < 1e-18, "{r}");
+        let us: Vec<f64> = (0..50).map(|i| (1 + 13 * i) as f64 * 1e-7).collect();
+        assert_eq!(timestamp_resolution(&us).unwrap(), 1e-7);
+        assert!(timestamp_resolution(&[f64::NAN]).is_err());
+    }
+
+    /// Review finding: a non-decimal grid was read as the finer decade (a
+    /// 4 ms clock as 1 ms), which loosens the decay cap 1 / resolution. The
+    /// resolution is the decade times the greatest common divisor of the
+    /// times in decade units: 4 ms, 75 ms, and 0.3 s for steps of 0.3 s from
+    /// an epoch that is itself a multiple of 0.3 s (1 731 000 000 = 3 *
+    /// 577 000 000); steps of 0.7 s from it share no factor and stay 0.1 s.
+    #[test]
+    fn timestamp_resolution_finds_non_decimal_grids() {
+        let epoch = 1_731_000_000.0;
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b;
+        let grid = |step: f64| -> f64 {
+            let times: Vec<f64> = (0..50).map(|i| epoch + i as f64 * step).collect();
+            timestamp_resolution(&times).unwrap()
+        };
+        assert!(close(grid(0.004), 0.004), "{}", grid(0.004));
+        assert!(close(grid(0.075), 0.075), "{}", grid(0.075));
+        assert!(close(grid(0.3), 0.3), "{}", grid(0.3));
+        assert_eq!(grid(0.7), 0.1);
+        assert_eq!(grid(0.137), 1e-3);
+        assert_eq!(grid(1.0), 1.0);
     }
 }
