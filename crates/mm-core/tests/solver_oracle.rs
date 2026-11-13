@@ -136,11 +136,11 @@ fn release(program: &Program) -> Released {
         &program.numerical,
         &ErrorEstimation {
             maximum_nodes: 1 << 22,
-            action_restriction: declared(),
-            belief_compression: declared(),
-            statistical: declared(),
-            structural: declared(),
-            event_tail: declared(),
+            action_restriction: declared().into(),
+            belief_compression: declared().into(),
+            statistical: declared().into(),
+            structural: declared().into(),
+            event_tail: declared().into(),
         },
     )
     .unwrap();
@@ -345,6 +345,10 @@ fn finite_program(
         baseline_action: "keep".into(),
         expires_ns: u64::MAX,
         maximum_review_seconds: review,
+        edge_wealth: vec![],
+        edge_accounting: None,
+        edge_taper: vec![],
+        clock: None,
     }
 }
 fn finite_state(mode: usize, x: f64) -> State {
@@ -768,6 +772,10 @@ fn program_c(cells: usize, dt: f64) -> Program {
         baseline_action: "keep".into(),
         expires_ns: u64::MAX,
         maximum_review_seconds: C_REVIEW,
+        edge_wealth: vec![],
+        edge_accounting: None,
+        edge_taper: vec![],
+        clock: None,
     }
 }
 fn belief_state(p: f64) -> State {

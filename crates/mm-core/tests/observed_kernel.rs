@@ -90,6 +90,10 @@ fn program() -> Program {
         baseline_action: "keep".into(),
         expires_ns: 1_000_000_000,
         maximum_review_seconds: 0.01,
+        edge_wealth: vec![],
+        edge_accounting: None,
+        edge_taper: vec![],
+        clock: None,
     }
 }
 #[test]

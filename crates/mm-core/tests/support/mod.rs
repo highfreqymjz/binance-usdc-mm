@@ -492,6 +492,10 @@ pub fn program(config: &Config) -> Program {
         baseline_action: "keep".into(),
         expires_ns: 1_000_000_000_000_000_000,
         maximum_review_seconds: 1.5,
+        edge_wealth: vec![],
+        edge_accounting: None,
+        edge_taper: vec![],
+        clock: None,
     }
 }
 /// Test-only error budget inputs: every declared term 1e-6 with a
