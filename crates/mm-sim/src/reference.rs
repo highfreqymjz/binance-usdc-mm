@@ -19,6 +19,17 @@
 //!    experiment, the simulated paired comparison with the reference
 //!    policy on the same seeds.
 //!
+//! Implied drift: the model's mid moves after a lone fill against it, so
+//! unequal fill chances imply a drift of `E[dmid] = move_ticks * adverse *
+//! (p_buy - p_sell)` ticks per step. In a trending scenario the solved
+//! policy then leans with the trend and earns from holding inventory, not
+//! from quoting. Calibration tests `p_buy = p_sell` with the per-path
+//! differences of the two fill rates (paths are independent, steps within
+//! a path are not), two-sided at 5% (liberal on purpose: a flag only warns),
+//! and flags the scenario when rejected; the experiment then splits the
+//! reference policy's P&L into its quoting and directional parts
+//! (`runner::PnlDecomposition`) and bounds each.
+//!
 //! What this shows and does not: the calibrated model is a small Markov
 //! approximation (fills independent of the queue state, one mid-move size,
 //! no latency), so the model regret is a regret inside that approximation;
@@ -34,6 +45,7 @@ use crate::{
     oracle::{Quote, QuotingModel, Solution},
     runner::{AccountSpec, run_path_traced, stream_seed},
     scenarios::{BASELINE_MAX_LOTS, Scenario},
+    stats::{Summary, summarize, t_quantile},
     strategy::{Intent, Maker, Observed, Strategy, quote_side},
 };
 use serde::{Deserialize, Serialize};
@@ -59,6 +71,58 @@ pub struct ReferenceCalibration {
     /// Money atoms per tick per lot.
     pub tick_value_atoms: i128,
     pub model: QuotingModel,
+    pub implied_drift: ImpliedDrift,
+}
+
+/// Whether the calibrated fill chances are asymmetric (see the module
+/// documentation).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImpliedDrift {
+    /// Per path, ask fill rate minus bid fill rate (`p_buy - p_sell`), over
+    /// the paths with steps at the touch on both sides.
+    pub difference: Summary,
+    /// mean / standard error; None without at least two such paths or with
+    /// zero spread.
+    pub t: Option<f64>,
+    /// Two-sided 5% critical value `t_{0.975, n-1}`.
+    pub critical: Option<f64>,
+    /// |t| > critical, or no test possible: a test that cannot be done does
+    /// not clear the scenario.
+    pub asymmetric: bool,
+    /// The model's drift over the session, `steps * move_ticks * adverse *
+    /// (p_buy - p_sell)` ticks.
+    pub model_drift_ticks: f64,
+}
+
+/// The per-path test of `p_buy = p_sell`; `rates` holds (bid fill rate,
+/// ask fill rate) of each path with steps on both sides.
+pub fn implied_drift(rates: &[(f64, f64)], model: &QuotingModel) -> Result<ImpliedDrift> {
+    let model_drift_ticks =
+        model.steps as f64 * model.move_ticks * model.adverse * (model.p_buy - model.p_sell);
+    let d: Vec<f64> = rates.iter().map(|(bid, ask)| ask - bid).collect();
+    let difference = if d.is_empty() {
+        summarize(&[0.0])?
+    } else {
+        summarize(&d)?
+    };
+    let (t, critical) = match difference.standard_error {
+        Some(se) if se > 0.0 => (
+            Some(difference.mean / se),
+            Some(t_quantile(0.975, (difference.n - 1) as f64)?),
+        ),
+        _ => (None, None),
+    };
+    let asymmetric = match (t, critical) {
+        (Some(t), Some(c)) => t.abs() > c,
+        _ => true,
+    };
+    Ok(ImpliedDrift {
+        difference,
+        t,
+        critical,
+        asymmetric,
+        model_drift_ticks,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,8 +189,16 @@ pub fn calibrate(
             volatility: 0.0,
             move_ticks: 0.0,
         },
+        implied_drift: ImpliedDrift {
+            difference: summarize(&[0.0])?,
+            t: None,
+            critical: None,
+            asymmetric: true,
+            model_drift_ticks: 0.0,
+        },
     };
     let (mut spread_sum, mut move_sum, mut moves) = (0.0, 0.0, 0u64);
+    let mut rates = Vec::new();
     for p in 0..paths {
         let (outcome, trace) = run_path_traced(
             spec,
@@ -136,6 +208,18 @@ pub fn calibrate(
             stream_seed(seed, &scenario.id, p, "reference network"),
         )?;
         spread_sum += outcome.market.mean_spread;
+        let side = |at: fn(&crate::runner::StepRecord) -> bool,
+                    filled: fn(&crate::runner::StepRecord) -> bool| {
+            let steps = trace.iter().filter(|s| at(s)).count();
+            let fills = trace.iter().filter(|s| at(s) && filled(s)).count();
+            (steps > 0).then(|| fills as f64 / steps as f64)
+        };
+        if let (Some(bid), Some(ask)) = (
+            side(|s| s.bid_at_touch, |s| s.bought > 0),
+            side(|s| s.ask_at_touch, |s| s.sold > 0),
+        ) {
+            rates.push((bid, ask));
+        }
         for s in &trace {
             let dm = s.next_mid_twice - s.mid_twice;
             if dm != 0 {
@@ -188,6 +272,7 @@ pub fn calibrate(
             move_sum / moves as f64
         },
     };
+    c.implied_drift = implied_drift(&rates, &c.model)?;
     let solution = c.model.solve()?;
     Ok((c, solution))
 }
@@ -291,5 +376,77 @@ impl Strategy for ReferenceMaker {
             quote_side(o, side, desired, 1, q_max, &mut out);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        accounting::{ContractSpec, FeeRates},
+        scenarios::matrix,
+    };
+
+    fn model() -> QuotingModel {
+        QuotingModel {
+            steps: 600,
+            max_inventory: 5,
+            half_spread: 0.5,
+            exit_half_spread: 0.5,
+            maker_fee: 0.0,
+            taker_fee: 40.0,
+            p_sell: 0.05,
+            p_buy: 0.09,
+            adverse: 0.5,
+            volatility: 0.1,
+            move_ticks: 0.8,
+        }
+    }
+
+    /// The test of `p_buy = p_sell` is a t test on the per-path rate
+    /// differences, two-sided at 5%; when it cannot be done the scenario is
+    /// not cleared. The model drift is steps x move x adverse x (p_buy -
+    /// p_sell).
+    #[test]
+    fn implied_drift_is_a_per_path_test_of_equal_fill_chances() {
+        let m = model();
+        // Differences 0.04, 0.06, 0.02, 0.04: mean 0.04, sd 0.01633, t 4.90
+        // against t_{0.975, 3} = 3.182.
+        let skewed = [(0.05, 0.09), (0.04, 0.10), (0.06, 0.08), (0.05, 0.09)];
+        let d = implied_drift(&skewed, &m).unwrap();
+        assert!((d.difference.mean - 0.04).abs() < 1e-12);
+        assert!((d.t.unwrap() - 0.04 / (0.0004f64 * 2.0 / 3.0 / 4.0).sqrt()).abs() < 1e-9);
+        assert!((d.critical.unwrap() - 3.182).abs() < 1e-3);
+        assert!(d.asymmetric);
+        assert!((d.model_drift_ticks - 600.0 * 0.8 * 0.5 * 0.04).abs() < 1e-9);
+        let even = [(0.05, 0.06), (0.06, 0.05), (0.05, 0.05), (0.07, 0.06)];
+        assert!(!implied_drift(&even, &m).unwrap().asymmetric);
+        assert!(implied_drift(&[], &m).unwrap().asymmetric);
+        assert!(implied_drift(&[(0.05, 0.09)], &m).unwrap().asymmetric);
+    }
+
+    /// The calibration flags the trending scenarios (rally, decline,
+    /// adversarial trend) and not the normal one.
+    #[test]
+    fn trending_scenarios_are_flagged() {
+        let account = AccountSpec {
+            contract: ContractSpec::usdc_linear(),
+            fees: FeeRates::binance_usdc_perpetual(4_000),
+            start_cash_atoms: 0,
+            operating_cost_atoms_per_second: 0,
+        };
+        for s in matrix(30) {
+            let expected = match s.id.as_str() {
+                "rally" | "decline" | "adversarial_trend" => true,
+                "normal" => false,
+                _ => continue,
+            };
+            let (c, _) = calibrate(&s, &account, 42, 10).unwrap();
+            let d = &c.implied_drift;
+            assert_eq!(d.asymmetric, expected, "{}: {d:?}", s.id);
+            if expected {
+                assert!(d.model_drift_ticks.abs() > 1.0, "{}: {d:?}", s.id);
+            }
+        }
     }
 }

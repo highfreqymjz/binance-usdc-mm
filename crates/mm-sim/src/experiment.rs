@@ -7,7 +7,7 @@
 //! fixed-spread paths with seeds of their own; see `reference`).
 
 use crate::{
-    economics::{PairedResult, StrategyResult, Verdict, paired},
+    economics::{DECOMPOSED_BOUNDS, PairedResult, StrategyResult, Verdict, decompose, paired},
     evidence::{EvidenceRecord, sha256_hex},
     reference::{ReferenceMaker, calibrate, report},
     runner::{AccountSpec, PathOutcome, run_path, stream_seed},
@@ -52,14 +52,15 @@ pub const DEFAULT_PATHS: usize = 200;
 pub const PAIRED_COMPARISONS: usize = 5;
 
 /// Bounds one experiment reports: one per baseline and for the reference
-/// policy, plus the paired ones.
+/// policy, the paired ones, and the reference policy's quoting and
+/// directional parts.
 pub fn tests_per_experiment() -> usize {
-    baselines().len() + 1 + PAIRED_COMPARISONS
+    baselines().len() + 1 + PAIRED_COMPARISONS + DECOMPOSED_BOUNDS
 }
 
 /// Per-bound level that keeps the family-wise error of every bound over
 /// `experiments` experiments at most `family_alpha` (Bonferroni): reading
-/// 17 scenarios x 9 bounds each at 5% would show about eight spurious
+/// 17 scenarios x 11 bounds each at 5% would show about nine spurious
 /// rejections when nothing works.
 pub fn per_test_alpha(family_alpha: f64, experiments: usize) -> Result<f64> {
     if !(family_alpha > 0.0 && family_alpha < 0.5) || experiments == 0 {
@@ -129,6 +130,7 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
         paired(&results[3], &results[2], config.alpha)?,
     ];
     debug_assert_eq!(pairs.len(), PAIRED_COMPARISONS);
+    let reference_decomposition = decompose(&outcomes[3], config.alpha)?;
     let loss_limit = calibrate_loss_limit(&config.scenario, &config.account, config.seed)?;
     let verdict = Verdict::new(&results, loss_limit.as_ref().map(|l| l.limit_atoms));
     let simulated: Vec<(String, f64)> = results
@@ -155,6 +157,7 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
             loss_limit,
             exit_depth,
             reference: Some(reference),
+            reference_decomposition,
             verdict,
         },
     })
@@ -166,7 +169,7 @@ mod tests {
     use crate::{
         accounting::{ContractSpec, FeeRates},
         scenarios::matrix,
-        stats::Conclusion,
+        stats::{Conclusion, lower_bound},
     };
 
     fn config(paths: usize) -> ExperimentConfig {
@@ -209,14 +212,17 @@ mod tests {
     #[test]
     fn family_wise_level_covers_every_reported_bound() {
         let out = run_experiment(&config(2)).unwrap();
-        let per = out.record.results.len() + out.record.paired.len();
+        let per = out.record.results.len()
+            + out.record.paired.len()
+            + crate::economics::DECOMPOSED_BOUNDS;
         assert_eq!(per, tests_per_experiment());
         let m = matrix(15).len();
         let a = per_test_alpha(0.05, m).unwrap();
         assert!((a * (m * per) as f64 - 0.05).abs() < 1e-15);
-        // 17 scenarios (14 plus 3 cancellation-law variants) x 9 bounds
-        // (4 strategies, 5 paired comparisons).
-        assert!((a - 0.05 / 153.0).abs() < 1e-15, "{a}");
+        // 17 scenarios (14 plus 3 cancellation-law variants) x 11 bounds
+        // (4 strategies, 5 paired comparisons, the reference policy's
+        // quoting and directional parts).
+        assert!((a - 0.05 / 187.0).abs() < 1e-15, "{a}");
         assert!(per_test_alpha(0.05, 0).is_err());
         assert!(per_test_alpha(0.0, m).is_err());
     }
@@ -283,7 +289,10 @@ mod tests {
             .collect();
         assert!(names.contains(&("reference", "fixed spread")));
         assert!(names.contains(&("reference", "inventory sensitive")));
-        assert_eq!(r.results.len() + r.paired.len(), tests_per_experiment());
+        assert_eq!(
+            r.results.len() + r.paired.len() + crate::economics::DECOMPOSED_BOUNDS,
+            tests_per_experiment()
+        );
     }
 
     /// Every strategy's drawdown has a conservative bound on every path,
@@ -315,6 +324,57 @@ mod tests {
             }
         }
         assert!(extrapolated > 0, "no unclosable point to bound");
+    }
+
+    /// The reference policy's net is split per path into quoting,
+    /// directional and the rest, which add up to the net; each of the two
+    /// main parts has its own lower bound at the experiment's level.
+    #[test]
+    fn the_reference_net_is_split_and_each_part_tested() {
+        let c = config(4);
+        let out = run_experiment(&c).unwrap();
+        let d = &out.record.reference_decomposition;
+        assert_eq!(d.strategy, "reference");
+        let reference = &out.outcomes[3];
+        let mut other = 0.0;
+        for (i, o) in reference.iter().enumerate() {
+            let p = &o.decomposition;
+            assert_eq!(d.quoting[i], p.quoting_atoms());
+            assert_eq!(d.directional[i], p.directional_atoms());
+            assert!(
+                (p.quoting_atoms() + p.directional_atoms() + p.other_atoms() - o.wealth.net as f64)
+                    .abs()
+                    < 1e-6
+            );
+            other += p.other_atoms();
+        }
+        assert!((d.other_mean - other / 4.0).abs() < 1e-9);
+        assert_eq!(d.quoting_bound, lower_bound(&d.quoting, c.alpha).unwrap());
+        assert_eq!(
+            d.directional_bound,
+            lower_bound(&d.directional, c.alpha).unwrap()
+        );
+        let r = &out.record.results[3];
+        assert!((r.mean_quoting - d.quoting_summary.mean).abs() < 1e-9);
+        assert!((r.mean_directional - d.directional_summary.mean).abs() < 1e-9);
+    }
+
+    /// In a rally the calibrated fill chances are asymmetric, and the
+    /// reference policy's net comes from its directional part, not from
+    /// quoting: the split shows it.
+    #[test]
+    fn a_rally_is_flagged_and_its_reference_profit_is_directional() {
+        let mut c = config(6);
+        c.scenario = matrix(30).into_iter().find(|s| s.id == "rally").unwrap();
+        let out = run_experiment(&c).unwrap();
+        let rf = out.record.reference.as_ref().unwrap();
+        assert!(rf.calibration.implied_drift.asymmetric);
+        let d = &out.record.reference_decomposition;
+        assert!(d.directional_summary.mean > 0.0, "{d:?}");
+        assert!(
+            d.directional_summary.mean > 3.0 * d.quoting_summary.mean.abs(),
+            "{d:?}"
+        );
     }
 
     #[test]

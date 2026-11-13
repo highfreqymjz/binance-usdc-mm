@@ -6,8 +6,9 @@
 //! operating cost; both are printed with the results. Results describe the
 //! simulated worlds only.
 //!
-//! Every lower bound printed (4 per scenario plus 5 paired, over the whole
-//! matrix) uses the Bonferroni level `0.05 / (scenarios x 9)`. The
+//! Every lower bound printed (4 per scenario, 5 paired and the reference
+//! policy's quoting and directional parts, over the whole matrix) uses the
+//! Bonferroni level `0.05 / (scenarios x 11)`. The
 //! family-wise false-rejection rate is then at most 5% only for normal
 //! P&L; for skewed P&L the skewness-corrected bound is approximate, and at
 //! this tail level its per-bound rate under skewness -2 is about 3.4x
@@ -141,6 +142,12 @@ fn run() -> Result<(), String> {
                 s.mean_filled_lots
             );
             println!(
+                "  {:<20} mean quoting part {:.4} directional part {:.4}",
+                "",
+                usdc(s.mean_quoting),
+                usdc(s.mean_directional)
+            );
+            println!(
                 "  {:<20} max peak-to-trough drawdown: exact {} (unclosable on {} paths); lower bound {:.4} (closable points only); upper bound {} (conservative, assumes the exit depth above)",
                 "",
                 s.max_drawdown
@@ -187,13 +194,54 @@ fn run() -> Result<(), String> {
                 );
             }
         }
+        let drift = r
+            .reference
+            .as_ref()
+            .is_some_and(|rf| rf.calibration.implied_drift.asymmetric);
+        if let Some(rf) = &r.reference {
+            let d = &rf.calibration.implied_drift;
+            println!(
+                "  implied drift: per-path fill/step ask - bid {:.4} (t {}, two-sided 5% critical {}), model drift {:.1} ticks per session{}",
+                d.difference.mean,
+                d.t.map_or("n/a".into(), |t| format!("{t:.1}")),
+                d.critical.map_or("n/a".into(), |c| format!("{c:.2}")),
+                d.model_drift_ticks,
+                if d.asymmetric {
+                    ": ASYMMETRIC FILLS - the reference policy trades a known drift; read its quoting part, not its net"
+                } else {
+                    ": not detected"
+                }
+            );
+        }
+        let rd = &r.reference_decomposition;
+        let part = |c: &Conclusion| match c {
+            Conclusion::Bound {
+                lower,
+                reject_nonpositive,
+                ..
+            } => format!("lower {:.4} rejects<=0: {reject_nonpositive}", usdc(*lower)),
+            Conclusion::Inconclusive { reason } => format!("n/a ({reason})"),
+        };
+        println!(
+            "  reference P&L = quoting {:.4} ({}) + directional {:.4} ({}) + fees, funding, exit and operating cost {:.4}",
+            usdc(rd.quoting_summary.mean),
+            part(&rd.quoting_bound),
+            usdc(rd.directional_summary.mean),
+            part(&rd.directional_bound),
+            usdc(rd.other_mean)
+        );
         for p in &r.paired {
             println!(
-                "  {} - {}: mean {:.4} rejects<=0: {}",
+                "  {} - {}: mean {:.4} rejects<=0: {}{}",
                 p.better,
                 p.baseline,
                 usdc(p.mean_difference),
-                p.conclusion.rejects_nonpositive()
+                p.conclusion.rejects_nonpositive(),
+                if drift && p.better == "reference" {
+                    " (implied drift: the reference policy leans with a calibrated drift; see the split above)"
+                } else {
+                    ""
+                }
             );
         }
     }

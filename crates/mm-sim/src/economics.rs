@@ -39,6 +39,10 @@ pub struct StrategyResult {
     /// known; None when some path has no bound.
     pub max_drawdown_bound: Option<i128>,
     pub mean_filled_lots: f64,
+    /// Means of the quoting and directional parts of the net (see
+    /// `runner::PnlDecomposition`), money atoms; not tested here.
+    pub mean_quoting: f64,
+    pub mean_directional: f64,
     pub mean_fees: f64,
     pub mean_funding: f64,
     /// Closed-world counters summed over the paths (see
@@ -80,6 +84,16 @@ impl StrategyResult {
                 .collect::<Option<Vec<i128>>>()
                 .map(|v| v.into_iter().max().unwrap_or(0)),
             mean_filled_lots: outcomes.iter().map(|o| o.filled_lots as f64).sum::<f64>() / n,
+            mean_quoting: outcomes
+                .iter()
+                .map(|o| o.decomposition.quoting_atoms())
+                .sum::<f64>()
+                / n,
+            mean_directional: outcomes
+                .iter()
+                .map(|o| o.decomposition.directional_atoms())
+                .sum::<f64>()
+                / n,
             mean_fees: outcomes.iter().map(|o| o.wealth.fees as f64).sum::<f64>() / n,
             mean_funding: outcomes
                 .iter()
@@ -93,6 +107,57 @@ impl StrategyResult {
             nets,
         })
     }
+}
+
+/// A strategy's mean net split into quoting and directional parts over its
+/// paths (see `runner::PnlDecomposition`), each with its own lower bound:
+/// a positive mean net in a trend can come from inventory held with the
+/// trend rather than from quoting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecomposedResult {
+    pub strategy: String,
+    /// Per path, money atoms.
+    pub quoting: Vec<f64>,
+    pub directional: Vec<f64>,
+    pub quoting_summary: Summary,
+    pub quoting_bound: Conclusion,
+    pub directional_summary: Summary,
+    pub directional_bound: Conclusion,
+    /// Mean of the rest: maker fees, funding, exit and operating cost.
+    pub other_mean: f64,
+}
+
+/// Lower bounds each decomposition reports (quoting and directional).
+pub const DECOMPOSED_BOUNDS: usize = 2;
+
+pub fn decompose(outcomes: &[PathOutcome], alpha: f64) -> Result<DecomposedResult> {
+    let first = outcomes.first().ok_or("no paths")?;
+    if outcomes.iter().any(|o| o.strategy != first.strategy) {
+        return Err("paths of different strategies".into());
+    }
+    let quoting: Vec<f64> = outcomes
+        .iter()
+        .map(|o| o.decomposition.quoting_atoms())
+        .collect();
+    let directional: Vec<f64> = outcomes
+        .iter()
+        .map(|o| o.decomposition.directional_atoms())
+        .collect();
+    let other_mean = outcomes
+        .iter()
+        .map(|o| o.decomposition.other_atoms())
+        .sum::<f64>()
+        / outcomes.len() as f64;
+    Ok(DecomposedResult {
+        strategy: first.strategy.clone(),
+        quoting_summary: summarize(&quoting)?,
+        quoting_bound: lower_bound(&quoting, alpha)?,
+        directional_summary: summarize(&directional)?,
+        directional_bound: lower_bound(&directional, alpha)?,
+        quoting,
+        directional,
+        other_mean,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,6 +230,8 @@ mod tests {
             unknown_drawdown_paths: 0,
             max_drawdown_bound: Some(0),
             mean_filled_lots: 0.0,
+            mean_quoting: 0.0,
+            mean_directional: 0.0,
             mean_fees: 0.0,
             mean_funding: 0.0,
             diagnostics: Diagnostics::default(),

@@ -2,7 +2,7 @@
 //! seed) and what came out, so a run can be repeated and compared.
 
 use crate::{
-    economics::{PairedResult, StrategyResult, Verdict},
+    economics::{DecomposedResult, PairedResult, StrategyResult, Verdict},
     reference::ReferenceReport,
     scenarios::{ExitDepthCalibration, LossLimitCalibration},
 };
@@ -22,6 +22,8 @@ pub struct EvidenceRecord {
     pub exit_depth: ExitDepthCalibration,
     /// The reference model, its regrets and model errors (None: not run).
     pub reference: Option<ReferenceReport>,
+    /// The reference policy's P&L split into quoting and directional parts.
+    pub reference_decomposition: DecomposedResult,
     pub verdict: Verdict,
 }
 

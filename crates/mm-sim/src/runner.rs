@@ -188,6 +188,58 @@ pub struct Wealth {
     pub valued_points: u64,
 }
 
+/// A path's net wealth change split into what quoting earned and what the
+/// inventory earned, in half money atoms (exact integers), against the
+/// external mid `m` (best external bid plus best external ask, over two;
+/// own quotes do not move it):
+///
+/// - quoting: `sum_i s_i q_i (m_i - p_i)` over own fills `i` until the exit
+///   request arrives, `s_i` +1 for a buy and -1 for a sell, `q_i` lots,
+///   `p_i` the fill price and `m_i` the external mid just before the market
+///   event that filled it: the spread captured against the mid;
+/// - directional: `sum_k Q_k (m_k - m_{k-1})` over market events `k` until
+///   then, `Q_k` the position after event `k`: inventory marked to the mid,
+///   so a position held through a trend and the adverse move right after a
+///   fill both land here;
+/// - exit: resolved wealth minus `cash + Q m` when the exit request
+///   arrived: the closing trades' distance from the mid, their taker fee
+///   and the market's move while closing.
+///
+/// `2 net = quoting + directional - 2 maker_fees + 2 funding + exit - 2
+/// operating_cost` holds exactly, since `cash + Q m` at the exit start is
+/// the start cash less fees plus funding plus `(quoting + directional) / 2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PnlDecomposition {
+    pub quoting_half_atoms: i128,
+    pub directional_half_atoms: i128,
+    /// Fees of own fills until the exit request arrived (all maker).
+    pub maker_fees_atoms: i128,
+    pub funding_atoms: i128,
+    pub exit_half_atoms: i128,
+    pub operating_cost_atoms: i128,
+}
+
+impl PnlDecomposition {
+    pub fn quoting_atoms(&self) -> f64 {
+        self.quoting_half_atoms as f64 / 2.0
+    }
+    pub fn directional_atoms(&self) -> f64 {
+        self.directional_half_atoms as f64 / 2.0
+    }
+    /// Everything else: fees, funding, exit, operating cost.
+    pub fn other_atoms(&self) -> f64 {
+        self.exit_half_atoms as f64 / 2.0
+            + (self.funding_atoms - self.maker_fees_atoms - self.operating_cost_atoms) as f64
+    }
+    /// Twice the sum of the parts, half atoms.
+    pub fn twice_net(&self) -> i128 {
+        self.quoting_half_atoms
+            + self.directional_half_atoms
+            + self.exit_half_atoms
+            + 2 * (self.funding_atoms - self.maker_fees_atoms - self.operating_cost_atoms)
+    }
+}
+
 /// Running peak-to-trough drawdown of a wealth series: exact over the
 /// points valued exactly, and a conservative bound over every point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +332,8 @@ pub struct PathOutcome {
     pub reconciled_fill_lots: i64,
     pub diagnostics: Diagnostics,
     pub network: NetworkStats,
+    /// Net wealth split into quoting and directional parts.
+    pub decomposition: PnlDecomposition,
     /// Statistics of the market path for scenario checks.
     pub market: MarketStats,
 }
@@ -355,6 +409,11 @@ struct Counters {
     extrapolated_points: u64,
     max_extrapolated_lots: i64,
     last_mid_twice: Option<i64>,
+    /// Twice the external mid as of the last market event, and the
+    /// decomposition sums in half-tick lots (see `PnlDecomposition`).
+    external_mid_twice: i64,
+    quoting_half_ticks: i128,
+    directional_half_ticks: i128,
     market: MarketStats,
     samples: u64,
     /// Present when the caller asked for the step trace.
@@ -406,6 +465,14 @@ impl Run<'_> {
         Ok(false)
     }
 
+    fn external_mid_twice(&self) -> Result<i64> {
+        let b = &self.venue.book;
+        match (b.best_external(Side::Bid), b.best_external(Side::Ask)) {
+            (Some(bid), Some(ask)) => Ok(bid + ask),
+            _ => Err("a side without external lots has no external mid".into()),
+        }
+    }
+
     fn on_applied(&mut self, a: Applied) -> Result<()> {
         let t = a.time;
         let own_fill = a.fills.iter().any(|f| f.maker_owner == Owner::Own);
@@ -420,6 +487,10 @@ impl Run<'_> {
                 }
             }
             if f.maker_owner == Owner::Own {
+                let sign = i128::from(f.maker_side.sign());
+                self.out.quoting_half_ticks += sign
+                    * i128::from(f.quantity)
+                    * i128::from(self.out.external_mid_twice - 2 * f.price);
                 if self.in_session(t)
                     && let Some(step) = self.out.trace.as_mut().and_then(|v| v.last_mut())
                 {
@@ -474,6 +545,11 @@ impl Run<'_> {
             };
             self.send(Path::Public, t, m)?;
         }
+        // The position after this event carries the event's mid move.
+        let mid = self.external_mid_twice()?;
+        self.out.directional_half_ticks += i128::from(self.account.position_lots())
+            * i128::from(mid - self.out.external_mid_twice);
+        self.out.external_mid_twice = mid;
         if own_fill && !self.value_wealth()? {
             self.out.unclosable_fill_points += 1;
         }
@@ -774,6 +850,7 @@ fn run_path_inner(
             ..Counters::default()
         },
     };
+    run.out.external_mid_twice = run.external_mid_twice()?;
     let end = spec.session_end();
     run.schedule(SimTime(0), Item::Publish);
     run.schedule(SimTime(spec.warmup_ns), Item::Review);
@@ -846,6 +923,7 @@ fn run_path_inner(
     let exit_delay_fill_lots = run.account.filled_lots - session_fill_lots;
     let exit_start_cash = run.account.cash();
     let fees_before_close = run.account.fees_atoms;
+    let exit_external_mid_twice = run.out.external_mid_twice;
     let exit_steps = run.close_position(process.as_mut())?;
     let exit_taker_fee = run.account.fees_atoms - fees_before_close;
     let resolved = run.account.cash();
@@ -856,6 +934,19 @@ fn run_path_inner(
     drawdown.observe(resolved);
     let unvalued = run.out.unclosable_reviews + run.out.unclosable_fill_points;
     let market = run.out.market.clone();
+    let tick_lot = account.contract.notional(1, 1)?;
+    let decomposition = PnlDecomposition {
+        quoting_half_atoms: run.out.quoting_half_ticks * tick_lot,
+        directional_half_atoms: run.out.directional_half_ticks * tick_lot,
+        maker_fees_atoms: fees_before_close,
+        funding_atoms: run.account.funding_atoms,
+        exit_half_atoms: 2 * (resolved - exit_start_cash)
+            - i128::from(exit_position) * i128::from(exit_external_mid_twice) * tick_lot,
+        operating_cost_atoms: operating_cost,
+    };
+    if decomposition.twice_net() != 2 * (resolved - start - operating_cost) {
+        return Err("P&L decomposition does not add up to the net".into());
+    }
     let outcome = PathOutcome {
         strategy: strategy.name().into(),
         market_seed,
@@ -899,6 +990,7 @@ fn run_path_inner(
         reconciled_fill_lots: run.observed.delivered_fill_lots,
         diagnostics: run.venue.diagnostics.clone(),
         network: run.network.stats.clone(),
+        decomposition,
         market,
     };
     Ok((outcome, trace))
@@ -1242,6 +1334,84 @@ pub(crate) mod tests {
         assert_eq!(r.bound(), Some(310));
         r.bounded = false;
         assert_eq!(r.bound(), None);
+    }
+
+    /// The P&L split adds up to the net exactly on every path (the runner
+    /// checks it), and its parts mean what they say: no trade has only the
+    /// operating cost; quoting at the touch buys below and sells above the
+    /// external mid, so its quoting part is positive while the adverse
+    /// moves after fills make its directional part negative; and holding a
+    /// long through a rally earns in the directional part.
+    #[test]
+    fn the_pnl_split_adds_up_and_means_what_it_says() {
+        let a = AccountSpec {
+            operating_cost_atoms_per_second: 7,
+            ..account()
+        };
+        let flat = run_path(&spec(10), &a, &mut NoTrade, 1, 2).unwrap();
+        let p = &flat.decomposition;
+        assert_eq!(
+            (
+                p.quoting_half_atoms,
+                p.directional_half_atoms,
+                p.exit_half_atoms
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(p.operating_cost_atoms, 70);
+        assert_eq!(p.twice_net(), 2 * flat.wealth.net);
+        let (mut quoting, mut directional) = (0i128, 0i128);
+        for seed in 0..4 {
+            let o = run_path(
+                &spec(30),
+                &a,
+                &mut Maker::fixed_spread(1, 5),
+                seed,
+                seed + 9,
+            )
+            .unwrap();
+            let p = &o.decomposition;
+            assert_eq!(p.twice_net(), 2 * o.wealth.net);
+            assert_eq!(p.maker_fees_atoms, o.wealth.fees);
+            assert_eq!(p.funding_atoms, o.wealth.funding);
+            quoting += p.quoting_half_atoms;
+            directional += p.directional_half_atoms;
+        }
+        assert!(quoting > 0 && directional < 0, "{quoting} {directional}");
+        let rally = crate::scenarios::matrix(30)
+            .into_iter()
+            .find(|s| s.id == "rally")
+            .unwrap();
+        let mut held = 0i128;
+        for seed in 0..4 {
+            let o = run_path(&rally.path, &a, &mut HoldLong, seed, seed + 9).unwrap();
+            assert_eq!(o.decomposition.twice_net(), 2 * o.wealth.net);
+            held += o.decomposition.directional_half_atoms;
+        }
+        assert!(held > 0, "{held}");
+    }
+
+    /// Joins the best bid until long `BASELINE_MAX_LOTS` and holds.
+    struct HoldLong;
+    impl Strategy for HoldLong {
+        fn name(&self) -> &'static str {
+            "hold long"
+        }
+        fn review(&mut self, o: &Observed) -> Vec<Intent> {
+            let Some((bid, _)) = o.book.as_ref().and_then(|b| b.touch()) else {
+                return Vec::new();
+            };
+            let open = o.open_lots(Side::Bid);
+            if o.position + open < crate::scenarios::BASELINE_MAX_LOTS {
+                vec![Intent::Post {
+                    side: Side::Bid,
+                    price: bid,
+                    lots: 1,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
     }
 
     /// The drawdown is peak to trough, max_t (max_{s<=t} W_s - W_t), not the

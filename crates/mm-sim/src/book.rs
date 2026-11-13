@@ -161,6 +161,17 @@ impl Book {
         }
     }
 
+    /// Best price of a side with an external lot resting at it.
+    pub fn best_external(&self, side: Side) -> Option<i64> {
+        let has = |(p, l): (&i64, &VecDeque<RestingOrder>)| {
+            l.iter().any(|o| o.owner == Owner::External).then_some(*p)
+        };
+        match side {
+            Side::Bid => self.bids.iter().rev().find_map(has),
+            Side::Ask => self.asks.iter().find_map(has),
+        }
+    }
+
     /// Best bid and ask; an error when a side is empty (the market is then
     /// undefined and the path must stop, not continue on a guess).
     pub fn touch(&self) -> Result<(i64, i64)> {
