@@ -1583,104 +1583,313 @@ pub fn validate(
     })
 }
 
-/// How often a release's flat-book decision posts on a replay (audit A8):
-/// every `interval_ms` of exchange time with a valid book and a mark, the
-/// release's initial mode and coordinates with the bid and mark replaced
-/// by the replayed best bid and official mark are decided at the value
-/// function's start time, with the release's paired gate (twice the error
-/// budget) and, for comparison, with no error margin. Not a session: no
-/// account, no own order, no batch timing; the value function's time axis
-/// is not aligned to the replay clock (each decision starts a fresh
-/// horizon).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DecisionReport {
-    pub decisions: u64,
-    pub posts: u64,
-    pub posts_without_error_margin: u64,
-    pub unsupported: u64,
-    pub epsilon_a: Option<f64>,
-    /// Largest advantage of `post` over the baseline seen without margin.
-    pub largest_post_advantage: Option<f64>,
-    pub first_t_ms: Option<u64>,
-    pub last_t_ms: Option<u64>,
+/// A release's decisions on a replay (audit A8): the paired baseline runs
+/// the release's own decision rule on its hypothetical orders. At each
+/// decision the information state is the replay's: the catalog mode of the
+/// run's orders and inventory (no order: empty; posted and not yet live:
+/// placed and sent; live: resting with its filled lots; cancel decided:
+/// cancel sent), the two `QuoteEdge` coordinates from the latest official
+/// mark and the order price or touch, and a full risk budget. The decision
+/// is the release's `decide` at its clock's decision time with the stated
+/// error margin; an intervention moves the mode and the release decides
+/// again (as the kernel does on an execution change), up to four times.
+/// A state outside the release (an inventory or edge outside the value
+/// domain) is unsupported: every order is withdrawn, as the service
+/// withdraws resting quotes while its model is unavailable.
+pub struct ReleaseDecider<'a> {
+    pub release: &'a mm_core::contracts::ModelRelease,
+    modes: Vec<mm_core::joint::parametric::CatalogMode>,
+    /// Contract lots of one order.
+    order_lots: i64,
+    /// Least exchange ms between two decisions in the same execution state.
+    pub interval_ms: u64,
 }
-pub fn release_decisions(
-    reader: impl std::io::BufRead,
-    symbol: &str,
-    tick: f64,
-    release: &mm_core::contracts::ModelRelease,
-    bid_axis: usize,
-    mark_axis: usize,
-    interval_ms: u64,
-) -> Result<DecisionReport> {
-    use mm_core::joint::qvi::{Choice, Gate};
-    let artifact = &release.artifact;
-    let value = &artifact.value;
-    let start = value.slices.last().ok_or("empty value function")?.time;
-    let maximum_step = artifact.maximum_review_seconds;
-    let epsilon = value.error.paired_difference_bound();
-    let adds = |id: &str| -> mm_core::Result<bool> {
-        Ok(id != artifact.baseline_action && id != "cancel")
-    };
-    let gate = Gate {
-        baseline: &artifact.baseline_action,
-        epsilon_difference: epsilon,
-        increases_risk: &adds,
-    };
-    let open = Gate {
-        baseline: &artifact.baseline_action,
-        epsilon_difference: Some(0.0),
-        increases_risk: &adds,
-    };
-    let mut replay = KrakenFeed::new(reader, symbol, tick)?;
-    let mut report = DecisionReport {
-        epsilon_a: epsilon,
-        ..Default::default()
-    };
-    let mut mark: Option<f64> = None;
-    let mut next: Option<u64> = None;
-    while let Some(events) = replay.next_events()? {
-        for e in events {
-            if let Event::Mark(m) = e.event {
-                mark = Some(m);
-            }
-            if matches!(e.event, Event::Invalid | Event::End) {
-                mark = None;
-                continue;
-            }
-            if !replay.valid() || next.is_some_and(|n| e.t < n) || e.t == 0 {
-                continue;
-            }
-            let (Some((bid, _)), Some(m)) = (replay.book().best_bid(), mark) else {
-                continue;
-            };
-            next = Some(e.t - e.t % interval_ms + interval_ms);
-            report.first_t_ms.get_or_insert(e.t);
-            report.last_t_ms = Some(e.t);
-            let mut state = release.initial.clone();
-            state.coordinates[bid_axis] = bid as f64;
-            state.coordinates[mark_axis] = m;
-            report.decisions += 1;
-            let decided = value.decide(&artifact.model, start, &state, maximum_step, &gate);
-            let free = value.decide(&artifact.model, start, &state, maximum_step, &open);
-            match (decided, free) {
-                (Ok(d), Ok(f)) => {
-                    if matches!(&d.choice, Choice::Intervene(id) if id == "post") {
-                        report.posts += 1;
-                    }
-                    if matches!(&f.choice, Choice::Intervene(id) if id == "post") {
-                        report.posts_without_error_margin += 1;
-                        if let Some(a) = f.advantage {
-                            report.largest_post_advantage =
-                                Some(report.largest_post_advantage.map_or(a, |x: f64| x.max(a)));
-                        }
-                    }
-                }
-                _ => report.unsupported += 1,
-            }
+/// What a release run decided.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReleaseStats {
+    pub decisions: u64,
+    pub unsupported: u64,
+    /// Unsupported decisions by error message.
+    pub unsupported_reasons: BTreeMap<String, u64>,
+    /// Chosen actions (each round of a decision counts).
+    pub chosen: BTreeMap<String, u64>,
+    /// Bound on |Â − A| the run's gate used (None: unknown, no new risk).
+    pub epsilon_a: Option<f64>,
+    /// Decisions in the flat, empty mode; among them how often the best
+    /// action without any margin was a post, and the quantiles (5, 50,
+    /// 95 %) and maximum of the paired advantage of the best action over
+    /// keeping (0 when keeping is best).
+    pub flat_decisions: u64,
+    pub flat_post_best: u64,
+    pub flat_advantage_quantiles: Option<(f64, f64, f64)>,
+    pub largest_flat_advantage: Option<f64>,
+    #[serde(skip)]
+    advantages: Vec<f64>,
+}
+/// The replay's execution state of a run: inventory and, per side,
+/// (price, cancel decided, live, filled lots).
+type ReplayMode = (i64, [Option<(i64, bool, bool, i64)>; 2]);
+impl<'a> ReleaseDecider<'a> {
+    pub fn new(release: &'a mm_core::contracts::ModelRelease, interval_ms: u64) -> Result<Self> {
+        let catalog = release
+            .artifact
+            .execution
+            .as_ref()
+            .and_then(|e| e.catalog.as_ref())
+            .ok_or("release without an execution catalog")?;
+        let contract = release
+            .program
+            .contract
+            .as_ref()
+            .ok_or("release without a contract")?;
+        let json = |v: &dyn erased_json::Json| v.json();
+        if release.artifact.clock.is_none()
+            || json(&release.artifact.binding.features)
+                != json(&crate::release_template::features())
+            || catalog.order_lots.len() != 1
+            || interval_ms == 0
+        {
+            return Err("not a two-sided quote-edge release".into());
+        }
+        Ok(Self {
+            release,
+            modes: catalog.modes(contract.units().lot)?,
+            order_lots: catalog.order_lots[0],
+            interval_ms,
+        })
+    }
+    fn mode_of(
+        &self,
+        inventory: i64,
+        sides: &[(i8, mm_core::joint::parametric::SideState)],
+    ) -> Option<usize> {
+        self.modes
+            .iter()
+            .position(|m| m.inventory_lots == inventory && m.sides == sides)
+    }
+    /// The margin of each release strategy.
+    pub fn epsilon(&self, strategy: Strategy) -> Option<f64> {
+        let error = &self.release.artifact.value.error;
+        match strategy {
+            Strategy::ReleaseNoMargin => Some(0.0),
+            Strategy::ReleaseKnownTerms => Some(
+                2.0 * error
+                    .terms()
+                    .iter()
+                    .filter_map(|(_, t)| t.as_ref().map(|t| t.money))
+                    .sum::<f64>(),
+            ),
+            _ => error.paired_difference_bound(),
         }
     }
-    Ok(report)
+    /// Desired order price per side (bid, ask) after deciding, or why the
+    /// state is unsupported.
+    fn decide(
+        &self,
+        epsilon: Option<f64>,
+        inventory: i64,
+        mut sides: [(i8, mm_core::joint::parametric::SideState); 2],
+        mut wants: [Option<i64>; 2],
+        touch: [i64; 2],
+        mark: f64,
+        stats: &mut ReleaseStats,
+    ) -> std::result::Result<[Option<i64>; 2], String> {
+        use mm_core::joint::{
+            parametric::{OrderPending, SideState},
+            qvi::{Choice, Gate},
+        };
+        let artifact = &self.release.artifact;
+        let time = artifact.clock.as_ref().map_or(0.0, |c| c.decision_time);
+        let adds = |id: &str| -> mm_core::Result<bool> { Ok(id.starts_with("post")) };
+        let gate = Gate {
+            baseline: &artifact.baseline_action,
+            epsilon_difference: epsilon,
+            increases_risk: &adds,
+        };
+        for round in 0..4 {
+            let mode = self
+                .mode_of(inventory, &sides)
+                .ok_or_else(|| "execution state outside the catalog".to_string())?;
+            let price = |k: usize| wants[k].unwrap_or(touch[k]) as f64;
+            let state = mm_core::joint::qvi::State {
+                mode,
+                coordinates: vec![mark - price(0), price(1) - mark, 1.0],
+            };
+            if round == 0 && inventory == 0 && sides.iter().all(|(_, s)| *s == SideState::Empty) {
+                let open = Gate {
+                    baseline: &artifact.baseline_action,
+                    epsilon_difference: Some(0.0),
+                    increases_risk: &|_: &str| Ok(false),
+                };
+                if let Ok(d) = artifact.value.decide(
+                    &artifact.model,
+                    time,
+                    &state,
+                    artifact.maximum_review_seconds,
+                    &open,
+                ) {
+                    stats.flat_decisions += 1;
+                    let a = d.advantage.unwrap_or(0.0).max(0.0);
+                    if matches!(&d.choice, Choice::Intervene(id) if id.starts_with("post")) {
+                        stats.flat_post_best += 1;
+                    }
+                    stats.advantages.push(a);
+                    stats.largest_flat_advantage =
+                        Some(stats.largest_flat_advantage.map_or(a, |x: f64| x.max(a)));
+                }
+            }
+            let decision = artifact
+                .value
+                .decide(
+                    &artifact.model,
+                    time,
+                    &state,
+                    artifact.maximum_review_seconds,
+                    &gate,
+                )
+                .map_err(|e| e.to_string())?;
+            let id = match &decision.choice {
+                Choice::Wait(_) => {
+                    *stats
+                        .chosen
+                        .entry(artifact.baseline_action.clone())
+                        .or_default() += 1;
+                    break;
+                }
+                Choice::Intervene(id) => id.clone(),
+                other => return Err(format!("{other:?}")),
+            };
+            *stats.chosen.entry(id.clone()).or_default() += 1;
+            let k = usize::from(!id.ends_with("bid"));
+            if id.starts_with("post") {
+                sides[k].1 = SideState::Order {
+                    total_lots: self.order_lots,
+                    filled_lots: 0,
+                    pending: OrderPending::Place(mm_core::engine::CommandStatus::Prepared),
+                };
+                wants[k] = Some(touch[k]);
+            } else {
+                let SideState::Order {
+                    total_lots,
+                    filled_lots,
+                    ..
+                } = sides[k].1
+                else {
+                    return Err("cancel without an order".into());
+                };
+                sides[k].1 = SideState::Order {
+                    total_lots,
+                    filled_lots,
+                    pending: OrderPending::Cancel(mm_core::engine::CommandStatus::Prepared),
+                };
+                wants[k] = None;
+            }
+        }
+        Ok(wants)
+    }
+}
+impl ReleaseStats {
+    fn finish(&mut self) {
+        if self.advantages.is_empty() {
+            return;
+        }
+        let mut v = std::mem::take(&mut self.advantages);
+        v.sort_by(f64::total_cmp);
+        let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+        self.flat_advantage_quantiles = Some((q(0.05), q(0.5), q(0.95)));
+    }
+}
+mod erased_json {
+    pub trait Json {
+        fn json(&self) -> serde_json::Value;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn json(&self) -> serde_json::Value {
+            serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+        }
+    }
+}
+/// The desired (bid, ask) of a release run at exchange time `t`.
+fn release_wants(
+    decider: &ReleaseDecider<'_>,
+    run: &mut Run,
+    options: &PairedOptions,
+    quoting: bool,
+    touch: [i64; 2],
+    mark: Option<f64>,
+    t: u64,
+) -> [(i8, Option<i64>); 2] {
+    use mm_core::joint::parametric::{OrderPending, SideState};
+    let none = [(1i8, None), (-1i8, None)];
+    let current = [
+        run.orders.bid.as_ref().map(|o| o.price),
+        run.orders.ask.as_ref().map(|o| o.price),
+    ];
+    let keep = [(1i8, current[0]), (-1i8, current[1])];
+    if !quoting {
+        return none;
+    }
+    let qty = options.order_lots * options.lot;
+    let state_of = |o: &Option<Resting>| -> (SideState, Option<(i64, bool, bool, i64)>) {
+        let Some(o) = o else {
+            return (SideState::Empty, None);
+        };
+        let filled = o
+            .queue
+            .as_ref()
+            .map_or(0, |q| ((qty - q.remaining()) / options.lot).round() as i64);
+        let pending = if o.cancel_at.is_some() {
+            OrderPending::Cancel(mm_core::engine::CommandStatus::Attempted)
+        } else if o.queue.is_none() {
+            OrderPending::Place(mm_core::engine::CommandStatus::Attempted)
+        } else {
+            OrderPending::Resting
+        };
+        (
+            SideState::Order {
+                total_lots: decider.order_lots,
+                filled_lots: filled,
+                pending,
+            },
+            Some((o.price, o.cancel_at.is_some(), o.queue.is_some(), filled)),
+        )
+    };
+    let (bid, bid_key) = state_of(&run.orders.bid);
+    let (ask, ask_key) = state_of(&run.orders.ask);
+    let inventory = run.inventory.round() as i64;
+    let key: ReplayMode = (inventory, [bid_key, ask_key]);
+    if t < run.next_decision && run.last_mode == Some(key) {
+        return keep;
+    }
+    run.next_decision = t + decider.interval_ms;
+    run.last_mode = Some(key);
+    let epsilon = decider.epsilon(run.strategy);
+    run.release.epsilon_a = epsilon;
+    run.release.decisions += 1;
+    let Some(mark) = mark else {
+        run.release.unsupported += 1;
+        *run.release
+            .unsupported_reasons
+            .entry("no official mark since the book became valid".into())
+            .or_default() += 1;
+        return none;
+    };
+    match decider.decide(
+        epsilon,
+        inventory,
+        [(1, bid), (-1, ask)],
+        current,
+        touch,
+        mark,
+        &mut run.release,
+    ) {
+        Ok(wants) => [(1i8, wants[0]), (-1i8, wants[1])],
+        Err(reason) => {
+            run.release.unsupported += 1;
+            *run.release.unsupported_reasons.entry(reason).or_default() += 1;
+            none
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1709,6 +1918,22 @@ pub enum Strategy {
     /// per-fill edge (against the order's price) exceeds the maker fee and
     /// the margin. Research only; the kernel has no such gate.
     ScenarioGated,
+    /// The release's own decision rule ([`ReleaseDecider`]) with its gate
+    /// as released (an unknown error term admits no new risk).
+    Release,
+    /// Hypothetical: the release's rule with the margin twice the sum of
+    /// its known error terms only (unknown terms left out).
+    ReleaseKnownTerms,
+    /// Hypothetical: the release's rule with no error margin.
+    ReleaseNoMargin,
+}
+impl Strategy {
+    pub fn is_release(self) -> bool {
+        matches!(
+            self,
+            Strategy::Release | Strategy::ReleaseKnownTerms | Strategy::ReleaseNoMargin
+        )
+    }
 }
 
 /// Offline admission by scenario cell (estimate `from_price` scenario
@@ -1862,6 +2087,9 @@ struct Run {
     marks: Vec<f64>,
     /// Exchange ms spent at each inventory, in orders.
     inventory_ms: BTreeMap<i64, u64>,
+    release: ReleaseStats,
+    next_decision: u64,
+    last_mode: Option<ReplayMode>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerFill {
@@ -1905,6 +2133,9 @@ pub struct StrategyReport {
     pub per_fill: Vec<PerFill>,
     /// Share of the window's exchange time at each inventory (in orders).
     pub inventory_time_share: BTreeMap<i64, f64>,
+    /// Release strategies only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseStats>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapInterval {
@@ -1961,6 +2192,9 @@ impl Run {
             gate_refusals: 0,
             marks: vec![],
             inventory_ms: BTreeMap::new(),
+            release: ReleaseStats::default(),
+            next_decision: 0,
+            last_mode: None,
         }
     }
     fn slot(&mut self, side: i8) -> &mut Option<Resting> {
@@ -2086,6 +2320,25 @@ pub fn paired_feed(
     gate: Option<&mm_core::joint::adverse_selection::GateTable>,
     scenario: Option<&ScenarioTable>,
 ) -> Result<PairedReport> {
+    paired_feed_with(feed, options, strategies, gate, scenario, None)
+}
+/// [`paired_feed`] with a release for the release strategies.
+pub fn paired_feed_with(
+    feed: &mut (impl Feed + ?Sized),
+    options: &PairedOptions,
+    strategies: &[Strategy],
+    gate: Option<&mm_core::joint::adverse_selection::GateTable>,
+    scenario: Option<&ScenarioTable>,
+    release: Option<&ReleaseDecider<'_>>,
+) -> Result<PairedReport> {
+    if strategies.iter().any(|s| s.is_release()) && release.is_none() {
+        return Err("the release strategies need a release".into());
+    }
+    if let Some(r) = release
+        && (r.order_lots as f64 - options.order_lots).abs() > 1e-9
+    {
+        return Err("the release's order lots differ from the replay's".into());
+    }
     if options.block_ms == 0
         || options.order_lots <= 0.0
         || options.lot <= 0.0
@@ -2132,9 +2385,11 @@ pub fn paired_feed(
     let in_window =
         |t: u64| options.from_ms.is_none_or(|f| t >= f) && options.until_ms.is_none_or(|u| t < u);
     let mark = |run: &Run, mid: f64| run.cash + run.inventory * options.lot * mid * options.tick;
+    let mut mark_ticks: Option<f64> = None;
     while let Some(events) = feed.next_events()? {
         for e in events {
-            if matches!(e.event, Event::Mark(_)) {
+            if let Event::Mark(m) = e.event {
+                mark_ticks = Some(m);
                 continue;
             }
             let t = e.t;
@@ -2202,6 +2457,7 @@ pub fn paired_feed(
                     last_valid = last_valid.or_else(|| Some(feed.book().clone()));
                 }
                 blind = true;
+                mark_ticks = None;
                 last_change = None;
                 mids.push(t, None);
                 continue;
@@ -2332,13 +2588,17 @@ pub fn paired_feed(
                     let after = inventory + f64::from(side) * options.order_lots;
                     after.abs() <= options.maximum_inventory_lots + 1e-9
                 };
+                let release_run = run.strategy.is_release();
                 let mut desired = |side: i8| -> Option<i64> {
                     if !quoting || !room(side) {
                         return None;
                     }
                     let touch = if side > 0 { bid } else { ask };
                     match run.strategy {
-                        Strategy::NoTrade => None,
+                        Strategy::NoTrade
+                        | Strategy::Release
+                        | Strategy::ReleaseKnownTerms
+                        | Strategy::ReleaseNoMargin => None,
                         Strategy::FixedSpread => Some(touch),
                         Strategy::InventorySensitive => {
                             let adding = i64::from(side) * orders_of_inventory > 0;
@@ -2386,7 +2646,12 @@ pub fn paired_feed(
                         }
                     }
                 };
-                let wants = [(1i8, desired(1)), (-1i8, desired(-1))];
+                let wants = if release_run {
+                    let decider = release.ok_or("release strategy without a release")?;
+                    release_wants(decider, run, options, quoting, [bid, ask], mark_ticks, t)
+                } else {
+                    [(1i8, desired(1)), (-1i8, desired(-1))]
+                };
                 for (side, want) in wants {
                     let slot = run.slot(side);
                     match (slot.as_mut(), want) {
@@ -2533,6 +2798,11 @@ pub fn paired_feed(
                     .iter()
                     .map(|(k, ms)| (*k, *ms as f64 / total_ms.max(1) as f64))
                     .collect(),
+                release: run.strategy.is_release().then(|| {
+                    let mut stats = run.release.clone();
+                    stats.finish();
+                    stats
+                }),
             }
         })
         .collect();

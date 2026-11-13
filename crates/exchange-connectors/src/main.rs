@@ -53,10 +53,15 @@ enum Mode {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Verify hashes/schema/support of a fixed release without running the service.
+    /// Verify a fixed release without running the service: hashes, schema,
+    /// support, provenance of every error term, and (unless
+    /// `--structural-only`) a full rebuild from the release's own program
+    /// and error inputs that must give the same artifact hash.
     VerifyRelease {
         #[arg(long)]
         input: PathBuf,
+        #[arg(long)]
+        structural_only: bool,
     },
     /// Independently fence and recover a failed owner into separate emergency WALs.
     Watchdog {
@@ -232,31 +237,25 @@ enum Mode {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Offline: the one-bid-slot catalog release template (post and
-    /// cancel) as a `calibrate-release` plan, with the complete-fill
-    /// intensity of a resting join bid read from an adverse selection
-    /// estimate's replay.
-    ReleaseTemplate {
+    /// Offline: fit the two-sided quote-edge release (`release_template`)
+    /// on an export under its own contract (`--dataset`), the MarkPrice
+    /// export of the same recording (`--mark-dataset`) and the adverse
+    /// selection estimate of the same span, and write the `build-release`
+    /// request and a report of every fitted number.
+    CalibrateEdgeRelease {
         /// `release_template::TemplateInput`.
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        mark_dataset: PathBuf,
+        #[arg(long)]
         estimate: PathBuf,
         #[arg(long)]
         output: PathBuf,
-    },
-    /// Offline: how often a `release-template` release decides to post on
-    /// a record_l2.py Kraken Futures recording (flat book, replayed bid and
-    /// official mark, with and without the error margin). Not a session.
-    ReleaseDecisions {
         #[arg(long)]
-        release: PathBuf,
-        #[arg(long)]
-        l2: PathBuf,
-        #[arg(long)]
-        tick: f64,
-        #[arg(long, default_value_t = 1000)]
-        interval_ms: u64,
+        report: PathBuf,
     },
     /// Offline: paired baselines on one record_l2.py recording (Kraken
     /// Futures `--l2`; Binance USD-M `--l2` bn and `--market` bnm):
@@ -278,6 +277,14 @@ enum Mode {
         /// Estimate (`markout-estimate --output`) for the scenario-gated rule.
         #[arg(long)]
         estimate: Option<PathBuf>,
+        /// A two-sided quote-edge release (`calibrate-edge-release`, then
+        /// `build-release`): adds its own decision rule as released, with
+        /// only its known error terms, and with no margin.
+        #[arg(long)]
+        release: Option<PathBuf>,
+        /// Least ms between two release decisions in one execution state.
+        #[arg(long, default_value_t = 100)]
+        release_interval_ms: u64,
         #[arg(long)]
         output: PathBuf,
     },
@@ -477,14 +484,25 @@ fn run() -> Result<()> {
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             write_json(&mut create(output)?, &request.build()?)
         }
-        Mode::VerifyRelease { input } => {
+        Mode::VerifyRelease {
+            input,
+            structural_only,
+        } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
             let release: exchange_connectors::observation_bridge::ModelRelease =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            release.validate()?;
+            let started = std::time::Instant::now();
+            if *structural_only {
+                release.validate()?;
+            } else {
+                release.verify_rebuild()?;
+            }
             write_json(
                 &mut std::io::stdout().lock(),
-                &serde_json::json!({"validated":true,"artifact_hash":release.artifact_hash}),
+                &serde_json::json!({"validated": true, "rebuilt": !structural_only,
+                    "seconds": started.elapsed().as_secs_f64(),
+                    "artifact_hash": release.artifact_hash,
+                    "unknown_error_terms": release.artifact.unknown_value_errors()}),
             )
         }
         Mode::Watchdog {
@@ -749,55 +767,33 @@ fn run() -> Result<()> {
                 }),
             )
         }
-        Mode::ReleaseDecisions {
-            release,
-            l2,
-            tick,
-            interval_ms,
-        } => {
-            use exchange_connectors::{passive_replay, release_template};
-            let release: mm_core::contracts::ModelRelease =
-                serde_json::from_slice(&std::fs::read(release).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-            release.validate()?;
-            let source: Box<dyn std::io::Read> = if l2.as_os_str() == "-" {
-                Box::new(std::io::stdin().lock())
-            } else {
-                Box::new(std::fs::File::open(l2).map_err(|e| e.to_string())?)
-            };
-            let report = passive_replay::release_decisions(
-                std::io::BufReader::with_capacity(1 << 20, source),
-                &cli.symbol,
-                *tick,
-                &release,
-                release_template::BID,
-                release_template::MARK,
-                *interval_ms,
-            )?;
-            write_json(&mut std::io::stdout().lock(), &report)
-        }
-        Mode::ReleaseTemplate {
+        Mode::CalibrateEdgeRelease {
             input,
+            dataset,
+            mark_dataset,
             estimate,
             output,
+            report,
         } => {
-            use exchange_connectors::{passive_replay, release_template};
+            use exchange_connectors::release_template;
             let input: release_template::TemplateInput =
                 serde_json::from_slice(&read_bounded(input, cli.maximum_bytes)?)
                     .map_err(|e| e.to_string())?;
-            let bytes = std::fs::read(estimate).map_err(|e| e.to_string())?;
-            let e: passive_replay::Estimate =
-                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            let rate = passive_replay::fill_intensity(&e.sampling, 1, 0)
-                .ok_or("the estimate has no resting join bids")?;
-            let plan = release_template::template(&input, rate)?;
-            write_json(&mut create(output)?, &plan)?;
+            let read = |p: &PathBuf| std::fs::read(p).map_err(|e| e.to_string());
+            let (build, fitted) = release_template::calibrate(
+                &input,
+                &read(dataset)?,
+                &read(mark_dataset)?,
+                &read(estimate)?,
+            )?;
+            write_json(&mut create(output)?, &build)?;
+            write_json(&mut create(report)?, &fitted)?;
             write_json(
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({
-                    "fill_rate_per_s": rate,
-                    "estimate_sha256": passive_replay::sha256_hex(&bytes),
-                    "modes": plan.template.program.modes.len(),
+                    "calibration_version": fitted.calibration_version,
+                    "modes": fitted.modes,
+                    "fitted": fitted.fitted,
                 }),
             )
         }
@@ -807,6 +803,8 @@ fn run() -> Result<()> {
             market,
             gate,
             estimate,
+            release,
+            release_interval_ms,
             output,
         } => {
             use exchange_connectors::passive_replay::{self, Strategy};
@@ -840,6 +838,25 @@ fn run() -> Result<()> {
             if scenario.is_some() {
                 strategies.push(Strategy::ScenarioGated);
             }
+            let release: Option<exchange_connectors::observation_bridge::ModelRelease> = release
+                .as_ref()
+                .map(|p| {
+                    serde_json::from_slice(&std::fs::read(p).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())
+                })
+                .transpose()?;
+            if let Some(r) = &release {
+                r.validate()?;
+                strategies.extend([
+                    Strategy::Release,
+                    Strategy::ReleaseKnownTerms,
+                    Strategy::ReleaseNoMargin,
+                ]);
+            }
+            let decider = release
+                .as_ref()
+                .map(|r| passive_replay::ReleaseDecider::new(r, *release_interval_ms))
+                .transpose()?;
             let mut inputs = Vec::new();
             let report = with_feed(
                 cli.venue,
@@ -850,18 +867,20 @@ fn run() -> Result<()> {
                 market.as_ref(),
                 &mut inputs,
                 |feed| {
-                    passive_replay::paired_feed(
+                    passive_replay::paired_feed_with(
                         feed,
                         &options,
                         &strategies,
                         table.as_ref(),
                         scenario.as_ref(),
+                        decider.as_ref(),
                     )
                 },
             )?;
             write_json(
                 &mut create(output)?,
                 &serde_json::json!({"inputs": inputs, "report": report,
+                    "release_artifact_hash": release.as_ref().map(|r| r.artifact_hash.clone()),
                     "gate_sha256": table.as_ref().map(|t| t.estimate_sha256.clone()),
                     "scenario_estimate_sha256": scenario.as_ref().map(|s| s.estimate_sha256.clone())}),
             )?;

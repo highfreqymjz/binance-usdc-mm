@@ -1,77 +1,126 @@
-//! A posting release template built from recorded data (audit A8): one
-//! bid slot on the parametric execution catalog, features `BestBid`,
-//! `SlotPrice`, `MarkPrice` and one path-risk budget, inventory in the
-//! mode, post and cancel templates. The output is a
-//! [`release_calibration::Plan`](crate::release_calibration::Plan) for
-//! `calibrate-release`, which then fits the mark diffusion on an exported
-//! dataset and writes the adverse selection displacement of every own
-//! fill from the estimate; `build-release` estimates the numerical errors.
+//! A two-sided posting release built from recorded data (audit A8; review9
+//! A, B, G, H). One order slot per side on the parametric execution
+//! catalog, mark-relative coordinates, the fitted price dynamics in the
+//! model, fills booked at the order's own price, and a receding-horizon
+//! clock so one release runs continuously.
 //!
-//! Where each number comes from:
-//! - the complete-fill intensity of a resting join bid: the replayed fill
-//!   intensity of hypothetical join bids in the adverse selection estimate
-//!   ([`crate::passive_replay::fill_intensity`]): an upper bound of a real
-//!   order's (no own queue position, no impact);
-//! - the rates of the own order's other transitions (send, acknowledgement,
-//!   cancel acknowledgement): declared priors in the input, no data (public
-//!   data has no own orders, audit D2);
-//! - public and private batch rates: declared in the input;
-//! - no running reward: an order earns only through its fill, valued with
-//!   the contract's maker fee against the displaced mark;
-//! - the mark diffusion is fitted and reported; it enters the model only
-//!   with `apply_mark_diffusion`.
+//! Coordinates (`Feature::QuoteEdge`, ticks): `e_bid = mark - p_bid` and
+//! `e_ask = p_ask - mark`, where `p` is the side's live order price, or the
+//! side's best price while it has none; plus one path-risk budget. Neither
+//! the bid nor the mark is an absolute axis: the old 3-point absolute
+//! bid × mark grid was what made the interpolation error 1.41 USD.
 //!
-//! Restrictions, stated rather than hidden: orders are one lot, and a fill
-//! is only modelled from a resting, unfilled order (a fill before the
-//! acknowledgement or during a cancel has rate 0, so it is reported as
-//! unsupported and the model stops adding risk); bid side only; no amend or
-//! reduce templates (the catalog does not support them yet); the value
-//! function's time axis is the declared `numerical` horizon, not aligned to
-//! the WAL clock (audit A8 time axis).
-use crate::Result;
+//! Where every number comes from ([`calibrate`]):
+//! - edge of a side without a live order (it follows the book and the
+//!   mark): an Ornstein-Uhlenbeck fit of the exported `QuoteEdge` series
+//!   (`fitting::fit_mean_reverting`);
+//! - edge of a live order (its price is fixed, the mark moves): the
+//!   official mark's diffusion variance, fitted on a second export of the
+//!   same recording with the one feature `MarkPrice`; the mark drift is not
+//!   put in the edge (its sign is not known): its bound `|mu| + 2 se` is
+//!   charged against every position (`compile::EdgeAccounting`);
+//! - fill intensity of a live order: the replayed intensity of hypothetical
+//!   join orders of the adverse selection estimate at the join edge (the
+//!   OU mean), falling by `exp(-k (e - theta))` with `k = ln(lambda_join /
+//!   lambda_behind)` from the orders one tick behind (an upper bound of a
+//!   real order's: no own queue position, no impact);
+//! - each own fill revalues the post-fill inventory by the estimate's most
+//!   adverse bounded from-fill displacement of its side (written from the
+//!   estimate file, never by hand);
+//! - the close at the horizon crosses the train-part 95 % quantile of the
+//!   empty-side edge and pays the contract's taker fee;
+//! - other own-order transitions (send, acknowledgement, cancel
+//!   acknowledgement, a post held by the kernel): declared prior rates, no
+//!   data (public data has no own orders, audit D2).
+//!
+//! Choices, stated rather than hidden:
+//! - amend is replaced by cancel-then-post: the model cancels, the mode
+//!   change triggers an immediate new decision, and it may post again once
+//!   the cancel is acknowledged. Cost against an amend: one acknowledgement
+//!   round trip with no order on that side, two requests instead of one,
+//!   and the queue position is lost (Binance loses it on a price amend
+//!   anyway; the template only posts at the touch, so the replacement is
+//!   always at a new price);
+//! - one order per side, `order_lots` per order; a partial fill (orders of
+//!   two lots and more) has the declared share `partial_fill_share` of the
+//!   fill intensity, no data;
+//! - the five non-numerical error terms: `statistical` is re-solved at the
+//!   fitted parameters' confidence bounds, `event_tail` by doubling the
+//!   horizon; the other three keep whatever the input says, and a public
+//!   recording cannot estimate them, so the input should say unknown: the
+//!   gate then admits no new risk.
+use crate::{Result, training_export::Dataset};
 use mm_core::{
     contracts::{Contract, ReleaseBuild, SupportDomain},
     joint::{
-        belief_qvi::{Affine, FlowSpec, InterventionSpec, MarkedObservation, Reset, RiskBudget},
-        compile::{ErrorEstimation, JointWealthAttachment, LocalPath, ModeSpec, Program},
+        belief_qvi::{
+            Affine, FlowSpec, InterventionSpec, MarkedObservation, Nonlinear, Reset, RiskBudget,
+        },
+        compile::{
+            AdverseSelection, ComputedTerm, EdgeAccounting, EdgeFill, EdgePath,
+            EdgeWealthAttachment, ErrorEstimation, Estimate, ModeSpec, Perturbation, Program,
+        },
         control::Plan as ControlPlan,
+        fitting::{self, DiffusionFit, DiffusionRequest, MeanRevertingFit},
         parametric::{
             Catalog, CatalogMode, CommandKind, Execution, OrderPending, Price, SideState, Slot,
             Template, TemplateAction, TemplateCommand, WealthLink, execution_label,
         },
         qvi::{Domain, Options, State},
-        qvi_runtime::{Binding, Feature, FeatureObservation},
-        wealth::{FillLeg, LinearWealth, Liquidity},
+        qvi_runtime::{Binding, Clock, Feature, FeatureObservation},
+        wealth::Liquidity,
     },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const BID: usize = 0;
-pub const SLOT: usize = 1;
-pub const MARK: usize = 2;
-pub const RISK: usize = 3;
-const DIMENSION: usize = 4;
+pub const BID_EDGE: usize = 0;
+pub const ASK_EDGE: usize = 1;
+pub const RISK: usize = 2;
+const DIMENSION: usize = 3;
 pub const PRIVATE: &str = "private";
 pub const MARKET: &str = "market";
 pub const FLOW: &str = "keep";
+const SIDES: [i8; 2] = [1, -1];
+
+/// The release's bound features, in axis order.
+pub fn features() -> Vec<Feature> {
+    vec![
+        Feature::QuoteEdge { side: 1 },
+        Feature::QuoteEdge { side: -1 },
+        Feature::RiskBudget { index: 0 },
+    ]
+}
+/// Their observation rules.
+pub fn observation() -> Vec<FeatureObservation> {
+    vec![
+        FeatureObservation::Conditioned,
+        FeatureObservation::Conditioned,
+        FeatureObservation::Predicted { tolerance: 0.0 },
+    ]
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateInput {
     pub contract: Contract,
+    /// Lots of every order.
+    pub order_lots: i64,
+    /// Inventory stays within `[-maximum, maximum]` lots.
     pub maximum_inventory_lots: i64,
     /// Rate (per second) of public batches (label `market`).
     pub market_batch_rate: f64,
     /// Rate of private batches that leave the execution as it is.
     pub private_batch_rate: f64,
-    /// Prior rate of each own-order transition other than a fill (send,
-    /// acknowledgement, cancel acknowledgement, rejection). No data.
+    /// Prior rate of each own-order transition other than a fill. No data.
     pub own_transition_prior_rate: f64,
-    /// Axes of the value domain in ticks: bid, slot price, mark.
-    pub bid_axis: Vec<f64>,
-    pub slot_axis: Vec<f64>,
-    pub mark_axis: Vec<f64>,
+    /// Share of a live order's fill intensity that fills part of it
+    /// (orders of two lots or more). Declared, no data.
+    #[serde(default)]
+    pub partial_fill_share: f64,
+    /// Axis of both edges, ticks.
+    pub edge_axis: Vec<f64>,
+    /// `start` is the decision time of the receding-horizon clock.
     pub numerical: Options,
     pub maximum_nodes: usize,
     pub expires_ns: u64,
@@ -79,16 +128,41 @@ pub struct TemplateInput {
     pub support: SupportDomain,
     pub batch_labels: BTreeMap<String, Option<String>>,
     pub maximum_market_age_ns: u64,
+    /// Error inputs; `statistical` and `event_tail` are replaced by their
+    /// computed forms in [`calibrate`].
     pub errors: ErrorEstimation,
-    /// Initial coordinates (bid, slot, mark, risk) of the flat book.
+    /// Initial coordinates (bid edge, ask edge, risk) of the flat book.
     pub initial_coordinates: Vec<f64>,
     pub holdout_fraction: f64,
-    /// Write the fitted mark drift/variance into every mode. Off: the fit
-    /// is only reported (a Brownian mark is a poor fit of a mark that
-    /// changes about once a second, and an outward drift at the edge of a
-    /// truncated mark axis leaves the value unsupported there).
-    #[serde(default)]
-    pub apply_mark_diffusion: bool,
+    /// Standard errors the statistical term moves the fitted parameters by.
+    pub statistical_z: f64,
+    /// The edges and the mark are fitted on their values sampled every
+    /// this many seconds (`fitting::resample`): the time scale of an
+    /// order's life, not the sub-second jumps of a 1 s mark and a 100 ms
+    /// touch, which a diffusion fitted increment by increment overstates.
+    pub sampling_seconds: f64,
+}
+
+/// Fill intensity of a live order on one side: `join_rate * exp(-decay *
+/// (edge - join_edge))` per second.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FillLaw {
+    pub join_rate: f64,
+    pub join_fills: u64,
+    pub behind_rate: Option<f64>,
+    pub decay_per_tick: f64,
+    pub join_edge: f64,
+}
+/// Every fitted number the program is built from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Fitted {
+    /// Bid, ask.
+    pub empty_edge: [MeanRevertingFit; 2],
+    pub mark: DiffusionFit,
+    pub mark_drift_se: f64,
+    pub mark_drift_bound: f64,
+    pub fill: [FillLaw; 2],
+    pub exit_ticks: f64,
 }
 
 fn c(v: f64) -> Affine {
@@ -106,148 +180,185 @@ fn identity(mode: usize) -> Reset {
         shift: vec![0.0; DIMENSION],
     }
 }
-fn bid(mode: &CatalogMode) -> SideState {
-    mode.sides[0].1
+fn axis_of(side: i8) -> usize {
+    if side > 0 { BID_EDGE } else { ASK_EDGE }
 }
-const LOTS: i64 = 1;
-fn resting() -> SideState {
-    SideState::Order {
-        total_lots: LOTS,
-        filled_lots: 0,
-        pending: OrderPending::Resting,
-    }
+fn side_state(mode: &CatalogMode, side: i8) -> SideState {
+    mode.sides
+        .iter()
+        .find(|(s, _)| *s == side)
+        .map(|(_, s)| *s)
+        .unwrap_or(SideState::Empty)
 }
-fn placed() -> SideState {
-    SideState::Order {
-        total_lots: LOTS,
-        filled_lots: 0,
-        pending: OrderPending::Place(mm_core::engine::CommandStatus::Prepared),
-    }
-}
-fn cancelling() -> SideState {
-    SideState::Order {
-        total_lots: LOTS,
-        filled_lots: 0,
-        pending: OrderPending::Cancel(mm_core::engine::CommandStatus::Prepared),
-    }
+fn live(state: SideState) -> bool {
+    matches!(state, SideState::Order { .. })
 }
 
-/// Execution states one private batch moves the bid to, with the
-/// inventory after it and whether it is a fill.
-fn successors(mode: &CatalogMode) -> Vec<(i64, SideState, bool)> {
+/// One transition of one side's execution state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Step {
+    next: SideState,
+    /// Lots filled (0: not a fill).
+    filled: i64,
+    /// Share of the side's fill intensity (fills only).
+    share: f64,
+}
+/// Successors of one side's state in one private batch.
+fn side_successors(state: SideState, lots: i64, partial_share: f64) -> Vec<Step> {
     use CommandKind::{Cancel, Post};
-    use mm_core::engine::CommandStatus::{Attempted, Prepared};
-    let inventory = mode.inventory_lots;
-    let mut next = Vec::new();
-    let mut step = |state: SideState| match state {
+    use mm_core::engine::CommandStatus::{Attempted, Prepared, Waiting};
+    let plain = |next| Step {
+        next,
+        filled: 0,
+        share: 0.0,
+    };
+    let mut out = Vec::new();
+    match state {
         SideState::Empty => {}
-        SideState::Orphan(Post, _) => next.push((inventory, SideState::Empty, false)),
-        SideState::Orphan(Cancel, Prepared) => {
-            next.push((inventory, SideState::Orphan(Cancel, Attempted), false));
-            next.push((inventory, SideState::Empty, false));
+        SideState::Orphan(Post, Waiting) => {
+            // Released by the kernel once health and the quote gates allow
+            // it, or abandoned when it expires.
+            out.push(plain(SideState::Order {
+                total_lots: lots,
+                filled_lots: 0,
+                pending: OrderPending::Place(Prepared),
+            }));
+            out.push(plain(SideState::Empty));
         }
-        SideState::Orphan(Cancel, _) => next.push((inventory, SideState::Empty, false)),
+        SideState::Orphan(Cancel, Prepared) => {
+            out.push(plain(SideState::Orphan(Cancel, Attempted)));
+            out.push(plain(SideState::Empty));
+        }
+        SideState::Orphan(_, _) => out.push(plain(SideState::Empty)),
         SideState::Order {
             total_lots,
             filled_lots,
             pending,
         } => {
-            let order = |p: OrderPending| SideState::Order {
+            let order = |f: i64, p: OrderPending| SideState::Order {
                 total_lots,
-                filled_lots,
+                filled_lots: f,
                 pending: p,
+            };
+            let left = total_lots - filled_lots;
+            // Fills of a live order (on the book or possibly so).
+            let fills = |out: &mut Vec<Step>, complete: SideState, pending: OrderPending| {
+                let partial = if left > 1 { partial_share } else { 0.0 };
+                out.push(Step {
+                    next: complete,
+                    filled: left,
+                    share: 1.0 - partial,
+                });
+                for k in 1..left {
+                    out.push(Step {
+                        next: order(filled_lots + k, pending),
+                        filled: k,
+                        share: partial / (left - 1) as f64,
+                    });
+                }
             };
             match pending {
                 OrderPending::Place(Prepared) => {
-                    next.push((inventory, order(OrderPending::Place(Attempted)), false));
-                    next.push((inventory, SideState::Empty, false));
+                    // The decision's post held back by the kernel (account
+                    // health or a quote gate): it waits unprepared.
+                    out.push(plain(SideState::Orphan(Post, Waiting)));
+                    out.push(plain(order(filled_lots, OrderPending::Place(Attempted))));
+                    // Sent and acknowledged in one batch.
+                    out.push(plain(order(filled_lots, OrderPending::Resting)));
+                    // Abandoned before it was sent.
+                    out.push(plain(SideState::Empty));
                 }
                 OrderPending::Place(_) => {
-                    next.push((inventory, order(OrderPending::Resting), false));
-                    next.push((inventory, SideState::Empty, false));
-                    next.push((inventory + LOTS, SideState::Orphan(Post, Attempted), true));
+                    out.push(plain(order(filled_lots, OrderPending::Resting)));
+                    // Rejected (post-only would cross) or expired.
+                    out.push(plain(SideState::Empty));
+                    fills(&mut out, SideState::Orphan(Post, Attempted), pending);
                 }
-                OrderPending::Resting => {
-                    next.push((inventory + LOTS, SideState::Empty, true));
-                }
+                OrderPending::Resting => fills(&mut out, SideState::Empty, pending),
                 OrderPending::Cancel(status) => {
                     if status == Prepared {
-                        next.push((inventory, order(OrderPending::Cancel(Attempted)), false));
-                    } else {
-                        next.push((inventory, SideState::Empty, false));
+                        out.push(plain(order(filled_lots, OrderPending::Cancel(Attempted))));
                     }
-                    next.push((inventory, order(OrderPending::Resting), false));
-                    next.push((inventory + LOTS, SideState::Orphan(Cancel, status), true));
+                    out.push(plain(SideState::Empty));
+                    out.push(plain(order(filled_lots, OrderPending::Resting)));
+                    fills(&mut out, SideState::Orphan(Cancel, status), pending);
                 }
             }
         }
-    };
-    let state = bid(mode);
-    step(state);
-    // A send and its immediate response may arrive as one batch.
-    let sent = match state {
-        SideState::Order {
-            total_lots,
-            filled_lots,
-            pending: OrderPending::Place(Prepared),
-        } => Some(SideState::Order {
-            total_lots,
-            filled_lots,
-            pending: OrderPending::Place(Attempted),
-        }),
-        SideState::Order {
-            total_lots,
-            filled_lots,
-            pending: OrderPending::Cancel(Prepared),
-        } => Some(SideState::Order {
-            total_lots,
-            filled_lots,
-            pending: OrderPending::Cancel(Attempted),
-        }),
-        _ => None,
-    };
-    if let Some(s) = sent {
-        step(s);
     }
-    let mut unique = Vec::new();
-    for x in next {
-        if !unique.contains(&x) {
-            unique.push(x);
+    let mut unique: Vec<Step> = Vec::new();
+    for s in out {
+        if !unique.iter().any(|u| u.next == s.next) {
+            unique.push(s);
         }
     }
     unique
 }
 
-/// The template plan: `fill_rate` is the complete-fill intensity of a
-/// resting join bid (per second), `estimate_sha256` names where it came
-/// from.
-pub fn template(input: &TemplateInput, fill_rate: f64) -> Result<crate::release_calibration::Plan> {
-    if !(fill_rate.is_finite() && fill_rate >= 0.0)
-        || input.maximum_inventory_lots < LOTS
+/// Fill intensity of a live order of `side` as a field of the coordinates.
+fn fill_weight(law: &FillLaw, side: i8, share: f64) -> Affine {
+    let mut field = c(law.decay_per_tick * law.join_edge);
+    field.coefficients[axis_of(side)] = -law.decay_per_tick;
+    Affine {
+        intercept: 0.0,
+        coefficients: vec![0.0; DIMENSION],
+        nonlinear: vec![Nonlinear::Exponential {
+            weight: law.join_rate * share,
+            field: Box::new(field),
+        }],
+    }
+}
+
+/// The program, its adverse selection targets and the catalog modes.
+pub struct Built {
+    pub build: ReleaseBuild,
+    pub targets: Vec<crate::release_calibration::AdverseSelectionTarget>,
+}
+/// Builds the release request from the fitted numbers. `adverse` is
+/// written afterwards from the estimate (see [`calibrate`]).
+pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
+    let lots = input.order_lots;
+    if lots <= 0
+        || input.maximum_inventory_lots < lots
         || input.initial_coordinates.len() != DIMENSION
+        || !(0.0..1.0).contains(&input.partial_fill_share)
+        || input.edge_axis.len() < 3
     {
-        return Err("invalid release template input".into());
+        return Err("invalid edge release template input".into());
     }
     let catalog = Catalog {
-        sides: vec![1],
-        order_lots: vec![LOTS],
-        minimum_inventory_lots: 0,
+        sides: SIDES.to_vec(),
+        order_lots: vec![lots],
+        minimum_inventory_lots: -input.maximum_inventory_lots,
         maximum_inventory_lots: input.maximum_inventory_lots,
     };
     let contract = &input.contract;
     let modes = catalog.modes(contract.units().lot)?;
-    let find = |inventory: i64, state: SideState| {
+    let find = |inventory: i64, sides: &[(i8, SideState)]| {
         modes
             .iter()
-            .position(|m| m.inventory_lots == inventory && bid(m) == state)
+            .position(|m| m.inventory_lots == inventory && m.sides == sides)
     };
-    let tick_lot = contract.notional(contract.units().tick, contract.units().lot)? as f64
-        / 10_f64.powi(i32::from(contract.money_decimals));
+    let sigma_mark = fitted.mark.variance;
     let mut specs = Vec::new();
     let mut templates = Vec::new();
-    let mut wealth = Vec::new();
+    let mut edge_wealth: Vec<EdgeWealthAttachment> = Vec::new();
     let mut targets = Vec::new();
     for (m, mode) in modes.iter().enumerate() {
+        let mut drift = vec![c(0.0); DIMENSION];
+        let mut variance = vec![c(0.0); DIMENSION];
+        for (k, side) in SIDES.iter().enumerate() {
+            let axis = axis_of(*side);
+            if live(side_state(mode, *side)) {
+                variance[axis] = c(sigma_mark);
+            } else {
+                let ou = &fitted.empty_edge[k];
+                let mut d = c(ou.kappa * ou.theta);
+                d.coefficients[axis] = -ou.kappa;
+                drift[axis] = d;
+                variance[axis] = c(ou.variance);
+            }
+        }
         let mut observations = vec![
             MarkedObservation {
                 label: MARKET.into(),
@@ -262,107 +373,185 @@ pub fn template(input: &TemplateInput, fill_rate: f64) -> Result<crate::release_
                 reset: identity(m),
             },
         ];
-        for (inventory, state, fill) in successors(mode) {
-            let Some(destination) = find(inventory, state) else {
-                continue;
-            };
-            let label = execution_label(PRIVATE, &modes[destination].name);
-            let complete = fill && bid(mode) == resting();
-            if complete {
-                wealth.push(JointWealthAttachment {
-                    mode: m,
-                    flow: FLOW.into(),
-                    label: label.clone(),
-                    wealth: LinearWealth {
-                        tick_lot_value: tick_lot,
-                        mark_axis: MARK,
-                        inventory: modes.iter().map(|x| vec![x.inventory_lots]).collect(),
-                    },
-                    paths: vec![LocalPath {
-                        source: 0,
-                        destination: 0,
-                        weight: c(fill_rate),
-                        fills: vec![FillLeg {
-                            liquidity: Some(Liquidity::Maker),
-                            price_axis: Some(BID),
-                            fee_rate: None,
-                            side: 1,
-                            lots: LOTS,
-                            price_ticks: 0.0,
-                            fee: 0.0,
-                        }],
-                        settled_cash: 0.0,
-                    }],
-                });
-                targets.push(crate::release_calibration::AdverseSelectionTarget {
-                    mode: m,
-                    flow: FLOW.into(),
-                    label: label.clone(),
-                    side: 1,
-                    level_ticks: 0,
-                });
+        for (k, side) in SIDES.iter().enumerate() {
+            let state = side_state(mode, *side);
+            for step in side_successors(state, lots, input.partial_fill_share) {
+                let sides: Vec<(i8, SideState)> = mode
+                    .sides
+                    .iter()
+                    .map(|(s, x)| (*s, if s == side { step.next } else { *x }))
+                    .collect();
+                let inventory = mode.inventory_lots + i64::from(*side) * step.filled;
+                let Some(destination) = find(inventory, &sides) else {
+                    continue;
+                };
+                let waiting = |x: SideState| {
+                    x == SideState::Orphan(
+                        CommandKind::Post,
+                        mm_core::engine::CommandStatus::Waiting,
+                    )
+                };
+                // A held post changes with the kernel's own checks, which
+                // can follow any batch or none: every base label.
+                let bases: &[&str] = if waiting(state) || waiting(step.next) {
+                    &[PRIVATE, MARKET, ""]
+                } else {
+                    &[PRIVATE]
+                };
+                let mut reset = identity(destination);
+                // The order is gone: the edge is the book's again, reset to
+                // the empty-side mean (conditioned at the next batch).
+                if live(state) && !live(step.next) {
+                    let axis = axis_of(*side);
+                    reset.scale[axis] = 0.0;
+                    reset.shift[axis] = fitted.empty_edge[k].theta;
+                }
+                for base in bases {
+                    let label = execution_label(base, &modes[destination].name);
+                    if observations.iter().any(|o| o.label == label) {
+                        continue;
+                    }
+                    let rate = if step.filled > 0 {
+                        edge_wealth.push(EdgeWealthAttachment {
+                            mode: m,
+                            flow: FLOW.into(),
+                            label: label.clone(),
+                            paths: vec![EdgePath {
+                                source: 0,
+                                destination: 0,
+                                weight: fill_weight(&fitted.fill[k], *side, step.share),
+                                fills: vec![EdgeFill {
+                                    liquidity: Liquidity::Maker,
+                                    side: *side,
+                                    lots: step.filled,
+                                    edge_axis: axis_of(*side),
+                                }],
+                            }],
+                        });
+                        targets.push(crate::release_calibration::AdverseSelectionTarget {
+                            mode: m,
+                            flow: FLOW.into(),
+                            label: label.clone(),
+                            side: *side,
+                            level_ticks: 0,
+                        });
+                        0.0
+                    } else {
+                        input.own_transition_prior_rate
+                    };
+                    observations.push(MarkedObservation {
+                        label,
+                        kernel: vec![vec![c(rate)]],
+                        wealth: vec![vec![c(0.0)]],
+                        reset: reset.clone(),
+                    });
+                }
             }
-            // A fill other than of a resting order is not modelled (rate 0).
-            let rate = if complete || fill {
-                0.0
-            } else {
-                input.own_transition_prior_rate
-            };
-            if observations.iter().any(|o| o.label == label) {
-                continue;
-            }
-            observations.push(MarkedObservation {
-                label,
-                kernel: vec![vec![c(rate)]],
-                wealth: vec![vec![c(0.0)]],
-                reset: identity(destination),
-            });
         }
         let mut interventions = Vec::new();
-        let state = bid(mode);
-        if state == SideState::Empty && mode.inventory_lots + LOTS <= input.maximum_inventory_lots {
-            let destination = find(mode.inventory_lots, placed()).ok_or("placed mode missing")?;
-            interventions.push(InterventionSpec {
-                id: "post".into(),
-                plan: ControlPlan::default(),
-                reset: identity(destination),
-                wealth: c(0.0),
-            });
-            templates.push(Template {
-                mode: m,
-                action_id: "post".into(),
-                commands: vec![TemplateCommand {
-                    action: TemplateAction::Post {
-                        side: 1,
-                        price: Price {
-                            axis: BID,
-                            offset_ticks: 0,
-                        },
-                        lots: LOTS,
+        for side in SIDES {
+            let state = side_state(mode, side);
+            let name = if side > 0 { "bid" } else { "ask" };
+            let reach = mode.inventory_lots + i64::from(side) * lots;
+            if state == SideState::Empty && reach.abs() <= input.maximum_inventory_lots {
+                let sides: Vec<(i8, SideState)> = mode
+                    .sides
+                    .iter()
+                    .map(|(s, x)| {
+                        if *s == side {
+                            (
+                                *s,
+                                SideState::Order {
+                                    total_lots: lots,
+                                    filled_lots: 0,
+                                    pending: OrderPending::Place(
+                                        mm_core::engine::CommandStatus::Prepared,
+                                    ),
+                                },
+                            )
+                        } else {
+                            (*s, *x)
+                        }
+                    })
+                    .collect();
+                let destination = find(mode.inventory_lots, &sides).ok_or("placed mode missing")?;
+                let id = format!("post_{name}");
+                interventions.push(InterventionSpec {
+                    id: id.clone(),
+                    plan: ControlPlan::default(),
+                    reset: identity(destination),
+                    wealth: c(0.0),
+                });
+                templates.push((
+                    m,
+                    destination,
+                    Template {
+                        mode: m,
+                        action_id: id,
+                        commands: vec![TemplateCommand {
+                            action: TemplateAction::Post {
+                                side,
+                                price: Price {
+                                    axis: axis_of(side),
+                                    offset_ticks: 0,
+                                },
+                                lots,
+                            },
+                            wealth_links: vec![],
+                        }],
                     },
-                    wealth_links: vec![],
-                }],
-            });
-        }
-        if state == resting() {
-            let destination =
-                find(mode.inventory_lots, cancelling()).ok_or("cancelling mode missing")?;
-            interventions.push(InterventionSpec {
-                id: "cancel".into(),
-                plan: ControlPlan::default(),
-                reset: identity(destination),
-                wealth: c(0.0),
-            });
-            templates.push(Template {
-                mode: m,
-                action_id: "cancel".into(),
-                commands: vec![TemplateCommand {
-                    action: TemplateAction::Cancel {
-                        slot: Slot { side: 1, index: 0 },
+                ));
+            }
+            if let SideState::Order {
+                total_lots,
+                filled_lots,
+                pending: OrderPending::Resting,
+            } = state
+            {
+                let sides: Vec<(i8, SideState)> = mode
+                    .sides
+                    .iter()
+                    .map(|(s, x)| {
+                        if *s == side {
+                            (
+                                *s,
+                                SideState::Order {
+                                    total_lots,
+                                    filled_lots,
+                                    pending: OrderPending::Cancel(
+                                        mm_core::engine::CommandStatus::Prepared,
+                                    ),
+                                },
+                            )
+                        } else {
+                            (*s, *x)
+                        }
+                    })
+                    .collect();
+                let destination =
+                    find(mode.inventory_lots, &sides).ok_or("cancelling mode missing")?;
+                let id = format!("cancel_{name}");
+                interventions.push(InterventionSpec {
+                    id: id.clone(),
+                    plan: ControlPlan::default(),
+                    reset: identity(destination),
+                    wealth: c(0.0),
+                });
+                templates.push((
+                    m,
+                    destination,
+                    Template {
+                        mode: m,
+                        action_id: id,
+                        commands: vec![TemplateCommand {
+                            action: TemplateAction::Cancel {
+                                slot: Slot { side, index: 0 },
+                            },
+                            wealth_links: vec![],
+                        }],
                     },
-                    wealth_links: vec![],
-                }],
-            });
+                ));
+            }
         }
         specs.push(ModeSpec {
             resource_rank: 10 - mode.commands() as u64,
@@ -372,8 +561,8 @@ pub fn template(input: &TemplateInput, fill_rate: f64) -> Result<crate::release_
                 plan: ControlPlan::default(),
                 hidden_rates: vec![vec![c(0.0)]],
                 hidden_wealth: vec![vec![c(0.0)]],
-                drift: vec![c(0.0); DIMENSION],
-                variance: vec![c(0.0); DIMENSION],
+                drift,
+                variance,
                 wealth_rate: vec![c(0.0)],
                 observations,
             }],
@@ -382,35 +571,42 @@ pub fn template(input: &TemplateInput, fill_rate: f64) -> Result<crate::release_
             resolved_boundary: None,
         });
     }
-    for template in &mut templates {
-        if let TemplateAction::Post { .. } = template.commands[0].action {
-            let inventory = modes[template.mode].inventory_lots;
-            let rest = find(inventory, resting()).ok_or("resting mode missing")?;
-            let attachment = wealth
+    // Each post links the complete fill of the order it places.
+    let mut finished = Vec::new();
+    for (_, _, mut template) in templates {
+        if let TemplateAction::Post { side, lots, .. } = template.commands[0].action {
+            let link = edge_wealth
                 .iter()
-                .find(|a| a.mode == rest)
-                .ok_or("resting fill path missing")?;
+                .find(|a| {
+                    a.paths[0].fills[0].side == side
+                        && a.paths[0].fills[0].lots == lots
+                        && a.label.starts_with(PRIVATE)
+                })
+                .ok_or("post template without a complete fill")?;
             template.commands[0].wealth_links = vec![WealthLink {
-                mode: rest,
+                mode: link.mode,
                 flow: FLOW.into(),
-                label: attachment.label.clone(),
+                label: link.label.clone(),
                 path: 0,
                 fill: 0,
             }];
         }
+        finished.push(template);
     }
     let n = modes.len();
-    let empty = find(0, SideState::Empty).ok_or("flat mode missing")?;
+    let empty =
+        find(0, &[(1, SideState::Empty), (-1, SideState::Empty)]).ok_or("flat mode missing")?;
+    let tick = contract.units().tick as f64;
     let program = Program {
         execution: Some(Execution {
-            maximum_slots: 1,
-            templates,
+            maximum_slots: 2,
+            templates: finished,
             catalog: Some(catalog),
         }),
         identity: contract.identity.clone(),
         contract: Some(contract.clone()),
-        feature_version: "catalog-bid-v1".into(),
-        observation_version: "catalog-bid-v1".into(),
+        feature_version: "quote-edge-v1".into(),
+        observation_version: "quote-edge-v1".into(),
         calibration_version: "template".into(),
         dimension: DIMENSION,
         hidden_states: 1,
@@ -422,13 +618,12 @@ pub fn template(input: &TemplateInput, fill_rate: f64) -> Result<crate::release_
             maximum: 1.0,
         }],
         memory: vec![],
-        joint_wealth: wealth,
+        joint_wealth: vec![],
         adverse_selection: None,
         domain: Domain {
             axes: vec![
-                input.bid_axis.clone(),
-                input.slot_axis.clone(),
-                input.mark_axis.clone(),
+                input.edge_axis.clone(),
+                input.edge_axis.clone(),
                 vec![0.0, 1.0],
             ],
             modes: n,
@@ -438,23 +633,24 @@ pub fn template(input: &TemplateInput, fill_rate: f64) -> Result<crate::release_
         numerical: input.numerical.clone(),
         refinement: None,
         binding: Binding {
-            features: vec![
-                Feature::BestBid,
-                Feature::SlotPrice { side: 1, index: 0 },
-                Feature::MarkPrice,
-                Feature::RiskBudget { index: 0 },
-            ],
+            features: features(),
             mode_signatures: modes.iter().map(|m| m.signature.clone()).collect(),
-            observation: vec![
-                FeatureObservation::Conditioned,
-                FeatureObservation::Conditioned,
-                FeatureObservation::Conditioned,
-                FeatureObservation::Predicted { tolerance: 0.0 },
-            ],
+            observation: observation(),
         },
         baseline_action: FLOW.into(),
         expires_ns: input.expires_ns,
         maximum_review_seconds: input.maximum_review_seconds,
+        edge_wealth,
+        edge_accounting: Some(EdgeAccounting {
+            minimum_mark_ticks: input.support.minimum_official_mark as f64 / tick,
+            maximum_mark_ticks: input.support.maximum_official_mark as f64 / tick,
+            drift_bound_ticks_per_second: fitted.mark_drift_bound,
+            exit_ticks: fitted.exit_ticks,
+        }),
+        edge_taper: vec![BID_EDGE, ASK_EDGE],
+        clock: Some(Clock {
+            decision_time: input.numerical.start,
+        }),
     };
     let build = ReleaseBuild {
         program,
@@ -472,133 +668,385 @@ pub fn template(input: &TemplateInput, fill_rate: f64) -> Result<crate::release_
         errors: input.errors.clone(),
         observation_schema: None,
     };
-    Ok(crate::release_calibration::Plan {
-        template: build,
-        holdout_fraction: input.holdout_fraction,
-        diffusion: vec![crate::release_calibration::DiffusionTarget {
-            feature: MARK,
-            apply_to: if input.apply_mark_diffusion {
-                (0..n).map(|m| (m, FLOW.to_string())).collect()
-            } else {
-                vec![]
+    Ok(Built { build, targets })
+}
+
+/// What [`calibrate`] fitted and wrote, with every input's sha256.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Report {
+    pub dataset_sha256: String,
+    pub mark_dataset_sha256: String,
+    pub estimate_sha256: String,
+    pub input_sha256: String,
+    pub calibration_version: String,
+    pub split_time: Option<f64>,
+    pub fitted: Fitted,
+    pub adverse_selection: Vec<crate::release_calibration::AdverseSelectionApplied>,
+    pub modes: usize,
+    pub caveats: Vec<String>,
+}
+fn sha256_hex(bytes: &[u8]) -> String {
+    crate::passive_replay::sha256_hex(bytes)
+}
+fn series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
+    dataset
+        .sequences
+        .iter()
+        .map(|s| {
+            let mut v = Vec::new();
+            if let Some(Some(x)) = s.initial_features.get(feature) {
+                v.push((s.start, *x));
+            }
+            for r in &s.received {
+                if let Some(Some(x)) = r.features.get(feature) {
+                    v.push((r.end, *x));
+                }
+            }
+            v
+        })
+        .collect()
+}
+/// Fits every number of the release on the data and builds the request
+/// (`build-release` input). `dataset` was exported under the release's
+/// own observation contract ([`features`]), `mark_dataset` from the same
+/// recording with the one feature `MarkPrice`, and `estimate` is the
+/// adverse selection estimate of the same span.
+pub fn calibrate(
+    input: &TemplateInput,
+    dataset_bytes: &[u8],
+    mark_dataset_bytes: &[u8],
+    estimate_bytes: &[u8],
+) -> Result<(ReleaseBuild, Report)> {
+    let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
+    let marks: Dataset = serde_json::from_slice(mark_dataset_bytes).map_err(|e| e.to_string())?;
+    let estimate: crate::passive_replay::Estimate =
+        serde_json::from_slice(estimate_bytes).map_err(|e| e.to_string())?;
+    let json = |v: &dyn erased::Json| v.json();
+    if json(&dataset.spec.features) != json(&features())
+        || json(&dataset.spec.observation) != json(&observation())
+        || json(&dataset.spec.support) != json(&input.support)
+        || json(&dataset.spec.batch_labels) != json(&Some(input.batch_labels.clone()))
+        || dataset.spec.maximum_market_age_ns != input.maximum_market_age_ns
+    {
+        return Err("dataset was exported under another observation contract".into());
+    }
+    if json(&marks.spec.features) != json(&vec![Feature::MarkPrice])
+        || marks.symbol != dataset.symbol
+        || json(&marks.inputs) != json(&dataset.inputs)
+    {
+        return Err("mark dataset is not the MarkPrice export of the same recording".into());
+    }
+    if !(input.statistical_z.is_finite() && input.statistical_z > 0.0) {
+        return Err("invalid statistical z".into());
+    }
+    let dataset_sha256 = sha256_hex(dataset_bytes);
+    let mark_dataset_sha256 = sha256_hex(mark_dataset_bytes);
+    let estimate_sha256 = sha256_hex(estimate_bytes);
+    let input_sha256 = sha256_hex(&serde_json::to_vec(input).map_err(|e| e.to_string())?);
+    let split = crate::release_calibration::split_time(&dataset, input.holdout_fraction)?;
+    let step = input.sampling_seconds;
+    if !(step.is_finite() && step > 0.0) {
+        return Err("invalid sampling_seconds".into());
+    }
+    let fit_ou = |feature: usize| {
+        fitting::fit_mean_reverting_sampled(
+            &DiffusionRequest {
+                series: series(&dataset, feature),
+                holdout_fraction: input.holdout_fraction,
+                split_time: split,
             },
-        }],
-        hawkes: None,
-        latency: vec![],
-        observed: None,
-        adverse_selection: Some(crate::release_calibration::AdverseSelectionPlan {
-            resets: targets,
-        }),
-    })
+            step,
+        )
+    };
+    let empty_edge = [fit_ou(0)?, fit_ou(1)?];
+    for (k, f) in empty_edge.iter().enumerate() {
+        if f.status != fitting::FITTED {
+            return Err(format!("no mean-reverting fit of edge {k}"));
+        }
+    }
+    // The mark at the same time scale: increments of the sampled series.
+    let mark_series = fitting::resample(&series(&marks, 0), step)?;
+    let mark = fitting::fit_diffusion(&DiffusionRequest {
+        series: mark_series.clone(),
+        holdout_fraction: input.holdout_fraction,
+        split_time: split,
+    })?;
+    if mark.status != fitting::FITTED {
+        return Err("no mark diffusion fit".into());
+    }
+    // Train-part observed span of the mark (for the drift's standard error).
+    let train_span: f64 = mark_series
+        .iter()
+        .flat_map(|s| s.windows(2))
+        .filter(|w| split.is_none_or(|t| w[1].0 <= t))
+        .map(|w| w[1].0 - w[0].0)
+        .sum();
+    let mark_drift_se = (mark.variance / train_span).sqrt();
+    let mark_drift_bound = mark.drift.abs() + 2.0 * mark_drift_se;
+    let sampling = &estimate.sampling;
+    let law = |side: i8, k: usize| -> Result<FillLaw> {
+        let join_rate = crate::passive_replay::fill_intensity(sampling, side, 0)
+            .filter(|r| *r > 0.0)
+            .ok_or("the estimate has no filled join orders on a side")?;
+        let behind_rate = crate::passive_replay::fill_intensity(sampling, side, -1);
+        let decay = match behind_rate {
+            Some(b) if b > 0.0 && b < join_rate => (join_rate / b).ln(),
+            _ => 0.0,
+        };
+        Ok(FillLaw {
+            join_rate,
+            join_fills: *sampling.fills.get(&format!("{side}:0")).unwrap_or(&0),
+            behind_rate,
+            decay_per_tick: decay,
+            join_edge: empty_edge[k].theta,
+        })
+    };
+    let fill = [law(1, 0)?, law(-1, 1)?];
+    let exit_ticks = empty_edge
+        .iter()
+        .filter_map(|f| f.train_quantiles.map(|q| q.2))
+        .fold(0.0_f64, f64::max)
+        .max(0.0);
+    let fitted = Fitted {
+        empty_edge,
+        mark,
+        mark_drift_se,
+        mark_drift_bound,
+        fill,
+        exit_ticks,
+    };
+    let mut input = input.clone();
+    let fewest = fitted
+        .fill
+        .iter()
+        .map(|f| f.join_fills)
+        .min()
+        .unwrap_or(0)
+        .max(1);
+    input.errors.statistical = Estimate::Perturbation {
+        perturbation: Perturbation {
+            z: input.statistical_z,
+            fill_rate_relative_se: 1.0 / (fewest as f64).sqrt(),
+            drift_mean_se_ticks: vec![
+                (BID_EDGE, fitted.empty_edge[0].theta_se),
+                (ASK_EDGE, fitted.empty_edge[1].theta_se),
+            ],
+            evidence_sha256: dataset_sha256.clone(),
+            description: format!(
+                "fill intensity relative se 1/sqrt({fewest}) (Poisson, the side with fewer \
+                 replayed join fills, estimate {estimate_sha256}); empty-edge means' least-squares \
+                 standard errors (dataset); mark variance and fill decay not perturbed"
+            ),
+        },
+    };
+    input.errors.event_tail = Estimate::Computed {
+        computed: ComputedTerm::HorizonDoubling,
+    };
+    let Built { mut build, targets } = program(&input, &fitted)?;
+    let plan = crate::release_calibration::AdverseSelectionPlan { resets: targets };
+    let (adverse, applied) =
+        crate::release_calibration::adverse_selection_resets(&plan, estimate_bytes)?;
+    let adverse: AdverseSelection = adverse;
+    build.program.adverse_selection = Some(adverse);
+    build.prior_evidence_hash = dataset_sha256.clone();
+    let calibration_version = format!(
+        "edge-v1:dataset={}:mark={}:as={}:input={}",
+        &dataset_sha256[..16],
+        &mark_dataset_sha256[..16],
+        &estimate_sha256[..16],
+        &input_sha256[..16]
+    );
+    build.program.calibration_version = calibration_version.clone();
+    let report = Report {
+        dataset_sha256,
+        mark_dataset_sha256,
+        estimate_sha256,
+        input_sha256,
+        calibration_version,
+        split_time: split,
+        modes: build.program.modes.len(),
+        fitted,
+        adverse_selection: applied,
+        caveats: vec![
+            "fitted on a replayed public recording; not verified against a live venue".into(),
+            "fill intensities are replayed hypothetical orders: an upper bound of a real order's (no own queue position, no impact)".into(),
+            "own-order transitions other than fills keep the declared prior rate: public data has none (audit D2)".into(),
+            "the edge of a side without an order is fitted as a diffusion; it moves by jumps when the mark (1 s) or the touch changes".into(),
+        ],
+    };
+    Ok((build, report))
+}
+mod erased {
+    pub trait Json {
+        fn json(&self) -> serde_json::Value;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn json(&self) -> serde_json::Value {
+            serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn input() -> TemplateInput {
-        let shadow: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/kraken-shadow.json")).unwrap();
+    /// A Binance-like contract with a test-only fee schedule (maker 0,
+    /// taker 4 bp) and post-only/cancel capabilities.
+    pub(crate) fn contract() -> Contract {
+        let service: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let mut contract: Contract =
-            serde_json::from_value(shadow["core"]["contract"].clone()).unwrap();
+            serde_json::from_value(service["core"]["contract"].clone()).unwrap();
         contract.capabilities.post_only = true;
         contract.capabilities.cancel = true;
         contract.fee_schedule = Some(
             serde_json::from_value(serde_json::json!({
-                "venue": "kraken", "instrument": "PF_XBTUSD",
+                "venue": "binance", "instrument": contract.identity.instrument,
                 "account": contract.identity.account, "source": "test-only",
                 "version": 1, "effective_ms": 1, "expires_ms": null,
-                "maker_fee_millibp": 2000, "taker_fee_millibp": 5000,
-                "fee_currency": "USD", "eligible": false, "rounding_scale": 8
+                "maker_fee_millibp": 0, "taker_fee_millibp": 4000,
+                "fee_currency": "USDC", "eligible": true, "rounding_scale": 8
             }))
             .unwrap(),
         );
-        let bound = |d: &str| serde_json::json!({"money": 1e-4, "evidence_sha256": "e".repeat(64), "description": d});
+        contract
+    }
+    /// Synthetic fitted numbers (not from any data).
+    pub(crate) fn fitted(join_rate: f64) -> Fitted {
+        let ou = |theta: f64| MeanRevertingFit {
+            status: fitting::FITTED.into(),
+            kappa: 2.0,
+            theta,
+            variance: 0.5,
+            kappa_se: 0.1,
+            theta_se: 0.05,
+            train_increments: 100,
+            holdout_increments: 50,
+            holdout_coverage_1sd: None,
+            holdout_coverage_2sd: None,
+            holdout_zero_share: None,
+            train_quantiles: Some((0.0, 0.5, 1.5)),
+        };
+        let law = |theta| FillLaw {
+            join_rate,
+            join_fills: 100,
+            behind_rate: Some(join_rate / 3.0),
+            decay_per_tick: 3f64.ln(),
+            join_edge: theta,
+        };
+        Fitted {
+            empty_edge: [ou(0.5), ou(0.5)],
+            mark: DiffusionFit {
+                status: fitting::FITTED.into(),
+                drift: 0.0,
+                variance: 0.3,
+                train_increments: 100,
+                holdout_increments: 50,
+                train_log_likelihood: 0.0,
+                holdout_log_likelihood: None,
+                holdout_coverage_1sd: None,
+                holdout_coverage_2sd: None,
+                holdout_zero_share: None,
+            },
+            mark_drift_se: 0.01,
+            mark_drift_bound: 0.02,
+            fill: [law(0.5), law(0.5)],
+            exit_ticks: 1.5,
+        }
+    }
+    /// Test-only template input: tiny grid, short horizon, `order_lots`
+    /// per order, declared test-only bounds for the three terms public data
+    /// cannot estimate.
+    pub(crate) fn input(order_lots: i64) -> TemplateInput {
+        let contract = contract();
+        let tick = contract.units().tick;
+        let bound = |d: &str| serde_json::json!({"money": 1e-9, "evidence_sha256": "e".repeat(64), "description": d});
         serde_json::from_value(serde_json::json!({
             "contract": contract,
-            "maximum_inventory_lots": 2,
-            "market_batch_rate": 1.0, "private_batch_rate": 1.0,
+            "order_lots": order_lots,
+            "maximum_inventory_lots": order_lots,
+            "market_batch_rate": 2.0, "private_batch_rate": 1.0,
             "own_transition_prior_rate": 2.0,
-            "bid_axis": [60000.0, 80000.0], "slot_axis": [0.0, 80000.0],
-            "mark_axis": [60000.0, 80000.0],
-            "numerical": {"start": 0.0, "end": 2.0, "time_step": 0.5, "maximum_steps": 10000,
+            "partial_fill_share": if order_lots > 1 { 0.3 } else { 0.0 },
+            "edge_axis": [-1.0, 0.5, 2.0],
+            "numerical": {"start": 0.0, "end": 0.4, "time_step": 0.1, "maximum_steps": 100000,
                 "maximum_actions": 10, "maximum_branches": 1000000, "cfl": 0.5},
-            "maximum_nodes": 200000, "expires_ns": 1u64 << 62, "maximum_review_seconds": 1.0,
+            "maximum_nodes": 200000, "expires_ns": 1u64 << 62, "maximum_review_seconds": 0.1,
             "support": {"minimum_spread_ticks": 1, "maximum_spread_ticks": 100,
-                "maximum_order_lots": 1, "maximum_inventory_lots": 2,
-                "minimum_reference": 60000, "maximum_reference": 80000,
-                "minimum_official_mark": 60000, "maximum_official_mark": 80000,
+                "maximum_order_lots": order_lots, "maximum_inventory_lots": order_lots,
+                "minimum_reference": 100 * tick, "maximum_reference": 300 * tick,
+                "minimum_official_mark": 100 * tick, "maximum_official_mark": 300 * tick,
                 "max_step_seconds": 0.05, "max_steps": 100000, "tolerance": 1e-6,
                 "maximum_money_projection_error": 1e-9},
             "batch_labels": {"book_delta": "market", "fill": "private"},
             "maximum_market_age_ns": 3_000_000_000u64,
-            "errors": {"maximum_nodes": 2000000, "action_restriction": bound("test-only"),
-                "belief_compression": bound("test-only"), "statistical": bound("test-only"),
-                "structural": bound("test-only"), "event_tail": bound("test-only")},
-            "initial_coordinates": [68879.0, 0.0, 68852.0, 1.0],
-            "holdout_fraction": 0.3
+            "errors": {"maximum_nodes": 4000000,
+                "action_restriction": bound("test-only"),
+                "belief_compression": bound("test-only"),
+                "statistical": bound("test-only"),
+                "structural": bound("test-only"),
+                "event_tail": {"computed": "horizon_doubling"}},
+            "initial_coordinates": [0.5, 0.5, 1.0],
+            "holdout_fraction": 0.3,
+            "statistical_z": 2.0,
+            "sampling_seconds": 1.0
         }))
         .unwrap()
     }
+    /// A test-only adverse selection of `bp` on every fill label.
+    pub(crate) fn with_adverse(mut built: Built, bp: f64) -> ReleaseBuild {
+        built.build.program.adverse_selection = Some(AdverseSelection {
+            estimate_sha256: "a".repeat(64),
+            resets: built
+                .targets
+                .iter()
+                .map(|t| mm_core::joint::compile::AdverseSelectionReset {
+                    mode: t.mode,
+                    flow: t.flow.clone(),
+                    label: t.label.clone(),
+                    side: t.side,
+                    displacement_bp: bp,
+                })
+                .collect(),
+        });
+        built.build
+    }
 
-    // The template has post and cancel templates on the catalog, books
-    // adverse selection on every complete fill, and builds into a posting
-    // release once the estimate's displacement is written (synthetic
-    // numbers: says nothing about profit; not verified against a venue).
+    // The two-sided edge release builds: post and cancel templates on both
+    // sides, fills booked at the order's edge, adverse selection on every
+    // fill, a nonzero truncation error from the moving edge taper, and the
+    // structural provenance check passes (synthetic numbers; says nothing
+    // about profit; not verified against a venue).
     #[test]
-    fn the_catalog_template_builds_a_posting_release_with_adverse_selection() {
-        let plan = template(&input(), 0.08).unwrap();
-        let program = &plan.template.program;
-        let templates = &program.execution.as_ref().unwrap().templates;
-        assert!(templates.iter().any(|t| t.action_id == "post"));
-        assert!(templates.iter().any(|t| t.action_id == "cancel"));
-        let targets = &plan.adverse_selection.as_ref().unwrap().resets;
-        assert_eq!(targets.len(), program.joint_wealth.len());
-        assert!(!targets.is_empty());
-        // Without the estimate the release is refused.
-        assert!(plan.template.clone().build().is_err());
-        let mut samples: Vec<_> = (0..300)
-            .map(|i| crate::release_calibration::tests::sample(1, i * 50, -2.0))
+    fn the_two_sided_edge_template_builds_a_release() {
+        let built = program(&input(1), &fitted(0.5)).unwrap();
+        let ids: std::collections::BTreeSet<_> = built
+            .build
+            .program
+            .execution
+            .as_ref()
+            .unwrap()
+            .templates
+            .iter()
+            .map(|t| t.action_id.clone())
             .collect();
-        samples.push(crate::release_calibration::tests::sample(2, 0, 1.0));
-        let bytes = crate::release_calibration::tests::estimate(&samples);
-        let (adverse, _) = crate::release_calibration::adverse_selection_resets(
-            plan.adverse_selection.as_ref().unwrap(),
-            &bytes,
-        )
-        .unwrap();
-        let mut build = plan.template.clone();
-        build.program.adverse_selection = Some(adverse);
-        let release = build.build().unwrap();
-        assert!(release.artifact.unknown_value_errors().is_empty());
-        assert!(release.artifact.adverse_selection_sha256.is_some());
-        // Replayed flat-book decisions: the gate never posts more often
-        // than the same decision without the error margin.
-        let lines = [
-            serde_json::json!({"c": 1, "w": 1_000_000_000u64, "r": {"feed": "book_snapshot",
-                "product_id": "PF_XBTUSD", "timestamp": 1000, "seq": 1,
-                "bids": [{"price": 68879.0, "qty": 1.0}], "asks": [{"price": 68880.0, "qty": 1.0}]}}),
-            serde_json::json!({"c": 1, "w": 1_100_000_000u64, "r": {"feed": "ticker",
-                "product_id": "PF_XBTUSD", "time": 1100, "markPrice": 68879.5}}),
-            serde_json::json!({"c": 1, "w": 1_200_000_000u64, "r": {"feed": "book",
-                "product_id": "PF_XBTUSD", "side": "buy", "seq": 2, "price": 68878.0,
-                "qty": 1.0, "timestamp": 1200}}),
-        ]
-        .map(|v| v.to_string())
-        .join("\n");
-        let report = crate::passive_replay::release_decisions(
-            std::io::Cursor::new(lines),
-            "PF_XBTUSD",
-            1.0,
-            &release,
-            BID,
-            MARK,
-            1_000,
-        )
-        .unwrap();
-        assert_eq!(report.decisions, 1);
-        assert_eq!(report.unsupported, 0);
-        assert!(report.posts <= report.posts_without_error_margin);
-        assert!(report.epsilon_a.is_some());
+        for id in ["post_bid", "post_ask", "cancel_bid", "cancel_ask"] {
+            assert!(ids.contains(id), "{id}");
+        }
+        // Without adverse selection the release is refused.
+        assert!(built.build.clone().build().is_err());
+        let release = with_adverse(built, -1.0).build().unwrap();
+        let error = &release.artifact.value.error;
+        let truncation = error.state_truncation.as_ref().unwrap();
+        assert!(truncation.money > 0.0, "{truncation:?}");
+        assert!(error.event_tail.as_ref().unwrap().money > 0.0);
+        release.validate().unwrap();
+        // Only the decision window is released.
+        let slices = &release.artifact.value.slices;
+        assert_eq!(slices.last().unwrap().time, 0.0);
+        assert!(slices.first().unwrap().time >= 0.1 && slices.first().unwrap().time < 0.2);
+        // The rebuild from the release's own program gives the same artifact.
+        release.verify_rebuild().unwrap();
     }
 }
