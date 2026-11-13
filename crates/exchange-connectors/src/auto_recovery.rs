@@ -271,7 +271,10 @@ enum Stage {
     Proof,
     /// Together: account and positions, before the listings.
     AccountBefore,
-    /// Together: open orders and one history shard per kind at a time.
+    /// Open orders first, then one history shard per kind at a time,
+    /// together: a history read is always after the open-orders snapshot,
+    /// so an order it shows closed that the snapshot listed is a change
+    /// during the reads (`merge_active`).
     Listing,
     /// Together: the individual order lookups.
     Lookups,
@@ -825,6 +828,15 @@ impl Recovery {
                         }
                         Err(reason) => return Err(reason),
                     }
+                }
+                // The history only after the open-orders snapshot is in.
+                if !self.open_orders_read {
+                    if let Some(reason) = refused
+                        && !waiting
+                    {
+                        return Err(reason);
+                    }
+                    return Ok(());
                 }
                 // One pager per kind at a time; each kind's shards in order.
                 let plan: Vec<_> = self
