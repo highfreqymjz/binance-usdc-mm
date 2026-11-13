@@ -16,7 +16,15 @@
 //! independent one at 0.05 / 84 gave 2.7x, 1.5x, 1.15x), so the runner
 //! defaults to 200 paths and states the inflation it implies.
 //!
-//! With fewer than two samples, or zero
+//! Not valid for rare large losses. When a path loses big with small
+//! probability (for example +1 with probability 0.95, -19 with 0.05), a
+//! sample often holds no such loss; its skewness is then near zero, the
+//! correction does nothing, and the bound rejects a true zero mean far
+//! more often than alpha (about 13% at n = 40 and nominal 5%; 215x nominal
+//! at 5e-4). Short simulated sessions rarely draw such tail events, so a
+//! positive lower bound says nothing about them: the worst path, the
+//! calibrated path loss limit and the stress scenarios do. With fewer than
+//! two samples, or zero
 //! sample variance (which means duplicated paths, not certainty), no
 //! conclusion is drawn. Several bounds read together need a family-wise
 //! level (see `experiment::per_test_alpha`).
@@ -432,6 +440,24 @@ mod tests {
         );
         assert!(many < 1.6 * alpha, "n = 200: {many} vs {alpha}");
         assert!(crate::experiment::DEFAULT_PATHS >= 200);
+    }
+
+    /// Rare large losses: each path gains 1 with probability 0.95 and
+    /// loses 19 with probability 0.05, plus N(0, 0.3^2) noise, mean zero.
+    /// A sample of 40 often holds no large loss at all, its skewness is
+    /// then near zero and the correction does nothing: the nominal 5% bound
+    /// rejects about 13% of the time (an independent simulation gave
+    /// 12.9%). The bound is not valid for such P&L; only the worst path,
+    /// the loss limit and the stress scenarios speak to it.
+    #[test]
+    fn rare_large_losses_defeat_the_bound() {
+        let rare = |rng: &mut Random| {
+            let (u, v) = (rng.uniform(), rng.uniform());
+            let noise = 0.3 * (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
+            (if rng.uniform() < 0.05 { -19.0 } else { 1.0 }) + noise
+        };
+        let rate = size(40, 0.05, 20_000, 13, rare);
+        assert!(rate > 0.1, "{rate}");
     }
 
     #[test]

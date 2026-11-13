@@ -131,7 +131,9 @@ impl Verdict {
             within_loss_limit,
             statement: "simulated baselines only; internal-consistency evidence about the \
                         simulated world, not evidence of real profit; the production policy \
-                        was not evaluated"
+                        was not evaluated; lower bounds are approximate for skewed P&L and \
+                        not valid for rare large losses, which only the worst path and the \
+                        loss limit bound"
                 .into(),
         }
     }
@@ -156,6 +158,15 @@ mod tests {
             mean_funding: 0.0,
             diagnostics: Diagnostics::default(),
         }
+    }
+
+    /// The verdict says what the lower bounds cannot show: rare large
+    /// losses a short sample does not contain (see `stats`).
+    #[test]
+    fn verdict_states_that_bounds_miss_rare_large_losses() {
+        let v = Verdict::new(&[result(0)], None);
+        assert!(v.statement.contains("not valid for rare large losses"));
+        assert!(v.statement.contains("worst path"));
     }
 
     /// The loss limit is checked against the worst path of every strategy.

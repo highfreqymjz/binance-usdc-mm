@@ -12,7 +12,8 @@
 //! P&L; for skewed P&L the skewness-corrected bound is approximate, and at
 //! this tail level its per-bound rate under skewness -2 is about 3.0x
 //! nominal at 40 paths and 1.1x at the default 200 (so up to about 15% or
-//! 5.5% family-wise).
+//! 5.5% family-wise). For rare large losses the bound is not valid at all
+//! (see `stats`); the worst path and the loss limit speak to those.
 use mm_sim::{
     accounting::{ContractSpec, FeeRates},
     experiment::{DEFAULT_PATHS, ExperimentConfig, per_test_alpha, run_experiment},
@@ -72,6 +73,9 @@ fn run() -> Result<(), String> {
         } else {
             ""
         }
+    );
+    println!(
+        "  not valid for rare large losses absent from the sample (a positive bound says nothing about them): read the worst path, the loss limit and the stress scenarios"
     );
     let mut means: Vec<(String, Vec<(String, f64)>)> = Vec::new();
     for scenario in scenarios {
