@@ -327,6 +327,31 @@ mod tests {
         assert!(gap(&runs(get("mark_divergence"), n, false)) > gap(&normal) + 5.0);
         let adv = runs(get("adversarial_trend"), n, false);
         assert!(drift(&adv) > drift(&normal) + 5.0);
+        // G3 without trend: snipes of the stale touch and the stressed
+        // regime widen the spread and raise the traded volume (measured:
+        // 1.64 vs 1.11 ticks, 683 vs 320 lots per 20 s); the drift stays
+        // small next to the trending variant.
+        let g3 = runs(get("adversarial"), n, false);
+        let traded = |o: &[PathOutcome]| mean(o.iter().map(|x| x.market.traded_lots as f64));
+        let spread = |o: &[PathOutcome]| mean(o.iter().map(|x| x.market.mean_spread));
+        assert!(
+            spread(&g3) > spread(&normal) + 0.3,
+            "{} {}",
+            spread(&g3),
+            spread(&normal)
+        );
+        assert!(
+            traded(&g3) > 1.5 * traded(&normal),
+            "{} {}",
+            traded(&g3),
+            traded(&normal)
+        );
+        assert!(
+            drift(&g3).abs() < drift(&adv),
+            "{} {}",
+            drift(&g3),
+            drift(&adv)
+        );
     }
 
     /// Largest share of the requested market-order lots that the closed
