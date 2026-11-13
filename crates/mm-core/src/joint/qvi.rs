@@ -77,6 +77,14 @@ pub trait InformationModel {
     /// rank (for example requests remaining). Waiting replenishes resources
     /// through the generator, not through an instantaneous control cycle.
     fn intervention_rank(&self, state: &State) -> Result<u64>;
+    /// Physical times strictly inside (start, end) that the backward solve
+    /// must land on exactly (it shortens a step to reach the next one; CFL
+    /// and batch limits still apply). Empty for an ordinary model; the
+    /// gated problem ([`Gated`]) needs the slice times of the value its
+    /// admissions come from.
+    fn required_times(&self) -> Result<Vec<f64>> {
+        Ok(Vec::new())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Options {
@@ -1035,16 +1043,38 @@ pub fn solve(
         largest_exit_rate: 0.0,
         error: ErrorBudget::unknown(),
     };
+    let mut required = model.required_times()?;
+    if required.iter().any(|t| !t.is_finite()) {
+        return Err("invalid required solve time".into());
+    }
+    required.retain(|t| *t > options.start && *t < options.end);
+    required.sort_by(|a, b| b.total_cmp(a));
     let mut time = options.end;
     while time > options.start {
         if output.slices.len() > options.maximum_steps {
             return Err("HJB-QVI time capacity exceeded".into());
         }
-        let mut dt = options.time_step.min(time - options.start);
+        // The next required time below `time`, landed on exactly.
+        let target = required
+            .iter()
+            .copied()
+            .find(|t| *t < time)
+            .unwrap_or(f64::NEG_INFINITY);
+        let earlier = |dt: f64| {
+            if dt >= time - target {
+                target
+            } else {
+                time - dt
+            }
+        };
+        let mut dt = options
+            .time_step
+            .min(time - options.start)
+            .min(time - target);
         // Time-dependent coefficients are evaluated at the earlier endpoint.
         // Recompile after any CFL reduction; do not reuse future coefficients.
         let (rows, boundaries, batches) = loop {
-            let at = time - dt;
+            let at = earlier(dt);
             let mut all = Vec::with_capacity(n);
             let mut boundaries = Vec::with_capacity(n);
             let mut batches = Vec::with_capacity(n);
@@ -1149,7 +1179,7 @@ pub fn solve(
                 }
             }
         }
-        let at = time - dt;
+        let at = earlier(dt);
         for i in 0..n {
             for batch in &batches[i] {
                 if let Some(value) = output.batch_value(model, at, batch)?
@@ -1789,13 +1819,46 @@ impl ValueFunction {
         // with V̂ and no new risk (no other information).
         let mut choice_set = candidates.clone();
         let mut best = None;
-        if let (Some(u), Some(_), Some(_)) = (gate.gated, restricted, epsilon) {
+        if let (Some(u), Some((w, _, _)), Some(e)) = (gate.gated, restricted, epsilon) {
             if u.model_version != self.model_version
                 || u.domain.axes != self.domain.axes
                 || u.domain.modes != self.domain.modes
                 || u.domain.simplex_prefix != self.domain.simplex_prefix
             {
                 return Err("gated value of another model or mesh".into());
+            }
+            // Online half of the erosion (third review, see `Gated`): a is
+            // admitted at x only if every stencil node u of x admits it at
+            // every admission layer τ of t, m(τ, u, a) > B, besides the
+            // margin test at x above. Every admission Û counts on near x
+            // then passes this test (the lemma at `Gated`).
+            let layers = admission_layers(self, time, false);
+            let nodes: Vec<State> = self
+                .domain
+                .weights(state)?
+                .into_iter()
+                .map(|(node, _)| self.domain.point(node))
+                .collect::<Result<_>>()?;
+            if layers.is_empty() {
+                admitted.clear();
+            }
+            'layers: for &layer in &layers {
+                for node in &nodes {
+                    if admitted.is_empty() {
+                        break 'layers;
+                    }
+                    let margins = gate_margins(
+                        self,
+                        w,
+                        model,
+                        layer,
+                        node,
+                        maximum_step,
+                        gate.baseline,
+                        gate.increases_risk,
+                    )?;
+                    admitted.retain(|name| margins.get(name).is_some_and(|m| *m - e > 0.0));
+                }
             }
             let ranked = u.candidates(model, &version, time, state, dt, maximum_step, &batches)?;
             if let Some(found) = select(&ranked, &|name, _| admitted.contains(name))? {
@@ -1922,75 +1985,217 @@ impl<M: InformationModel> InformationModel for Restricted<'_, M> {
     fn intervention_rank(&self, state: &State) -> Result<u64> {
         self.model.intervention_rank(state)
     }
+    fn required_times(&self) -> Result<Vec<f64>> {
+        self.model.required_times()
+    }
 }
 
-/// The risk-increasing actions the decision gate admits at (t, s): those a
-/// with Q̂_V(t, s, a) − Ŵ(t, s) − bound > 0, Q̂_V the online candidate
-/// values of `value` (review step `review`) and Ŵ the no-new-risk value.
-/// Empty where Ŵ or the state has no support. Identities only.
+/// Slice times of `value` around `time` (see [`Gated`]). With `adjacent`
+/// (the offline layers T(t)): for a slice time t_k, t_{k−1}, t_k and
+/// t_{k+1}. Without (the online time stencil S(t), the slices `value(t, ·)`
+/// interpolates): t_k alone. Strictly between t_k and t_{k−1}, those two
+/// in both cases. The terminal slice is left out (no action is taken at the
+/// end, so no value counts on one there). Empty outside the value's time
+/// support.
+fn admission_layers(value: &ValueFunction, time: f64, adjacent: bool) -> Vec<f64> {
+    let slices = &value.slices;
+    let Some(first) = slices.first() else {
+        return Vec::new();
+    };
+    let tolerance = 8.0 * f64::EPSILON * time.abs().max(first.time.abs()).max(1.0);
+    let pick = |indices: &[usize]| -> Vec<f64> {
+        indices
+            .iter()
+            .filter(|&&k| k >= 1 && k < slices.len())
+            .map(|&k| slices[k].time)
+            .collect()
+    };
+    if let Some(k) = slices
+        .iter()
+        .position(|s| (s.time - time).abs() <= tolerance)
+    {
+        return if adjacent {
+            pick(&[k.wrapping_sub(1), k, k + 1])
+        } else {
+            pick(&[k])
+        };
+    }
+    match slices.iter().position(|s| s.time < time) {
+        Some(k) if k >= 1 => pick(&[k - 1, k]),
+        _ => Vec::new(),
+    }
+}
+/// Mesh nodes of `domain` within one lattice index of a stencil node of
+/// `state` on every axis: on a rectangular axis the node's index ±1, on the
+/// posterior lattice every barycentric coordinate (the implicit one
+/// included) ±1 with the coordinates still summing to the cell count. Each
+/// stencil node v of a point x has, per axis, the index ⌊x⌋ or ⌊x⌋ + 1
+/// (multilinear cell, dependent rounding on the lattice), so the whole
+/// stencil of every point whose stencil contains v lies within one index
+/// of v: this set contains every node that shares an interpolation stencil
+/// with a stencil node of `state`. Same mode.
+fn cell_neighbourhood(domain: &Domain, state: &State) -> Result<Vec<usize>> {
+    let d = domain.simplex_prefix;
+    let cells = if d > 0 { domain.axes[0].len() - 1 } else { 0 };
+    let mut nodes = std::collections::BTreeSet::new();
+    for (index, _) in domain.weights(state)? {
+        let mode = index % domain.modes;
+        let mut digit = index / domain.modes;
+        let digits: Vec<usize> = domain
+            .axes
+            .iter()
+            .map(|axis| {
+                let k = digit % axis.len();
+                digit /= axis.len();
+                k
+            })
+            .collect();
+        // Every per-axis offset in {−1, 0, 1}, filtered.
+        let mut offsets = vec![-1_i64; domain.axes.len()];
+        loop {
+            let moved: Vec<i64> = digits
+                .iter()
+                .zip(&offsets)
+                .map(|(k, o)| *k as i64 + o)
+                .collect();
+            let inside = moved
+                .iter()
+                .zip(&domain.axes)
+                .all(|(k, axis)| *k >= 0 && (*k as usize) < axis.len());
+            let lattice = d == 0 || {
+                let used: i64 = moved[..d].iter().sum();
+                let last = cells as i64 - used;
+                let before = cells as i64 - digits[..d].iter().sum::<usize>() as i64;
+                last >= 0 && (last - before).abs() <= 1
+            };
+            if inside && lattice {
+                let mut node = 0usize;
+                for (k, axis) in moved.iter().zip(&domain.axes).rev() {
+                    node = node * axis.len() + *k as usize;
+                }
+                nodes.insert(mode + domain.modes * node);
+            }
+            let mut i = 0;
+            while i < offsets.len() {
+                offsets[i] += 1;
+                if offsets[i] <= 1 {
+                    break;
+                }
+                offsets[i] = -1;
+                i += 1;
+            }
+            if i == offsets.len() {
+                break;
+            }
+        }
+    }
+    Ok(nodes.into_iter().collect())
+}
+/// The gate margins m(t, s, a) = Q̂_V(t, s, a) − Ŵ(t, s) of every supported
+/// risk-increasing candidate a at (t, s) (online candidate values of
+/// `value` with review step `review`). Empty where Ŵ or the state has no
+/// support.
 #[allow(clippy::too_many_arguments)]
-fn gate_admissions(
+fn gate_margins(
     value: &ValueFunction,
     restricted: &ValueFunction,
-    bound: f64,
     model: &impl InformationModel,
     time: f64,
     state: &State,
     review: f64,
     baseline: &str,
     increases_risk: &dyn Fn(&str) -> Result<bool>,
-) -> Result<std::collections::BTreeSet<String>> {
-    let mut admitted = std::collections::BTreeSet::new();
+) -> Result<std::collections::BTreeMap<String, f64>> {
+    let mut margins = std::collections::BTreeMap::new();
     let end = value.slices.first().ok_or("empty QVI value")?.time;
     let dt = review.min(end - time);
     if dt <= 0.0 || time + dt == time {
-        return Ok(admitted);
+        return Ok(margins);
     }
     let version = model.version()?;
     let w = match restricted.value(time, state, &version) {
         Ok(w) => finite(w)?,
-        Err(error) if error.contains("value support") => return Ok(admitted),
+        Err(error) if error.contains("value support") => return Ok(margins),
         Err(error) => return Err(error),
     };
     let batches = model.batches(time, state)?;
     let candidates = match value.candidates(model, &version, time, state, dt, review, &batches) {
         Ok(c) => c,
-        Err(error) if error.contains("value support") => return Ok(admitted),
+        Err(error) if error.contains("value support") => return Ok(margins),
         Err(error) => return Err(error),
     };
     for (choice, q, _, supported) in candidates {
         let (Choice::Wait(id) | Choice::Intervene(id)) = choice else {
             continue;
         };
-        if supported
-            && q.is_finite()
-            && id != baseline
-            && increases_risk(&id)?
-            && q - w - bound > 0.0
-        {
-            admitted.insert(id);
+        if supported && q.is_finite() && id != baseline && increases_risk(&id)? {
+            margins.insert(id, q - w);
         }
     }
-    Ok(admitted)
+    Ok(margins)
 }
-/// The gate's own problem U (second review of T06 defect 2): `model` with
-/// every action that adds no risk and, at (t, s), only the risk-increasing
-/// actions the gate admits there, A(t, s) = {a : Q̂_V(a) − Ŵ(t, s) >
-/// B_V + B_W} (the online admission rule evaluated with the released V̂
-/// and Ŵ; see `gate_admissions`).
+/// The gate's own problem U (second and third reviews of T06 defect 2):
+/// `model` with every action that adds no risk and, at (t, s), only the
+/// risk-increasing actions the online gate grants at every state whose
+/// released value Û can count on that admission.
 ///
-/// Why the online ranking needs it. V̂ assumes every action is available
-/// later; where the gate refuses an action, V̂ still counts on it. Ranking
-/// by V̂ in a state without risk candidates can then wait for a post the
-/// gate refuses in the state it leads to, and with a cycle between the two
-/// the loss repeats on every turn, unbounded by B (review problem e:
-/// gated value −0.484 against W = −0.306 with 2(B_V + B_W) = 0.045).
-/// Ranking every candidate by Û instead, the continuation the policy is
-/// valued with is that of the policy actually followed (the gate's
-/// admissions included), so no refused action is counted on. Because the
-/// no-new-risk actions are always admitted, the restricted policy is
-/// feasible in U and U ≥ W (with the monotone scheme a max over a superset
-/// of the actions, so Û ≥ Ŵ node by node as well); and U ≤ V.
+/// Notation. B = B_V + B_W; the gate margin m(t, s, a) = Q̂_V(t, s, a) −
+/// Ŵ(t, s) (`gate_margins`); the raw admissions at a mesh node u,
+/// R(t, u) = {a : m(t, u, a) > B}; T(t) the admission layers of V̂ at t
+/// and S(t) ⊆ T(t) its time stencil (`admission_layers`); N(s) the mesh
+/// nodes within one lattice index of a
+/// stencil node of s (`cell_neighbourhood`).
+///
+/// Offline (this problem): a ∈ A_U(t, s) iff a ∈ R(τ, u) for every
+/// τ ∈ T(t) and u ∈ N(s); at a node v, the raw admissions of every node
+/// sharing a cell with v, at t and the adjacent slice times of V̂.
+///
+/// Online (`ValueFunction::decide`): a is admitted at (t, x) iff
+/// a ∈ R(τ, u) for every τ ∈ S(t) and every stencil node u of x (the
+/// interpolation stencil of Û(t, x) in time and space), and m(t, x, a) > B
+/// at x itself.
+///
+/// Why. Û(t, x) interpolates node values Û(t_j, v), v in the stencil of x
+/// and t_j the slices of Û around t; before this erosion A_U was R at the
+/// node alone, so between a node that admits a and one that refuses it Û
+/// carried the admitted node's value of a with its interpolation weight
+/// while the online gate refused a at x (U jumps by about B across the
+/// admission boundary). Ranking with Û then counted on a refused action
+/// and review problem e's cycle returned off the mesh (third review: −0.539
+/// against W = −0.306 with 2(B_V + B_W) = 0.06).
+///
+/// Lemma (every admission Û counts on near x passes the online stencil
+/// test). Û is solved on a time grid containing every slice time of V̂
+/// (`required_times`). Let a ∈ A_U(t_j, v) for a stencil node v of x and a
+/// slice t_j of Û with Û(t_j, ·) used at t (t within one Û step of t_j).
+/// Every stencil node u of x lies within one index of v (see
+/// `cell_neighbourhood`), so u ∈ N(v); and S(t) ⊆ T(t_j): if t_j is a
+/// slice time t_k of V̂, T(t_k) = {t_{k−1}, t_k, t_{k+1}} contains S(t) for
+/// every t in (t_{k+1}, t_{k−1}); otherwise t_j and t lie in the same V̂
+/// cell (t_j strictly inside it, t in it or on one of its ends) and S(t)
+/// is part of that cell's two ends, T(t_j). Hence a ∈ R(τ, u) for all
+/// τ ∈ S(t), u in the stencil of x.
+///
+/// Consequence. Where the margin test at x also passes for every such a,
+/// every action Û's scheme counts on at the stencil of x is available to
+/// the online policy π (which takes the best of the no-new-risk actions N
+/// and the admitted ones, ranked by Q̂_U): Û(t, x) ≤ max_{b admitted}
+/// Q̂_U(t, x, b) + e(t, x), e the local consistency error between the scheme
+/// at the nodes and the online operator at x (interpolation, time step,
+/// online step). Û is then the value of following π up to the accumulation
+/// of e, which is what the numerical terms of Û's own budget B_U estimate
+/// (refined mesh, halved step, widened axes, split online substeps), so
+///     J^π ≥ Û − B_U ≥ Ŵ − B_U ≥ W − (B_W + B_U),
+/// using Û ≥ Ŵ (the monotone scheme maximizes over a superset of the
+/// actions: N is admitted everywhere) and |Ŵ − W| ≤ B_W. Where the margin
+/// test at x refuses an a that every node around x admits, the margins at
+/// the nodes (all > B) and at x (≤ B) differ by more than the interpolation
+/// of the released values explains; by the budgets the true advantage at x
+/// is then Q_V − W ≤ 2B, and refusing a forgoes at most the excess of the
+/// interpolated node margins over the margin at x, a numerical error of the
+/// released V̂ and Ŵ (the estimates, not proofs, of `ErrorBudget`).
+///
+/// Never adding risk stays feasible in U (U ≥ W) and U ≤ V.
 pub struct Gated<'a, M> {
     pub model: &'a M,
     pub value: &'a ValueFunction,
@@ -2002,10 +2207,19 @@ pub struct Gated<'a, M> {
     pub baseline: &'a str,
     /// Whether action `id` adds risk at `state` (offline rule).
     pub increases_risk: &'a dyn Fn(&State, &str) -> Result<bool>,
-    /// The admissions of the last (time, state) asked: the solver asks
-    /// flows, batches and interventions of a node in turn.
+    /// The eroded admissions of the last (time, state) asked: the solver
+    /// asks flows, batches and interventions of a node in turn.
     last: std::cell::RefCell<Option<(f64, State, std::collections::BTreeSet<String>)>>,
+    /// Raw admissions R(τ, u) by slice time τ (bits) and node u, for the
+    /// few most recent slice times (the solve runs backward in time).
+    raw: std::cell::RefCell<RawAdmissions>,
 }
+type RawAdmissions = Vec<(
+    u64,
+    std::collections::HashMap<usize, std::collections::BTreeSet<String>>,
+)>;
+/// Slice times of raw admissions kept (three layers plus room).
+const RAW_ADMISSION_LAYERS: usize = 6;
 impl<'a, M: InformationModel> Gated<'a, M> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -2036,7 +2250,83 @@ impl<'a, M: InformationModel> Gated<'a, M> {
             baseline,
             increases_risk,
             last: std::cell::RefCell::new(None),
+            raw: std::cell::RefCell::new(Vec::new()),
         })
+    }
+    /// R(τ, u): the raw admissions at mesh node `node` of V̂ at slice time τ.
+    fn raw(&self, time: f64, node: usize) -> Result<std::collections::BTreeSet<String>> {
+        if let Some(found) = self
+            .raw
+            .borrow()
+            .iter()
+            .find(|(t, _)| *t == time.to_bits())
+            .and_then(|(_, m)| m.get(&node))
+        {
+            return Ok(found.clone());
+        }
+        let state = self.value.domain.point(node)?;
+        let risk = |name: &str| (self.increases_risk)(&state, name);
+        let admitted: std::collections::BTreeSet<String> = gate_margins(
+            self.value,
+            self.restricted,
+            self.model,
+            time,
+            &state,
+            self.review,
+            self.baseline,
+            &risk,
+        )?
+        .into_iter()
+        .filter(|(_, m)| *m - self.bound > 0.0)
+        .map(|(id, _)| id)
+        .collect();
+        let mut raw = self.raw.borrow_mut();
+        let layer = match raw.iter().position(|(t, _)| *t == time.to_bits()) {
+            Some(k) => k,
+            None => {
+                if raw.len() >= RAW_ADMISSION_LAYERS {
+                    // Drop the latest time: the solve moves backward.
+                    let latest = raw
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| f64::from_bits(a.1.0).total_cmp(&f64::from_bits(b.1.0)))
+                        .map(|(k, _)| k)
+                        .ok_or("empty admission cache")?;
+                    raw.swap_remove(latest);
+                }
+                raw.push((time.to_bits(), Default::default()));
+                raw.len() - 1
+            }
+        };
+        raw[layer].1.insert(node, admitted.clone());
+        Ok(admitted)
+    }
+    /// A_U(t, s): the raw admissions of every node of N(s) at every layer
+    /// of T(t).
+    fn eroded(&self, time: f64, state: &State) -> Result<std::collections::BTreeSet<String>> {
+        let layers = admission_layers(self.value, time, true);
+        let nodes = match cell_neighbourhood(&self.value.domain, state) {
+            Ok(nodes) => nodes,
+            Err(error) if unsupported_operator(&error) || error.contains("value support") => {
+                return Ok(Default::default());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut admitted: Option<std::collections::BTreeSet<String>> = None;
+        for &layer in &layers {
+            for &node in &nodes {
+                let raw = self.raw(layer, node)?;
+                let next = match admitted {
+                    None => raw,
+                    Some(current) => current.intersection(&raw).cloned().collect(),
+                };
+                if next.is_empty() {
+                    return Ok(next);
+                }
+                admitted = Some(next);
+            }
+        }
+        Ok(admitted.unwrap_or_default())
     }
     fn admits(&self, time: f64, state: &State, id: &str) -> Result<bool> {
         if id == self.baseline || !(self.increases_risk)(state, id)? {
@@ -2059,18 +2349,7 @@ impl<'a, M: InformationModel> Gated<'a, M> {
         if let Some(admitted) = cached {
             return Ok(admitted);
         }
-        let risk = |name: &str| (self.increases_risk)(state, name);
-        let admitted = gate_admissions(
-            self.value,
-            self.restricted,
-            self.bound,
-            self.model,
-            time,
-            state,
-            self.review,
-            self.baseline,
-            &risk,
-        )?;
+        let admitted = self.eroded(time, state)?;
         let answer = admitted.contains(id);
         *self.last.borrow_mut() = Some((time, state.clone(), admitted));
         Ok(answer)
@@ -2118,6 +2397,14 @@ impl<M: InformationModel> InformationModel for Gated<'_, M> {
     }
     fn intervention_rank(&self, state: &State) -> Result<u64> {
         self.model.intervention_rank(state)
+    }
+    /// Every slice time of V̂ (and whatever the model itself needs): the
+    /// admission layers are V̂'s, so Û must have a slice at each of them
+    /// (see the lemma above).
+    fn required_times(&self) -> Result<Vec<f64>> {
+        let mut times = self.model.required_times()?;
+        times.extend(self.value.slices.iter().skip(1).map(|s| s.time));
+        Ok(times)
     }
 }
 

@@ -58,7 +58,13 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   value Û with the gate bound it was solved for, `qvi::Gated`): the
 ///   continuation the online decision ranks every candidate with; without
 ///   it no new risk is admitted.
-pub const STATE_VERSION: u32 = 11;
+/// - 12: the gated value Û is solved with eroded admissions (a risk action
+///   counts at a node only where every node sharing a cell with it admits
+///   it, at the adjacent slice times too) on a time grid containing every
+///   slice time of the released value, and the online gate also requires
+///   the admission at every interpolation stencil node; a Û of version 11
+///   would count on admissions the online gate now refuses.
+pub const STATE_VERSION: u32 = 12;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 

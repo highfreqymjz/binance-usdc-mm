@@ -2280,10 +2280,6 @@ impl qvi::InformationModel for SlotByLevel {
 /// Q̂_V(x, a) − Ŵ(x) > B_V + B_W; then every admission Û counts on at a
 /// stencil node of x is one the online gate grants at x.
 #[test]
-#[ignore = "review of 3ab3552: at an off-mesh state between a node where the gate admits the \
-            post and a node where it refuses, the interpolated gated value still counts on the \
-            post the online gate refuses there; the gated policy cycles for the whole session \
-            and falls below the no-new-risk value by more than 2(B_V + B_W)"]
 fn the_gated_value_between_an_admitting_and_a_refusing_node_is_not_worse_than_never_adding_risk() {
     let model = SlotByLevel;
     let domain = Domain {
