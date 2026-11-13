@@ -1,6 +1,10 @@
-//! Offline scenario runner. Usage: `mm-sim <taker-fee-millibp> [paths] [seconds]`.
-//! The maker fee is 0 (Binance USDC perpetual); the taker fee is a required
-//! input (1 bp = 1000). Results describe the simulated worlds only.
+//! Offline scenario runner. Usage:
+//! `mm-sim <taker-fee-millibp> <operating-cost-atoms-per-second> [paths] [seconds]`.
+//! The maker fee is 0 (Binance USDC perpetual); the taker fee (1 bp = 1000)
+//! and the operating cost (money atoms per second of session, 1 USDC = 1e6
+//! atoms) are required inputs, since both enter J = W_resolved - W_start -
+//! operating cost; both are printed with the results. Results describe the
+//! simulated worlds only.
 //!
 //! Every lower bound printed (3 per scenario plus 3 paired, over the whole
 //! matrix) uses the Bonferroni level `0.05 / (scenarios x 6)`, so the
@@ -20,23 +24,31 @@ fn usdc(atoms: f64) -> f64 {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 || args.len() > 4 {
-        return Err("usage: mm-sim <taker-fee-millibp> [paths] [seconds]".into());
+    if args.len() < 3 || args.len() > 5 {
+        return Err(
+            "usage: mm-sim <taker-fee-millibp> <operating-cost-atoms-per-second> [paths] [seconds]"
+                .into(),
+        );
     }
     let taker: i64 = args[1].parse().map_err(|_| "invalid taker fee")?;
+    let operating_cost: i128 = args[2]
+        .parse()
+        .ok()
+        .filter(|c: &i128| *c >= 0)
+        .ok_or("invalid operating cost: atoms per second, nonnegative")?;
     let paths: usize = args
-        .get(2)
+        .get(3)
         .map_or(Ok(40), |a| a.parse())
         .map_err(|_| "invalid paths")?;
     let seconds: u64 = args
-        .get(3)
+        .get(4)
         .map_or(Ok(60), |a| a.parse())
         .map_err(|_| "invalid seconds")?;
     let account = AccountSpec {
         contract: ContractSpec::usdc_linear(),
         fees: FeeRates::binance_usdc_perpetual(taker),
         start_cash_atoms: 0,
-        operating_cost_atoms_per_second: 0,
+        operating_cost_atoms_per_second: operating_cost,
     };
     println!(
         "mm-sim: simulated worlds only; not evidence of real profit; production policy not evaluated."
@@ -45,7 +57,7 @@ fn run() -> Result<(), String> {
     let family_alpha = 0.05;
     let alpha = per_test_alpha(family_alpha, scenarios.len())?;
     println!(
-        "maker fee 0, taker fee {taker} millibp, {paths} paths x {seconds} s per scenario, USDC per path"
+        "maker fee 0, taker fee {taker} millibp, operating cost {operating_cost} atoms/s, {paths} paths x {seconds} s per scenario, USDC per path"
     );
     println!(
         "lower bounds at one-sided level {alpha:.2e} each (family-wise {family_alpha} over all scenarios, Bonferroni); skewness-corrected t, approximate for skewed P&L"
