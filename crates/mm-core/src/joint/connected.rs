@@ -173,6 +173,61 @@ fn weighted_standard_error(paths: &[(usize, f64, f64)]) -> Option<f64> {
     }
     (variance.is_finite() && !groups.is_empty()).then(|| variance.sqrt())
 }
+/// One-sided Clopper-Pearson upper bound for a binomial probability: the p
+/// with P(Bin(n, p) <= k) = delta (1 when k = n). For every true p,
+/// P(p > U) <= delta. Solved by bisection on the binomial CDF, which is
+/// strictly decreasing in p.
+fn clopper_pearson_upper(hits: usize, n: usize, delta: f64) -> Result<f64> {
+    if n == 0 || hits > n || !(delta > 0.0 && delta < 1.0) {
+        return Err("invalid binomial confidence bound".into());
+    }
+    if hits == n {
+        return Ok(1.0);
+    }
+    let ln_choose: Vec<f64> = {
+        let mut out = vec![0.0; hits + 1];
+        for k in 1..=hits {
+            out[k] = out[k - 1] + ((n - k + 1) as f64).ln() - (k as f64).ln();
+        }
+        out
+    };
+    let cdf = |p: f64| -> f64 {
+        (0..=hits)
+            .map(|k| (ln_choose[k] + k as f64 * p.ln() + (n - k) as f64 * (-p).ln_1p()).exp())
+            .sum()
+    };
+    let (mut lo, mut hi) = (hits as f64 / n as f64, 1.0_f64);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if cdf(mid) > delta { lo = mid } else { hi = mid }
+    }
+    Ok(hi)
+}
+/// Upper confidence bound on the holdout risk-hit probability
+/// sum_h w_h p_h of a frozen policy: Clopper-Pearson per hypothesis at level
+/// delta/H and U = sum_h w_h U_h, so P(sum_h w_h p_h > U) <= delta (union
+/// bound). None when the holdout is not fully supported or has no paths.
+pub fn risk_upper_bound(holdout: &Holdout, delta: f64) -> Result<Option<f64>> {
+    if holdout.unsupported_paths != 0 || holdout.paths.is_empty() {
+        return Ok(None);
+    }
+    let mut groups: BTreeMap<usize, (f64, usize, usize)> = BTreeMap::new();
+    for p in &holdout.paths {
+        let g = groups.entry(p.hypothesis).or_insert((0.0, 0, 0));
+        g.0 += p.weight;
+        g.1 += 1;
+        g.2 += usize::from(p.risk_hit);
+    }
+    let level = delta / groups.len() as f64;
+    let mut upper = 0.0;
+    for (weight, n, hits) in groups.values() {
+        upper += weight * clopper_pearson_upper(*hits, *n, level)?;
+    }
+    Ok(Some(upper.min(1.0)))
+}
 /// Paired improvement of `challenger` over `baseline` on common holdout
 /// paths (same hypothesis, seed and weight in the same order).
 ///
@@ -251,6 +306,10 @@ pub struct Improvement {
     pub lower_bound_usdc: f64,
     /// Declared per-path range R of the paired difference used by the bound.
     pub range_usdc: f64,
+    /// Upper confidence bound (same level) on the selected root's holdout
+    /// risk-hit probability; at most the declared hit limit.
+    #[serde(default)]
+    pub risk_upper_bound: f64,
 }
 /// Choose between the status quo `roots[baseline]` and the other roots.
 ///
@@ -266,15 +325,24 @@ pub struct Improvement {
 /// "small gain, rare large loss" law it passed whenever no loss was drawn
 /// (SE = 0). A challenger with any unsupported holdout path, too few paths or
 /// a difference outside the range is not comparable and never wins.
+///
+/// Risk: the in-sample tree risk is as optimistic as the in-sample value (a
+/// continuation that sees its scenario's future can always cancel before a
+/// loss). A challenger is also admissible only when the Clopper-Pearson
+/// upper bound of its holdout hit probability at the same level delta
+/// (`risk_upper_bound`) is at most `hit_limit`, so a challenger whose true
+/// hit probability exceeds the limit replaces the baseline with probability
+/// at most delta. `hit_limit = 1` declares no hit limit.
 /// Returns the selected index and its improvement (None: baseline kept).
 pub fn select_root(
     roots: &[RootValue],
     baseline: usize,
     range_usdc: f64,
+    hit_limit: f64,
 ) -> Result<(usize, Option<Improvement>)> {
     let base = roots.get(baseline).ok_or("missing baseline root")?;
-    if !(range_usdc.is_finite() && range_usdc > 0.0) {
-        return Err("invalid paired comparison range".into());
+    if !(range_usdc.is_finite() && range_usdc > 0.0) || !(0.0..=1.0).contains(&hit_limit) {
+        return Err("invalid paired comparison range or hit limit".into());
     }
     if roots.len() == 1 {
         return Ok((baseline, None));
@@ -290,6 +358,12 @@ pub fn select_root(
         else {
             continue;
         };
+        let Some(risk) = risk_upper_bound(&r.holdout, delta)? else {
+            continue;
+        };
+        if risk > hit_limit {
+            continue;
+        }
         if lower > 0.0 && best.as_ref().is_none_or(|(b, _, _)| lower > *b) {
             best = Some((
                 lower,
@@ -300,6 +374,7 @@ pub fn select_root(
                     standard_error_usdc: se,
                     lower_bound_usdc: lower,
                     range_usdc,
+                    risk_upper_bound: risk,
                 },
             ));
         }
@@ -339,6 +414,9 @@ pub struct HoldoutPath {
     /// Posterior weight of the hypothesis divided by the holdout seed count.
     pub weight: f64,
     pub objective_usdc: f64,
+    /// The path breached the declared loss or margin limit (counted in
+    /// `Holdout.risk_frequency`).
+    pub risk_hit: bool,
 }
 #[derive(Clone)]
 struct Scenario {
@@ -809,7 +887,9 @@ pub fn solve(model: &HiddenModel, belief: &Belief, r: &Request, budget: &Budget)
         .position(|v| v.action == baseline)
         .ok_or("status-quo root rejected by the tree")?;
     // Declared per-path range of paired differences: the path loss limit.
-    let (index, improvement) = select_root(&roots, base, r.risk_loss_usdc)?;
+    // connected::Request declares no hit-probability limit (the tree is
+    // solved unconstrained); the bound is still computed and reported.
+    let (index, improvement) = select_root(&roots, base, r.risk_loss_usdc, 1.0)?;
     let selected = &roots[index];
     let (solution, holdout) = (selected.solution.clone(), selected.holdout.clone());
     Ok(Report {
@@ -906,13 +986,16 @@ pub(crate) fn assess(
             result.supported_paths += 1;
             let weight = h.weight / r.holdout_seeds.len() as f64;
             objective += weight * path.objective;
+            let risk_hit =
+                path.maximum_loss > r.risk_loss_usdc || path.minimum_margin_headroom < 0.0;
             result.paths.push(HoldoutPath {
                 hypothesis,
                 seed: *seed,
                 weight,
                 objective_usdc: path.objective,
+                risk_hit,
             });
-            if path.maximum_loss > r.risk_loss_usdc || path.minimum_margin_headroom < 0.0 {
+            if risk_hit {
                 risk += weight;
             }
         }
@@ -1017,6 +1100,7 @@ mod tests {
                 seed: 1000 + i as u64,
                 weight: w,
                 objective_usdc: *y,
+                risk_hit: false,
             })
             .collect();
         let objective = values.iter().sum::<f64>() * w;
@@ -1101,7 +1185,7 @@ mod tests {
                 root("keep", 0.0, sampled(&vec![0.0; s])),
                 root("post", 0.4, sampled(&values)),
             ];
-            let (i, improvement) = select_root(&roots, 0, 1.5).unwrap();
+            let (i, improvement) = select_root(&roots, 0, 1.5, 1.0).unwrap();
             counted += 1;
             if i == 1 {
                 wrong += 1;
@@ -1117,6 +1201,50 @@ mod tests {
         assert!(counted > reps / 2);
         assert!(rate < 0.02, "post selected in {rate} of draws");
         assert!(bias.abs() < 0.01, "selection bias {bias}");
+    }
+
+    /// Review counterexample for #14: in sample the policy always cancels
+    /// before a loss (hit frequency 0, so search_report admits it), but on
+    /// the holdout paths of the frozen policy half the paths breach the loss
+    /// limit. A challenger must not replace the status quo when the upper
+    /// confidence bound of its holdout hit frequency exceeds the mandate.
+    #[test]
+    fn holdout_risk_above_the_mandate_blocks_a_challenger() {
+        let s = 256;
+        let mut risky = sampled(&vec![0.9; s]);
+        for (i, p) in risky.paths.iter_mut().enumerate() {
+            p.risk_hit = i % 2 == 0;
+        }
+        risky.risk_frequency = Some(0.5);
+        let roots = vec![
+            root("keep", 0.0, sampled(&vec![0.0; s])),
+            root("post", 0.0, risky),
+        ];
+        assert_eq!(select_root(&roots, 0, 1.0, 0.05).unwrap().0, 0);
+        // Same challenger without hits is admitted under the same limit, and
+        // its reported bound is the one-hypothesis Clopper-Pearson bound
+        // 1 - delta^(1/S) for zero hits.
+        let mut safe = roots[1].holdout.clone();
+        for p in &mut safe.paths {
+            p.risk_hit = false;
+        }
+        let roots = vec![roots[0].clone(), root("post", 0.0, safe)];
+        let (i, d) = select_root(&roots, 0, 1.0, 0.05).unwrap();
+        assert_eq!(i, 1);
+        let u = d.unwrap().risk_upper_bound;
+        let exact = 1.0 - SELECTION_FAMILY_ERROR.powf(1.0 / s as f64);
+        assert!((u - exact).abs() < 1e-9, "{u} vs {exact}");
+        // Clopper-Pearson for k hits: P(Bin(n, U) <= k) = delta.
+        let u = clopper_pearson_upper(3, 40, 0.05).unwrap();
+        let cdf: f64 = (0..=3u32)
+            .map(|k| {
+                let c: f64 = (0..k)
+                    .map(|i| (40.0 - i as f64) / (i as f64 + 1.0))
+                    .product();
+                c * u.powi(k as i32) * (1.0 - u).powi(40 - k as i32)
+            })
+            .sum();
+        assert!((cdf - 0.05).abs() < 1e-9, "{cdf}");
     }
 
     /// Review counterexample for the normal-quantile rule: a challenger that
@@ -1140,7 +1268,7 @@ mod tests {
                     root("post", 0.5, sampled(&values)),
                 ];
                 // Declared range 5: every paired difference lies in [-5, 5].
-                if select_root(&roots, 0, 5.0).unwrap().0 == 1 {
+                if select_root(&roots, 0, 5.0, 1.0).unwrap().0 == 1 {
                     wrong += 1;
                 }
             }
@@ -1176,7 +1304,7 @@ mod tests {
             root("a", 5.0, shift(0.02)),
             root("b", 1.0, shift(0.5)),
         ];
-        let (i, improvement) = select_root(&roots, 0, 1.0).unwrap();
+        let (i, improvement) = select_root(&roots, 0, 1.0, 1.0).unwrap();
         assert_eq!(roots[i].action, "b");
         let d = improvement.unwrap();
         assert!((d.difference_usdc - 0.5).abs() < 1e-12);
@@ -1197,18 +1325,18 @@ mod tests {
             root("keep", 0.0, sampled(&pattern)),
             root("b", 1.0, sampled(&pattern.map(|x| x + 0.5))),
         ];
-        assert_eq!(select_root(&few, 0, 1.0).unwrap().0, 0);
+        assert_eq!(select_root(&few, 0, 1.0, 1.0).unwrap().0, 0);
         // A difference below -R contradicts the declared range: not comparable.
         let mut outside = shift(0.5);
         outside.paths[0].objective_usdc = -2.0;
         let roots = vec![root("keep", 0.0, base.clone()), root("c", 0.0, outside)];
-        assert_eq!(select_root(&roots, 0, 1.0).unwrap().0, 0);
+        assert_eq!(select_root(&roots, 0, 1.0, 1.0).unwrap().0, 0);
         // An unsupported challenger never wins, however large its mean.
         let mut broken = shift(10.0);
         broken.unsupported_paths = 1;
         broken.objective_usdc = None;
         let roots = vec![root("keep", 0.0, base), root("c", 0.0, broken)];
-        assert_eq!(select_root(&roots, 0, 1.0).unwrap().0, 0);
+        assert_eq!(select_root(&roots, 0, 1.0, 1.0).unwrap().0, 0);
     }
 
     /// Power check: a challenger with a real gain on a declared range is
@@ -1222,7 +1350,7 @@ mod tests {
             root("keep", 0.0, sampled(&vec![0.0; s])),
             root("post", 0.0, sampled(&gains)),
         ];
-        let (i, d) = select_root(&roots, 0, 2.0).unwrap();
+        let (i, d) = select_root(&roots, 0, 2.0, 1.0).unwrap();
         assert_eq!(i, 1);
         let d = d.unwrap();
         assert!(d.lower_bound_usdc > 0.0 && d.lower_bound_usdc < d.difference_usdc);
@@ -1338,7 +1466,7 @@ mod tests {
             Ok(exact(value))
         };
         let roots = root_values(&problem, truth).unwrap();
-        let (best, _) = select_root(&roots, 0, 1.0).unwrap();
+        let (best, _) = select_root(&roots, 0, 1.0, 1.0).unwrap();
         assert_eq!(roots[best].action, "keep");
         // Without the paired gate the highest holdout value wins; that is
         // still keep here because the values are exact.

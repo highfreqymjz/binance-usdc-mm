@@ -456,7 +456,14 @@ pub fn solve(
         );
     }
     let values: Vec<connected::RootValue> = entries.iter().map(|e| e.root.clone()).collect();
-    let (chosen, improvement) = connected::select_root(&values, base, first.risk_loss_usdc)?;
+    // The in-sample search_report(limits) check is as optimistic as the
+    // in-sample value; the holdout hit bound must also meet the mandate.
+    let (chosen, improvement) = connected::select_root(
+        &values,
+        base,
+        first.risk_loss_usdc,
+        limits.path_hit_probability,
+    )?;
     let entry = entries.swap_remove(chosen);
     let request = &schedules[entry.schedule];
     Ok(Proposal {
