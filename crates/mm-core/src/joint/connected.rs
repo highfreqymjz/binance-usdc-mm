@@ -120,67 +120,32 @@ pub(crate) fn root_values(
 }
 /// Family-wise one-sided error of replacing the status quo: the probability
 /// that some challenger with true paired improvement <= 0 is selected is at
-/// most this (Bonferroni over the declared challengers, normal approximation
-/// to the paired mean).
+/// most this, provided every paired path difference lies in the declared
+/// range [-R, R] (`select_root`). Bonferroni over the K - 1 challengers and
+/// over the hypotheses of each challenger; no normal approximation.
 pub const SELECTION_FAMILY_ERROR: f64 = 0.025;
-/// Standard normal quantile (Acklam's rational approximation, relative error
-/// below 1.2e-9 on (0, 1)).
-fn normal_quantile(p: f64) -> Result<f64> {
-    if !p.is_finite() || p <= 0.0 || p >= 1.0 {
-        return Err("normal quantile outside (0, 1)".into());
+/// Fewest holdout paths per hypothesis for a paired comparison (the
+/// empirical Bernstein bound needs S - 1 >= 1; below 4 it never certifies a
+/// gain smaller than the range anyway).
+pub const MINIMUM_HOLDOUT_PATHS: usize = 4;
+/// One-sided empirical Bernstein lower confidence bound (Maurer and Pontil
+/// 2009, Theorem 4, applied to (R - x)/(2R) in [0, 1]) for the mean of S
+/// i.i.d. values in [-R, R]: with probability at least 1 - delta,
+///   E[x] >= mean - sqrt(2 V ln(2/delta) / S) - 7 (2R) ln(2/delta) / (3 (S - 1)),
+/// V the sample variance with S - 1 in the denominator. Unlike
+/// mean - z SE it holds for every law on the range, including skewed ones
+/// where SE = 0 because no rare large loss was drawn.
+fn bernstein_lower_bound(values: &[f64], range: f64, delta: f64) -> Option<f64> {
+    let n = values.len();
+    if n < 2 || !(range.is_finite() && range > 0.0) || !(delta > 0.0 && delta < 1.0) {
+        return None;
     }
-    const A: [f64; 6] = [
-        -3.969683028665376e1,
-        2.209460984245205e2,
-        -2.759285104469687e2,
-        1.38357751867269e2,
-        -3.066479806614716e1,
-        2.506628277459239,
-    ];
-    const B: [f64; 5] = [
-        -5.447609879822406e1,
-        1.615858368580409e2,
-        -1.556989798598866e2,
-        6.680131188771972e1,
-        -1.328068155288572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784894002430293e-3,
-        -3.223964580411365e-1,
-        -2.400758277161838,
-        -2.549732539343734,
-        4.374664141464968,
-        2.938163982698783,
-    ];
-    const D: [f64; 4] = [
-        7.784695709041462e-3,
-        3.224671290700398e-1,
-        2.445134137142996,
-        3.754408661907416,
-    ];
-    let tail = |q: f64| {
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    };
-    Ok(if p < 0.02425 {
-        tail((-2.0 * p.ln()).sqrt())
-    } else if p > 1.0 - 0.02425 {
-        -tail((-2.0 * (-p).ln_1p()).sqrt())
-    } else {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    })
-}
-/// z such that a challenger replaces the status quo only when its paired
-/// holdout improvement exceeds z standard errors:
-/// z = Phi^-1(1 - SELECTION_FAMILY_ERROR / challengers).
-pub fn standard_errors_required(challengers: usize) -> Result<f64> {
-    if challengers == 0 {
-        return Err("no challenger to compare".into());
-    }
-    normal_quantile(1.0 - SELECTION_FAMILY_ERROR / challengers as f64)
+    let s = n as f64;
+    let mean = values.iter().sum::<f64>() / s;
+    let variance = values.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / (s - 1.0);
+    let log = (2.0 / delta).ln();
+    let width = 2.0 * range;
+    Some(mean - (2.0 * variance * log / s).sqrt() - 7.0 * width * log / (3.0 * (s - 1.0)))
 }
 /// Standard error of the weighted holdout mean sum_i w_i y_i, where the paths
 /// of hypothesis h are S_h i.i.d. seeds of equal weight w_h / S_h:
@@ -209,12 +174,29 @@ fn weighted_standard_error(paths: &[(usize, f64, f64)]) -> Option<f64> {
     (variance.is_finite() && !groups.is_empty()).then(|| variance.sqrt())
 }
 /// Paired improvement of `challenger` over `baseline` on common holdout
-/// paths (same hypothesis, seed and weight in the same order), as
-/// (mean, standard error). The paired differences d_i = y_i^c - y_i^b are
-/// i.i.d. over seeds within a hypothesis whatever the coupling between the two
-/// rollouts, so `weighted_standard_error` applies to them. None when either is
-/// not fully supported or the error is not estimable.
-pub fn paired_improvement(challenger: &Holdout, baseline: &Holdout) -> Result<Option<(f64, f64)>> {
+/// paths (same hypothesis, seed and weight in the same order).
+///
+/// The paired differences d_i = y_i^c - y_i^b are i.i.d. over seeds within
+/// a hypothesis h whatever the coupling between the two rollouts, and the
+/// target is D = sum_h w_h E[d | h]. A difference above the declared range R
+/// is clipped to R (E[min(d, R)] <= E[d], so a lower bound on the clipped
+/// mean bounds D from below); a difference below -R contradicts the declared
+/// range and makes the pair not comparable. Each hypothesis gets the
+/// Bernstein bound L_h at level delta/H, and
+///   L = sum_h w_h L_h <= D   with probability >= 1 - delta
+/// (union bound over the H hypotheses). Returns (weighted mean, paired
+/// standard error, L); None when either holdout is not fully supported, a
+/// hypothesis has fewer than MINIMUM_HOLDOUT_PATHS paths, or the range is
+/// violated.
+pub fn paired_improvement(
+    challenger: &Holdout,
+    baseline: &Holdout,
+    range: f64,
+    delta: f64,
+) -> Result<Option<(f64, f64, f64)>> {
+    if !(range.is_finite() && range > 0.0) || !(delta > 0.0 && delta < 1.0) {
+        return Err("invalid paired comparison range or level".into());
+    }
     if challenger.unsupported_paths != 0
         || baseline.unsupported_paths != 0
         || challenger.objective_usdc.is_none()
@@ -226,15 +208,37 @@ pub fn paired_improvement(challenger: &Holdout, baseline: &Holdout) -> Result<Op
         return Err("holdout paths are not paired".into());
     }
     let mut d = Vec::with_capacity(baseline.paths.len());
+    let mut groups: BTreeMap<usize, (f64, Vec<f64>)> = BTreeMap::new();
     let mut mean = 0.0;
     for (c, b) in challenger.paths.iter().zip(&baseline.paths) {
         if c.hypothesis != b.hypothesis || c.seed != b.seed || c.weight != b.weight {
             return Err("holdout paths are not paired".into());
         }
-        mean += b.weight * (c.objective_usdc - b.objective_usdc);
-        d.push((b.hypothesis, b.weight, c.objective_usdc - b.objective_usdc));
+        let diff = c.objective_usdc - b.objective_usdc;
+        if !diff.is_finite() || diff < -range {
+            return Ok(None);
+        }
+        mean += b.weight * diff;
+        d.push((b.hypothesis, b.weight, diff));
+        let g = groups.entry(b.hypothesis).or_insert((0.0, Vec::new()));
+        g.0 += b.weight;
+        g.1.push(diff.min(range));
     }
-    Ok(weighted_standard_error(&d).map(|se| (mean, se)))
+    let Some(se) = weighted_standard_error(&d) else {
+        return Ok(None);
+    };
+    let level = delta / groups.len() as f64;
+    let mut lower = 0.0;
+    for (weight, values) in groups.values() {
+        if values.len() < MINIMUM_HOLDOUT_PATHS {
+            return Ok(None);
+        }
+        let Some(l) = bernstein_lower_bound(values, range, level) else {
+            return Ok(None);
+        };
+        lower += weight * l;
+    }
+    Ok(Some((mean, se, lower)))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Improvement {
@@ -242,35 +246,50 @@ pub struct Improvement {
     /// Holdout mean of (selected - baseline) on common paths.
     pub difference_usdc: f64,
     pub standard_error_usdc: f64,
-    /// The replacement rule: difference > standard_errors_required * SE.
-    pub standard_errors_required: f64,
+    /// Distribution-free lower confidence bound on the improvement at level
+    /// SELECTION_FAMILY_ERROR / (K - 1); the replacement rule is bound > 0.
+    pub lower_bound_usdc: f64,
+    /// Declared per-path range R of the paired difference used by the bound.
+    pub range_usdc: f64,
 }
 /// Choose between the status quo `roots[baseline]` and the other roots.
 ///
 /// Selecting the maximum of K noisy holdout means is itself biased:
 /// `E[max_k V_hat_k] >= max_k E[V_hat_k]`, so the winner's reported value is
 /// optimistic and a worse root wins often when holdout samples are few. A
-/// challenger therefore replaces the baseline only when its paired
-/// improvement D_hat over the baseline satisfies D_hat - z SE(D_hat) > 0
-/// with z = `standard_errors_required(K - 1)`; among those, the largest
-/// lower bound D_hat - z SE wins. A challenger with any unsupported holdout
-/// path, or without an estimable error, is not comparable and never wins.
+/// challenger therefore replaces the baseline only when the empirical
+/// Bernstein lower bound on its paired improvement at level
+/// delta = SELECTION_FAMILY_ERROR / (K - 1) is positive (`paired_improvement`
+/// with the declared range `range_usdc`); among those, the largest lower
+/// bound wins. The earlier rule D_hat - z SE > 0 with a normal quantile was
+/// not valid: with few paths the t tail is heavier, and for the typical
+/// "small gain, rare large loss" law it passed whenever no loss was drawn
+/// (SE = 0). A challenger with any unsupported holdout path, too few paths or
+/// a difference outside the range is not comparable and never wins.
 /// Returns the selected index and its improvement (None: baseline kept).
-pub fn select_root(roots: &[RootValue], baseline: usize) -> Result<(usize, Option<Improvement>)> {
+pub fn select_root(
+    roots: &[RootValue],
+    baseline: usize,
+    range_usdc: f64,
+) -> Result<(usize, Option<Improvement>)> {
     let base = roots.get(baseline).ok_or("missing baseline root")?;
+    if !(range_usdc.is_finite() && range_usdc > 0.0) {
+        return Err("invalid paired comparison range".into());
+    }
     if roots.len() == 1 {
         return Ok((baseline, None));
     }
-    let z = standard_errors_required(roots.len() - 1)?;
+    let delta = SELECTION_FAMILY_ERROR / (roots.len() - 1) as f64;
     let mut best: Option<(f64, usize, Improvement)> = None;
     for (i, r) in roots.iter().enumerate() {
         if i == baseline {
             continue;
         }
-        let Some((mean, se)) = paired_improvement(&r.holdout, &base.holdout)? else {
+        let Some((mean, se, lower)) =
+            paired_improvement(&r.holdout, &base.holdout, range_usdc, delta)?
+        else {
             continue;
         };
-        let lower = mean - z * se;
         if lower > 0.0 && best.as_ref().is_none_or(|(b, _, _)| lower > *b) {
             best = Some((
                 lower,
@@ -279,7 +298,8 @@ pub fn select_root(roots: &[RootValue], baseline: usize) -> Result<(usize, Optio
                     baseline: base.action.clone(),
                     difference_usdc: mean,
                     standard_error_usdc: se,
-                    standard_errors_required: z,
+                    lower_bound_usdc: lower,
+                    range_usdc,
                 },
             ));
         }
@@ -788,14 +808,15 @@ pub fn solve(model: &HiddenModel, belief: &Belief, r: &Request, budget: &Budget)
         .iter()
         .position(|v| v.action == baseline)
         .ok_or("status-quo root rejected by the tree")?;
-    let (index, improvement) = select_root(&roots, base)?;
+    // Declared per-path range of paired differences: the path loss limit.
+    let (index, improvement) = select_root(&roots, base, r.risk_loss_usdc)?;
     let selected = &roots[index];
     let (solution, holdout) = (selected.solution.clone(), selected.holdout.clone());
     Ok(Report {
         kernel_sha256: model.fingerprint()?, belief_sha256: hash(belief)?,
         request_sha256: hash(r)?, problem: tree.problem, solution,
         rejected: tree.rejected, rollouts, holdout, roots, baseline, improvement,
-        semantics: "empirical scheduled-observation tree; status-quo root replaced only by a significant paired holdout improvement of a frozen continuation; in-sample values are optimistic; no statistical certificate".into(),
+        semantics: "empirical scheduled-observation tree; status-quo root replaced only when a distribution-free (empirical Bernstein, declared range) lower bound on the paired holdout improvement of a frozen continuation is positive; in-sample values are optimistic; no statistical certificate".into(),
     })
 }
 
@@ -1044,9 +1065,9 @@ mod tests {
     /// value is mean_g (hold_g ? -0.265 : -0.05) < 0. With S = 16 holdout
     /// paths, taking the larger holdout mean picks post in about 23% of draws
     /// and its reported value is biased up by about +0.047 (independent python
-    /// check: 23.2%, +0.0469). The paired gate D_hat > z SE (z = 1.96 for one
-    /// challenger) must pick post in under 2% of draws, with selection bias
-    /// `E[V_hat_sel - V_sel]` below 0.01 (python: 0.44%, +0.002).
+    /// check: 23.2%, +0.0469). The paired lower-bound gate (range R = 1.5
+    /// covers every difference) must pick post in under 2% of draws, with
+    /// selection bias `E[V_hat_sel - V_sel]` below 0.01.
     #[test]
     fn paired_gate_removes_the_holdout_winners_curse() {
         let mut rng = Random::new(17);
@@ -1080,13 +1101,13 @@ mod tests {
                 root("keep", 0.0, sampled(&vec![0.0; s])),
                 root("post", 0.4, sampled(&values)),
             ];
-            let (i, improvement) = select_root(&roots, 0).unwrap();
+            let (i, improvement) = select_root(&roots, 0, 1.5).unwrap();
             counted += 1;
             if i == 1 {
                 wrong += 1;
                 bias += roots[1].holdout.objective_usdc.unwrap() - truth;
                 let d = improvement.unwrap();
-                assert!(d.difference_usdc > d.standard_errors_required * d.standard_error_usdc);
+                assert!(d.lower_bound_usdc > 0.0);
             } else {
                 assert!(improvement.is_none());
             }
@@ -1098,13 +1119,48 @@ mod tests {
         assert!(bias.abs() < 0.01, "selection bias {bias}");
     }
 
+    /// Review counterexample for the normal-quantile rule: a challenger that
+    /// gains +0.01 on 99% of paths and loses 5 on 1% has true mean -0.0401 < 0
+    /// (strictly worse than keep). When no losing path is drawn all paired
+    /// differences equal 0.01, SE = 0 and mean - z SE > 0 passes; with S = 16
+    /// that happens with probability 0.99^16 = 85%. The declared family error
+    /// SELECTION_FAMILY_ERROR must hold for this bounded, skewed law too.
+    #[test]
+    fn skewed_small_gain_large_loss_challenger_is_not_selected() {
+        let mut rng = Random::new(23);
+        for s in [2usize, 4, 16, 64, 256] {
+            let reps = 2000;
+            let mut wrong = 0usize;
+            for _ in 0..reps {
+                let values: Vec<f64> = (0..s)
+                    .map(|_| if rng.uniform() < 0.99 { 0.01 } else { -5.0 })
+                    .collect();
+                let roots = vec![
+                    root("keep", 0.0, sampled(&vec![0.0; s])),
+                    root("post", 0.5, sampled(&values)),
+                ];
+                // Declared range 5: every paired difference lies in [-5, 5].
+                if select_root(&roots, 0, 5.0).unwrap().0 == 1 {
+                    wrong += 1;
+                }
+            }
+            let rate = wrong as f64 / reps as f64;
+            assert!(
+                rate <= SELECTION_FAMILY_ERROR,
+                "S={s}: post selected in {rate}"
+            );
+        }
+    }
+
     /// Two challengers whose in-sample order is the reverse of their holdout
     /// order: `a` looks best in sample, `b` is clearly best on holdout. The
     /// choice must follow the paired holdout improvement, and the reported
-    /// standard error must be the paired one.
+    /// bound must be the empirical Bernstein bound of the paired differences.
     #[test]
     fn root_choice_follows_paired_holdout_not_in_sample_order() {
-        let base = sampled(&[0.0, 0.1, -0.1, 0.05, -0.05, 0.0, 0.1, -0.1]);
+        let pattern = [0.0, 0.1, -0.1, 0.05, -0.05, 0.0, 0.1, -0.1];
+        let s = 64;
+        let base = sampled(&(0..s).map(|i| pattern[i % 8]).collect::<Vec<_>>());
         let shift = |by: f64| {
             sampled(
                 &base
@@ -1120,23 +1176,56 @@ mod tests {
             root("a", 5.0, shift(0.02)),
             root("b", 1.0, shift(0.5)),
         ];
-        let (i, improvement) = select_root(&roots, 0).unwrap();
+        let (i, improvement) = select_root(&roots, 0, 1.0).unwrap();
         assert_eq!(roots[i].action, "b");
         let d = improvement.unwrap();
         assert!((d.difference_usdc - 0.5).abs() < 1e-12);
-        // Paired differences are 0.5 +- 0.01: SE = sqrt(s2 / 8).
-        let s2 = 8.0 * 0.01_f64.powi(2) / 7.0;
-        assert!((d.standard_error_usdc - (s2 / 8.0).sqrt()).abs() < 1e-12);
-        assert!((d.standard_errors_required - standard_errors_required(2).unwrap()).abs() < 1e-15);
-        // z for two challengers: Phi^-1(1 - 0.0125) = 2.2414.
-        assert!((d.standard_errors_required - 2.241_402_727).abs() < 1e-6);
-        assert!((standard_errors_required(1).unwrap() - 1.959_963_985).abs() < 1e-6);
+        // Paired differences are 0.5 +- 0.01 (32 each): V = 64 * 1e-4 / 63,
+        // delta = 0.025 / 2 challengers, one hypothesis, width 2R = 2.
+        let v = 64.0 * 0.01_f64.powi(2) / 63.0;
+        let log = (2.0 / 0.0125_f64).ln();
+        let lower = 0.5 - (2.0 * v * log / 64.0).sqrt() - 7.0 * 2.0 * log / (3.0 * 63.0);
+        assert!(
+            (d.lower_bound_usdc - lower).abs() < 1e-12,
+            "{}",
+            d.lower_bound_usdc
+        );
+        assert!(d.lower_bound_usdc > 0.0);
+        assert!((d.standard_error_usdc - (v / 64.0).sqrt()).abs() < 1e-12);
+        // The same gain on 8 paths cannot be certified on a range of 1.
+        let few = vec![
+            root("keep", 0.0, sampled(&pattern)),
+            root("b", 1.0, sampled(&pattern.map(|x| x + 0.5))),
+        ];
+        assert_eq!(select_root(&few, 0, 1.0).unwrap().0, 0);
+        // A difference below -R contradicts the declared range: not comparable.
+        let mut outside = shift(0.5);
+        outside.paths[0].objective_usdc = -2.0;
+        let roots = vec![root("keep", 0.0, base.clone()), root("c", 0.0, outside)];
+        assert_eq!(select_root(&roots, 0, 1.0).unwrap().0, 0);
         // An unsupported challenger never wins, however large its mean.
         let mut broken = shift(10.0);
         broken.unsupported_paths = 1;
         broken.objective_usdc = None;
         let roots = vec![root("keep", 0.0, base), root("c", 0.0, broken)];
-        assert_eq!(select_root(&roots, 0).unwrap().0, 0);
+        assert_eq!(select_root(&roots, 0, 1.0).unwrap().0, 0);
+    }
+
+    /// Power check: a challenger with a real gain on a declared range is
+    /// selected once enough holdout paths exist.
+    #[test]
+    fn bounded_real_gain_is_selected_with_enough_paths() {
+        let mut rng = Random::new(31);
+        let s = 256;
+        let gains: Vec<f64> = (0..s).map(|_| 0.5 + rng.uniform()).collect();
+        let roots = vec![
+            root("keep", 0.0, sampled(&vec![0.0; s])),
+            root("post", 0.0, sampled(&gains)),
+        ];
+        let (i, d) = select_root(&roots, 0, 2.0).unwrap();
+        assert_eq!(i, 1);
+        let d = d.unwrap();
+        assert!(d.lower_bound_usdc > 0.0 && d.lower_bound_usdc < d.difference_usdc);
     }
 
     /// Review counterexample. Root: keep (value 0) or post. After posting,
@@ -1249,7 +1338,7 @@ mod tests {
             Ok(exact(value))
         };
         let roots = root_values(&problem, truth).unwrap();
-        let (best, _) = select_root(&roots, 0).unwrap();
+        let (best, _) = select_root(&roots, 0, 1.0).unwrap();
         assert_eq!(roots[best].action, "keep");
         // Without the paired gate the highest holdout value wins; that is
         // still keep here because the values are exact.

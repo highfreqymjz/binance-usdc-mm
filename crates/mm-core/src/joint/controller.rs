@@ -251,8 +251,8 @@ pub struct Proposal {
     /// Holdout of the incumbent: the status-quo root of the first schedule.
     #[serde(default)]
     pub baseline_holdout: connected::Holdout,
-    /// Paired holdout improvement over the incumbent with its standard
-    /// error; None when the incumbent is retained.
+    /// Paired holdout improvement over the incumbent with its lower
+    /// confidence bound; None when the incumbent is retained.
     #[serde(default)]
     pub improvement: Option<connected::Improvement>,
     /// Number of leading schedules whose every root action was compared.
@@ -273,8 +273,10 @@ pub struct Proposal {
 /// with the root fixed, frozen, and valued on the disjoint `holdout_seeds`
 /// (unbiased for the frozen policy). The maximum of those holdout means is
 /// still optimistic, so the incumbent (the status-quo root of the first
-/// schedule) is replaced only by a significant paired holdout improvement
-/// (`connected::select_root`), on holdout seeds common to every schedule.
+/// schedule) is replaced only when a distribution-free lower confidence
+/// bound on the paired holdout improvement is positive
+/// (`connected::select_root`, range `risk_loss_usdc`), on holdout seeds
+/// common to every schedule.
 ///
 /// Completeness: a schedule counts only when every root action has been
 /// searched and valued; each root reserves at least one policy evaluation
@@ -454,7 +456,7 @@ pub fn solve(
         );
     }
     let values: Vec<connected::RootValue> = entries.iter().map(|e| e.root.clone()).collect();
-    let (chosen, improvement) = connected::select_root(&values, base)?;
+    let (chosen, improvement) = connected::select_root(&values, base, first.risk_loss_usdc)?;
     let entry = entries.swap_remove(chosen);
     let request = &schedules[entry.schedule];
     Ok(Proposal {

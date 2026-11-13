@@ -208,7 +208,7 @@ fn controller_refuses_a_proposal_when_a_root_was_not_compared() {
 
 /// With enough budget every root is compared against the status quo on the
 /// paired holdout paths; the proposal reports the baseline holdout and keeps
-/// the status quo unless a challenger is significantly better.
+/// the status quo unless a challenger's improvement has a positive lower bound.
 #[test]
 fn controller_compares_every_root_with_the_status_quo() {
     use mm_core::joint::{connected, controller};
@@ -229,12 +229,18 @@ fn controller_compares_every_root_with_the_status_quo() {
         None => assert_eq!(chosen, "keep"),
         Some(d) => {
             assert_eq!(d.baseline, "keep");
-            assert!(d.difference_usdc > d.standard_errors_required * d.standard_error_usdc);
-            let paired =
-                connected::paired_improvement(&proposal.holdout, &proposal.baseline_holdout)
-                    .unwrap()
-                    .unwrap();
+            assert!(d.lower_bound_usdc > 0.0);
+            assert_eq!(d.range_usdc, request.risk_loss_usdc);
+            let paired = connected::paired_improvement(
+                &proposal.holdout,
+                &proposal.baseline_holdout,
+                d.range_usdc,
+                connected::SELECTION_FAMILY_ERROR,
+            )
+            .unwrap()
+            .unwrap();
             assert!((paired.0 - d.difference_usdc).abs() < 1e-12);
+            assert!((paired.2 - d.lower_bound_usdc).abs() < 1e-12);
         }
     }
     let report = connected::solve(&model, &belief, &request, &budget).unwrap();
