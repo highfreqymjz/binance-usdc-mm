@@ -73,6 +73,43 @@ pub enum FeatureObservation {
     /// which is never compared against the receipt.
     Conditioned,
 }
+/// The observation contract on its own (audit B3): online
+/// [`Artifact::condition`] and offline scoring and fitting
+/// ([`super::observed_training::score`]) both condition a propagated
+/// posterior through this function, so training and inference read the same
+/// information. `observed[i]` is the received value of bound feature `i`
+/// (None: not observed); conditioned coordinates take it, predicted ones
+/// must agree within their tolerance.
+pub fn condition_values(
+    model: &Model,
+    rules: &[FeatureObservation],
+    information: &qvi::State,
+    observed: &[Option<f64>],
+) -> Result<qvi::State> {
+    if rules.len() != observed.len() {
+        return Err("feature observation rule dimension mismatch".into());
+    }
+    let mut next = information.clone();
+    let offset = model.hidden_states - 1;
+    for (i, (observed, rule)) in observed.iter().zip(rules).enumerate() {
+        let Some(observed) = observed else { continue };
+        let coordinate = next
+            .coordinates
+            .get_mut(offset + i)
+            .ok_or("continuous information state dimension mismatch")?;
+        // A NaN distance is never within tolerance.
+        let agrees = |tolerance: f64| (*coordinate - observed).abs() <= tolerance;
+        if let FeatureObservation::Predicted { tolerance } = rule
+            && !agrees(*tolerance)
+        {
+            return Err(
+                "received feature outside joint reset/continuous observation support".into(),
+            );
+        }
+        *coordinate = *observed;
+    }
+    Ok(next)
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Artifact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,14 +241,28 @@ impl Artifact {
             &name,
         )))
     }
-    fn rule(&self, feature: usize) -> FeatureObservation {
-        self.binding
-            .observation
-            .get(feature)
-            .cloned()
-            .unwrap_or(FeatureObservation::Predicted { tolerance: 0.0 })
+    /// The observation rule of every bound feature, the legacy default
+    /// (exact prediction) filled in where the binding states none.
+    pub fn observation_rules(&self) -> Vec<FeatureObservation> {
+        (0..self.binding.features.len())
+            .map(|i| {
+                self.binding
+                    .observation
+                    .get(i)
+                    .cloned()
+                    .unwrap_or(FeatureObservation::Predicted { tolerance: 0.0 })
+            })
+            .collect()
     }
     /// Received value of every bound feature; None for unobserved resources.
+    /// The offline exporter records exactly these values with each batch.
+    pub fn observed_features(
+        &self,
+        state: &EngineState,
+        delivered: &Delivered,
+    ) -> Result<Vec<Option<f64>>> {
+        self.observed(state, delivered)
+    }
     fn observed(&self, state: &EngineState, delivered: &Delivered) -> Result<Vec<Option<f64>>> {
         let mut values = Vec::with_capacity(self.binding.features.len());
         for feature in &self.binding.features {
@@ -324,26 +375,12 @@ impl Artifact {
         information: &qvi::State,
         delivered: &Delivered,
     ) -> Result<qvi::State> {
-        let mut next = information.clone();
-        let offset = self.model.hidden_states - 1;
-        for (i, observed) in self.observed(state, delivered)?.into_iter().enumerate() {
-            let Some(observed) = observed else { continue };
-            let coordinate = next
-                .coordinates
-                .get_mut(offset + i)
-                .ok_or("continuous information state dimension mismatch")?;
-            // A NaN distance is never within tolerance.
-            let agrees = |tolerance: f64| (*coordinate - observed).abs() <= tolerance;
-            if let FeatureObservation::Predicted { tolerance } = self.rule(i)
-                && !agrees(tolerance)
-            {
-                return Err(
-                    "received feature outside joint reset/continuous observation support".into(),
-                );
-            }
-            *coordinate = observed;
-        }
-        Ok(next)
+        condition_values(
+            &self.model,
+            &self.observation_rules(),
+            information,
+            &self.observed(state, delivered)?,
+        )
     }
     /// Deterministic causal prior after start, outage or restart: hidden law and
     /// unobserved coordinates from the release, spent path-risk resources from

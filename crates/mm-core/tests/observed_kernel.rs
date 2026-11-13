@@ -193,12 +193,14 @@ fn observed_fit_recovers_poisson_rate_from_events_and_censoring() {
             end: i as f64 * 0.5,
             flow: "keep".into(),
             label: Some("public_batch".into()),
+            features: vec![],
         })
         .collect::<Vec<_>>();
     received.push(Received {
         end: 5.5,
         flow: "keep".into(),
         label: None,
+        features: vec![],
     });
     let request = observed_training::Request {
         initial: model,
@@ -209,6 +211,8 @@ fn observed_fit_recovers_poisson_rate_from_events_and_censoring() {
             },
             start: 0.,
             received,
+            observation: vec![],
+            initial_features: vec![],
         }],
         parameters: vec![RateField {
             constraint: mm_core::joint::observed_training::Constraint::Nonnegative,
@@ -746,8 +750,11 @@ fn observed_fitting_supports_scheduled_categories_without_arrival_density() {
                     }
                     .into(),
                 ),
+                features: vec![],
             })
             .collect(),
+        observation: vec![],
+        initial_features: vec![],
     }];
     let fitted = observed_training::fit(&observed_training::Request {
         initial: model,
