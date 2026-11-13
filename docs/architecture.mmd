@@ -1,0 +1,181 @@
+```mermaid
+%% Architecture: Kraken / Binance unified market-making system
+%% Covers all crates, modules, adapters, data flow, and control plane.
+
+flowchart TD
+    %% ===== External boundary =====
+    subgraph EXT ["External venues / network"]
+        KRAKEN_API["Kraken Futures API\nREST + WebSocket\n(futures.kraken.com)"]
+        BINANCE_API["Binance USDC-M API\nREST + WebSocket\n(fapi.binance.com / fstream.binance.com)"]
+        NET["Network / TLS / DNS\nmio::Poll event-driven I/O\n(no fixed-interval polling)"]
+    end
+
+    %% ===== Application entry =====
+    subgraph APP ["exchange-connectors (default binary)"]
+        CLI["CLI entry (main.rs)\nquery / capture / serve / model /\nreplay / watchdog / control /\nwal-verify / wal-checkpoint /\nevidence-report / wal-bench"]
+        DAEMON["Daemon service (daemon.rs)\nsingle-writer evidence service\nConfigFile validation, WALs,\ncheckpoints, group commit, overload,\nclock-jump detection, stop-file"]
+    end
+
+    %% ===== Core service layers =====
+    subgraph SVC ["Service / scheduling / execution"]
+        SESSION["Session (session.rs)\natomic adapter→core ingest,\nhealth, model ingress,\nreconciliation, private/public frames"]
+        DRIVER["Driver (driver.rs)\nsingle-owner scheduler,\nfencing lease, deadman renewal,\nclock check (Binance)"]
+        EXEC["Execution (execution.rs)\norder send gate, durable-before-send,\nWireRequest encoding (Kraken/Binance),\nasync dispatch worker, response settle"]
+        BROKER["Broker / Service\nquery & connection service requests,\nshared request budget admission"]
+        AUTOREC["auto_recovery\naccount/order/fill reconciliation\ncoverage, convergence, halts"]
+        WATCHDOG["watchdog\nindependent emergency takeover\n(fencing term, Cancel/Reduce only)"]
+        BOOTSTRAP["bootstrap\nexclusive scopes, transport drain"]
+        CONTROL["control socket\ntyped owner requests (status/frame/\nevent/order_evidence)"]
+        SIGNALS["signals\nSIGTERM/SIGINT → stop-file semantics"]
+        NETWORK["network\nhalt file, throttle stop,\ncompliance halt arming"]
+    end
+
+    %% ===== Market data =====
+    subgraph MKT ["Market data / observation"]
+        MARKET_ADAPTER["MarketAdapter (market.rs)\ncanonical book decode,\nsnapshot/delta validation,\nsequence/epoch continuity"]
+        OBS_BRIDGE["observation_bridge\nstateless projection of committed\ncanonical state → Delivered\n(mark/reference/index separated)"]
+        HEALTH["health\nmulti-dimensional feed health:\nbook/trade/reference/private/account/model"]
+    end
+
+    %% ===== Adapters =====
+    subgraph ADAPTERS ["Extensible adapter contract (adapter.rs / registry.rs)"]
+        REG["AdapterRegistry\nkeyed lookup, no venue-name branches\nin core logic"]
+        KRK_ADAPTER["KrakenAdapter\n(key: kraken)"]
+        BIN_ADAPTER["BinanceAdapter\n(key: binance)"]
+        SYN_ADAPTER["SyntheticAdapter\n(key: synthetic, test-only)"]
+    end
+
+    %% ===== Shared core =====
+    subgraph CORE ["mm-core (shared kernel, exchange-neutral)"]
+        ENGINE["Engine (engine.rs)\nsingle-writer WAL transaction boundary,\nstate apply, commands, orders,\nhealth, safety, exit tiers"]
+        CONTRACTS["contracts\nContract / FeeSchedule / SupportDomain\nModelRelease / ReleaseBuild / Capabilities"]
+        FACTS["facts / input\ncanonical market facts (Snapshot,\nDelta, Trade, Mark, Ticker, BookInvalid)\nFrame envelope"]
+        LEDGER["ledger\nexact cash/position accounting,\nfee handling, residuals"]
+        ORDERS["orders\nOrder FSM, pending states,\ngenerations, terminal orders"]
+        RISK["risk / safety\nRiskMandate, brackets,\nprice band gate, fee gate,\nsafe-exit validation"]
+        JOURNAL["journal\nWAL: append, resume, checkpoints,\nsegment rotation, archive, prune,\ntorn-tail repair, hash chain"]
+        REQ_BUDGET["request_budget / service\nshared IP/account/connection budgets,\natomic reservations, UNKNOWN retention,\ncooldown, throttle"]
+        FENCING["fencing / handoff / recovery\nAuthority, monotonic clock samples,\nrecovery lease, stop-exit"]
+        ACTIONS["actions"]
+        STATUS["status"]
+    end
+
+    %% ===== Joint model =====
+    subgraph JOINT ["mm-core::joint (offline model / QVI)"]
+        HAWKES["hawkes / ctmc\nobservation-scale joint kernel,\nexponential kernels, CTMC uniformization"]
+        BELIEF["belief_qvi / inference\nlocal joint Bayesian filter,\nposterior over local hidden states"]
+        QVI["qvi / qvi_runtime / decision\nbounded Bellman / SMDP solver,\nAction Advantage Q(S,a)-Q(S,Keep),\nerror bounds, artifact"]
+        CONTROLLER["controller / compile / artifact\nmodel artifact compile,\nfingerprinting, identity"]
+        MARKET["market / queue_lift / execution_lift\nqueue & execution conditioning"]
+        WEALTH["wealth / outcome\nwealth attachment, path risk"]
+        NUMERIC["numeric / certificate\nnumerical error bounds,\noperator/policy certificates"]
+        JOB["job / training / observed_training\noffline fit/compile/solve jobs\n(no online training)"]
+        SMDP["smdp / observable\nfinite-belief observable SMDP\n(reference capability)"]
+        ADAPTIVE["adaptive / anytime / parametric\nbounded search, adaptive horizon,\ncooperative deadlines"]
+    end
+
+    %% ===== Supporting crates =====
+    subgraph SUPPORT ["Supporting crates"]
+        TRADING_TYPES["trading-types\nexact integer atoms,\nUnits (tick/lot/decimals), rules,\nPriceBand, LimitRules"]
+        BINANCE_PROTO["binance-protocol\nBinance wire decoding\n(depth, aggTrade, mark, private)"]
+        MM_SIM["mm-sim\nsynthetic market simulation &\nfault injection (test-only)\nmatching engine, scenarios,\noracle, generators"]
+    end
+
+    %% ===== Examples / scripts / deploy =====
+    subgraph TOOLING ["Examples, scripts, deploy"]
+        EXAMPLES["examples/\nservice configs (kraken/binance),\nconnection fixtures, model fixtures,\nrelease-build, synthetic data"]
+        SCRIPTS["scripts/\nsmoke.sh, evaluate_design_scenarios.py,\nverify_architecture_decisions.py,\nverify_qvi_contract_examples.py,\naccount_economics.rs"]
+        DEPLOY["deploy/\nmm-install.sh, mm-mkconfig.py,\nmm-preflight.sh, mm-report.py,\nmm-shadow-run, systemd units,\npreflight/mkconfig/report tests"]
+    end
+
+    %% ===== Data flow: market in =====
+    KRAKEN_API --> NET
+    BINANCE_API --> NET
+    NET --> MARKET_ADAPTER
+    MARKET_ADAPTER --> SESSION
+    SESSION --> ENGINE
+
+    %% ===== Data flow: adapter ↔ stream =====
+    REG --> KRK_ADAPTER
+    REG --> BIN_ADAPTER
+    REG --> SYN_ADAPTER
+    KRK_ADAPTER -.-> |stream::run| NET
+    BIN_ADAPTER -.-> |stream::run| NET
+    SYN_ADAPTER -.-> |fixture| NET
+
+    %% ===== Control plane =====
+    CLI --> DAEMON
+    CLI --> SESSION
+    CLI --> DRIVER
+    CLI --> EXEC
+    CLI --> WATCHDOG
+    CLI --> CONTROL
+    DAEMON --> SESSION
+    DAEMON --> DRIVER
+    DAEMON --> EXEC
+    SESSION --> DRIVER
+    SESSION --> EXEC
+    SESSION --> BROKER
+    SESSION --> AUTOREC
+    DRIVER --> EXEC
+    DRIVER --> BROKER
+    DRIVER --> AUTOREC
+    DRIVER --> WATCHDOG
+    DRIVER --> BOOTSTRAP
+    EXEC --> NET
+    BROKER --> NET
+    AUTOREC --> NET
+    WATCHDOG --> NET
+    CONTROL <--> DAEMON
+    SIGNALS --> DAEMON
+    NETWORK --> DAEMON
+
+    %% ===== Observation / model path =====
+    ENGINE --> OBS_BRIDGE
+    OBS_BRIDGE --> HEALTH
+    HEALTH --> SESSION
+    SESSION --> JOINT
+    JOINT --> SESSION
+
+    %% ===== Core internal =====
+    ENGINE --> CONTRACTS
+    ENGINE --> FACTS
+    ENGINE --> LEDGER
+    ENGINE --> ORDERS
+    ENGINE --> RISK
+    ENGINE --> JOURNAL
+    ENGINE --> REQ_BUDGET
+    ENGINE --> FENCING
+    ENGINE --> ACTIONS
+    ENGINE --> STATUS
+    CONTRACTS --> JOINT
+    JOINT --> ENGINE
+
+    %% ===== Tooling =====
+    EXAMPLES --> DAEMON
+    SCRIPTS --> CORE
+    DEPLOY --> DAEMON
+
+    %% ===== Styling =====
+    classDef external fill:#f9f,stroke:#333,stroke-width:2px
+    classDef app fill:#bbf,stroke:#333,stroke-width:2px
+    classDef svc fill:#dfd,stroke:#333,stroke-width:2px
+    classDef mkt fill:#fdd,stroke:#333,stroke-width:2px
+    classDef adapter fill:#ffd,stroke:#333,stroke-width:2px
+    classDef core fill:#dcf,stroke:#333,stroke-width:2px
+    classDef joint fill:#fdf,stroke:#333,stroke-width:2px
+    classDef support fill:#ddd,stroke:#333
+    classDef tooling fill:#efe,stroke:#333
+
+    class KRAKEN_API,BINANCE_API,NET external
+    class CLI,DAEMON app
+    class SESSION,DRIVER,EXEC,BROKER,AUTOREC,WATCHDOG,BOOTSTRAP,CONTROL,SIGNALS,NETWORK svc
+    class MARKET_ADAPTER,OBS_BRIDGE,HEALTH mkt
+    class REG,KRK_ADAPTER,BIN_ADAPTER,SYN_ADAPTER adapter
+    class ENGINE,CONTRACTS,FACTS,LEDGER,ORDERS,RISK,JOURNAL,REQ_BUDGET,FENCING,ACTIONS,STATUS core
+    class HAWKES,BELIEF,QVI,CONTROLLER,MARKET,WEALTH,NUMERIC,JOB,SMDP,ADAPTIVE joint
+    class TRADING_TYPES,BINANCE_PROTO,MM_SIM support
+    class EXAMPLES,SCRIPTS,DEPLOY tooling
+
+    linkStyle default stroke-width:1px,fill:none,stroke:#666
+```
