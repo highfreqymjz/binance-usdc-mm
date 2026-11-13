@@ -191,6 +191,39 @@ enum Mode {
         #[arg(long)]
         report: PathBuf,
     },
+    /// Offline: adverse selection of hypothetical passive orders on a
+    /// record_l2.py Kraken Futures recording (decompressed ndjson, `-` for
+    /// stdin). Writes the estimate, and the kernel's fee gate table naming
+    /// the estimate file's sha256. Never connects or authenticates.
+    MarkoutEstimate {
+        /// `passive_replay::EstimatePlan`.
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        l2: PathBuf,
+        /// New file for the estimate.
+        #[arg(long)]
+        output: PathBuf,
+        /// New file for the `core.fee_gate.adverse_selection` table.
+        #[arg(long)]
+        gate: PathBuf,
+    },
+    /// Offline: paired baselines on one record_l2.py Kraken Futures
+    /// recording: no-trade, fixed-spread, inventory-sensitive and the
+    /// gated rule with one cost basis, with block bootstrap intervals of the
+    /// paired differences. Upper bound (no own queue or impact).
+    PairedBaseline {
+        /// `passive_replay::PairedOptions`.
+        #[arg(long)]
+        options: PathBuf,
+        #[arg(long)]
+        l2: PathBuf,
+        /// Admission table (`markout-estimate --gate`) for the gated rule.
+        #[arg(long)]
+        gate: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Offline: replay a public recording (an evidence WAL, or one
     /// record_l2.py source file as decompressed ndjson, `-` for stdin)
     /// through the session and write observed training sequences with each
@@ -537,6 +570,80 @@ fn run() -> Result<()> {
                 *through,
             )?;
             write_json(&mut std::io::stdout().lock(), &written)
+        }
+        Mode::MarkoutEstimate {
+            plan,
+            l2,
+            output,
+            gate,
+        } => {
+            use exchange_connectors::{passive_replay, training_export::Hashed};
+            let plan: passive_replay::EstimatePlan =
+                serde_json::from_slice(&read_bounded(plan, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let name = l2.display().to_string();
+            let source: Box<dyn std::io::Read> = if name == "-" {
+                Box::new(std::io::stdin().lock())
+            } else {
+                Box::new(std::fs::File::open(l2).map_err(|e| e.to_string())?)
+            };
+            let mut hashed = Hashed::new(source);
+            let (mut estimate, _) = passive_replay::estimate(
+                std::io::BufReader::with_capacity(1 << 20, &mut hashed),
+                &plan,
+            )?;
+            estimate.inputs = vec![hashed.finish(&name)];
+            let bytes = serde_json::to_vec_pretty(&estimate).map_err(|e| e.to_string())?;
+            std::io::Write::write_all(&mut create(output)?, &bytes).map_err(|e| e.to_string())?;
+            let table = passive_replay::gate_of(&bytes)?;
+            write_json(&mut create(gate)?, &table)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "estimate_sha256": table.estimate_sha256,
+                    "samples": estimate.sampling.samples,
+                    "gate_cells": table.cells.len(),
+                }),
+            )
+        }
+        Mode::PairedBaseline {
+            options,
+            l2,
+            gate,
+            output,
+        } => {
+            use exchange_connectors::passive_replay::{self, Strategy};
+            let options: passive_replay::PairedOptions =
+                serde_json::from_slice(&read_bounded(options, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let table: Option<mm_core::joint::adverse_selection::GateTable> = gate
+                .as_ref()
+                .map(|g| {
+                    serde_json::from_slice(&read_bounded(g, cli.maximum_bytes)?)
+                        .map_err(|e| e.to_string())
+                })
+                .transpose()?;
+            let mut strategies = vec![
+                Strategy::NoTrade,
+                Strategy::FixedSpread,
+                Strategy::InventorySensitive,
+            ];
+            if table.is_some() {
+                strategies.push(Strategy::Gated);
+            }
+            let source: Box<dyn std::io::Read> = if l2.as_os_str() == "-" {
+                Box::new(std::io::stdin().lock())
+            } else {
+                Box::new(std::fs::File::open(l2).map_err(|e| e.to_string())?)
+            };
+            let report = passive_replay::paired(
+                std::io::BufReader::with_capacity(1 << 20, source),
+                &options,
+                &strategies,
+                table.as_ref(),
+            )?;
+            write_json(&mut create(output)?, &report)?;
+            Ok(())
         }
         Mode::CalibrateRelease {
             plan,

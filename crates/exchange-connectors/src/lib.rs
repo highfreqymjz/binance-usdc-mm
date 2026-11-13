@@ -170,6 +170,7 @@ pub mod observation_bridge;
 pub mod wal_bench;
 
 pub mod evidence_report;
+pub mod passive_replay;
 pub mod release_calibration;
 pub mod training_export;
 
