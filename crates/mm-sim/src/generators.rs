@@ -131,24 +131,26 @@ impl ModelConsistentGenerator {
 
 impl MarketGenerator for ModelConsistentGenerator {
     fn generate(&mut self, end: SimTime) -> Result<Vec<GenEvent>> {
+        // Clocks run in continuous seconds (the rates are per second); event
+        // times are rounded to nanoseconds only when written out.
         let mut events = Vec::new();
         let mut now = self.time;
-        let mut next_arrival = now.0 as f64 + self.exponential(self.config.arrival_rate);
-        let mut next_trade = now.0 as f64 + self.exponential(self.config.trade_rate);
+        let start = now.seconds();
+        let mut next_arrival = start + self.exponential(self.config.arrival_rate);
+        let mut next_trade = start + self.exponential(self.config.trade_rate);
 
-        while now.0 < end.0 {
-            let dt_ns = end.0 as f64 - now.0 as f64;
+        loop {
             let next_event_time = next_arrival.min(next_trade);
-            if next_event_time > now.0 as f64 + dt_ns {
+            let t = SimTime::from_seconds(next_event_time)?;
+            if t.0 >= end.0 {
                 now = end;
                 break;
             }
-            now = SimTime(next_event_time.round() as u64);
+            now = t;
             self.world.set_time(now);
             self.time = now;
 
             if next_arrival <= next_trade {
-                // Order arrival / cancellation.
                 let side = if self.unit_interval() < 0.5 { 1 } else { -1 };
                 let kind = if self.unit_interval() < 0.8 {
                     EventKind::Add
@@ -175,7 +177,7 @@ impl MarketGenerator for ModelConsistentGenerator {
                     quantity,
                     id: self.world.next_id,
                 });
-                next_arrival = now.0 as f64 + self.exponential(self.config.arrival_rate);
+                next_arrival += self.exponential(self.config.arrival_rate);
             } else {
                 // Aggressive trade consuming the book.
                 let side = if self.unit_interval() < 0.5 { 1 } else { -1 };
@@ -192,7 +194,7 @@ impl MarketGenerator for ModelConsistentGenerator {
                     quantity,
                     id: self.world.next_id,
                 });
-                next_trade = now.0 as f64 + self.exponential(self.config.trade_rate);
+                next_trade += self.exponential(self.config.trade_rate);
             }
         }
         self.time = now;
@@ -457,5 +459,40 @@ impl MarketGenerator for AdversarialGenerator {
 
     fn apply(&mut self, event: &GenEvent) -> Result<()> {
         self.inner.apply(event)
+    }
+}
+
+#[cfg(test)]
+mod time_unit_tests {
+    use super::*;
+
+    /// One simulated millisecond at 70 events/s should take ~0.07 events on
+    /// average and return immediately. The old code added seconds to
+    /// nanoseconds, so the clock never advanced and `generate` never returned.
+    #[test]
+    fn one_millisecond_of_g1_returns_and_advances_time() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut g = ModelConsistentGenerator::new(GeneratorConfig::default()).unwrap();
+            let events = g.generate(SimTime(1_000_000)).unwrap();
+            let _ = tx.send((events.len(), g.time().0));
+        });
+        let (count, time) = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("generate(1 ms) did not return within 2 s");
+        assert!(count < 50, "{count} events in 1 ms");
+        assert_eq!(time, 1_000_000);
+    }
+
+    /// Event counts scale with seconds: 50/s + 20/s over 10 s is about 700.
+    #[test]
+    fn g1_event_rate_is_per_second() {
+        let mut g = ModelConsistentGenerator::new(GeneratorConfig::default()).unwrap();
+        let events = g.generate(SimTime(10 * crate::NANOS_PER_SECOND)).unwrap();
+        let n = events.len() as f64;
+        // Poisson(700): five standard deviations is about 132.
+        assert!((n - 700.0).abs() < 132.0, "{n} events in 10 s");
+        assert!(events.windows(2).all(|w| w[0].t.0 <= w[1].t.0));
+        assert!(events.last().unwrap().t.0 > 9 * crate::NANOS_PER_SECOND);
     }
 }
