@@ -18,6 +18,31 @@ pub struct EventWindow {
     pub initial_mark_context: Option<MarkContext>,
     pub events: Vec<ExactEvent>,
     pub weight: f64,
+    /// Recording time resolution in seconds (the larger of the timestamp
+    /// granularity and the execution latency, design 5.2). Memory decay is
+    /// constrained to beta_k <= 1/time_resolution: a kernel faster than the
+    /// record granularity is not identified by the data.
+    pub time_resolution: f64,
+}
+/// Largest identifiable decay rate over a training set: 1/max resolution.
+fn decay_cap(resolutions: impl Iterator<Item = f64>) -> Result<f64> {
+    let mut worst = 0.0_f64;
+    for r in resolutions {
+        if !r.is_finite() || r <= 0.0 {
+            return Err("training window needs a positive time resolution".into());
+        }
+        worst = worst.max(r);
+    }
+    if worst == 0.0 {
+        return Err("training window needs a positive time resolution".into());
+    }
+    Ok(1.0 / worst)
+}
+fn check_decay(p: &Parameters, cap: f64) -> Result<()> {
+    if p.beta.iter().any(|b| *b > cap) {
+        return Err("memory decay faster than the recording resolution".into());
+    }
+    Ok(())
 }
 fn encode(p: &Parameters) -> Vec<f64> {
     let mut x = p.beta.iter().map(|b| b.ln()).collect::<Vec<_>>();
@@ -101,10 +126,13 @@ pub fn fit_exact(
     {
         return Err("invalid event training data".into());
     }
+    let cap = decay_cap(windows.iter().map(|w| w.time_resolution))?;
+    check_decay(initial, cap)?;
     let start = encode(initial);
     let fit = minimize(&start, options, |x| {
         let p = decode(initial, x)?;
         p.validate(budget.tolerance, budget.iterations)?;
+        check_decay(&p, cap)?;
         let mut nll = 0.0;
         for w in windows {
             nll += w.weight
@@ -491,6 +519,8 @@ pub struct MarketWindow {
     pub end: f64,
     pub events: Vec<MarketStep>,
     pub weight: f64,
+    /// As `EventWindow::time_resolution`.
+    pub time_resolution: f64,
 }
 pub fn market_path_nll(
     p: &Parameters,
@@ -527,18 +557,33 @@ pub fn market_path_nll(
             }
             Ok(total)
         };
+    // Predictable intensity, as in `exact_nll_with_context`: records sharing a
+    // timestamp are scored at the left limit (memory and book before the
+    // batch) and excite only strictly later times; the FIFO book itself is
+    // updated sequentially because the allocation law is physical.
+    let mut batch_market = market.clone();
+    let mut pending: Vec<(usize, super::hawkes::Mark)> = Vec::new();
     for step in &w.events {
         let e = &step.event;
         if e.time > w.end {
             return Err("augmented event after cutoff".into());
         }
-        nll += integrated(&market, &memory, e.time)?;
-        memory.advance(p, e.time)?;
+        if e.time < memory.time {
+            return Err("noncausal augmented event".into());
+        }
+        if e.time > memory.time {
+            for (channel, mark) in pending.drain(..) {
+                memory.excite(p, channel, &mark)?;
+            }
+            nll += integrated(&market, &memory, e.time)?;
+            memory.advance(p, e.time)?;
+            batch_market = market.clone();
+        }
         let c = p
             .channels
             .get(e.channel)
             .ok_or("invalid augmented channel")?;
-        let rate = super::market::conditioned_rates(p, &memory, &market)?[e.channel];
+        let rate = super::market::conditioned_rates(p, &memory, &batch_market)?[e.channel];
         let lp = super::market::mark_log_probability(&market, c.kind, &c.marks, &e.mark)?;
         if rate <= 0.0 || !lp.is_finite() {
             return Err("unsupported augmented marked event".into());
@@ -555,8 +600,14 @@ pub fn market_path_nll(
             return Err("augmented path violates shared matching/allocation law".into());
         }
         nll -= rate.ln() + lp + probability.ln();
-        memory.excite(p, e.channel, &e.mark)?;
+        if e.mark.quantity <= 0 {
+            return Err("invalid event mark".into());
+        }
+        pending.push((e.channel, e.mark.clone()));
         market = step.after.clone();
+    }
+    for (channel, mark) in pending.drain(..) {
+        memory.excite(p, channel, &mark)?;
     }
     nll += integrated(&market, &memory, w.end)?;
     if !nll.is_finite() {
@@ -582,9 +633,12 @@ pub fn fit_market(
     {
         return Err("invalid augmented training contract".into());
     }
+    let cap = decay_cap(windows.iter().map(|w| w.time_resolution))?;
+    check_decay(initial, cap)?;
     let fit = minimize(&encode(initial), options, |x| {
         let p = decode(initial, x)?;
         p.validate(budget.tolerance, budget.iterations)?;
+        check_decay(&p, cap)?;
         let mut nll = 0.0;
         for w in windows {
             nll += w.weight * market_path_nll(&p, w, cancel, budget)?;
@@ -599,4 +653,118 @@ pub fn fit_market(
                     .sum::<f64>())
     })?;
     Ok((decode(initial, &fit.parameters)?, fit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::joint::hawkes::{ExactEvent, Mark, Memory, tests::single};
+
+    /// Ogata thinning for the single-channel test kernel (unit marks).
+    pub(crate) fn simulate(p: &Parameters, end: f64, seed: u64) -> Vec<f64> {
+        let mut rng = Random::new(seed);
+        let mut memory = Memory::empty(p, 0.0).unwrap();
+        let mark = Mark {
+            quantity: 1,
+            offset: 0,
+        };
+        let mut times = Vec::new();
+        loop {
+            let upper = memory.rates(p, &[1.0]).unwrap()[0];
+            let t = memory.time + rng.exponential(upper).unwrap();
+            if t >= end {
+                return times;
+            }
+            memory.advance(p, t).unwrap();
+            if rng.uniform() * upper < memory.rates(p, &[1.0]).unwrap()[0] {
+                memory.excite(p, 0, &mark).unwrap();
+                times.push(t);
+            }
+        }
+    }
+    pub(crate) fn window(times: &[f64], end: f64, resolution: f64) -> EventWindow {
+        EventWindow {
+            origin: 0.0,
+            end,
+            initial_features: vec![1.0],
+            initial_mark_context: None,
+            events: times
+                .iter()
+                .map(|t| ExactEvent {
+                    time: *t,
+                    channel: 0,
+                    mark: Mark {
+                        quantity: 1,
+                        offset: 0,
+                    },
+                    features_after: vec![1.0],
+                    mark_context_after: None,
+                })
+                .collect(),
+            weight: 1.0,
+            time_resolution: resolution,
+        }
+    }
+    pub(crate) fn budget() -> Budget {
+        Budget {
+            events: 100_000,
+            states: 1000,
+            iterations: 1000,
+            tolerance: 1e-9,
+        }
+    }
+    pub(crate) fn options(iterations: usize) -> FitOptions {
+        FitOptions {
+            iterations,
+            initial_step: 0.5,
+            parameter_tolerance: 1e-3,
+            objective_tolerance: 1e-6,
+        }
+    }
+
+    /// Millisecond-rounded timestamps (many exact ties) of a true Hawkes path
+    /// with mu=1, A=0.5, beta=2. Under the predictable likelihood with the
+    /// resolution cap beta <= 1/delta the objective is bounded below on a
+    /// compact decay range, so the fit has a finite optimum, and it lands near
+    /// the generating values instead of at the timestamp granularity.
+    #[test]
+    fn millisecond_ties_give_a_finite_optimum_near_the_truth() {
+        let truth = single(1.0, 0.5, 2.0, 1.0);
+        let end = 3000.0;
+        let times: Vec<f64> = simulate(&truth, end, 7)
+            .into_iter()
+            .map(|t| (t * 1e3).floor() / 1e3)
+            .collect();
+        let ties = times.windows(2).filter(|w| w[0] == w[1]).count();
+        assert!(ties > 0, "rounded data should contain exact ties");
+        let start = single(1.0, 0.2, 1.0, 1.0);
+        let (fitted, fit) = fit_exact(
+            &start,
+            &[window(&times, end, 1e-3)],
+            0.0,
+            &options(200),
+            &budget(),
+        )
+        .unwrap();
+        assert!(fit.objective.is_finite());
+        let beta = fitted.beta[0];
+        // With unit marks only the branching ratio n = A*g, g = 1/(1+scale),
+        // is identified (A and mark_scale trade off); the truth is n = 0.25.
+        let n = fitted.excitation[0][0][0] / (1.0 + fitted.channels[0].mark_scale);
+        assert!(beta <= 1e3, "decay must respect the resolution cap: {beta}");
+        assert!((beta - 2.0).abs() < 0.6, "beta {beta} far from 2");
+        assert!((n - 0.25).abs() < 0.05, "branching {n} far from 0.25");
+        // A candidate faster than the record resolution is rejected outright.
+        let fast = single(1.0, 0.5, 2e3, 1.0);
+        assert!(
+            fit_exact(
+                &fast,
+                &[window(&times, end, 1e-3)],
+                0.0,
+                &options(1),
+                &budget()
+            )
+            .is_err()
+        );
+    }
 }

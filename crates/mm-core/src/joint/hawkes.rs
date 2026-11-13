@@ -420,6 +420,15 @@ pub fn exact_nll(
 
 /// Initial support covers the no-event exposure; each event supplies the next
 /// interval support. Missing cancellation context is an error, not an approximation.
+///
+/// The intensity is the predictable (left-continuous) one,
+///   lambda_e(t) = mu_e(x(t-)) + sum_{j,k} A_ejk h_jk(t-),
+///   h_jk(t-) = sum_{t_i < t, channel j} beta_k g_i exp(-beta_k (t - t_i)),
+/// with a STRICT inequality: records sharing one timestamp (a batch at the
+/// recording resolution) are all scored at the left limit and excite only
+/// later times. Exciting them sequentially would charge -ln(mu + A beta g) to
+/// the second record of a tie, which is unbounded below in beta while its
+/// compensator cost stays below A g, so the likelihood had no maximiser.
 pub fn exact_nll_with_context(
     p: &Parameters,
     initial_features: &[f64],
@@ -434,24 +443,42 @@ pub fn exact_nll_with_context(
     });
     let mut memory = Memory::empty(p, origin)?;
     let mut features = initial_features.to_vec();
+    // Left-limit baseline features of the current timestamp batch.
+    let mut batch_features = features.clone();
+    let mut pending: Vec<(usize, Mark)> = Vec::new();
     let mut nll = 0.0;
     for event in events {
         if event.time > end {
             return Err("training event after cutoff".into());
         }
-        let enabled = context.enabled(p)?;
-        nll += memory.integrated_rate_enabled(p, &features, event.time, &enabled)?;
-        memory.advance(p, event.time)?;
+        if event.time < memory.time {
+            return Err("training events are not time ordered".into());
+        }
+        if event.time > memory.time {
+            // Time moves strictly forward: the previous batch now excites.
+            for (channel, mark) in pending.drain(..) {
+                memory.excite(p, channel, &mark)?;
+            }
+            let enabled = context.enabled(p)?;
+            nll += memory.integrated_rate_enabled(p, &features, event.time, &enabled)?;
+            memory.advance(p, event.time)?;
+            batch_features = features.clone();
+        }
         let rate = *memory
-            .rates(p, &features)?
+            .rates(p, &batch_features)?
             .get(event.channel)
             .ok_or("unknown training channel")?;
+        // Mark support is physical and sequential (a tied cancellation cannot
+        // remove liquidity an earlier tied record already removed).
         let lp = context.log_probability(p, event.channel, &event.mark)?;
         if rate <= 0.0 || !lp.is_finite() {
             return Err("unsupported event in likelihood".into());
         }
         nll -= rate.ln() + lp;
-        memory.excite(p, event.channel, &event.mark)?;
+        if event.mark.quantity <= 0 || event.channel >= p.channels.len() {
+            return Err("invalid event mark".into());
+        }
+        pending.push((event.channel, event.mark.clone()));
         features = event.features_after.clone();
         context = event
             .mark_context_after
@@ -459,6 +486,9 @@ pub fn exact_nll_with_context(
             .unwrap_or_else(|| MarkContext {
                 bounds: vec![None; p.channels.len()],
             });
+    }
+    for (channel, mark) in pending.drain(..) {
+        memory.excite(p, channel, &mark)?;
     }
     nll += memory.integrated_rate_enabled(p, &features, end, &context.enabled(p)?)?;
     Ok(nll)
@@ -496,6 +526,74 @@ impl MarkContext {
         match &self.bounds[channel] {
             Some(b) => c.marks.bounded_log_probability(mark, b),
             None => Ok(c.marks.log_probability(mark)),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// One self-exciting channel, constant baseline mu = cap*sigmoid(0) = cap/2,
+    /// a single kernel with integrated mass `a`, and unit marks with
+    /// g = 1/(1+mark_scale).
+    pub(crate) fn single(mu: f64, a: f64, beta: f64, mark_scale: f64) -> Parameters {
+        Parameters {
+            beta: vec![beta],
+            excitation: vec![vec![vec![a]]],
+            channels: vec![Channel {
+                kind: EventKind::ConsumeBid,
+                cap: 2.0 * mu,
+                weights: vec![0.0],
+                mark_scale,
+                marks: MarkLaw {
+                    bins: vec![MarkBin {
+                        lower: 1,
+                        upper: 1,
+                        offset: 0,
+                        probability: 0.5,
+                    }],
+                    tail_start: 2,
+                    tail_probability: 0.5,
+                    tail_success: 0.5,
+                    tail_offset: 0,
+                },
+            }],
+        }
+    }
+    fn unit(time: f64) -> ExactEvent {
+        ExactEvent {
+            time,
+            channel: 0,
+            mark: Mark {
+                quantity: 1,
+                offset: 0,
+            },
+            features_after: vec![1.0],
+            mark_context_after: None,
+        }
+    }
+
+    /// Two events recorded at the same instant. The intensity is predictable
+    /// (left-continuous): lambda(t) = mu + sum_{t_i < t} a*beta*g*exp(-beta(t-t_i)),
+    /// strict inequality, so a tied event cannot excite its partner. Then
+    ///   NLL = mu*T - 2 ln mu + 2 a g (1 - exp(-beta (T - t))) - 2 ln F(mark)
+    /// which is bounded in beta. The sequential update instead charged
+    /// -ln(mu + a beta g) for the second event, unbounded below as beta grows.
+    #[test]
+    fn tied_timestamps_do_not_excite_each_other() {
+        let (mu, a, scale, t, end) = (1.0, 0.5, 1.0, 1.0, 2.0);
+        let g = 1.0 / (1.0 + scale);
+        let lp = (0.5_f64).ln();
+        for beta in [1.0, 1e2, 1e4, 1e6, 1e9] {
+            let p = single(mu, a, beta, scale);
+            let nll = exact_nll(&p, &[1.0], 0.0, end, &[unit(t), unit(t)]).unwrap();
+            let exact =
+                mu * end - 2.0 * mu.ln() + 2.0 * a * g * (-(-beta * (end - t)).exp_m1()) - 2.0 * lp;
+            assert!(
+                (nll - exact).abs() < 1e-9,
+                "beta {beta}: {nll} vs predictable {exact}"
+            );
         }
     }
 }
