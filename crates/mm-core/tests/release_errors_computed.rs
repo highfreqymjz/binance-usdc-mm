@@ -104,6 +104,7 @@ fn a_computed_term_that_under_reports_its_measured_change_is_refused() {
             compared_points: 4,
             observed_change: 0.5,
             factor: 2.0,
+            exit: None,
         },
     };
     assert!(truncation(1.0).validate().is_ok());

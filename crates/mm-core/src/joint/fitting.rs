@@ -1436,6 +1436,7 @@ mod tests {
                 iterations: 40,
                 ..options()
             },
+            split_time: None,
             time_resolution: 1e-3,
             execution_latency: 0.0,
         };
@@ -1477,6 +1478,7 @@ mod tests {
             mark_edges: vec![2, 3],
             cap_multiple: 5.0,
             holdout_fraction: 0.3,
+            split_time: None,
             options: FitOptions {
                 iterations,
                 ..options()

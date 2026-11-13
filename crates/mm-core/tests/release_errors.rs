@@ -179,7 +179,7 @@ fn an_unknown_error_input_builds_a_release_that_adds_no_risk() {
             .artifact
             .value
             .error
-            .paired_difference_bound()
+            .total()
             .is_none()
     );
     release.validate().unwrap();

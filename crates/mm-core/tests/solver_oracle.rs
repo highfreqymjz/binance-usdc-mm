@@ -50,7 +50,7 @@ mod support;
 
 use mm_core::joint::{
     belief_qvi::{Affine, FlowSpec, InterventionSpec, MarkedObservation, Reset},
-    compile::{DeclaredBound, ErrorEstimation, ModeSpec, Program, estimate_release_errors},
+    compile::{DeclaredBound, ErrorEstimation, Estimate, ModeSpec, Program, estimate_release_errors},
     control::{Action, Command, Plan},
     controller::Identity,
     market::OrderKey,
@@ -143,11 +143,11 @@ fn release_declaring(program: &Program, money: f64) -> Released {
         &program.numerical,
         &ErrorEstimation {
             maximum_nodes: 1 << 22,
-            action_restriction: declared(),
-            belief_compression: declared(),
-            statistical: declared(),
-            structural: declared(),
-            event_tail: declared(),
+            action_restriction: Estimate::Declared(declared()),
+            belief_compression: Estimate::Declared(declared()),
+            statistical: Estimate::Declared(declared()),
+            structural: Estimate::Declared(declared()),
+            event_tail: Estimate::Declared(declared()),
         },
     )
     .unwrap();
@@ -394,6 +394,10 @@ fn finite_program(
         baseline_action: "keep".into(),
         expires_ns: u64::MAX,
         maximum_review_seconds: review,
+        edge_accounting: None,
+        edge_taper: vec![],
+        clock: None,
+        edge_wealth: vec![],
     }
 }
 fn finite_state(mode: usize, x: f64) -> State {
@@ -876,6 +880,10 @@ fn program_c(cells: usize, dt: f64) -> Program {
         baseline_action: "keep".into(),
         expires_ns: u64::MAX,
         maximum_review_seconds: C_REVIEW,
+        edge_accounting: None,
+        edge_taper: vec![],
+        clock: None,
+        edge_wealth: vec![],
     }
 }
 fn belief_state(p: f64) -> State {

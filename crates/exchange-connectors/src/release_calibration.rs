@@ -300,6 +300,7 @@ pub fn hawkes_request(
         cap_multiple: h.cap_multiple,
         holdout_fraction,
         options: h.options.clone(),
+        split_time: None,
         time_resolution: timestamp_resolution(&times)?,
         execution_latency: h.execution_latency_seconds,
     })
@@ -776,6 +777,7 @@ pub(crate) mod tests {
         let mut other = plan.clone();
         other.resets[0].side = -1;
         assert!(adverse_selection_resets(&other, &bytes).is_err());
+    }
 }
 
 #[cfg(test)]

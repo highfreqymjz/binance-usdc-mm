@@ -149,6 +149,7 @@ fn offline_per_batch_log_likelihood_equals_the_live_kernel() {
                 label: label.map(str::to_owned),
                 received: d.clone(),
                 options: options(),
+                now_ns: None,
                 log_likelihood: None,
             })
             .unwrap();

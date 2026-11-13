@@ -1279,6 +1279,7 @@ fn program_fit_does_not_ridge_scheduled_batch_weights() {
             tolerance: 1e-9,
         },
         maximum_intervals: 8,
+        split_time: None,
         options: FitOptions {
             iterations: 400,
             initial_step: 0.5,

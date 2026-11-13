@@ -6,6 +6,7 @@
 //! verified against the live venue.
 use crate::observation_bridge::ModelRelease;
 use mm_core::engine::Config;
+use mm_core::joint::controller::fingerprint;
 use std::collections::BTreeMap;
 
 /// A test-only error budget: every term declared as `money`, with a
@@ -81,5 +82,6 @@ pub(crate) fn posting(config: &Config, _side: i8, _price: i64, lots: i64) -> Mod
     fitted.mark_drift_bound = 0.0;
     let built = release_template::program(&input, &fitted).unwrap();
     let release = template::with_adverse(built, 5.0).build().unwrap();
-    release.validate().unwrap()
+    release.validate().unwrap();
+    release
 }

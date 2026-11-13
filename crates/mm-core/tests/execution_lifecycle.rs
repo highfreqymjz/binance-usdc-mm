@@ -39,6 +39,7 @@ fn health(engine: &mut Engine, now: u64) {
         mark_price: 1005,
         equity: 10_000_000,
         free_margin: 10_000_000,
+        position_equity: None,
         reconciled_position: state.ledger.position,
         facts_version: state.health.as_ref().map_or(0, |h| h.facts_version) + state.sequence + 1,
         public_valid_until_ns: until,
@@ -191,6 +192,7 @@ impl Core {
             )
             .unwrap(),
             options: self.release.support.propagation(),
+            now_ns: None,
             log_likelihood: None,
         }
     }
@@ -253,6 +255,7 @@ fn after_an_intervention_evidence_is_conditioned_on_the_baseline() {
             label: label.clone(),
             received: received.clone(),
             options: options.clone(),
+            now_ns: None,
             log_likelihood: None,
         })
         .unwrap_err();
@@ -263,6 +266,7 @@ fn after_an_intervention_evidence_is_conditioned_on_the_baseline() {
             label,
             received,
             options,
+            now_ns: None,
             log_likelihood: None,
         })
         .unwrap();

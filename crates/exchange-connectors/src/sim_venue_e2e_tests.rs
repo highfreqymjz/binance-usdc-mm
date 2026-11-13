@@ -87,6 +87,7 @@ fn health(engine: &mut Engine, now: u64) {
         mark_price: state.official_mark.as_ref().unwrap().price_atoms,
         equity: 10_000_000,
         free_margin: 10_000_000,
+        position_equity: None,
         reconciled_position: state.ledger.position,
         facts_version: state.health.as_ref().map_or(0, |h| h.facts_version) + state.sequence + 1,
         public_valid_until_ns: until,
@@ -249,6 +250,7 @@ impl Sim {
             )
             .unwrap(),
             options: self.release.support.propagation(),
+            now_ns: None,
             log_likelihood: None,
         };
         self.engine.apply(event).unwrap();

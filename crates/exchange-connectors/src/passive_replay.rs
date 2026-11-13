@@ -1686,7 +1686,7 @@ impl<'a> ReleaseDecider<'a> {
                     .filter_map(|(_, t)| t.as_ref().map(|t| t.money))
                     .sum::<f64>(),
             ),
-            _ => error.paired_difference_bound(),
+            _ => error.total(),
         }
     }
     /// Desired order price per side (bid, ask) after deciding, or why the
@@ -1715,7 +1715,9 @@ impl<'a> ReleaseDecider<'a> {
         let adds = |id: &str| -> mm_core::Result<bool> { Ok(id.starts_with("post")) };
         let gate = Gate {
             baseline: &artifact.baseline_action,
-            epsilon_difference: epsilon,
+            value_bound: epsilon,
+            restricted: None,
+            gated: None,
             increases_risk: &adds,
         };
         for round in 0..4 {
@@ -1730,7 +1732,9 @@ impl<'a> ReleaseDecider<'a> {
             if round == 0 && inventory == 0 && sides.iter().all(|(_, s)| *s == SideState::Empty) {
                 let open = Gate {
                     baseline: &artifact.baseline_action,
-                    epsilon_difference: Some(0.0),
+                    value_bound: Some(0.0),
+                    restricted: None,
+                    gated: None,
                     increases_risk: &|_: &str| Ok(false),
                 };
                 if let Ok(d) = artifact.value.decide(

@@ -4344,12 +4344,14 @@ impl Engine {
                 label,
                 received,
                 options,
+                now_ns,
                 ..
             } => Event::ContinuousEvidence {
                 flow_id,
                 label,
                 received,
                 options,
+                now_ns,
                 log_likelihood: next
                     .continuous_likelihood
                     .as_ref()

@@ -307,7 +307,9 @@ fn a_tie_with_a_later_twin_also_keeps() {
             0.01,
             &Gate {
                 baseline: "keep",
-                epsilon_difference: None,
+                value_bound: None,
+                restricted: None,
+                gated: None,
                 increases_risk: &never,
             },
         )
@@ -326,7 +328,7 @@ fn an_advantage_exactly_at_the_bound_keeps() {
     // Budget total = advantage / 2 exactly, so epsilon = advantage.
     let at_bound = artifact(100.0, Some(errors(advantage / 2.0, 0.0)));
     assert_eq!(
-        at_bound.value.error.paired_difference_bound(),
+        at_bound.value.error.total(),
         Some(advantage)
     );
     let decision = decide(&at_bound);

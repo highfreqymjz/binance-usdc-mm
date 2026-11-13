@@ -1,6 +1,5 @@
 //! Economic summaries of simulated paths, and what they do and do not show.
 //!
-<<<<<<< HEAD
 //! Not evidence: see the crate documentation (no own orders, fabricated
 //! baselines). Nothing here may be cited as acceptance.
 //!
@@ -9,17 +8,6 @@
 //! Layer 3: real-market calibration (joint law vs simulated joint law).
 //! Layer 4: real order experiment design (shadow + authorized live).
 //! Layer 5: statistical test of net incremental wealth > 0.
-=======
-//! Per strategy: the mean net wealth change over independent paths with its
-//! real standard error and a one-sided t lower bound; the worst path and the
-//! largest drawdown. Between strategies: paired differences on the same
-//! seeds (common random numbers) with their own t bound.
-//!
-//! These numbers are evidence about the simulated worlds only: that the
-//! model's machinery is internally consistent (G1) and where simple rules
-//! fail when the model is wrong (G3). They are not evidence of real profit,
-//! and no result here evaluates the production policy (see `strategy`).
->>>>>>> agent/91-sim-rounding
 
 use crate::{
     runner::PathOutcome,
