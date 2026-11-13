@@ -221,6 +221,10 @@ pub(crate) struct State {
     pub order_count_10s: Option<u64>,
     /// Interval of the book ticker, aggregate trade and mark frames.
     pub ticker_every_ms: u64,
+    /// Interval of the depth frames (50 ms unless a test sets another).
+    pub depth_every_ms: u64,
+    /// Wall ms at which each depth frame was written.
+    pub depth_sent_ms: Vec<u64>,
     /// When set, every REST answer without another fault is held this long
     /// before it is written: a slow host (CPU-starved client and server).
     pub rest_latency: Option<Duration>,
@@ -278,6 +282,8 @@ impl Binance {
             private_generation: 0,
             depth_sequence: 1_000,
             ticker_every_ms: 1_000,
+            depth_every_ms: 50,
+            depth_sent_ms: vec![],
             rest_latency: None,
             fill_on_accept: false,
             accept_parts: vec![],
@@ -390,11 +396,10 @@ impl Binance {
     }
     /// Every stream connection reads and writes only at wall-clock
     /// multiples of `ms` (`ws::WsEdge::grid_ms`): inbound frames arrive in
-    /// bursts with quiet gaps. The service revokes an order write that has
-    /// not reached the socket when any record arrives after it started
-    /// (`Driver::invalidate_pending`), so a quote decided on one burst is
-    /// sent before the next instead of racing a frame every 50 ms. Records
-    /// are not dropped, only bunched.
+    /// bursts with quiet gaps. Formerly needed because any record revoked
+    /// an order write not yet at its socket; now such a write is only
+    /// rechecked (`Driver::revalidate_pending`). Records are not dropped,
+    /// only bunched.
     pub fn quiet_bursts(&self, ms: u64) {
         self.ws
             .grid_ms
@@ -1296,8 +1301,11 @@ impl ws::Connection for Market {
             }
             due
         };
-        let depth_due = self.public && due(&mut self.last_depth, 50);
-        let every = self.state.lock().unwrap().ticker_every_ms;
+        let (every, depth_every) = {
+            let s = self.state.lock().unwrap();
+            (s.ticker_every_ms, s.depth_every_ms)
+        };
+        let depth_due = self.public && due(&mut self.last_depth, depth_every);
         let slow_due = due(&mut self.last_slow, every);
         if !depth_due && !slow_due {
             return Some(vec![]);
@@ -1312,6 +1320,7 @@ impl ws::Connection for Market {
         Some(if self.public {
             if depth_due {
                 s.depth_sequence += 1;
+                s.depth_sent_ms.push(wall_ms());
             }
             let mut depth = template(fixture!("depthUpdate"));
             depth["E"] = json!(now);

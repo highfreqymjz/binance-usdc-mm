@@ -1901,13 +1901,12 @@ fn peek(run: &Run) -> Option<Engine> {
 /// bid of `lots` at the touch; `setup` adjusts the double and `tweak` the
 /// configuration before start. Returns once the bid reached the double.
 ///
-/// The service revokes an order write that has not reached the socket when
-/// any ingress record arrives after its dispatch started
-/// (`Driver::invalidate_pending`): nothing is sent, the command is
-/// rejected `not-sent`, and the synthetic release (no mode for that state)
-/// halts new risk for the rest of the run. The bursts make that rare, not
-/// impossible: a dispatch held back by a recovery read in flight starts at
-/// any moment. A run whose synthetic model halted new risk before any bid
+/// An order write that has not reached its socket is checked once against
+/// the latest committed state after each ingress batch
+/// (`Driver::revalidate_pending`) and revoked only when that check fails:
+/// nothing is sent, the command is rejected `not-sent`, and the synthetic
+/// release (no mode for that state) halts new risk for the rest of the run.
+/// A run whose synthetic model halted new risk before any bid
 /// was prepared (a market gap after a public reconnection on a loaded
 /// machine) is treated the same way. Such a run is checked to have sent no
 /// order write and is replaced by a fresh one, at most three times; any
@@ -2935,22 +2934,18 @@ fn e2e_fault_listen_key_keepalive_failure_reconnects_with_a_new_key_unverified_l
     finished.assert_durable_before_send();
 }
 
-/// Known issue (not fixed: a design question): an order write whose worker
-/// has not reached the socket is revoked by any ingress record that arrives
-/// after its dispatch started (`Driver::invalidate_pending`, called for
-/// every received record, heartbeats included). With the double's normal
-/// cadence (depth every 50 ms, ticker, trade and mark every second, pongs
-/// every 500 ms on each connection) the synthetic release's bid is decided
-/// and then, in a debug build, usually revoked before it is sent (measured:
-/// the worker reached the socket 4.6 ms after the dispatch started; a
-/// record queued meanwhile revoked it). Nothing is sent, which is safe, but
-/// the release then has no mode for the state left behind and halts new
-/// risk. On a live feed of many frames a second the same race recurs on
-/// every quote. Ignored: it fails in debug builds. Loopback, not verified
-/// against the live venue.
+/// A decided bid on the double's normal cadence (depth every 50 ms,
+/// ticker, trade and mark every second, pongs every 500 ms on each
+/// connection; no quiet bursts) reaches the venue. Formerly ignored as a
+/// known issue: every ingress record revoked an order write that had not
+/// reached its socket (`Driver::invalidate_pending` per record), and in a
+/// debug build the worker reached the socket 4.6 ms after its dispatch
+/// started, so a frame queued meanwhile revoked it. A frame alone no longer
+/// revokes it: after each committed batch the unsent write is checked once
+/// against the latest committed state (`Driver::revalidate_pending`).
+/// Loopback, not verified against the live venue.
 #[test]
-#[ignore = "known issue: dense ingress revokes a decided quote before it is sent"]
-fn e2e_known_issue_dense_frames_revoke_a_decided_bid_unverified_live() {
+fn e2e_dense_frames_do_not_revoke_a_decided_bid_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
     let config = quoting_config(dir.path(), BID_TICKS);
@@ -2968,4 +2963,53 @@ fn e2e_known_issue_dense_frames_revoke_a_decided_bid_unverified_live() {
         "the decided bid was revoked before it was sent\n{}",
         finished.diagnostics
     );
+    quoting_invariants(&finished);
+}
+
+/// A depth frame every 10 ms (the double's `depth_every_ms`), no quiet
+/// bursts: in each of three consecutive runs the decided bid reaches the
+/// venue and no order write is revoked unsent, while frames kept arriving
+/// between the decision and the venue's receipt. Loopback, not verified
+/// against the live venue.
+#[test]
+fn e2e_quotes_reach_the_venue_under_a_frame_every_10_ms_unverified_live() {
+    for attempt in 1..=3 {
+        let dir = tempfile::tempdir().unwrap();
+        let venue = Binance::start(INITIAL_WALLET);
+        venue.state.lock().unwrap().depth_every_ms = 10;
+        let config = quoting_config(dir.path(), BID_TICKS);
+        let mut run = Run::start(venue, dir, config);
+        run.wait_with("the bid or its revocation", |run| {
+            run.venue.count("POST", "/fapi/v1/order") >= 1
+                || lines_of(run.dir.path(), "command_rejected")
+                    .iter()
+                    .any(|l| l["values"]["sent"] == 0)
+        });
+        let finished = run.finish();
+        let revoked = lines_of(finished.dir.path(), "command_rejected")
+            .into_iter()
+            .filter(|l| l["values"]["sent"] == 0)
+            .count();
+        assert_eq!(revoked, 0, "run {attempt}\n{}", finished.diagnostics);
+        assert_eq!(
+            finished.venue.count("POST", "/fapi/v1/order"),
+            1,
+            "run {attempt}: the bid was not sent\n{}",
+            finished.diagnostics
+        );
+        // The frames were dense around the write: public records were
+        // journaled within 20 ms before the bid reached the venue.
+        let post = first(&finished, "POST", "/fapi/v1/order");
+        let depth_before = finished
+            .venue
+            .state
+            .lock()
+            .unwrap()
+            .depth_sent_ms
+            .iter()
+            .filter(|t| **t <= post.at_ms && post.at_ms - **t <= 20)
+            .count();
+        assert!(depth_before >= 1, "run {attempt}: no frame near the write");
+        quoting_invariants(&finished);
+    }
 }

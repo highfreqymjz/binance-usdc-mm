@@ -579,6 +579,7 @@ pub struct AsyncDispatch {
     receiver: std::sync::mpsc::Receiver<Result<Response>>,
     started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     finished: bool,
+    timeout_ns: u64,
 }
 impl AsyncDispatch {
     #[allow(clippy::too_many_arguments)]
@@ -691,7 +692,30 @@ impl AsyncDispatch {
             receiver,
             started,
             finished: false,
+            timeout_ns,
         })
+    }
+    /// The write has not been handed to its socket and has not been
+    /// revoked: a check may still stop it.
+    pub fn unsent(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        !self.finished
+            && !self.started.load(Ordering::Acquire)
+            && self.permit.load(Ordering::Acquire)
+    }
+    /// Whether the write, still unsent, may go on `state` at `now_ns`: the
+    /// checks of its admission (`State::attempt_still_admissible`) and a
+    /// request that completes before its intent and health deadlines.
+    pub fn recheck(&self, state: &mm_core::engine::State, now_ns: u64) -> Result<()> {
+        state.attempt_still_admissible(self.id, now_ns)?;
+        let deadline = write_deadline(state, self.id)?;
+        if now_ns
+            .checked_add(self.timeout_ns)
+            .is_none_or(|t| t >= deadline)
+        {
+            return Err(WRITE_NOT_COVERED.into());
+        }
+        Ok(())
     }
     pub fn cancel_unsent(&self) {
         self.permit

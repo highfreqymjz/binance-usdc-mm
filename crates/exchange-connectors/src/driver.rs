@@ -534,6 +534,34 @@ impl Driver {
         self.invalidate_pending();
         Ok(())
     }
+    /// Checks an order write that has not yet reached its socket once
+    /// against the latest committed state, after a batch of ingress records
+    /// was applied and made durable: health is derived from the committed
+    /// facts (`Session::refresh_health`), then the write's admission checks
+    /// are run again (`AsyncDispatch::recheck`). A write that still passes
+    /// goes on; one that fails is revoked, nothing is sent, and its refusal
+    /// (`not-sent`) reaches the kernel at the next poll, after which the
+    /// model decides again. A record alone never revokes a write. Returns
+    /// whether the write was revoked.
+    pub fn revalidate_pending(&mut self, engine: &mut Engine, session: &Session) -> Result<bool> {
+        if !self.dispatch.as_ref().is_some_and(|d| d.unsent()) {
+            return Ok(false);
+        }
+        let now = self.clock.now_ns()?;
+        if !self.protection.write_pending() {
+            session.refresh_health(engine, now)?;
+        }
+        let Some(task) = &self.dispatch else {
+            return Ok(false);
+        };
+        match task.recheck(engine.state(), now) {
+            Ok(()) => Ok(false),
+            Err(_) => {
+                task.cancel_unsent();
+                Ok(true)
+            }
+        }
+    }
     pub fn invalidate_pending(&mut self) {
         if let Some(task) = &self.dispatch {
             task.cancel_unsent();

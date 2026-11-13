@@ -410,6 +410,7 @@ pub(crate) fn poll(
         receiver,
         started: Arc::new(AtomicBool::new(started)),
         finished: false,
+        timeout_ns: 1_000_000_000,
     };
     task.poll(engine).unwrap().unwrap()
 }
@@ -1192,4 +1193,63 @@ fn a_quote_write_that_cannot_finish_before_its_health_deadline_is_deferred() {
         crate::driver::defer_uncovered_write("transport environment mismatch".into()),
         Err("transport environment mismatch".to_string())
     );
+}
+
+/// An admitted post not yet at its socket is checked against the latest
+/// committed state (`AsyncDispatch::recheck`, run by
+/// `Driver::revalidate_pending` after each committed ingress batch): a new
+/// book delta that leaves its price post-only and its facts usable keeps it;
+/// one that makes it cross the book, or a halt, revokes it. A frame by
+/// itself is never a reason.
+#[test]
+fn an_unsent_post_is_rechecked_on_the_latest_book_not_revoked_by_a_frame() {
+    let (_dir, mut engine, b) = attempted(Venue::Binance, post);
+    let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let task = AsyncDispatch {
+        id: POST,
+        binding: b.clone(),
+        upper_server_ms: TIME.upper_ms,
+        maximum_response_bytes: 1 << 16,
+        permit: Arc::new(AtomicBool::new(true)),
+        receiver,
+        started: Arc::new(AtomicBool::new(false)),
+        finished: false,
+        timeout_ns: 1_000,
+    };
+    assert!(task.unsent());
+    task.recheck(engine.state(), 2).unwrap();
+    let level = |price, quantity| mm_core::facts::Level { price, quantity };
+    // A deeper bid: the touch is unchanged and the bid still rests.
+    engine
+        .apply(Event::BookDelta(mm_core::facts::Delta {
+            epoch: 1,
+            parent_sequence: 1,
+            sequence: 2,
+            receive_ns: 2,
+            bids: vec![level(490, 1)],
+            asks: vec![],
+        }))
+        .unwrap();
+    task.recheck(engine.state(), 3).unwrap();
+    engine
+        .apply(Event::Trip {
+            reason: "test_halt".into(),
+        })
+        .unwrap();
+    assert!(task.recheck(engine.state(), 6).is_err());
+    task.cancel_unsent();
+    assert!(!task.unsent());
+    // The book now offers at the bid's price (the state as the canonical
+    // book would leave it): a post-only write would cross.
+    let (_dir, engine, _) = attempted(Venue::Binance, |state| {
+        post(state);
+        state.book.bids.remove(&495);
+        state.book.bids.insert(490, 1);
+        state.book.asks.insert(495, 1);
+    });
+    let crossed = engine
+        .state()
+        .attempt_still_admissible(POST, 2)
+        .unwrap_err();
+    assert!(crossed.contains("cross"), "{crossed}");
 }

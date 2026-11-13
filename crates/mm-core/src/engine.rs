@@ -1310,6 +1310,67 @@ impl State {
     /// A prepared cancel, or a prepared reduce that the current position
     /// still admits. A reduce that a later trip or fill made unsafe waits for
     /// expiry instead of failing its send.
+    /// Whether an attempted write (admitted and durable, not yet handed to
+    /// its socket) still passes, at `now_ns` and on this state, every check
+    /// its `Event::Attempt` made: the intent unexpired under the same rules;
+    /// a reduce still opposing confirmed inventory; a post or amend within
+    /// the risk mandate on reconciled, usable facts, through the fee gate
+    /// and the price band at the current book and mark, not crossing the
+    /// current canonical book (post-only), with the independent health and
+    /// deadman gate armed and loss budget left. Nothing is reserved again.
+    /// A cancel always passes: it only lowers risk.
+    pub fn attempt_still_admissible(&self, command_id: u64, now_ns: u64) -> Result<()> {
+        let intent = self
+            .commands
+            .get(&command_id)
+            .ok_or("unknown attempted command")?;
+        if intent.status != CommandStatus::Attempted
+            || now_ns >= intent.expires_ns
+            || intent.rule_version != self.config.contract.identity.rules_version
+        {
+            return Err("stale or no longer attempted intent".into());
+        }
+        let action = &intent.command.action;
+        match action {
+            Action::Cancel { .. } => return Ok(()),
+            Action::Reduce { side, lots, .. } => {
+                let quantity = lots
+                    .checked_mul(self.config.contract.units().lot)
+                    .ok_or("reduce quantity overflow")?;
+                return self.check_reduce(command_id, *side, quantity);
+            }
+            Action::Post { .. } | Action::Amend { .. } => {}
+        }
+        self.check_risk(now_ns)?;
+        self.quote_gate(action, now_ns)?;
+        let (side, price) = self
+            .quote_side_price(action)?
+            .ok_or("quote without side or price")?;
+        let price = price
+            .checked_mul(self.config.contract.units().tick)
+            .ok_or("price overflow")?;
+        let bid = *self
+            .book
+            .bids
+            .last_key_value()
+            .ok_or("missing canonical bid")?
+            .0;
+        let ask = *self
+            .book
+            .asks
+            .first_key_value()
+            .ok_or("missing canonical ask")?
+            .0;
+        if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
+            return Err("post-only write would cross the current canonical book".into());
+        }
+        let mut safety = self.safety.clone();
+        safety.tick(now_ns / 1_000_000)?;
+        if !safety.healthy(self.config.contract.identity.rules_version) || !safety.armed() {
+            return Err("independent health/deadman gate is not armed".into());
+        }
+        safety.check_budget(&self.config.mandate)
+    }
     pub fn safety_sendable(&self, command_id: u64, now: u64) -> bool {
         let Some(intent) = self.commands.get(&command_id) else {
             return false;

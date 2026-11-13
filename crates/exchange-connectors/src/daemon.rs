@@ -2017,9 +2017,6 @@ pub(crate) fn run_stoppable(
                 }
                 match received {
                     Ok(record) => {
-                        if let Some(driver) = &mut driver {
-                            driver.invalidate_pending();
-                        }
                         if record.venue != config.binding.venue
                             || record.environment != config.binding.environment
                             || record.symbol != config.binding.contract.identity.instrument
@@ -2213,6 +2210,16 @@ pub(crate) fn run_stoppable(
             let committing = Instant::now();
             commit(&journal, &mut engine)?;
             latency.record_since(Stage::WalCommit, committing);
+            // An order write not yet at its socket is checked once against
+            // what this batch committed; a record alone never revokes it.
+            if drained > 0
+                && let Some(driver) = &mut driver
+            {
+                driver.revalidate_pending(&mut engine, &session)?;
+                // Health derived for the check is durable like the rest
+                // (nothing pending: no fsync).
+                commit(&journal, &mut engine)?;
+            }
             if let Some(keep) = config.evidence_wal_retained_segments {
                 let (archived, notes) = journal.with(|j| {
                     if j.sealed_segments() > keep + 1 {
