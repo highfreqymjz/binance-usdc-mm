@@ -434,8 +434,9 @@ impl Domain {
     ///   an interpolated value by at most τ/c times its local slope;
     /// - the fractional parts f_i = x_i − ⌊x_i⌋ (i < d) sum to S; the
     ///   implicit last coordinate is c − Σ⌊x_i⌋ − S, i.e. ⌊x_d⌋ =
-    ///   c − Σ_{i<d}⌊x_i⌋ − ⌈S⌉ and f_d = ⌈S⌉ − S, and the cumulative
-    ///   fractions end at exactly m = ⌈S⌉. Each of the m points u + j
+    ///   c − Σ_{i<d}⌊x_i⌋ − m and f_d = m − S with m = ⌈S⌉ (S within τ of
+    ///   an integer is that integer), and the cumulative fractions end at
+    ///   exactly m. Each of the m points u + j
     ///   (j = 0..m−1) falls in exactly one coordinate's interval, so every
     ///   vertex has Σ_{i≤d} v_i = Σ⌊x_i⌋ + m = c exactly: no vertex outside
     ///   the simplex, whatever the rounding of the fractions;
@@ -467,14 +468,20 @@ impl Domain {
             floors.push(floor as usize);
             fractions.push(fraction);
         }
+        // S within the snap of an integer is that integer (the fractions of
+        // a point on a lattice face sum to an integer up to rounding).
         let fraction_sum: f64 = fractions.iter().sum();
-        let m = fraction_sum.ceil();
+        let m = if (fraction_sum - fraction_sum.round()).abs() <= snap {
+            fraction_sum.round()
+        } else {
+            fraction_sum.ceil()
+        };
         let used = floors.iter().sum::<usize>() + m as usize;
         let last_floor = cells
             .checked_sub(used)
             .ok_or("interpolation outside posterior simplex")?;
         floors.push(last_floor);
-        fractions.push(m - fraction_sum);
+        fractions.push((m - fraction_sum).max(0.0));
         let mut cumulative = vec![0.0];
         for x in &fractions {
             // Clamped to m: no point u + j with j ≥ m can be selected.
@@ -614,6 +621,43 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
     let mut destinations = Vec::new();
     let mut rate = 0.0;
     let mut reward = flow.wealth_rate;
+    // Upwind transport: the whole drift vector b moves the state to
+    // x + b·τ with τ = 1/transport_rate, the time the first coordinate takes
+    // to reach its next mesh level. On the posterior simplex all n masses
+    // move, including the implicit p_n = 1 − Σ_{i<d} p_i with drift
+    // b_n = −Σ_{i<d} b_i (audit qvi.rs:335): its level must bound τ too, or
+    // x + b·τ leaves the simplex. With every coordinate (p_n included)
+    // stopped at or before its next level, the destination lies in the
+    // closed simplex (each p_i ∈ [0, 1] and p_n ≥ 0). Posterior levels use
+    // the lattice snap of `simplex_weights`, so a coordinate on a level up
+    // to rounding moves one cell, not an ulp at a rate of order 1/ε.
+    let simplex = domain.simplex_prefix;
+    let cells = if simplex > 0 {
+        domain.axes[0].len() - 1
+    } else {
+        0
+    };
+    let c = cells as f64;
+    let snap = c * (1e-12 + 4.0 * (simplex + 2) as f64 * f64::EPSILON);
+    let lattice_distance = |x: f64, b: f64| -> Option<f64> {
+        let scaled = x * c;
+        let nearest = scaled.round();
+        let on_level = (scaled - nearest).abs() <= snap;
+        let target = if b > 0.0 {
+            if on_level {
+                nearest + 1.0
+            } else {
+                scaled.ceil()
+            }
+        } else if on_level {
+            nearest - 1.0
+        } else {
+            scaled.floor()
+        };
+        (0.0..=c)
+            .contains(&target)
+            .then(|| (target - scaled).abs() / c)
+    };
     let mut transport_rate: f64 = 0.0;
     for (d, axis) in domain.axes.iter().enumerate() {
         let x = state.coordinates[d];
@@ -624,7 +668,9 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         if b == 0.0 {
             continue;
         }
-        let distance = if b > 0.0 {
+        let distance = if d < simplex {
+            lattice_distance(x, b)
+        } else if b > 0.0 {
             axis.iter().find(|v| **v > x).map(|v| *v - x)
         } else {
             axis.iter().rev().find(|v| **v < x).map(|v| x - *v)
@@ -632,8 +678,17 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         .ok_or("outward drift at unresolved truncation boundary")?;
         transport_rate = transport_rate.max(b.abs() / distance);
     }
+    if simplex > 0 {
+        let b_last = -flow.drift[..simplex].iter().sum::<f64>();
+        if b_last != 0.0 {
+            let x_last = 1.0 - state.coordinates[..simplex].iter().sum::<f64>();
+            let distance = lattice_distance(x_last.max(0.0), b_last)
+                .ok_or("outward drift at unresolved truncation boundary")?;
+            transport_rate = transport_rate.max(b_last.abs() / distance);
+        }
+    }
     if transport_rate > 0.0 {
-        let destination = State {
+        let mut destination = State {
             mode: state.mode,
             coordinates: state
                 .coordinates
@@ -642,6 +697,13 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
                 .map(|(x, b)| x + b / transport_rate)
                 .collect(),
         };
+        // A posterior coordinate that stops on the level 0 may round to
+        // −ulp; it is that level.
+        for x in &mut destination.coordinates[..simplex] {
+            if *x < 0.0 && *x * c >= -snap {
+                *x = 0.0;
+            }
+        }
         domain.weights(&destination)?;
         destinations.push((transport_rate, destination));
         rate += transport_rate;
@@ -1547,6 +1609,49 @@ mod tests {
             failures.len(),
             &failures[..failures.len().min(5)]
         );
+    }
+
+    /// Posterior drift moves all n masses, including the implicit last one
+    /// p_n = 1 − Σp_i whose drift is −Σb_i: the upwind transport step must
+    /// stop at its next lattice level too, or the destination leaves the
+    /// simplex and the flow is silently dropped (audit qvi.rs:335).
+    #[test]
+    fn posterior_transport_stops_at_the_implicit_coordinate_level() {
+        let domain = simplex_domain(10, 2);
+        let state = State {
+            mode: 0,
+            coordinates: vec![0.4, 0.5],
+        };
+        let flow = Flow {
+            id: "keep".into(),
+            drift: vec![0.04, 0.05],
+            variance: vec![0.0, 0.0],
+            jumps: vec![],
+            wealth_rate: 0.0,
+        };
+        let row = super::row(&domain, &state, flow, 16).unwrap();
+        assert_eq!(row.destinations.len(), 1);
+        let (rate, destination) = &row.destinations[0];
+        // The implicit mass 0.1 falls at rate 0.09 to its next level 0: τ = 0.1/0.09.
+        assert!((rate - 0.9).abs() < 1e-12, "{rate}");
+        let sum: f64 = destination.coordinates.iter().sum();
+        assert!(sum <= 1.0 + simplex_slack(3), "{destination:?}");
+        assert!((destination.coordinates[0] - (0.4 + 0.04 / 0.9)).abs() < 1e-12);
+        // A node whose implicit mass sits on a level up to rounding moves a
+        // whole cell, not an ulp (no artificial rate of order 1/ε).
+        let state = State {
+            mode: 0,
+            coordinates: vec![0.2, 0.7],
+        };
+        let flow = Flow {
+            id: "keep".into(),
+            drift: vec![0.01, 0.01],
+            variance: vec![0.0, 0.0],
+            jumps: vec![],
+            wealth_rate: 0.0,
+        };
+        let row = super::row(&domain, &state, flow, 16).unwrap();
+        assert!((row.rate - 0.2).abs() < 1e-9, "{}", row.rate);
     }
 
     /// Off the lattice the stencil is a probability law on simplex vertices
