@@ -740,8 +740,23 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         transport_rate = transport_rate.max(b.abs() / distance);
     }
     if simplex > 0 {
-        let b_last = -flow.drift[..simplex].iter().sum::<f64>();
-        if b_last != 0.0 {
+        // The implicit drift is a computed sum: with the model's explicit
+        // drifts b_i each carrying a few ulps of relative rounding and
+        // fl(Σ b_i) adding γ_{d−1}·Σ|b_i| (γ_k = k·u/(1 − k·u), u = ε/2),
+        // the computed −Σ b_i differs from the model's real-arithmetic b_n by
+        // at most about (d + 2)·ε·Σ|b_i|. A value within 4(d + 2)·ε·Σ|b_i|
+        // (the margin the lattice snap uses) is that rounding, not a motion
+        // of p_n: on the face p_n = 0 with no inflow the real b_n is exactly
+        // 0 (filter drift p_n(h̄ − h_n) with p_n = 0), and a −1 ulp residue
+        // must not be read as outward drift. Treating it as 0 moves p_n by
+        // at most that residue times τ; the destination's prefix sum then
+        // exceeds 1 by at most a few ulps, which `simplex_weights` and
+        // `posterior_remainder` accept as the face (within `simplex_slack`).
+        let explicit = &flow.drift[..simplex];
+        let b_last = -explicit.iter().sum::<f64>();
+        let magnitude: f64 = explicit.iter().map(|b| b.abs()).sum();
+        let rounding = 4.0 * (simplex + 2) as f64 * f64::EPSILON * magnitude;
+        if b_last.abs() > rounding {
             let x_last = 1.0 - state.coordinates[..simplex].iter().sum::<f64>();
             let distance = lattice_distance(x_last.max(0.0), b_last)
                 .ok_or("outward drift at unresolved truncation boundary")?;
@@ -764,6 +779,12 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
             if *x < 0.0 && *x * c >= -snap {
                 *x = 0.0;
             }
+        }
+        // A face transport (p_n on 0, its rounding drift taken as 0) may end
+        // with Σ_{i<d} p_i = 1 + O(ulps); that is the face p_n = 0, stored
+        // with Σ ≤ 1 exactly (a larger excess stays an error).
+        if simplex > 0 && destination.coordinates[..simplex].iter().sum::<f64>() > 1.0 {
+            project_posterior_prefix(&mut destination.coordinates[..simplex])?;
         }
         domain.weights(&destination)?;
         destinations.push((transport_rate, destination));

@@ -1544,7 +1544,7 @@ fn three_state_model(kernel: &[Vec<f64>]) -> mm_core::joint::belief_qvi::Model {
         risk_budgets: vec![],
     }
 }
-/// Independent review finding (open, introduced by the transport fix): on
+/// Independent review finding (fixed; introduced by the transport fix): on
 /// the face p_3 = 0 the filter drift of the explicit masses sums to zero,
 /// b_1 + b_2 = p_1(h̄ − h_1) + p_2(h̄ − h_2) = 0, but in floating point it
 /// is ±1 ulp. `row` now derives the implicit drift b_3 = −(b_1 + b_2) from
@@ -1556,9 +1556,6 @@ fn three_state_model(kernel: &[Vec<f64>]) -> mm_core::joint::belief_qvi::Model {
 /// (0.3, 0.7, 0). Correct: the implicit mass on its level 0 with a drift
 /// within rounding of zero (|b_3| ≤ a few ulps of Σ|b_i|) does not move.
 #[test]
-#[ignore = "open defect (independent review of audit qvi.rs:335): the implicit posterior drift \
-            computed as -(sum of explicit drifts) is rounding noise on the face p_n = 0 and, \
-            when negative, drops the flow as outward drift; the node loses its value"]
 fn posterior_face_nodes_keep_their_flow_with_three_hidden_states() {
     use mm_core::joint::qvi::InformationModel;
     let model = three_state_filter();
