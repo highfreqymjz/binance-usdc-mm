@@ -94,7 +94,7 @@ put 0755 "$bin" "$prefix/bin/exchange-connectors"
 for f in mm-shadow-run mm-shadow-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
   put 0755 "$repo/deploy/bin/$f" "$prefix/bin/$f"
 done
-for f in kraken-shadow.json binance-shadow.json BINANCE_FIRST_CONNECT_CHECKLIST.md README.md; do
+for f in binance-shadow.json BINANCE_FIRST_CONNECT_CHECKLIST.md README.md; do
   put 0644 "$repo/examples/$f" "$prefix/share/examples/$f"
 done
 put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"
@@ -125,9 +125,9 @@ for example in shadow census; do
     continue
   fi
   if [[ $example == shadow ]]; then
-    printf '# Copy to %s/<instance>.env, e.g. kraken-PF_XBTUSD.env\nVENUE=kraken\nSYMBOL=PF_XBTUSD\nENVIRONMENT=live\n# TAIL_POLICY=repair-torn   (only for one start after a torn WAL tail; remove afterwards)\n' "$config_dir" >"$tmp/$example"
+    printf '# Copy to %s/<instance>.env, e.g. binance-BTCUSDC.env\nVENUE=binance\nSYMBOL=BTCUSDC\nENVIRONMENT=live\n# TAIL_POLICY=repair-torn   (only for one start after a torn WAL tail; remove afterwards)\n' "$config_dir" >"$tmp/$example"
   else
-    printf '# Copy to %s/census-<venue>.env, e.g. census-kraken.env\nCENSUS_HOURS=120\nCENSUS_ARGS=--top 40\n' "$config_dir" >"$tmp/$example"
+    printf '# Copy to %s/census-<venue>.env, e.g. census-binance.env\nCENSUS_HOURS=120\nCENSUS_ARGS=--symbols BTCUSDC\n' "$config_dir" >"$tmp/$example"
   fi
   put 0644 "$tmp/$example" "$target_file"
 done
@@ -159,13 +159,13 @@ Installed under $prefix (nothing was enabled or started). Next steps:
   sudo systemctl daemon-reload
   (cd $repo && sudo deploy/bin/mm-preflight.sh --bin $bin --state-root $state_root)
   # one shadow instance (see $prefix/share/deploy/README.md):
-  sudo -u $user mkdir -m 0750 $state_root/kraken-PF_XBTUSD
-  sudo -u $user $prefix/bin/exchange-connectors --venue kraken --environment live --symbol PF_XBTUSD \\
-    query instruments --state-dir $state_root/kraken-PF_XBTUSD > /tmp/instruments.json
-  sudo -u $user $prefix/bin/mm-mkconfig.py --venue kraken --symbol PF_XBTUSD --instruments /tmp/instruments.json \\
-    --example $prefix/share/examples/kraken-shadow.json --out $state_root/kraken-PF_XBTUSD
-  sudo cp $config_dir/shadow.env.example $config_dir/kraken-PF_XBTUSD.env
-  sudo systemctl enable --now mm-shadow@kraken-PF_XBTUSD
+  sudo -u $user mkdir -m 0750 $state_root/binance-BTCUSDC
+  sudo -u $user $prefix/bin/exchange-connectors --venue binance --environment live --symbol BTCUSDC \\
+    query instruments --state-dir $state_root/binance-BTCUSDC > /tmp/instruments.json
+  sudo -u $user $prefix/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments /tmp/instruments.json \\
+    --example $prefix/share/examples/binance-shadow.json --out $state_root/binance-BTCUSDC
+  sudo cp $config_dir/shadow.env.example $config_dir/binance-BTCUSDC.env
+  sudo systemctl enable --now mm-shadow@binance-BTCUSDC
   # census:
-  sudo systemctl enable --now mm-census@kraken
+  sudo systemctl enable --now mm-census@binance
 EOF

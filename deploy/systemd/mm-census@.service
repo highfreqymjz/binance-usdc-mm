@@ -1,11 +1,11 @@
 # Public market census collector (tools/market-census/collect.py): public
 # REST market data only, no account, no credentials, no orders.
 #
-# Instance name = venue: mm-census@kraken.service, mm-census@binance.service.
+# Instance name = venue: mm-census@binance.service.
 # Output: /var/lib/mm/census/<venue>/. Optional settings in
 # /etc/mm/census-<venue>.env:
 #   CENSUS_HOURS=120
-#   CENSUS_ARGS=--top 40              (kraken)  or  --symbols BTCUSDC,ETHUSDC (binance)
+#   CENSUS_ARGS=--symbols BTCUSDC     (single selected Binance market)
 # See deploy/README.md and tools/market-census/README.md.
 [Unit]
 Description=Public market census collector (%i, read-only)

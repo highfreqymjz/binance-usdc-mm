@@ -1,7 +1,7 @@
 //! Engineering correctness acceptance (chapter 14 §9 grade A).
 //!
-//! Not evidence: see the crate documentation (no own orders, fabricated
-//! baselines). Nothing here may be cited as acceptance.
+//! Checks simulated own-order and accounting invariants. These checks do
+//! not certify the production decision entry or real-market profitability.
 //!
 //! Protocol, state machine, ledger, risk, recovery and replay invariants
 //! checked under fault injection.

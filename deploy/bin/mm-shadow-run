@@ -2,7 +2,7 @@
 # Start one PUBLIC READ-ONLY shadow service (ExecStart of mm-shadow@.service).
 #
 # usage: mm-shadow-run INSTANCE
-#   INSTANCE   run directory name under $MM_STATE_ROOT, e.g. kraken-PF_XBTUSD
+#   INSTANCE   run directory name under $MM_STATE_ROOT, e.g. binance-BTCUSDC
 #   environment (from /etc/mm/INSTANCE.env): VENUE, SYMBOL, ENVIRONMENT (default live),
 #               optional TAIL_POLICY (strict | repair-torn, used only with --resume)
 #   MM_BIN (default /opt/mm/bin/exchange-connectors), MM_STATE_ROOT (default /var/lib/mm)

@@ -1,32 +1,6 @@
 # 示例配置说明
 
-`kraken-service.json`、`binance-service.json` 是 demo 环境、合成规则的服务示例。`kraken-shadow.json` 是 PF_XBTUSD 真实公开行情的影子观测配置，`binance-shadow.json` 是 BTCUSDC 的对应配置（见下文“Binance 影子配置”）。四者都是纯公开模式：`private=false`，没有 `execution`、`model_release` 和 `control_socket`，交易能力全部关闭。所以它们不读凭据，也不可能发单。
-
-## 纯公开影子模式怎么跑
-
-```sh
-cargo build --locked --release --workspace
-mkdir -p /tmp/kraken-shadow
-target/release/exchange-connectors --venue kraken --environment live --symbol PF_XBTUSD \
-  serve --config examples/kraken-shadow.json --seconds 1200
-```
-
-- 命令行的 `--venue`、`--environment`、`--symbol` 必须和配置里的 `binding` 一致，否则拒绝启动。
-- 不加 `--seconds` 会一直运行。要停机，在另一个终端执行 `touch /tmp/kraken-shadow/stop`。
-- SIGTERM（`systemctl stop`、`kill`）和 SIGINT（Ctrl-C）走和 stop 文件相同的受控停机：锁存 `shutdown_requested`，按内核的退出计划撤单，写 `Stopped`。信号处理只置一个标志，服务主循环下一轮读到；第二个信号不改变什么。启动阶段（进入主循环之前）收到信号也一样：WAL 打开（含重放）之后的每一步都先查这个标志，查到后不再建立交易所连接、不发启动请求、不启动行情和私有流，直接走受控停机，写 `Stopped`；有 `execution` 时账户没对过账，所以记为 `clean: false`。WAL 重放本身不会被打断，重放完立即检查。watchdog 等待主进程租约期间收到信号，直接结束，不接管（输出 `took_over: false`）。只有 SIGKILL（`kill -9`）会直接结束进程，这时没有 `Stopped` 记录，挂单交给交易所的 deadman。
-- 再次启动前先删掉 stop 文件，然后加 `--resume`，沿用原来的两个 WAL。
-- 只连接 `futures.kraken.com` 的公开 WebSocket。
-- 合约单位（价格 0 位小数、数量 4 位小数、tick 1、lot 1）取自试运行时 Kraken 公开的 instruments 接口。换合约或长期运行时，用 `deploy/bin/mm-mkconfig.py` 从 `query instruments` 的输出重新生成配置（见 `deploy/README.md`），不要手填。
-- 在 Linux 服务器上用 systemd 长期运行，按 `deploy/README.md` 操作。
-- 输出位置：
-  - 退出时，stdout 打印运行报告（records、failures、shed_records、halted 等）；
-  - `/tmp/kraken-shadow/runlog/`：诊断日志，可以丢弃，恢复时不读；
-  - `/tmp/kraken-shadow/alerts.jsonl`：告警，每行一个 JSON；
-  - `/tmp/kraken-shadow/archive/`：已归档的 WAL 段。
-- 磁盘用量（离线估算，按 1200 条/秒）：
-  - core WAL 约 38 MB/分钟，evidence WAL 约 31 MB/分钟；
-  - 留在原位的部分受检查点和预算约束；
-  - `archive/` 会一直增长，直到每个 WAL 达到 `archive_retention.maximum_bytes`（32 GiB），之后删除最旧的段。
+部署目标只有 Binance 单个 USDC 永续市场。Binance 示例用于公开观测或合成 demo；Kraken 示例仅保留为离线合同和公开参考研究输入，不进入安装包。所有合成规则、先验和数值都属于开发输入，不是当前账户、模型校准或盈利证据。
 
 ## Binance 影子配置（`binance-shadow.json`）
 

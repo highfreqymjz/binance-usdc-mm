@@ -1,30 +1,15 @@
 //! Offline market simulator for the market-making kernel.
 //!
-//! **Not evidence of anything (audit 2026-11-12, item 6 / B6).** This crate
-//! does not place its own orders (`net_increment` is identically
-//! `-start_wealth`), its baselines are fabricated (Simple Maker and
-//! Inventory Sensitive are fixed fractions, 0.5x and 0.7x, of the QVI mean),
-//! taker direction is a coin flip with no adverse selection, and every path
-//! shares one seed. Its output must not be used as acceptance, stage-gate or
-//! profitability evidence. Paired baselines on recorded data are
-//! `exchange-connectors paired-baseline`; adverse selection is
-//! `exchange-connectors markout-estimate`.
+//! Simulates own orders through a price-time book, delayed messages and
+//! exact accounting. Three independent baselines and a calibrated reference
+//! policy share the simulated command path. The production decision entry
+//! is not wired into this simulator; see `strategy` and the explicit
+//! `production_policy_evaluated` flag in `economics::Verdict`.
 //!
-//! Three complementary environments (Historical Replay / Synthetic Exchange /
-//! Fault Injection) that cannot substitute for each other. All random streams
-//! use `rand_chacha` with fixed seeds for reproducibility. This crate is an
-//! offline research tool: it is not part of the production trading binary and
-//! does not authenticate, connect to venues, or send orders.
-//!
-//! What its results mean: they are evidence that the model's machinery is
-//! internally consistent and of how simple rules behave in simulated
-//! worlds. They are not evidence of real profit; that needs real-market
-//! calibration and real order experiments. The production decision entry is
-//! not wired into the simulator yet (see `strategy`).
-//!
-//! The crate is an offline tool: it does not authenticate, connect to
-//! venues or send orders. Time is integer nanoseconds throughout; rates in
-//! the models are per second and are converted once ([`seconds_to_ns`]).
+//! Results describe the declared simulated world. Real-market calibration,
+//! real order execution and economic acceptance require separate evidence.
+//! This offline tool never authenticates or sends orders to a real venue.
+//! Time is integer nanoseconds; rates are per second and converted once.
 
 pub mod acceptance;
 pub mod accounting;

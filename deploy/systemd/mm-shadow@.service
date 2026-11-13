@@ -5,8 +5,8 @@
 # needs an account; do not adapt it for one.
 #
 # Instance name = run directory under /var/lib/mm, e.g.
-#   mm-shadow@kraken-PF_XBTUSD.service -> /var/lib/mm/kraken-PF_XBTUSD/config.json
-# with VENUE, SYMBOL, ENVIRONMENT in /etc/mm/kraken-PF_XBTUSD.env.
+#   mm-shadow@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/config.json
+# with VENUE, SYMBOL, ENVIRONMENT in /etc/mm/binance-BTCUSDC.env.
 # See deploy/README.md.
 [Unit]
 Description=Public read-only market shadow %i (no account, no orders)

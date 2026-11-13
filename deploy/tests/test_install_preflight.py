@@ -57,8 +57,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         d = self.dirs
         for f in ("bin/exchange-connectors", "bin/mm-shadow-run", "bin/mm-shadow-stop", "bin/mm-mkconfig.py",
-                  "bin/mm-report.py", "bin/mm-preflight.sh", "share/examples/kraken-shadow.json",
-                  "share/examples/binance-shadow.json", "share/deploy/README.md", "census/collect.py",
+                  "bin/mm-report.py", "bin/mm-preflight.sh", "share/examples/binance-shadow.json", "share/deploy/README.md", "census/collect.py",
                   "census/venues/kraken_futures.py", "share/VERSION"):
             self.assertTrue(os.path.isfile(os.path.join(d["prefix"], f)), f)
         with open(os.path.join(d["units"], "mm-shadow@.service")) as f:

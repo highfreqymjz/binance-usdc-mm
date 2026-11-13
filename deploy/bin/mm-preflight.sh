@@ -15,7 +15,7 @@
 #   time       chronyc tracking (leap status normal, |offset| <= 0.1 s) or, without
 #              chrony, timedatectl NTPSynchronized=yes
 #   disk       free space under --state-root >= instances x gb-per-instance + census-gb
-#              (70 GB: one PF_XBTUSD instance at the example's in-place budgets and
+#              (70 GB: one historical public instance at the example's in-place budgets and
 #              archive caps, see deploy/README.md)
 #   fds        hard open-file limit >= 4096 and fs.file-max >= 65536 (the unit sets
 #              LimitNOFILE=65536)
@@ -24,7 +24,7 @@
 #              as the cargo build leaves it)
 #   wal-bench  BIN wal-bench on --state-root, the disk the WALs will use; it must
 #              reach --require-records-per-s (default 6400: twice the 3 200/s bursts
-#              seen on live PF_XBTUSD) and it removes its files afterwards
+#              historically observed on a different venue; remeasure for Binance) and it removes its files afterwards
 set -uo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -158,7 +158,7 @@ bench_bin=$bin
 if [[ -x $prefix/bin/exchange-connectors ]]; then
   bench_bin=$prefix/bin/exchange-connectors
 fi
-bench=("$bench_bin" --venue kraken --symbol PF_XBTUSD wal-bench --dir "$state_root"
+bench=("$bench_bin" --venue binance --symbol BTCUSDC wal-bench --dir "$state_root"
   --records "$bench_records" --require-records-per-s "$require_rate")
 if [[ ! -x $bench_bin ]]; then
   fail wal-bench "$bench_bin not found"

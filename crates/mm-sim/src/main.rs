@@ -6,17 +6,9 @@
 //! operating cost; both are printed with the results. Results describe the
 //! simulated worlds only.
 //!
-//! Every lower bound printed (4 per scenario, 5 paired and the reference
-//! policy's net after the calibrated drift, alone and against the fixed
-//! spread, over the whole matrix) uses the
-//! Bonferroni level `0.05 / (scenarios x 11)`. The
-//! family-wise false-rejection rate is then at most 5% only for normal
-//! P&L; for skewed P&L the skewness-corrected bound is approximate, and at
-//! this tail level (0.05 / 187) its per-bound rate under skewness -2 is
-//! 3.43 times nominal at 40 paths, 1.68 at 100 and 1.26 at the default
-//! 200 (+- 0.015; `stats`), so up to about 17%, 8.4% or 6.3%
-//! family-wise. For rare large losses the bound is not valid at all
-//! (see `stats`); the worst path and the loss limit speak to those.
+//! Statistical lower bounds use a Bonferroni level across the scenario
+//! matrix. Skewness correction is approximate; rare losses absent from the
+//! sample are not certified. Read the worst path and loss limits as well.
 use mm_sim::{
     accounting::{ContractSpec, FeeRates},
     experiment::{DEFAULT_PATHS, ExperimentConfig, per_test_alpha, run_experiment},
@@ -76,14 +68,6 @@ fn run() -> Result<(), String> {
     );
     println!(
         "lower bounds at one-sided level {alpha:.2e} each (Bonferroni, family-wise {family_alpha} exact for normal P&L only); skewness-corrected t"
-    );
-    println!(
-        "  measured per-bound false-rejection rate at 0.05/187 under skewness -2: 3.43x nominal at 40 paths, 1.68x at 100, 1.26x at 200 (+-0.015; {paths} paths here){}",
-        if paths < DEFAULT_PATHS {
-            "; fewer paths than the default overstate the table"
-        } else {
-            ""
-        }
     );
     println!(
         "  not valid for rare large losses absent from the sample (a positive bound says nothing about them): read the worst path, the loss limit and the stress scenarios"

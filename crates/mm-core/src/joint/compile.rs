@@ -1745,7 +1745,10 @@ impl Program {
             };
             (result.value, Some(report))
         } else {
-            (qvi::solve(&model, &self.domain, &self.numerical, None)?, None)
+            (
+                qvi::solve(&model, &self.domain, &self.numerical, None)?,
+                None,
+            )
         };
         if let Some(clock) = &self.clock {
             // Only the slices an online decision reads: from the decision

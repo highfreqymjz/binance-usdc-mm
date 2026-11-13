@@ -1,12 +1,12 @@
 # 执行与故障验收清单
 
-更新：2026-11-10。本文是 [最终设计](FINAL_SYSTEM_DESIGN.md) 第13、15–16节的验收清单，不定义独立架构，也不将清单勾选为已经通过。历史测试结果在 [验证日志](VALIDATION_LOG.md)，当前阻断项在 [实施状态](IMPLEMENTATION_STATUS.md)。#54 实现、#56 独立验证，#53 提供双所协议证据。
+更新：2026-11-13。本文是 [最终设计](FINAL_SYSTEM_DESIGN.md) 第13、15–16节的验收清单，不定义独立架构，也不将清单勾选为已经通过。实际检查记录在 [验证日志](VALIDATION_LOG.md)，当前阻断项在 [实施状态](IMPLEMENTATION_STATUS.md)。生产验收只针对 Binance；Kraken 只保留离线合同。具体任务见协调文档。
 
 ## 当前代码边界
 
 共享生产内核位于 `crates/mm-core/src/`：engine/input/facts、orders/ledger/contracts/risk/safety、journal、request_budget/service、fencing/handoff/recovery。网络适配及生产调度位于 `crates/exchange-connectors/src/`：execution/service/broker、session/stream/driver/daemon、bootstrap/auto_recovery/watchdog。
 
-旧 `legacy-regression` crate 的 DurableEngine、SendAttemptAt 等仅为旧合同回归对象，不是生产 API；它们通过不替代 mm-core 和当前 daemon 的验收。当前订单发送、服务请求和流连接分别经共享准入；所有路径都必须满足同一 durable-before-send、不确定结果保留和 fencing 不变量。
+旧独立回归 crate 已删除；回归对象使用当前 mm-core 和 daemon。当前订单发送、服务请求和流连接分别经共享准入；所有路径都必须满足同一 durable-before-send、不确定结果保留和 fencing 不变量。
 
 ## 必需矩阵
 

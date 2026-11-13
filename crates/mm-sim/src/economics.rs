@@ -1,13 +1,9 @@
 //! Economic summaries of simulated paths, and what they do and do not show.
 //!
-//! Not evidence: see the crate documentation (no own orders, fabricated
-//! baselines). Nothing here may be cited as acceptance.
-//!
-//! Layer 1: simulated resolved wealth per physical path.
-//! Layer 2: comparison against baselines (No Trade, Simple Maker, Inventory-sensitive).
-//! Layer 3: real-market calibration (joint law vs simulated joint law).
-//! Layer 4: real order experiment design (shadow + authorized live).
-//! Layer 5: statistical test of net incremental wealth > 0.
+//! Summarizes resolved wealth, independent simulated baselines, paired
+//! differences and statistical diagnostics from actual simulated paths.
+//! These outputs do not evaluate the production decision entry or establish
+//! real-market calibration, real order execution or economic acceptance.
 
 use crate::{
     runner::PathOutcome,

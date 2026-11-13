@@ -4,9 +4,9 @@
 
 ## 部署与凭据
 
-只部署做市主进程及真实资金无人值守所需的独立保护进程。训练、拟合、参考求解、评分和经济报告按需离线运行。主/应急进程使用独立证据与core WAL；authority和部署epoch须一致，owner不同。
+目标部署只有 Binance 单个 USDC 永续市场的做市主进程及真实资金无人值守所需的独立保护进程。当前 deploy 脚本只交付公开只读采集，不代表实盘主服务/watchdog 已交付。训练、拟合、参考求解、评分和经济报告按需离线运行。主/应急进程使用独立证据与core WAL；authority和部署epoch须一致，owner不同。
 
-Kraken Futures凭据使用KRAKEN_API_KEY/KRAKEN_API_SECRET；Binance使用BINANCE_API_KEY/BINANCE_API_SECRET。仅授必要读取/交易权限，不授转账/提现。凭据通过环境注入，不写配置、Git、原始归档或日志。查询费用资格的独立权限不能扩大交易密钥权限。
+生产 Binance 凭据使用 BINANCE_API_KEY/BINANCE_API_SECRET。仅授必要读取/交易权限，不授转账/提现。凭据通过环境注入，不写配置、Git、原始归档或日志。查询费用资格的独立权限不能扩大交易密钥权限。
 
 启动前检查规则/账户/结算币/能力、请求成本与scope、独占预算依据、服务器时间误差、退出权限、发布包来源及有效期。真实资金配置必须由真实账户信息构建；公共service示例不能改一个开关就作为实盘或watchdog配置。
 
