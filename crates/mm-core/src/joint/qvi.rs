@@ -472,7 +472,9 @@ impl Domain {
     ///   exactly m. Each of the m points u + j
     ///   (j = 0..m−1) falls in exactly one coordinate's interval, so every
     ///   vertex has Σ_{i≤d} v_i = Σ⌊x_i⌋ + m = c exactly: no vertex outside
-    ///   the simplex, whatever the rounding of the fractions;
+    ///   the simplex, whatever the rounding of the fractions (a rounding
+    ///   sliver of [0, 1) where this fails, width O(d²ε), is dropped and the
+    ///   rest renormalized; see the loop);
     /// - a prefix sum above 1 within [`simplex_slack`] is a point on the
     ///   face p_n = 0 and is rescaled to Σ = 1 first.
     fn simplex_weights(&self, state: &State) -> Result<(Vec<(usize, f64)>, usize)> {
@@ -538,6 +540,18 @@ impl Domain {
                 .checked_mul(cells + 1)
                 .ok_or("simplex stride overflow")?;
         }
+        // An interval whose vertex (implicit coordinate included) does not
+        // sum to c selects some point u + j twice or never: that happens
+        // only between two cumulative fractions that coincide in exact
+        // arithmetic and are separated by the rounding of the running sums
+        // (each within (d + 1)·m·ε ≤ (d + 1)²·ε of its exact value), so its
+        // width is below `sliver` = 4(d + 2)²·ε. Such slivers are dropped
+        // and the rest renormalized by 1/(1 − dropped): every kept vertex
+        // has Σ v_i = c exactly, and the mean moves by at most `dropped`
+        // (O(ε)) in each coordinate. A wider inconsistent interval is an
+        // error, not rounding.
+        let sliver = 4.0 * ((d + 2) * (d + 2)) as f64 * f64::EPSILON;
+        let mut dropped = 0.0;
         for interval in breaks.windows(2) {
             let u = (interval[0] + interval[1]) / 2.0;
             let mass = interval[1] - interval[0];
@@ -546,7 +560,8 @@ impl Domain {
             }
             let mut index = state.mode;
             let mut stride = self.modes;
-            for i in 0..d {
+            let mut total = 0;
+            for i in 0..=d {
                 let a = cumulative[i];
                 let b = cumulative[i + 1];
                 let point = u + (a - u).ceil();
@@ -555,10 +570,39 @@ impl Domain {
                 if vertex > cells {
                     return Err("simplex interpolation vertex overflow".into());
                 }
-                index += vertex * stride;
-                stride *= cells + 1;
+                total += vertex;
+                if i < d {
+                    index += vertex * stride;
+                    stride *= cells + 1;
+                }
+            }
+            if total != cells {
+                if mass > sliver {
+                    return Err("simplex interpolation vertex off the lattice".into());
+                }
+                dropped += mass;
+                continue;
             }
             *vertices.entry(index).or_default() += mass;
+        }
+        // Likewise a consistent vertex whose whole weight is below the
+        // sliver width comes only from such a rounding interval (for
+        // example the running sum overshooting m by an ulp on the face
+        // p_n = 0); keeping it would couple a neighbouring node's support
+        // into the stencil for a weight of order ε. It is dropped too.
+        vertices.retain(|_, w| {
+            let keep = *w > sliver;
+            if !keep {
+                dropped += *w;
+            }
+            keep
+        });
+        if vertices.is_empty() {
+            return Err("empty simplex stencil".into());
+        }
+        if dropped > 0.0 {
+            let kept: f64 = vertices.values().sum();
+            vertices.values_mut().for_each(|w| *w /= kept);
         }
         Ok((vertices.into_iter().collect(), full_stride))
     }
@@ -2368,5 +2412,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Independent review (simplex_weights, minor residue): off the lattice
+    /// about 0.4% of queries got an extra vertex of weight ~2.2e-16 whose
+    /// bookkeeping coordinates (implicit one included) summed to c − 1:
+    /// with cells = 7 at p = (0.27465…, 0.06028…, 0.66506…) the interval
+    /// stencil produced (1, 1, 4 | implicit 0), stored as the lattice node
+    /// (1, 1, 4), which couples a neighbouring node's support into the
+    /// stencil. The rounding stencil has at most d + 1 vertices (one per
+    /// break interval of [0, 1), at most d + 1 breaks), each of weight far
+    /// above rounding.
+    #[test]
+    fn posterior_stencil_has_no_rounding_vertex_off_the_lattice() {
+        let domain = simplex_domain(7, 3);
+        let state = State {
+            mode: 0,
+            coordinates: vec![0.2746536119626621, 0.06028411043897601, 0.6650622775983619],
+        };
+        let weights = domain.weights(&state).unwrap();
+        assert!(weights.len() <= 4, "{weights:?}");
+        assert!(weights.iter().all(|(_, w)| *w > 1e-12), "{weights:?}");
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut uniform = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut bad = vec![];
+        let mut checked = 0;
+        while checked < 100_000 {
+            let cells = 2 + (uniform() * 39.0) as usize;
+            let prefix = 1 + (uniform() * 4.0) as usize;
+            let mut masses: Vec<f64> = (0..=prefix).map(|_| -uniform().max(1e-300).ln()).collect();
+            if uniform() < 0.3 {
+                masses[prefix] = 0.0;
+            }
+            if uniform() < 0.2 {
+                masses[(uniform() * prefix as f64) as usize] = 0.0;
+            }
+            let total: f64 = masses.iter().sum();
+            if total == 0.0 {
+                continue;
+            }
+            let domain = simplex_domain(cells, prefix);
+            let state = State {
+                mode: 0,
+                coordinates: masses[..prefix].iter().map(|m| m / total).collect(),
+            };
+            let weights = domain.weights(&state).unwrap();
+            checked += 1;
+            if weights.len() > prefix + 1 || weights.iter().any(|(_, w)| *w <= 1e-12) {
+                bad.push((cells, state.coordinates, weights));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} stencils, e.g. {:?}",
+            bad.len(),
+            &bad[..bad.len().min(2)]
+        );
     }
 }
