@@ -15,12 +15,13 @@ use support::*;
 #[test]
 fn catalog_modes_are_finite_unique_and_named() {
     let modes = catalog().modes(1).unwrap();
-    // 5 inventories x 13 bid states (empty, 3 orphans, placed, 2 fills x 4).
-    assert_eq!(modes.len(), 65);
+    // 5 inventories x 14 bid states (empty, a waiting post, 3 orphans,
+    // placed, 2 fills x 4).
+    assert_eq!(modes.len(), 70);
     let names: std::collections::BTreeSet<_> = modes.iter().map(|m| &m.name).collect();
     let signatures: std::collections::BTreeSet<_> = modes.iter().map(|m| &m.signature).collect();
-    assert_eq!(names.len(), 65);
-    assert_eq!(signatures.len(), 65);
+    assert_eq!(names.len(), 70);
+    assert_eq!(signatures.len(), 70);
     assert_eq!(modes, catalog().modes(1).unwrap(), "deterministic order");
     // Every FSM successor of every mode within the inventory range is a mode.
     for mode in &modes {
@@ -30,12 +31,13 @@ fn catalog_modes_are_finite_unique_and_named() {
             }
         }
     }
-    // Both sides: an orphan command on either side is one mode.
+    // Both sides: every command names its side, so every combination is
+    // its own mode.
     let two = Catalog {
         sides: vec![1, -1],
         ..catalog()
     };
-    assert!(two.modes(1).unwrap().len() < 5 * 13 * 13);
+    assert_eq!(two.modes(1).unwrap().len(), 5 * 14 * 14);
     let huge = Catalog {
         order_lots: vec![1_000],
         minimum_inventory_lots: -1_000,

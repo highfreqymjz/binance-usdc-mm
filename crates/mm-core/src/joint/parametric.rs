@@ -42,6 +42,34 @@ pub struct Price {
     pub offset_ticks: i64,
 }
 impl Price {
+    /// The order price in ticks. On an axis bound to
+    /// [`Feature::QuoteEdge`] the price is the authoritative best price of
+    /// that side in the canonical book plus the offset (the edge coordinate
+    /// itself is relative to the mark, not a price); on any other axis it is
+    /// the coordinate plus the offset.
+    fn resolve(&self, information: &qvi::State, book: Option<(i8, &State)>) -> Result<i64> {
+        let Some((side, state)) = book else {
+            return self.at(information);
+        };
+        let tick = state.config.contract.units().tick;
+        let best = if side > 0 {
+            state.book.bids.last_key_value()
+        } else {
+            state.book.asks.first_key_value()
+        }
+        .map(|(p, _)| *p)
+        .ok_or("template price: canonical best price missing")?;
+        if state.book.invalid.is_some() || best % tick != 0 {
+            return Err("template price: canonical book invalid or off the tick grid".into());
+        }
+        let price = (best / tick)
+            .checked_add(self.offset_ticks)
+            .ok_or("template price overflow")?;
+        if price <= 0 {
+            return Err("nonpositive instantiated template price".into());
+        }
+        Ok(price)
+    }
     fn at(&self, state: &qvi::State) -> Result<i64> {
         let x = *state
             .coordinates
@@ -206,6 +234,7 @@ impl SideState {
         let status = |s: &CommandStatus| format!("{s:?}").to_lowercase();
         match self {
             SideState::Empty => "empty".into(),
+            SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => "post-waiting".into(),
             SideState::Orphan(kind, s) => format!("done+{}-{}", kind.name(), status(s)),
             SideState::Order {
                 total_lots,
@@ -244,13 +273,16 @@ impl CatalogMode {
 }
 type SlotKey = (i64, usize, i64, i64, crate::orders::Pending, bool);
 /// The one encoding of an execution mode, shared by the engine state
-/// ([`Execution::signature`]) and the catalog.
+/// ([`Execution::signature`]) and the catalog. Every unresolved command
+/// carries the side it acts on (a post's side, the side of the order a
+/// cancel or amend names; 0 when that order is unknown), so that the same
+/// command on the bid and on the ask are two modes.
 fn encode(
     inventory: Option<i64>,
     slots: &[SlotKey],
-    mut pending: Vec<(&'static str, CommandStatus)>,
+    mut pending: Vec<(&'static str, i8, CommandStatus)>,
 ) -> Result<String> {
-    pending.sort_by_key(|(category, status)| format!("{category}{status:?}"));
+    pending.sort_by_key(|(category, side, status)| format!("{category}{side}{status:?}"));
     super::controller::fingerprint(&(inventory, slots, pending))
 }
 impl Catalog {
@@ -258,6 +290,10 @@ impl Catalog {
         use CommandStatus::{Attempted, Prepared};
         let mut states = vec![
             SideState::Empty,
+            // A post the kernel holds unprepared (`CommandStatus::Waiting`:
+            // account health stale, or a quote gate refusing it): no order
+            // exists yet.
+            SideState::Orphan(CommandKind::Post, CommandStatus::Waiting),
             SideState::Orphan(CommandKind::Post, Attempted),
             SideState::Orphan(CommandKind::Cancel, Prepared),
             SideState::Orphan(CommandKind::Cancel, Attempted),
@@ -321,7 +357,7 @@ impl Catalog {
         ordered.sort_by_key(|(side, _)| *side);
         for (side, state) in &ordered {
             if let Some((kind, status)) = state.command() {
-                pending.push((kind.name(), status));
+                pending.push((kind.name(), *side, status));
             }
             if let SideState::Order {
                 total_lots,
@@ -553,14 +589,65 @@ impl Execution {
                         .axis
                         .checked_sub(program.hidden_states - 1)
                         .and_then(|i| program.binding.features.get(i));
-                    if !matches!(
-                        feature,
-                        Some(Feature::BestBid | Feature::BestAsk | Feature::SlotPrice { .. })
-                    ) {
+                    let edge =
+                        matches!(feature, Some(Feature::QuoteEdge { side: s }) if *s == side);
+                    if !edge
+                        && !matches!(
+                            feature,
+                            Some(Feature::BestBid | Feature::BestAsk | Feature::SlotPrice { .. })
+                        )
+                    {
                         return Err(
                             "template price must use an authoritative integer tick coordinate"
                                 .into(),
                         );
+                    }
+                    if edge {
+                        // The posted order's edge is the side's edge less the
+                        // offset: the intervention resets the coordinate by
+                        // exactly that, and every fill it links books the
+                        // order's own edge.
+                        let reset = &mode
+                            .interventions
+                            .iter()
+                            .find(|i| i.id == template.action_id)
+                            .ok_or("edge template must be an intervention")?
+                            .reset;
+                        let expected = -(f64::from(side) * price.offset_ticks as f64);
+                        let coupled = reset
+                            .couplings
+                            .get(price.axis)
+                            .is_some_and(|row| row.iter().any(|v| *v != 0.0));
+                        if reset.scale.get(price.axis) != Some(&1.0)
+                            || reset.shift.get(price.axis) != Some(&expected)
+                            || coupled
+                        {
+                            return Err(
+                                "edge template's reset does not move the edge by its offset".into(),
+                            );
+                        }
+                        for link in &command.wealth_links {
+                            let fill = program
+                                .edge_wealth
+                                .iter()
+                                .find(|a| {
+                                    a.mode == link.mode
+                                        && a.flow == link.flow
+                                        && a.label == link.label
+                                })
+                                .and_then(|a| a.paths.get(link.path))
+                                .and_then(|p| p.fills.get(link.fill))
+                                .ok_or("template edge wealth fill missing")?;
+                            if fill.side != side
+                                || fill.lots != lots
+                                || fill.edge_axis != price.axis
+                            {
+                                return Err(
+                                    "execution template and edge wealth kernel disagree".into()
+                                );
+                            }
+                        }
+                        continue;
                     }
                     for link in &command.wealth_links {
                         let attachment = program
@@ -700,8 +787,16 @@ impl Execution {
                 .filter(|(_, o)| o.order.side == side)
                 .enumerate()
             {
-                if !features.iter().any(|f|matches!(f,Feature::SlotPrice{side:s,index} if i64::from(*s)==side && *index==rank)) {
-                    return Err("active template slot lacks an authoritative price coordinate".into());
+                if !features.iter().any(|f| match f {
+                    Feature::SlotPrice { side: s, index } => {
+                        i64::from(*s) == side && *index == rank
+                    }
+                    Feature::QuoteEdge { side: s } => i64::from(*s) == side && rank == 0,
+                    _ => false,
+                }) {
+                    return Err(
+                        "active template slot lacks an authoritative price coordinate".into(),
+                    );
                 }
                 slots.push((
                     side,
@@ -725,13 +820,19 @@ impl Execution {
                 CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
             )
         }) {
-            let category = match c.command.action {
-                Action::Post { .. } => "post",
-                Action::Cancel { .. } => "cancel",
-                Action::Amend { .. } => "amend",
-                Action::Reduce { .. } => "reduce",
+            let side_of = |id: u64| {
+                state
+                    .orders
+                    .get(&id)
+                    .map_or(0, |o| i8::try_from(o.order.side).unwrap_or(0))
             };
-            pending.push((category, c.status));
+            let (category, side) = match &c.command.action {
+                Action::Post { side, .. } => ("post", *side),
+                Action::Cancel { key } => ("cancel", side_of(key.id)),
+                Action::Amend { key, .. } => ("amend", side_of(key.id)),
+                Action::Reduce { side, .. } => ("reduce", *side),
+            };
+            pending.push((category, side, c.status));
         }
         encode(inventory, &slots, pending)
     }
@@ -754,13 +855,28 @@ impl Execution {
             .ok_or("authoritative execution state outside the execution catalog")?;
         Ok(Some((index, mode.name.clone())))
     }
+    /// The plan of action `id` in `mode`. A price on an axis bound to
+    /// `Feature::QuoteEdge` (`features[axis - hidden_offset]`) is the
+    /// authoritative best price of its side plus the template offset.
     pub fn instantiate(
         &self,
         mode: usize,
         id: &str,
         information: &qvi::State,
         state: &State,
+        features: &[Feature],
+        hidden_offset: usize,
     ) -> Result<Option<Plan>> {
+        let book = |price: &Price| -> Option<(i8, &State)> {
+            match price
+                .axis
+                .checked_sub(hidden_offset)
+                .and_then(|i| features.get(i))
+            {
+                Some(Feature::QuoteEdge { side }) => Some((*side, state)),
+                _ => None,
+            }
+        };
         let Some(template) = self
             .templates
             .iter()
@@ -803,7 +919,7 @@ impl Execution {
                             generation: 1,
                         },
                         side: *side,
-                        price: price.at(information)?,
+                        price: price.resolve(information, book(price))?,
                         lots: *lots,
                     }
                 }
@@ -837,14 +953,14 @@ impl Execution {
                             .generation
                             .checked_add(1)
                             .ok_or("order generation exhausted")?,
-                        price: price.at(information)?,
+                        price: price.resolve(information, book(price))?,
                         total_lots: *total_lots,
                     }
                 }
                 TemplateAction::Reduce { side, lots, price } => Action::Reduce {
                     side: *side,
                     lots: *lots,
-                    limit: Some(price.at(information)?),
+                    limit: Some(price.resolve(information, book(price))?),
                 },
             };
             plan.commands.push(Command {
@@ -978,10 +1094,17 @@ mod tests {
         s.commands
             .insert(4, intent(post(-1), CommandStatus::Attempted));
         assert_eq!(lookup(&s).1, "inv1|bid:1/2-resting|ask:0/2-place-attempted");
-        // A cancel prepared on the bid.
+        // A cancel prepared on the bid (the command names the bid's order:
+        // its side is part of the mode).
         s.orders.get_mut(&42).unwrap().order.pending = Pending::Cancel;
+        let cancel_bid = Action::Cancel {
+            key: OrderKey {
+                id: 42,
+                generation: 9,
+            },
+        };
         s.commands
-            .insert(5, intent(cancel(), CommandStatus::Prepared));
+            .insert(5, intent(cancel_bid, CommandStatus::Prepared));
         assert_eq!(
             lookup(&s).1,
             "inv1|bid:1/2-cancel-prepared|ask:0/2-place-attempted"
@@ -995,7 +1118,7 @@ mod tests {
             lookup(&s).1,
             "inv2|bid:done+cancel-prepared|ask:0/2-place-attempted"
         );
-        // An orphan on either side of an otherwise empty book is one mode.
+        // An orphan names its side.
         let mut t = state();
         t.ledger.position = 2;
         let mut gone = order(-1, 2, 2, Pending::Cancel);
@@ -1004,6 +1127,14 @@ mod tests {
         t.commands
             .insert(1, intent(cancel(), CommandStatus::Attempted));
         assert_eq!(lookup(&t).1, "inv2|bid:empty|ask:done+cancel-attempted");
+        // A post the kernel holds (waiting for health or a quote gate) is
+        // its own mode on its side.
+        let mut w = state();
+        w.commands
+            .insert(1, intent(post(-1), CommandStatus::Waiting));
+        assert_eq!(lookup(&w).1, "inv0|bid:empty|ask:post-waiting");
+        w.commands.get_mut(&1).unwrap().command.action = post(1);
+        assert_eq!(lookup(&w).1, "inv0|bid:post-waiting|ask:empty");
         // Outside the catalog: an unknown command, or a second bid.
         s.commands
             .insert(6, intent(post(1), CommandStatus::Unknown));
@@ -1273,7 +1404,10 @@ mod tests {
         let mut done = order(1, 1, 1, Pending::None);
         done.order.close_if_filled();
         s.orders.insert(6, done);
-        let plan = execution.instantiate(0, "post", &x, &s).unwrap().unwrap();
+        let plan = execution
+            .instantiate(0, "post", &x, &s, &[], 0)
+            .unwrap()
+            .unwrap();
         assert_eq!(plan.commands.len(), 1);
         assert_eq!(plan.commands[0].id, 5);
         assert!(matches!(
@@ -1289,15 +1423,28 @@ mod tests {
             }
         ));
         // Unknown actions have no template.
-        assert!(execution.instantiate(0, "keep", &x, &s).unwrap().is_none());
-        assert!(execution.instantiate(1, "post", &x, &s).unwrap().is_none());
+        assert!(
+            execution
+                .instantiate(0, "keep", &x, &s, &[], 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            execution
+                .instantiate(1, "post", &x, &s, &[], 0)
+                .unwrap()
+                .is_none()
+        );
         // A full domain refuses another post.
         let mut live = order(1, 1, 0, Pending::None);
         live.generation = 3;
         s.orders.insert(8, live);
-        assert!(execution.instantiate(0, "post", &x, &s).is_err());
+        assert!(execution.instantiate(0, "post", &x, &s, &[], 0).is_err());
         // A cancel targets the slot's order at its generation.
-        let plan = execution.instantiate(0, "cancel", &x, &s).unwrap().unwrap();
+        let plan = execution
+            .instantiate(0, "cancel", &x, &s, &[], 0)
+            .unwrap()
+            .unwrap();
         assert!(matches!(
             plan.commands[0].action,
             Action::Cancel {
@@ -1315,11 +1462,11 @@ mod tests {
             templates: vec![twice],
             catalog: None,
         };
-        assert!(execution.instantiate(0, "cancel", &x, &s).is_err());
+        assert!(execution.instantiate(0, "cancel", &x, &s, &[], 0).is_err());
         // No active order: the slot is absent.
         assert!(
             with(vec![cancel])
-                .instantiate(0, "cancel", &x, &state())
+                .instantiate(0, "cancel", &x, &state(), &[], 0)
                 .is_err()
         );
     }

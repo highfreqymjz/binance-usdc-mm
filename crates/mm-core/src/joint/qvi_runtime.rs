@@ -49,6 +49,33 @@ pub enum Feature {
     RiskBudget {
         index: usize,
     },
+    /// Mark-relative edge of one side's quote, in ticks:
+    /// `side * (official mark - price)`, where the price is that of the live
+    /// order in the side's first slot, or the side's best price in the
+    /// canonical book while the side has no live order. Positive: the quote
+    /// is on the favourable side of the mark (a bid below it, an ask above
+    /// it). The coordinate a template posts from and the price an own fill is
+    /// booked at (`compile::EdgeWealthAttachment`).
+    QuoteEdge {
+        side: i8,
+    },
+}
+/// Receding-horizon clock of a time-homogeneous release (audit A8 time
+/// axis). The value function is solved on `[start, end]` of model time;
+/// every online decision, whatever the kernel's clock, is taken at
+/// `decision_time` (the start, the longest time to go), and the decision's
+/// review time is translated back onto the kernel clock. This is exact for
+/// a model whose generator does not depend on time (every
+/// `belief_qvi::Model` is such a model: its operators ignore the time
+/// argument), and it is a receding-horizon approximation of the
+/// infinite-horizon problem, whose error is the release's `event_tail`
+/// term (horizon doubling, `compile::Estimate::Computed`). A release with a
+/// clock therefore runs for as long as `expires_ns` allows, not only over
+/// the solved horizon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clock {
+    pub decision_time: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -123,30 +150,10 @@ pub fn observed_values(
                         .receive_ns as f64
                         / 1e9,
             ),
-            Feature::BestBid | Feature::BestAsk => {
-                if let Some(h) = &state.system_health {
-                    if !h.book.is_usable(state.clock_ns) {
-                        return Err("canonical book invalid for observed feature".into());
-                    }
-                } else if state.book.invalid.is_some() {
-                    return Err("canonical book invalid for observed feature".into());
-                }
-                let value = if matches!(feature, Feature::BestBid) {
-                    state.book.bids.last_key_value()
-                } else {
-                    state.book.asks.first_key_value()
-                };
-                let (price, _) = value.ok_or("canonical best price missing")?;
-                let coverage = state
-                    .book
-                    .coverage
-                    .as_ref()
-                    .ok_or("canonical coverage missing")?;
-                if *price < coverage.bid_floor || *price > coverage.ask_ceiling {
-                    return Err("best price outside canonical coverage".into());
-                }
-                Some(*price as f64 / state.config.contract.units().tick as f64)
-            }
+            Feature::BestBid | Feature::BestAsk => Some(
+                best_price(state, matches!(feature, Feature::BestBid))? as f64
+                    / state.config.contract.units().tick as f64,
+            ),
             Feature::OrderPrice { order_id } => Some(state.orders.get(order_id).map_or(0.0, |o| {
                 o.price as f64 / state.config.contract.units().tick as f64
             })),
@@ -171,6 +178,30 @@ pub fn observed_values(
                     0.0
                 })
             }
+            Feature::QuoteEdge { side } => {
+                if ![-1, 1].contains(side) {
+                    return Err("invalid quote edge side".into());
+                }
+                let tick = state.config.contract.units().tick as f64;
+                let mark = state
+                    .official_mark
+                    .as_ref()
+                    .ok_or("official mark evidence missing")?
+                    .price_atoms as f64
+                    / tick;
+                let live = super::parametric::Slot {
+                    side: *side,
+                    index: 0,
+                }
+                .order(state)
+                .ok()
+                .map(|(_, o)| o.price);
+                let price = match live {
+                    Some(price) => price,
+                    None => best_price(state, *side == 1)?,
+                };
+                Some(f64::from(*side) * (mark - price as f64 / tick))
+            }
             Feature::Inventory => Some(delivered.inventory as f64),
             Feature::Cash => Some(delivered.cash),
             Feature::MarketAge => Some(delivered.time - delivered.market_source_time),
@@ -180,6 +211,32 @@ pub fn observed_values(
         values.push(observed);
     }
     Ok(values)
+}
+/// Best bid (`bid`) or ask of the canonical book in price atoms, only while
+/// the book is usable and the price inside its coverage.
+fn best_price(state: &EngineState, bid: bool) -> Result<i64> {
+    if let Some(h) = &state.system_health {
+        if !h.book.is_usable(state.clock_ns) {
+            return Err("canonical book invalid for observed feature".into());
+        }
+    } else if state.book.invalid.is_some() {
+        return Err("canonical book invalid for observed feature".into());
+    }
+    let value = if bid {
+        state.book.bids.last_key_value()
+    } else {
+        state.book.asks.first_key_value()
+    };
+    let (price, _) = value.ok_or("canonical best price missing")?;
+    let coverage = state
+        .book
+        .coverage
+        .as_ref()
+        .ok_or("canonical coverage missing")?;
+    if *price < coverage.bid_floor || *price > coverage.ask_ceiling {
+        return Err("best price outside canonical coverage".into());
+    }
+    Ok(*price)
 }
 /// The observation contract on its own (audit B3): online
 /// [`Artifact::condition`] and offline scoring and fitting
@@ -239,6 +296,10 @@ pub struct Artifact {
     pub adverse_selection_sha256: Option<String>,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
+    /// Receding-horizon clock (see [`Clock`]); None: the value function's
+    /// time axis is the kernel clock in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<Clock>,
     /// Ephemeral acceleration state; never part of release identity or WAL semantics.
     #[serde(skip)]
     pub value_cache: Option<value_cache::ValueCache>,
@@ -488,9 +549,13 @@ impl Artifact {
                 state,
             )?))
         };
-        let decision = self.value.decide(
+        let value_time = self
+            .clock
+            .as_ref()
+            .map_or(delivered.time, |c| c.decision_time);
+        let mut decision = self.value.decide(
             &self.model,
-            delivered.time,
+            value_time,
             &information,
             self.maximum_review_seconds,
             &qvi::Gate {
@@ -499,6 +564,15 @@ impl Artifact {
                 increases_risk: &increases_risk,
             },
         )?;
+        if self.clock.is_some() {
+            // Back onto the kernel clock: the review is the same span after
+            // the decision.
+            decision.next_review = delivered.time + (decision.next_review - value_time);
+            decision.time = delivered.time;
+            if !(decision.next_review > delivered.time) {
+                return Err("receding-horizon review does not advance the kernel clock".into());
+            }
+        }
         // D1 修复：缓存命中/未命中必须走同一最终风控门，命中不得提前绕过
         // increases_risk、mark/health 同步与 contract_hash 检查。
         let plan = match &decision.choice {
@@ -555,7 +629,14 @@ impl Artifact {
         state: &EngineState,
     ) -> Result<Plan> {
         match &self.execution {
-            Some(execution) => match execution.instantiate(mode, id, information, state)? {
+            Some(execution) => match execution.instantiate(
+                mode,
+                id,
+                information,
+                state,
+                &self.binding.features,
+                self.model.hidden_states - 1,
+            )? {
                 Some(plan) => Ok(plan),
                 None => self.model.plan(mode, id),
             },
@@ -633,6 +714,19 @@ impl Artifact {
             && self.binding.observation.len() != self.binding.features.len()
         {
             return Err("feature observation contract dimension mismatch".into());
+        }
+        if let Some(clock) = &self.clock {
+            let earliest = self.value.slices.last().map(|s| s.time);
+            let latest = self.value.slices.first().map(|s| s.time);
+            if earliest != Some(clock.decision_time)
+                || !latest.is_some_and(|l| l - clock.decision_time >= self.maximum_review_seconds)
+            {
+                return Err(
+                    "receding-horizon clock: the decision time must be the earliest released slice, \
+                     with the review bound released after it"
+                        .into(),
+                );
+            }
         }
         for (feature, rule) in self.binding.features.iter().zip(&self.binding.observation) {
             let unobserved = matches!(
