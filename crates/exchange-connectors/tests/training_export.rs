@@ -439,6 +439,7 @@ fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers
                 objective_tolerance: 0.0,
             },
         }],
+        adverse_selection: None,
         observed: Some(ObservedPlan {
             parameters: vec![RateField {
                 constraint: Constraint::Nonnegative,

@@ -190,6 +190,10 @@ enum Mode {
         /// New file for the fit report.
         #[arg(long)]
         report: PathBuf,
+        /// Adverse selection estimate (`markout-estimate --output`) for the
+        /// plan's `adverse_selection` targets.
+        #[arg(long)]
+        adverse_selection: Option<PathBuf>,
     },
     /// Offline: adverse selection of hypothetical passive orders on a
     /// record_l2.py Kraken Futures recording (decompressed ndjson, `-` for
@@ -650,13 +654,21 @@ fn run() -> Result<()> {
             dataset,
             output,
             report,
+            adverse_selection,
         } => {
             let plan: exchange_connectors::release_calibration::Plan =
                 serde_json::from_slice(&read_bounded(plan, cli.maximum_bytes)?)
                     .map_err(|e| e.to_string())?;
             let bytes = std::fs::read(dataset).map_err(|e| e.to_string())?;
-            let (build, fitted) =
-                exchange_connectors::release_calibration::calibrate(&plan, &bytes)?;
+            let estimate = adverse_selection
+                .as_ref()
+                .map(|p| std::fs::read(p).map_err(|e| e.to_string()))
+                .transpose()?;
+            let (build, fitted) = exchange_connectors::release_calibration::calibrate_with(
+                &plan,
+                &bytes,
+                estimate.as_deref(),
+            )?;
             write_json(&mut create(output)?, &build)?;
             write_json(&mut create(report)?, &fitted)?;
             write_json(
