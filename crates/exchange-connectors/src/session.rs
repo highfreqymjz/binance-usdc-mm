@@ -300,6 +300,7 @@ impl Session {
                     label,
                     received: received.clone(),
                     options: config.support.propagation(),
+                    now_ns: Some(now_ns),
                 })?;
             }
             let id = engine

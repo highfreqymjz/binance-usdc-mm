@@ -14,6 +14,11 @@ pub struct Observation {
     pub equivalent_cash_tolerance: i128,
     pub equity: i128,
     pub free_margin: i128,
+    /// The bound position's own equity when it is margined in isolation
+    /// (`mm_core::engine::AccountHealth::position_equity`); None when the
+    /// account's equity margins it.
+    #[serde(default)]
+    pub position_equity: Option<i128>,
     pub evidence_hashes: Vec<String>,
 }
 fn money_text(v: &Value) -> Result<String> {
@@ -119,7 +124,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
     let positions: Value =
         serde_json::from_slice(positions_raw).map_err(|_| "invalid position JSON")?;
     let c = &binding.contract;
-    let (position, entry, wallet, equity, free_margin) = match binding.venue {
+    let (position, entry, wallet, equity, free_margin, position_equity) = match binding.venue {
         Venue::Kraken => {
             if account["result"] != "success"
                 || positions["result"] != "success"
@@ -175,6 +180,8 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
                 wallet_money(&flex["balanceValue"], c.money_decimals)?,
                 resource_money(&flex["marginEquity"], c.money_decimals)?,
                 resource_money(&flex["availableMargin"], c.money_decimals)?,
+                // Cross margin: the flex account's equity margins it.
+                None,
             )
         }
         Venue::Binance => {
@@ -265,14 +272,29 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
                 ),
                 None => (0, Value::Null),
             };
+            // `binance_mode` proves the bound symbol ISOLATED with auto-add
+            // off: the venue liquidates the position when its isolated
+            // wallet plus unrealized PnL falls to maintenance, whatever the
+            // rest of the asset's wallet holds. Position-Information-V3
+            // gives both per position (`isolatedWallet`, `unRealizedProfit`;
+            // ACCOUNT_UPDATE's `iw` "Isolated Wallet (if isolated
+            // position)" and `up` "Unrealized PnL"). Each is rounded down,
+            // so the sum is never overstated; an open position without them
+            // is refused. Not verified against the live venue.
+            let floor = |v: &Value| resource_money(v, c.money_decimals);
+            let position_equity = match row {
+                Some(row) if position != 0 => floor(&row["isolatedWallet"])?
+                    .checked_add(floor(&row["unRealizedProfit"])?)
+                    .ok_or("isolated equity overflow")?,
+                _ => 0,
+            };
             let wallet = wallet_money(&asset["walletBalance"], c.money_decimals)?;
             // Equity is the asset's `marginBalance` ("margin balance": the
             // wallet plus unrealized PnL); free margin its `availableBalance`
             // ("available balance"), never above equity. Both rounded down.
-            let floor = |v: &Value| resource_money(v, c.money_decimals);
             let equity = floor(&asset["marginBalance"])?;
             let free = floor(&asset["availableBalance"])?.min(equity);
-            (position, entry, wallet, equity, free)
+            (position, entry, wallet, equity, free, Some(position_equity))
         }
     };
     let ((wallet, wallet_tolerance), equity, free_margin) = (wallet, equity, free_margin);
@@ -293,6 +315,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         equivalent_cash_tolerance,
         equity,
         free_margin,
+        position_equity,
         evidence_hashes: vec![hash(account_raw), hash(positions_raw)],
     })
 }

@@ -135,6 +135,20 @@ fn account_cash_is_the_settlement_wallet_not_the_isolated_wallet() {
     assert_eq!(o.equivalent_cash_tolerance, 1 + 2);
     // marginBalance rounded down; availableBalance (126.72...) capped at it.
     assert_eq!((o.equity, o.free_margin), (1_031_234, 1_031_234));
+    // Review P10: the isolated position is margined by its own
+    // isolatedWallet (documented "0") plus unRealizedProfit (0.76427700),
+    // each rounded down: 0.7642, not the account's 103.12 margin balance.
+    assert_eq!(o.position_equity, Some(7_642));
+    let mut isolated: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+    isolated[0]["isolatedWallet"] = json!("1.23456789");
+    let isolated = serde_json::to_vec(&isolated).unwrap();
+    let o = exchange_connectors::account::decode(&b, &account, &isolated).unwrap();
+    assert_eq!(o.position_equity, Some(12_345 + 7_642));
+    // An open position without its isolated wallet is refused.
+    let mut missing: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
+    missing[0].as_object_mut().unwrap().remove("isolatedWallet");
+    let missing = serde_json::to_vec(&missing).unwrap();
+    assert!(exchange_connectors::account::decode(&b, &account, &missing).is_err());
     // No settlement asset, or two rows of it: refused.
     for assets in [
         json!([]),
@@ -275,6 +289,7 @@ fn cash_facts(rows: &[Value]) -> exchange_connectors::Result<Vec<(String, i128, 
                 id,
                 delta,
                 residual,
+                ..
             } => (id, delta, residual),
             _ => panic!("not a cash fact"),
         })
@@ -308,8 +323,41 @@ fn every_documented_income_type_is_classified() {
         // an execution's means activity elsewhere in a dedicated account.
         let other = cash_facts(&[income_row(kind, "-0.37500000", "ETHUSDC")]);
         match class {
-            IncomeClass::WalletCash => assert_eq!(other.unwrap().len(), 1, "{kind}"),
+            IncomeClass::WalletCash | IncomeClass::Capital => {
+                assert_eq!(other.unwrap().len(), 1, "{kind}")
+            }
             _ => assert!(other.is_err(), "{kind}"),
+        }
+    }
+}
+
+/// Review P10 (wealth): transfers, conversions and bonuses are capital,
+/// left out of the loss limit; rebates and funding are trading results.
+#[test]
+fn transfers_are_capital_and_rebates_are_trading_income() {
+    use mm_core::input::Fact;
+    for (kind, capital) in [
+        ("TRANSFER", true),
+        ("INTERNAL_TRANSFER", true),
+        ("CROSS_COLLATERAL_TRANSFER", true),
+        ("STRATEGY_UMFUTURES_TRANSFER", true),
+        ("COIN_SWAP_DEPOSIT", true),
+        ("COIN_SWAP_WITHDRAW", true),
+        ("AUTO_EXCHANGE", true),
+        ("WELCOME_BONUS", true),
+        ("CONTEST_REWARD", true),
+        ("BFUSD_REWARD", true),
+        ("COMMISSION_REBATE", false),
+        ("API_REBATE", false),
+        ("REFERRAL_KICKBACK", false),
+        ("FEE_RETURN", false),
+        ("FUNDING_FEE", false),
+    ] {
+        let facts =
+            history_facts::cash(&binding(), &[income_row(kind, "1.00000000", "BTCUSDC")]).unwrap();
+        match &facts[..] {
+            [Fact::Cash { capital: c, .. }] => assert_eq!(*c, capital, "{kind}"),
+            other => panic!("{kind}: {other:?}"),
         }
     }
 }

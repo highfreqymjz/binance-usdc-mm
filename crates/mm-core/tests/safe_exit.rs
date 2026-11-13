@@ -91,6 +91,7 @@ fn health(engine: &Engine, now: u64) -> AccountHealth {
         mark_price: 500,
         equity: 10_000_000,
         free_margin: 10_000_000,
+        position_equity: None,
         reconciled_position: engine.state().ledger.position,
         facts_version: engine.state().sequence + 1,
         public_valid_until_ns: until,
@@ -2239,8 +2240,11 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 7;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v7.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 8;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v8.ckpt");
+/// The checkpoint pinned for version 7 (before the ledger could mark cash
+/// events as capital), kept to show it is refused as another structure.
+const STATE_FIXTURE_V7: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v7.ckpt");
 /// The checkpoint pinned for version 6 (before the ledger could carry a cash
 /// event's rounding residual), kept to show it is refused as another
 /// structure.
@@ -2345,14 +2349,15 @@ fn a_version_2_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     }
 }
 
-/// The checkpoints pinned for versions 3 to 6 are refused as of another
+/// The checkpoints pinned for versions 3 to 7 are refused as of another
 /// structure, never as damaged.
 #[test]
-fn a_version_3_to_6_checkpoint_is_refused_as_incompatible_not_as_damaged() {
+fn a_version_3_to_7_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     refused_as_incompatible(STATE_FIXTURE_V3, 3);
     refused_as_incompatible(STATE_FIXTURE_V4, 4);
     refused_as_incompatible(STATE_FIXTURE_V5, 5);
     refused_as_incompatible(STATE_FIXTURE_V6, 6);
+    refused_as_incompatible(STATE_FIXTURE_V7, 7);
 }
 fn refused_as_incompatible(path: &str, version: u32) {
     let bytes = std::fs::read(path).unwrap();
@@ -2850,4 +2855,82 @@ fn consumed_loss_and_marked_wealth_use_the_exact_cash() {
         "booked would give {}",
         state.config.initial_cash - booked
     );
+}
+
+fn capital(id: &str, delta: i128, capital: bool) -> Event {
+    Event::Cash {
+        id: id.into(),
+        delta,
+        residual: 0,
+        capital,
+    }
+}
+
+// Independent review of P10 (wealth): account facts measure the consumed
+// loss on trading wealth. A 25 USDC withdrawal from the 1000 USDC session
+// (loss limit 10 USDC) consumes nothing and latches no halt.
+#[test]
+fn a_withdrawal_is_not_consumed_loss_in_account_facts() {
+    let mut f = long_one("p10-withdrawal", config(false, true), Some(0));
+    f.engine
+        .apply(capital("binance:income:TRANSFER:1", -250_000, true))
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    f.engine
+        .apply(Event::Health(health(&f.engine, 2 * MS)))
+        .unwrap();
+    let state = f.engine.state();
+    assert_eq!(state.safety.consumed_loss, 0);
+    assert!(state.halted.is_empty(), "{:?}", state.halted);
+}
+
+// 9 USDC lost, 30 USDC paid in, 2 USDC more lost: 11 USDC of trading loss
+// is consumed and the budget halt latches, deposit or not.
+#[test]
+fn a_deposit_does_not_hide_consumed_loss_in_account_facts() {
+    let mut f = long_one("p10-deposit", config(false, true), Some(0));
+    for event in [
+        capital("binance:income:FUNDING_FEE:1", -90_000, false),
+        capital("binance:income:TRANSFER:2", 300_000, true),
+        capital("binance:income:FUNDING_FEE:3", -20_000, false),
+    ] {
+        f.engine.apply(event).unwrap();
+    }
+    reconcile_filled(&mut f, 2 * MS);
+    f.engine
+        .apply(Event::Health(health(&f.engine, 2 * MS)))
+        .unwrap();
+    let state = f.engine.state();
+    let gain = state.ledger.wealth(500).unwrap() - state.ledger.wealth(495).unwrap();
+    assert_eq!(state.safety.consumed_loss, 110_000 - gain);
+    assert!(state.halted.contains("risk_budget_exceeded"));
+}
+
+// Independent review of P10 (isolated margin): account facts judge an
+// isolated position on its own equity against maintenance plus the exit
+// reserve, however large the account equity.
+#[test]
+fn account_facts_judge_an_isolated_position_on_its_own_equity() {
+    for (short, halts) in [(1, true), (0, false)] {
+        let mut f = long_one(
+            &format!("p10-isolated-{short}"),
+            config(false, true),
+            Some(0),
+        );
+        reconcile_filled(&mut f, 2 * MS);
+        let contract = &f.engine.state().config.contract;
+        let needed = contract
+            .maintenance_and_exit(contract.notional(500, 1).unwrap())
+            .unwrap();
+        assert!(needed > 0);
+        let mut h = health(&f.engine, 2 * MS);
+        assert!(h.equity > 100 * needed);
+        h.position_equity = Some(needed - short);
+        f.engine.apply(Event::Health(h)).unwrap();
+        assert_eq!(
+            f.engine.state().halted.contains("risk_budget_exceeded"),
+            halts,
+            "{short}"
+        );
+    }
 }

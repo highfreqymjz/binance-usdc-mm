@@ -33,6 +33,10 @@ pub enum Fact {
         /// Left out when zero.
         #[serde(default, skip_serializing_if = "crate::ledger::is_zero")]
         residual: i128,
+        /// A transfer, conversion or bonus, not trading income; see
+        /// `engine::Event::Cash`. Left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        capital: bool,
     },
     Health(AccountHealth),
     SystemHealth(crate::health::SystemHealth),
@@ -82,11 +86,10 @@ impl Frame {
         {
             return Err("invalid normalized evidence frame".into());
         }
-        if let Some(d) = &self.delivered {
-            let nanos = d.time * 1e9;
-            if !nanos.is_finite() || (nanos - self.receive_ns as f64).abs() > 1e-3 {
-                return Err("frame delivery clock mismatch".into());
-            }
+        if let Some(d) = &self.delivered
+            && !crate::engine::same_instant(d.time, self.receive_ns)
+        {
+            return Err("frame delivery clock mismatch".into());
         }
         Ok(())
     }

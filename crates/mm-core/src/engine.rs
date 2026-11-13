@@ -34,7 +34,14 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `renewal_interval_ms`.
 /// - 7: `ledger::Ledger` may carry `cash_residuals` (the exact rounding of a
 ///   cash event reported finer than the money unit).
-pub const STATE_VERSION: u32 = 7;
+/// - 8: `ledger::Ledger` may carry `capital_events` (the cash events that are
+///   transfers, conversions or bonuses, left out of the loss limit); a
+///   delivered time is matched to the clock in integer nanoseconds
+///   (`same_instant`), and `Event::ContinuousEvidence` may carry `now_ns`;
+///   the fee gate admits a quote that only reduces inventory on its own leg;
+///   `AccountHealth` may carry `position_equity` (an isolated position's own
+///   equity, held against maintenance plus the exit reserve).
+pub const STATE_VERSION: u32 = 8;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 
@@ -93,10 +100,19 @@ impl PriceBandGate {
         Ok(())
     }
 }
-/// A post or amend is admitted only while its expected spread capture, half
-/// the round-trip spread it quotes around the canonical mid, strictly exceeds
-/// the maker fee of an eligible fee schedule plus this margin. Withheld
-/// commands wait and lapse unsent; cancels and reduces are never gated.
+/// A post or amend that adds to the inventory (or may) is admitted only
+/// while its expected spread capture, half the round-trip spread it quotes
+/// around the canonical mid, strictly exceeds the maker fee of an eligible
+/// fee schedule plus this margin; it must also quote at least one whole
+/// tick of round-trip spread, a hard constraint even when a maker rebate
+/// larger than the margin would make a quote at the mid pay. A post or
+/// amend that can only reduce the inventory pays one maker fee, not a round
+/// trip: it is admitted while it is passive and worth more than exiting at
+/// the touch (half spread plus taker fee). Maker fees of zero and rebates
+/// are taken as given. The gate is static: it does not include adverse
+/// selection (the price moving against a fill), funding or the value of
+/// holding inventory, which the model must price. Withheld commands wait
+/// and lapse unsent; cancels and reduces are never gated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FeeGate {
@@ -119,6 +135,14 @@ pub struct AccountHealth {
     pub mark_price: i64,
     pub equity: i128,
     pub free_margin: i128,
+    /// The bound position's own equity when the venue margins it in
+    /// isolation (Binance ISOLATED: the position's `isolatedWallet` plus
+    /// `unRealizedProfit`), in money atoms: what the venue liquidates on.
+    /// It must cover maintenance plus the exit reserve
+    /// (`Contract::maintenance_and_exit`). None when the account's `equity`
+    /// margins the position (cross margin). Left out when None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_equity: Option<i128>,
     pub reconciled_position: i64,
     pub facts_version: u64,
     pub public_valid_until_ns: u64,
@@ -311,6 +335,12 @@ pub enum Event {
         label: Option<String>,
         received: Delivered,
         options: crate::joint::belief_qvi::Propagation,
+        /// The kernel clock of `received`, in integer nanoseconds; its
+        /// `time` must be this instant (`same_instant`). Journals written
+        /// before it was recorded leave it out and the clock is recovered
+        /// from `time` (`seconds_ns`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        now_ns: Option<u64>,
     },
     ContinuousDecision {
         proposal: Box<crate::joint::qvi_runtime::Proposal>,
@@ -429,6 +459,11 @@ pub enum Event {
         /// Left out when zero.
         #[serde(default, skip_serializing_if = "crate::ledger::is_zero")]
         residual: i128,
+        /// A transfer, conversion or bonus: booked as cash, but no trading
+        /// gain or loss, so left out of the loss limit and protected floor
+        /// (`Ledger::trading_wealth`). Left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        capital: bool,
     },
     Trip {
         reason: String,
@@ -633,7 +668,7 @@ impl State {
     fn check_delivered(&self, delivered: &Delivered, now: u64) -> Result<()> {
         let lot = self.config.contract.units().lot;
         let money_scale = 10_f64.powi(i32::from(self.config.contract.money_decimals));
-        if seconds_ns(delivered.time)? != now
+        if !same_instant(delivered.time, now)
             || self.ledger.position % lot != 0
             || delivered.inventory != self.ledger.position / lot
             || !delivered.cash.is_finite()
@@ -727,9 +762,15 @@ impl State {
         if margin > h.equity || margin.saturating_sub(existing_margin) > h.free_margin {
             return Err("reachable prefix violates account margin".into());
         }
+        let (own, needed) = self.position_margin(h, position_notional)?;
+        if own < needed {
+            return Err("position equity below its margin requirement".into());
+        }
+        // Trading wealth: transfers in or out neither widen nor use up the
+        // mandate (`Ledger::trading_wealth`).
         let wealth = self
             .ledger
-            .risk_wealth(h.mark_price, self.config.contract.money_decimals)?;
+            .trading_wealth(h.mark_price, self.config.contract.money_decimals)?;
         let loss = self
             .config
             .initial_cash
@@ -742,6 +783,16 @@ impl State {
             return Err("wealth loss mandate exceeded".into());
         }
         Ok(())
+    }
+    /// The equity that margins the open position and what it must cover:
+    /// an isolated position's own equity against maintenance plus the exit
+    /// reserve, or (cross margin) the account equity against the required
+    /// margin.
+    fn position_margin(&self, h: &AccountHealth, notional: i128) -> Result<(i128, i128)> {
+        Ok(match h.position_equity {
+            Some(own) => (own, self.config.contract.maintenance_and_exit(notional)?),
+            None => (h.equity, self.config.contract.required_margin(notional)?),
+        })
     }
     /// Side-effect-free FSM/prefix compilation for the controller. Does not
     /// admit a send, consume a request token or mutate the authoritative state.
@@ -974,8 +1025,40 @@ impl State {
                 .ok_or("missing canonical ask")?
                 .0,
         );
-        // Twice the distance from the mid, in whole ticks (rounded down).
+        // Twice the distance from the mid, in price atoms.
         let twice_edge = side * (bid + ask - 2 * price);
+        let fee = schedule
+            .maker_fee_millibp
+            .checked_add(gate.safety_margin_millibp)
+            .ok_or("fee gate margin overflow")?;
+        if self.quote_only_reduces(action, side)? {
+            // The leg that opened the inventory is already paid; this one
+            // pays one maker fee. It is admitted while it is passive and
+            // worth more than exiting now, crossing the half spread and
+            // paying the taker fee at the touch it would take:
+            // 2*side*(mid - p) - 2*fee*p > -(ask - bid) - 2*taker*touch,
+            // in fee-rate units. Whether it is worth more than holding
+            // (the inventory's marginal value) is the model's to decide.
+            let passive = if side > 0 { price < ask } else { price > bid };
+            if !passive {
+                return Err("reducing quote at or through the opposite touch".into());
+            }
+            let denominator = crate::contracts::FEE_RATE_DENOMINATOR;
+            let touch = if side > 0 { ask } else { bid };
+            let value = twice_edge
+                .checked_mul(denominator)
+                .and_then(|v| v.checked_sub(2 * i128::from(fee) * price))
+                .ok_or("fee gate overflow")?;
+            let exit = (ask - bid)
+                .checked_mul(denominator)
+                .and_then(|v| v.checked_add(2 * i128::from(schedule.taker_fee_millibp) * touch))
+                .ok_or("fee gate overflow")?;
+            if value > -exit {
+                return Ok(());
+            }
+            return Err("reducing quote worth less than exiting at the touch".into());
+        }
+        // Twice the distance from the mid, in whole ticks (rounded down).
         let spread_ticks = twice_edge / i128::from(tick);
         if spread_ticks <= 0 {
             return Err("quote at or through the mid earns no spread".into());
@@ -986,10 +1069,6 @@ impl State {
         } else {
             price - spread_ticks * i128::from(tick)
         };
-        let fee = schedule
-            .maker_fee_millibp
-            .checked_add(gate.safety_margin_millibp)
-            .ok_or("fee gate margin overflow")?;
         if !crate::contracts::half_spread_covers_maker_fee(
             fee,
             tick,
@@ -999,6 +1078,36 @@ impl State {
             return Err("expected spread capture below maker fee and margin".into());
         }
         Ok(())
+    }
+    /// Whether a post or amend on `side` can only reduce the inventory:
+    /// it is against the position, and with every other live order on its
+    /// side fully filled the position does not reach past zero.
+    fn quote_only_reduces(&self, action: &Action, side: i128) -> Result<bool> {
+        let position = i128::from(self.ledger.position);
+        if side * position >= 0 {
+            return Ok(false);
+        }
+        let lot = i128::from(self.config.contract.units().lot);
+        let (own, quantity) = match action {
+            Action::Post { key, lots, .. } => (key.id, i128::from(*lots) * lot),
+            Action::Amend {
+                key, total_lots, ..
+            } => {
+                let order = &self.orders.get(&key.id).ok_or("unknown amend order")?.order;
+                (
+                    key.id,
+                    i128::from(*total_lots) * lot - i128::from(order.filled),
+                )
+            }
+            Action::Cancel { .. } | Action::Reduce { .. } => return Ok(false),
+        };
+        let others: i128 = self
+            .orders
+            .iter()
+            .filter(|(id, o)| **id != own && i128::from(o.order.side) == side)
+            .map(|(_, o)| i128::from(o.order.remaining_bound()))
+            .sum();
+        Ok(quantity > 0 && quantity + others <= position.abs())
     }
     fn activate(&mut self, intent: &Intent, now: u64) -> Result<()> {
         if now >= intent.expires_ns {
@@ -1202,7 +1311,10 @@ impl State {
             .first()
             .ok_or("missing QVI terminal horizon")?
             .time;
-        Ok(now >= artifact.expires_ns || now >= seconds_ns(end)?)
+        if !end.is_finite() {
+            return Err("invalid QVI terminal horizon".into());
+        }
+        Ok(now >= artifact.expires_ns || ns_seconds(now) >= end)
     }
     fn session_settled(&self) -> bool {
         self.ledger.position == 0
@@ -1854,10 +1966,12 @@ impl State {
                             id,
                             delta,
                             residual,
+                            capital,
                         } => Event::Cash {
                             id: id.clone(),
                             delta: *delta,
                             residual: *residual,
+                            capital: *capital,
                         },
                         Fact::Health(h) => {
                             if h.observed_ns != frame.receive_ns {
@@ -1894,6 +2008,7 @@ impl State {
                             .ok_or("missing delivered observation")?
                             .clone(),
                         options: observation.options.clone(),
+                        now_ns: Some(frame.receive_ns),
                     });
                     if let Err(reason) = update {
                         // Real fills/cash/book facts cannot be rolled back because
@@ -1940,7 +2055,7 @@ impl State {
                 self.safety.health = None;
                 let wealth = self
                     .ledger
-                    .risk_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
+                    .trading_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
                 let loss = self
                     .config
                     .initial_cash
@@ -2169,9 +2284,14 @@ impl State {
                 label,
                 received,
                 options,
+                now_ns,
             } => {
-                self.clock(seconds_ns(received.time)?)?;
-                self.check_delivered(received, seconds_ns(received.time)?)?;
+                let now = match now_ns {
+                    Some(now) => *now,
+                    None => seconds_ns(received.time)?,
+                };
+                self.clock(now)?;
+                self.check_delivered(received, now)?;
                 let artifact = self.continuous.as_ref().ok_or("continuous model missing")?;
                 let initial = self
                     .continuous_state
@@ -2327,7 +2447,7 @@ impl State {
                     .initial_cash
                     .checked_sub(
                         self.ledger
-                            .risk_wealth(h.mark_price, self.config.contract.money_decimals)?,
+                            .trading_wealth(h.mark_price, self.config.contract.money_decimals)?,
                     )
                     .ok_or("loss overflow")?
                     .max(0);
@@ -2339,6 +2459,7 @@ impl State {
                         .checked_abs()
                         .ok_or("position overflow")?,
                 )?;
+                let (isolated_equity, maintenance_and_exit) = self.position_margin(h, notional)?;
                 self.safety.health = Some(crate::safety::Health {
                     observed_at_ms: h.observed_ns / 1_000_000,
                     public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
@@ -2350,8 +2471,8 @@ impl State {
                     book_sequence: h.book_sequence,
                     mark: h.mark_price,
                     rules_version: self.config.contract.identity.rules_version,
-                    isolated_equity: h.equity,
-                    maintenance_and_exit: self.config.contract.required_margin(notional)?,
+                    isolated_equity,
+                    maintenance_and_exit,
                     free_margin: h.free_margin,
                 });
                 // Account facts are evidence. An exhausted loss or margin
@@ -2791,8 +2912,10 @@ impl State {
                 id,
                 delta,
                 residual,
+                capital,
             } => {
-                self.ledger.cash_event(id.clone(), *delta, *residual)?;
+                self.ledger
+                    .cash_flow(id.clone(), *delta, *residual, *capital)?;
                 self.health = None;
                 self.safety.health = None;
             }
@@ -4043,16 +4166,72 @@ impl Engine {
     }
 }
 
+/// The controller's time, in seconds, of the kernel clock `ns`: the one
+/// projection every delivered observation is built with
+/// (`contracts::delivered`). Integer nanoseconds stay authoritative; the
+/// seconds are derived from them, never the other way round when the
+/// nanoseconds are known.
+pub(crate) fn ns_seconds(ns: u64) -> f64 {
+    ns as f64 / 1e9
+}
+/// `seconds` is the controller time of the kernel clock `ns`: its exact
+/// projection, or (as journals were checked before) within a thousandth of
+/// a nanosecond of it on the way back.
+pub(crate) fn same_instant(seconds: f64, ns: u64) -> bool {
+    seconds == ns_seconds(ns) || near_ns(seconds) == Some(ns)
+}
+/// The check every timestamp had to pass before: `seconds` times 10^9 is
+/// within 10^-3 of an integer. Past 2^43 ns (about 2.44 h) the f64 spacing
+/// is wider than that and an inexact product always fails it.
+fn near_ns(seconds: f64) -> Option<u64> {
+    let nanos = seconds * 1e9;
+    (nanos.is_finite()
+        && nanos >= 0.0
+        && nanos < u64::MAX as f64
+        && (nanos - nanos.round()).abs() <= 1e-3)
+        .then(|| nanos.round() as u64)
+}
+/// The kernel clock whose projection (`ns_seconds`) is `seconds`, for a
+/// record that carries only the seconds. Unique below about 97 days (2^53
+/// ns / 2^30, where one f64 second still separates nanoseconds); past it,
+/// two clocks may share one projection and the clock is refused unless the
+/// old check names one.
 fn seconds_ns(seconds: f64) -> Result<u64> {
     let nanos = seconds * 1e9;
-    if !nanos.is_finite()
-        || nanos < 0.0
-        || nanos >= u64::MAX as f64
-        || (nanos - nanos.round()).abs() > 1e-3
-    {
+    if !nanos.is_finite() || nanos < 0.0 || nanos >= u64::MAX as f64 {
         return Err("core timestamp cannot be represented in nanoseconds".into());
     }
-    Ok(nanos.round() as u64)
+    let guess = nanos.round() as u64;
+    let mut found = None;
+    for ns in guess.saturating_sub(4)..=guess.saturating_add(4) {
+        if ns_seconds(ns) == seconds {
+            if found.is_some() {
+                found = None;
+                break;
+            }
+            found = Some(ns);
+        }
+    }
+    found
+        .or_else(|| near_ns(seconds))
+        .ok_or_else(|| "core timestamp cannot be represented in nanoseconds".into())
+}
+/// The first kernel clock at or after the controller time `seconds`: the
+/// least `ns` with `ns_seconds(ns) >= seconds`, so that `now >= it` exactly
+/// when `ns_seconds(now) >= seconds`.
+fn first_ns_at(seconds: f64) -> Result<u64> {
+    let nanos = (seconds * 1e9).ceil();
+    if !nanos.is_finite() || nanos < 0.0 || nanos >= (u64::MAX - 8) as f64 {
+        return Err("core timestamp cannot be represented in nanoseconds".into());
+    }
+    let mut ns = nanos as u64;
+    while ns > 0 && ns_seconds(ns - 1) >= seconds {
+        ns -= 1;
+    }
+    while ns_seconds(ns) < seconds {
+        ns += 1;
+    }
+    Ok(ns)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4192,7 +4371,7 @@ impl Engine {
         }
         if self.state.continuous.is_some() {
             let at_ns = if let Some(last) = &self.state.last_continuous {
-                seconds_ns(last.decision.next_review)?
+                first_ns_at(last.decision.next_review)?
             } else {
                 now_ns
             };
@@ -4635,3 +4814,7 @@ mod wire_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "engine_wealth_tests.rs"]
+mod wealth_tests;

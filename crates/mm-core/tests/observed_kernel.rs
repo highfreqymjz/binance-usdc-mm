@@ -422,7 +422,8 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
                     maximum_step: 0.01,
                     maximum_steps: 100,
                     tolerance: 1e-10
-                }
+                },
+                now_ns: None,
             })
             .is_err()
     );
@@ -439,7 +440,8 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
                     maximum_step: 0.01,
                     maximum_steps: 100,
                     tolerance: 1e-10
-                }
+                },
+                now_ns: None,
             })
             .is_err()
     );
@@ -454,6 +456,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
                 maximum_steps: 100,
                 tolerance: 1e-10,
             },
+            now_ns: None,
         })
         .unwrap();
     assert!(
@@ -533,6 +536,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
             id: "actual-deposit".into(),
             delta: 1000,
             residual: 0,
+            capital: false,
         }],
         delivered: Some(factual),
         continuous: Some(mm_core::input::ContinuousObservation {

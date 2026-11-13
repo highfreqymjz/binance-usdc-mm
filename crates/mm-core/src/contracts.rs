@@ -177,6 +177,22 @@ impl Contract {
             .ok_or_else(|| "margin reserve overflow".into())
     }
 }
+impl Contract {
+    /// Maintenance margin plus the exit reserve of `notional`: what the
+    /// own equity of an isolated position must cover. The venue liquidates
+    /// it at maintenance; the reserve pays its exit. Initial margin is
+    /// capital spent to open, checked against free margin, not a floor the
+    /// open position must keep.
+    pub fn maintenance_and_exit(&self, notional: i128) -> Result<i128> {
+        crate::risk::maintenance(notional, &self.maintenance)?
+            .checked_add(ratio_ceil(
+                notional,
+                self.exit_reserve_numerator,
+                self.exit_reserve_denominator,
+            )?)
+            .ok_or_else(|| "margin reserve overflow".into())
+    }
+}
 pub fn ratio_ceil(value: i128, numerator: i128, denominator: i128) -> Result<i128> {
     if value < 0 || numerator < 0 || denominator <= 0 {
         return Err("invalid exact rate".into());

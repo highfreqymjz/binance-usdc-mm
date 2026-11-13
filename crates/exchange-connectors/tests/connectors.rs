@@ -912,6 +912,7 @@ fn watchdog_fork_preserves_source_and_old_owner_is_fenced() {
             id: "proof".into(),
             delta: -7,
             residual: 0,
+            capital: false,
         })
         .unwrap();
     let before = std::fs::read(&source).unwrap();

@@ -2970,6 +2970,7 @@ mod execution_timing_tests {
             mark_price: 1,
             equity: 0,
             free_margin: 0,
+            position_equity: None,
             reconciled_position: 0,
             facts_version: 1,
             public_valid_until_ns: heartbeat + ttl,

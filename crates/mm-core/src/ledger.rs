@@ -36,6 +36,12 @@ pub struct Ledger {
     /// money units. Left out when empty.
     #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
     cash_residuals: OrdMap<String, i128>,
+    /// The cash events that are capital, not trading income: transfers in
+    /// and out, conversions, bonuses. They move the cash (the wallet is
+    /// compared with it) but are no gain or loss of the strategy, so
+    /// `trading_wealth` leaves them out. Left out when empty.
+    #[serde(default, skip_serializing_if = "imbl::OrdSet::is_empty")]
+    capital_events: imbl::OrdSet<String>,
     /// Number of recorded trades whose fee is still unknown; kept in step with `trades`
     /// so that `missing_fees` does not scan the whole trade history. Derived data:
     /// never serialized, recounted from `trades` on deserialization.
@@ -48,6 +54,12 @@ pub struct Ledger {
     /// Sum of `cash_residuals`; derived, recounted on deserialization.
     #[serde(skip)]
     cash_residual_total: i128,
+    /// Sum of the booked atoms of `capital_events`; derived.
+    #[serde(skip)]
+    capital_total: i128,
+    /// Sum of the residuals of `capital_events`; derived.
+    #[serde(skip)]
+    capital_residual_total: i128,
 }
 #[derive(Deserialize)]
 struct LedgerWire {
@@ -59,6 +71,8 @@ struct LedgerWire {
     cash_events: OrdMap<String, i128>,
     #[serde(default)]
     cash_residuals: OrdMap<String, i128>,
+    #[serde(default)]
+    capital_events: imbl::OrdSet<String>,
 }
 impl From<LedgerWire> for Ledger {
     fn from(w: LedgerWire) -> Self {
@@ -73,6 +87,16 @@ impl From<LedgerWire> for Ledger {
             .cash_residuals
             .values()
             .fold(0i128, |a, r| a.saturating_add(*r));
+        let capital_total = w
+            .capital_events
+            .iter()
+            .filter_map(|id| w.cash_events.get(id))
+            .fold(0i128, |a, d| a.saturating_add(*d));
+        let capital_residual_total = w
+            .capital_events
+            .iter()
+            .filter_map(|id| w.cash_residuals.get(id))
+            .fold(0i128, |a, r| a.saturating_add(*r));
         Self {
             symbol: w.symbol,
             position: w.position,
@@ -81,9 +105,12 @@ impl From<LedgerWire> for Ledger {
             trades: w.trades,
             cash_events: w.cash_events,
             cash_residuals: w.cash_residuals,
+            capital_events: w.capital_events,
             missing_fee_count,
             fee_residual_total,
             cash_residual_total,
+            capital_total,
+            capital_residual_total,
         }
     }
 }
@@ -97,9 +124,12 @@ impl Ledger {
             trades: OrdMap::new(),
             cash_events: OrdMap::new(),
             cash_residuals: OrdMap::new(),
+            capital_events: imbl::OrdSet::new(),
             missing_fee_count: 0,
             fee_residual_total: 0,
             cash_residual_total: 0,
+            capital_total: 0,
+            capital_residual_total: 0,
         }
     }
     /// Construct an exact ledger whose cash and fees use the declared money scale.
@@ -198,18 +228,34 @@ impl Ledger {
         self.trades.insert(t.id, t);
         Ok(signed)
     }
+    /// Books `delta` money atoms once per `id` as trading income or cost
+    /// (funding, rebates): `cash_flow` with `capital` false.
+    pub fn cash_event(&mut self, id: String, delta: i128, residual: i128) -> Result<()> {
+        self.cash_flow(id, delta, residual, false)
+    }
     /// Books `delta` money atoms once per `id`. `residual` is the reported
     /// amount minus `delta`, exactly, in `10^-18` money units (non-zero only
     /// when the venue reports more decimals than the money unit); it is kept
-    /// so reconciliation compares the exact cash (`fee_residual`). The same
-    /// id with another delta or residual is a conflict.
-    pub fn cash_event(&mut self, id: String, delta: i128, residual: i128) -> Result<()> {
+    /// so reconciliation compares the exact cash (`fee_residual`). `capital`
+    /// marks a transfer, conversion or bonus: it moves the cash like any
+    /// other event but is left out of `trading_wealth`. The same id with
+    /// another delta, residual or class is a conflict.
+    pub fn cash_flow(
+        &mut self,
+        id: String,
+        delta: i128,
+        residual: i128,
+        capital: bool,
+    ) -> Result<()> {
         if id.is_empty() {
             return Err("empty cash event ID".into());
         }
         if let Some(old) = self.cash_events.get(&id) {
             let old_residual = self.cash_residuals.get(&id).copied().unwrap_or(0);
-            return if *old == delta && old_residual == residual {
+            return if *old == delta
+                && old_residual == residual
+                && self.capital_events.contains(&id) == capital
+            {
                 Ok(())
             } else {
                 Err("cash event ID conflict".into())
@@ -223,13 +269,35 @@ impl Ledger {
             .cash_residual_total
             .checked_add(residual)
             .ok_or("cash residual overflow")?;
+        let (capital_total, capital_residual_total) = if capital {
+            (
+                self.capital_total
+                    .checked_add(delta)
+                    .ok_or("capital flow overflow")?,
+                self.capital_residual_total
+                    .checked_add(residual)
+                    .ok_or("capital flow overflow")?,
+            )
+        } else {
+            (self.capital_total, self.capital_residual_total)
+        };
         self.cash_product_atoms = cash;
         self.cash_residual_total = total;
+        self.capital_total = capital_total;
+        self.capital_residual_total = capital_residual_total;
         if residual != 0 {
             self.cash_residuals.insert(id.clone(), residual);
         }
+        if capital {
+            self.capital_events.insert(id.clone());
+        }
         self.cash_events.insert(id, delta);
         Ok(())
+    }
+    /// Net capital booked so far (transfers in less transfers out,
+    /// conversions, bonuses), in money atoms as booked.
+    pub fn capital_flow(&self) -> i128 {
+        self.capital_total
     }
     pub fn wealth(&self, price: i64) -> Result<i128> {
         if price <= 0 {
@@ -268,6 +336,35 @@ impl Ledger {
         booked
             .checked_sub(self.cash_product_atoms)
             .and_then(|marked| marked.checked_add(self.risk_cash(money_decimals).ok()?))
+            .ok_or_else(|| "wealth overflow".into())
+    }
+    /// Marked wealth net of capital flows: `risk_wealth` less the exact
+    /// net capital booked (`cash_flow` with `capital`), rounded down to a
+    /// money atom. This is the wealth the risk mandate's loss limit and
+    /// protected floor are measured on: a deposit does not widen them and a
+    /// withdrawal is not a loss. Never above the exact value.
+    pub fn trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
+        let scale = trading_types::RESIDUAL_DECIMALS
+            .checked_sub(money_decimals)
+            .ok_or("money unit finer than the residual unit")?;
+        let factor = 10i128.pow(u32::from(scale));
+        let marked = self
+            .wealth(price)?
+            .checked_sub(self.cash_product_atoms)
+            .ok_or("wealth overflow")?;
+        // Exact trading cash, in 10^-18 units: booked cash less the
+        // accumulated residual, less the exact capital (booked plus its
+        // residual).
+        let trading_cash = self
+            .cash_product_atoms
+            .checked_sub(self.capital_total)
+            .and_then(|c| c.checked_mul(factor))
+            .and_then(|c| c.checked_sub(self.fee_residual()))
+            .and_then(|c| c.checked_sub(self.capital_residual_total))
+            .map(|exact| exact.div_euclid(factor))
+            .ok_or("exact cash overflow")?;
+        trading_cash
+            .checked_add(marked)
             .ok_or_else(|| "wealth overflow".into())
     }
     pub fn missing_fees(&self) -> usize {
