@@ -1667,22 +1667,51 @@ fn e2e_light_refreshes_renew_health_between_full_cycles_unverified_live() {
     );
     assert!(venue.count("GET", "/fapi/v3/account") >= 2 * full + lights);
     // Full cycles at least full_spacing_ms apart (lower bound, measured),
-    // until the stop: a clean stop runs one full cycle at once.
+    // until the stop: a clean stop runs one full cycle at once. Measured
+    // causally at the double: a full cycle's first read is exchangeInfo, and
+    // the cycle started after the last recovery read before it (that read's
+    // cycle had ended). So the next full cycle's first read comes at least
+    // the spacing after that earlier read. (The gap between two first reads
+    // is not bounded: each lags its cycle's start by a varying amount, and a
+    // loaded run saw 7948 ms against 8000.) 2 ms + 0.1 % allow for
+    // millisecond truncation and the wall clock's slew.
     let stop_ms = lines
         .iter()
         .find(|l| l["reason"] == "halt_shutdown_requested")
         .and_then(|l| l["wall_ms"].as_u64())
         .unwrap();
-    let starts: Vec<u64> = venue
+    let recovery_paths = [
+        "/fapi/v1/exchangeInfo",
+        "/fapi/v1/accountConfig",
+        "/fapi/v1/symbolConfig",
+        "/fapi/v1/commissionRate",
+        "/fapi/v3/account",
+        "/fapi/v3/positionRisk",
+        "/fapi/v1/openOrders",
+        "/fapi/v1/allOrders",
+        "/fapi/v1/userTrades",
+        "/fapi/v1/income",
+        "/fapi/v1/premiumIndex",
+    ];
+    let reads: Vec<Logged> = venue
         .log()
         .into_iter()
-        .filter(|l| l.path == "/fapi/v1/accountConfig" && l.at_ms < stop_ms)
-        .map(|l| l.at_ms)
+        .filter(|l| l.method == "GET" && recovery_paths.contains(&l.path.as_str()))
+        .filter(|l| l.at_ms < stop_ms)
         .collect();
-    for pair in starts.windows(2) {
+    let firsts: Vec<usize> = (0..reads.len())
+        .filter(|i| reads[*i].path == "/fapi/v1/exchangeInfo")
+        .collect();
+    assert!(firsts.len() >= 2, "{}", finished.diagnostics);
+    let spacing = light.full_spacing_ms;
+    for pair in firsts.windows(2) {
+        let Some(before) = pair[0].checked_sub(1) else {
+            continue;
+        };
+        let gap = reads[pair[1]].at_ms - reads[before].at_ms;
         assert!(
-            pair[1] - pair[0] >= light.full_spacing_ms - 50,
-            "{starts:?}\n{}",
+            gap + 2 + spacing / 1_000 >= spacing,
+            "{gap} ms\n{}",
             finished.diagnostics
         );
     }
