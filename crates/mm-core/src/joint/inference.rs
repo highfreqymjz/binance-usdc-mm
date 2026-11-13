@@ -38,6 +38,10 @@ pub struct Observation {
     pub source_upper: f64,
     pub depth: Vec<DepthEvidence>,
     /// Aggregates since this source's previous cursor, NOT latent order counts.
+    /// The cursor of a source is replaced by the path's totals after every
+    /// batch, so a price key the batch does not list is unconstrained for
+    /// that interval: a source that saw no trade at a price must list it
+    /// with quantity 0.
     pub trades: Vec<TradeEvidence>,
     pub private: Vec<PrivateEvidence>,
     pub source: String,
