@@ -293,3 +293,76 @@ fn rejected_candidate_leaves_a_feasible_lower_bound_plan() {
     assert!(report.rejected.is_empty());
     assert_eq!(report.optimality_gap, Some(0.0));
 }
+
+/// The structural fixture with its single channel turned into sell takes
+/// whose sizes (geometric tail, mean about 1e4 lots) sweep both modelled bid
+/// levels (2000 lots), and one lot of initial inventory.
+fn sweeping_job() -> (HiddenModel, Belief, Budget, Request) {
+    let value: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/structural-hawkes.json")).unwrap();
+    let job = &value["solve_connected"];
+    let mut model = job["model"].clone();
+    let channel = &mut model["parameters"][0]["channels"][0];
+    channel["kind"] = serde_json::json!("ConsumeBid");
+    channel["cap"] = serde_json::json!(50.0);
+    channel["marks"] = serde_json::json!({
+        "bins": [{"lower": 1, "upper": 1, "offset": 0, "probability": 1e-9}],
+        "tail_start": 2,
+        "tail_probability": 1.0 - 1e-9,
+        "tail_success": 1e-4,
+        "tail_offset": 0
+    });
+    let model: HiddenModel = serde_json::from_value(model).unwrap();
+    let budget: Budget = serde_json::from_value(job["budget"].clone()).unwrap();
+    let fixture: Belief = serde_json::from_value(job["belief"].clone()).unwrap();
+    let belief = Belief::new(&model, fixture.hypotheses[0].market.clone(), &budget).unwrap();
+    let mut request: Request = serde_json::from_value(job["request"].clone()).unwrap();
+    request.simulation.initial_inventory = 1;
+    request.simulation.initial_delivered.inventory = 1;
+    (model, belief, budget, request)
+}
+
+/// A take beyond the modelled depth used to fail the whole rollout (and
+/// so every candidate of the tree). It is now an explicit out-of-support
+/// branch: the path ends, is settled adversely within the price support
+/// (the long lot closed at bid_floor = 98 against the mark 100, taker fee
+/// 0.002) and is flagged and counted.
+#[test]
+fn rollout_settles_a_sweep_beyond_the_modelled_depth_adversely() {
+    use mm_core::joint::control::{self, Decision, Delivered, Plan};
+    let (model, belief, budget, request) = sweeping_job();
+    let mut keep = |_: &Delivered| {
+        Ok(Decision {
+            plan: Plan::default(),
+            next_review: None,
+        })
+    };
+    let path = control::rollout(
+        &model,
+        &belief.hypotheses[0],
+        Plan::default(),
+        &request.simulation,
+        &mut keep,
+        1,
+        &budget,
+    )
+    .unwrap();
+    assert!(path.left_depth_support);
+    let expected = 98.0 - 100.0 - 98.0 * 0.002;
+    assert!(
+        (path.objective - expected).abs() < 1e-9,
+        "{} vs {expected}",
+        path.objective
+    );
+    assert!(
+        path.maximum_loss
+            >= request.simulation.constraints.protected_wealth - (10000.0 + 98.0 - 0.196) - 1e-9
+    );
+    let report = mm_core::joint::connected::solve(&model, &belief, &request, &budget).unwrap();
+    assert!(report.rejected.is_empty());
+    assert_eq!(
+        report.holdout.depth_support_exits,
+        report.holdout.paths.len()
+    );
+    assert!(report.holdout.depth_support_exits > 0);
+}

@@ -219,6 +219,11 @@ pub struct PathValue {
     pub fills: BTreeMap<u64, i64>,
     pub inventory_at_horizon: i64,
     pub conditional_markout: BTreeMap<u64, f64>,
+    /// The path's next market event left the modelled depth (a take beyond
+    /// the known levels or one emptying a side) and the path was settled by
+    /// the adverse rule of `run_path` instead of continuing.
+    #[serde(default)]
+    pub left_depth_support: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExecutionEvent {
@@ -644,6 +649,62 @@ impl<'a> World<'a> {
             return Err("simulated prefix violates isolated margin/exit requirement".into());
         }
         Ok(())
+    }
+    /// Settlement value of a path whose next event leaves the modelled
+    /// depth, where the continuation (the book beyond the known levels) is
+    /// unknown. Adverse to the policy within the model's price support
+    /// [bid_floor, ask_ceiling]: every subset among {all resting own bids,
+    /// all resting own asks} may still fill at its limit price (maker fee),
+    /// and the resulting position is closed at the worst supported price
+    /// (a long at bid_floor, a short at ask_ceiling) paying the taker fee;
+    /// the minimum over the four subsets is returned. Commands still in
+    /// flight are not filled (they are not resting at the cut).
+    fn adverse_settlement(&self) -> Result<f64> {
+        let unit = self.config.money.tick_lot_value;
+        let m = &self.h.market;
+        let mut resting = [(0_i64, 0.0_f64), (0_i64, 0.0_f64)];
+        for (index, book) in [&m.bids, &m.asks].into_iter().enumerate() {
+            for (price, level) in book {
+                for segment in &level.segments {
+                    if let Owner::Own(_) = &segment.owner {
+                        let r = &mut resting[index];
+                        r.0 =
+                            r.0.checked_add(segment.quantity)
+                                .ok_or("exposure overflow")?;
+                        r.1 += *price as f64 * segment.quantity as f64 * unit;
+                    }
+                }
+            }
+        }
+        let maker = self.config.money.maker_fee;
+        let taker = self.config.money.taker_fee;
+        let mut worst = f64::INFINITY;
+        for (bids, asks) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut inventory, mut cash) = (self.inventory, self.cash);
+            if bids {
+                inventory = inventory
+                    .checked_add(resting[0].0)
+                    .ok_or("inventory overflow")?;
+                cash -= resting[0].1 + resting[0].1 * maker;
+            }
+            if asks {
+                inventory = inventory
+                    .checked_sub(resting[1].0)
+                    .ok_or("inventory overflow")?;
+                cash += resting[1].1 - resting[1].1 * maker;
+            }
+            let price = if inventory >= 0 {
+                m.bid_floor
+            } else {
+                m.ask_ceiling
+            };
+            let gross = price as f64 * inventory as f64 * unit;
+            worst = worst.min(cash + gross - gross.abs() * taker);
+        }
+        if !worst.is_finite() {
+            return Err("adverse settlement overflow".into());
+        }
+        Ok(worst)
     }
     fn find_order(&self, key: &OrderKey) -> Option<(i8, i64)> {
         for (side, book) in [(1, &self.h.market.bids), (-1, &self.h.market.asks)] {
@@ -1134,12 +1195,44 @@ fn run_path(
         {
             let p = &model.parameters[w.h.parameter];
             w.h.market.time = e.time;
-            let branches = w.h.market.event_branches(
+            let branches = match w.h.market.event_branches(
                 p.channels[e.channel].kind,
                 &e.mark,
                 &model.cancellations[w.h.parameter],
                 budget,
-            )?;
+            ) {
+                Ok(b) => b,
+                // Explicit out-of-support branch (as the CTMC overflow state
+                // and the belief's dropped paths): the continuation beyond
+                // the known depth is unknown, so the path ends here and is
+                // settled adversely (`adverse_settlement`) and flagged,
+                // instead of failing every path of the evaluation. A
+                // propagation to a posterior boundary (`stop_at`) has no
+                // settlement and still fails.
+                Err(error) if stop_at.is_none() && super::market::leaves_depth_support(&error) => {
+                    w.cash -= (w.h.market.time - before) * config.money.operating_cost_per_second;
+                    let settled = w.adverse_settlement()?;
+                    w.maximum_loss = w
+                        .maximum_loss
+                        .max((config.constraints.protected_wealth - settled).max(0.0));
+                    let horizon = horizon_wealth.unwrap_or(settled);
+                    let inventory = if horizon_wealth.is_some() {
+                        horizon_inventory
+                    } else {
+                        0
+                    };
+                    return Ok(RunResult::Resolved(resolve(
+                        &w,
+                        hypothesis,
+                        start,
+                        initial_wealth,
+                        (horizon, inventory),
+                        settled,
+                        true,
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
             let i = w
                 .queue_rng
                 .categorical(&branches.iter().map(|x| x.1).collect::<Vec<_>>())?;
@@ -1203,6 +1296,27 @@ fn run_path(
     }
     let horizon_wealth = horizon_wealth.ok_or("horizon not reached")?;
     let final_wealth = w.cash;
+    Ok(RunResult::Resolved(resolve(
+        &w,
+        hypothesis,
+        start,
+        initial_wealth,
+        (horizon_wealth, horizon_inventory),
+        final_wealth,
+        false,
+    )))
+}
+/// Path value of a resolved rollout ending with `final_wealth` in cash.
+fn resolve(
+    w: &World<'_>,
+    hypothesis: &Hypothesis,
+    start: f64,
+    initial_wealth: f64,
+    (horizon_wealth, horizon_inventory): (f64, i64),
+    final_wealth: f64,
+    left_depth_support: bool,
+) -> PathValue {
+    let config = w.config;
     let wealth_delta = horizon_wealth - initial_wealth;
     let continuation_value = final_wealth - horizon_wealth;
     let objective = wealth_delta + continuation_value
@@ -1221,7 +1335,7 @@ fn run_path(
     for (id, v) in &mut markout {
         *v /= volume[id] as f64;
     }
-    Ok(RunResult::Resolved(PathValue {
+    PathValue {
         wealth_delta,
         continuation_value,
         objective,
@@ -1231,7 +1345,8 @@ fn run_path(
         fills,
         inventory_at_horizon: horizon_inventory,
         conditional_markout: markout,
-    }))
+        left_depth_support,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1242,6 +1357,10 @@ pub struct Evaluation {
     pub minimum_margin_headroom: f64,
     pub samples: usize,
     pub fill_distribution: BTreeMap<u64, BTreeMap<i64, f64>>,
+    /// Posterior-weighted share of paths settled on leaving the modelled
+    /// depth (`PathValue::left_depth_support`).
+    #[serde(default)]
+    pub depth_support_exit_probability: f64,
 }
 pub fn evaluate(
     model: &HiddenModel,
@@ -1262,6 +1381,7 @@ pub fn evaluate(
     let mut minimum_margin = f64::INFINITY;
     let mut tail: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
     let mut paths = Vec::new();
+    let mut depth_support_exit_probability = 0.0;
     for h in &belief.hypotheses {
         for seed in seeds {
             let mut policy = policy_factory();
@@ -1276,6 +1396,9 @@ pub fn evaluate(
             )?;
             let weight = h.weight / seeds.len() as f64;
             weights += weight;
+            if result.left_depth_support {
+                depth_support_exit_probability += weight;
+            }
             mean += weight * result.objective;
             second += weight * result.objective * result.objective;
             minimum_margin = minimum_margin.min(result.minimum_margin_headroom);
@@ -1326,6 +1449,7 @@ pub fn evaluate(
         minimum_margin_headroom: minimum_margin,
         samples: paths.len(),
         fill_distribution,
+        depth_support_exit_probability,
     })
 }
 

@@ -417,6 +417,10 @@ pub struct Holdout {
     /// comparisons on common random numbers.
     #[serde(default)]
     pub paths: Vec<HoldoutPath>,
+    /// Paths settled adversely on leaving the modelled depth
+    /// (`control::PathValue::left_depth_support`), counted in `paths`.
+    #[serde(default)]
+    pub depth_support_exits: usize,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HoldoutPath {
@@ -779,10 +783,13 @@ pub fn compile_interruptible(
                 continue;
             }
             let mut branches = Vec::new();
-            if work.stage + 1 == r.actions.len() {
-                if !groups.is_empty() || leaf.is_empty() {
-                    return Err("unresolved connected leaf".into());
-                }
+            if work.stage + 1 == r.actions.len() && (!groups.is_empty() || leaf.is_empty()) {
+                return Err("unresolved connected leaf".into());
+            }
+            // A path resolved before the next review (the session's last
+            // stage, or a path settled early on leaving the modelled depth)
+            // ends in a terminal node; the others continue by observation.
+            if !leaf.is_empty() {
                 if p.nodes.len() >= r.maximum_nodes {
                     return Err("connected node capacity exceeded".into());
                 }
@@ -812,7 +819,8 @@ pub fn compile_interruptible(
                         risk_hit,
                     });
                 }
-            } else {
+            }
+            {
                 for (obs, mut samples) in groups {
                     if p.nodes.len() >= r.maximum_nodes {
                         return Err("connected node capacity exceeded".into());
@@ -922,14 +930,7 @@ pub(crate) fn assess(
     solution: &Solution,
     rollouts: &mut usize,
 ) -> Result<Holdout> {
-    let mut result = Holdout {
-        supported_paths: 0,
-        unsupported_paths: 0,
-        objective_usdc: None,
-        risk_frequency: None,
-        standard_error_usdc: None,
-        paths: Vec::new(),
-    };
+    let mut result = Holdout::default();
     let mut objective = 0.0;
     let mut risk = 0.0;
     for (hypothesis, h) in belief.hypotheses.iter().enumerate() {
@@ -997,6 +998,7 @@ pub(crate) fn assess(
             }
             let path = value?;
             result.supported_paths += 1;
+            result.depth_support_exits += usize::from(path.left_depth_support);
             let weight = h.weight / r.holdout_seeds.len() as f64;
             objective += weight * path.objective;
             let risk_hit =
@@ -1133,6 +1135,7 @@ mod tests {
             risk_frequency: Some(0.0),
             standard_error_usdc: weighted_standard_error(&triples),
             paths,
+            depth_support_exits: 0,
         }
     }
     /// An exactly known value (no sampling error is estimable).
@@ -1144,6 +1147,7 @@ mod tests {
             risk_frequency: Some(0.0),
             standard_error_usdc: None,
             paths: vec![],
+            depth_support_exits: 0,
         }
     }
     fn root(action: &str, in_sample: f64, holdout: Holdout) -> RootValue {
