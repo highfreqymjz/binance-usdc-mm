@@ -381,8 +381,16 @@ mod tests {
             assert!(base > 1_000.0, "{}: {total:?}", s.id);
             let (pruned, truncated) = closed_world_limits(&s.id);
             let share = |x: i64| x as f64 / base;
-            assert!(share(total.pruned_external_lots) < pruned, "{}: {total:?}", s.id);
-            assert!(share(total.truncated_lots) < truncated, "{}: {total:?}", s.id);
+            assert!(
+                share(total.pruned_external_lots) < pruned,
+                "{}: {total:?}",
+                s.id
+            );
+            assert!(
+                share(total.truncated_lots) < truncated,
+                "{}: {total:?}",
+                s.id
+            );
             assert!(
                 (total.crossing_external_limits as f64) < 0.01 * base,
                 "{}: {total:?}",

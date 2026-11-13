@@ -134,8 +134,14 @@ mod tests {
             let sum = |f: fn(&crate::venue::Diagnostics) -> i64| {
                 paths.iter().map(|o| f(&o.diagnostics)).sum::<i64>()
             };
-            assert_eq!(r.diagnostics.market_order_lots, sum(|d| d.market_order_lots));
-            assert_eq!(r.diagnostics.pruned_external_lots, sum(|d| d.pruned_external_lots));
+            assert_eq!(
+                r.diagnostics.market_order_lots,
+                sum(|d| d.market_order_lots)
+            );
+            assert_eq!(
+                r.diagnostics.pruned_external_lots,
+                sum(|d| d.pruned_external_lots)
+            );
             assert_eq!(r.diagnostics.truncated_lots, sum(|d| d.truncated_lots));
             assert!(r.diagnostics.market_order_lots > 0);
         }
