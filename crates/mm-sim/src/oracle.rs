@@ -1,414 +1,362 @@
-//! Finite POMDP oracle (chapter 14 §6.1).
+//! Finite-horizon reference solution for passive quoting decisions.
 //!
-//! A small enumerable market: finite book states, finite queue positions,
-//! finite execution hidden states, few legal order actions, finite observation
-//! labels, explicit terminal wealth. Solved by backward induction for the
-//! reference optimal value under the SAME information available to QVI.
+//! A small market solved exactly by backward induction over time:
+//! - state `(t, q)`: step `t = 0..T` and inventory `q` in `[-Q, Q]` lots;
+//! - action: quote a bid and/or an ask at `half_spread` ticks from the mid
+//!   (a side is illegal when its fill would breach `Q`);
+//! - each step, a market sell arrives with probability `p_sell` (filling a
+//!   quoted bid) and a market buy with `p_buy`; the mid then moves jointly
+//!   with that flow: after a lone sell it falls one tick with probability
+//!   `adverse`, after a lone buy it rises with `adverse`; with no arrival it
+//!   moves one step either way with probability `volatility / 2`; a step
+//!   is `move_ticks` ticks (1 in the textbook case; a calibrated model sets
+//!   it to the mean size of a nonzero mid move);
+//! - reward, marked to the mid in tick*lot units: `half_spread - maker_fee`
+//!   per filled lot plus `q' * dmid * move_ticks` on the post-fill
+//!   inventory `q'`;
+//! - terminal value `V_T(q) = -|q| * (exit_half_spread + taker_fee)`.
+//!
+//! `V_t(q) = max_a sum_o P(o) [r(q, a, o) + V_{t+1}(q')]`, `t = T-1 .. 0`.
+//! Action values `Q_t(q, a)` come from the same table, so the regret
+//! `V_t(q) - Q_t(q, a)` is nonnegative and zero for the optimal action, and
+//! a policy's regret `V_0(0) - V^pi_0(0)` uses the exact value of that
+//! policy computed the same way.
+//!
+//! Information structure: the solver and every policy evaluated here see the
+//! same state `(t, q)` and nothing else. Inside the simulator, `reference`
+//! calibrates this model on a scenario's own paths, runs the optimal
+//! policy as a strategy that sees only the review clock and its delivered
+//! position, and reports each baseline's regret in the calibrated model
+//! next to the simulated paired comparison.
 
-use crate::{Budget, Result, matching::Side, world::World};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use trading_types::Result;
 
-/// Finite observation label the controller can see.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotingModel {
+    pub steps: usize,
+    pub max_inventory: i64,
+    pub half_spread: f64,
+    pub exit_half_spread: f64,
+    pub maker_fee: f64,
+    pub taker_fee: f64,
+    pub p_sell: f64,
+    pub p_buy: f64,
+    pub adverse: f64,
+    pub volatility: f64,
+    /// Ticks per mid step.
+    pub move_ticks: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ObsLabel {
-    NoChange,
-    BidTouched,
-    AskTouched,
-    TradeAtBest,
-    SpreadWidened,
-    SpreadNarrowed,
-    OwnFill,
-    OwnCancelAck,
+pub struct Quote {
+    pub bid: bool,
+    pub ask: bool,
 }
 
-/// Finite market state (abstracted from the continuous world).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct FiniteState {
-    pub mid: i64,
-    pub spread_ticks: i64,
-    pub bid_depth: i64,
-    pub ask_depth: i64,
-    pub own_bid_qty: i64,
-    pub own_ask_qty: i64,
-    pub inventory: i64,
-    pub mode: u8, // 0 = normal, 1 = stressed
-}
+pub const ACTIONS: [Quote; 4] = [
+    Quote {
+        bid: false,
+        ask: false,
+    },
+    Quote {
+        bid: true,
+        ask: false,
+    },
+    Quote {
+        bid: false,
+        ask: true,
+    },
+    Quote {
+        bid: true,
+        ask: true,
+    },
+];
 
-/// Legal finite actions.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum FiniteAction {
-    Keep,
-    PostBid { price_offset: i64, lots: i64 },
-    PostAsk { price_offset: i64, lots: i64 },
-    CancelBid,
-    CancelAsk,
-    Reduce { lots: i64 },
-}
+/// One joint outcome of a step: probability, sell arrived, buy arrived, dmid.
+type Outcome = (f64, bool, bool, i64);
 
-/// Transition outcome: probability, next state, reward, observation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Transition {
-    pub probability: f64,
-    pub next: FiniteState,
-    pub reward_usdc: f64,
-    pub obs: ObsLabel,
-}
-
-/// One decision node of the finite POMDP.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct POMDPNode {
-    pub state: FiniteState,
-    pub actions: Vec<(FiniteAction, Vec<Transition>)>,
-    pub terminal_value: Option<f64>,
-}
-
-/// The oracle: finite POMDP solved by backward induction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PomdpOracle {
-    pub nodes: Vec<POMDPNode>,
-    /// Optimal value and best action per node index.
-    pub values: Vec<f64>,
-    pub best_action: Vec<Option<FiniteAction>>,
-    /// Node index of the initial state.
-    pub root: usize,
-    /// Budget used for enumeration.
-    pub budget: Budget,
-}
-
-impl PomdpOracle {
-    /// Build a finite POMDP from a simulation world snapshot by discretizing
-    /// the continuous book into a finite grid.
-    pub fn from_world(world: &World, horizon_steps: usize, budget: &Budget) -> Result<Self> {
-        budget.validate()?;
-        if horizon_steps == 0 {
-            return Err("horizon must be positive".into());
+impl QuotingModel {
+    pub fn validate(&self) -> Result<()> {
+        let probs = [self.p_sell, self.p_buy, self.adverse, self.volatility];
+        if self.steps == 0
+            || self.max_inventory <= 0
+            || probs.iter().any(|p| !(0.0..=1.0).contains(p))
+            || [
+                self.half_spread,
+                self.exit_half_spread,
+                self.taker_fee,
+                self.move_ticks,
+            ]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0)
+            || !self.maker_fee.is_finite()
+        {
+            return Err("invalid quoting model".into());
         }
-        let (best_bid, best_ask) = world.best_bid_ask()?;
-        let mid = (best_bid + best_ask) / 2;
-        let spread = best_ask - best_bid;
+        Ok(())
+    }
 
-        // Build a small grid around the current state.
-        let mut states = Vec::new();
-        let mut index_of = HashMap::new();
-        let add_state = |states: &mut Vec<FiniteState>,
-                         index_of: &mut HashMap<FiniteState, usize>,
-                         s: FiniteState| {
-            if let std::collections::hash_map::Entry::Vacant(e) = index_of.entry(s.clone()) {
-                let i = states.len();
-                states.push(s);
-                e.insert(i);
-            }
-        };
+    /// The joint law of one step's flow and mid move; sums to one.
+    pub fn outcomes(&self) -> Vec<Outcome> {
+        let (s, b) = (self.p_sell, self.p_buy);
+        let mut out = Vec::new();
+        // Both arrive: no net information, mid unchanged.
+        out.push((s * b, true, true, 0));
+        // Lone sell.
+        let ls = s * (1.0 - b);
+        out.push((ls * self.adverse, true, false, -1));
+        out.push((ls * (1.0 - self.adverse), true, false, 0));
+        let lb = b * (1.0 - s);
+        out.push((lb * self.adverse, false, true, 1));
+        out.push((lb * (1.0 - self.adverse), false, true, 0));
+        let none = (1.0 - s) * (1.0 - b);
+        out.push((none * self.volatility / 2.0, false, false, 1));
+        out.push((none * self.volatility / 2.0, false, false, -1));
+        out.push((none * (1.0 - self.volatility), false, false, 0));
+        out.retain(|o| o.0 > 0.0);
+        out
+    }
 
-        let initial = FiniteState {
-            mid,
-            spread_ticks: spread,
-            bid_depth: world.engine.depth(Side::Bid, best_bid).unwrap_or(0),
-            ask_depth: world.engine.depth(Side::Ask, best_ask).unwrap_or(0),
-            own_bid_qty: 0,
-            own_ask_qty: 0,
-            inventory: 0,
-            mode: 0,
-        };
-        add_state(&mut states, &mut index_of, initial.clone());
+    pub fn legal(&self, q: i64, a: Quote) -> bool {
+        (!a.bid || q < self.max_inventory) && (!a.ask || q > -self.max_inventory)
+    }
 
-        // Enumerate neighboring states for a few steps.
-        let mut frontier = vec![index_of[&initial]];
-        for _ in 0..horizon_steps.min(4) {
-            let mut next_frontier = Vec::new();
-            for &si in &frontier {
-                let s = states[si].clone();
-                for dm in [-1i64, 0, 1] {
-                    for ds in [0i64, 1] {
-                        for inv in [-1i64, 0, 1] {
-                            let ns = FiniteState {
-                                mid: s.mid.saturating_add(dm * 100),
-                                spread_ticks: s.spread_ticks.saturating_add(ds),
-                                bid_depth: s.bid_depth.saturating_add(10),
-                                ask_depth: s.ask_depth.saturating_add(10),
-                                own_bid_qty: s.own_bid_qty,
-                                own_ask_qty: s.own_ask_qty,
-                                inventory: s.inventory.saturating_add(inv),
-                                mode: if ds > 0 { 1 } else { 0 },
-                            };
-                            if !index_of.contains_key(&ns) {
-                                add_state(&mut states, &mut index_of, ns.clone());
-                            }
-                            if let Some(&ni) = index_of.get(&ns) {
-                                next_frontier.push(ni);
-                            }
-                        }
+    fn index(&self, q: i64) -> usize {
+        (q + self.max_inventory) as usize
+    }
+
+    fn terminal(&self, q: i64) -> f64 {
+        -(q.abs() as f64) * (self.exit_half_spread + self.taker_fee)
+    }
+
+    /// Expected reward plus continuation for (q, a) given next values.
+    fn action_value(&self, q: i64, a: Quote, next: &[f64], law: &[Outcome]) -> f64 {
+        let mut v = 0.0;
+        for &(p, sell, buy, dmid) in law {
+            let bought = i64::from(a.bid && sell);
+            let sold = i64::from(a.ask && buy);
+            let q2 = q + bought - sold;
+            let fills = (bought + sold) as f64;
+            let r =
+                fills * (self.half_spread - self.maker_fee) + (q2 * dmid) as f64 * self.move_ticks;
+            v += p * (r + next[self.index(q2)]);
+        }
+        v
+    }
+
+    pub fn solve(&self) -> Result<Solution> {
+        self.validate()?;
+        let law = self.outcomes();
+        let width = (2 * self.max_inventory + 1) as usize;
+        let mut values = vec![vec![0.0; width]; self.steps + 1];
+        let mut actions = vec![vec![ACTIONS[0]; width]; self.steps];
+        for q in -self.max_inventory..=self.max_inventory {
+            values[self.steps][self.index(q)] = self.terminal(q);
+        }
+        for t in (0..self.steps).rev() {
+            for q in -self.max_inventory..=self.max_inventory {
+                let mut best = (f64::NEG_INFINITY, ACTIONS[0]);
+                for a in ACTIONS {
+                    if !self.legal(q, a) {
+                        continue;
+                    }
+                    let v = self.action_value(q, a, &values[t + 1], &law);
+                    if v > best.0 + 1e-12 {
+                        best = (v, a);
                     }
                 }
-            }
-            frontier = next_frontier;
-            if states.len() > budget.states {
-                return Err("finite POMDP state budget exceeded".into());
+                values[t][self.index(q)] = best.0;
+                actions[t][self.index(q)] = best.1;
             }
         }
-
-        let n = states.len();
-        let mut nodes = Vec::with_capacity(n);
-        for (i, s) in states.iter().enumerate() {
-            let mut actions = Vec::new();
-
-            // Keep.
-            actions.push((
-                FiniteAction::Keep,
-                vec![Transition {
-                    probability: 1.0,
-                    next: FiniteState {
-                        mode: if s.mode == 1 { 0 } else { s.mode },
-                        ..s.clone()
-                    },
-                    reward_usdc: 0.0,
-                    obs: ObsLabel::NoChange,
-                }],
-            ));
-
-            // Post bid one tick inside.
-            actions.push((
-                FiniteAction::PostBid {
-                    price_offset: -1,
-                    lots: 1,
-                },
-                vec![
-                    Transition {
-                        probability: 0.5,
-                        next: FiniteState {
-                            own_bid_qty: s.own_bid_qty + 1,
-                            ..s.clone()
-                        },
-                        reward_usdc: 0.0,
-                        obs: ObsLabel::BidTouched,
-                    },
-                    Transition {
-                        probability: 0.5,
-                        next: s.clone(),
-                        reward_usdc: 0.0,
-                        obs: ObsLabel::NoChange,
-                    },
-                ],
-            ));
-
-            // Post ask one tick inside.
-            actions.push((
-                FiniteAction::PostAsk {
-                    price_offset: 1,
-                    lots: 1,
-                },
-                vec![
-                    Transition {
-                        probability: 0.5,
-                        next: FiniteState {
-                            own_ask_qty: s.own_ask_qty + 1,
-                            ..s.clone()
-                        },
-                        reward_usdc: 0.0,
-                        obs: ObsLabel::AskTouched,
-                    },
-                    Transition {
-                        probability: 0.5,
-                        next: s.clone(),
-                        reward_usdc: 0.0,
-                        obs: ObsLabel::NoChange,
-                    },
-                ],
-            ));
-
-            // Cancel own bid.
-            if s.own_bid_qty > 0 {
-                actions.push((
-                    FiniteAction::CancelBid,
-                    vec![Transition {
-                        probability: 1.0,
-                        next: FiniteState {
-                            own_bid_qty: 0,
-                            ..s.clone()
-                        },
-                        reward_usdc: 0.0,
-                        obs: ObsLabel::OwnCancelAck,
-                    }],
-                ));
-            }
-
-            // Cancel own ask.
-            if s.own_ask_qty > 0 {
-                actions.push((
-                    FiniteAction::CancelAsk,
-                    vec![Transition {
-                        probability: 1.0,
-                        next: FiniteState {
-                            own_ask_qty: 0,
-                            ..s.clone()
-                        },
-                        reward_usdc: 0.0,
-                        obs: ObsLabel::OwnCancelAck,
-                    }],
-                ));
-            }
-
-            // Reduce inventory (market exit).
-            if s.inventory != 0 {
-                let exit_cost = s.inventory.abs() as f64 * 0.5; // half-spread cost
-                actions.push((
-                    FiniteAction::Reduce {
-                        lots: s.inventory.abs(),
-                    },
-                    vec![Transition {
-                        probability: 1.0,
-                        next: FiniteState {
-                            inventory: 0,
-                            ..s.clone()
-                        },
-                        reward_usdc: -exit_cost,
-                        obs: ObsLabel::OwnFill,
-                    }],
-                ));
-            }
-
-            let terminal = if i == n - 1 {
-                // Terminal: liquidate at mid less half spread.
-                Some(-(s.inventory.abs() as f64) * 0.5)
-            } else {
-                None
-            };
-
-            nodes.push(POMDPNode {
-                state: s.clone(),
-                actions,
-                terminal_value: terminal,
-            });
-        }
-
-        // Backward induction.
-        let mut values = vec![0.0f64; n];
-        let mut best_action = vec![None; n];
-
-        for i in (0..n).rev() {
-            let node = &nodes[i];
-            if let Some(term) = node.terminal_value {
-                values[i] = term;
-                continue;
-            }
-            let mut best_val = f64::NEG_INFINITY;
-            let mut best_act = None;
-            for (action, transitions) in &node.actions {
-                let mut v = 0.0;
-                for tr in transitions {
-                    let j = index_of.get(&tr.next).copied().unwrap_or(i);
-                    v += tr.probability * (tr.reward_usdc + values[j]);
-                }
-                if v > best_val {
-                    best_val = v;
-                    best_act = Some(action.clone());
-                }
-            }
-            values[i] = best_val;
-            best_action[i] = best_act;
-        }
-
-        Ok(Self {
-            nodes,
+        Ok(Solution {
+            model: self.clone(),
             values,
-            best_action,
-            root: index_of[&initial],
-            budget: *budget,
+            actions,
         })
     }
 
-    /// Query the oracle's optimal action and value at a state.
-    pub fn optimal(&self, state: &FiniteState) -> Result<(Option<&FiniteAction>, f64)> {
-        let i = self.node_index(state).ok_or("state not in finite POMDP")?;
-        Ok((self.best_action[i].as_ref(), self.values[i]))
-    }
-
-    /// Regret of a candidate action vs optimal at the given state.
-    pub fn regret(&self, state: &FiniteState, action: &FiniteAction) -> Result<f64> {
-        let (_, opt_value) = self.optimal(state)?;
-        let i = self
-            .node_index(state)
-            .ok_or_else(|| "state not in POMDP".to_string())?;
-        let node = &self.nodes[i];
-        let action_transitions = node
-            .actions
-            .iter()
-            .find(|(a, _)| a == action)
-            .ok_or_else(|| "action not legal at state".to_string())?;
-        let mut q = 0.0;
-        for tr in &action_transitions.1 {
-            let j = self.node_index(&tr.next).unwrap_or(i);
-            q += tr.probability * (tr.reward_usdc + self.values[j]);
+    /// Exact value of a policy `(t, q) -> Quote` by the same recursion.
+    pub fn evaluate(&self, policy: &dyn Fn(usize, i64) -> Quote) -> Result<Vec<Vec<f64>>> {
+        self.validate()?;
+        let law = self.outcomes();
+        let width = (2 * self.max_inventory + 1) as usize;
+        let mut values = vec![vec![0.0; width]; self.steps + 1];
+        for q in -self.max_inventory..=self.max_inventory {
+            values[self.steps][self.index(q)] = self.terminal(q);
         }
-        Ok(opt_value - q)
+        for t in (0..self.steps).rev() {
+            for q in -self.max_inventory..=self.max_inventory {
+                let a = policy(t, q);
+                if !self.legal(q, a) {
+                    return Err("policy chose an illegal quote".into());
+                }
+                values[t][self.index(q)] = self.action_value(q, a, &values[t + 1], &law);
+            }
+        }
+        Ok(values)
     }
+}
 
-    fn node_index(&self, state: &FiniteState) -> Option<usize> {
-        self.nodes.iter().position(|n| n.state == *state)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Solution {
+    pub model: QuotingModel,
+    /// values[t][q + Q]
+    pub values: Vec<Vec<f64>>,
+    pub actions: Vec<Vec<Quote>>,
+}
+
+impl Solution {
+    pub fn value(&self, t: usize, q: i64) -> f64 {
+        self.values[t][self.model.index(q)]
     }
-
-    /// All legal actions at a state (for paired comparison).
-    pub fn legal_actions(&self, state: &FiniteState) -> Result<Vec<FiniteAction>> {
-        let i = self
-            .node_index(state)
-            .ok_or_else(|| "state not in POMDP".to_string())?;
-        Ok(self.nodes[i]
-            .actions
-            .iter()
-            .map(|(a, _)| a.clone())
-            .collect())
+    pub fn action(&self, t: usize, q: i64) -> Quote {
+        self.actions[t][self.model.index(q)]
     }
-
-    /// Convert a continuous world state to a finite POMDP state.
-    pub fn discretize(world: &World) -> Result<FiniteState> {
-        let (bid, ask) = world.best_bid_ask()?;
-        Ok(FiniteState {
-            mid: (bid + ask) / 2,
-            spread_ticks: ask - bid,
-            bid_depth: world.engine.depth(Side::Bid, bid).unwrap_or(0),
-            ask_depth: world.engine.depth(Side::Ask, ask).unwrap_or(0),
-            own_bid_qty: 0,
-            own_ask_qty: 0,
-            inventory: 0,
-            mode: 0,
-        })
+    /// Q_t(q, a) from the solved continuation V_{t+1}.
+    pub fn action_value(&self, t: usize, q: i64, a: Quote) -> Result<f64> {
+        if t >= self.model.steps || !self.model.legal(q, a) {
+            return Err("action value outside the model".into());
+        }
+        Ok(self
+            .model
+            .action_value(q, a, &self.values[t + 1], &self.model.outcomes()))
+    }
+    /// V_t(q) - Q_t(q, a) >= 0.
+    pub fn regret(&self, t: usize, q: i64, a: Quote) -> Result<f64> {
+        Ok(self.value(t, q) - self.action_value(t, q, a)?)
+    }
+    /// V_0(0) - V^pi_0(0) >= 0.
+    pub fn policy_regret(&self, policy: &dyn Fn(usize, i64) -> Quote) -> Result<f64> {
+        let v = self.model.evaluate(policy)?;
+        Ok(self.value(0, 0) - v[0][self.model.index(0)])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SimTime;
+    use mm_core::joint::numeric::Random;
+
+    fn model(adverse: f64) -> QuotingModel {
+        QuotingModel {
+            steps: 50,
+            max_inventory: 4,
+            half_spread: 0.5,
+            exit_half_spread: 0.5,
+            maker_fee: 0.0,
+            taker_fee: 0.4,
+            p_sell: 0.2,
+            p_buy: 0.2,
+            adverse,
+            volatility: 0.1,
+            move_ticks: 1.0,
+        }
+    }
+
+    fn always(_: usize, q: i64) -> Quote {
+        Quote {
+            bid: q < 4,
+            ask: q > -4,
+        }
+    }
 
     #[test]
-    fn backward_induction_prefers_keep_when_flat() {
-        let world = World::new(100_000_000.0, 100_000_000.0, SimTime(0)).unwrap();
-        let oracle = PomdpOracle::from_world(
-            &world,
-            2,
-            &Budget {
-                events: 100,
-                paths: 10,
-                states: 200,
-                tolerance: 1e-9,
-            },
-        )
-        .unwrap();
-        let (action, value) = oracle
-            .optimal(&FiniteState {
-                mid: 100_000_000,
-                spread_ticks: 2,
-                bid_depth: 100,
-                ask_depth: 100,
-                own_bid_qty: 0,
-                own_ask_qty: 0,
-                inventory: 0,
-                mode: 0,
-            })
-            .unwrap();
-        assert!(value.is_finite());
-        let _ = action;
-        assert!(oracle.values[oracle.root].is_finite());
+    fn the_outcome_law_is_normalized() {
+        let total: f64 = model(0.3).outcomes().iter().map(|o| o.0).sum();
+        assert!((total - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn regret_is_nonnegative_and_zero_at_the_optimum() {
+        let s = model(0.4).solve().unwrap();
+        for t in 0..s.model.steps {
+            for q in -4..=4 {
+                assert!(s.regret(t, q, s.action(t, q)).unwrap().abs() < 1e-12);
+                for a in ACTIONS {
+                    if s.model.legal(q, a) {
+                        assert!(s.regret(t, q, a).unwrap() >= -1e-12);
+                    }
+                }
+            }
+        }
+        assert!(s.policy_regret(&always).unwrap() >= -1e-12);
+        let optimal = |t: usize, q: i64| s.action(t, q);
+        assert!(s.policy_regret(&optimal).unwrap().abs() < 1e-12);
+    }
+
+    /// Without adverse selection quoting both sides earns the half spread:
+    /// the value is positive and the optimum quotes both sides when flat.
+    #[test]
+    fn spread_capture_is_valued_and_used() {
+        let s = model(0.0).solve().unwrap();
+        assert!(s.value(0, 0) > 1.0, "{}", s.value(0, 0));
+        assert_eq!(
+            s.action(0, 0),
+            Quote {
+                bid: true,
+                ask: true
+            }
+        );
+        // Near the end, holding inventory costs the exit: the optimum
+        // quotes only the reducing side.
+        assert_eq!(
+            s.action(49, 2),
+            Quote {
+                bid: false,
+                ask: true
+            }
+        );
+    }
+
+    /// Strong adverse selection makes quoting a loss: the optimum stops,
+    /// and always quoting has strictly positive regret.
+    #[test]
+    fn adverse_selection_changes_the_decision() {
+        let s = model(0.9).solve().unwrap();
+        assert_eq!(
+            s.action(0, 0),
+            Quote {
+                bid: false,
+                ask: false
+            }
+        );
+        assert!(s.value(0, 0).abs() < 1e-12);
+        assert!(s.policy_regret(&always).unwrap() > 1.0);
+    }
+
+    /// Monte Carlo of the model reproduces the exact policy value.
+    #[test]
+    fn policy_value_matches_simulation() {
+        let m = model(0.4);
+        let exact = m.evaluate(&always).unwrap()[0][m.index(0)];
+        let law = m.outcomes();
+        let weights: Vec<f64> = law.iter().map(|o| o.0).collect();
+        let mut rng = Random::new(3);
+        let n = 40_000;
+        let mut xs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut q = 0i64;
+            let mut w = 0.0;
+            for t in 0..m.steps {
+                let a = always(t, q);
+                let (_, sell, buy, dmid) = law[rng.categorical(&weights).unwrap()];
+                let bought = i64::from(a.bid && sell);
+                let sold = i64::from(a.ask && buy);
+                q += bought - sold;
+                w += (bought + sold) as f64 * (m.half_spread - m.maker_fee)
+                    + (q * dmid) as f64 * m.move_ticks;
+            }
+            w += m.terminal(q);
+            xs.push(w);
+        }
+        let s = crate::stats::summarize(&xs).unwrap();
+        let se = s.standard_error.unwrap();
+        assert!(
+            (s.mean - exact).abs() < 4.0 * se,
+            "{} vs {exact} (se {se})",
+            s.mean
+        );
     }
 }

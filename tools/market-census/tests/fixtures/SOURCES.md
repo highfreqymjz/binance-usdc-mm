@@ -70,3 +70,15 @@ Notes:
   tests only parse them. On the live feed the trailing zeros are present and every checksum
   of the trial runs matched (see README).
 * The Coinbase `match` example documents `side` as the maker side.
+
+## l2/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson.gz — live Binance USD-M messages, excerpt
+
+Real messages, not documentation examples. Cut from the server recording
+`bn-20261113-03-r1794538881.ndjson.gz` (sha256
+`6f1f0798ee9f768fce7870bcd1339c61627e379ca43fab82a94680d412338fb2`), recorded by
+`record_l2.py --bn default` on a server that may connect to Binance (not on this machine;
+no Binance host was contacted while writing these tests). Kept lines, unchanged and in
+recorded order: the `start`/`connect`/`subscribe_sent`/`subscribed` markers, the
+subscription ack, every DOGEUSDC `depthUpdate` up to the 12th after the DOGEUSDC REST
+`snapshot` marker, and seven DOGEUSDC `bookTicker` messages after it. Every other symbol
+was removed. 32 lines, 13,479 bytes gzip.

@@ -237,7 +237,13 @@
       "maximum_pages": 10,
       "refresh_ms": 400,
       "health_ttl_ms": 5000,
-      "maximum_cycle_ms": 2000
+      "maximum_cycle_ms": 2000,
+      "light": {
+        "full_refresh_ms": 45000,
+        "full_spacing_ms": 45000,
+        "full_valid_ms": 50000,
+        "commission_refresh_ms": 600000
+      }
     },
     "authority": "/tmp/kraken-demo-execution/authority",
     "owner": "kraken-demo-execution",

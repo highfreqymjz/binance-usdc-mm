@@ -41,9 +41,78 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   the fee gate admits a quote that only reduces inventory on its own leg;
 ///   `AccountHealth` may carry `position_equity` (an isolated position's own
 ///   equity, held against maintenance plus the exit reserve).
-pub const STATE_VERSION: u32 = 8;
+/// - 8: the same structure, three changes in what existing events do when
+///   applied, so a version 7 state replayed with this source could differ:
+///   the loss limit, consumed loss and admission wealth check use the exact
+///   cash (booked cash less the accumulated rounding residuals);
+///   `Event::Ticker`, `Event::PublicTrade` and `Event::OfficialMark` no
+///   longer clear the account health, and an official mark re-marks it
+///   (margin and loss judged at the latest mark, the safety interlock's
+///   view re-derived, consumed loss ratcheted); and reconciliation no
+///   longer reports a prepared placement never sent as
+///   `missing_known_order`.
+/// - 9: `qvi::ErrorBudget` carries an `event_tail` term and every term is an
+///   `ErrorTerm` with its source (no bare number); the continuous
+///   `Artifact` names its `baseline_action`, and a continuous decision is
+///   gated on the paired advantage over it; `State` carries
+///   `continuous_batch_time`, and `ContinuousEvidence` on a scheduled flow
+///   counts labelled batches from it within the law's declared receipt
+///   jitter (side evidence does not step the law). The continuous
+///   `Artifact`'s parametric `Execution` may carry a mode `catalog`; after
+///   an intervention `ContinuousEvidence` is conditioned on the baseline
+///   flow only; `State` carries `continuous_likelihood` and the journal
+///   record of `ContinuousEvidence` its audit `log_likelihood`.
+///   `Config::fee_gate` may carry an `adverse_selection` admission table
+///   and the continuous `Artifact` an `adverse_selection_sha256` (audit
+///   C3; the same batch, so the version stays 9).
+/// - 10: the continuous `Artifact` may carry a receding-horizon `clock`
+///   (decisions at a fixed value time, reviews mapped back onto the kernel
+///   clock); `qvi_runtime::Feature` has `QuoteEdge`; an execution catalog
+///   names the side of every unresolved command and has a `post-waiting`
+///   side state, so catalog mode signatures differ from version 9's.
+/// - 10: `qvi::ErrorBudget` carries an `online_step` term (source
+///   `OnlineStepHalving`) for the online hold step; the continuous
+///   `Artifact` may carry a `restricted_value` (the no-new-risk value the
+///   decision gate compares risk-increasing actions with), and
+///   `qvi::Decision::advantage`/`epsilon_a` are taken against it.
+/// - 11: the continuous `Artifact` may carry a `gated_value` (the gated
+///   value Û with the gate bound it was solved for, `qvi::Gated`): the
+///   continuation the online decision ranks every candidate with; without
+///   it no new risk is admitted.
+/// - 12: the gated value Û is solved with eroded admissions (a risk action
+///   counts at a node only where every node sharing a cell with it admits
+///   it, at the adjacent slice times too) on a time grid containing every
+///   slice time of the released value, and the online gate also requires
+///   the admission at every interpolation stencil node; a Û of version 11
+///   would count on admissions the online gate now refuses. In the same
+///   version (same branch): the gated value carries its own error budget;
+///   `belief_qvi::Model` may carry `truncated_axes` (derived from the
+///   binding's feature types) and a `TruncationExtension` error source an
+///   `exit` bound; a value solved before keeps dropping moves beyond a
+///   truncated end instead of valuing them as exits. Fifth solver review
+///   (same branch, still 12): the erosion also requires the admission at
+///   the centre of every cell around a node (`qvi::Gated`), so a Û solved
+///   before counts on admissions the online margin test refuses inside a
+///   cell.
+pub const STATE_VERSION: u32 = 12;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
+/// Halts an operator may release offline (`Event::ClearOperatorHalt`):
+/// Binance `ALGO_UPDATE`-family events (orders this system never places
+/// and the open-order reads cannot see) and `MARGIN_CALL`. No other halt.
+pub const OPERATOR_CLEARED_HALTS: [&str; 2] = ["external_algo_order", "margin_call"];
+fn check_operator_note(note: &str, what: &str) -> Result<()> {
+    if note.trim().is_empty()
+        || note.chars().count() > MAXIMUM_OPERATOR_NOTE_CHARS
+        || note.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{what} needs an operator note of 1 to {MAXIMUM_OPERATOR_NOTE_CHARS} printable \
+             characters"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -100,31 +169,28 @@ impl PriceBandGate {
         Ok(())
     }
 }
-/// A post or amend that adds to the inventory (or may) is admitted only
-/// while its expected spread capture, half the round-trip spread it quotes
-/// around the canonical mid, strictly exceeds the maker fee of an eligible
-/// fee schedule plus this margin; it must also quote at least one whole
-/// tick of round-trip spread, a hard constraint even when a maker rebate
-/// larger than the margin would make a quote at the mid pay. A post or
-/// amend that can only reduce the inventory pays one maker fee, not a round
-/// trip: it is admitted while it is passive and worth more than exiting at
-/// the touch (half spread plus taker fee). Maker fees of zero and rebates
-/// are taken as given. The gate is static: it does not include adverse
-/// selection (the price moving against a fill), funding or the value of
-/// holding inventory, which the model must price. Withheld commands wait
-/// and lapse unsent; cancels and reduces are never gated.
+/// A risk-increasing post or amend needs spread capture plus the conservative
+/// post-fill displacement to exceed its maker fee and margin. A versioned
+/// adverse-selection table is required for such a quote; missing cells withhold it.
+/// A quote that can only reduce inventory preserves the single-leg comparison
+/// against taking the opposite touch, including taker fees. The model separately
+/// prices adverse selection and holding inventory for that reducing decision.
+/// Cancels and emergency reduces remain available independently of this gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FeeGate {
     pub enabled: bool,
     /// Added to the maker fee rate, in 1/1000 bp (100 = 0.1 bp).
     pub safety_margin_millibp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adverse_selection: Option<crate::joint::adverse_selection::GateTable>,
 }
 impl Default for FeeGate {
     fn default() -> Self {
         Self {
             enabled: true,
             safety_margin_millibp: 100,
+            adverse_selection: None,
         }
     }
 }
@@ -341,6 +407,13 @@ pub enum Event {
         /// from `time` (`seconds_ns`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         now_ns: Option<u64>,
+        /// Audit only, never an input: the log-likelihood of this batch as
+        /// the kernel computed it when it applied the event, written into
+        /// the journal record (`Engine::apply` fills it in). Replay
+        /// recomputes it into `State::continuous_likelihood` and ignores
+        /// this value. Callers pass None.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log_likelihood: Option<f64>,
     },
     ContinuousDecision {
         proposal: Box<crate::joint::qvi_runtime::Proposal>,
@@ -408,6 +481,16 @@ pub enum Event {
     /// cooldown, or another one, is recorded.
     ClearRequestCooldown {
         blocked_until_ms: u64,
+        note: String,
+    },
+    /// Offline operator release of a halt that no reconciliation clears and
+    /// only an operator may (`OPERATOR_CLEARED_HALTS`), after checking the
+    /// account at the venue, with the operator's note. Refused for any
+    /// other halt and when `reason` is not latched. The account is locked
+    /// again (`reconciliation_required`): a complete reconciliation must
+    /// follow before any new risk.
+    ClearOperatorHalt {
+        reason: String,
         note: String,
     },
     CompleteSession,
@@ -542,6 +625,15 @@ pub struct State {
     pub continuous_resources: Vec<f64>,
     pub continuous_state: Option<crate::joint::qvi::State>,
     pub continuous_time: Option<f64>,
+    /// Receive time of the last labelled model batch (or of the prior): the
+    /// clock a scheduled batch law counts its batches from. Unlike
+    /// `continuous_time`, side evidence and decisions do not move it.
+    pub continuous_batch_time: Option<f64>,
+    /// Log-likelihood record of the last continuous evidence and the
+    /// running total over this journal (audit and online misfit monitor;
+    /// no decision reads it).
+    #[serde(default)]
+    pub continuous_likelihood: Option<LikelihoodRecord>,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -569,6 +661,22 @@ pub struct State {
     #[serde(default)]
     pub reduce_retry_ns: u64,
 }
+/// Log-likelihood the released model gave the received evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LikelihoodRecord {
+    /// Receive time of the last evidence (model seconds).
+    pub time: f64,
+    pub flow_id: String,
+    pub label: Option<String>,
+    /// Log-likelihood of the last evidence: the no-event survival over the
+    /// gap plus the log intensity of its label, or the log probability of a
+    /// scheduled batch; 0 for side evidence on a scheduled law.
+    pub log_likelihood: f64,
+    /// Evidence events counted in this journal.
+    pub batches: u64,
+    /// Sum of `log_likelihood` over them.
+    pub cumulative: f64,
+}
 /// Halt latched once `MAXIMUM_REDUCE_REFUSALS` reduces have been refused as
 /// not reducing: cancel-only from then on, inventory left to an operator.
 pub const REDUCE_REFUSED_HALT: &str = "reduce_refused_repeatedly";
@@ -580,6 +688,9 @@ impl State {
         config.contract.validate()?;
         config.mandate.validate()?;
         config.price_band_gate.validate()?;
+        if let Some(table) = &config.fee_gate.adverse_selection {
+            table.validate()?;
+        }
         if config.maximum_orders == 0
             || config.maximum_commands == 0
             || config.maximum_frame_facts == 0
@@ -615,6 +726,8 @@ impl State {
             continuous_resources: Vec::new(),
             continuous_state: None,
             continuous_time: None,
+            continuous_batch_time: None,
+            continuous_likelihood: None,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -735,8 +848,105 @@ impl State {
                 .ok_or("quantity overflow")?,
         ))
     }
+    /// The latest mark: the official mark when it was received after the
+    /// account health, else the health's own.
+    fn latest_mark(&self) -> Option<i64> {
+        match (&self.health, &self.official_mark) {
+            (Some(h), Some(m)) if m.receive_ns > h.observed_ns => Some(m.price_atoms),
+            (Some(h), _) => Some(h.mark_price),
+            (None, m) => m.as_ref().map(|m| m.price_atoms),
+        }
+    }
+    /// The account health judged at the latest mark (`latest_mark`): the
+    /// mark-to-market loss since the health's mark is taken from its equity
+    /// and free margin, and so is any rise in the held position's margin;
+    /// a gain is never credited. A market frame thus never clears the
+    /// account health (FINAL_SYSTEM_DESIGN 15.6.1), and nothing that
+    /// depends on the mark is judged at an older one.
+    fn marked(&self, h: &AccountHealth) -> Result<AccountHealth> {
+        let mark = self.latest_mark().unwrap_or(h.mark_price);
+        let mut updated = h.clone();
+        if mark == h.mark_price {
+            return Ok(updated);
+        }
+        let decimals = self.config.contract.money_decimals;
+        let loss = self
+            .ledger
+            .trading_wealth(mark, decimals)?
+            .checked_sub(self.ledger.trading_wealth(h.mark_price, decimals)?)
+            .ok_or("mark change overflow")?
+            .min(0);
+        let held = self
+            .ledger
+            .position
+            .checked_abs()
+            .ok_or("position overflow")?;
+        let margin = |price| -> Result<i128> {
+            self.config
+                .contract
+                .required_margin(self.config.contract.notional(price, held)?)
+        };
+        let rise = margin(mark)?
+            .checked_sub(margin(h.mark_price)?)
+            .ok_or("margin change overflow")?
+            .max(0);
+        updated.mark_price = mark;
+        updated.equity = h.equity.checked_add(loss).ok_or("equity overflow")?;
+        updated.free_margin = h
+            .free_margin
+            .checked_add(loss)
+            .and_then(|m| m.checked_sub(rise))
+            .ok_or("free margin overflow")?;
+        updated.position_equity = h
+            .position_equity
+            .map(|own| own.checked_add(loss).ok_or("position equity overflow"))
+            .transpose()?;
+        Ok(updated)
+    }
+    /// The safety interlock's view of the account health at the latest mark.
+    fn safety_health(&self, h: &AccountHealth) -> Result<crate::safety::Health> {
+        let marked = self.marked(h)?;
+        let notional = self.config.contract.notional(
+            marked.mark_price,
+            self.ledger
+                .position
+                .checked_abs()
+                .ok_or("position overflow")?,
+        )?;
+        let (isolated_equity, maintenance_and_exit) = self.position_margin(&marked, notional)?;
+        Ok(crate::safety::Health {
+            observed_at_ms: h.observed_ns / 1_000_000,
+            public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
+            private_valid_until_ms: h.private_valid_until_ns / 1_000_000,
+            strategy_valid_until_ms: h.strategy_valid_until_ns / 1_000_000,
+            account_valid_until_ms: h.valid_until_ns / 1_000_000,
+            transport_valid_until_ms: h.transport_valid_until_ns / 1_000_000,
+            book_epoch: h.book_epoch,
+            book_sequence: h.book_sequence,
+            mark: marked.mark_price,
+            rules_version: self.config.contract.identity.rules_version,
+            isolated_equity,
+            maintenance_and_exit,
+            free_margin: marked.free_margin,
+        })
+    }
+    /// Loss already consumed at `mark`: it ratchets up and is never
+    /// replenished (`Safety::consumed_loss`).
+    fn consume_loss_at(&mut self, mark: i64) -> Result<()> {
+        let loss = self
+            .config
+            .initial_cash
+            .checked_sub(
+                self.ledger
+                    .trading_wealth(mark, self.config.contract.money_decimals)?,
+            )
+            .ok_or("loss overflow")?
+            .max(0);
+        self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
+        Ok(())
+    }
     fn check_risk(&self, now: u64) -> Result<()> {
-        let h = self.healthy(now)?;
+        let h = self.marked(self.healthy(now)?)?;
         let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
         if active.len() > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
@@ -762,7 +972,7 @@ impl State {
         if margin > h.equity || margin.saturating_sub(existing_margin) > h.free_margin {
             return Err("reachable prefix violates account margin".into());
         }
-        let (own, needed) = self.position_margin(h, position_notional)?;
+        let (own, needed) = self.position_margin(&h, position_notional)?;
         if own < needed {
             return Err("position equity below its margin requirement".into());
         }
@@ -935,6 +1145,29 @@ impl State {
         }
         Ok(())
     }
+    /// A model that books adverse selection must book the estimate the fee
+    /// gate admits quotes with: otherwise the decision and the admission
+    /// would disagree about the same fills.
+    fn check_adverse_selection_estimate(
+        &self,
+        artifact: &crate::joint::qvi_runtime::Artifact,
+    ) -> Result<()> {
+        let Some(estimate) = &artifact.adverse_selection_sha256 else {
+            return Ok(());
+        };
+        let gate = self
+            .config
+            .fee_gate
+            .adverse_selection
+            .as_ref()
+            .map(|t| &t.estimate_sha256);
+        if gate != Some(estimate) {
+            return Err(
+                "model release and fee gate name different adverse selection estimates".into(),
+            );
+        }
+        Ok(())
+    }
     /// Both quote admission gates (`fee_gate`, `price_band_gate`) for a
     /// post or amend at `now_ns`: checked when it is activated, when it is
     /// sent and by the scheduler, which withdraws a prepared quote that
@@ -997,7 +1230,6 @@ impl State {
         let Some((side, price)) = self.quote_side_price(action)? else {
             return Ok(());
         };
-        let side = i128::from(side);
         let schedule = self
             .config
             .contract
@@ -1026,12 +1258,12 @@ impl State {
                 .0,
         );
         // Twice the distance from the mid, in price atoms.
-        let twice_edge = side * (bid + ask - 2 * price);
+        let twice_edge = i128::from(side) * (bid + ask - 2 * price);
         let fee = schedule
             .maker_fee_millibp
             .checked_add(gate.safety_margin_millibp)
             .ok_or("fee gate margin overflow")?;
-        if self.quote_only_reduces(action, side)? {
+        if self.quote_only_reduces(action, i128::from(side))? {
             // The leg that opened the inventory is already paid; this one
             // pays one maker fee. It is admitted while it is passive and
             // worth more than exiting now, crossing the half spread and
@@ -1058,26 +1290,17 @@ impl State {
             }
             return Err("reducing quote worth less than exiting at the touch".into());
         }
-        // Twice the distance from the mid, in whole ticks (rounded down).
-        let spread_ticks = twice_edge / i128::from(tick);
-        if spread_ticks <= 0 {
-            return Err("quote at or through the mid earns no spread".into());
-        }
-        // The fee is charged on the lower leg of the implied round trip.
-        let lower = if side > 0 {
-            price
-        } else {
-            price - spread_ticks * i128::from(tick)
-        };
-        if !crate::contracts::half_spread_covers_maker_fee(
-            fee,
-            tick,
-            i64::try_from(lower).map_err(|_| "fee gate price overflow")?,
-            i64::try_from(spread_ticks).map_err(|_| "fee gate spread overflow")?,
-        )? {
-            return Err("expected spread capture below maker fee and margin".into());
-        }
-        Ok(())
+        let quantity = |level: Option<(&i64, &i64)>| level.map_or(0, |(_, q)| i128::from(*q));
+        crate::joint::adverse_selection::admit_passive_quote(
+            schedule.maker_fee_millibp,
+            gate.safety_margin_millibp,
+            gate.adverse_selection.as_ref(),
+            side,
+            price,
+            i128::from(tick),
+            (bid, quantity(self.book.bids.last_key_value())),
+            (ask, quantity(self.book.asks.first_key_value())),
+        )
     }
     /// Whether a post or amend on `side` can only reduce the inventory:
     /// it is against the position, and with every other live order on its
@@ -1201,12 +1424,7 @@ impl State {
                     .ok_or("reduce quantity overflow")?;
                 self.check_reduce(intent.command.id, *side, quantity)?;
                 // Bookkeeping price of a market order; never sent to the venue.
-                let mark = self
-                    .health
-                    .as_ref()
-                    .map(|h| h.mark_price)
-                    .or(self.official_mark.as_ref().map(|m| m.price_atoms))
-                    .unwrap_or(0);
+                let mark = self.latest_mark().unwrap_or(0);
                 let price = if let Some(limit) = limit {
                     if !caps.reduce_only_limit {
                         return Err("reduce-only limit unsupported".into());
@@ -1286,6 +1504,67 @@ impl State {
     /// A prepared cancel, or a prepared reduce that the current position
     /// still admits. A reduce that a later trip or fill made unsafe waits for
     /// expiry instead of failing its send.
+    /// Whether an attempted write (admitted and durable, not yet handed to
+    /// its socket) still passes, at `now_ns` and on this state, every check
+    /// its `Event::Attempt` made: the intent unexpired under the same rules;
+    /// a reduce still opposing confirmed inventory; a post or amend within
+    /// the risk mandate on reconciled, usable facts, through the fee gate
+    /// and the price band at the current book and mark, not crossing the
+    /// current canonical book (post-only), with the independent health and
+    /// deadman gate armed and loss budget left. Nothing is reserved again.
+    /// A cancel always passes: it only lowers risk.
+    pub fn attempt_still_admissible(&self, command_id: u64, now_ns: u64) -> Result<()> {
+        let intent = self
+            .commands
+            .get(&command_id)
+            .ok_or("unknown attempted command")?;
+        if intent.status != CommandStatus::Attempted
+            || now_ns >= intent.expires_ns
+            || intent.rule_version != self.config.contract.identity.rules_version
+        {
+            return Err("stale or no longer attempted intent".into());
+        }
+        let action = &intent.command.action;
+        match action {
+            Action::Cancel { .. } => return Ok(()),
+            Action::Reduce { side, lots, .. } => {
+                let quantity = lots
+                    .checked_mul(self.config.contract.units().lot)
+                    .ok_or("reduce quantity overflow")?;
+                return self.check_reduce(command_id, *side, quantity);
+            }
+            Action::Post { .. } | Action::Amend { .. } => {}
+        }
+        self.check_risk(now_ns)?;
+        self.quote_gate(action, now_ns)?;
+        let (side, price) = self
+            .quote_side_price(action)?
+            .ok_or("quote without side or price")?;
+        let price = price
+            .checked_mul(self.config.contract.units().tick)
+            .ok_or("price overflow")?;
+        let bid = *self
+            .book
+            .bids
+            .last_key_value()
+            .ok_or("missing canonical bid")?
+            .0;
+        let ask = *self
+            .book
+            .asks
+            .first_key_value()
+            .ok_or("missing canonical ask")?
+            .0;
+        if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
+            return Err("post-only write would cross the current canonical book".into());
+        }
+        let mut safety = self.safety.clone();
+        safety.tick(now_ns / 1_000_000)?;
+        if !safety.healthy(self.config.contract.identity.rules_version) || !safety.armed() {
+            return Err("independent health/deadman gate is not armed".into());
+        }
+        safety.check_budget(&self.config.mandate)
+    }
     pub fn safety_sendable(&self, command_id: u64, now: u64) -> bool {
         let Some(intent) = self.commands.get(&command_id) else {
             return false;
@@ -1305,6 +1584,11 @@ impl State {
         let Some(artifact) = &self.continuous else {
             return Ok(false);
         };
+        // A receding-horizon release's value time is not the kernel clock:
+        // its session lasts until the release expires.
+        if artifact.clock.is_some() {
+            return Ok(now >= artifact.expires_ns);
+        }
         let end = artifact
             .value
             .slices
@@ -1705,6 +1989,7 @@ impl State {
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.model_unavailable = None;
                 self.recovery = None;
@@ -1867,6 +2152,7 @@ impl State {
                 self.activate_ready(*now_ns)?;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.last_continuous = None;
                 self.model_outages = self
@@ -2009,6 +2295,7 @@ impl State {
                             .clone(),
                         options: observation.options.clone(),
                         now_ns: Some(frame.receive_ns),
+                        log_likelihood: None,
                     });
                     if let Err(reason) = update {
                         // Real fills/cash/book facts cannot be rolled back because
@@ -2051,8 +2338,22 @@ impl State {
                 }
                 self.clock(mark.receive_ns)?;
                 self.official_mark = Some(mark.clone());
-                self.health = None;
-                self.safety.health = None;
+                // Not account evidence: the account health stays and is
+                // judged at this mark (`marked`), and so is the safety
+                // interlock's view of it, as an account health at this mark
+                // would be. Without the account health it rests on, the
+                // interlock's view goes.
+                self.consume_loss_at(mark.price_atoms)?;
+                if self.safety.health.is_some() {
+                    if let Some(h) = self.health.clone() {
+                        self.safety.health = Some(self.safety_health(&h)?);
+                        if self.safety.check_budget(&self.config.mandate).is_err() {
+                            self.halted.insert("risk_budget_exceeded".into());
+                        }
+                    } else {
+                        self.safety.health = None;
+                    }
+                }
                 let wealth = self
                     .ledger
                     .trading_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
@@ -2080,9 +2381,8 @@ impl State {
                 if trade.price <= 0 || trade.quantity <= 0 {
                     return Err("invalid public trade amount".into());
                 }
+                // Trade feed evidence only: account health is unaffected.
                 self.last_public_trade = Some(trade.clone());
-                self.health = None;
-                self.safety.health = None;
             }
             Event::Ticker(ticker) => {
                 self.clock(ticker.receive_ns)?;
@@ -2096,9 +2396,8 @@ impl State {
                 if ticker.bid <= 0 || ticker.ask <= 0 || ticker.bid >= ticker.ask {
                     return Err("crossed or invalid ticker".into());
                 }
+                // Top-of-book evidence only: account health is unaffected.
                 self.last_ticker = Some(ticker.clone());
-                self.health = None;
-                self.safety.health = None;
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
@@ -2173,11 +2472,17 @@ impl State {
                             .into(),
                     );
                 }
+                self.check_adverse_selection_estimate(artifact)?;
                 artifact.model.probabilities(initial)?;
                 artifact.value.domain.weights(initial)?;
+                // A receding-horizon release is valued at its decision time.
+                let value_time = artifact
+                    .clock
+                    .as_ref()
+                    .map_or(received.time, |c| c.decision_time);
                 artifact
                     .value
-                    .value(received.time, initial, &artifact.value.model_version)?;
+                    .value(value_time, initial, &artifact.value.model_version)?;
                 artifact.check_received(self, initial, received)?;
                 for (budget, remaining) in artifact
                     .model
@@ -2199,6 +2504,7 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
                 self.model_unavailable = None;
@@ -2229,9 +2535,14 @@ impl State {
                 }
                 artifact.model.probabilities(initial)?;
                 artifact.value.domain.weights(initial)?;
+                // A receding-horizon release is valued at its decision time.
+                let value_time = artifact
+                    .clock
+                    .as_ref()
+                    .map_or(received.time, |c| c.decision_time);
                 artifact
                     .value
-                    .value(received.time, initial, &artifact.value.model_version)?;
+                    .value(value_time, initial, &artifact.value.model_version)?;
                 artifact.check_received(self, initial, received)?;
                 for (budget, resource) in artifact
                     .model
@@ -2245,6 +2556,7 @@ impl State {
                 }
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
                 self.model_unavailable = None;
@@ -2255,6 +2567,7 @@ impl State {
                 risk_resources,
             } => {
                 artifact.validate()?;
+                self.check_adverse_selection_estimate(artifact)?;
                 if !artifact
                     .model
                     .identity
@@ -2276,6 +2589,7 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.model_unavailable = None;
             }
@@ -2285,6 +2599,7 @@ impl State {
                 received,
                 options,
                 now_ns,
+                ..
             } => {
                 let now = match now_ns {
                     Some(now) => *now,
@@ -2309,14 +2624,58 @@ impl State {
                 {
                     return Err("observation is conditioned on a different active flow".into());
                 }
-                let (next, _) = artifact.model.receive(
-                    initial,
-                    flow_id,
-                    start,
-                    received.time,
-                    label.as_deref(),
-                    options,
-                )?;
+                // After an intervention nothing but its commands was done:
+                // the law until the next decision is the released baseline.
+                if let Some(last) = &self.last_continuous
+                    && let crate::joint::qvi::Choice::Intervene(_) = &last.decision.choice
+                    && flow_id != &artifact.baseline_action
+                {
+                    return Err(
+                        "after an intervention the observation is conditioned on the baseline flow"
+                            .into(),
+                    );
+                }
+                // A scheduled batch law counts labelled batches: its clock is
+                // the last batch receipt, not the last evidence or decision,
+                // and side evidence (no label) carries no batch step.
+                let scheduled = artifact
+                    .model
+                    .modes
+                    .get(initial.mode)
+                    .and_then(|m| m.flows.iter().find(|f| &f.id == flow_id))
+                    .is_some_and(|f| f.scheduled.is_some());
+                let (next, log_likelihood) = match (scheduled, label.as_deref()) {
+                    (true, None) => (initial.clone(), 0.0),
+                    (true, Some(label)) => {
+                        let batch_start = self
+                            .continuous_batch_time
+                            .ok_or("scheduled batch clock missing")?;
+                        artifact.propagation_model().receive(
+                            initial,
+                            flow_id,
+                            batch_start,
+                            received.time,
+                            Some(label),
+                            options,
+                        )?
+                    }
+                    (false, label) => artifact.propagation_model().receive(
+                        initial,
+                        flow_id,
+                        start,
+                        received.time,
+                        label,
+                        options,
+                    )?,
+                };
+                if !log_likelihood.is_finite() {
+                    return Err("nonfinite evidence log-likelihood".into());
+                }
+                let batch_time = if label.is_some() {
+                    Some(received.time)
+                } else {
+                    self.continuous_batch_time
+                };
                 // Observation contract before support: the released value axes
                 // bound the received state, not the model's own prediction.
                 let next = artifact.condition(self, &next, received)?;
@@ -2330,6 +2689,19 @@ impl State {
                     .collect();
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(received.time);
+                self.continuous_batch_time = batch_time;
+                let (batches, cumulative) = self
+                    .continuous_likelihood
+                    .as_ref()
+                    .map_or((0, 0.0), |r| (r.batches, r.cumulative));
+                self.continuous_likelihood = Some(LikelihoodRecord {
+                    time: received.time,
+                    flow_id: flow_id.clone(),
+                    label: label.clone(),
+                    log_likelihood,
+                    batches: batches.checked_add(1).ok_or("evidence counter overflow")?,
+                    cumulative: cumulative + log_likelihood,
+                });
             }
             Event::ContinuousDecision {
                 proposal,
@@ -2442,39 +2814,11 @@ impl State {
                     return Err("invalid public/private/strategy health evidence".into());
                 }
                 self.safety.tick(h.observed_ns / 1_000_000)?;
-                let loss = self
-                    .config
-                    .initial_cash
-                    .checked_sub(
-                        self.ledger
-                            .trading_wealth(h.mark_price, self.config.contract.money_decimals)?,
-                    )
-                    .ok_or("loss overflow")?
-                    .max(0);
-                self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
-                let notional = self.config.contract.notional(
-                    h.mark_price,
-                    self.ledger
-                        .position
-                        .checked_abs()
-                        .ok_or("position overflow")?,
-                )?;
-                let (isolated_equity, maintenance_and_exit) = self.position_margin(h, notional)?;
-                self.safety.health = Some(crate::safety::Health {
-                    observed_at_ms: h.observed_ns / 1_000_000,
-                    public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
-                    private_valid_until_ms: h.private_valid_until_ns / 1_000_000,
-                    strategy_valid_until_ms: h.strategy_valid_until_ns / 1_000_000,
-                    account_valid_until_ms: h.valid_until_ns / 1_000_000,
-                    transport_valid_until_ms: h.transport_valid_until_ns / 1_000_000,
-                    book_epoch: h.book_epoch,
-                    book_sequence: h.book_sequence,
-                    mark: h.mark_price,
-                    rules_version: self.config.contract.identity.rules_version,
-                    isolated_equity,
-                    maintenance_and_exit,
-                    free_margin: h.free_margin,
-                });
+                self.consume_loss_at(h.mark_price)?;
+                // No official mark can be newer than this health (the clock
+                // is monotonic), so this is the health at its own mark.
+                self.health = Some(h.clone());
+                self.safety.health = Some(self.safety_health(h)?);
                 // Account facts are evidence. An exhausted loss or margin
                 // budget latches a reduce-tier halt; rejecting the facts
                 // would stop the service with the position still open.
@@ -2554,16 +2898,29 @@ impl State {
                 blocked_until_ms,
                 note,
             } => {
-                if note.trim().is_empty()
-                    || note.chars().count() > MAXIMUM_OPERATOR_NOTE_CHARS
-                    || note.chars().any(char::is_control)
-                {
+                check_operator_note(note, "cooldown clear")?;
+                self.requests.budget.clear_cooldown(*blocked_until_ms)?
+            }
+            Event::ClearOperatorHalt { reason, note } => {
+                check_operator_note(note, "halt clear")?;
+                if !OPERATOR_CLEARED_HALTS.contains(&reason.as_str()) {
                     return Err(format!(
-                        "cooldown clear needs an operator note of 1 to \
-                         {MAXIMUM_OPERATOR_NOTE_CHARS} printable characters"
+                        "halt {reason} is not released by an operator (only {}); nothing was \
+                         cleared",
+                        OPERATOR_CLEARED_HALTS.join(", ")
                     ));
                 }
-                self.requests.budget.clear_cooldown(*blocked_until_ms)?
+                if !self.halted.contains(reason) {
+                    return Err(format!("halt {reason} is not latched; nothing was cleared"));
+                }
+                self.halted.remove(reason);
+                self.reduce_halts.remove(reason);
+                // The operator checked the venue, not this kernel's account:
+                // a complete reconciliation must follow before new risk.
+                self.halted.insert("reconciliation_required".into());
+                self.health = None;
+                self.safety.health = None;
+                self.position_confirmed = false;
             }
             Event::ExpireUnsent { now_ns } => {
                 self.clock(*now_ns)?;
@@ -3020,6 +3377,7 @@ impl State {
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.health = None;
                 self.position_confirmed = false;
@@ -3875,6 +4233,10 @@ impl Engine {
     pub fn pending_records(&self) -> usize {
         self.journal.pending_records()
     }
+    /// Batch fsyncs of the core journal since it was opened (`Journal::fsyncs`).
+    pub fn journal_fsyncs(&self) -> u64 {
+        self.journal.fsyncs()
+    }
     /// Whether `event` may be group-committed. Only observations qualify:
     /// public market evidence, derived feed health and posterior updates.
     /// None of them is an external effect, and every external effect is
@@ -3895,6 +4257,20 @@ impl Engine {
                 | Event::BookDelta(_)
                 | Event::HealthSystem { .. }
                 | Event::ContinuousEvidence { .. } => true,
+                // Account-query bookkeeping (recovery reads): reads cannot
+                // change venue state, a restarted budget is not ready until
+                // its windows roll over (`RequestBudget::after_restart`), and
+                // a query worker is started only after its attempt is
+                // durable (`service::AsyncReads::launch`). Every later send's
+                // durable attempt, and every reconciliation, commits them
+                // first. Throttles and deadman records stay durable at once.
+                Event::ServiceAttempt(attempt) => attempt.kind == crate::service::Kind::Query,
+                Event::ServiceResponse { id, .. } | Event::ServiceResult { id, .. } => self
+                    .state
+                    .services
+                    .get(id)
+                    .is_some_and(|r| r.attempt.kind == crate::service::Kind::Query),
+                Event::RequestExclusiveWindows { .. } | Event::RequestObserved { .. } => true,
                 _ => false,
             }
     }
@@ -3960,6 +4336,29 @@ impl Engine {
     fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
+        // The journal record of an evidence event carries the
+        // log-likelihood the kernel just computed (audit, not an input).
+        let event = match event {
+            Event::ContinuousEvidence {
+                flow_id,
+                label,
+                received,
+                options,
+                now_ns,
+                ..
+            } => Event::ContinuousEvidence {
+                flow_id,
+                label,
+                received,
+                options,
+                now_ns,
+                log_likelihood: next
+                    .continuous_likelihood
+                    .as_ref()
+                    .map(|r| r.log_likelihood),
+            },
+            event => event,
+        };
         let class = self.journal_class(&event);
         let payload = wire(Some(&self.state), self.journal.format(), &event)?;
         let sequence = if self.deferrable(&event) {
@@ -4233,7 +4632,6 @@ fn first_ns_at(seconds: f64) -> Result<u64> {
     }
     Ok(ns)
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Work {
     Reconcile,
@@ -4369,11 +4767,18 @@ impl Engine {
         if safety.renewal_due() || !safety.armed() {
             return renewal_work(&safety);
         }
-        if self.state.continuous.is_some() {
-            let at_ns = if let Some(last) = &self.state.last_continuous {
-                first_ns_at(last.decision.next_review)?
-            } else {
-                now_ns
+        if let Some(artifact) = &self.state.continuous {
+            // A decision holds until its review, unless the execution mode it
+            // was taken for (after its own intervention) has since changed:
+            // an acknowledgement, fill or cancel is decided on at once.
+            let at_ns = match &self.state.last_continuous {
+                Some(last)
+                    if self.state.continuous_state.as_ref().map(|s| s.mode)
+                        == Some(decided_mode(artifact, &last.decision)?) =>
+                {
+                    first_ns_at(last.decision.next_review)?
+                }
+                _ => now_ns,
             };
             return Ok(if now_ns >= at_ns {
                 Work::DecideContinuous { at_ns: now_ns }
@@ -4387,6 +4792,23 @@ impl Engine {
     }
 }
 
+/// Execution mode a continuous decision leaves the posterior in: its own
+/// for a wait, the destination of its intervention.
+fn decided_mode(
+    artifact: &crate::joint::qvi_runtime::Artifact,
+    decision: &crate::joint::qvi::Decision,
+) -> Result<usize> {
+    match &decision.choice {
+        crate::joint::qvi::Choice::Intervene(id) => artifact
+            .model
+            .modes
+            .get(decision.state.mode)
+            .and_then(|m| m.interventions.iter().find(|i| &i.id == id))
+            .map(|i| i.reset.mode)
+            .ok_or_else(|| "decided intervention absent from the model".into()),
+        _ => Ok(decision.state.mode),
+    }
+}
 /// `RenewDeadman` when a renewal is due, else a wait until it is.
 fn renewal_work(safety: &crate::safety::Safety) -> Result<Work> {
     if safety.renewal_due() {

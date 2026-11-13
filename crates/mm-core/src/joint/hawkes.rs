@@ -193,6 +193,15 @@ pub struct Channel {
     pub mark_scale: f64,
     pub marks: MarkLaw,
 }
+/// Unit convention (normalised kernel; this differs from the text of design
+/// 5.1, which writes h(t+dt) = exp(-beta dt) h + g with A in 1/s):
+///   phi_ejk(t) = A_ejk * beta_k * g * exp(-beta_k t),
+///   h_jk(t+dt) = exp(-beta_k dt) h_jk(t) + beta_k * g(mark),
+/// so mu and h are in 1/s, A and g = q/(q + mark_scale) are dimensionless,
+/// beta is in 1/s, and the integrated kernel (branching matrix) is
+///   `B_ej = sum_k A_ejk * E[g_j]`,
+/// independent of beta. `validate` certifies stability of sum_k A_ejk, an
+/// upper bound of B because g < 1 (conservative, safe direction).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Parameters {
     pub beta: Vec<f64>,
@@ -420,6 +429,15 @@ pub fn exact_nll(
 
 /// Initial support covers the no-event exposure; each event supplies the next
 /// interval support. Missing cancellation context is an error, not an approximation.
+///
+/// The intensity is the predictable (left-continuous) one,
+///   lambda_e(t) = mu_e(x(t-)) + sum_{j,k} A_ejk h_jk(t-),
+///   h_jk(t-) = sum_{t_i < t, channel j} beta_k g_i exp(-beta_k (t - t_i)),
+/// with a STRICT inequality: records sharing one timestamp (a batch at the
+/// recording resolution) are all scored at the left limit and excite only
+/// later times. Exciting them sequentially would charge -ln(mu + A beta g) to
+/// the second record of a tie, which is unbounded below in beta while its
+/// compensator cost stays below A g, so the likelihood had no maximiser.
 pub fn exact_nll_with_context(
     p: &Parameters,
     initial_features: &[f64],
@@ -428,30 +446,159 @@ pub fn exact_nll_with_context(
     events: &[ExactEvent],
     initial_context: Option<&MarkContext>,
 ) -> Result<f64> {
+    exact_nll_conditional(
+        p,
+        initial_features,
+        origin,
+        end,
+        &[],
+        events,
+        initial_context,
+    )
+}
+
+/// Within-cell imputation of tied record times.
+///
+/// A record stamped t at resolution delta happened somewhere in the cell
+/// [t, t + delta). Scoring the k records of a tie all at the left limit
+/// (no mutual excitation) drops every parent-child pair inside one cell, a
+/// bias that grows with beta*delta and rate*delta (review: beta -66% at
+/// beta*delta = 0.5). Given that k events fall in a cell of width w and the
+/// intensity is roughly constant across it, their latent times are the
+/// order statistics of k uniforms, with
+///   E[s_(m)] = t + w m/(k+1),  m = 1..k.
+/// The k records are therefore placed at those expected positions, in
+/// record order, and scored sequentially. Every lag inside a cell is then at
+/// least w/(k+1) > 0, so each excitation term a beta g exp(-beta L) is at
+/// most a g/(e L) for all beta: the likelihood stays bounded without the
+/// left-limit device. w = min(delta, next distinct record - t, end - t)
+/// keeps the order of records; w = 0 (a tie at the window end) leaves the
+/// batch at t, where the left-limit batch rule of `exact_nll_conditional`
+/// still applies. Singletons are not moved. This is an imputation, not the
+/// exact interval-censored likelihood: it replaces latent lags by their
+/// expectations (independent check, delta = 10 ms, beta = 50: beta about
+/// -5%; delta = 1 ms: within 0.1% of the exact-time fit).
+pub fn spread_tied_times(times: &[f64], resolution: f64, end: f64) -> Result<Vec<f64>> {
+    if !resolution.is_finite() || resolution <= 0.0 || !end.is_finite() {
+        return Err("invalid tie imputation contract".into());
+    }
+    let mut out = times.to_vec();
+    let mut i = 0;
+    while i < times.len() {
+        let t = times[i];
+        if !t.is_finite() || t > end || (i > 0 && t < times[i - 1]) {
+            return Err("tie imputation needs ordered records inside the window".into());
+        }
+        let mut j = i + 1;
+        while j < times.len() && times[j] == t {
+            j += 1;
+        }
+        let k = j - i;
+        if k > 1 {
+            let next = times.get(j).copied().unwrap_or(end);
+            let width = resolution.min(next - t).min(end - t);
+            if width > 0.0 {
+                for (m, slot) in out[i..j].iter_mut().enumerate() {
+                    *slot = t + width * (m + 1) as f64 / (k + 1) as f64;
+                }
+            }
+        }
+        i = j;
+    }
+    Ok(out)
+}
+/// `events` with tied times replaced by `spread_tied_times`.
+pub fn spread_tied_events(
+    events: &[ExactEvent],
+    resolution: f64,
+    end: f64,
+) -> Result<Vec<ExactEvent>> {
+    let times: Vec<f64> = events.iter().map(|e| e.time).collect();
+    let spread = spread_tied_times(&times, resolution, end)?;
+    Ok(events
+        .iter()
+        .zip(spread)
+        .map(|(e, time)| ExactEvent { time, ..e.clone() })
+        .collect())
+}
+
+/// Memory at `origin` conditional on the recorded pre-window history:
+///   h_jk(origin) = sum_{t_i < origin, channel j} beta_k g_i exp(-beta_k (origin - t_i)).
+/// `warmup` events only excite; they never enter the likelihood. History before
+/// the first warm-up record is still omitted; its contribution to h decays as
+/// exp(-beta_min * (origin - first warm-up time)), so the warm-up must span
+/// many 1/beta_min (or the window must genuinely start from rest).
+pub fn warmed_memory(p: &Parameters, origin: f64, warmup: &[ExactEvent]) -> Result<Memory> {
+    let start = warmup.first().map_or(origin, |e| e.time);
+    let mut memory = Memory::empty(p, start)?;
+    for e in warmup {
+        if !e.time.is_finite() || e.time < memory.time || e.time >= origin {
+            return Err("warm-up events must be ordered and strictly before the window".into());
+        }
+        memory.advance(p, e.time)?;
+        memory.excite(p, e.channel, &e.mark)?;
+    }
+    memory.advance(p, origin)?;
+    Ok(memory)
+}
+
+/// `exact_nll_with_context` conditioned on the pre-window history F_origin
+/// (see `warmed_memory`). With h(origin)=0 every window misses the
+/// excitation inherited from earlier events, about n*Lambda/beta events per
+/// window (n branching ratio, Lambda total rate), which the fit absorbs into
+/// the baseline: a relative baseline bias of order n/(beta*W) for windows of
+/// length W.
+pub fn exact_nll_conditional(
+    p: &Parameters,
+    initial_features: &[f64],
+    origin: f64,
+    end: f64,
+    warmup: &[ExactEvent],
+    events: &[ExactEvent],
+    initial_context: Option<&MarkContext>,
+) -> Result<f64> {
     p.validate(0.0, 10000)?;
     let mut context = initial_context.cloned().unwrap_or_else(|| MarkContext {
         bounds: vec![None; p.channels.len()],
     });
-    let mut memory = Memory::empty(p, origin)?;
+    let mut memory = warmed_memory(p, origin, warmup)?;
     let mut features = initial_features.to_vec();
+    // Left-limit baseline features of the current timestamp batch.
+    let mut batch_features = features.clone();
+    let mut pending: Vec<(usize, Mark)> = Vec::new();
     let mut nll = 0.0;
     for event in events {
         if event.time > end {
             return Err("training event after cutoff".into());
         }
-        let enabled = context.enabled(p)?;
-        nll += memory.integrated_rate_enabled(p, &features, event.time, &enabled)?;
-        memory.advance(p, event.time)?;
+        if event.time < memory.time {
+            return Err("training events are not time ordered".into());
+        }
+        if event.time > memory.time {
+            // Time moves strictly forward: the previous batch now excites.
+            for (channel, mark) in pending.drain(..) {
+                memory.excite(p, channel, &mark)?;
+            }
+            let enabled = context.enabled(p)?;
+            nll += memory.integrated_rate_enabled(p, &features, event.time, &enabled)?;
+            memory.advance(p, event.time)?;
+            batch_features = features.clone();
+        }
         let rate = *memory
-            .rates(p, &features)?
+            .rates(p, &batch_features)?
             .get(event.channel)
             .ok_or("unknown training channel")?;
+        // Mark support is physical and sequential (a tied cancellation cannot
+        // remove liquidity an earlier tied record already removed).
         let lp = context.log_probability(p, event.channel, &event.mark)?;
         if rate <= 0.0 || !lp.is_finite() {
             return Err("unsupported event in likelihood".into());
         }
         nll -= rate.ln() + lp;
-        memory.excite(p, event.channel, &event.mark)?;
+        if event.mark.quantity <= 0 || event.channel >= p.channels.len() {
+            return Err("invalid event mark".into());
+        }
+        pending.push((event.channel, event.mark.clone()));
         features = event.features_after.clone();
         context = event
             .mark_context_after
@@ -460,12 +607,17 @@ pub fn exact_nll_with_context(
                 bounds: vec![None; p.channels.len()],
             });
     }
+    for (channel, mark) in pending.drain(..) {
+        memory.excite(p, channel, &mark)?;
+    }
     nll += memory.integrated_rate_enabled(p, &features, end, &context.enabled(p)?)?;
     Ok(nll)
 }
 
-/// Per-channel support is the physical external quantity by signed tick offset.
-/// None denotes the original unbounded law and is forbidden for cancellation.
+/// Per-channel support is the physical external quantity by signed tick offset
+/// (cancellations) or the legal-offset indicator (additions, quantity bound
+/// i64::MAX on a legal offset, 0 otherwise). None denotes the original
+/// unbounded law and is forbidden for cancellation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarkContext {
     pub bounds: Vec<Option<BTreeMap<i64, i64>>>,
@@ -479,14 +631,20 @@ impl MarkContext {
             .iter()
             .zip(&p.channels)
             .map(|(bound, c)| match (bound, c.kind) {
-                (Some(b), EventKind::RemoveBid | EventKind::RemoveAsk) => {
-                    Ok(c.marks.bounded_mass(b)? > 0.0)
-                }
+                (
+                    Some(b),
+                    EventKind::RemoveBid
+                    | EventKind::RemoveAsk
+                    | EventKind::AddBid
+                    | EventKind::AddAsk,
+                ) => Ok(c.marks.bounded_mass(b)? > 0.0),
                 (None, EventKind::RemoveBid | EventKind::RemoveAsk) => {
                     Err("cancellation requires physical mark context".into())
                 }
+                // An addition without book context asserts that every offset
+                // of its law is legal (e.g. joining the best quote only).
                 (None, _) => Ok(true),
-                (Some(_), _) => Err("unexpected bounded non-cancellation channel".into()),
+                (Some(_), _) => Err("unexpected bounded mark channel".into()),
             })
             .collect()
     }
@@ -497,5 +655,103 @@ impl MarkContext {
             Some(b) => c.marks.bounded_log_probability(mark, b),
             None => Ok(c.marks.log_probability(mark)),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// One self-exciting channel, constant baseline mu = cap*sigmoid(0) = cap/2,
+    /// a single kernel with integrated mass `a`, and unit marks with
+    /// g = 1/(1+mark_scale).
+    pub(crate) fn single(mu: f64, a: f64, beta: f64, mark_scale: f64) -> Parameters {
+        Parameters {
+            beta: vec![beta],
+            excitation: vec![vec![vec![a]]],
+            channels: vec![Channel {
+                kind: EventKind::ConsumeBid,
+                cap: 2.0 * mu,
+                weights: vec![0.0],
+                mark_scale,
+                marks: MarkLaw {
+                    bins: vec![MarkBin {
+                        lower: 1,
+                        upper: 1,
+                        offset: 0,
+                        probability: 0.5,
+                    }],
+                    tail_start: 2,
+                    tail_probability: 0.5,
+                    tail_success: 0.5,
+                    tail_offset: 0,
+                },
+            }],
+        }
+    }
+    fn unit(time: f64) -> ExactEvent {
+        ExactEvent {
+            time,
+            channel: 0,
+            mark: Mark {
+                quantity: 1,
+                offset: 0,
+            },
+            features_after: vec![1.0],
+            mark_context_after: None,
+        }
+    }
+
+    /// Two events recorded at the same instant. The intensity is predictable
+    /// (left-continuous): lambda(t) = mu + sum_{t_i < t} a*beta*g*exp(-beta(t-t_i)),
+    /// strict inequality, so a tied event cannot excite its partner. Then
+    ///   NLL = mu*T - 2 ln mu + 2 a g (1 - exp(-beta (T - t))) - 2 ln F(mark)
+    /// which is bounded in beta. The sequential update instead charged
+    /// -ln(mu + a beta g) for the second event, unbounded below as beta grows.
+    #[test]
+    fn tied_timestamps_do_not_excite_each_other() {
+        let (mu, a, scale, t, end) = (1.0, 0.5, 1.0, 1.0, 2.0);
+        let g = 1.0 / (1.0 + scale);
+        let lp = (0.5_f64).ln();
+        for beta in [1.0, 1e2, 1e4, 1e6, 1e9] {
+            let p = single(mu, a, beta, scale);
+            let nll = exact_nll(&p, &[1.0], 0.0, end, &[unit(t), unit(t)]).unwrap();
+            let exact =
+                mu * end - 2.0 * mu.ln() + 2.0 * a * g * (-(-beta * (end - t)).exp_m1()) - 2.0 * lp;
+            assert!(
+                (nll - exact).abs() < 1e-9,
+                "beta {beta}: {nll} vs predictable {exact}"
+            );
+        }
+    }
+
+    /// Imputed tie positions: k tied records at t move to t + w m/(k+1)
+    /// with w = min(delta, next record - t, end - t); singletons stay. After
+    /// imputation the sequential likelihood of a tie is bounded in beta
+    /// (a beta g exp(-beta L) <= a g/(e L) with L = w/3).
+    #[test]
+    fn spread_ties_are_ordered_inside_the_cell_and_bounded_in_beta() {
+        let times = [0.5, 1.0, 1.0, 1.0, 1.0005, 2.0, 2.0];
+        let spread = spread_tied_times(&times, 1e-3, 2.0).unwrap();
+        assert_eq!(spread[0], 0.5);
+        // Cell width limited by the next record at 1.0005.
+        for (m, s) in spread[1..4].iter().enumerate() {
+            assert!((s - (1.0 + 5e-4 * (m + 1) as f64 / 4.0)).abs() < 1e-15);
+        }
+        assert_eq!(spread[4], 1.0005);
+        // A tie at the window end has zero width and stays a batch.
+        assert_eq!(&spread[5..], &[2.0, 2.0]);
+        assert!(spread.windows(2).all(|w| w[0] <= w[1]));
+        assert!(spread_tied_times(&[1.0, 0.5], 1e-3, 2.0).is_err());
+        let events = spread_tied_events(&[unit(1.0), unit(1.0)], 1e-3, 2.0).unwrap();
+        let nll = |beta: f64| {
+            let p = single(1.0, 0.5, beta, 1.0);
+            exact_nll(&p, &[1.0], 0.0, 2.0, &events).unwrap()
+        };
+        let floor = (1..=6)
+            .map(|e| nll(10f64.powi(e)))
+            .fold(f64::INFINITY, f64::min);
+        assert!(floor.is_finite());
+        assert!(nll(1e9) >= floor - 1e-9 && nll(1e12) >= floor - 1e-9);
     }
 }

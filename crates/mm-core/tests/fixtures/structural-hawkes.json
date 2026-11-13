@@ -83,6 +83,7 @@
         "particles": 0,
         "resampled_mass": 0.0
       },
+      "unsupported_odds": 0.0,
       "hypotheses": [
         {
           "checkpoints": [
@@ -368,7 +369,12 @@
           []
         ],
         "funding": [],
-        "average_reward_rate": null
+        "average_reward_rate": null,
+        "path_bounds": {
+          "stop_loss_usdc": 100.0,
+          "loss_floor_usdc": 150.0,
+          "gain_cap_usdc": 100.0
+        }
       },
       "review_times": [
         0.0,
@@ -403,6 +409,7 @@
       "maximum_nodes": 100,
       "maximum_rollouts": 100,
       "risk_loss_usdc": 100.0,
+      "path_hit_probability": 0.05,
       "expires_at": 0.05
     }
   }

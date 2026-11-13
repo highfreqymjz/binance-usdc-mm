@@ -17,6 +17,31 @@ use mm_core::{
 };
 use std::collections::BTreeMap;
 
+/// A test-only error budget: every term declared as `money`, with a
+/// description that says so. Not an estimate of anything.
+fn test_only_error_budget(money: f64) -> mm_core::joint::qvi::ErrorBudget {
+    let term = || {
+        Some(mm_core::joint::qvi::ErrorTerm {
+            money,
+            source: mm_core::joint::qvi::ErrorSource::Declared {
+                evidence_sha256: fingerprint(&"test-only synthetic error budget").unwrap(),
+                description: "test-only: declared for a synthetic safe-exit release".into(),
+            },
+        })
+    };
+    mm_core::joint::qvi::ErrorBudget {
+        interpolation: term(),
+        time_discretization: term(),
+        state_truncation: term(),
+        action_restriction: term(),
+        belief_compression: term(),
+        statistical: term(),
+        structural: term(),
+        event_tail: term(),
+        online_step: term(),
+    }
+}
+
 const MS: u64 = 1_000_000;
 const TIME: TimeRange = TimeRange {
     lower_ms: 0,
@@ -36,7 +61,33 @@ fn config(limit: bool, market: bool) -> Config {
         config.contract.market_limits = Some(config.contract.limits.clone());
     }
     config.contract.fee_schedule = Some(fees(0));
+    // Test-only: an explicit neutral (zero displacement) cell for the
+    // fixture's join bid; the adverse selection tests below replace it.
+    config.fee_gate.adverse_selection = Some(adverse_selection(0));
     config
+}
+
+/// Admission table for a join bid on the fixture's balanced touch
+/// (495 x 1 / 505 x 1: 2 ticks, or 1 tick once narrowed), displaced by
+/// `lower_millibp`.
+fn adverse_selection(lower_millibp: i64) -> mm_core::joint::adverse_selection::GateTable {
+    use mm_core::joint::adverse_selection::{GateBins, GateCell, GateTable};
+    GateTable {
+        estimate_sha256: fingerprint(&"test-only adverse selection table").unwrap(),
+        bins: GateBins {
+            imbalance_permille: vec![-200, 200],
+            spread_cap: 4,
+        },
+        cells: [1, 2]
+            .map(|spread_ticks| GateCell {
+                side: 1,
+                level_ticks: 0,
+                spread_ticks,
+                imbalance_bin: 1,
+                lower_millibp,
+            })
+            .to_vec(),
+    }
 }
 
 /// Maker fee in 1/1000 bp for the fixture's account and product.
@@ -274,14 +325,17 @@ fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
         },
     });
     let mut artifact = program.compile().unwrap().artifact;
-    let e = &mut artifact.value.error;
-    e.interpolation = Some(0.);
-    e.time_discretization = Some(0.);
-    e.state_truncation = Some(0.);
-    e.action_restriction = Some(0.);
-    e.belief_compression = Some(0.);
-    e.statistical = Some(0.);
-    e.structural = Some(0.);
+    artifact.value.error = test_only_error_budget(1e-6);
+    // The no-new-risk value the gate compares posts with, same budget.
+    if let Some(restricted) = artifact.restricted_value.as_mut() {
+        restricted.error = test_only_error_budget(1e-6);
+    }
+    // The gated value for these budgets (as the release solves it).
+    artifact.gated_value = artifact.solve_gated(&program.numerical).unwrap();
+    // Û gets the same test-only budget of its own (unknown, no new risk).
+    if let Some(gated) = artifact.gated_value.as_mut() {
+        gated.value.error = test_only_error_budget(1e-6);
+    }
     let model_hash = fingerprint(&artifact.model).unwrap();
     engine.install_continuous(artifact, vec![1.]).unwrap();
     let delivered = Delivered {
@@ -1057,6 +1111,56 @@ fn fee_gate_is_on_by_default_and_needs_an_eligible_schedule() {
     config.contract.fee_schedule = None;
     config.fee_gate.enabled = false;
     posted("fee-off", config);
+}
+
+// Audit C3: the fee gate also subtracts the conservative post-fill
+// displacement of the quote's cell. With the Kraken public baseline (a join
+// fill moves -2.43 bp against the order; a standard 2 bp maker fee) a join
+// on a 1-tick touch earns about 0.025 bp of half spread on BTC and must be
+// refused. On the fixture's 2-tick touch (101 bp half spread) the same
+// numbers scaled to the spread are used: a displacement that eats the half
+// spread net of the fee withholds the quote.
+#[test]
+fn the_fee_gate_refuses_a_quote_whose_cell_loses_to_adverse_selection() {
+    use mm_core::contracts::half_spread_covers_maker_fee;
+    // Kraken baseline on PF_XBTUSD-like units: tick 1 (atoms of 0.5 USD
+    // would only halve it), bid 100,000, 1-tick touch: fee 2 bp + margin
+    // 0.1 bp - (-2.43 bp) = 4.53 bp effective per leg.
+    let effective = 2_000 + 100 + 2_430;
+    assert!(!half_spread_covers_maker_fee(effective, 1, 100_000, 1).unwrap());
+    // Without the displacement the 1-tick spread already fails the 2 bp fee;
+    // with a rebate it would pass the old gate and fails only with C3.
+    assert!(half_spread_covers_maker_fee(-1_000 + 100, 1, 100_000, 1).unwrap());
+    assert!(!half_spread_covers_maker_fee(-1_000 + 100 + 2_430, 1, 100_000, 1).unwrap());
+    // In the kernel: maker fee 90 bp passes the 101 bp half spread alone...
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(90_000));
+    posted("as-neutral", config);
+    // ... but not once the cell's fill moves 15 bp against the order.
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(90_000));
+    config.fee_gate.adverse_selection = Some(adverse_selection(-15_000));
+    assert_quote_withheld(&mut decided("as-adverse", config));
+    // A favourable cell admits a quote the fee alone would refuse
+    // (110 bp fee, 101 bp half spread, +20 bp displacement).
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(110_000));
+    config.fee_gate.adverse_selection = Some(adverse_selection(20_000));
+    posted("as-favourable", config);
+}
+
+// Unknown adverse selection adds no risk: no table, or no cell for the
+// quote, withholds it.
+#[test]
+fn a_quote_without_an_adverse_selection_estimate_is_withheld() {
+    let mut config = quoting_config();
+    config.fee_gate.adverse_selection = None;
+    assert_quote_withheld(&mut decided("as-none", config));
+    let mut config = quoting_config();
+    let mut table = adverse_selection(0);
+    table.cells.retain(|c| c.spread_ticks != 2);
+    config.fee_gate.adverse_selection = Some(table);
+    assert_quote_withheld(&mut decided("as-other-cell", config));
 }
 
 /// The bid of `posted` with the touch narrowed after its admission: an ask
@@ -2240,10 +2344,24 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 8;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v8.ckpt");
-/// The checkpoint pinned for version 7 (before the ledger could mark cash
-/// events as capital), kept to show it is refused as another structure.
+const STATE_FIXTURE_VERSION: u32 = 12;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v12.ckpt");
+/// The checkpoint pinned for version 11 (before the gated value was solved
+/// with eroded admissions), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V11: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v11.ckpt");
+/// The checkpoint pinned for version 10 (before the continuous artifact
+/// could carry the gated value), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V10: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v10.ckpt");
+/// The checkpoint pinned for version 9 (before the error budget carried
+/// the online step term), kept to show it is refused as another structure.
+const STATE_FIXTURE_V9: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v9.ckpt");
+/// The checkpoint pinned for version 7 (before the model error budget
+/// carried a source for every term), kept to show it is refused as another
+/// structure.
 const STATE_FIXTURE_V7: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v7.ckpt");
 /// The checkpoint pinned for version 6 (before the ledger could carry a cash
 /// event's rounding residual), kept to show it is refused as another
@@ -2350,7 +2468,7 @@ fn a_version_2_checkpoint_is_refused_as_incompatible_not_as_damaged() {
 }
 
 /// The checkpoints pinned for versions 3 to 7 are refused as of another
-/// structure, never as damaged.
+/// structure or semantics, never as damaged.
 #[test]
 fn a_version_3_to_7_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     refused_as_incompatible(STATE_FIXTURE_V3, 3);
@@ -2358,6 +2476,9 @@ fn a_version_3_to_7_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     refused_as_incompatible(STATE_FIXTURE_V5, 5);
     refused_as_incompatible(STATE_FIXTURE_V6, 6);
     refused_as_incompatible(STATE_FIXTURE_V7, 7);
+    refused_as_incompatible(STATE_FIXTURE_V9, 9);
+    refused_as_incompatible(STATE_FIXTURE_V10, 10);
+    refused_as_incompatible(STATE_FIXTURE_V11, 11);
 }
 fn refused_as_incompatible(path: &str, version: u32) {
     let bytes = std::fs::read(path).unwrap();
@@ -2933,4 +3054,380 @@ fn account_facts_judge_an_isolated_position_on_its_own_equity() {
             "{short}"
         );
     }
+}
+
+// ---- Market frames and account health (FINAL_SYSTEM_DESIGN 15.6.1) ----------
+// A public ticker, trade or mark is not account evidence: it leaves the
+// account health in place (it expires on its own deadline). What depends on
+// the mark (loss limit, margin, price band) is judged at the latest mark.
+
+/// `long_one` with a fresh account health at `now`: mark 500, free margin
+/// `free_margin`, valid for 900 ms. No price band, a loss limit of 50 money
+/// atoms (0.005 USDC: one lot loses one atom per mark atom).
+fn long_one_healthy(name: &str, now: u64, free_margin: i128) -> Fixture {
+    let mut config = config(true, false);
+    config.contract.price_band = None;
+    config.mandate.maximum_loss_product_atoms = 50;
+    let mut f = long_one(name, config, Some(0));
+    let mut h = health(&f.engine, now);
+    h.free_margin = free_margin;
+    f.engine.apply(Event::Health(h)).unwrap();
+    assert!(f.engine.state().health.is_some() && f.engine.state().safety.health.is_some());
+    f
+}
+
+/// Flat, reconciled engine without a model or a deadman renewal (so one
+/// is due at once), with a fresh account health at `now` valid for 900 ms.
+fn flat_healthy(name: &str, now: u64) -> Fixture {
+    let mut f = unrenewed(name);
+    let h = health(&f.engine, now);
+    f.engine.apply(Event::Health(h)).unwrap();
+    f
+}
+
+/// A one-lot bid (command and order 2) at tick 99 (495, the touch).
+fn bid_two() -> Plan {
+    Plan {
+        commands: vec![Command {
+            id: 2,
+            after_ack: vec![],
+            action: Action::Post {
+                key: OrderKey {
+                    id: 2,
+                    generation: 1,
+                },
+                side: 1,
+                price: 99,
+                lots: 1,
+            },
+        }],
+    }
+}
+
+/// Whether the kernel admits the new bid at `now` (prepares it for sending).
+fn admits_bid(engine: &Engine, now: u64) -> bool {
+    engine
+        .state()
+        .preview_plan(&bid_two(), now, now + 500 * MS)
+        .is_ok_and(|s| s.commands[&2].status == CommandStatus::Prepared)
+}
+
+fn market_frames(f: &mut Fixture, at: u64, mark: i64, trade_id: u64) {
+    f.engine
+        .apply(Event::Ticker(mm_core::facts::Ticker {
+            bid: 495,
+            bid_quantity: 1,
+            ask: 505,
+            ask_quantity: 1,
+            receive_ns: at,
+        }))
+        .unwrap();
+    f.engine
+        .apply(Event::PublicTrade(mm_core::facts::PublicTrade {
+            trade_id,
+            side: 1,
+            price: 500,
+            quantity: 1,
+            receive_ns: at + 1,
+        }))
+        .unwrap();
+    f.engine
+        .apply(Event::ReferencePrice(mm_core::facts::OfficialMark {
+            price_atoms: 500,
+            receive_ns: at + 2,
+        }))
+        .unwrap();
+    f.engine
+        .apply(Event::OfficialMark(mm_core::facts::OfficialMark {
+            price_atoms: mark,
+            receive_ns: at + 3,
+        }))
+        .unwrap();
+}
+
+/// (a) Ticker, trade, reference and an unchanged mark leave the account
+/// health in place, and a due deadman renewal is scheduled (before this
+/// fix every one of them cleared it, so the scheduler only offered
+/// `RefreshHealth` and renewals starved under dense market data).
+#[test]
+fn market_frames_keep_account_health_and_a_due_renewal_is_scheduled() {
+    let now = 10 * MS;
+    let mut f = flat_healthy("market-keeps-health", now);
+    for i in 0..20 {
+        market_frames(&mut f, now + 10 * i * MS, 500, i + 1);
+        let state = f.engine.state();
+        assert!(
+            state.health.is_some(),
+            "frame {i} cleared the account health"
+        );
+        assert!(state.safety.health.is_some());
+        assert!(state.halted.is_empty(), "{:?}", state.halted);
+    }
+    let at = f.engine.state().clock_ns;
+    let work = f.engine.next_work(at, 3).unwrap();
+    assert!(
+        matches!(work, mm_core::engine::Work::RenewDeadman),
+        "{work:?}"
+    );
+    assert!(admits_bid(&f.engine, at));
+}
+
+/// (b) A mark that moves the long position past the loss limit after the
+/// account health still refuses new risk: the loss is judged at the new
+/// mark, not the health's.
+#[test]
+fn a_mark_past_the_loss_limit_refuses_new_risk_after_market_frames() {
+    let now = 10 * MS;
+    let mut f = long_one_healthy("mark-loss", now, 10_000_000);
+    assert!(admits_bid(&f.engine, now + MS));
+    // Bought at 495: at 440 the lot has lost 55 > 50.
+    market_frames(&mut f, now + 2 * MS, 440, 1);
+    let state = f.engine.state();
+    assert!(
+        state.halted.contains("mark_loss_limit"),
+        "{:?}",
+        state.halted
+    );
+    assert!(!admits_bid(&f.engine, now + 3 * MS));
+    assert!(
+        state.safety.consumed_loss >= 55,
+        "{}",
+        state.safety.consumed_loss
+    );
+}
+
+/// The margin a second lot needs at a mark: both lots at the higher of the
+/// bid (495) and the mark, less what the held lot already needs.
+fn bid_margin(engine: &Engine, mark: i64) -> i128 {
+    let contract = &engine.state().config.contract;
+    let reachable = contract
+        .required_margin(contract.notional(mark.max(495), 2).unwrap())
+        .unwrap();
+    let held = contract
+        .required_margin(contract.notional(mark, 1).unwrap())
+        .unwrap();
+    reachable - held
+}
+
+/// (b) Free margin that just covers the bid at the health's mark does not
+/// cover it once an adverse mark (within the loss limit) arrives: the
+/// account's free margin is reduced by the mark-to-market loss since the
+/// health and the margin is recomputed at the new mark. A favourable mark
+/// is never credited.
+#[test]
+fn an_adverse_mark_within_the_loss_limit_still_refuses_a_bid_free_margin_cannot_cover() {
+    let now = 10 * MS;
+    let probe = long_one_healthy("mark-margin-probe", now, 10_000_000);
+    let needed = bid_margin(&probe.engine, 500);
+    drop(probe);
+    let mut f = long_one_healthy("mark-margin", now, needed);
+    assert!(admits_bid(&f.engine, now + MS));
+    let mut short = long_one_healthy("mark-margin-short", now, needed - 1);
+    assert!(!admits_bid(&short.engine, now + MS));
+    // A favourable mark (the lot gains) adds no margin.
+    market_frames(&mut short, now + 2 * MS, 540, 1);
+    assert!(short.engine.state().halted.is_empty());
+    assert!(!admits_bid(&short.engine, now + 3 * MS));
+    // Adverse by 30 atoms: a 25-atom loss on a lot bought at 495.
+    market_frames(&mut f, now + 2 * MS, 470, 1);
+    let state = f.engine.state();
+    assert!(state.halted.is_empty(), "{:?}", state.halted);
+    assert!(state.health.is_some());
+    assert!(!admits_bid(&f.engine, now + 3 * MS));
+    // Back at the health's mark the snapshot's free margin applies again.
+    market_frames(&mut f, now + 4 * MS, 500, 2);
+    assert!(admits_bid(&f.engine, now + 5 * MS));
+}
+
+/// (b) The safety interlock's view of the account (which the deadman
+/// renewal requires) is re-marked too: a mark whose margin the account's
+/// equity cannot carry makes the process unhealthy, and an exhausted margin
+/// budget latches a halt, as with an account health at that mark.
+#[test]
+fn the_safety_interlock_is_re_marked_by_an_official_mark() {
+    let now = 10 * MS;
+    let mut f = long_one_healthy("mark-safety", now, 10_000_000);
+    let rules = f.engine.state().config.contract.identity.rules_version;
+    assert!(f.engine.state().safety.healthy(rules));
+    market_frames(&mut f, now + MS, 470, 1);
+    let state = f.engine.state();
+    let h = state.safety.health.as_ref().unwrap();
+    assert_eq!(h.mark, 470);
+    let contract = &state.config.contract;
+    assert_eq!(
+        h.maintenance_and_exit,
+        contract
+            .required_margin(contract.notional(470, 1).unwrap())
+            .unwrap()
+    );
+    assert_eq!(h.isolated_equity, 10_000_000 - 30);
+    assert_eq!(h.free_margin, 10_000_000 - 30);
+}
+
+/// (c) The account health still expires on its own deadline, market frames
+/// or not: then the scheduler asks for fresh health and new risk waits.
+#[test]
+fn account_health_expires_on_its_own_deadline_despite_market_frames() {
+    let now = 10 * MS;
+    let mut f = flat_healthy("health-expires", now);
+    let until = f.engine.state().health.as_ref().unwrap().valid_until_ns;
+    let ttl = f.engine.state().config.safety_policy.health_ttl_ms * MS;
+    let mut at = now + MS;
+    let mut id = 1;
+    while at + 10 * MS < until {
+        market_frames(&mut f, at, 500, id);
+        at += 50 * MS;
+        id += 1;
+    }
+    assert!(f.engine.state().health.is_some());
+    assert!(admits_bid(&f.engine, until - MS));
+    assert!(!matches!(
+        f.engine.next_work(until - MS, 3).unwrap(),
+        mm_core::engine::Work::RefreshHealth
+    ));
+    let work = f.engine.next_work(until, 3).unwrap();
+    assert!(
+        matches!(work, mm_core::engine::Work::RefreshHealth),
+        "{work:?}"
+    );
+    assert!(!admits_bid(&f.engine, until));
+    let account = mm_core::health::account(f.engine.state(), ttl, until).unwrap();
+    assert_eq!(account.status, mm_core::health::FeedStatus::Stale);
+}
+
+// ---- Reconciliation of unsent and attempted placements ---------------------
+
+fn issues(engine: &Engine) -> Vec<String> {
+    engine.state().recovery.as_ref().unwrap().issues.clone()
+}
+
+/// A prepared bid that was never sent (no send attempt recorded) cannot be
+/// at the venue: a venue listing without it is not a missing order, and the
+/// reconciliation completes.
+#[test]
+fn a_prepared_never_sent_order_is_not_missing_from_the_venue() {
+    let mut f = posted("unsent-not-missing", config(true, false));
+    let state = f.engine.state();
+    assert_eq!(state.commands[&1].status, CommandStatus::Prepared);
+    assert!(state.commands[&1].request_serial.is_none());
+    f.engine.apply(snapshot(&f.engine, MS, vec![])).unwrap();
+    assert!(issues(&f.engine).is_empty(), "{:?}", issues(&f.engine));
+    let state = f.engine.state();
+    assert!(!state.halted.contains("reconciliation_required"));
+    assert!(state.position_confirmed);
+    // Still prepared, and still sendable once health is fresh again.
+    assert_eq!(state.commands[&1].status, CommandStatus::Prepared);
+}
+
+/// A bid whose send attempt is durable may have reached the venue, whether
+/// its outcome is still awaited or already unknown: a venue listing without
+/// it keeps it as possibly live (missing and unresolved), and reconciliation
+/// stays required.
+#[test]
+fn an_attempted_or_unknown_placement_is_still_taken_as_possibly_live() {
+    for timed_out in [false, true] {
+        let mut f = posted(
+            &format!("attempted-missing-{timed_out}"),
+            config(true, false),
+        );
+        f.engine.take_command(1, MS, TIME).unwrap();
+        assert_eq!(
+            f.engine.state().commands[&1].status,
+            CommandStatus::Attempted
+        );
+        if timed_out {
+            f.engine.apply(Event::Timeout { command_id: 1 }).unwrap();
+            assert_eq!(f.engine.state().commands[&1].status, CommandStatus::Unknown);
+        }
+        f.engine.apply(snapshot(&f.engine, 2 * MS, vec![])).unwrap();
+        let found = issues(&f.engine);
+        assert!(
+            found.contains(&"missing_known_order:1".to_string()),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&"unresolved_command:1".to_string()),
+            "{found:?}"
+        );
+        assert!(f.engine.state().halted.contains("reconciliation_required"));
+    }
+}
+
+// ---- WebSocket admission during a REST throttle or ban cooldown -----------
+// Binance's limits and IP bans (HTTP 429/418) are on requests to the REST
+// API (USDⓈ-M futures General Info, "LIMITS"): nothing there forbids frames
+// on an already established WebSocket connection. A message on an open
+// connection (a ping) is still charged to its own budget but not refused
+// by the cooldown, so the cooldown does not end the public and private
+// streams; a new connection waits for the cooldown to end.
+
+fn ws_attempt(engine: &Engine, kind: mm_core::service::Kind, at_ms: u64) -> Event {
+    Event::ServiceAttempt(mm_core::service::Attempt {
+        id: engine.state().last_service_id + 1,
+        kind,
+        request_hash: "a".repeat(64),
+        now_ns: engine.state().clock_ns,
+        accounting_time: mm_core::request_budget::TimeRange {
+            lower_ms: at_ms,
+            upper_ms: at_ms,
+        },
+    })
+}
+
+#[test]
+fn a_rest_cooldown_refuses_new_connections_but_not_messages_on_open_ones() {
+    let mut f = unrenewed("ws-cooldown");
+    let mut config = f.engine.state().config.clone();
+    for kind in ["ws_connect", "ws_message", "public_read", "listen_key"] {
+        config
+            .requests
+            .command_costs
+            .insert(kind.into(), BTreeMap::from([("account".into(), 1)]));
+    }
+    let directory = f.directory.join("ws");
+    std::fs::create_dir(&directory).unwrap();
+    let mut engine = Engine::create(&directory.join("state.wal"), config, RECORD).unwrap();
+    engine
+        .apply(Event::RequestCounters {
+            time: TIME,
+            counters: vec![CounterSnapshot {
+                dimension: "account".into(),
+                window_start_ms: 0,
+                used: 0,
+            }],
+        })
+        .unwrap();
+    f.engine = engine;
+    use mm_core::service::Kind;
+    f.engine
+        .apply(Event::RequestThrottled {
+            upper_server_ms: 0,
+            retry_after_ms: Some(10_000),
+            ban: true,
+        })
+        .unwrap();
+    assert_eq!(f.engine.state().requests.budget.blocked_until_ms, 10_000);
+    // A ping on an open connection goes; a new connection and a REST read
+    // do not.
+    f.engine
+        .apply(ws_attempt(&f.engine, Kind::WsMessage, 5_000))
+        .unwrap();
+    for kind in [
+        Kind::WsConnect,
+        Kind::Query,
+        Kind::PublicRead,
+        Kind::ListenKey,
+    ] {
+        assert_eq!(
+            f.engine
+                .apply(ws_attempt(&f.engine, kind, 5_000))
+                .unwrap_err(),
+            "venue throttle/ban cooldown active",
+            "{kind:?}"
+        );
+    }
+    // Once the cooldown has ended a connection may be opened again.
+    f.engine
+        .apply(ws_attempt(&f.engine, Kind::WsConnect, 10_000))
+        .unwrap();
 }

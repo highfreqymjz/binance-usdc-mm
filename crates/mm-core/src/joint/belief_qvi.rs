@@ -233,7 +233,16 @@ pub struct MarkedObservation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduledLaw {
+    /// Nominal batch period (the venue's publication cadence), the
+    /// duration the offline solve uses for one batch.
     pub interval: f64,
+    /// Tolerated difference between the receive-time gap of two consecutive
+    /// labelled batches and `interval` (network/scheduling jitter of the
+    /// local receive clock). Online, each labelled batch is one step of the
+    /// law; a gap outside interval ± jitter (a late or missed batch) is
+    /// refused. Must be below interval / 2 so that one batch cannot pass for
+    /// zero or two.
+    pub receipt_jitter_seconds: f64,
     pub observations: Vec<MarkedObservation>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +306,34 @@ pub struct Model {
     pub dimension: usize,
     pub modes: Vec<Mode>,
     pub risk_budgets: Vec<RiskBudget>,
+    /// Axes whose mesh ends are an artificial truncation (price-like and
+    /// Hawkes memory coordinates): a move beyond an end is an exit valued
+    /// with the close-out (`exit_value`), not a dropped action. Derived by
+    /// the compiler from the binding's feature types
+    /// (`qvi_runtime::Feature::truncated`) and checked against them by
+    /// `Artifact::validate`, never declared by a release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_axes: Vec<usize>,
+}
+/// Writes the posterior of the unnormalized hidden masses `masses` (all n of
+/// them) into the first n − 1 coordinates of `destination`, normalized by
+/// the sum of those same masses (not an independently accumulated rate, so
+/// that a mass of exactly 0 in the last state gives a prefix of exactly 1
+/// up to the rounding of the quotients) and projected to Σ ≤ 1
+/// (`qvi::project_posterior_prefix`).
+fn store_posterior(destination: &mut State, masses: &[f64]) -> Result<()> {
+    let total: f64 = masses.iter().sum();
+    if !total.is_finite() || total <= 0.0 || masses.iter().any(|m| *m < 0.0) {
+        return Err("invalid posterior event mass".into());
+    }
+    let prefix = destination
+        .coordinates
+        .get_mut(..masses.len() - 1)
+        .ok_or("posterior dimension mismatch")?;
+    for (p, m) in prefix.iter_mut().zip(masses) {
+        *p = m / total;
+    }
+    qvi::project_posterior_prefix(prefix)
 }
 impl Model {
     pub fn validate(&self) -> Result<()> {
@@ -331,6 +368,13 @@ impl Model {
             {
                 return Err("invalid augmented path-risk resource".into());
             }
+        }
+        if self.truncated_axes.windows(2).any(|w| w[0] >= w[1])
+            || self.truncated_axes.iter().any(|a| {
+                *a < self.hidden_states - 1 || *a >= self.dimension || risk_axes.contains(a)
+            })
+        {
+            return Err("invalid truncated axis".into());
         }
         for mode in &self.modes {
             if mode.terminal.len() != self.hidden_states
@@ -371,6 +415,9 @@ impl Model {
                 if flow.scheduled.as_ref().is_some_and(|s| {
                     !s.interval.is_finite()
                         || s.interval <= 0.0
+                        || !s.receipt_jitter_seconds.is_finite()
+                        || s.receipt_jitter_seconds < 0.0
+                        || s.receipt_jitter_seconds >= s.interval / 2.0
                         || s.observations.is_empty()
                         || !flow.observations.is_empty()
                 }) {
@@ -430,12 +477,17 @@ impl Model {
         {
             return Err("invalid continuous information state".into());
         }
+        // A prefix over 1 by rounding only (qvi::simplex_slack) is a point
+        // on the face p_n = 0: it is rescaled to Σ = 1 and p_n = 0.
         let mut probabilities = state.coordinates[..self.hidden_states - 1].to_vec();
-        let total: f64 = probabilities.iter().sum();
-        if probabilities.iter().any(|p| *p < 0.0 || *p > 1.0) || !total.is_finite() || total > 1.0 {
-            return Err("invalid posterior simplex".into());
+        let last = qvi::posterior_remainder(&probabilities).ok_or("invalid posterior simplex")?;
+        if last == 0.0 {
+            let total: f64 = probabilities.iter().sum();
+            if total > 1.0 {
+                probabilities.iter_mut().for_each(|p| *p /= total);
+            }
         }
-        probabilities.push(1.0 - total);
+        probabilities.push(last);
         Ok(probabilities)
     }
 
@@ -495,7 +547,8 @@ impl Model {
             if !start.is_finite()
                 || !end.is_finite()
                 || end <= start
-                || ((end - start) - batch.interval).abs() > 1e-12 * batch.interval
+                || ((end - start) - batch.interval).abs()
+                    > batch.receipt_jitter_seconds.max(1e-12 * batch.interval)
             {
                 return Err("observation outside scheduled delivery interval".into());
             }
@@ -614,9 +667,7 @@ impl Model {
                 return Err("scheduled joint reward or probability overflow".into());
             }
             let mut destination = mark.reset.apply(&before)?;
-            for (j, pj) in posterior.iter().enumerate().take(self.hidden_states - 1) {
-                destination.coordinates[j] = pj / probability;
-            }
+            store_posterior(&mut destination, &posterior)?;
             self.probabilities(&destination)?;
             result.push((
                 mark.label.clone(),
@@ -664,9 +715,7 @@ impl Model {
         if !rate.is_finite() || !wealth.is_finite() || posterior.iter().any(|p| *p < 0.0) {
             return Err("invalid posterior event mass".into());
         }
-        for (i, pi) in posterior.iter().enumerate().take(self.hidden_states - 1) {
-            destination.coordinates[i] = pi / rate;
-        }
+        store_posterior(&mut destination, &posterior)?;
         Ok(Some(Jump {
             intensity: rate,
             destination,
@@ -708,11 +757,7 @@ impl InformationModel for Model {
             return Err("invalid information state dimensions".into());
         }
         let probabilities = &state.coordinates[..self.hidden_states - 1];
-        if probabilities
-            .iter()
-            .any(|p| !p.is_finite() || *p < 0.0 || *p > 1.0)
-            || probabilities.iter().sum::<f64>() > 1.0
-        {
+        if qvi::posterior_remainder(probabilities).is_none() {
             return Ok(false);
         }
         for budget in &self.risk_budgets {
@@ -735,6 +780,29 @@ impl InformationModel for Model {
     fn version(&self) -> Result<String> {
         self.validate()?;
         super::controller::fingerprint(self)
+    }
+    fn truncated_axes(&self) -> Result<Vec<bool>> {
+        if self.truncated_axes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut mask = vec![false; self.dimension];
+        for axis in &self.truncated_axes {
+            *mask.get_mut(*axis).ok_or("invalid truncated axis")? = true;
+        }
+        Ok(mask)
+    }
+    /// The close-out of `state`: the mode's resolved boundary value when it
+    /// has one, else its terminal law (the release's executable wealth of
+    /// closing the session at the state: cash, fees, unresolved orders and
+    /// exit costs), i.e. exiting now and adding no risk afterwards. `None`
+    /// where the path-risk claim at the state is not covered.
+    fn exit_value(&self, _time: f64, state: &State) -> Result<Option<f64>> {
+        let mode = self.modes.get(state.mode).ok_or("unknown exit mode")?;
+        if self.check_terminal_risk(state).is_err() {
+            return Ok(None);
+        }
+        let law = mode.resolved_boundary.as_ref().unwrap_or(&mode.terminal);
+        self.expectation(state, law).map(Some)
     }
     fn terminal(&self, _time: f64, state: &State) -> Result<f64> {
         self.check_terminal_risk(state)?;
@@ -866,8 +934,30 @@ impl InformationModel for Model {
                 let mean_hazard: f64 = p.iter().zip(&hazard).map(|(p, h)| p * h).sum();
                 for i in 0..n {
                     dp[i] += p[i] * (mean_hazard - hazard[i]);
+                    // At p_i = 0 every outflow and hazard term has the factor
+                    // p_i = 0 and dp_i is the inflow Σ_k p_k A_ki ≥ 0 exactly
+                    // (a sum of nonnegative products); the max only maps a
+                    // −0 to +0. This holds for the implicit mass p_n too,
+                    // whose drift is passed as computed here (never as
+                    // −Σ_{i<n} dp_i, whose rounding is of order ε·h̄).
+                    if p[i] == 0.0 {
+                        dp[i] = dp[i].max(0.0);
+                    }
+                    // At a stored p_i = 1 every other mass is 0 at the
+                    // resolution of 1 − p_i: h̄ = h_i, the inflow vanishes
+                    // and dp_i = −p_i Σ_j A_ij ≤ 0 exactly. A positive
+                    // computed dp_i there comes from masses p_j below that
+                    // resolution (1 − 2^-k rounds to 1 for k ≥ 54) and is
+                    // rounding of order ε·h; with r = 1 − p_i = 0 on the
+                    // level 1 it would read as outward drift and drop the
+                    // flow. The min is the mirror of the max at p_i = 0 and
+                    // covers the implicit mass (remainder 1) too.
+                    if p[i] == 1.0 {
+                        dp[i] = dp[i].min(0.0);
+                    }
                 }
                 drift[..n - 1].copy_from_slice(&dp[..n - 1]);
+                let implicit_drift = (n > 1).then_some(dp[n - 1]);
                 for budget in &self.risk_budgets {
                     let b = state.coordinates[budget.axis];
                     if b < budget.minimum || b > budget.maximum {
@@ -890,6 +980,7 @@ impl InformationModel for Model {
                     variance,
                     jumps,
                     wealth_rate: self.expectation(state, &action.wealth_rate)? + hidden_reward,
+                    implicit_drift,
                 })
             })
             .collect()
@@ -1035,6 +1126,7 @@ impl Model {
                 .coordinates
                 .pop()
                 .ok_or("missing integrated survival")?;
+            qvi::project_posterior_prefix(&mut state.coordinates[..self.hidden_states - 1])?;
             if !log_survival.is_finite() || log_survival > 0.0 {
                 return Err("invalid survival likelihood".into());
             }
@@ -1137,7 +1229,17 @@ impl Model {
                 h *= 0.5;
                 continue;
             }
+            // Project every accepted step, not only the last one. On the
+            // face p_n = 0 the exact flow keeps Σ_{i<n} p_i = 1 (the drift
+            // sums to 0), but each RK4 step returns 1 + δ_k with
+            // |δ_k| = O(nε). Without projection the excess is a random walk
+            // Σ_k δ_k that leaves the slack 4nε after a few hundred steps,
+            // and from then on every trial is "invalid posterior simplex".
+            // project_posterior_prefix maps p ↦ p/Σ when Σ ∈ (1, 1 + 4nε]
+            // (a relative change ≤ 4nε, far below the tolerance), so the
+            // excess is reset to ≤ 0 after every step and cannot accumulate.
             current = refined;
+            qvi::project_posterior_prefix(&mut current.coordinates[..self.hidden_states - 1])?;
             now += h;
             if error < options.tolerance / 16.0 {
                 h = (h * 2.0).min(options.maximum_step);
@@ -1237,5 +1339,98 @@ mod reset_tests {
                 })
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod simplex_rounding_tests {
+    use super::*;
+    fn constant(v: f64, dimension: usize) -> Affine {
+        Affine {
+            intercept: v,
+            coefficients: vec![0.0; dimension],
+            nonlinear: vec![],
+        }
+    }
+    /// Three hidden states, one flow whose single mark excludes the last
+    /// state (the last kernel column is zero), with the kernel and prior
+    /// of a case where fl(Σ_{j<2} post_j / rate) = 1 + 2^-52 in the
+    /// accumulation order of `mark_jump`.
+    fn excluding_model() -> Model {
+        let d = 2;
+        let kernel = [[0.53, 1.75, 0.0], [2.58, 2.4, 0.0], [2.39, 2.45, 0.0]];
+        Model {
+            execution_hash: None,
+            identity: Identity {
+                venue: "synthetic".into(),
+                account: "simplex".into(),
+                instrument: "rounding".into(),
+                settlement_currency: "USDC".into(),
+                rules_version: 1,
+                model_version: 1,
+                mandate_version: 1,
+            },
+            feature_version: "f".into(),
+            observation_version: "o".into(),
+            calibration_version: "c".into(),
+            hidden_states: 3,
+            dimension: d,
+            modes: vec![Mode {
+                resource_rank: 1,
+                flows: vec![FlowSpec {
+                    scheduled: None,
+                    id: "keep".into(),
+                    plan: Plan::default(),
+                    hidden_rates: vec![vec![constant(0.0, d); 3]; 3],
+                    hidden_wealth: vec![vec![constant(0.0, d); 3]; 3],
+                    drift: vec![constant(0.0, d); d],
+                    variance: vec![constant(0.0, d); d],
+                    wealth_rate: vec![constant(0.0, d); 3],
+                    observations: vec![MarkedObservation {
+                        label: "fill".into(),
+                        kernel: kernel
+                            .iter()
+                            .map(|r| r.iter().map(|v| constant(*v, d)).collect())
+                            .collect(),
+                        wealth: vec![vec![constant(0.0, d); 3]; 3],
+                        reset: Reset {
+                            couplings: vec![],
+                            mode: 0,
+                            scale: vec![1.0; d],
+                            shift: vec![0.0; d],
+                        },
+                    }],
+                }],
+                interventions: vec![],
+                terminal: vec![constant(0.0, d); 3],
+                resolved_boundary: None,
+            }],
+            risk_budgets: vec![],
+            truncated_axes: vec![],
+        }
+    }
+    /// A mark that rules out the last hidden state leaves a posterior on
+    /// the face p_3 = 0. Its stored prefix may exceed 1 by a few ulps; it
+    /// must still be a valid posterior (and is stored with Σ ≤ 1).
+    #[test]
+    fn a_posterior_on_the_simplex_face_survives_rounding() {
+        let model = excluding_model();
+        model.validate().unwrap();
+        let prior = State {
+            mode: 0,
+            coordinates: vec![0.017, 0.092],
+        };
+        let next = model.observe(&prior, "keep", "fill").unwrap();
+        let p = model.probabilities(&next).unwrap();
+        assert!(p.iter().all(|x| (0.0..=1.0).contains(x)), "{p:?}");
+        assert!(next.coordinates.iter().sum::<f64>() <= 1.0);
+        assert_eq!(p[2], 0.0);
+        assert!(model.viable(0.0, &next, false).unwrap());
+        // Outside the rounding slack is still refused.
+        let beyond = State {
+            mode: 0,
+            coordinates: vec![0.5, 0.5 + 1e-9],
+        };
+        assert!(model.probabilities(&beyond).is_err());
     }
 }

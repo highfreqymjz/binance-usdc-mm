@@ -65,6 +65,7 @@ fn program() -> Program {
         risk_budgets: vec![],
         memory: vec![],
         joint_wealth: vec![],
+        adverse_selection: None,
         domain: Domain {
             axes: vec![vec![0., 0.5, 1.]],
             modes: 1,
@@ -86,8 +87,13 @@ fn program() -> Program {
             mode_signatures: vec!["a".repeat(64)],
             observation: vec![],
         },
+        baseline_action: "keep".into(),
         expires_ns: 1_000_000_000,
         maximum_review_seconds: 0.01,
+        edge_wealth: vec![],
+        edge_accounting: None,
+        edge_taper: vec![],
+        clock: None,
     }
 }
 #[test]
@@ -192,12 +198,14 @@ fn observed_fit_recovers_poisson_rate_from_events_and_censoring() {
             end: i as f64 * 0.5,
             flow: "keep".into(),
             label: Some("public_batch".into()),
+            features: vec![],
         })
         .collect::<Vec<_>>();
     received.push(Received {
         end: 5.5,
         flow: "keep".into(),
         label: None,
+        features: vec![],
     });
     let request = observed_training::Request {
         initial: model,
@@ -208,6 +216,8 @@ fn observed_fit_recovers_poisson_rate_from_events_and_censoring() {
             },
             start: 0.,
             received,
+            observation: vec![],
+            initial_features: vec![],
         }],
         parameters: vec![RateField {
             constraint: mm_core::joint::observed_training::Constraint::Nonnegative,
@@ -233,6 +243,7 @@ fn observed_fit_recovers_poisson_rate_from_events_and_censoring() {
             objective_tolerance: 1e-12,
         },
         ridge: 0.,
+        scheduled_pseudocount: 0.,
     };
     let fitted = observed_training::fit(&request).unwrap();
     let rate = fitted.model.modes[0].flows[0].observations[0].kernel[0][0].intercept;
@@ -424,6 +435,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
                     tolerance: 1e-10
                 },
                 now_ns: None,
+                log_likelihood: None,
             })
             .is_err()
     );
@@ -442,6 +454,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
                     tolerance: 1e-10
                 },
                 now_ns: None,
+                log_likelihood: None,
             })
             .is_err()
     );
@@ -457,6 +470,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
                 tolerance: 1e-10,
             },
             now_ns: None,
+            log_likelihood: None,
         })
         .unwrap();
     assert!(
@@ -611,6 +625,7 @@ fn scheduled_program() -> Program {
     empty.wealth = vec![vec![constant(0.); 2]; 2];
     flow.scheduled = Some(ScheduledLaw {
         interval: 0.02,
+        receipt_jitter_seconds: 0.0,
         observations: vec![mark, empty],
     });
     p.numerical.end = 0.04;
@@ -653,7 +668,19 @@ fn scheduled_batch_is_a_joint_probability_law_with_no_poisson_clock() {
     let artifact = p.compile().unwrap().artifact;
     let decision = artifact
         .value
-        .decide(&artifact.model, 0., &state, 0.02)
+        .decide(
+            &artifact.model,
+            0.,
+            &state,
+            0.02,
+            &mm_core::joint::qvi::Gate {
+                baseline: &artifact.baseline_action,
+                value_bound: None,
+                restricted: None,
+                gated: None,
+                increases_risk: &|_: &str| Ok(false),
+            },
+        )
         .unwrap();
     assert!((decision.value + 1.).abs() < 1e-10);
     assert_eq!(decision.next_review, 0.02);
@@ -735,8 +762,11 @@ fn observed_fitting_supports_scheduled_categories_without_arrival_density() {
                     }
                     .into(),
                 ),
+                features: vec![],
             })
             .collect(),
+        observation: vec![],
+        initial_features: vec![],
     }];
     let fitted = observed_training::fit(&observed_training::Request {
         initial: model,
@@ -765,6 +795,7 @@ fn observed_fitting_supports_scheduled_categories_without_arrival_density() {
             objective_tolerance: 1e-12,
         },
         ridge: 0.,
+        scheduled_pseudocount: 0.,
     })
     .unwrap();
     let weight = fitted.model.modes[0].flows[0]
@@ -784,9 +815,41 @@ fn observed_fitting_supports_scheduled_categories_without_arrival_density() {
 fn unknown_value_error_is_preserved_and_invalid_claims_are_rejected() {
     let mut artifact = program().compile().unwrap().artifact;
     assert!(artifact.has_unknown_value_error());
-    artifact.value.error.statistical = Some(f64::NAN);
-    assert!(artifact.validate().is_err());
-    artifact.value.error.statistical = Some(-0.1);
+    use mm_core::joint::qvi::{ErrorSource, ErrorTerm};
+    let declared = |money: f64, hash: &str| {
+        Some(ErrorTerm {
+            money,
+            source: ErrorSource::Declared {
+                evidence_sha256: hash.into(),
+                description: "test-only".into(),
+            },
+        })
+    };
+    let hash = "a".repeat(64);
+    artifact.value.error.statistical = declared(0.5, &hash);
+    artifact.validate().unwrap();
+    for invalid in [
+        declared(f64::NAN, &hash),
+        declared(-0.1, &hash),
+        // A declared zero is an unknown written as zero.
+        declared(0.0, &hash),
+        // No inspectable evidence.
+        declared(0.5, ""),
+    ] {
+        artifact.value.error.statistical = invalid;
+        assert!(artifact.validate().is_err());
+    }
+    // A computed estimate may not claim less than factor * measured change.
+    artifact.value.error.statistical = Some(ErrorTerm {
+        money: 0.1,
+        source: ErrorSource::GridRefinement {
+            nodes: 3,
+            refined_nodes: 5,
+            compared_points: 5,
+            observed_change: 0.1,
+            factor: 2.0,
+        },
+    });
     assert!(artifact.validate().is_err());
 }
 
@@ -805,6 +868,17 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
         .notional(contract.units().tick, contract.units().lot)
         .unwrap() as f64
         / 10_f64.powi(i32::from(contract.money_decimals));
+    let mut contract = contract;
+    // Synthetic fee schedule (maker 0, taker 5 bp); not a venue's rates.
+    contract.fee_schedule = Some(
+        serde_json::from_value(serde_json::json!({
+            "venue": "binance", "instrument": "BTCUSDC", "account": "synthetic",
+            "source": "synthetic-only", "version": 1, "effective_ms": 1, "expires_ms": null,
+            "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
+            "fee_currency": "USDC", "eligible": true, "rounding_scale": 8
+        }))
+        .unwrap(),
+    );
     let mut p = program();
     p.identity = contract.identity.clone();
     p.contract = Some(contract);
@@ -841,6 +915,7 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
             destination: 1,
             weight: c(2.),
             fills: vec![FillLeg {
+                liquidity: Some(mm_core::joint::wealth::Liquidity::Maker),
                 price_axis: None,
                 fee_rate: None,
                 side: 1,
@@ -866,6 +941,26 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
     assert!((flows[0].jumps[0].wealth_change + 0.1).abs() < 1e-12);
     let mut invalid = p.clone();
     invalid.joint_wealth[0].paths[0].fills[0].lots = 2;
+    assert!(invalid.model().is_err());
+    // Fees come from the contract's schedule: a stated rate that differs,
+    // a missing role, a negative fixed fee or no schedule are refused.
+    let mut invalid = p.clone();
+    invalid.joint_wealth[0].paths[0].fills[0].fee_rate = Some(0.0005);
+    let refused = invalid.model().unwrap_err();
+    assert!(refused.contains("fee schedule"), "{refused}");
+    let mut matching = p.clone();
+    matching.joint_wealth[0].paths[0].fills[0].liquidity =
+        Some(mm_core::joint::wealth::Liquidity::Taker);
+    matching.joint_wealth[0].paths[0].fills[0].fee_rate = Some(0.0005);
+    matching.model().unwrap();
+    let mut invalid = p.clone();
+    invalid.joint_wealth[0].paths[0].fills[0].liquidity = None;
+    assert!(invalid.model().is_err());
+    let mut invalid = p.clone();
+    invalid.joint_wealth[0].paths[0].fills[0].fee = -0.1;
+    assert!(invalid.model().is_err());
+    let mut invalid = p.clone();
+    invalid.contract.as_mut().unwrap().fee_schedule = None;
     assert!(invalid.model().is_err());
     let mut invalid = p.clone();
     invalid.joint_wealth[0].wealth.tick_lot_value *= 10.;
@@ -963,6 +1058,7 @@ fn dynamic_execution_price_and_proportional_fee_obey_self_financing_identity() {
         nonlinear: vec![],
     };
     let fill = FillLeg {
+        liquidity: None,
         side: 1,
         lots: 1,
         price_ticks: 0.,
@@ -998,4 +1094,233 @@ fn inhibitory_queue_feedback_is_fitted_without_allowing_negative_event_intensity
     duplicate.constraint = Constraint::Nonnegative;
     request.parameters.push(duplicate);
     assert!(observed_training::fit(&request).is_err());
+}
+
+/// One hidden state, scheduled labels public/empty/rare with kernel weights
+/// W (intercepts), batch probabilities P_e = W_e / sum W. Data: three public
+/// batches and one empty one.
+fn scheduled_three_labels() -> (
+    mm_core::joint::belief_qvi::Model,
+    Vec<mm_core::joint::observed_training::Sequence>,
+) {
+    use mm_core::joint::observed_training::{Received, Sequence};
+    let mut model = scheduled_program().model().unwrap();
+    model.hidden_states = 1;
+    let flow = &mut model.modes[0].flows[0];
+    flow.hidden_rates = vec![vec![constant(0.)]];
+    flow.hidden_wealth = vec![vec![constant(0.)]];
+    flow.wealth_rate = vec![constant(0.)];
+    let law = flow.scheduled.as_mut().unwrap();
+    for mark in &mut law.observations {
+        mark.kernel = vec![vec![constant(1.)]];
+        mark.wealth = vec![vec![constant(0.)]];
+    }
+    let mut rare = law.observations[1].clone();
+    rare.label = "rare_batch".into();
+    law.observations.push(rare);
+    model.modes[0].terminal = vec![constant(0.)];
+    let data = vec![Sequence {
+        initial: State {
+            mode: 0,
+            coordinates: vec![0.],
+        },
+        start: 0.,
+        received: (1..=4)
+            .map(|i| Received {
+                end: i as f64 * 0.02,
+                flow: "keep".into(),
+                label: Some(
+                    if i == 4 {
+                        "empty_batch"
+                    } else {
+                        "public_batch"
+                    }
+                    .into(),
+                ),
+                features: vec![],
+            })
+            .collect(),
+        observation: vec![],
+        initial_features: vec![],
+    }];
+    (model, data)
+}
+fn scheduled_field(label: &str) -> mm_core::joint::observed_training::RateField {
+    use mm_core::joint::observed_training::{Constraint, RateField, Transition};
+    RateField {
+        constraint: Constraint::Nonnegative,
+        mode: 0,
+        flow: "keep".into(),
+        transition: Transition::Scheduled {
+            label: label.into(),
+            source: 0,
+            destination: 0,
+        },
+        coefficient: None,
+    }
+}
+fn scheduled_request(fields: &[&str], ridge: f64) -> mm_core::joint::observed_training::Request {
+    use mm_core::joint::{numeric::FitOptions, observed_training::Request};
+    let (model, data) = scheduled_three_labels();
+    Request {
+        initial: model,
+        data,
+        parameters: fields.iter().map(|l| scheduled_field(l)).collect(),
+        propagation: Propagation {
+            maximum_step: 0.01,
+            maximum_steps: 100,
+            tolerance: 1e-9,
+        },
+        maximum_intervals: 4,
+        options: FitOptions {
+            iterations: 400,
+            initial_step: 0.5,
+            parameter_tolerance: 1e-7,
+            objective_tolerance: 1e-14,
+        },
+        ridge,
+        scheduled_pseudocount: 0.,
+    }
+}
+fn weight(fitted: &mm_core::joint::observed_training::Fitted, label: &str) -> f64 {
+    fitted.model.modes[0].flows[0]
+        .scheduled
+        .as_ref()
+        .unwrap()
+        .observations
+        .iter()
+        .find(|m| m.label == label)
+        .unwrap()
+        .kernel[0][0]
+        .intercept
+}
+
+/// The scheduled likelihood depends on W only through P_e = W_e / sum W,
+/// so a ridge on W shrinks the free weight toward zero relative to the
+/// fixed reference (and with a fully free row has no minimiser at all). A
+/// ridge must not act on scheduled weights: with `empty` fixed at 1 and
+/// `rare` fixed at 1, the MLE of the public weight is 3 * 2 = 6 from
+/// P(public) = 3/4 = W / (W + 2), regardless of the ridge.
+#[test]
+fn ridge_does_not_shrink_scheduled_batch_probabilities() {
+    let fitted =
+        mm_core::joint::observed_training::fit(&scheduled_request(&["public_batch"], 10.0))
+            .unwrap();
+    assert!(
+        (weight(&fitted, "public_batch") - 6.0).abs() < 1e-2,
+        "{}",
+        weight(&fitted, "public_batch")
+    );
+}
+
+/// Dirichlet smoothing on the batch probabilities: alpha = 1 adds one
+/// pseudo-observation of every label, so with `empty` fixed at W = 1 the MAP
+/// is P = (3+1, 1+1, 0+1)/7, i.e. W_public = 2, W_rare = 0.5, instead of the
+/// unsmoothed W_rare = 0 (an impossible batch the moment it occurs). A row
+/// with every weight free has no identified scale and is refused.
+#[test]
+fn scheduled_labels_are_smoothed_by_pseudo_counts_and_free_rows_refused() {
+    let mut request = scheduled_request(&["public_batch", "rare_batch"], 0.0);
+    request.scheduled_pseudocount = 1.0;
+    let fitted = mm_core::joint::observed_training::fit(&request).unwrap();
+    assert!((weight(&fitted, "public_batch") - 2.0).abs() < 1e-2);
+    assert!((weight(&fitted, "rare_batch") - 0.5).abs() < 1e-2);
+    let all = scheduled_request(&["public_batch", "empty_batch", "rare_batch"], 1.0);
+    assert!(mm_core::joint::observed_training::fit(&all).is_err());
+}
+
+/// Review #9 on the program fitting path (fitting::fit_program): the
+/// scheduled likelihood depends on batch weights only through
+/// P_e(i) = W_e,i / sum_e' W_e',i, so a ridge on those weights shrinks the
+/// fitted label probabilities toward zero instead of acting on an
+/// identified scale. With one reference weight (empty) fixed, the fitted
+/// public weight must not depend on the ridge, and a row whose every weight
+/// is free must be refused.
+#[test]
+fn program_fit_does_not_ridge_scheduled_batch_weights() {
+    use mm_core::joint::{
+        fitting::{ProgramFitRequest, fit_program},
+        numeric::FitOptions,
+        observed_training::{Received, Sequence},
+    };
+    let mut program = scheduled_program();
+    program.numerical.end = 1.0;
+    let data = vec![Sequence {
+        initial: State {
+            mode: 0,
+            coordinates: vec![0.5],
+        },
+        start: 0.,
+        received: (1..=8)
+            .map(|i| Received {
+                end: i as f64 * 0.02,
+                flow: "keep".into(),
+                label: Some(
+                    if i % 4 == 0 {
+                        "empty_batch"
+                    } else {
+                        "public_batch"
+                    }
+                    .into(),
+                ),
+                features: vec![],
+            })
+            .collect(),
+        observation: vec![],
+        initial_features: vec![],
+    }];
+    let request = |fields: &[&str], ridge: f64| ProgramFitRequest {
+        program: program.clone(),
+        data: data.clone(),
+        parameters: fields.iter().map(|l| scheduled_field(l)).collect(),
+        propagation: Propagation {
+            maximum_step: 0.01,
+            maximum_steps: 100,
+            tolerance: 1e-9,
+        },
+        maximum_intervals: 8,
+        split_time: None,
+        options: FitOptions {
+            iterations: 400,
+            initial_step: 0.5,
+            parameter_tolerance: 1e-7,
+            objective_tolerance: 1e-14,
+        },
+        ridge,
+        holdout_fraction: 0.25,
+    };
+    let public = |ridge: f64| {
+        let fit = fit_program(&request(&["public_batch"], ridge)).unwrap();
+        fit.program.modes[0].flows[0]
+            .scheduled
+            .as_ref()
+            .unwrap()
+            .observations
+            .iter()
+            .find(|m| m.label == "public_batch")
+            .unwrap()
+            .kernel[0][0]
+            .intercept
+    };
+    let (free, ridged) = (public(0.0), public(10.0));
+    assert!(free > 0.0);
+    assert!(
+        (free - ridged).abs() < 1e-9 * free.max(1.0),
+        "ridge moved P: {free} vs {ridged}"
+    );
+    // Every weight of source row 0 (both labels, both destinations) free.
+    let mut all = request(&[], 1.0);
+    for label in ["public_batch", "empty_batch"] {
+        for destination in 0..2 {
+            let mut f = scheduled_field(label);
+            f.transition = mm_core::joint::observed_training::Transition::Scheduled {
+                label: label.into(),
+                source: 0,
+                destination,
+            };
+            all.parameters.push(f);
+        }
+    }
+    let e = fit_program(&all).unwrap_err();
+    assert!(e.contains("not identified"), "{e}");
 }

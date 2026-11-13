@@ -1,7 +1,9 @@
 //! SIGTERM and SIGINT enter the same controlled stop as the stop file
 //! (`daemon`): the handler only sets a flag, which is async-signal-safe;
 //! the service loop reads it on its next turn, latches `shutdown_requested`,
-//! cancels what the kernel's exit plan allows and writes `Stopped`. A
+//! cancels what the kernel's exit plan allows and writes `Stopped`. Startup
+//! steps before the loop read it too (`daemon::run_stoppable`), and so does
+//! the watchdog while it waits for the primary's lease. A
 //! second signal changes nothing; SIGKILL still ends the process at once
 //! (the venue deadman covers resting orders then). Standard library and the
 //! existing `libc` dependency only.

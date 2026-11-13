@@ -299,6 +299,173 @@ class KFReplay(object):
         return self.books[s].top(n) if self.valid[s] else None
 
 
+# --------------------------------------------------------------------------- Binance USD-M book
+class BNBook(object):
+    """Price-level book keyed by exact Decimal prices (Binance sends fixed-precision strings)."""
+
+    def __init__(self):
+        self.bid, self.ask = {}, {}
+
+    def load(self, bids, asks):
+        self.bid = dict((decimal.Decimal(p), decimal.Decimal(q)) for p, q in bids if decimal.Decimal(q) > 0)
+        self.ask = dict((decimal.Decimal(p), decimal.Decimal(q)) for p, q in asks if decimal.Decimal(q) > 0)
+
+    def apply(self, side, levels):
+        book = self.bid if side == "b" else self.ask
+        for p, q in levels:
+            p, q = decimal.Decimal(p), decimal.Decimal(q)
+            if q == 0:
+                book.pop(p, None)    # removing an absent level is normal (docs step 9)
+            else:
+                book[p] = q
+
+    def top(self, n=5):
+        bids = sorted(self.bid.items(), reverse=True)[:n]
+        asks = sorted(self.ask.items())[:n]
+        return bids, asks
+
+
+class BNReplay(object):
+    """Rebuild Binance USD-M books from ``bn`` records (record_l2.BinanceFutures).
+
+    Rules of "How to manage a local order book correctly" (developers.binance.com, USD-M
+    futures, websocket market streams), applied literally:
+      * diff events received while a symbol has no valid book are buffered (steps 1-2);
+      * a ``snapshot`` marker (REST depth, ``lastUpdateId`` = L) loads the book (step 3);
+      * buffered and later events with u < L are dropped (step 4);
+      * the first processed event must have U <= L <= u, else ``bridge`` gap (step 5);
+      * every later event must have pu == previous u, else ``gap`` (step 6) and the symbol
+        waits, buffering again, for the next snapshot marker;
+      * quantities are absolute; 0 removes the level (steps 7-9).
+    A snapshot marker that arrives while the book is valid (the recorder's periodic refresh)
+    is not used for the book; it is reported as a ``check`` event with ``d`` =
+    (lastUpdateId, matches) where matches compares it with the rebuilt book if the last
+    applied u equals its lastUpdateId, else None.
+    connect/disconnect/clock_jump markers invalidate every book.
+
+    Event kinds: snapshot, delta (d = the depthUpdate dict), drop (u < L), bridge, gap, check,
+    trade (aggTrade dict), ticker (bookTicker dict), mark (markPriceUpdate dict), marker.
+    ``t`` is the event time E (ms).
+    """
+
+    def __init__(self, records, symbols=None, buffer_limit=100000):
+        self.records = records
+        self.symbols = set(symbols) if symbols else None
+        self.books = collections.defaultdict(BNBook)
+        self.valid = collections.defaultdict(bool)
+        self.last_u = {}
+        self.anchor = {}             # symbol -> lastUpdateId awaiting its bridge event
+        self.buffer = collections.defaultdict(list)
+        self.buffer_limit = buffer_limit
+        self.stats = collections.Counter()
+
+    def _invalidate_all(self):
+        for s in list(self.valid):
+            self.valid[s] = False
+        self.anchor = {}
+        self.last_u = {}
+        self.buffer = collections.defaultdict(list)
+
+    def _depth(self, s, d, w, m, c):
+        """Apply one diff event to a book that has been loaded from a snapshot."""
+        u, U, pu = d["u"], d["U"], d.get("pu")
+        t = d.get("E")
+        if s in self.anchor:
+            L = self.anchor[s]
+            if u < L:
+                self.stats["dropped"] += 1
+                yield Event("drop", s, w, m, c, t, d)
+                return
+            if U > L:
+                self.stats["bridge_missing"] += 1
+                self.valid[s] = False
+                del self.anchor[s]
+                self.buffer[s].append((w, m, c, d))   # may bridge the next snapshot
+                yield Event("bridge", s, w, m, c, t, {"lastUpdateId": L, "U": U, "u": u})
+                return
+            del self.anchor[s]
+        elif pu != self.last_u.get(s):
+            self.stats["gaps"] += 1
+            self.valid[s] = False
+            self.buffer[s].append((w, m, c, d))
+            yield Event("gap", s, w, m, c, t, {"expected": self.last_u.get(s), "got": pu})
+            return
+        book = self.books[s]
+        book.apply("b", d.get("b", []))
+        book.apply("a", d.get("a", []))
+        self.last_u[s] = u
+        self.stats["deltas"] += 1
+        yield Event("delta", s, w, m, c, t, d)
+
+    def __iter__(self):
+        want = self.symbols
+        for rec in self.records:
+            w, m, c = rec.get("w"), rec.get("m"), rec.get("c")
+            if "mk" in rec:
+                kind = rec["mk"]
+                if kind in ("connect", "disconnect", "clock_jump"):
+                    self._invalidate_all()
+                elif kind == "snapshot" and (want is None or rec.get("s") in want):
+                    s = rec["s"]
+                    body = json.loads(rec["body"])
+                    L = body["lastUpdateId"]
+                    if self.valid[s] and s not in self.anchor:
+                        same = None
+                        if self.last_u.get(s) == L:
+                            ref = BNBook()
+                            ref.load(body["bids"], body["asks"])
+                            same = ref.bid == self.books[s].bid and ref.ask == self.books[s].ask
+                        self.stats["checks"] += 1
+                        yield Event("check", s, w, m, c, body.get("E"), (L, same))
+                        continue
+                    self.books[s].load(body["bids"], body["asks"])
+                    self.valid[s] = True
+                    self.anchor[s] = L
+                    self.last_u.pop(s, None)
+                    self.stats["snapshots"] += 1
+                    yield Event("snapshot", s, w, m, c, body.get("E"), {"lastUpdateId": L})
+                    pending, self.buffer[s] = self.buffer[s], []
+                    for bw, bm, bc, d in pending:
+                        if not self.valid[s]:
+                            self.buffer[s].append((bw, bm, bc, d))
+                            continue
+                        for ev in self._depth(s, d, bw, bm, bc):
+                            yield ev
+                    continue
+                yield Event("marker", rec.get("s"), w, m, c, None, rec)
+                continue
+            msg = rec.get("r")
+            d = msg.get("data") if isinstance(msg, dict) else None
+            if not isinstance(d, dict):
+                continue
+            s = d.get("s")
+            if want is not None and s not in want:
+                continue
+            e = d.get("e")
+            if e == "depthUpdate":
+                if not self.valid[s]:
+                    buf = self.buffer[s]
+                    buf.append((w, m, c, d))
+                    if len(buf) > self.buffer_limit:
+                        del buf[0]
+                        self.stats["buffer_overflow"] += 1
+                    continue
+                for ev in self._depth(s, d, w, m, c):
+                    yield ev
+            elif e == "aggTrade":
+                self.stats["trades"] += 1
+                yield Event("trade", s, w, m, c, d.get("E"), d)
+            elif e == "bookTicker":
+                self.stats["tickers"] += 1
+                yield Event("ticker", s, w, m, c, d.get("E"), d)
+            elif e == "markPriceUpdate":
+                self.stats["marks"] += 1
+                yield Event("mark", s, w, m, c, d.get("E"), d)
+
+    def top(self, s, n=5):
+        return self.books[s].top(n) if self.valid[s] else None
+
+
 # --------------------------------------------------------------------------- consistency
 class Consistency(object):
     """Compare every Kraken Futures ticker's bid/ask with the rebuilt book.
@@ -641,6 +808,10 @@ def exchange_times(src, msg):
         t = msg.get("type")
         if t in ("ticker", "match", "last_match", "heartbeat") and msg.get("time"):
             out.append((t, msg.get("product_id"), iso_ns(msg["time"])))
+    elif src in ("bn", "bm"):
+        d = msg.get("data")
+        if isinstance(d, dict) and d.get("E") is not None:
+            out.append((d.get("e"), d.get("s"), int(d["E"]) * 10 ** 6))
     elif src == "ks":
         ch = msg.get("channel")
         if ch in ("ticker", "trade", "book"):

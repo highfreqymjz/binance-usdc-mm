@@ -942,6 +942,8 @@ pub struct Journal {
     pending_since: Option<Instant>,
     group: GroupCommit,
     barrier: Option<Barrier>,
+    /// Commits that wrote and fsynced a pending batch, since open.
+    fsyncs: u64,
     /// Chain head, total size and active segment size at the last fsync.
     durable: (u64, [u8; 32], u64, u64),
     /// Segment 0; empty for test sinks, which never rotate.
@@ -1086,6 +1088,7 @@ impl Journal {
             pending_records: 0,
             pending_since: None,
             group: GroupCommit::default(),
+            fsyncs: 0,
             barrier: None,
             durable: (next, hash, bytes, active_bytes),
             path,
@@ -1366,6 +1369,11 @@ impl Journal {
         self.poisoned = false;
         Ok(())
     }
+    /// Commits that wrote and fsynced a pending batch since this writer
+    /// was opened (a measurement; header and rotation syncs not counted).
+    pub fn fsyncs(&self) -> u64 {
+        self.fsyncs
+    }
     fn rotation_due(&self, frame: u64) -> bool {
         let header = if self.active == 0 {
             self.format.head()
@@ -1522,6 +1530,7 @@ impl Journal {
         self.pending_since = None;
         self.durable = (self.next, self.hash, self.bytes_written, self.active_bytes);
         self.poisoned = false;
+        self.fsyncs = self.fsyncs.saturating_add(1);
         Ok(())
     }
     /// Validate, budget and frame one record onto the pending batch.
@@ -2443,5 +2452,38 @@ pub(crate) mod format_tests {
         let (mut journal, _) =
             Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
         journal.append(&"after pruning").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod fsync_count_tests {
+    use super::*;
+    /// `fsyncs` counts the commits that wrote a pending batch: a durable
+    /// append is one, deferred appends wait for the next, an empty commit
+    /// is none.
+    #[test]
+    fn fsyncs_count_batch_commits_only() {
+        let t = tempfile::tempdir().unwrap();
+        let mut journal = Journal::create(&t.path().join("wal"), 1 << 16).unwrap();
+        journal
+            .set_group_commit(GroupCommit {
+                maximum_records: 100,
+                maximum_bytes: 1 << 20,
+                maximum_age: Duration::from_secs(3600),
+            })
+            .unwrap();
+        assert_eq!(journal.fsyncs(), 0);
+        journal.append(&serde_json::json!({"a": 1})).unwrap();
+        assert_eq!(journal.fsyncs(), 1);
+        for i in 0..3 {
+            journal
+                .append_deferred(&serde_json::json!({"b": i}), Class::Routine)
+                .unwrap();
+        }
+        assert_eq!(journal.fsyncs(), 1);
+        journal.commit().unwrap();
+        assert_eq!(journal.fsyncs(), 2);
+        journal.commit().unwrap();
+        assert_eq!(journal.fsyncs(), 2);
     }
 }

@@ -411,6 +411,7 @@ pub(crate) fn poll(
         receiver,
         started: Arc::new(AtomicBool::new(started)),
         finished: false,
+        timeout_ns: 1_000_000_000,
     };
     task.poll(engine).unwrap().unwrap()
 }
@@ -1139,4 +1140,205 @@ fn only_an_unconfirmed_renewal_completed_now_counts_as_lost() {
             .unwrap();
         assert!(!crate::driver::renewal_lost(&engine, Some(2), Some(3)));
     }
+}
+
+/// A prepared post is due no later than the earliest of its intent's expiry
+/// and every account health deadline; a write admitted now must complete
+/// (admission plus request timeout) strictly before it. One that cannot is
+/// deferred by the driver (nothing admitted or sent), not a fatal stop;
+/// any other refusal stays an error.
+#[test]
+fn a_quote_write_that_cannot_finish_before_its_health_deadline_is_deferred() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = binding(Venue::Binance);
+    let mut state = reconciled(&b, dir.path());
+    post(&mut state);
+    state.commands.get_mut(&POST).unwrap().expires_ns = 2_000_000_000;
+    let health = state.health.as_mut().unwrap();
+    health.private_valid_until_ns = 900_000_000;
+    let deadline = crate::execution::write_deadline(&state, POST).unwrap();
+    assert_eq!(deadline, 900_000_000);
+    assert!(crate::execution::write_fits(
+        deadline,
+        0,
+        400_000_000,
+        400_000_000
+    ));
+    assert!(!crate::execution::write_fits(
+        deadline,
+        100_000_000,
+        400_000_000,
+        400_000_000
+    ));
+    assert!(!crate::execution::write_fits(
+        deadline,
+        0,
+        500_000_000,
+        400_000_000
+    ));
+    // A cancel rests on its intent alone.
+    state.commands.get_mut(&POST).unwrap().command.action = Action::Cancel {
+        key: OrderKey {
+            id: POST,
+            generation: 1,
+        },
+    };
+    assert_eq!(
+        crate::execution::write_deadline(&state, POST).unwrap(),
+        2_000_000_000
+    );
+    assert!(
+        crate::driver::defer_uncovered_write(crate::execution::WRITE_NOT_COVERED.into()).is_ok()
+    );
+    assert_eq!(
+        crate::driver::defer_uncovered_write("transport environment mismatch".into()),
+        Err("transport environment mismatch".to_string())
+    );
+}
+
+/// An admitted post not yet at its socket is checked against the latest
+/// committed state (`AsyncDispatch::recheck`, run by
+/// `Driver::revalidate_pending` after each committed ingress batch): a new
+/// book delta that leaves its price post-only and its facts usable keeps it;
+/// one that makes it cross the book, or a halt, revokes it. A frame by
+/// itself is never a reason.
+#[test]
+fn an_unsent_post_is_rechecked_on_the_latest_book_not_revoked_by_a_frame() {
+    let (_dir, mut engine, b) = attempted(Venue::Binance, post);
+    let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let task = AsyncDispatch {
+        id: POST,
+        binding: b.clone(),
+        upper_server_ms: TIME.upper_ms,
+        maximum_response_bytes: 1 << 16,
+        permit: Arc::new(AtomicBool::new(true)),
+        receiver,
+        started: Arc::new(AtomicBool::new(false)),
+        finished: false,
+        timeout_ns: 1_000,
+    };
+    assert!(task.unsent());
+    task.recheck(engine.state(), 2).unwrap();
+    let level = |price, quantity| mm_core::facts::Level { price, quantity };
+    // A deeper bid: the touch is unchanged and the bid still rests.
+    engine
+        .apply(Event::BookDelta(mm_core::facts::Delta {
+            epoch: 1,
+            parent_sequence: 1,
+            sequence: 2,
+            receive_ns: 2,
+            bids: vec![level(490, 1)],
+            asks: vec![],
+        }))
+        .unwrap();
+    task.recheck(engine.state(), 3).unwrap();
+    engine
+        .apply(Event::Trip {
+            reason: "test_halt".into(),
+        })
+        .unwrap();
+    assert!(task.recheck(engine.state(), 6).is_err());
+    task.cancel_unsent();
+    assert!(!task.unsent());
+    // The book now offers at the bid's price (the state as the canonical
+    // book would leave it): a post-only write would cross.
+    let (_dir, engine, _) = attempted(Venue::Binance, |state| {
+        post(state);
+        state.book.bids.remove(&495);
+        state.book.bids.insert(490, 1);
+        state.book.asks.insert(495, 1);
+    });
+    let crossed = engine
+        .state()
+        .attempt_still_admissible(POST, 2)
+        .unwrap_err();
+    assert!(crossed.contains("cross"), "{crossed}");
+}
+
+/// Recovery-query bookkeeping (attempt, raw response, result, observed
+/// usage, exclusive windows) waits in the group commit instead of being
+/// fsynced per read; a send that may depend on it (an order write's
+/// `Attempt`, here) is durable only after all of it is on disk before it.
+/// A deadman attempt and a throttle stay durable at once.
+#[test]
+fn query_records_wait_for_one_commit_that_precedes_every_dependent_write() {
+    use mm_core::journal::{GroupCommit, Journal};
+    let b = binding(Venue::Binance);
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = reconciled(&b, dir.path());
+    post(&mut state);
+    let path = dir.path().join("wal");
+    let mut engine = Engine::from_state(&path, state, 1 << 20).unwrap();
+    engine
+        .set_group_commit(Some(GroupCommit {
+            maximum_records: usize::MAX,
+            maximum_bytes: usize::MAX,
+            maximum_age: std::time::Duration::from_secs(3600),
+        }))
+        .unwrap();
+    let on_disk = || Journal::read(&path, 1 << 20).unwrap().len();
+    let base = on_disk();
+    let attempt = |id, kind| {
+        Event::ServiceAttempt(mm_core::service::Attempt {
+            id,
+            kind,
+            request_hash: "a".repeat(64),
+            now_ns: 1,
+            accounting_time: TIME,
+        })
+    };
+    for id in [1, 2] {
+        let event = attempt(id, mm_core::service::Kind::Query);
+        assert!(engine.deferrable(&event));
+        engine.apply(event).unwrap();
+        let response = Event::ServiceResponse {
+            id,
+            raw: "{}".into(),
+        };
+        assert!(engine.deferrable(&response));
+        engine.apply(response).unwrap();
+        let result = Event::ServiceResult {
+            id,
+            evidence_hash: Some("b".repeat(64)),
+        };
+        assert!(engine.deferrable(&result));
+        engine.apply(result).unwrap();
+    }
+    assert_eq!(engine.pending_records(), 6);
+    assert_eq!(on_disk(), base, "query records were fsynced one by one");
+    let deadman = attempt(3, mm_core::service::Kind::Deadman);
+    assert!(!engine.deferrable(&deadman));
+    assert!(!engine.deferrable(&Event::RequestThrottled {
+        upper_server_ms: 2,
+        retry_after_ms: Some(1000),
+        ban: false,
+    }));
+    engine.take_command(POST, 2, TIME).unwrap();
+    let rows = Journal::read(&path, 1 << 20).unwrap();
+    assert_eq!(rows.len(), base + 7);
+    assert!(rows.last().unwrap().payload.get("Attempt").is_some());
+    let deferred: Vec<_> = rows[base..base + 6]
+        .iter()
+        .map(|r| {
+            r.payload
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        deferred,
+        [
+            "ServiceAttempt",
+            "ServiceResponse",
+            "ServiceResult",
+            "ServiceAttempt",
+            "ServiceResponse",
+            "ServiceResult"
+        ]
+    );
+    assert_eq!(engine.pending_records(), 0);
 }

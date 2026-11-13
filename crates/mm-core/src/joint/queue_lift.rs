@@ -194,6 +194,7 @@ impl QueueLift {
                     .ok_or("queue engine lost fill prefix")?
                     .iter()
                     .map(|f| FillLeg {
+                        liquidity: Some(super::wealth::Liquidity::Maker),
                         price_axis: None,
                         fee_rate: None,
                         side: f.side,
@@ -205,6 +206,27 @@ impl QueueLift {
                             * self.maker_fee,
                     })
                     .collect::<Vec<_>>();
+                // The reward is q' m' u - q m u + cash with m' = m + shift
+                // (wealth.rs), while the continuation reads m' from the reset
+                // m' = scale*m + shift_reset + sum_k coupling_k x_k. Both
+                // describe one mark only if the mark axis is reset to
+                // m + shift: scale 1, shift_reset = shift, no couplings.
+                let shift = next.mark_price - source.mark_price;
+                let axis = self.wealth.mark_axis;
+                if self.reset.scale.get(axis) != Some(&1.0)
+                    || self
+                        .reset
+                        .shift
+                        .get(axis)
+                        .is_none_or(|v| (v - shift).abs() > 1e-12 * (1.0 + shift.abs()))
+                    || self
+                        .reset
+                        .couplings
+                        .get(axis)
+                        .is_some_and(|row| row.iter().any(|v| *v != 0.0))
+                {
+                    return Err("mark reward disagrees with the coordinate reset".into());
+                }
                 wealth[i][j] = self.wealth.transition(
                     self.dimension,
                     (self.source_mode, i),
@@ -221,5 +243,70 @@ impl QueueLift {
             wealth,
             reset: self.reset.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lift(shift: f64) -> QueueLift {
+        let source = crate::joint::market::tests::book(2);
+        let mut destination = source.clone();
+        destination.mark_price += 1.0;
+        QueueLift {
+            label: "mark".into(),
+            kind: EventKind::MarkUp,
+            mark: Mark {
+                quantity: 1,
+                offset: 0,
+            },
+            sources: vec![source],
+            destinations: vec![destination],
+            source_rates: vec![Affine {
+                intercept: 1.0,
+                coefficients: vec![0.0],
+                nonlinear: vec![],
+            }],
+            source_groups: vec!["g".into()],
+            destination_groups: vec!["g".into()],
+            cancellation: vec![Cancellation {
+                age_coefficient: 0.0,
+                rank_coefficient: 0.0,
+            }],
+            age_axes: vec![vec![]],
+            reset: Reset {
+                couplings: vec![],
+                mode: 0,
+                scale: vec![1.0],
+                shift: vec![shift],
+            },
+            source_mode: 0,
+            destination_mode: 0,
+            maker_fee: 0.0,
+            wealth: LinearWealth {
+                tick_lot_value: 1.0,
+                mark_axis: 0,
+                inventory: vec![vec![2]],
+            },
+            dimension: 1,
+            budget: Budget {
+                events: 10,
+                states: 10,
+                iterations: 10,
+                tolerance: 1e-9,
+            },
+        }
+    }
+
+    /// The reward books q*(m' - m)*u from the engine's mark shift, and the
+    /// terminal/continuation term reads m from the reset coordinate. They
+    /// describe one mark only if reset maps m to m + (m' - m): with q = 2 a
+    /// reset that leaves the mark axis unchanged would credit q*u = 2u in the
+    /// reward without the offsetting change in the later -q*m term.
+    #[test]
+    fn mark_reward_must_match_the_coordinate_reset() {
+        lift(1.0).compile().unwrap();
+        assert!(lift(0.0).compile().is_err());
     }
 }

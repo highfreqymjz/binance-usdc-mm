@@ -271,6 +271,34 @@ fn an_isolated_position_is_judged_on_its_own_equity() {
     );
 }
 
+/// Integrating P7's retained health must revalue the isolated position,
+/// rather than substituting the much larger account equity from P10.
+#[test]
+fn a_new_mark_revalues_the_isolated_position_before_the_safety_check() {
+    let mut s = state();
+    s.ledger.position = 1_000;
+    let h = health(1_000_000_000, Some(2_000_000));
+    s.health = Some(h.clone());
+    s.official_mark = Some(crate::facts::OfficialMark {
+        price_atoms: 999_900,
+        receive_ns: 2,
+    });
+    let updated = s.marked(&h).unwrap();
+    assert_eq!(updated.position_equity, Some(1_900_000));
+    assert_eq!(updated.equity, 999_900_000);
+    let safety = s.safety_health(&h).unwrap();
+    assert_eq!(safety.isolated_equity, 1_900_000);
+    let notional = s.config.contract.notional(999_900, 1_000).unwrap();
+    assert_eq!(
+        safety.maintenance_and_exit,
+        s.config.contract.maintenance_and_exit(notional).unwrap()
+    );
+    // A favourable move cannot manufacture collateral before the next
+    // account reconciliation confirms it.
+    s.official_mark.as_mut().unwrap().price_atoms = 1_000_100;
+    assert_eq!(s.marked(&h).unwrap().position_equity, Some(2_000_000));
+}
+
 fn deadman(
     countdown_ms: u64,
     delivery_budget_ms: u64,

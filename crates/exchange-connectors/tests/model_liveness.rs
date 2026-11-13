@@ -20,6 +20,40 @@ const WARMUP_NS: u64 = 1_000_000;
 /// Index 100.4 in Binance fixture units (tick = 5 atoms of 0.1).
 const REFERENCE: f64 = 1004.0 / 5.0;
 
+/// A bounded support inside the released reference axis [150.8, 250.8]
+/// ticks (754..1254 atoms at tick 5). Synthetic.
+fn bounded_support() -> serde_json::Value {
+    let mut support = serde_json::to_value(SupportDomain::default()).unwrap();
+    support["maximum_spread_ticks"] = json!(1_000_000);
+    support["maximum_order_lots"] = json!(1_000);
+    support["maximum_inventory_lots"] = json!(1_000);
+    support["minimum_reference"] = json!(755);
+    support["maximum_reference"] = json!(1_250);
+    support["minimum_official_mark"] = json!(755);
+    support["maximum_official_mark"] = json!(1_250);
+    support
+}
+
+/// Test-only error budget inputs: every declared term 1e-6 with a
+/// description that says so. Not an estimate of anything.
+fn test_only_errors() -> serde_json::Value {
+    let bound = || {
+        serde_json::json!({
+            "money": 1e-6,
+            "evidence_sha256": "e".repeat(64),
+            "description": "test-only: synthetic release",
+        })
+    };
+    serde_json::json!({
+        "maximum_nodes": 10_000,
+        "action_restriction": bound(),
+        "belief_compression": bound(),
+        "statistical": bound(),
+        "structural": bound(),
+        "event_tail": bound(),
+    })
+}
+
 fn fixture() -> (Binding, Config) {
     let example: Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
@@ -111,13 +145,14 @@ fn release(program: Value, recovery: Option<Value>) -> ModelRelease {
         "initial": {"mode": 0, "coordinates": [0.5, REFERENCE]},
         "prior_evidence_hash": "a".repeat(64),
         "risk_resources": [],
-        "support": serde_json::to_value(SupportDomain::default()).unwrap(),
+        "support": bounded_support(),
         "batch_labels": {
             "mark+reference": "public_batch",
             "book_snapshot": "public_batch"
         },
         "initial_flow": "keep",
         "maximum_market_age_ns": 100_000_000u64,
+        "errors": test_only_errors(),
     });
     if let Some(r) = recovery {
         build["recovery"] = r;
@@ -272,18 +307,28 @@ fn one_tick_index_move_is_conditioned_not_faulted() {
 }
 
 #[test]
-fn undeclared_feature_contract_keeps_exact_prediction() {
-    // Without a declared observation rule the coordinate stays model-predicted
-    // with zero tolerance; a legacy release keeps its fail-closed latch.
+fn a_release_without_declared_feature_rules_is_refused_at_build() {
+    // The legacy implicit rule (exact prediction, zero tolerance) halted on
+    // the first real mark update; a release must now declare its rules.
     let dir = tempfile::tempdir().unwrap();
-    let (mut engine, mut session) = engine_at(dir.path());
+    let (engine, _session) = engine_at(dir.path());
     let signatures = vec![mode_signature(engine.state()).unwrap()];
-    let release = release(program(&engine, 1, None, &signatures), None);
-    start(&mut engine, &mut session, release);
-    session
-        .public_at(&mut engine, &mark("100.5"), 1_000, 1_001)
-        .unwrap();
-    assert!(engine.state().model_fault.is_some());
+    let build = json!({
+        "program": program(&engine, 1, None, &signatures),
+        "initial": {"mode": 0, "coordinates": [0.5, REFERENCE]},
+        "prior_evidence_hash": "a".repeat(64),
+        "risk_resources": [],
+        "support": bounded_support(),
+        "batch_labels": {"mark+reference": "public_batch"},
+        "initial_flow": "keep",
+        "maximum_market_age_ns": 100_000_000u64,
+        "errors": test_only_errors(),
+    });
+    let refused = serde_json::from_value::<ReleaseBuild>(build)
+        .unwrap()
+        .build()
+        .unwrap_err();
+    assert!(refused.contains("observation rule"), "{refused}");
 }
 
 #[test]
@@ -321,10 +366,11 @@ fn malformed_observation_contract_is_rejected_at_release() {
             "initial": {"mode": 0, "coordinates": [0.5, REFERENCE]},
             "prior_evidence_hash": "a".repeat(64),
             "risk_resources": [],
-            "support": serde_json::to_value(SupportDomain::default()).unwrap(),
+            "support": bounded_support(),
             "batch_labels": {"mark+reference": "public_batch"},
             "initial_flow": "keep",
             "maximum_market_age_ns": 100_000_000u64,
+        "errors": test_only_errors(),
         });
         assert!(
             serde_json::from_value::<ReleaseBuild>(build.clone())
@@ -363,10 +409,11 @@ fn out_of_support_stops_new_risk_then_rewarms_in_support() {
         .public_at(&mut engine, &mark("130.0"), 1_100_000, 1_100_001)
         .unwrap();
     assert_live(&engine);
-    // The value axis rejects it, not the observation contract.
+    // The released support (inside the value axis) rejects it, not the
+    // observation contract.
     assert_eq!(
         engine.state().model_unavailable.as_deref(),
-        Some("continuous state outside value support")
+        Some("reference price outside released support")
     );
     assert_eq!(engine.state().model_outages, 1);
     assert!(engine.state().continuous_state.is_none());
@@ -944,4 +991,30 @@ fn an_expired_fee_schedule_is_not_rewarmed_by_model_inputs() {
     assert!(engine.state().continuous_state.is_none());
     assert!(engine.state().last_continuous.is_none());
     assert!(engine.state().commands.is_empty());
+}
+
+#[test]
+fn a_support_wider_than_the_value_domain_is_refused_at_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _session) = engine_at(dir.path());
+    let signatures = vec![mode_signature(engine.state()).unwrap()];
+    let mut support = bounded_support();
+    // 1300 atoms = 260 ticks, beyond the released [150.8, 250.8] axis.
+    support["maximum_reference"] = json!(1_300);
+    let build = json!({
+        "program": program(&engine, 1, conditioned(), &signatures),
+        "initial": {"mode": 0, "coordinates": [0.5, REFERENCE]},
+        "prior_evidence_hash": "a".repeat(64),
+        "risk_resources": [],
+        "support": support,
+        "batch_labels": {"mark+reference": "public_batch"},
+        "initial_flow": "keep",
+        "maximum_market_age_ns": 100_000_000u64,
+        "errors": test_only_errors(),
+    });
+    let refused = serde_json::from_value::<ReleaseBuild>(build)
+        .unwrap()
+        .build()
+        .unwrap_err();
+    assert!(refused.contains("value domain"), "{refused}");
 }

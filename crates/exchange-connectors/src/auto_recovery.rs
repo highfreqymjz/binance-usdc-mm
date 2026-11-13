@@ -63,10 +63,46 @@ pub struct Policy {
     pub inception_ms: u64,
     pub retained_since_ms: u64,
     pub maximum_pages: usize,
+    /// Without `light`: the period of full recovery cycles. With it: the
+    /// period of light refreshes (`Refresh`), which renew account health.
     pub refresh_ms: u64,
     pub health_ttl_ms: u64,
     pub maximum_cycle_ms: u64,
+    /// Split recovery: light refreshes every `refresh_ms`, full
+    /// reconciliations on their own, longer cadence. Absent: every cycle is
+    /// a full one, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<LightPolicy>,
 }
+/// Cadence of full reconciliations when light refreshes renew health
+/// between them. A light refresh reads only the current state (account,
+/// positions, open orders, mark) and renews health only while the last
+/// clean full reconciliation is younger than `full_valid_ms`, no halt a
+/// full reconciliation clears is latched (private stream gap or loss,
+/// account_refresh_required, ...) and the private stream showed no
+/// account event during its reads. Anything else is a full one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightPolicy {
+    /// A full reconciliation is due this long after the last clean one
+    /// completed; light refreshes stop renewing health from then on.
+    pub full_refresh_ms: u64,
+    /// Full cycles start at most once per this period, whatever triggers
+    /// them (schedule, account event, a light refresh's difference, a
+    /// failed cycle): the request budget is sized on it.
+    pub full_spacing_ms: u64,
+    /// The longest age of the last clean full reconciliation at which
+    /// health is still granted; a light refresh's health never outlasts it.
+    pub full_valid_ms: u64,
+    /// Binance with a bound fee schedule: a full reconciliation reads the
+    /// account's commission rate only when the last read is this old.
+    pub commission_refresh_ms: u64,
+}
+/// The longest `LightPolicy::full_valid_ms`: account history, fees and
+/// funding are re-read at least every 15 minutes.
+pub const MAXIMUM_FULL_VALID_MS: u64 = 15 * 60_000;
+/// The longest `LightPolicy::commission_refresh_ms`.
+pub const MAXIMUM_COMMISSION_REFRESH_MS: u64 = 24 * 3_600_000;
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         if self.inception_ms < self.retained_since_ms
@@ -76,6 +112,50 @@ impl Policy {
             || self.maximum_cycle_ms == 0
         {
             return Err("invalid recovery coverage/freshness policy".into());
+        }
+        if let Some(light) = &self.light {
+            light.validate(self)?;
+        }
+        Ok(())
+    }
+}
+impl LightPolicy {
+    fn validate(&self, policy: &Policy) -> Result<()> {
+        let LightPolicy {
+            full_refresh_ms: full,
+            full_spacing_ms: spacing,
+            full_valid_ms: valid,
+            commission_refresh_ms: commission,
+        } = *self;
+        let refresh = policy.refresh_ms;
+        if spacing <= refresh || spacing <= policy.maximum_cycle_ms {
+            return Err(format!(
+                "recovery.light.full_spacing_ms ({spacing}) must exceed recovery.refresh_ms \
+                 ({refresh}) and recovery.maximum_cycle_ms ({})",
+                policy.maximum_cycle_ms
+            ));
+        }
+        if full < spacing {
+            return Err(format!(
+                "recovery.light.full_refresh_ms ({full}) is below full_spacing_ms ({spacing})"
+            ));
+        }
+        // The last light refresh before a full one is due may grant health
+        // for health_ttl_ms; it must not be cut short by the cap.
+        let needed = full.saturating_add(policy.health_ttl_ms);
+        if valid < needed || valid > MAXIMUM_FULL_VALID_MS {
+            return Err(format!(
+                "recovery.light.full_valid_ms ({valid}) must be at least full_refresh_ms \
+                 ({full}) + recovery.health_ttl_ms ({}) = {needed} and at most \
+                 {MAXIMUM_FULL_VALID_MS}",
+                policy.health_ttl_ms
+            ));
+        }
+        if commission < spacing || commission > MAXIMUM_COMMISSION_REFRESH_MS {
+            return Err(format!(
+                "recovery.light.commission_refresh_ms ({commission}) must be at least \
+                 full_spacing_ms ({spacing}) and at most {MAXIMUM_COMMISSION_REFRESH_MS}"
+            ));
         }
         Ok(())
     }
@@ -87,13 +167,24 @@ impl Policy {
 /// rate when a fee schedule is bound. Order lookups and further history
 /// pages come on top.
 pub fn minimum_queries_per_cycle(binding: &Binding) -> u64 {
-    let common = 10;
+    full_queries_without_commission(binding) + u64::from(reads_commission(binding))
+}
+/// `minimum_queries_per_cycle` without the commission read.
+pub fn full_queries_without_commission(binding: &Binding) -> u64 {
     if binding.venue == Venue::Binance {
-        common + 2 + u64::from(binding.contract.fee_schedule.is_some())
+        12
     } else {
-        common
+        10
     }
 }
+/// Whether full cycles read the account's commission rate (Binance with a
+/// bound fee schedule).
+pub fn reads_commission(binding: &Binding) -> bool {
+    binding.venue == Venue::Binance && binding.contract.fee_schedule.is_some()
+}
+/// The `query` requests one light refresh sends (`Refresh::step`): account,
+/// positions, open orders and the mark.
+pub const LIGHT_QUERIES_PER_REFRESH: u64 = 4;
 pub trait Io {
     fn query(
         &mut self,
@@ -109,6 +200,61 @@ pub trait Io {
         pager: &mut Pager,
     ) -> Result<Vec<Value>>;
     fn now_ns(&mut self) -> Result<u64>;
+    /// Starts the reads staged by `query`/`page` in this step, after one
+    /// commit makes their attempts durable (`service::AsyncReads::launch`).
+    /// Synchronous transports have nothing to start.
+    fn launch(&mut self, _engine: &mut Engine) -> Result<()> {
+        Ok(())
+    }
+}
+/// The answers of one wave of reads, by position; a tolerated refusal is
+/// an answer too.
+type Answers = Vec<Option<std::result::Result<Response, String>>>;
+/// One wave of independent reads: every read of `queries` not yet answered
+/// is sent (each admitted, reserved and journaled on its own; in flight
+/// together up to the reader's capacity) and what came back is collected.
+/// `Ok(true)` once each is answered. A read the request budget refused is
+/// tried again at a later step; when nothing else of the wave is in flight
+/// the refusal is returned, and the driver waits as before. An error
+/// `tolerate` accepts is that read's answer; any other error ends the cycle.
+fn read_wave(
+    engine: &mut Engine,
+    binding: &Binding,
+    io: &mut impl Io,
+    queries: &[(Query, Option<String>)],
+    answers: &mut Answers,
+    tolerate: impl Fn(&str) -> bool,
+) -> Result<bool> {
+    if answers.len() != queries.len() {
+        *answers = vec![None; queries.len()];
+    }
+    let mut waiting = false;
+    let mut refused = None;
+    for (answer, (query, client_id)) in answers.iter_mut().zip(queries) {
+        if answer.is_some() || refused.is_some() {
+            continue;
+        }
+        match io.query(engine, binding, *query, client_id.as_deref()) {
+            Ok(response) => *answer = Some(Ok(response)),
+            Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+            Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
+            Err(reason) if tolerate(&reason) => *answer = Some(Err(reason)),
+            Err(reason) => return Err(reason),
+        }
+    }
+    if let Some(reason) = refused
+        && !waiting
+    {
+        return Err(reason);
+    }
+    Ok(answers.iter().all(Option::is_some))
+}
+/// The response of an answered read that could not be refused.
+fn answered(answers: &Answers, index: usize) -> Result<&Response> {
+    match answers.get(index) {
+        Some(Some(Ok(response))) => Ok(response),
+        _ => Err("recovery read answer absent".into()),
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
@@ -118,21 +264,22 @@ pub enum Progress {
 }
 #[derive(Clone, Copy)]
 enum Stage {
-    Instrument,
-    /// Binance only: account permission and modes, then the symbol's margin
-    /// type, before any balance is read.
-    AccountConfig,
-    SymbolConfig,
-    /// Binance with a bound fee schedule: the account's actual commission.
-    Commission,
+    /// Together: the instrument rules (when due), and on Binance the
+    /// account permission and modes, the symbol's margin type and, with a
+    /// bound fee schedule, the account's actual commission; all before any
+    /// balance is read.
+    Proof,
+    /// Together: account and positions, before the listings.
     AccountBefore,
-    PositionsBefore,
-    ActiveOrders,
-    History,
+    /// Open orders first, then one history shard per kind at a time,
+    /// together: a history read is always after the open-orders snapshot,
+    /// so an order it shows closed that the snapshot listed is a change
+    /// during the reads (`merge_active`).
+    Listing,
+    /// Together: the individual order lookups.
     Lookups,
+    /// Together: account and positions after the listings, and the mark.
     AccountAfter,
-    PositionsAfter,
-    Mark,
     Commit,
     Done,
 }
@@ -149,7 +296,6 @@ pub struct Recovery {
     positions_after: Option<Response>,
     /// Remaining (kind, since, before) shards; `None` until planned.
     plan: Option<VecDeque<(Kind, u64, u64)>>,
-    pager: Option<Pager>,
     /// Client ids still to query individually (Binance pre-window orders).
     lookups: Option<Vec<String>>,
     lookup_orders: Vec<crate::private::Order>,
@@ -172,6 +318,23 @@ pub struct Recovery {
     /// History kinds whose shards were not all read to their end (the page
     /// budget ran out): reported to the kernel as not complete.
     incomplete: BTreeSet<&'static str>,
+    /// Whether this cycle reads the commission rate (when a fee schedule is
+    /// bound); `without_commission` turns it off.
+    read_commission: bool,
+    /// Whether this cycle reads the instrument rules; `without_rules`
+    /// turns it off.
+    read_rules: bool,
+    proof: Answers,
+    before: Answers,
+    after: Answers,
+    lookup_answers: Answers,
+    open_orders_read: bool,
+    /// History pagers in flight, at most one per kind.
+    pagers: Vec<Pager>,
+    /// Evidence hashes of completed history shards, by plan position.
+    history_hashes: BTreeMap<usize, Vec<String>>,
+    /// Plan position of each pager in flight.
+    pager_slots: Vec<usize>,
 }
 /// Private source cursors (kernel frame counts) of `state`, excluding the
 /// recovery's own history source.
@@ -215,7 +378,7 @@ impl Recovery {
         binding.validate()?;
         Ok(Self {
             policy,
-            stage: Stage::Instrument,
+            stage: Stage::Proof,
             started_ns,
             end_ms,
             account_config: None,
@@ -225,7 +388,6 @@ impl Recovery {
             account_after: None,
             positions_after: None,
             plan: None,
-            pager: None,
             lookups: None,
             lookup_orders: vec![],
             order_rows: vec![],
@@ -237,9 +399,57 @@ impl Recovery {
             watermarks_before: None,
             transport_after_reads: None,
             incomplete: BTreeSet::new(),
+            read_commission: true,
+            read_rules: true,
+            proof: vec![],
+            before: vec![],
+            after: vec![],
+            lookup_answers: vec![],
+            open_orders_read: false,
+            pagers: vec![],
+            history_hashes: BTreeMap::new(),
+            pager_slots: vec![],
         })
     }
+    /// This cycle does not read the instrument rules: a recent cycle proved
+    /// them (`LightPolicy::commission_refresh_ms`). A rule change in between
+    /// can only make the venue refuse an order (a filter violation), never
+    /// let one through.
+    pub fn without_rules(mut self) -> Self {
+        self.read_rules = false;
+        self
+    }
+    /// Whether this cycle reads the instrument rules.
+    pub fn reads_rules(&self) -> bool {
+        self.read_rules
+    }
+    /// This cycle does not read the commission rate: a recent one proved the
+    /// bound fee schedule (`LightPolicy::commission_refresh_ms`).
+    pub fn without_commission(mut self) -> Self {
+        self.read_commission = false;
+        self
+    }
+    /// Whether this cycle reads the commission rate.
+    pub fn reads_commission(&self) -> bool {
+        self.read_commission
+    }
+    /// One step of the cycle: the reads of the current wave are sent or
+    /// collected, and the staged ones started after one commit of their
+    /// attempts (`Io::launch`), whatever the step's outcome.
     pub fn step(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        io: &mut impl Io,
+        strategy_valid_until_ns: Option<u64>,
+    ) -> Result<Progress> {
+        let result = self.step_reads(engine, session, io, strategy_valid_until_ns);
+        let launched = io.launch(engine);
+        let progress = result?;
+        launched?;
+        Ok(progress)
+    }
+    fn step_reads(
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
@@ -258,197 +468,21 @@ impl Recovery {
             return Err("recovery cycle exceeded declared time bound".into());
         }
         let binding = &session.binding.clone();
+        // A wave whose reads all came back at once (a synchronous
+        // transport, or answers already waiting) moves on in the same step;
+        // the commit is judged at a later step, at its own clock reading.
+        if !matches!(self.stage, Stage::Commit | Stage::Done) {
+            loop {
+                let before = std::mem::discriminant(&self.stage);
+                self.read_stage(engine, binding, io)?;
+                if std::mem::discriminant(&self.stage) == before
+                    || matches!(self.stage, Stage::Commit)
+                {
+                    return Ok(Progress::Pending);
+                }
+            }
+        }
         match self.stage {
-            Stage::Instrument => {
-                if self.plan.is_none() {
-                    let since =
-                        history_since(binding.venue, &self.policy, engine.state(), self.end_ms)?;
-                    let mut plan = VecDeque::new();
-                    for kind in [Kind::Orders, Kind::Fills, Kind::Cash] {
-                        for (a, b) in crate::history::windows(binding.venue, since, self.end_ms)? {
-                            plan.push_back((kind, a, b));
-                        }
-                    }
-                    self.plan = Some(plan);
-                }
-                let r = io.query(engine, binding, Query::Instruments, None)?;
-                crate::instrument::validate_orders(
-                    binding,
-                    &r.body,
-                    engine.state().config.maximum_orders,
-                )?;
-                self.hashes.push(crate::hash(&r.body));
-                self.stage = if binding.venue == Venue::Binance {
-                    Stage::AccountConfig
-                } else {
-                    Stage::AccountBefore
-                };
-            }
-            Stage::AccountConfig => {
-                self.config_updates_at_proof = Some(config_updates(engine.state()));
-                self.account_config =
-                    Some(io.query(engine, binding, Query::AccountConfig, None)?);
-                self.stage = Stage::SymbolConfig;
-            }
-            Stage::SymbolConfig => {
-                let symbol = io.query(engine, binding, Query::SymbolConfig, None)?;
-                let account = self
-                    .account_config
-                    .as_ref()
-                    .ok_or("account config absent")?;
-                self.hashes.extend(crate::account::binance_mode(
-                    binding,
-                    &account.body,
-                    &symbol.body,
-                )?);
-                // Without a schedule the fee gate already withholds quotes.
-                self.stage = if binding.contract.fee_schedule.is_some() {
-                    Stage::Commission
-                } else {
-                    Stage::AccountBefore
-                };
-            }
-            Stage::Commission => {
-                let r = io.query(engine, binding, Query::Commission, None)?;
-                let schedule = binding
-                    .contract
-                    .fee_schedule
-                    .as_ref()
-                    .ok_or("fee schedule absent")?;
-                crate::fees::check_schedule(
-                    schedule,
-                    crate::fees::binance_commission(binding, &r.body)?,
-                )?;
-                self.hashes.push(crate::hash(&r.body));
-                self.stage = Stage::AccountBefore;
-            }
-            Stage::AccountBefore => {
-                if self.watermarks_before.is_none() {
-                    self.watermarks_before = Some(private_cursors(engine.state()));
-                }
-                self.account_before = Some(io.query(engine, binding, Query::Account, None)?);
-                self.stage = Stage::PositionsBefore;
-            }
-            Stage::PositionsBefore => {
-                self.positions_before = Some(io.query(engine, binding, Query::Positions, None)?);
-                self.stage = Stage::ActiveOrders;
-            }
-            Stage::ActiveOrders => {
-                let response = io.query(engine, binding, Query::OpenOrders, None)?;
-                self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
-                self.hashes.push(crate::hash(&response.body));
-                self.stage = Stage::History;
-            }
-            Stage::History => {
-                if self.pager.is_none() {
-                    let plan = self.plan.as_mut().ok_or("history plan absent")?;
-                    let Some((kind, since, before)) = plan.pop_front() else {
-                        self.stage = Stage::Lookups;
-                        return Ok(Progress::Pending);
-                    };
-                    self.pager = Some(Pager::new(
-                        binding.clone(),
-                        kind,
-                        since,
-                        before,
-                        self.policy.maximum_pages,
-                    )?);
-                }
-                let pager = self.pager.as_mut().ok_or("history pager absent")?;
-                if !pager.complete && pager.pages >= pager.maximum_pages {
-                    // Read to the page budget, not to the end: the kernel is
-                    // told this kind is not complete and does not reconcile.
-                    self.incomplete.insert(kind_name(pager.kind));
-                    self.pager = None;
-                    return Ok(Progress::Pending);
-                }
-                let rows = io.page(engine, binding, pager)?;
-                match pager.kind {
-                    Kind::Orders => self.order_rows.extend(rows),
-                    Kind::Fills => self.fill_rows.extend(rows),
-                    Kind::Cash => self.cash_rows.extend(rows),
-                }
-                if pager.complete {
-                    self.hashes.extend(pager.evidence_hashes.clone());
-                    self.pager = None;
-                }
-            }
-            Stage::Lookups => {
-                if self.lookups.is_none() {
-                    self.lookups = Some(lookup_candidates(
-                        binding,
-                        engine.state(),
-                        &history_facts::orders(binding, &self.order_rows)?,
-                        &self.active_orders,
-                    )?);
-                }
-                let lookups = self.lookups.as_mut().ok_or("lookups absent")?;
-                let Some(client_id) = lookups.last().cloned() else {
-                    self.stage = Stage::AccountAfter;
-                    return Ok(Progress::Pending);
-                };
-                match io.query(engine, binding, Query::Order, Some(&client_id)) {
-                    Ok(r) => {
-                        for order in crate::reconcile::order_status(binding, &r.body)? {
-                            if order.client_id.as_deref() == Some(client_id.as_str()) {
-                                self.hashes.push(order.evidence_hash.clone());
-                                self.lookup_orders.push(order);
-                            }
-                        }
-                    }
-                    // A rejected/not-found status is no evidence either way; the
-                    // order stays unreconciled and blocks this cycle's commit.
-                    Err(reason) if reason == LOOKUP_REJECTED => {}
-                    Err(reason) => return Err(reason),
-                }
-                lookups.pop();
-            }
-            Stage::AccountAfter => {
-                self.account_after = Some(io.query(engine, binding, Query::Account, None)?);
-                self.stage = Stage::PositionsAfter;
-            }
-            Stage::PositionsAfter => {
-                self.positions_after = Some(io.query(engine, binding, Query::Positions, None)?);
-                self.transport_after_reads = Some(
-                    engine
-                        .state()
-                        .source_sequences
-                        .get("private/transport")
-                        .map_or(0, |(n, _)| *n),
-                );
-                self.stage = Stage::Mark;
-            }
-            Stage::Mark => {
-                let r = io.query(engine, binding, Query::Mark, None)?;
-                self.hashes.push(crate::hash(&r.body));
-                let v: Value =
-                    serde_json::from_slice(&r.body).map_err(|_| "invalid mark response")?;
-                let value = if binding.venue == Venue::Kraken {
-                    let mut it = v["tickers"]
-                        .as_array()
-                        .ok_or("missing tickers")?
-                        .iter()
-                        .filter(|t| {
-                            t["symbol"].as_str() == Some(&binding.contract.identity.instrument)
-                        });
-                    let t = it.next().ok_or("mark instrument missing")?;
-                    if it.next().is_some() {
-                        return Err("duplicate mark instrument".into());
-                    }
-                    &t["markPrice"]
-                } else {
-                    if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
-                        return Err("foreign mark instrument".into());
-                    }
-                    &v["markPrice"]
-                };
-                let mark = crate::decimal(value, binding.contract.units().price_decimals)?;
-                if mark <= 0 {
-                    return Err("invalid mark price".into());
-                }
-                self.mark = Some(mark);
-                self.stage = Stage::Commit;
-            }
             Stage::Commit => {
                 if !session.private_ready() {
                     return Ok(Progress::Pending);
@@ -509,7 +543,12 @@ impl Recovery {
                         orders.push(found.clone());
                     }
                 }
-                let orders = merge_active(orders, &self.active_orders)?;
+                // An order the open orders listed that a later read has
+                // terminal changed during the reads: nothing is committed.
+                let Some(orders) = merge_active(orders, &self.active_orders)? else {
+                    self.stage = Stage::Done;
+                    return Ok(Progress::AccountChanged);
+                };
                 let clients: BTreeMap<_, _> = orders
                     .iter()
                     .filter_map(|o| {
@@ -607,7 +646,7 @@ impl Recovery {
                 }
                 let mut hashes = self.hashes.clone();
                 hashes.extend(before.evidence_hashes);
-                hashes.extend(after.evidence_hashes);
+                hashes.extend(after.evidence_hashes.iter().cloned());
                 let report = session.recover(
                     engine,
                     Coverage {
@@ -661,43 +700,739 @@ impl Recovery {
                                 .ok_or("health TTL overflow")?,
                         )
                         .ok_or("health TTL overflow")?;
-                    let last_private = engine
-                        .state()
-                        .source_sequences
-                        .get("private/transport")
-                        .ok_or("private transport absent")?;
-                    let _ = last_private; // Transport freshness is verified by the service driver.
-                    if strategy_until <= now {
-                        return Err("model/policy permit expired during recovery".into());
-                    }
-                    let version = engine
-                        .state()
-                        .sequence
-                        .checked_add(1)
-                        .ok_or("account fact version overflow")?;
-                    engine.apply(Event::Health(AccountHealth {
-                        observed_ns: now,
-                        valid_until_ns: until,
-                        mark_price: self.mark.ok_or("mark absent")?,
-                        equity: after.equity,
-                        free_margin: after.free_margin,
-                        position_equity: after.position_equity,
-                        reconciled_position: after.position,
-                        facts_version: version,
-                        public_valid_until_ns: public_until,
-                        private_valid_until_ns: private_until,
-                        strategy_valid_until_ns: until.min(strategy_until),
-                        transport_valid_until_ns: public_until.min(private_until),
-                        book_epoch: engine.state().book.epoch,
-                        book_sequence: engine.state().book.sequence,
-                    }))?;
+                    grant_health(
+                        engine,
+                        Grant {
+                            now,
+                            until,
+                            mark: self.mark.ok_or("mark absent")?,
+                            account: &after,
+                            public_until,
+                            private_until,
+                            strategy_until,
+                        },
+                    )?;
                 }
                 self.stage = Stage::Done;
-                return Ok(Progress::Recovered);
+                Ok(Progress::Recovered)
             }
-            Stage::Done => return Ok(Progress::Recovered),
+            Stage::Done => Ok(Progress::Recovered),
+            _ => Ok(Progress::Pending),
         }
-        Ok(Progress::Pending)
+    }
+}
+
+impl Recovery {
+    /// The reads of the current stage; moves to the next stage once they are
+    /// all answered. `Pending` while any is in flight.
+    fn read_stage(
+        &mut self,
+        engine: &mut Engine,
+        binding: &Binding,
+        io: &mut impl Io,
+    ) -> Result<()> {
+        match self.stage {
+            Stage::Proof => {
+                if self.plan.is_none() {
+                    let since =
+                        history_since(binding.venue, &self.policy, engine.state(), self.end_ms)?;
+                    let mut plan = VecDeque::new();
+                    for kind in [Kind::Orders, Kind::Fills, Kind::Cash] {
+                        for (a, b) in crate::history::windows(binding.venue, since, self.end_ms)? {
+                            plan.push_back((kind, a, b));
+                        }
+                    }
+                    self.plan = Some(plan);
+                }
+                let mut queries = vec![];
+                if self.read_rules {
+                    queries.push((Query::Instruments, None));
+                }
+                if binding.venue == Venue::Binance {
+                    if self.config_updates_at_proof.is_none() {
+                        self.config_updates_at_proof = Some(config_updates(engine.state()));
+                    }
+                    queries.push((Query::AccountConfig, None));
+                    queries.push((Query::SymbolConfig, None));
+                    // Without a schedule the fee gate already withholds quotes.
+                    if binding.contract.fee_schedule.is_some() && self.read_commission {
+                        queries.push((Query::Commission, None));
+                    }
+                }
+                if !read_wave(engine, binding, io, &queries, &mut self.proof, |_| false)? {
+                    return Ok(());
+                }
+                let mut at = 0;
+                if self.read_rules {
+                    let r = answered(&self.proof, at)?;
+                    crate::instrument::validate_orders(
+                        binding,
+                        &r.body,
+                        engine.state().config.maximum_orders,
+                    )?;
+                    self.hashes.push(crate::hash(&r.body));
+                    at += 1;
+                }
+                if binding.venue == Venue::Binance {
+                    let account = answered(&self.proof, at)?;
+                    let symbol = answered(&self.proof, at + 1)?;
+                    self.hashes.extend(crate::account::binance_mode(
+                        binding,
+                        &account.body,
+                        &symbol.body,
+                    )?);
+                    self.account_config = Some(account.clone());
+                    at += 2;
+                    if binding.contract.fee_schedule.is_some() && self.read_commission {
+                        let r = answered(&self.proof, at)?;
+                        let schedule = binding
+                            .contract
+                            .fee_schedule
+                            .as_ref()
+                            .ok_or("fee schedule absent")?;
+                        crate::fees::check_schedule(
+                            schedule,
+                            crate::fees::binance_commission(binding, &r.body)?,
+                        )?;
+                        self.hashes.push(crate::hash(&r.body));
+                    }
+                }
+                self.stage = Stage::AccountBefore;
+            }
+            Stage::AccountBefore => {
+                if self.watermarks_before.is_none() {
+                    self.watermarks_before = Some(private_cursors(engine.state()));
+                }
+                let queries = [(Query::Account, None), (Query::Positions, None)];
+                if !read_wave(engine, binding, io, &queries, &mut self.before, |_| false)? {
+                    return Ok(());
+                }
+                self.account_before = Some(answered(&self.before, 0)?.clone());
+                self.positions_before = Some(answered(&self.before, 1)?.clone());
+                self.stage = Stage::Listing;
+            }
+            Stage::Listing => {
+                let mut waiting = false;
+                let mut refused = None;
+                if !self.open_orders_read {
+                    match io.query(engine, binding, Query::OpenOrders, None) {
+                        Ok(response) => {
+                            self.active_orders =
+                                crate::reconcile::open_orders(binding, &response.body)?;
+                            self.hashes.push(crate::hash(&response.body));
+                            self.open_orders_read = true;
+                        }
+                        Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+                        Err(reason) if crate::driver::budget_refused(&reason) => {
+                            refused = Some(reason)
+                        }
+                        Err(reason) => return Err(reason),
+                    }
+                }
+                // The history only after the open-orders snapshot is in.
+                if !self.open_orders_read {
+                    if let Some(reason) = refused
+                        && !waiting
+                    {
+                        return Err(reason);
+                    }
+                    return Ok(());
+                }
+                // One pager per kind at a time; each kind's shards in order.
+                let plan: Vec<_> = self
+                    .plan
+                    .as_ref()
+                    .ok_or("history plan absent")?
+                    .iter()
+                    .copied()
+                    .collect();
+                for (slot, (kind, since, before)) in plan.into_iter().enumerate() {
+                    if self.pager_slots.contains(&slot)
+                        || self.history_hashes.contains_key(&slot)
+                        || self
+                            .pagers
+                            .iter()
+                            .any(|p| kind_name(p.kind) == kind_name(kind))
+                    {
+                        continue;
+                    }
+                    // Earlier shards of this kind are done (one at a time).
+                    self.pagers.push(Pager::new(
+                        binding.clone(),
+                        kind,
+                        since,
+                        before,
+                        self.policy.maximum_pages,
+                    )?);
+                    self.pager_slots.push(slot);
+                }
+                let mut index = 0;
+                while index < self.pagers.len() {
+                    let slot = self.pager_slots[index];
+                    let pager = &mut self.pagers[index];
+                    if !pager.complete && pager.pages >= pager.maximum_pages {
+                        // Read to the page budget, not to the end: the kernel
+                        // is told this kind is not complete and does not
+                        // reconcile.
+                        self.incomplete.insert(kind_name(pager.kind));
+                        self.history_hashes.insert(slot, vec![]);
+                        self.pagers.remove(index);
+                        self.pager_slots.remove(index);
+                        continue;
+                    }
+                    if refused.is_some() {
+                        index += 1;
+                        continue;
+                    }
+                    match io.page(engine, binding, pager) {
+                        Ok(rows) => {
+                            match pager.kind {
+                                Kind::Orders => self.order_rows.extend(rows),
+                                Kind::Fills => self.fill_rows.extend(rows),
+                                Kind::Cash => self.cash_rows.extend(rows),
+                            }
+                            if pager.complete {
+                                self.history_hashes
+                                    .insert(slot, pager.evidence_hashes.clone());
+                                self.pagers.remove(index);
+                                self.pager_slots.remove(index);
+                                continue;
+                            }
+                            // Its next page goes at the next step.
+                            waiting = true;
+                        }
+                        Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+                        Err(reason) if crate::driver::budget_refused(&reason) => {
+                            refused = Some(reason)
+                        }
+                        Err(reason) => return Err(reason),
+                    }
+                    index += 1;
+                }
+                if let Some(reason) = refused
+                    && !waiting
+                {
+                    return Err(reason);
+                }
+                let shards = self.plan.as_ref().map_or(0, VecDeque::len);
+                if !self.open_orders_read || self.history_hashes.len() < shards {
+                    return Ok(());
+                }
+                for hashes in std::mem::take(&mut self.history_hashes).into_values() {
+                    self.hashes.extend(hashes);
+                }
+                self.stage = Stage::Lookups;
+            }
+            Stage::Lookups => {
+                if self.lookups.is_none() {
+                    self.lookups = Some(lookup_candidates(
+                        binding,
+                        engine.state(),
+                        &history_facts::orders(binding, &self.order_rows)?,
+                        &self.active_orders,
+                    )?);
+                }
+                let queries: Vec<_> = self
+                    .lookups
+                    .as_ref()
+                    .ok_or("lookups absent")?
+                    .iter()
+                    .map(|client_id| (Query::Order, Some(client_id.clone())))
+                    .collect();
+                // A rejected/not-found status is no evidence either way; the
+                // order stays unreconciled and blocks this cycle's commit.
+                if !read_wave(
+                    engine,
+                    binding,
+                    io,
+                    &queries,
+                    &mut self.lookup_answers,
+                    |r| r == LOOKUP_REJECTED,
+                )? {
+                    return Ok(());
+                }
+                for (answer, (_, client_id)) in self.lookup_answers.iter().zip(&queries) {
+                    let (Some(Ok(r)), Some(client_id)) = (answer, client_id) else {
+                        continue;
+                    };
+                    for order in crate::reconcile::order_status(binding, &r.body)? {
+                        if order.client_id.as_deref() == Some(client_id.as_str()) {
+                            self.hashes.push(order.evidence_hash.clone());
+                            self.lookup_orders.push(order);
+                        }
+                    }
+                }
+                self.stage = Stage::AccountAfter;
+            }
+            Stage::AccountAfter => {
+                let queries = [
+                    (Query::Account, None),
+                    (Query::Positions, None),
+                    (Query::Mark, None),
+                ];
+                let done = read_wave(engine, binding, io, &queries, &mut self.after, |_| false)?;
+                // The private transport cursor once both account reads are
+                // in: the commit waits for a frame after it.
+                if self.transport_after_reads.is_none()
+                    && self.after.first().is_some_and(Option::is_some)
+                    && self.after.get(1).is_some_and(Option::is_some)
+                {
+                    self.transport_after_reads = Some(
+                        engine
+                            .state()
+                            .source_sequences
+                            .get("private/transport")
+                            .map_or(0, |(n, _)| *n),
+                    );
+                }
+                if !done {
+                    return Ok(());
+                }
+                self.account_after = Some(answered(&self.after, 0)?.clone());
+                self.positions_after = Some(answered(&self.after, 1)?.clone());
+                let mark = answered(&self.after, 2)?;
+                self.hashes.push(crate::hash(&mark.body));
+                self.mark = Some(decode_mark(binding, &mark.body)?);
+                self.stage = Stage::Commit;
+            }
+            Stage::Commit | Stage::Done => {}
+        }
+        Ok(())
+    }
+}
+
+fn decode_mark(binding: &Binding, body: &[u8]) -> Result<i64> {
+    let v: Value = serde_json::from_slice(body).map_err(|_| "invalid mark response")?;
+    let value = if binding.venue == Venue::Kraken {
+        let mut it = v["tickers"]
+            .as_array()
+            .ok_or("missing tickers")?
+            .iter()
+            .filter(|t| t["symbol"].as_str() == Some(&binding.contract.identity.instrument));
+        let t = it.next().ok_or("mark instrument missing")?;
+        if it.next().is_some() {
+            return Err("duplicate mark instrument".into());
+        }
+        &t["markPrice"]
+    } else {
+        if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
+            return Err("foreign mark instrument".into());
+        }
+        &v["markPrice"]
+    };
+    let mark = crate::decimal(value, binding.contract.units().price_decimals)?;
+    if mark <= 0 {
+        return Err("invalid mark price".into());
+    }
+    Ok(mark)
+}
+/// The account health a clean cycle grants.
+struct Grant<'a> {
+    now: u64,
+    /// End of the account health itself.
+    until: u64,
+    mark: i64,
+    account: &'a account::Observation,
+    public_until: u64,
+    private_until: u64,
+    strategy_until: u64,
+}
+fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
+    let Grant {
+        now,
+        until,
+        mark,
+        account,
+        public_until,
+        private_until,
+        strategy_until,
+    } = grant;
+    // Transport freshness is verified by the service driver.
+    engine
+        .state()
+        .source_sequences
+        .get("private/transport")
+        .ok_or("private transport absent")?;
+    if strategy_until <= now {
+        return Err("model/policy permit expired during recovery".into());
+    }
+    let version = engine
+        .state()
+        .sequence
+        .checked_add(1)
+        .ok_or("account fact version overflow")?;
+    engine.apply(Event::Health(AccountHealth {
+        observed_ns: now,
+        valid_until_ns: until,
+        mark_price: mark,
+        equity: account.equity,
+        free_margin: account.free_margin,
+        position_equity: account.position_equity,
+        reconciled_position: account.position,
+        facts_version: version,
+        public_valid_until_ns: public_until,
+        private_valid_until_ns: private_until,
+        strategy_valid_until_ns: until.min(strategy_until),
+        transport_valid_until_ns: public_until.min(private_until),
+        book_epoch: engine.state().book.epoch,
+        book_sequence: engine.state().book.sequence,
+    }))?;
+    Ok(())
+}
+
+/// Why a light refresh cannot renew account health now: a full
+/// reconciliation is needed instead. `Ok` when it can.
+///
+/// A light refresh proves only the current state. It renews health only
+/// while: light refreshes are configured; the kernel's last reconciliation
+/// was a full one without issues, completed less than `full_refresh_ms`
+/// ago and, with one cycle to spare, less than `full_valid_ms` ago; no
+/// halt a full reconciliation clears is latched (`reconciliation_required`,
+/// `account_refresh_required`, private stream gap, loss, unanchored or
+/// missing snapshot, account modes unproven, recovery not converging, and
+/// the restart halts `Session::reconcile_clears` names); and the private
+/// stream is ready. A private stream gap therefore never renews health by
+/// a light refresh: every gap latches one of those halts until a full
+/// reconciliation clears it.
+pub fn refresh_refusal(
+    state: &mm_core::engine::State,
+    session: &Session,
+    policy: &Policy,
+    now_ns: u64,
+) -> std::result::Result<(), String> {
+    let light = policy
+        .light
+        .as_ref()
+        .ok_or("light refreshes are not configured")?;
+    for halt in std::iter::once("reconciliation_required").chain(session.reconcile_clears()) {
+        if state.halted.contains(halt) {
+            return Err(format!("halt {halt} needs a full reconciliation"));
+        }
+    }
+    let report = state
+        .recovery
+        .as_ref()
+        .filter(|r| r.issues.is_empty())
+        .ok_or("no clean full reconciliation")?;
+    let ms = |v: u64| v.saturating_mul(1_000_000);
+    let age = now_ns.saturating_sub(report.completed_ns);
+    if now_ns < report.completed_ns || age >= ms(light.full_refresh_ms) {
+        return Err("a full reconciliation is due".into());
+    }
+    if age.saturating_add(ms(policy.maximum_cycle_ms)) >= ms(light.full_valid_ms) {
+        return Err("the last full reconciliation is too old for a light refresh".into());
+    }
+    if !session.private_ready() {
+        return Err("private stream not ready".into());
+    }
+    Ok(())
+}
+/// End of a light refresh's account health: `health_ttl_ms` from `now_ns`,
+/// but never past `full_valid_ms` after the last clean full reconciliation
+/// completed (`full_completed_ns`).
+pub fn light_health_until(now_ns: u64, policy: &Policy, full_completed_ns: u64) -> Result<u64> {
+    let light = policy
+        .light
+        .as_ref()
+        .ok_or("light refreshes are not configured")?;
+    let ttl = now_ns
+        .checked_add(
+            policy
+                .health_ttl_ms
+                .checked_mul(1_000_000)
+                .ok_or("health TTL overflow")?,
+        )
+        .ok_or("health TTL overflow")?;
+    let cap = full_completed_ns
+        .checked_add(
+            light
+                .full_valid_ms
+                .checked_mul(1_000_000)
+                .ok_or("full validity overflow")?,
+        )
+        .ok_or("full validity overflow")?;
+    Ok(ttl.min(cap))
+}
+/// Private account cursors (kernel frame counts) of `state`: the private
+/// sources that carry account, order and fill events, not the transport
+/// heartbeat and not the recovery's own history.
+fn account_cursors(state: &mm_core::engine::State) -> BTreeMap<String, u64> {
+    let mut cursors = private_cursors(state);
+    cursors.remove("private/transport");
+    cursors
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshProgress {
+    Pending,
+    /// The current state agrees with the kernel; health was renewed (when
+    /// a strategy permit was given).
+    Renewed,
+    /// A full reconciliation is needed. When the refresh found a
+    /// difference with the kernel (or account activity during its reads)
+    /// it latched `account_refresh_required` first, so no new risk follows
+    /// before the full reconciliation.
+    Escalate(String),
+}
+#[derive(Clone, Copy)]
+enum RefreshStage {
+    /// Together: account, positions, open orders and the mark.
+    Reads,
+    Commit,
+    Done,
+}
+/// One light refresh: the current-state reads only (account, positions,
+/// open orders, mark; `LIGHT_QUERIES_PER_REFRESH`), compared with the
+/// kernel. No history, fees, funding, account modes or rules are read, and
+/// nothing is applied to the kernel but the renewed health or the latch.
+/// The invariants: a difference latches `account_refresh_required` and
+/// escalates; any private account event between the first read and the
+/// commit escalates the same way; the commit waits for a private frame
+/// after the reads, as a full cycle does; nothing is renewed while a full
+/// reconciliation is needed (`refresh_refusal`); and the renewed health
+/// ends no later than `full_valid_ms` after the last full reconciliation
+/// (`light_health_until`).
+pub struct Refresh {
+    policy: Policy,
+    stage: RefreshStage,
+    started_ns: u64,
+    account: Option<Response>,
+    positions: Option<Response>,
+    active_orders: Vec<crate::private::Order>,
+    hashes: Vec<String>,
+    mark: Option<i64>,
+    cursors_before: Option<BTreeMap<String, u64>>,
+    transport_after_reads: Option<u64>,
+    answers: Answers,
+}
+impl Refresh {
+    pub fn new(binding: &Binding, policy: Policy, started_ns: u64) -> Result<Self> {
+        policy.validate()?;
+        binding.validate()?;
+        if policy.light.is_none() {
+            return Err("light refreshes are not configured".into());
+        }
+        Ok(Self {
+            policy,
+            stage: RefreshStage::Reads,
+            started_ns,
+            account: None,
+            positions: None,
+            active_orders: vec![],
+            hashes: vec![],
+            mark: None,
+            cursors_before: None,
+            transport_after_reads: None,
+            answers: vec![],
+        })
+    }
+    fn escalate(engine: &mut Engine, reason: String) -> Result<RefreshProgress> {
+        engine.apply(Event::Trip {
+            reason: "account_refresh_required".into(),
+        })?;
+        Ok(RefreshProgress::Escalate(reason))
+    }
+    /// One step; the staged reads are started after one commit of their
+    /// attempts (`Io::launch`), whatever the step's outcome.
+    pub fn step(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        io: &mut impl Io,
+        strategy_valid_until_ns: Option<u64>,
+    ) -> Result<RefreshProgress> {
+        let result = self.step_reads(engine, session, io, strategy_valid_until_ns);
+        let launched = io.launch(engine);
+        let progress = result?;
+        launched?;
+        Ok(progress)
+    }
+    fn step_reads(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        io: &mut impl Io,
+        strategy_valid_until_ns: Option<u64>,
+    ) -> Result<RefreshProgress> {
+        let now = io.now_ns()?;
+        if now < self.started_ns
+            || now - self.started_ns
+                > self
+                    .policy
+                    .maximum_cycle_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("recovery deadline overflow")?
+        {
+            return Err("recovery cycle exceeded declared time bound".into());
+        }
+        let binding = &session.binding.clone();
+        match self.stage {
+            RefreshStage::Reads => {
+                if self.cursors_before.is_none() {
+                    if let Err(reason) = refresh_refusal(engine.state(), session, &self.policy, now)
+                    {
+                        self.stage = RefreshStage::Done;
+                        return Ok(RefreshProgress::Escalate(reason));
+                    }
+                    self.cursors_before = Some(account_cursors(engine.state()));
+                }
+                let queries = [
+                    (Query::Account, None),
+                    (Query::Positions, None),
+                    (Query::OpenOrders, None),
+                    (Query::Mark, None),
+                ];
+                let done = read_wave(engine, binding, io, &queries, &mut self.answers, |_| false)?;
+                // The private transport cursor once the account reads are
+                // in: the commit waits for a frame after it.
+                if self.transport_after_reads.is_none()
+                    && self.answers.iter().take(3).all(Option::is_some)
+                {
+                    self.transport_after_reads = Some(
+                        engine
+                            .state()
+                            .source_sequences
+                            .get("private/transport")
+                            .map_or(0, |(n, _)| *n),
+                    );
+                }
+                if !done {
+                    return Ok(RefreshProgress::Pending);
+                }
+                self.account = Some(answered(&self.answers, 0)?.clone());
+                self.positions = Some(answered(&self.answers, 1)?.clone());
+                let response = answered(&self.answers, 2)?;
+                self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
+                self.hashes.push(crate::hash(&response.body));
+                let r = answered(&self.answers, 3)?;
+                self.hashes.push(crate::hash(&r.body));
+                self.mark = Some(decode_mark(binding, &r.body)?);
+                self.stage = RefreshStage::Commit;
+            }
+            RefreshStage::Commit => {
+                if !session.private_ready() {
+                    return Ok(RefreshProgress::Pending);
+                }
+                // A halt latched during the reads (a private gap, an
+                // account event) needs the full reconciliation it names.
+                if let Err(reason) = refresh_refusal(engine.state(), session, &self.policy, now) {
+                    self.stage = RefreshStage::Done;
+                    return Ok(RefreshProgress::Escalate(reason));
+                }
+                let before = self
+                    .cursors_before
+                    .as_ref()
+                    .ok_or("pre-read cursors absent")?;
+                if account_cursors(engine.state()) != *before {
+                    self.stage = RefreshStage::Done;
+                    return Self::escalate(
+                        engine,
+                        "private account event during the light refresh".into(),
+                    );
+                }
+                let transport_after = self
+                    .transport_after_reads
+                    .ok_or("post-read transport cursor absent")?;
+                let watermarks = overlap_watermarks(before, transport_after)?;
+                if engine
+                    .state()
+                    .source_sequences
+                    .get("private/transport")
+                    .is_none_or(|(n, _)| *n < watermarks["private/transport"])
+                {
+                    return Ok(RefreshProgress::Pending);
+                }
+                let ttl = self
+                    .policy
+                    .health_ttl_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("transport TTL overflow")?;
+                let Some((public_until, private_until)) = session.transport_deadlines(ttl) else {
+                    return Ok(RefreshProgress::Pending);
+                };
+                if now >= public_until || now >= private_until {
+                    return Ok(RefreshProgress::Pending);
+                }
+                let observed = account::decode(
+                    binding,
+                    &self.account.as_ref().ok_or("account absent")?.body,
+                    &self.positions.as_ref().ok_or("positions absent")?.body,
+                )?;
+                let (own, external): (Vec<_>, Vec<_>) =
+                    self.active_orders.iter().cloned().partition(|o| {
+                        o.client_id
+                            .as_deref()
+                            .is_some_and(|c| binding.order_id(c).is_ok())
+                    });
+                self.stage = RefreshStage::Done;
+                if !external.is_empty() {
+                    return Self::escalate(
+                        engine,
+                        "an open order this system did not place".into(),
+                    );
+                }
+                let mut hashes = self.hashes.clone();
+                hashes.extend(observed.evidence_hashes.iter().cloned());
+                // A comparison only: the snapshot is never applied, so it
+                // claims no history coverage in the WAL. The completeness
+                // flags are set so that only state differences are reported.
+                let snapshot = crate::reconcile::snapshot(
+                    binding,
+                    engine.state(),
+                    Coverage {
+                        started_ns: self.started_ns,
+                        completed_ns: now,
+                        private_watermarks: watermarks,
+                        fills_complete: true,
+                        cash_complete: true,
+                        orders_complete: true,
+                        equivalent_cash: observed.equivalent_cash,
+                        equivalent_cash_tolerance: observed.equivalent_cash_tolerance,
+                        position: observed.position,
+                        evidence_hashes: hashes,
+                    },
+                    &own,
+                );
+                let issues =
+                    match snapshot.and_then(|s| mm_core::recovery::reconcile(engine.state(), &s)) {
+                        Ok(report) => report.issues,
+                        Err(reason) => vec![reason],
+                    };
+                if !issues.is_empty() {
+                    return Self::escalate(
+                        engine,
+                        format!(
+                            "light refresh differs from the kernel: {}",
+                            issues.join(", ")
+                        ),
+                    );
+                }
+                if let Some(strategy_until) = strategy_valid_until_ns {
+                    let full = engine
+                        .state()
+                        .recovery
+                        .as_ref()
+                        .ok_or("no full reconciliation")?
+                        .completed_ns;
+                    grant_health(
+                        engine,
+                        Grant {
+                            now,
+                            until: light_health_until(now, &self.policy, full)?,
+                            mark: self.mark.ok_or("mark absent")?,
+                            account: &observed,
+                            public_until,
+                            private_until,
+                            strategy_until,
+                        },
+                    )?;
+                }
+                return Ok(RefreshProgress::Renewed);
+            }
+            RefreshStage::Done => {
+                return Err("light refresh already finished".into());
+            }
+        }
+        Ok(RefreshProgress::Pending)
     }
 }
 
@@ -752,10 +1487,15 @@ fn close_venue_terminated(
 /// of treating absence as cancel. A terminal history order (e.g. a rejected
 /// placement) that shares a client id with a different live order would let
 /// recovery confirm the wrong one, so that is a contradiction too.
+///
+/// The live snapshot is read before the history and the individual lookups.
+/// The same order live in it and terminal in a later read (cancelled,
+/// filled or expired between the two reads) is the account changing during
+/// the cycle, not a contradiction: `None`, and the cycle commits nothing.
 fn merge_active(
     mut orders: Vec<crate::private::Order>,
     active: &[crate::private::Order],
-) -> Result<Vec<crate::private::Order>> {
+) -> Result<Option<Vec<crate::private::Order>>> {
     for active in active {
         if orders.iter().any(|o| {
             o.terminal
@@ -770,14 +1510,14 @@ fn merge_active(
             .find(|o| o.exchange_order_id == active.exchange_order_id)
         {
             if old.terminal {
-                return Err("active order conflicts with terminal history".into());
+                return Ok(None);
             }
             *old = active.clone();
         } else {
             orders.push(active.clone());
         }
     }
-    Ok(orders)
+    Ok(Some(orders))
 }
 
 #[cfg(test)]
@@ -807,10 +1547,17 @@ mod merge_tests {
         let history = vec![order("u-a", "a", false), order("u-old", "b", true)];
         let mut live = order("u-a", "a", false);
         live.filled = 1;
-        let merged = merge_active(history, &[live, order("u-c", "c", false)]).unwrap();
+        let merged = merge_active(history, &[live, order("u-c", "c", false)])
+            .unwrap()
+            .unwrap();
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].filled, 1);
-        assert!(merge_active(vec![order("u-a", "a", true)], &[order("u-a", "a", false)]).is_err());
+    }
+    #[test]
+    fn an_order_live_in_the_snapshot_and_terminal_in_a_later_read_changed_during_the_cycle() {
+        let merged =
+            merge_active(vec![order("u-a", "a", true)], &[order("u-a", "a", false)]).unwrap();
+        assert!(merged.is_none());
     }
 }
 
@@ -1006,6 +1753,7 @@ mod tests {
             refresh_ms: 1,
             health_ttl_ms: 2,
             maximum_cycle_ms: 1,
+            light: None,
         };
         let end = 1_010 * day;
         assert_eq!(
@@ -1032,7 +1780,7 @@ mod tests {
         let late = Policy {
             retained_since_ms: 1_100 * day,
             inception_ms: 1_100 * day,
-            ..policy
+            ..policy.clone()
         };
         // A watermark older than a re-baselined inception clamps to inception.
         assert_eq!(
@@ -1123,5 +1871,161 @@ mod venue_close_tests {
                 "{pending:?} {records:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    //! Review 7 (C1): the full-reconciliation interval bounds light
+    //! refreshes. In-process state only; not verified live.
+    use super::*;
+    use mm_core::engine::State;
+
+    const S: u64 = 1_000_000_000;
+
+    fn policy() -> Policy {
+        Policy {
+            inception_ms: 0,
+            retained_since_ms: 0,
+            maximum_pages: 10,
+            refresh_ms: 1_000,
+            health_ttl_ms: 5_000,
+            maximum_cycle_ms: 1_400,
+            light: Some(LightPolicy {
+                full_refresh_ms: 30_000,
+                full_spacing_ms: 10_000,
+                full_valid_ms: 35_000,
+                commission_refresh_ms: 600_000,
+            }),
+        }
+    }
+    /// A kernel whose last full reconciliation completed cleanly at
+    /// `completed_ns`, and a session with its private stream up.
+    fn reconciled(dir: &std::path::Path, completed_ns: u64) -> (Engine, Session) {
+        let v: Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
+        let mut state = State::new(serde_json::from_value(v["core"].clone()).unwrap()).unwrap();
+        state.halted.clear();
+        state.recovery = Some(mm_core::recovery::Report {
+            snapshot_hash: "a".repeat(64),
+            completed_ns,
+            issues: vec![],
+        });
+        state.clock_ns = completed_ns;
+        let mut engine = Engine::from_state(&dir.join("core.wal"), state, 1 << 20).unwrap();
+        binding.bind_engine(&mut engine).unwrap();
+        let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+        session.transport(&mut engine, true, completed_ns).unwrap();
+        (engine, session)
+    }
+
+    /// Light refreshes stop once the full reconciliation is due
+    /// (`full_refresh_ms`) or too old to finish one more cycle within
+    /// `full_valid_ms`; their health never outlasts `full_valid_ms` after it.
+    #[test]
+    fn the_full_interval_bounds_light_refreshes_and_their_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = 100 * S;
+        let (engine, session) = reconciled(dir.path(), full);
+        let mut p = policy();
+        p.validate().unwrap();
+        let state = engine.state();
+        assert!(refresh_refusal(state, &session, &p, full + S).is_ok());
+        assert!(refresh_refusal(state, &session, &p, full + 29 * S).is_ok());
+        let due = refresh_refusal(state, &session, &p, full + 30 * S).unwrap_err();
+        assert!(due.contains("full reconciliation is due"), "{due}");
+        // Health of a refresh: five seconds, then capped at 35 s after it.
+        assert_eq!(
+            light_health_until(full + S, &p, full).unwrap(),
+            full + 6 * S
+        );
+        assert_eq!(
+            light_health_until(full + 29 * S, &p, full).unwrap(),
+            full + 34 * S
+        );
+        assert_eq!(
+            light_health_until(full + 31 * S, &p, full).unwrap(),
+            full + 35 * S
+        );
+        // Too old to fit one more cycle before the cap.
+        p.light.as_mut().unwrap().full_refresh_ms = 40_000;
+        let old = refresh_refusal(state, &session, &p, full + 33_700_000_000).unwrap_err();
+        assert!(old.contains("too old"), "{old}");
+        assert!(refresh_refusal(state, &session, &p, full + 33_500_000_000).is_ok());
+        // No clean full reconciliation, or none configured.
+        assert!(
+            refresh_refusal(
+                state,
+                &session,
+                &Policy {
+                    light: None,
+                    ..policy()
+                },
+                full + S
+            )
+            .is_err()
+        );
+    }
+
+    /// The halts a full reconciliation clears refuse a light refresh;
+    /// operator halts it cannot clear (margin_call) do not.
+    #[test]
+    fn halts_a_full_reconciliation_clears_refuse_a_light_refresh() {
+        for halt in [
+            "reconciliation_required",
+            "account_refresh_required",
+            "private_stream_gap",
+            "private_connection_lost",
+            "private_sequence_unanchored",
+            "private_snapshot_missing",
+            "private_evidence_invalid",
+            crate::session::ACCOUNT_MODE_HALT,
+            crate::driver::RECOVERY_NOT_CONVERGING_HALT,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut engine, session) = reconciled(dir.path(), 100 * S);
+            engine
+                .apply(Event::Trip {
+                    reason: halt.into(),
+                })
+                .unwrap();
+            let refused =
+                refresh_refusal(engine.state(), &session, &policy(), 101 * S).unwrap_err();
+            assert!(refused.contains(halt), "{refused}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, session) = reconciled(dir.path(), 100 * S);
+        engine
+            .apply(Event::Trip {
+                reason: crate::session::MARGIN_CALL_HALT.into(),
+            })
+            .unwrap();
+        assert!(refresh_refusal(engine.state(), &session, &policy(), 101 * S).is_ok());
+    }
+
+    /// The light policy's own bounds, each named when broken.
+    #[test]
+    fn light_policy_bounds_are_checked() {
+        let mut p = policy();
+        p.validate().unwrap();
+        let light = p.light.as_mut().unwrap();
+        light.full_valid_ms = 34_999;
+        let error = p.validate().unwrap_err();
+        assert!(error.contains("full_valid_ms (34999)"), "{error}");
+        let mut p = policy();
+        p.light.as_mut().unwrap().full_spacing_ms = 1_000;
+        assert!(p.validate().unwrap_err().contains("full_spacing_ms (1000)"));
+        let mut p = policy();
+        p.light.as_mut().unwrap().full_refresh_ms = 9_999;
+        assert!(p.validate().unwrap_err().contains("full_refresh_ms (9999)"));
+        let mut p = policy();
+        p.light.as_mut().unwrap().commission_refresh_ms = 9_999;
+        assert!(p.validate().unwrap_err().contains("commission_refresh_ms"));
+        let mut p = policy();
+        let light = p.light.as_mut().unwrap();
+        light.full_refresh_ms = MAXIMUM_FULL_VALID_MS;
+        light.full_valid_ms = MAXIMUM_FULL_VALID_MS + 5_000;
+        assert!(p.validate().is_err());
     }
 }

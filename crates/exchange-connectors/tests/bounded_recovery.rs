@@ -3,7 +3,7 @@
 
 use exchange_connectors::{
     Environment, Result, Venue,
-    auto_recovery::{Io, Policy, Progress, Recovery},
+    auto_recovery::{Io, Policy, Progress, Recovery, Refresh, RefreshProgress},
     execution::Binding,
     history::Pager,
     rest::{Query, Response},
@@ -140,6 +140,7 @@ fn policy() -> Policy {
         refresh_ms: 1000,
         health_ttl_ms: 60_000,
         maximum_cycle_ms: 60_000,
+        light: None,
     }
 }
 
@@ -712,4 +713,180 @@ fn the_overlap_requires_one_private_frame_after_the_reads() {
     let w = exchange_connectors::auto_recovery::overlap_watermarks(&before, 6).unwrap();
     assert_eq!(w["private/transport"], 7);
     assert_eq!(w["private/fills"], 2);
+}
+
+/// `policy()` with light refreshes between full cycles.
+fn light_policy() -> Policy {
+    Policy {
+        light: Some(exchange_connectors::auto_recovery::LightPolicy {
+            full_refresh_ms: 61_000,
+            full_spacing_ms: 61_000,
+            full_valid_ms: 121_000,
+            commission_refresh_ms: 61_000,
+        }),
+        ..policy()
+    }
+}
+
+/// One light refresh, a second after the last full cycle; returns its
+/// outcome and the requests it made.
+fn refresh(
+    engine: &mut Engine,
+    session: &mut Session,
+    io: &mut Venue0,
+) -> Result<(RefreshProgress, Vec<Logged>)> {
+    io.now_ns += 1_000_000_000;
+    session.transport(engine, true, io.now_ns)?;
+    session.transport(engine, false, io.now_ns)?;
+    io.log.clear();
+    let mut refresh = Refresh::new(&binding(), light_policy(), io.now_ns)?;
+    for _ in 0..10_000 {
+        match refresh.step(engine, session, io, None)? {
+            RefreshProgress::Pending => {
+                if std::mem::take(&mut io.reads_done) && io.heartbeat_after_reads {
+                    session.transport(engine, true, io.now_ns)?;
+                }
+            }
+            done => return Ok((done, std::mem::take(&mut io.log))),
+        }
+    }
+    Err("light refresh did not finish".into())
+}
+
+/// Review 7 (C1): a light refresh reads only the current state (account,
+/// positions, open orders, mark) and, when it agrees with the kernel after
+/// a clean full cycle, commits nothing but the renewal. Synthetic venue.
+#[test]
+fn a_light_refresh_reads_only_the_current_state() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+    let report = engine.state().recovery.clone().unwrap();
+    let (progress, log) = refresh(&mut engine, &mut session, &mut io).unwrap();
+    assert_eq!(progress, RefreshProgress::Renewed);
+    let paths: Vec<_> = log.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(paths, ["Account", "Positions", "OpenOrders", "Mark"]);
+    // No reconciliation or watermark is written by it.
+    let after = engine.state().recovery.clone().unwrap();
+    assert_eq!(after.snapshot_hash, report.snapshot_hash);
+    assert!(
+        engine.state().halted.is_empty(),
+        "{:?}",
+        engine.state().halted
+    );
+}
+
+/// Review 7 (C1): a light refresh that finds the venue's account different
+/// from the kernel's latches `account_refresh_required` (no new risk) and
+/// escalates; the next light refresh then refuses before any read, so only
+/// a full reconciliation can clear it. Synthetic venue.
+#[test]
+fn a_light_refresh_that_finds_a_difference_latches_and_escalates() {
+    for (name, change) in [
+        ("equivalent_cash_difference", 0),
+        ("position_difference", 1),
+        ("missing_known_order", 2),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (mut engine, mut session) = setup(&dir);
+        let mut io = venue();
+        round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+        match change {
+            // Cash moved at the venue without a private event.
+            0 => io.wallet_atoms += 1,
+            1 => io.position = Some(("0.001", "100.0")),
+            // An open order the kernel does not know is live elsewhere: a
+            // venue order of ours the kernel believes live is missing.
+            _ => {
+                let mut state = engine.state().clone();
+                let mut order = mm_core::orders::Order::new(1, 1000).unwrap();
+                order.pending = mm_core::orders::Pending::None;
+                state.orders.insert(
+                    7,
+                    mm_core::engine::ManagedOrder {
+                        order,
+                        generation: 1,
+                        price: 1000,
+                        reduce_only: false,
+                    },
+                );
+                drop(engine);
+                engine = Engine::from_state(&dir.path().join("c2.wal"), state, 1 << 22).unwrap();
+                binding().bind_engine(&mut engine).unwrap();
+            }
+        }
+        let (progress, _) = refresh(&mut engine, &mut session, &mut io).unwrap();
+        let RefreshProgress::Escalate(reason) = progress else {
+            panic!("{name}: {progress:?}");
+        };
+        assert!(reason.contains(name), "{name}: {reason}");
+        assert!(
+            engine.state().halted.contains("account_refresh_required"),
+            "{name}"
+        );
+        assert!(engine.state().health.is_none());
+        let (progress, log) = refresh(&mut engine, &mut session, &mut io).unwrap();
+        assert!(
+            matches!(&progress, RefreshProgress::Escalate(r) if r.contains("account_refresh_required")),
+            "{progress:?}"
+        );
+        assert!(log.is_empty(), "refused before any read: {log:?}");
+    }
+}
+
+/// Review 7 (C1): a private stream gap never renews by a light refresh.
+/// Every gap (loss, sequence gap, unanchored delta, missing snapshot) and
+/// an account event latch a halt that only a full reconciliation clears;
+/// while one is latched a light refresh refuses before any read. An
+/// account event during the reads escalates too. Synthetic venue.
+#[test]
+fn a_private_stream_gap_is_never_renewed_by_a_light_refresh() {
+    for halt in [
+        "private_connection_lost",
+        "private_stream_gap",
+        "private_sequence_unanchored",
+        "private_snapshot_missing",
+        "private_evidence_invalid",
+        "account_refresh_required",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (mut engine, mut session) = setup(&dir);
+        let mut io = venue();
+        round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+        engine
+            .apply(Event::Trip {
+                reason: halt.into(),
+            })
+            .unwrap();
+        let (progress, log) = refresh(&mut engine, &mut session, &mut io).unwrap();
+        assert!(
+            matches!(&progress, RefreshProgress::Escalate(r) if r.contains(halt)),
+            "{halt}: {progress:?}"
+        );
+        assert!(log.is_empty(), "{halt}: {log:?}");
+        assert!(engine.state().health.is_none());
+    }
+    // An ACCOUNT_CONFIG_UPDATE arriving while the account is read.
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+    io.config_update_during_account_read = true;
+    let (progress, _) = refresh(&mut engine, &mut session, &mut io).unwrap();
+    assert!(
+        matches!(&progress, RefreshProgress::Escalate(r) if r.contains(session::ACCOUNT_MODE_HALT)),
+        "{progress:?}"
+    );
+    // A stream silent since before the reads does not cover them: no
+    // renewal (the cycle runs out of its bound instead).
+    let dir = TempDir::new().unwrap();
+    let (mut engine, mut session) = setup(&dir);
+    let mut io = venue();
+    round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
+    io.heartbeat_after_reads = false;
+    assert_eq!(
+        refresh(&mut engine, &mut session, &mut io).unwrap_err(),
+        "light refresh did not finish"
+    );
 }

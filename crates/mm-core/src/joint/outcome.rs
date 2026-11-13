@@ -410,6 +410,18 @@ pub trait Predictor {
     fn version(&self) -> &str;
     fn policy_version(&self) -> &str;
     fn unit(&self) -> f64;
+    /// L_max: every `decision::rollout` path from `initial` that resolves by
+    /// `resolution_end` under the operating cost `cost` has an objective of
+    /// at least -L_max, whether it is drawn or not (a property of this
+    /// model's marks, which `decision::rollout` checks on every drawn path). The
+    /// hard stop and floor only bound drawn paths; a paired comparison
+    /// charges the excess L_max - F of the undrawn ones
+    /// (`connected::tail_adjusted_lower_bound`). None (the default): the
+    /// model gives no such bound and no comparison certifies an improvement.
+    fn worst_path_loss(&self, initial: &State, resolution_end: f64, cost: f64) -> Option<f64> {
+        let _ = (initial, resolution_end, cost);
+        None
+    }
     /// age is survival since the previous event; time-dependent policies may
     /// interrupt at a local deadline. Conditional survival must not be reset.
     fn sample(

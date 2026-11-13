@@ -7,6 +7,7 @@ pub mod health;
 pub mod joint;
 pub mod journal;
 pub mod ledger;
+pub mod observation;
 pub mod orders;
 pub mod request_budget;
 pub mod risk;

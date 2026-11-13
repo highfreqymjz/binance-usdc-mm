@@ -26,6 +26,13 @@ use std::{
 pub struct ConfigFile {
     #[serde(default)]
     pub model_release: Option<crate::observation_bridge::ModelRelease>,
+    /// The release in its own file, named by sha256 ([`ReleaseFile`]):
+    /// [`load`] reads it under its own byte bound, checks the hash and
+    /// fills `model_release`. The service config then stays small
+    /// whatever the size of the value function. Exclusive with an inline
+    /// `model_release`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_release_file: Option<ReleaseFile>,
     #[serde(default = "default_wal_bytes")]
     pub maximum_core_wal_bytes: u64,
     #[serde(default = "default_wal_bytes")]
@@ -546,12 +553,20 @@ pub fn validate_execution_freshness(
 ///   `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms`
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
-/// - Recovery cycles start at most once per `refresh_ms`, each sending at
-///   least `auto_recovery::minimum_queries_per_cycle` queries. With the
-///   deadman renewals they may take at most three quarters of every budget
-///   dimension they are charged to, leaving the rest to orders and cancels;
-///   a cycle that waits for budget runs past `maximum_cycle_ms` and stops
-///   the service.
+/// - Without `recovery.light`, recovery cycles start at most once per
+///   `refresh_ms`, each sending at least
+///   `auto_recovery::minimum_queries_per_cycle` queries. With it, a light
+///   refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
+///   most once per `refresh_ms`, a full cycle (without the commission read)
+///   at most once per `full_spacing_ms` and the commission read at most
+///   once per `commission_refresh_ms`. With the deadman renewals they may
+///   take at most three quarters of every configured budget dimension they
+///   are charged to, leaving the rest to orders and cancels; a cycle that
+///   waits for budget runs past `maximum_cycle_ms` and is abandoned.
+/// - The same load, at the venue's documented per-endpoint costs, fits in
+///   three quarters of every venue rate-limit pool (`request_load::check`):
+///   the configured budget charges every read the same `query` cost, the
+///   venue does not.
 pub fn validate_execution_timing(
     config: &ConfigFile,
     execution: &crate::driver::Config,
@@ -632,7 +647,30 @@ pub fn validate_execution_timing(
         }
     }
     let interval = core.safety_policy.renewal_interval_ms();
-    let queries = crate::auto_recovery::minimum_queries_per_cycle(&config.binding);
+    #[cfg(test)]
+    let unchecked = execution.unchecked_venue_load;
+    #[cfg(not(test))]
+    let unchecked = false;
+    if !unchecked {
+        crate::request_load::check(&config.binding, recovery, interval)?;
+    }
+    // (what, queries each, period): the cycles that start at most once per
+    // period.
+    let binding = &config.binding;
+    let full = crate::auto_recovery::full_queries_without_commission(binding);
+    let commission = u64::from(crate::auto_recovery::reads_commission(binding));
+    let cycles: Vec<(&str, u64, u64)> = match &recovery.light {
+        None => vec![("recovery cycles", full + commission, recovery.refresh_ms)],
+        Some(light) => vec![
+            (
+                "light refreshes",
+                crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH,
+                recovery.refresh_ms,
+            ),
+            ("full cycles", full, light.full_spacing_ms),
+            ("commission reads", commission, light.commission_refresh_ms),
+        ],
+    };
     let query_costs = core
         .requests
         .command_costs
@@ -644,14 +682,18 @@ pub fn validate_execution_timing(
         .get(mm_core::service::Kind::Deadman.cost_key())
         .ok_or("missing deadman request costs")?;
     for (dimension, limit) in &core.requests.budget.limits {
-        let cycles = (limit.window_ms / recovery.refresh_ms.max(1)).saturating_add(1);
+        let query = query_costs.get(dimension).copied().unwrap_or(0);
+        let mut parts = Vec::new();
+        let mut reads = 0u64;
+        for (what, queries, period) in &cycles {
+            let count = (limit.window_ms / period.max(&1)).saturating_add(1);
+            let cost = query.saturating_mul(*queries).saturating_mul(count);
+            reads = reads.saturating_add(cost);
+            parts.push(format!(
+                "{count} {what} of at least {queries} queries ({cost})"
+            ));
+        }
         let renewals = (limit.window_ms / interval.max(1)).saturating_add(1);
-        let reads = query_costs
-            .get(dimension)
-            .copied()
-            .unwrap_or(0)
-            .saturating_mul(queries)
-            .saturating_mul(cycles);
         let deadman = deadman_costs
             .get(dimension)
             .copied()
@@ -661,9 +703,12 @@ pub fn validate_execution_timing(
         if load > limit.capacity / 4 * 3 {
             return Err(format!(
                 "execution.recovery.refresh_ms ({}) against budget {dimension} ({} per {} ms): \
-                 {cycles} recovery cycles of at least {queries} queries ({reads}) and {renewals} \
-                 deadman renewals ({deadman}) take {load}, more than three quarters",
-                recovery.refresh_ms, limit.capacity, limit.window_ms
+                 {} and {renewals} deadman renewals ({deadman}) take {load}, more than three \
+                 quarters",
+                recovery.refresh_ms,
+                limit.capacity,
+                limit.window_ms,
+                parts.join(", ")
             ));
         }
     }
@@ -1454,9 +1499,19 @@ pub(crate) fn run_stoppable(
             execution.server_uncertainty_ms,
         )?;
     }
+    // A stop requested during startup (SIGTERM/SIGINT through
+    // `stop_requested`) is taken at every remaining startup step, not only
+    // once the service loop runs: from the first step that sees it no venue
+    // link is built, no startup request sent and no stream connected, and
+    // the loop goes straight to the controlled stop (`shutdown_requested`,
+    // `Stopped`). WAL replay above is not interrupted; the flag is read
+    // right after it.
+    let startup_stop = || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst));
+    let mut startup_interrupted = startup_stop();
     let mut driver = config
         .execution
         .clone()
+        .filter(|_| !startup_interrupted)
         .map(|c| {
             let link = io.link(
                 &config.binding,
@@ -1479,6 +1534,10 @@ pub(crate) fn run_stoppable(
     if let Some(driver) = &mut driver {
         driver.set_runlog(runlog.clone());
     }
+    // The driver's startup request (the Binance clock measurement) is
+    // bounded by one request timeout; a stop that arrived meanwhile is
+    // taken before any stream connects.
+    startup_interrupted |= startup_stop();
     let gate = Arc::new(AtomicBool::new(config.execution.is_none()));
     let (budget_tx, budget_rx) = mpsc::sync_channel(config.maximum_batch_records);
     let broker = if config.execution.is_some() {
@@ -1499,7 +1558,8 @@ pub(crate) fn run_stoppable(
     let overload_public = stream::Restart::default();
     let overload_private = stream::Restart::default();
     for private in [false, true] {
-        if private && !config.private {
+        startup_interrupted |= startup_stop();
+        if (private && !config.private) || startup_interrupted {
             continue;
         }
         let tx = tx.clone();
@@ -1688,7 +1748,8 @@ pub(crate) fn run_stoppable(
                 );
             }
             if shutdown_deadline.is_none()
-                && (config.stop_file.exists()
+                && (startup_interrupted
+                    || config.stop_file.exists()
                     || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst))
                     || duration.is_some_and(|d| origin.elapsed() >= d))
             {
@@ -1701,14 +1762,23 @@ pub(crate) fn run_stoppable(
                         .ok_or("shutdown clock overflow")?,
                 );
                 begin_stop(&mut engine, &mut session, driver.as_mut())?;
+                // Stopped during startup: nothing was connected or sent, so
+                // there is no exit to wait for; the stop is judged at once
+                // (unclean while an account was never reconciled).
+                let wait = if startup_interrupted {
+                    eprintln!("stop requested during startup; no connection was opened");
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(
+                        config
+                            .execution
+                            .as_ref()
+                            .map_or(config.timeout_ms, |e| e.recovery.maximum_cycle_ms),
+                    )
+                };
                 shutdown_deadline = Some(
                     Instant::now()
-                        .checked_add(Duration::from_millis(
-                            config
-                                .execution
-                                .as_ref()
-                                .map_or(config.timeout_ms, |e| e.recovery.maximum_cycle_ms),
-                        ))
+                        .checked_add(wait)
                         .ok_or("shutdown deadline overflow")?,
                 );
             }
@@ -1954,9 +2024,6 @@ pub(crate) fn run_stoppable(
                 }
                 match received {
                     Ok(record) => {
-                        if let Some(driver) = &mut driver {
-                            driver.invalidate_pending();
-                        }
                         if record.venue != config.binding.venue
                             || record.environment != config.binding.environment
                             || record.symbol != config.binding.contract.identity.instrument
@@ -2095,9 +2162,11 @@ pub(crate) fn run_stoppable(
                                     ),
                             );
                         }
-                        if engine.commit_due() || journal.with(|j| Ok(j.commit_due()))? {
-                            commit(&journal, &mut engine)?;
-                        }
+                        // No commit here (PR 87): each journal commits on its
+                        // own when a group bound is reached at an append
+                        // (`Journal::append_deferred`), the batch is committed
+                        // at its end, and every send's durable attempt commits
+                        // all before it, raw evidence first (`bind_evidence`).
                         if let Err(reason) = applied {
                             let private = record.kind.starts_with("private");
                             runlog.emit(
@@ -2150,6 +2219,16 @@ pub(crate) fn run_stoppable(
             let committing = Instant::now();
             commit(&journal, &mut engine)?;
             latency.record_since(Stage::WalCommit, committing);
+            // An order write not yet at its socket is checked once against
+            // what this batch committed; a record alone never revokes it.
+            if drained > 0
+                && let Some(driver) = &mut driver
+            {
+                driver.revalidate_pending(&mut engine, &session)?;
+                // Health derived for the check is durable like the rest
+                // (nothing pending: no fsync).
+                commit(&journal, &mut engine)?;
+            }
             if let Some(keep) = config.evidence_wal_retained_segments {
                 let (archived, notes) = journal.with(|j| {
                     if j.sealed_segments() > keep + 1 {
@@ -2288,6 +2367,7 @@ pub(crate) fn run_stoppable(
             }
             watch.observe(&runlog, engine.state(), now);
             alert_watch.observe(&alerts, engine.state());
+            latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);
             latency.flush_if_due(&runlog);
             if drained == 0 {
                 // A short bounded park avoids an unbounded idle spin while
@@ -2639,6 +2719,94 @@ pub fn clear_request_cooldown(
         guide: CLEAR_COOLDOWN_GUIDE,
     })
 }
+/// Operator instructions for `clear_operator_halt`, printed with its result.
+pub const CLEAR_OPERATOR_HALT_GUIDE: &str = "Releases external_algo_order or margin_call, the \
+two halts no reconciliation clears, after the operator checked the account at the venue: for \
+external_algo_order that no conditional, algo, strategy or grid order of the account remains \
+and whoever placed them is stopped; for margin_call that the margin ratio is back where the \
+mandate allows. Stop the service first (this command needs the core WAL's writer lock). Pass \
+the halt with --halt and again with --confirm-halt, and a --note saying what was checked. Any \
+other halt is refused. Refused while compliance_halt.json exists. The release is a core WAL \
+record (ClearOperatorHalt, with the note) and a runlog event operator_halt_cleared; it also \
+latches reconciliation_required, so after --resume no new risk is taken before a complete \
+reconciliation without issues.";
+/// What `clear_operator_halt` released.
+#[derive(Debug, Serialize)]
+pub struct OperatorHaltCleared {
+    pub cleared: bool,
+    pub halt: String,
+    pub wal_seq: u64,
+    pub note: String,
+    pub guide: &'static str,
+}
+/// Offline operator release of `external_algo_order` or `margin_call`
+/// (see `CLEAR_OPERATOR_HALT_GUIDE`). The service must be stopped: the core
+/// WAL is resumed under its writer lock, strictly, and the release appended
+/// as `Event::ClearOperatorHalt`, which the kernel refuses for any other
+/// halt. `confirm` must repeat `halt`. Nothing is sent to any venue.
+pub fn clear_operator_halt(
+    config: &ConfigFile,
+    halt: &str,
+    confirm: &str,
+    note: &str,
+) -> Result<OperatorHaltCleared> {
+    use crate::runlog::{Category, Event as Log, Reason};
+    config.binding.validate()?;
+    if halt != confirm {
+        return Err(format!(
+            "--confirm-halt ({confirm}) does not repeat --halt ({halt}); nothing was cleared"
+        ));
+    }
+    if !mm_core::engine::OPERATOR_CLEARED_HALTS.contains(&halt) {
+        return Err(format!(
+            "halt {halt} is not released by an operator (only {}); nothing was cleared",
+            mm_core::engine::OPERATOR_CLEARED_HALTS.join(", ")
+        ));
+    }
+    crate::network::halt_file_refusal(&state_dir(config))?;
+    let mut engine = Engine::resume_report(
+        &config.core_wal,
+        config.maximum_record_bytes,
+        mm_core::journal::TailPolicy::Strict,
+    )?
+    .engine;
+    config.binding.check_state(engine.state())?;
+    engine.apply(Event::ClearOperatorHalt {
+        reason: halt.to_owned(),
+        note: note.to_owned(),
+    })?;
+    engine.commit_pending()?;
+    let wal_seq = engine.state().sequence;
+    if let Some(runlog) = &config.runlog {
+        match crate::runlog::start(
+            runlog,
+            Instant::now(),
+            wall_ns(),
+            crate::runlog::Meta {
+                version: env!("CARGO_PKG_VERSION"),
+                config_hash: crate::hash(&serde_json::to_vec(config).unwrap_or_default()),
+                pid: std::process::id(),
+            },
+        ) {
+            Ok((log, guard)) => {
+                log.emit(
+                    Log::new(Category::Gate, Reason::OperatorHaltCleared)
+                        .wal_seq(wal_seq)
+                        .detail(&format!("cleared {halt}: {note}")),
+                );
+                let _ = guard.finish(Duration::from_secs(2));
+            }
+            Err(reason) => eprintln!("run log unavailable: {reason}"),
+        }
+    }
+    Ok(OperatorHaltCleared {
+        cleared: true,
+        halt: halt.to_owned(),
+        wal_seq,
+        note: note.to_owned(),
+        guide: CLEAR_OPERATOR_HALT_GUIDE,
+    })
+}
 /// Directory holding `compliance_halt.json`: next to the core WAL.
 pub fn state_dir(config: &ConfigFile) -> PathBuf {
     match config.core_wal.parent() {
@@ -2646,18 +2814,51 @@ pub fn state_dir(config: &ConfigFile) -> PathBuf {
         _ => PathBuf::from("."),
     }
 }
-pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
+/// A model release referenced from the service config by path and hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseFile {
+    pub path: PathBuf,
+    /// sha256 of the file's bytes (lower-case hex).
+    pub sha256: String,
+    /// Byte bound of the file; at most [`MAXIMUM_RELEASE_FILE_BYTES`].
+    pub maximum_bytes: u64,
+}
+/// Largest release file a config may reference.
+pub const MAXIMUM_RELEASE_FILE_BYTES: u64 = 256 << 20;
+fn read_bounded_file(path: &Path, maximum_bytes: u64, what: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(maximum_bytes as u64 + 1)
+        .map_err(|e| format!("{what}: {e}"))?
+        .take(maximum_bytes + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > maximum_bytes {
-        return Err("service config exceeds byte bound".into());
+        .map_err(|e| format!("{what}: {e}"))?;
+    if bytes.len() as u64 > maximum_bytes {
+        return Err(format!("{what} exceeds byte bound"));
     }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    Ok(bytes)
+}
+pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
+    let bytes = read_bounded_file(path, maximum_bytes as u64, "service config")?;
+    let mut config: ConfigFile = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Some(file) = config.model_release_file.take() {
+        if config.model_release.is_some() {
+            return Err("model_release and model_release_file are exclusive".into());
+        }
+        if file.maximum_bytes > MAXIMUM_RELEASE_FILE_BYTES {
+            return Err("model release file bound exceeds the largest allowed".into());
+        }
+        let release = read_bounded_file(&file.path, file.maximum_bytes, "model release file")?;
+        if crate::passive_replay::sha256_hex(&release) != file.sha256 {
+            return Err("model release file does not match its sha256".into());
+        }
+        let release: crate::observation_bridge::ModelRelease =
+            serde_json::from_slice(&release).map_err(|e| e.to_string())?;
+        release.validate()?;
+        config.model_release = Some(release);
+    }
+    Ok(config)
 }
 
 /// A clean stop requires facts, not elapsed time or a successful cancel HTTP.
@@ -2925,6 +3126,55 @@ mod execution_timing_tests {
             &config,
             &["maximum_cycle_ms (2000)", "ping_interval_ms (2000)"],
         );
+    }
+
+    /// Review 7 (C1): the Binance execution example (demo, emergency_only,
+    /// light refreshes between spaced full cycles) passes every check, at
+    /// the documented venue weights too. Not verified live.
+    #[test]
+    fn the_binance_demo_execution_example_passes_every_check() {
+        let config: super::ConfigFile = serde_json::from_str(include_str!(
+            "../../../examples/binance-demo-execution.json"
+        ))
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.binding.venue, crate::Venue::Binance);
+        assert_eq!(config.binding.environment, crate::Environment::Demo);
+        let execution = config.execution.as_ref().unwrap();
+        assert!(execution.emergency_only);
+        let loads = crate::request_load::loads(
+            &config.binding,
+            &execution.recovery,
+            config.core.safety_policy.renewal_interval_ms(),
+        );
+        // 61 × 12 + 7 × 73 + 1 × 20 + 20 × 10 = 1463 of the allowed 1800.
+        assert_eq!(loads[0].total, 1_463, "{}", loads[0].describe());
+        // Without light refreshes the same timing is far above the limit.
+        let mut legacy: super::ConfigFile = serde_json::from_str(include_str!(
+            "../../../examples/binance-demo-execution.json"
+        ))
+        .unwrap();
+        legacy.execution.as_mut().unwrap().recovery.light = None;
+        let error = legacy.validate().unwrap_err();
+        assert!(error.contains("61 Full × 73"), "{error}");
+        assert!(error.contains("allowed 1800"), "{error}");
+    }
+
+    /// Review 7 (C1): the Kraken example's previous recovery (a full cycle
+    /// every 400 ms) is refused by the /history pool; with light refreshes
+    /// and full cycles 45 s apart it fits.
+    #[test]
+    fn the_kraken_demo_needs_light_refreshes_for_its_history_pool() {
+        let config = demo_execution();
+        config.validate().unwrap();
+        let mut legacy = demo_execution();
+        legacy.execution.as_mut().unwrap().recovery.light = None;
+        let error = legacy.validate().unwrap_err();
+        assert!(
+            error.contains("kraken /history (100 per 600000 ms)"),
+            "{error}"
+        );
+        assert!(error.contains("1501 Full × 5 = 7505"), "{error}");
     }
 
     #[test]
@@ -3329,6 +3579,13 @@ mod stream_config_tests {
         let tuning = self::config(example()).stream_tuning();
         assert_eq!(tuning.ping_interval, default.ping_interval);
         assert_eq!(tuning.silence_timeout, default.silence_timeout);
+        // The listen-key keepalive interval is not a service setting: the
+        // service always keeps the key alive every 30 minutes.
+        assert_eq!(tuning.listen_key_renewal, crate::stream::LISTEN_KEY_RENEWAL);
+        assert_eq!(
+            tuning.listen_key_renewal,
+            std::time::Duration::from_secs(30 * 60)
+        );
     }
 
     #[test]
@@ -3596,6 +3853,79 @@ mod public_restart_tests {
         assert_eq!(
             evidence.last().unwrap().get("Stopped"),
             Some(&serde_json::json!({"clean": true}))
+        );
+    }
+
+    static STARTUP_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    static STARTUP_CONNECTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static STARTUP_LINKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Review 7 (C3): a SIGTERM/SIGINT that arrives during startup, before
+    /// the service loop, waited for the loop: the driver still made its
+    /// startup venue request and the stream workers still connected. Now
+    /// every startup step checks the flag: an execution service stopped
+    /// during startup builds no venue link, opens no connection, latches
+    /// `shutdown_requested` and writes an unclean `Stopped` (the account was
+    /// never reconciled). The flag is set before the call; no venue involved.
+    #[test]
+    fn a_stop_requested_during_startup_opens_nothing_and_writes_an_unclean_stop() {
+        use std::sync::atomic::Ordering;
+        let t = tempfile::tempdir().unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-demo-execution.json"))
+                .unwrap();
+        v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
+        v["execution"]["authority"] = t.path().join("authority").to_str().unwrap().into();
+        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
+        let mut registry = crate::registry::AdapterRegistry::new();
+        registry.register(
+            "kraken".into(),
+            Box::new(Scripted(|_, _| {
+                STARTUP_CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })),
+        );
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let io = super::VenueIo::injected(|_, _, _| {
+                STARTUP_LINKED.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("no venue in this test".into())
+            });
+            let _ = done.send(super::run_stoppable(
+                config,
+                false,
+                None,
+                None,
+                Arc::new(registry),
+                None,
+                &super::wall_ns,
+                Some(&STARTUP_STOP),
+                io,
+            ));
+        });
+        let report = finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the service ignored the stop flag")
+            .unwrap();
+        assert!(!STARTUP_LINKED.load(Ordering::SeqCst), "venue link built");
+        assert!(
+            !STARTUP_CONNECTED.load(Ordering::SeqCst),
+            "stream connected"
+        );
+        assert!(!report.clean_shutdown, "never reconciled: not clean");
+        assert!(
+            report
+                .halted
+                .contains(&mm_core::engine::SHUTDOWN_HALT.to_string())
+        );
+        let evidence = payloads(&t.path().join("raw.wal"));
+        assert_eq!(
+            evidence.last().unwrap().get("Stopped"),
+            Some(&serde_json::json!({"clean": false}))
         );
     }
 
@@ -5434,4 +5764,180 @@ mod cooldown_clear_tests {
     }
 }
 #[cfg(test)]
+mod operator_halt_clear_tests {
+    //! Review 7 (C2): `external_algo_order` and `margin_call` latched with
+    //! no way to release them short of a new WAL. The offline release.
+    use super::{ConfigFile, clear_operator_halt};
+    use mm_core::engine::{Engine, Event};
+
+    fn config(dir: &std::path::Path) -> ConfigFile {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
+        v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
+        v["stop_file"] = dir.join("stop").to_str().unwrap().into();
+        v["runlog"] = serde_json::json!({"directory": dir.join("runlog")});
+        serde_json::from_value(v).unwrap()
+    }
+    /// A core WAL whose last run latched `halts`.
+    fn latched(config: &ConfigFile, halts: &[&str]) {
+        let mut engine = Engine::create(
+            &config.core_wal,
+            config.core.clone(),
+            config.maximum_record_bytes,
+        )
+        .unwrap();
+        config.binding.bind_engine(&mut engine).unwrap();
+        for halt in halts {
+            engine
+                .apply(Event::Trip {
+                    reason: (*halt).into(),
+                })
+                .unwrap();
+        }
+        engine.commit_pending().unwrap();
+    }
+    fn halted(config: &ConfigFile) -> Vec<String> {
+        let engine = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+        engine.state().halted.iter().cloned().collect()
+    }
+
+    #[test]
+    fn both_operator_halts_clear_offline_with_a_wal_record_and_relock_the_account() {
+        assert_eq!(
+            mm_core::engine::OPERATOR_CLEARED_HALTS,
+            [
+                crate::session::EXTERNAL_ALGO_HALT,
+                crate::session::MARGIN_CALL_HALT
+            ]
+        );
+        for halt in mm_core::engine::OPERATOR_CLEARED_HALTS {
+            let dir = tempfile::tempdir().unwrap();
+            let config = config(dir.path());
+            latched(&config, &[halt, "account_refresh_required"]);
+            let cleared =
+                clear_operator_halt(&config, halt, halt, "no algo orders left at the venue")
+                    .unwrap();
+            assert_eq!(cleared.halt, halt);
+            assert!(cleared.guide.contains("--confirm-halt"));
+            let now = halted(&config);
+            assert!(!now.contains(&halt.to_string()), "{now:?}");
+            // Other halts stay; the account is locked until reconciled.
+            assert!(now.contains(&"account_refresh_required".to_string()));
+            assert!(now.contains(&"reconciliation_required".to_string()));
+            let core = std::fs::read(&config.core_wal).unwrap();
+            let text = String::from_utf8_lossy(&core);
+            assert!(text.contains("ClearOperatorHalt"));
+            assert!(text.contains("no algo orders left at the venue"));
+            let mut runlog = String::new();
+            for entry in std::fs::read_dir(dir.path().join("runlog")).unwrap() {
+                runlog += &std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
+            }
+            assert!(runlog.contains("operator_halt_cleared"), "{runlog}");
+            // Nothing left to clear.
+            let error = clear_operator_halt(&config, halt, halt, "again").unwrap_err();
+            assert!(error.contains("not latched"), "{error}");
+        }
+    }
+
+    #[test]
+    fn any_other_halt_an_unconfirmed_or_unnoted_release_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let others = [
+            "account_refresh_required",
+            "private_stream_gap",
+            "compliance_halt",
+            "shutdown_requested",
+            "reconciliation_required",
+            "recovery_not_converging",
+        ];
+        let mut all = others.to_vec();
+        all.push("margin_call");
+        latched(&config, &all);
+        let before = halted(&config);
+        for halt in others {
+            let error = clear_operator_halt(&config, halt, halt, "checked").unwrap_err();
+            assert!(error.contains("not released by an operator"), "{error}");
+            // The kernel refuses it too, whoever asks.
+            let mut engine = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+            assert!(
+                engine
+                    .apply(Event::ClearOperatorHalt {
+                        reason: halt.into(),
+                        note: "checked".into(),
+                    })
+                    .is_err()
+            );
+        }
+        let error = clear_operator_halt(&config, "margin_call", "external_algo_order", "checked")
+            .unwrap_err();
+        assert!(error.contains("does not repeat"), "{error}");
+        for note in ["", "  ", "two\nlines"] {
+            let error =
+                clear_operator_halt(&config, "margin_call", "margin_call", note).unwrap_err();
+            assert!(error.contains("operator note"), "{error}");
+        }
+        std::fs::write(dir.path().join(crate::network::HALT_FILE), b"{}").unwrap();
+        let error =
+            clear_operator_halt(&config, "margin_call", "margin_call", "checked").unwrap_err();
+        assert!(error.contains("compliance halt"), "{error}");
+        std::fs::remove_file(dir.path().join(crate::network::HALT_FILE)).unwrap();
+        let running = Engine::resume(&config.core_wal, config.maximum_record_bytes).unwrap();
+        assert!(clear_operator_halt(&config, "margin_call", "margin_call", "checked").is_err());
+        drop(running);
+        assert_eq!(halted(&config), before);
+    }
+}
+#[cfg(test)]
 mod venue_io_tests;
+#[cfg(test)]
+mod release_file_tests {
+    /// A release in its own file is read under its own bound and only with
+    /// the sha256 the config names; never together with an inline one.
+    #[test]
+    fn a_release_file_is_loaded_only_with_its_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let build: crate::observation_bridge::ReleaseBuild =
+            serde_json::from_str(include_str!("../../../examples/release-build-kraken.json"))
+                .unwrap();
+        let release = serde_json::to_vec(&build.build().unwrap()).unwrap();
+        let release_path = dir.path().join("release.json");
+        std::fs::write(&release_path, &release).unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-shadow.json")).unwrap();
+        let write = |v: &serde_json::Value| {
+            let p = dir.path().join("config.json");
+            std::fs::write(&p, serde_json::to_vec(v).unwrap()).unwrap();
+            p
+        };
+        let file = |sha256: String, maximum_bytes: u64| serde_json::json!({"path": release_path, "sha256": sha256, "maximum_bytes": maximum_bytes});
+        let sha = crate::passive_replay::sha256_hex(&release);
+        v["model_release_file"] = file(sha.clone(), 1 << 26);
+        let loaded = super::load(&write(&v), 1 << 20).unwrap();
+        assert!(loaded.model_release.is_some());
+        assert!(loaded.model_release_file.is_none());
+        v["model_release_file"] = file("0".repeat(64), 1 << 26);
+        assert!(
+            super::load(&write(&v), 1 << 20)
+                .err()
+                .unwrap()
+                .contains("sha256")
+        );
+        v["model_release_file"] = file(sha.clone(), 100);
+        assert!(
+            super::load(&write(&v), 1 << 20)
+                .err()
+                .unwrap()
+                .contains("bound")
+        );
+        v["model_release_file"] = file(sha, 1 << 26);
+        v["model_release"] = serde_json::to_value(loaded.model_release).unwrap();
+        assert!(
+            super::load(&write(&v), 1 << 24)
+                .err()
+                .unwrap()
+                .contains("exclusive")
+        );
+    }
+}

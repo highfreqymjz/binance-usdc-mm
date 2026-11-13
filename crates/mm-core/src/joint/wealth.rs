@@ -11,8 +11,20 @@ pub struct LinearWealth {
     /// Hidden inventories by discrete execution/resource mode and joint state.
     pub inventory: Vec<Vec<i64>>,
 }
+/// Liquidity role of a fill, which selects its rate in the contract's fee
+/// schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Liquidity {
+    Maker,
+    Taker,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FillLeg {
+    /// Required when compiled into a program: the proportional fee rate is
+    /// derived from (or checked against) the contract's fee schedule for this
+    /// role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquidity: Option<Liquidity>,
     /// With a bound price axis, price_ticks is an offset from that known price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_axis: Option<usize>,
@@ -21,6 +33,8 @@ pub struct FillLeg {
     pub side: i8,
     pub lots: i64,
     pub price_ticks: f64,
+    /// Fixed money cost on top of the proportional fee; never negative (a
+    /// rebate must come from the fee schedule).
     pub fee: f64,
 }
 impl LinearWealth {
