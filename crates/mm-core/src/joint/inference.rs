@@ -1074,7 +1074,10 @@ pub(crate) mod tests {
         let d = belief
             .update(&model, &silent(1.0), 20_000, &mut rng, &budget())
             .unwrap();
-        // Expected about P(N >= 1) * P(q >= 6) = 0.39 * 0.00125 = 5e-4.
+        // epsilon is the probability that the cumulative consumption reaches
+        // the 6 modelled lots by r = 1: one take of q >= 6 (P = 0.00125 per
+        // take) or several takes adding up, about 1.05e-3 exactly (not the
+        // single-take P(N >= 1) * P(q >= 6) = 5e-4).
         assert!(
             d.unsupported_mass > 0.0 && d.unsupported_mass < 0.01,
             "{}",
