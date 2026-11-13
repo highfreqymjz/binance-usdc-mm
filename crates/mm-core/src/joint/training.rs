@@ -2,7 +2,7 @@
 //! time selection. No action labels or order-size/spread coefficients are fitted.
 use super::{
     Budget,
-    hawkes::{ExactEvent, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_conditional},
+    hawkes::{ExactEvent, Mark, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_conditional},
     inference::{Belief, HiddenModel, Observation},
     numeric::{Fit, FitOptions, Random, minimize},
 };
@@ -170,6 +170,10 @@ pub fn fit_exact(
 
 /// Refine finite mark bins at actual observed discontinuities; retain an explicit
 /// geometric tail. The tail start is a selected model boundary, not a hard cap.
+/// Raw frequencies are the MLE only for channels whose support is never
+/// truncated by the book (consumption, reference/mark moves); cancellations
+/// and additions observed under state-dependent support must use
+/// `fit_marks_truncated`.
 pub fn fit_marks(
     samples: &[(i64, i64, f64)],
     tail_start: i64,
@@ -279,6 +283,161 @@ pub fn fit_marks(
     };
     result.validate()?;
     Ok(result)
+}
+
+/// A mark observed while the channel's support was truncated to `bounds`
+/// (cancellations: removable external quantity per offset; additions: legal
+/// offsets). `None` means the full law applied.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundedMark {
+    pub quantity: i64,
+    pub offset: i64,
+    pub weight: f64,
+    pub bounds: Option<std::collections::BTreeMap<i64, i64>>,
+}
+/// Maximum a posteriori mark law under per-sample truncation. A sample drawn
+/// while the support was B_i follows F(q)/Z_i with
+///   Z_i = sum_b p_b c_ib + p_T C_i(s),
+///   c_ib = #{q in bin b, q <= B_i(offset_b)} / width_b,
+///   C_i(s) = 1 - (1-s)^{K_i},  K_i = max(B_i(tail_offset) - tail_start + 1, 0),
+/// so the likelihood is sum_i w_i [ln F(q_i) - ln Z_i], not the raw
+/// frequency (which is its maximiser only when every Z_i = 1).
+///
+/// It is maximised by EM on the rejection representation: each kept sample is
+/// the first legal draw of i.i.d. draws from F, so before it there are
+/// Geometric(Z_i) - 1 rejected draws. E-step (expected rejected draws):
+///   bin b:  w_i p_b (1 - c_ib) / Z_i
+///   tail:   w_i p_T (1 - C_i) / Z_i, each with expected tail excess
+///           E[k | k >= K_i] = K_i + (1-s)/s  (geometric memorylessness).
+/// M-step: the Dirichlet/Beta(pseudocount) MAP of the complete counts,
+///   p_b = (pc + n_b + m_b) / (sum + pc (bins+1)),
+///   s   = (N_T + pc) / (N_T + X_T + 2 pc).
+/// EM never decreases the posterior. Bin boundaries come from `fit_marks`
+/// (raw-mass splits); only probabilities and the tail are re-estimated, and
+/// categories that were never feasible keep their prior mass (see below).
+pub fn fit_marks_truncated(
+    samples: &[BoundedMark],
+    tail_start: i64,
+    tail_offset: i64,
+    maximum_bins: usize,
+    pseudocount: f64,
+) -> Result<MarkLaw> {
+    let raw: Vec<(i64, i64, f64)> = samples
+        .iter()
+        .map(|s| (s.quantity, s.offset, s.weight))
+        .collect();
+    let mut law = fit_marks(&raw, tail_start, tail_offset, maximum_bins, pseudocount)?;
+    let n = law.bins.len();
+    let mut observed = vec![0.0; n];
+    let (mut tail_count, mut tail_excess) = (0.0, 0.0);
+    // Truncation states aggregated by their bound vector.
+    let mut states: std::collections::BTreeMap<Vec<(i64, i64)>, f64> = Default::default();
+    for s in samples {
+        if s.quantity >= tail_start && s.offset == tail_offset {
+            tail_count += s.weight;
+            tail_excess += (s.quantity - tail_start) as f64 * s.weight;
+        } else {
+            let k = law
+                .bins
+                .iter()
+                .position(|b| {
+                    b.offset == s.offset && b.lower <= s.quantity && s.quantity <= b.upper
+                })
+                .ok_or("mark outside fitted bins")?;
+            observed[k] += s.weight;
+        }
+        if let Some(b) = &s.bounds {
+            if s.quantity > b.get(&s.offset).copied().unwrap_or(0) {
+                return Err("observed mark outside its recorded support".into());
+            }
+            *states
+                .entry(b.iter().map(|(k, v)| (*k, *v)).collect())
+                .or_default() += s.weight;
+        }
+    }
+    // A category with zero feasible mass in every recorded state (and no
+    // untruncated sample) leaves the likelihood flat: scaling it changes F(q_i)
+    // and Z_i by the same factor. It is not identified by these data and is
+    // held at its prior smoothing mass from `fit_marks`; EM re-estimates the
+    // identified categories within the remaining mass.
+    let untruncated = samples.iter().any(|s| s.bounds.is_none());
+    let mut identified = vec![untruncated; n + 1];
+    for bounds in states.keys() {
+        let map: std::collections::BTreeMap<i64, i64> = bounds.iter().copied().collect();
+        for (k, b) in law.bins.iter().enumerate() {
+            identified[k] |= map.get(&b.offset).copied().unwrap_or(0) >= b.lower;
+        }
+        identified[n] |= map.get(&tail_offset).copied().unwrap_or(0) >= tail_start;
+    }
+    let fixed: f64 = law
+        .bins
+        .iter()
+        .map(|b| b.probability)
+        .chain([law.tail_probability])
+        .zip(&identified)
+        .filter(|(_, id)| !**id)
+        .map(|(p, _)| p)
+        .sum();
+    for _ in 0..100_000 {
+        let mut missing = vec![0.0; n];
+        let (mut missing_tail, mut missing_excess) = (0.0, 0.0);
+        let s_tail = law.tail_success;
+        for (bounds, weight) in &states {
+            let map: std::collections::BTreeMap<i64, i64> = bounds.iter().copied().collect();
+            let z = law.bounded_mass(&map)?;
+            if z <= 0.0 {
+                return Err("observed mark has zero truncated support".into());
+            }
+            for (k, b) in law.bins.iter().enumerate() {
+                let hi = b.upper.min(map.get(&b.offset).copied().unwrap_or(0));
+                let c = if hi >= b.lower {
+                    (hi - b.lower + 1) as f64 / (b.upper - b.lower + 1) as f64
+                } else {
+                    0.0
+                };
+                missing[k] += weight * b.probability * (1.0 - c) / z;
+            }
+            let feasible = (map.get(&tail_offset).copied().unwrap_or(0) - tail_start + 1).max(0);
+            let kept = -(feasible as f64 * (-s_tail).ln_1p()).exp_m1();
+            let rejected = weight * law.tail_probability * (1.0 - kept) / z;
+            missing_tail += rejected;
+            missing_excess += rejected * (feasible as f64 + (1.0 - s_tail) / s_tail);
+        }
+        let count = |k: usize| {
+            if k < n {
+                pseudocount + observed[k] + missing[k]
+            } else {
+                pseudocount + tail_count + missing_tail
+            }
+        };
+        let total: f64 = (0..=n).filter(|k| identified[*k]).map(count).sum();
+        let mut change = 0.0_f64;
+        for (k, b) in law.bins.iter_mut().enumerate() {
+            if identified[k] {
+                let p = (1.0 - fixed) * count(k) / total;
+                change = change.max((p - b.probability).abs());
+                b.probability = p;
+            }
+        }
+        if identified[n] {
+            let p_tail = (1.0 - fixed) * count(n) / total;
+            let success = (tail_count + missing_tail + pseudocount)
+                / (tail_count + missing_tail + tail_excess + missing_excess + 2.0 * pseudocount);
+            change = change
+                .max((p_tail - law.tail_probability).abs())
+                .max((success - law.tail_success).abs());
+            law.tail_probability = p_tail;
+            law.tail_success = success;
+        }
+        if !change.is_finite() {
+            return Err("truncated mark EM diverged".into());
+        }
+        if change < 1e-12 {
+            law.validate()?;
+            return Ok(law);
+        }
+    }
+    Err("truncated mark EM did not converge within budget".into())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -850,5 +1009,48 @@ mod warmup_tests {
             mu_cold > mu_long + 0.2,
             "cold start should inflate the baseline: {mu_cold} vs {mu_long}"
         );
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Counterexample from the review: F uniform on 1..10, half of the
+    /// cancellations happen with at most 2 removable lots, half with 10.
+    /// Raw frequencies give P(q<=2) = 0.6 under the bound-10 state; the
+    /// truncated likelihood sum_i w_i [ln F(q_i) - ln Z(bounds_i)] recovers
+    /// the true 0.2.
+    #[test]
+    fn truncated_marks_recover_the_untruncated_law() {
+        let mut rng = Random::new(5);
+        let mut samples = Vec::new();
+        for i in 0..20_000 {
+            let bound = if i % 2 == 0 { 2 } else { 10 };
+            let q = 1 + (rng.uniform() * bound as f64).floor() as i64;
+            samples.push(BoundedMark {
+                quantity: q,
+                offset: 0,
+                weight: 1.0,
+                bounds: Some(BTreeMap::from([(0, bound)])),
+            });
+        }
+        let law = fit_marks_truncated(&samples, 11, 0, 2, 1e-3).unwrap();
+        let deep = BTreeMap::from([(0, 10)]);
+        let small: f64 = (1..=2)
+            .map(|q| {
+                law.bounded_log_probability(
+                    &Mark {
+                        quantity: q,
+                        offset: 0,
+                    },
+                    &deep,
+                )
+                .unwrap()
+                .exp()
+            })
+            .sum();
+        assert!((small - 0.2).abs() < 0.02, "P(q<=2 | bound 10) = {small}");
     }
 }
