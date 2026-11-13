@@ -3425,9 +3425,6 @@ fn filter_model(
 /// b_i = min(b_i, 0) there, for the explicit masses and the implicit one,
 /// as b_i = max(b_i, 0) at p_i = 0.
 #[test]
-#[ignore = "review of cb82c5d: a posterior mass stored as exactly 1.0 next to a mass below its \
-            resolution has a positive computed drift (hazard ratio above about 3); the flow is \
-            dropped as outward and the online decision fails"]
 fn face_and_vertex_posteriors_of_three_to_six_hidden_states_keep_their_flow() {
     use mm_core::joint::qvi::InformationModel;
     let never = |_: &str| -> mm_core::Result<bool> { Ok(false) };

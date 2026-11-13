@@ -943,6 +943,18 @@ impl InformationModel for Model {
                     if p[i] == 0.0 {
                         dp[i] = dp[i].max(0.0);
                     }
+                    // At a stored p_i = 1 every other mass is 0 at the
+                    // resolution of 1 − p_i: h̄ = h_i, the inflow vanishes
+                    // and dp_i = −p_i Σ_j A_ij ≤ 0 exactly. A positive
+                    // computed dp_i there comes from masses p_j below that
+                    // resolution (1 − 2^-k rounds to 1 for k ≥ 54) and is
+                    // rounding of order ε·h; with r = 1 − p_i = 0 on the
+                    // level 1 it would read as outward drift and drop the
+                    // flow. The min is the mirror of the max at p_i = 0 and
+                    // covers the implicit mass (remainder 1) too.
+                    if p[i] == 1.0 {
+                        dp[i] = dp[i].min(0.0);
+                    }
                 }
                 drift[..n - 1].copy_from_slice(&dp[..n - 1]);
                 let implicit_drift = (n > 1).then_some(dp[n - 1]);
