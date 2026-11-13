@@ -2,7 +2,10 @@
 //! time selection. No action labels or order-size/spread coefficients are fitted.
 use super::{
     Budget,
-    hawkes::{ExactEvent, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_conditional},
+    hawkes::{
+        ExactEvent, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_conditional,
+        spread_tied_events, spread_tied_times,
+    },
     inference::{Belief, HiddenModel, Observation},
     numeric::{Fit, FitOptions, Random, minimize},
 };
@@ -134,12 +137,17 @@ pub fn fit_exact(
     let cap = decay_cap(windows.iter().map(|w| w.time_resolution))?;
     check_decay(initial, cap)?;
     let start = encode(initial);
+    // Tied records are scored at their expected within-cell positions.
+    let spread = windows
+        .iter()
+        .map(|w| spread_tied_events(&w.events, w.time_resolution, w.end))
+        .collect::<Result<Vec<_>>>()?;
     let fit = minimize(&start, options, |x| {
         let p = decode(initial, x)?;
         p.validate(budget.tolerance, budget.iterations)?;
         check_decay(&p, cap)?;
         let mut nll = 0.0;
-        for w in windows {
+        for (w, events) in windows.iter().zip(&spread) {
             nll += w.weight
                 * exact_nll_conditional(
                     &p,
@@ -147,7 +155,7 @@ pub fn fit_exact(
                     w.origin,
                     w.end,
                     &w.warmup,
-                    &w.events,
+                    events,
                     w.initial_mark_context.as_ref(),
                 )?;
         }
@@ -713,6 +721,7 @@ pub fn select_structure(
         let (parameters, fit) = fit_exact(initial, &train, 0.0, options, budget)?;
         let mut validation_nll = 0.0;
         for w in &valid {
+            let events = spread_tied_events(&w.events, w.time_resolution, w.end)?;
             validation_nll += w.weight
                 * exact_nll_conditional(
                     &parameters,
@@ -720,7 +729,7 @@ pub fn select_structure(
                     w.origin,
                     w.end,
                     &w.warmup,
-                    &w.events,
+                    &events,
                     w.initial_mark_context.as_ref(),
                 )?;
         }
@@ -835,7 +844,11 @@ pub fn market_path_nll(
             }
             Ok(total)
         };
-    // Predictable intensity, as in `exact_nll_with_context`: records sharing a
+    // Tied records are first placed at their expected within-cell positions
+    // (`spread_tied_times`) for the memory and the compensator; the book
+    // itself keeps the recorded times. Only a tie left at one time
+    // (zero-width cell at the window end) is a batch. Predictable intensity, as in
+    // `exact_nll_with_context`: records sharing a
     // timestamp are scored at the left limit (memory and book features before
     // the batch) and excite only strictly later times; the FIFO book itself is
     // updated sequentially because the allocation law is physical. Whether a
@@ -850,19 +863,24 @@ pub fn market_path_nll(
     let mut batch_market = market.clone();
     let mut pending: Vec<(usize, super::hawkes::Mark)> = Vec::new();
     for step in &w.events {
-        let e = &step.event;
-        if e.time > w.end {
+        if step.event.time > w.end {
             return Err("augmented event after cutoff".into());
         }
-        if e.time < memory.time {
+    }
+    let recorded: Vec<f64> = w.events.iter().map(|s| s.event.time).collect();
+    let spread = spread_tied_times(&recorded, w.time_resolution, w.end)
+        .map_err(|_| "noncausal augmented event")?;
+    for (step, time) in w.events.iter().zip(spread) {
+        let e = &step.event;
+        if time < memory.time {
             return Err("noncausal augmented event".into());
         }
-        if e.time > memory.time {
+        if time > memory.time {
             for (channel, mark) in pending.drain(..) {
                 memory.excite(p, channel, &mark)?;
             }
-            nll += integrated(&market, &memory, e.time)?;
-            memory.advance(p, e.time)?;
+            nll += integrated(&market, &memory, time)?;
+            memory.advance(p, time)?;
             batch_market = market.clone();
         }
         let c = p
@@ -879,6 +897,8 @@ pub fn market_path_nll(
         if rate <= 0.0 || !lp.is_finite() {
             return Err("unsupported augmented marked event".into());
         }
+        // The book keeps the recorded time (order ages, allocation); only
+        // the Hawkes memory and compensator use the imputed time.
         market.time = e.time;
         let target = serde_json::to_vec(&step.after).map_err(|e| e.to_string())?;
         let mut probability = 0.0;
@@ -1339,10 +1359,12 @@ mod dense_tie_tests {
     /// millisecond rounding ties a few percent of the records (mu = 20/s,
     /// branching n = A g = 0.48, beta = 30/s, so about 38 events/s). The
     /// left-limit likelihood with the resolution cap must have a finite
-    /// optimum that still finds the kernel. Tied records do not excite each
-    /// other, which loses the shortest parent-child lags, so beta is biased
-    /// DOWN (about -15% here in an independent python fit); the tolerance
-    /// below states that measured error instead of hiding it.
+    /// optimum that still finds the kernel. Scored at the left limit, tied
+    /// records did not excite each other, which lost the shortest
+    /// parent-child lags and biased beta DOWN (about -15% in an independent
+    /// python fit). With within-cell imputation (`spread_tied_times`) this
+    /// fit gives beta 29.1, branching 0.49, mu 20.1; the tolerance is
+    /// tightened accordingly.
     #[test]
     fn dense_millisecond_ties_recover_the_kernel_with_a_stated_bias() {
         let truth = single(20.0, 0.6, 30.0, 0.25);
@@ -1367,8 +1389,44 @@ mod dense_tie_tests {
         let n = fitted.excitation[0][0][0] / (1.0 + fitted.channels[0].mark_scale);
         let mu =
             fitted.channels[0].cap * crate::joint::numeric::sigmoid(fitted.channels[0].weights[0]);
-        assert!(beta < 1e3 && (19.0..=36.0).contains(&beta), "beta {beta}");
-        assert!((n - 0.48).abs() < 0.08, "branching {n}");
+        assert!(beta < 1e3 && (25.0..=35.0).contains(&beta), "beta {beta}");
+        assert!((n - 0.48).abs() < 0.05, "branching {n}");
+        assert!((mu - 20.0).abs() < 3.0, "baseline {mu}");
+    }
+
+    /// Review counterexample for the left-limit tie likelihood: truth
+    /// mu = 20/s, A = 1.2 with g = 1/2 (branching 0.6), beta = 50/s, records
+    /// floored to 10 ms (beta * delta = 0.5, about a third of the records
+    /// tied). Scoring a tie at the left limit drops every parent-child pair
+    /// inside one cell; the independent python fit gives beta -65.7%,
+    /// branching -17.5%, mu +25.7%, while exact times give beta 49.3.
+    /// Within-cell imputation (`spread_tied_times`) must recover the kernel
+    /// to within the stated tolerance (python: beta -5%, branching +/-0.02).
+    #[test]
+    fn coarse_ties_keep_within_cell_excitation() {
+        let truth = single(20.0, 1.2, 50.0, 1.0);
+        let end = 150.0;
+        let times: Vec<f64> = simulate(&truth, end, 29)
+            .into_iter()
+            .map(|t| (t * 1e2).floor() / 1e2)
+            .collect();
+        let ties = times.windows(2).filter(|w| w[0] == w[1]).count();
+        assert!(ties * 5 > times.len(), "{ties} ties in {}", times.len());
+        let start = single(30.0, 0.6, 10.0, 1.0);
+        let (fitted, _) = fit_exact(
+            &start,
+            &[window(&times, end, 1e-2)],
+            0.0,
+            &options(300),
+            &budget(),
+        )
+        .unwrap();
+        let beta = fitted.beta[0];
+        let n = fitted.excitation[0][0][0] / (1.0 + fitted.channels[0].mark_scale);
+        let mu =
+            fitted.channels[0].cap * crate::joint::numeric::sigmoid(fitted.channels[0].weights[0]);
+        assert!((40.0..=60.0).contains(&beta), "beta {beta}");
+        assert!((n - 0.6).abs() < 0.05, "branching {n}");
         assert!((mu - 20.0).abs() < 3.0, "baseline {mu}");
     }
 }
@@ -1398,11 +1456,14 @@ mod same_time_support_tests {
     /// best ask (spread 1 -> 2), then a bid improves inside the new spread.
     /// The improvement law only has offset +1, so before the batch its
     /// normaliser Z is 0 and the channel is closed. The record is legal on
-    /// the sequential book, so it must be scored as
+    /// the sequential book, so its support comes from the book after the
+    /// take. With a zero-width cell (the tie sits at the window end) the
+    /// batch is scored at the left limit:
     ///   ln lambda_add(t-) + ln P(mark | book after the take),
-    /// i.e. support from the sequential book, intensity value at the left
-    /// limit (memory and features before the batch); the compensator is
-    /// unchanged because the batch has zero duration.
+    /// with no compensator for the batch. With a positive cell width the
+    /// two records are imputed at t + delta/3 and t + 2 delta/3
+    /// (`spread_tied_times`), so the improvement is scored at the rate of
+    /// the widened book and the compensator runs over both sub-intervals.
     #[test]
     fn same_time_batch_opens_a_channel_on_the_sequential_book() {
         let mut add_weights = vec![0.0; 8];
@@ -1466,34 +1527,52 @@ mod same_time_support_tests {
             },
             after: after.clone(),
         };
-        let w = MarketWindow {
+        let window = |end: f64| MarketWindow {
             initial: initial.clone(),
-            end: 1.0,
+            end,
             events: vec![step(0, &take, &taken), step(1, &improve, &improved)],
             weight: 1.0,
             time_resolution: 1e-3,
             warmup: vec![],
         };
-        let nll = market_path_nll(&p, &w, &cancel, &budget).unwrap();
         // Closed form with zero excitation: rates are baselines.
         let before = p.baseline(&initial.features().unwrap()).unwrap();
+        let widened = p.baseline(&taken.features().unwrap()).unwrap();
         let after = p.baseline(&improved.features().unwrap()).unwrap();
         let lp_take =
             mark_log_probability(&initial, EventKind::ConsumeAsk, &law(0), &take).unwrap();
         let lp_improve =
             mark_log_probability(&taken, EventKind::AddBid, &law(1), &improve).unwrap();
-        // The improving bid restores a one-tick spread, so the improvement
-        // channel is closed (Z_add = 0) both on [0, 0.5) and on [0.5, 1];
-        // only the take channel contributes to the compensator.
         assert_eq!(improved.best().unwrap(), (100, 101));
-        let expected = before[0] * 0.5 + after[0] * 0.5
+        // The left-limit value differs from the rate on the widened book.
+        assert!((widened[1] - before[1]).abs() > 0.1);
+        // Zero-width cell: left-limit batch, compensator only on [0, 0.5).
+        let nll = market_path_nll(&p, &window(0.5), &cancel, &budget).unwrap();
+        let expected = before[0] * 0.5 - before[0].ln() - lp_take - before[1].ln() - lp_improve;
+        assert!((nll - expected).abs() < 1e-9, "{nll} vs {expected}");
+        // Positive width: imputed at 0.5 + 1e-3/3 and 0.5 + 2e-3/3. The
+        // improvement channel is closed (Z_add = 0) on the initial and the
+        // improved book (one-tick spread) and open on the widened book.
+        let open = |m: &crate::joint::market::Market, rates: &[f64]| -> f64 {
+            let enabled = m.mark_context(&p).unwrap().enabled(&p).unwrap();
+            rates
+                .iter()
+                .zip(enabled)
+                .filter(|(_, e)| *e)
+                .map(|(r, _)| r)
+                .sum()
+        };
+        assert!(!initial.mark_context(&p).unwrap().enabled(&p).unwrap()[1]);
+        assert!(taken.mark_context(&p).unwrap().enabled(&p).unwrap()[1]);
+        let (t1, t2) = (0.5 + 1e-3 / 3.0, 0.5 + 2e-3 / 3.0);
+        let nll = market_path_nll(&p, &window(1.0), &cancel, &budget).unwrap();
+        let expected = open(&initial, &before) * t1
+            + open(&taken, &widened) * (t2 - t1)
+            + open(&improved, &after) * (1.0 - t2)
             - before[0].ln()
             - lp_take
-            - before[1].ln()
+            - widened[1].ln()
             - lp_improve;
-        // The left-limit value differs from the rate on the widened book.
-        let widened = p.baseline(&taken.features().unwrap()).unwrap();
-        assert!((widened[1] - before[1]).abs() > 0.1);
         assert!((nll - expected).abs() < 1e-9, "{nll} vs {expected}");
     }
 }

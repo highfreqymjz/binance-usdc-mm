@@ -457,6 +457,71 @@ pub fn exact_nll_with_context(
     )
 }
 
+/// Within-cell imputation of tied record times.
+///
+/// A record stamped t at resolution delta happened somewhere in the cell
+/// [t, t + delta). Scoring the k records of a tie all at the left limit
+/// (no mutual excitation) drops every parent-child pair inside one cell, a
+/// bias that grows with beta*delta and rate*delta (review: beta -66% at
+/// beta*delta = 0.5). Given that k events fall in a cell of width w and the
+/// intensity is roughly constant across it, their latent times are the
+/// order statistics of k uniforms, with
+///   E[s_(m)] = t + w m/(k+1),  m = 1..k.
+/// The k records are therefore placed at those expected positions, in
+/// record order, and scored sequentially. Every lag inside a cell is then at
+/// least w/(k+1) > 0, so each excitation term a beta g exp(-beta L) is at
+/// most a g/(e L) for all beta: the likelihood stays bounded without the
+/// left-limit device. w = min(delta, next distinct record - t, end - t)
+/// keeps the order of records; w = 0 (a tie at the window end) leaves the
+/// batch at t, where the left-limit batch rule of `exact_nll_conditional`
+/// still applies. Singletons are not moved. This is an imputation, not the
+/// exact interval-censored likelihood: it replaces latent lags by their
+/// expectations (independent check, delta = 10 ms, beta = 50: beta about
+/// -5%; delta = 1 ms: within 0.1% of the exact-time fit).
+pub fn spread_tied_times(times: &[f64], resolution: f64, end: f64) -> Result<Vec<f64>> {
+    if !resolution.is_finite() || resolution <= 0.0 || !end.is_finite() {
+        return Err("invalid tie imputation contract".into());
+    }
+    let mut out = times.to_vec();
+    let mut i = 0;
+    while i < times.len() {
+        let t = times[i];
+        if !t.is_finite() || t > end || (i > 0 && t < times[i - 1]) {
+            return Err("tie imputation needs ordered records inside the window".into());
+        }
+        let mut j = i + 1;
+        while j < times.len() && times[j] == t {
+            j += 1;
+        }
+        let k = j - i;
+        if k > 1 {
+            let next = times.get(j).copied().unwrap_or(end);
+            let width = resolution.min(next - t).min(end - t);
+            if width > 0.0 {
+                for (m, slot) in out[i..j].iter_mut().enumerate() {
+                    *slot = t + width * (m + 1) as f64 / (k + 1) as f64;
+                }
+            }
+        }
+        i = j;
+    }
+    Ok(out)
+}
+/// `events` with tied times replaced by `spread_tied_times`.
+pub fn spread_tied_events(
+    events: &[ExactEvent],
+    resolution: f64,
+    end: f64,
+) -> Result<Vec<ExactEvent>> {
+    let times: Vec<f64> = events.iter().map(|e| e.time).collect();
+    let spread = spread_tied_times(&times, resolution, end)?;
+    Ok(events
+        .iter()
+        .zip(spread)
+        .map(|(e, time)| ExactEvent { time, ..e.clone() })
+        .collect())
+}
+
 /// Memory at `origin` conditional on the recorded pre-window history:
 ///   h_jk(origin) = sum_{t_i < origin, channel j} beta_k g_i exp(-beta_k (origin - t_i)).
 /// `warmup` events only excite; they never enter the likelihood. History before
@@ -658,5 +723,35 @@ pub(crate) mod tests {
                 "beta {beta}: {nll} vs predictable {exact}"
             );
         }
+    }
+
+    /// Imputed tie positions: k tied records at t move to t + w m/(k+1)
+    /// with w = min(delta, next record - t, end - t); singletons stay. After
+    /// imputation the sequential likelihood of a tie is bounded in beta
+    /// (a beta g exp(-beta L) <= a g/(e L) with L = w/3).
+    #[test]
+    fn spread_ties_are_ordered_inside_the_cell_and_bounded_in_beta() {
+        let times = [0.5, 1.0, 1.0, 1.0, 1.0005, 2.0, 2.0];
+        let spread = spread_tied_times(&times, 1e-3, 2.0).unwrap();
+        assert_eq!(spread[0], 0.5);
+        // Cell width limited by the next record at 1.0005.
+        for (m, s) in spread[1..4].iter().enumerate() {
+            assert!((s - (1.0 + 5e-4 * (m + 1) as f64 / 4.0)).abs() < 1e-15);
+        }
+        assert_eq!(spread[4], 1.0005);
+        // A tie at the window end has zero width and stays a batch.
+        assert_eq!(&spread[5..], &[2.0, 2.0]);
+        assert!(spread.windows(2).all(|w| w[0] <= w[1]));
+        assert!(spread_tied_times(&[1.0, 0.5], 1e-3, 2.0).is_err());
+        let events = spread_tied_events(&[unit(1.0), unit(1.0)], 1e-3, 2.0).unwrap();
+        let nll = |beta: f64| {
+            let p = single(1.0, 0.5, beta, 1.0);
+            exact_nll(&p, &[1.0], 0.0, 2.0, &events).unwrap()
+        };
+        let floor = (1..=6)
+            .map(|e| nll(10f64.powi(e)))
+            .fold(f64::INFINITY, f64::min);
+        assert!(floor.is_finite());
+        assert!(nll(1e9) >= floor - 1e-9 && nll(1e12) >= floor - 1e-9);
     }
 }
