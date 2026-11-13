@@ -1414,7 +1414,7 @@ fn run_path(
                 // instead of failing every path of the evaluation. A
                 // propagation to a posterior boundary (`stop_at`) has no
                 // settlement and still fails.
-                Err(error) if stop_at.is_none() && super::market::leaves_depth_support(&error) => {
+                Err(error) if stop_at.is_some() && super::market::leaves_depth_support(&error) => {
                     w.cash -= (w.h.market.time - before) * config.money.operating_cost_per_second;
                     let settled = w.adverse_settlement()?;
                     w.maximum_loss = w
