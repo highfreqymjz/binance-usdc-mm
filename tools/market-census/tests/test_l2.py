@@ -641,5 +641,46 @@ class BackoffTest(unittest.TestCase):
         self.assertEqual(b.next(), 1)
 
 
+# ------------------------------------------------------------------ added by review (mutation gaps)
+class ReviewGaps(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="l2-review-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_hourly_roll_finalises_the_previous_file(self):
+        # without a flush: every line of hour 00 must survive the roll to hour 01, and the
+        # closed file must be a complete gzip stream (trailer written)
+        w = rl.RawWriter(self.tmp, "kf", "7")
+        t = 1794528000 * 10 ** 9
+        for i in range(2000):
+            w.write_line(t, rl.encode_raw(1, t, i, '{"feed":"heartbeat","time":%d}' % i))
+        w.write_line(t + 3600 * 10 ** 9, rl.encode_raw(1, t + 3600 * 10 ** 9, 2000, '{"feed":"heartbeat","time":2000}'))
+        first = w.files[0]
+        import gzip
+        with gzip.open(first, "rt") as f:
+            self.assertEqual(len(f.read().splitlines()), 2000)   # raises EOFError if not closed
+        w.close()
+        self.assertEqual(len(list(lb.iter_records(self.tmp, "kf"))), 2001)
+
+    def test_kraken_spot_book_truncates_worst_levels_on_both_sides(self):
+        b = lb.KrakenSpotBook(2)
+        b.apply({"bids": [{"price": D("99"), "qty": D("1")}, {"price": D("98"), "qty": D("1")}],
+                 "asks": [{"price": D("101"), "qty": D("1")}, {"price": D("102"), "qty": D("1")}]}, snapshot=True)
+        b.apply({"bids": [{"price": D("99.5"), "qty": D("1")}], "asks": [{"price": D("100.5"), "qty": D("1")}]})
+        self.assertEqual(sorted(b.bids), [D("99"), D("99.5")])
+        self.assertEqual(sorted(b.asks), [D("100.5"), D("101")])
+
+    def test_kraken_futures_trade_seq_gap_within_a_connection(self):
+        s = rl.KrakenFutures([S])
+        s.on_connect()
+        self.assertEqual(s.check({"feed": "trade_snapshot", "product_id": S, "trades": [trade(S, 5, "buy", 1, 1, 1)]}, 0), [])
+        self.assertEqual(s.check(trade(S, 6, "buy", 1, 1, 2), 0), [])
+        out = s.check(trade(S, 9, "buy", 1, 1, 3), 0)
+        self.assertEqual(out, [("gap", {"kind": "trade_seq", "s": S, "expected": 7, "got": 9})])
+        self.assertEqual(s.check(trade(S, 8, "buy", 1, 1, 3), 0), [])   # late, not a new gap
+
+
 if __name__ == "__main__":
     unittest.main()
