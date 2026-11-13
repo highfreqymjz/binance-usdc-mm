@@ -437,3 +437,96 @@ fn hard_stop_keeps_rollouts_inside_the_declared_range() {
     assert_eq!(capped.objective, 1.0);
     assert!((capped.truncated_gain_usdc - (9.0 - 99.0 * 0.002 - 1.0)).abs() < 1e-9);
 }
+
+/// One long lot in a quiet book (bids 98/99, asks 101/102) with buy takes
+/// of one lot at about 20/s. Roots: keep (the lot is sold at the end into
+/// the 99 bid: 99 - 100 - 0.198 = -1.198) or offer it inside the spread at
+/// 100 (filled by the first take: -0.1 maker fee; otherwise canceled and
+/// sold at 99).
+fn offer_job() -> (HiddenModel, Belief, Budget, Request) {
+    let value: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/structural-hawkes.json")).unwrap();
+    let job = &value["solve_connected"];
+    let mut model = job["model"].clone();
+    let channel = &mut model["parameters"][0]["channels"][0];
+    channel["kind"] = serde_json::json!("ConsumeAsk");
+    channel["cap"] = serde_json::json!(40.0);
+    channel["marks"] = serde_json::json!({
+        "bins": [{"lower": 1, "upper": 1, "offset": 0, "probability": 1.0 - 1e-9}],
+        "tail_start": 2,
+        "tail_probability": 1e-9,
+        "tail_success": 0.5,
+        "tail_offset": 0
+    });
+    model["parameters"][0]["excitation"] = serde_json::json!([[[0.0]]]);
+    let model: HiddenModel = serde_json::from_value(model).unwrap();
+    let budget: Budget = serde_json::from_value(job["budget"].clone()).unwrap();
+    let fixture: Belief = serde_json::from_value(job["belief"].clone()).unwrap();
+    let belief = Belief::new(&model, fixture.hypotheses[0].market.clone(), &budget).unwrap();
+    let mut request: Request = serde_json::from_value(job["request"].clone()).unwrap();
+    request.simulation.initial_inventory = 1;
+    request.simulation.initial_delivered.inventory = 1;
+    let offer: mm_core::joint::connected::Candidate = serde_json::from_value(serde_json::json!({
+        "id": "offer",
+        "plan": {"commands": [{
+            "id": 1,
+            "after_ack": [],
+            "action": {"Post": {"key": {"id": 1, "generation": 1}, "side": -1, "price": 100, "lots": 1}}
+        }]}
+    }))
+    .unwrap();
+    request.actions[0].insert(0, offer);
+    // One decision at the belief time: every path resolves in the root's
+    // leaf, so in-sample and holdout values are complete (no observation
+    // can fall outside a frozen continuation).
+    request.review_times.truncate(1);
+    request.actions.truncate(1);
+    request.simulation.horizon = request.simulation.continuation_end;
+    (model, belief, budget, request)
+}
+
+/// End-to-end root selection with nonzero, different root values. The
+/// offer is better on every in-sample path (in-sample -0.1 against -1.198),
+/// but two holdout paths per hypothesis certify nothing (fewer than
+/// MINIMUM_HOLDOUT_PATHS, and the Clopper-Pearson hit bound on two paths
+/// exceeds the 0.05 hit limit), so both connected::solve and the
+/// controller keep the status quo. Selecting on the in-sample value would
+/// propose the offer.
+#[test]
+fn controller_and_connected_do_not_select_on_in_sample_values() {
+    use mm_core::joint::{connected, controller};
+    let (model, belief, budget, request) = offer_job();
+    let report = connected::solve(&model, &belief, &request, &budget).unwrap();
+    let value = |action: &str| {
+        report
+            .roots
+            .iter()
+            .find(|r| r.action == action)
+            .unwrap()
+            .clone()
+    };
+    let (offer, keep) = (value("offer"), value("keep"));
+    assert!((keep.in_sample_usdc - (-1.0 - 99.0 * 0.002)).abs() < 1e-9);
+    assert!(offer.in_sample_usdc > keep.in_sample_usdc + 1.0);
+    assert!(offer.holdout.objective_usdc.unwrap() != 0.0);
+    assert!(keep.holdout.objective_usdc.unwrap() != 0.0);
+    assert_eq!(keep.holdout.unsupported_paths, 0);
+    assert_eq!(report.solution.action[0].as_deref(), Some("keep"));
+    assert!(report.improvement.is_none());
+    let proposal = controller::solve(
+        &identity(),
+        &model,
+        &belief,
+        std::slice::from_ref(&request),
+        &limits(),
+        10,
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(proposal.policy.solution.action[0].as_deref(), Some("keep"));
+    assert!(proposal.improvement.is_none());
+    assert_eq!(
+        proposal.baseline_holdout.objective_usdc,
+        keep.holdout.objective_usdc
+    );
+}
