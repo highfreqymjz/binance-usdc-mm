@@ -801,9 +801,17 @@ pub fn market_path_nll(
             Ok(total)
         };
     // Predictable intensity, as in `exact_nll_with_context`: records sharing a
-    // timestamp are scored at the left limit (memory and book before the
-    // batch) and excite only strictly later times; the FIFO book itself is
-    // updated sequentially because the allocation law is physical.
+    // timestamp are scored at the left limit (memory and book features before
+    // the batch) and excite only strictly later times; the FIFO book itself is
+    // updated sequentially because the allocation law is physical. Whether a
+    // record's channel is open is a support question, answered on the same
+    // sequential book as its mark law: the record is scored as
+    //   ln lambda_c(t-) + ln [F(m) 1{m legal in book_i} / Z_c(book_i)],
+    // where book_i is the book after the earlier records of the batch, and
+    // the channel is open iff Z_c(book_i) > 0. Gating it on the pre-batch book
+    // instead refused a legal record (an inside-spread post after a take that
+    // widened the spread at the same rounded time). The compensator is
+    // unaffected: the batch has zero duration.
     let mut batch_market = market.clone();
     let mut pending: Vec<(usize, super::hawkes::Mark)> = Vec::new();
     for step in &w.events {
@@ -826,7 +834,12 @@ pub fn market_path_nll(
             .channels
             .get(e.channel)
             .ok_or("invalid augmented channel")?;
-        let rate = super::market::conditioned_rates(p, &memory, &batch_market)?[e.channel];
+        let open = market.mark_context(p)?.enabled(p)?;
+        let rate = if open[e.channel] {
+            memory.rates(p, &batch_market.features()?)?[e.channel]
+        } else {
+            0.0
+        };
         let lp = super::market::mark_log_probability(&market, c.kind, &c.marks, &e.mark)?;
         if rate <= 0.0 || !lp.is_finite() {
             return Err("unsupported augmented marked event".into());
@@ -1284,5 +1297,130 @@ mod dense_tie_tests {
         assert!(beta < 1e3 && (19.0..=36.0).contains(&beta), "beta {beta}");
         assert!((n - 0.48).abs() < 0.08, "branching {n}");
         assert!((mu - 20.0).abs() < 3.0, "baseline {mu}");
+    }
+}
+
+#[cfg(test)]
+mod same_time_support_tests {
+    use super::*;
+    use crate::joint::hawkes::{Channel, EventKind, Mark, MarkBin, MarkLaw};
+    use crate::joint::market::{LatentEvent, mark_log_probability, tests::book};
+
+    fn law(offset: i64) -> MarkLaw {
+        MarkLaw {
+            bins: vec![MarkBin {
+                lower: 1,
+                upper: 1,
+                offset,
+                probability: 0.5,
+            }],
+            tail_start: 2,
+            tail_probability: 0.5,
+            tail_success: 0.5,
+            tail_offset: offset,
+        }
+    }
+
+    /// Two records share a rounded timestamp: a market buy takes the whole
+    /// best ask (spread 1 -> 2), then a bid improves inside the new spread.
+    /// The improvement law only has offset +1, so before the batch its
+    /// normaliser Z is 0 and the channel is closed. The record is legal on
+    /// the sequential book, so it must be scored as
+    ///   ln lambda_add(t-) + ln P(mark | book after the take),
+    /// i.e. support from the sequential book, intensity value at the left
+    /// limit (memory and features before the batch); the compensator is
+    /// unchanged because the batch has zero duration.
+    #[test]
+    fn same_time_batch_opens_a_channel_on_the_sequential_book() {
+        let mut add_weights = vec![0.0; 8];
+        add_weights[1] = 1.0; // depends on ln(1 + spread): left limit is visible
+        let p = Parameters {
+            beta: vec![1.0],
+            excitation: vec![vec![vec![0.0]; 2]; 2],
+            channels: vec![
+                Channel {
+                    kind: EventKind::ConsumeAsk,
+                    cap: 2.0,
+                    weights: vec![0.0; 8],
+                    mark_scale: 1.0,
+                    marks: law(0),
+                },
+                Channel {
+                    kind: EventKind::AddBid,
+                    cap: 2.0,
+                    weights: add_weights,
+                    mark_scale: 1.0,
+                    marks: law(1),
+                },
+            ],
+        };
+        let budget = Budget {
+            events: 10_000,
+            states: 1000,
+            iterations: 1000,
+            tolerance: 1e-9,
+        };
+        let cancel = crate::joint::market::Cancellation {
+            age_coefficient: 0.0,
+            rank_coefficient: 0.0,
+        };
+        let initial = book(1);
+        let take = Mark {
+            quantity: 5,
+            offset: 0,
+        };
+        let improve = Mark {
+            quantity: 1,
+            offset: 1,
+        };
+        let mut taken = initial
+            .event_branches(EventKind::ConsumeAsk, &take, &cancel, &budget)
+            .unwrap()
+            .remove(0)
+            .0;
+        taken.time = 0.5;
+        let mut improved = taken
+            .event_branches(EventKind::AddBid, &improve, &cancel, &budget)
+            .unwrap()
+            .remove(0)
+            .0;
+        improved.time = 0.5;
+        let step = |channel, mark: &Mark, after: &crate::joint::market::Market| MarketStep {
+            event: LatentEvent {
+                time: 0.5,
+                channel,
+                mark: mark.clone(),
+            },
+            after: after.clone(),
+        };
+        let w = MarketWindow {
+            initial: initial.clone(),
+            end: 1.0,
+            events: vec![step(0, &take, &taken), step(1, &improve, &improved)],
+            weight: 1.0,
+            time_resolution: 1e-3,
+            warmup: vec![],
+        };
+        let nll = market_path_nll(&p, &w, &cancel, &budget).unwrap();
+        // Closed form with zero excitation: rates are baselines.
+        let before = p.baseline(&initial.features().unwrap()).unwrap();
+        let after = p.baseline(&improved.features().unwrap()).unwrap();
+        let lp_take =
+            mark_log_probability(&initial, EventKind::ConsumeAsk, &law(0), &take).unwrap();
+        let lp_improve =
+            mark_log_probability(&taken, EventKind::AddBid, &law(1), &improve).unwrap();
+        // The improving bid restores a one-tick spread, so the improvement
+        // channel is closed (Z_add = 0) both on [0, 0.5) and on [0.5, 1];
+        // only the take channel contributes to the compensator.
+        assert_eq!(improved.best().unwrap(), (100, 101));
+        let expected = before[0] * 0.5 + after[0] * 0.5
+            - before[0].ln()
+            - lp_take
+            - before[1].ln()
+            - lp_improve;
+        // The left-limit value differs from the rate on the widened book.
+        let widened = p.baseline(&taken.features().unwrap()).unwrap();
+        assert!((widened[1] - before[1]).abs() > 0.1);
+        assert!((nll - expected).abs() < 1e-9, "{nll} vs {expected}");
     }
 }
