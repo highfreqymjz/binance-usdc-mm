@@ -2167,3 +2167,339 @@ fn problem_b_restricted_value_stays_within_its_own_budget() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Third independent review of T06 defect 2 (the gated value Û, 3ab3552).
+
+/// Problem e with one static real axis x on which only the fill reward
+/// depends: g(x) = 1.2 − 0.6·x (problem e itself at x = 1/2). The mesh has
+/// the two nodes x = 0.4 and x = 0.5; at both the post is optimal, so V, W
+/// and every candidate value are linear in x between them and the mesh
+/// interpolation of V̂ and Ŵ is exact there.
+struct SlotByLevel;
+impl SlotByLevel {
+    fn at(mode: usize, state: &State) -> State {
+        State {
+            mode,
+            coordinates: state.coordinates.clone(),
+        }
+    }
+}
+impl qvi::InformationModel for SlotByLevel {
+    fn version(&self) -> mm_core::Result<String> {
+        Ok("slot-by-level".into())
+    }
+    fn terminal(&self, _: f64, state: &State) -> mm_core::Result<f64> {
+        Ok([
+            E_RELEASE - E_FLATTEN_CLOSED,
+            -E_FLATTEN_CLOSED,
+            -E_FLATTEN_QUOTED,
+            0.0,
+        ][state.mode])
+    }
+    fn boundary(&self, _: f64, _: &State) -> mm_core::Result<Option<f64>> {
+        Ok(None)
+    }
+    fn flows(&self, _: f64, state: &State) -> mm_core::Result<Vec<qvi::Flow>> {
+        let (wealth_rate, jumps) = match state.mode {
+            0 => (-E_COST, vec![]),
+            1 => (
+                -E_COST,
+                vec![qvi::Jump {
+                    intensity: E_REFILL_RATE,
+                    destination: Self::at(0, state),
+                    wealth_change: 0.0,
+                }],
+            ),
+            2 => (
+                -E_COST,
+                vec![qvi::Jump {
+                    intensity: E_FILL_RATE,
+                    destination: Self::at(3, state),
+                    wealth_change: 1.2 - 0.6 * state.coordinates[0],
+                }],
+            ),
+            _ => (0.0, vec![]),
+        };
+        Ok(vec![qvi::Flow {
+            id: "keep".into(),
+            drift: vec![0.0],
+            variance: vec![0.0],
+            jumps,
+            wealth_rate,
+        }])
+    }
+    fn interventions(&self, _: f64, state: &State) -> mm_core::Result<Vec<qvi::Intervention>> {
+        let act = |id: &str, to: usize, reward: f64| qvi::Intervention {
+            id: id.into(),
+            outcomes: vec![(1.0, Self::at(to, state), reward)],
+        };
+        Ok(match state.mode {
+            0 => vec![act("post_ask", 2, 0.0), act("release", 1, E_RELEASE)],
+            1 => vec![act("flatten", 3, -E_FLATTEN_CLOSED)],
+            2 => vec![act("flatten", 3, -E_FLATTEN_QUOTED)],
+            _ => vec![],
+        })
+    }
+    fn intervention_rank(&self, state: &State) -> mm_core::Result<u64> {
+        Ok([2, 1, 1, 0][state.mode])
+    }
+}
+/// The gated value Û is solved with the gate's admissions at the mesh
+/// nodes; online the gate admits at the actual state. Between a node where
+/// the post is admitted and one where it is refused the two differ: U is
+/// discontinuous across the admission boundary (by about the bound), Û at
+/// an off-mesh state is the interpolation of the node values, so it carries
+/// the admitted node's post in proportion to its weight, while the gate
+/// refuses the post at the state itself. The ranking then counts on a
+/// refused action again and problem e's cycle returns.
+///
+/// Numbers (far from the horizon, c = 1, λ = 1, ρ = 5, r = 0.194,
+/// s0 = 0.306, bound B_V + B_W = 0.03; W(open) = −0.112, W(closed) = −0.306
+/// for every x):
+///   x = 0.4 (g = 0.96): V(quoted) = −0.04, margin 0.072 > 0.03, post
+///     admitted: U(open) = −0.04, U(closed) = −0.04 − 1/5 = −0.24.
+///   x = 0.5 (g = 0.9): margin 0.012, refused: U(open) = −0.112,
+///     U(closed) = −0.306 (keep there is worth −0.312).
+///   x = 0.48 (weights 0.2, 0.8; g = 0.912): Q̂_V(post) − Ŵ = 0.024 < 0.03,
+///     refused online (rightly: V − W = 0.024 there). But at "closed"
+///     Q̂_U(keep) = 0.2·(−0.24) + 0.8·(−0.312) = −0.2976 beats flatten
+///     (−0.306), and at "open" release (0.194 + Û(closed) = −0.0988) beats
+///     keep: closed → open → closed, r − c/ρ = −0.006 per turn for the whole
+///     session, as in problem e before 3ab3552.
+///
+/// Required: the gated policy at x = 0.48 is worth at least
+/// W − 2(B_V + B_W). The released value budget is honest here (V̂ is exact
+/// in x on this cell). A sufficient rule: Û may count an action at a node
+/// only if the online gate admits it at every state whose interpolation
+/// stencil contains that node, i.e. solve U with A eroded by one mesh cell
+/// (a ∈ A_U(v) iff a is admitted at every node sharing a cell with v) and
+/// admit online at x only when a is admitted at every stencil node of x and
+/// Q̂_V(x, a) − Ŵ(x) > B_V + B_W; then every admission Û counts on at a
+/// stencil node of x is one the online gate grants at x.
+#[test]
+#[ignore = "review of 3ab3552: at an off-mesh state between a node where the gate admits the \
+            post and a node where it refuses, the interpolated gated value still counts on the \
+            post the online gate refuses there; the gated policy cycles for the whole session \
+            and falls below the no-new-risk value by more than 2(B_V + B_W)"]
+fn the_gated_value_between_an_admitting_and_a_refusing_node_is_not_worse_than_never_adding_risk() {
+    let model = SlotByLevel;
+    let domain = Domain {
+        axes: vec![vec![0.4, 0.5]],
+        modes: 4,
+        simplex_prefix: 0,
+        maximum_nodes: 64,
+    };
+    let solve_options = options(E_HORIZON, E_STEP);
+    let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+    let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
+    let restricted = qvi::solve(
+        &qvi::Restricted {
+            model: &model,
+            admits: &no_risk,
+        },
+        &domain,
+        &solve_options,
+    )
+    .unwrap();
+    let (value_bound, restricted_bound) = (0.015, 0.015);
+    let x = 0.48;
+    let bound = value_bound + restricted_bound;
+    let risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    let gated = qvi::solve(
+        &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
+        &domain,
+        &solve_options,
+    )
+    .unwrap();
+    let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
+    let decide = |t: f64, mode: usize, x: f64| {
+        chosen(
+            &value
+                .decide(
+                    &model,
+                    t,
+                    &finite_state(mode, x),
+                    E_REVIEW,
+                    &qvi::Gate {
+                        baseline: "keep",
+                        value_bound: Some(value_bound),
+                        restricted: Some((&restricted, restricted_bound)),
+                        gated: Some(&gated),
+                        increases_risk: &posts,
+                    },
+                )
+                .unwrap(),
+        )
+    };
+    // At x the model is problem e with the fill reward g(x).
+    let mut problem = problem_e();
+    problem.holds[2][0].jumps[0].reward = 1.2 - 0.6 * x;
+    let reference = problem.solve(E_HORIZON, E_REFERENCE_STEPS);
+    let no_risk_problem = Finite {
+        impulses: problem
+            .impulses
+            .iter()
+            .map(|i| i.iter().filter(|i| i.id != "post_ask").cloned().collect())
+            .collect(),
+        ..problem.clone()
+    };
+    let no_risk_reference = no_risk_problem.solve(E_HORIZON, E_REFERENCE_STEPS);
+    // Preconditions: the released values are the reference values at x
+    // (linear in x on this cell, exact interpolation), the post is admitted
+    // at the node x = 0.4 and rightly refused at x (V − W inside the bound).
+    let here = |m: usize| finite_state(m, x);
+    for m in 0..4 {
+        let v = value.value(0.0, &here(m), "slot-by-level").unwrap();
+        let w = restricted.value(0.0, &here(m), "slot-by-level").unwrap();
+        assert!((v - reference.value(0.0, m)).abs() < 5e-3, "{m} {v}");
+        assert!(
+            (w - no_risk_reference.value(0.0, m)).abs() < 5e-3,
+            "{m} {w}"
+        );
+    }
+    let delta = reference.value(0.0, 0) - no_risk_reference.value(0.0, 0);
+    assert!((delta - 0.024).abs() < 1e-3 && delta < bound, "{delta}");
+    assert_eq!(decide(0.0, 0, 0.4), "post_ask");
+    assert_ne!(decide(0.0, 0, 0.5), "post_ask");
+    assert_ne!(decide(0.0, 0, x), "post_ask");
+    let reviews = (E_HORIZON / E_REVIEW).round() as usize;
+    let table: Vec<Vec<Act>> = (0..reviews)
+        .map(|k| {
+            (0..4)
+                .map(|m| {
+                    let id = decide(k as f64 * E_REVIEW, m, x);
+                    if let Some(a) = problem.holds[m].iter().position(|h| h.id == id) {
+                        Act::Hold(a)
+                    } else {
+                        Act::Impulse(problem.impulses[m].iter().position(|i| i.id == id).unwrap())
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let policy = |t: f64, m: usize| {
+        let k = ((t / E_REVIEW + 1e-9).floor() as usize).min(reviews - 1);
+        table[k][m]
+    };
+    let worth = problem
+        .evaluate(E_HORIZON, E_REFERENCE_STEPS, &policy)
+        .value(0.0, 1);
+    println!(
+        "off-mesh gate: decisions at t=0, x={x}: open {} closed {}; Û(closed, x) {:.4}; gated \
+         policy from closed {worth:.4}; no-new-risk {:.4}; optimum {:.4}; 2(B_V+B_W) {:.3}",
+        decide(0.0, 0, x),
+        decide(0.0, 1, x),
+        gated.value(0.0, &here(1), "slot-by-level").unwrap(),
+        no_risk_reference.value(0.0, 1),
+        reference.value(0.0, 1),
+        2.0 * bound
+    );
+    assert!(
+        worth >= no_risk_reference.value(0.0, 1) - 2.0 * bound,
+        "the gated policy at x = {x} is worth {worth}, below the no-new-risk value {} by more \
+         than 2(B_V + B_W) = {}",
+        no_risk_reference.value(0.0, 1),
+        2.0 * bound
+    );
+}
+
+/// Third independent review of the implicit-mass rounding rule (80c7ae4,
+/// `row` in qvi.rs). On the face p_n = 0 the implicit drift is
+/// b_n = −Σ_{i<n} b_i = 0 in real arithmetic. `row` treats the computed sum
+/// as zero only within 4(d + 2)·ε·Σ|b_i|, which assumes every b_i carries a
+/// few ulps of *relative* error. It does not: b_i = p_i·(h̄ − h_i) and the
+/// difference h̄ − h_i cancels, so its absolute error is of order ε·h̄,
+/// whatever its size; the error of Σ b_i is of order ε·Σ p_i·(h̄ + h_i), not
+/// ε·Σ|b_i|. Where Σ|b_i| ≪ h̄ (a posterior close to a vertex, or hazards
+/// with a small relative spread) the residue passes the threshold and, when
+/// negative with p_n = 0, is read as an outward drift: the flow is dropped.
+///
+/// Examples (hazards 2.91, 2.18, 1.58): at p = (1 − 2^-5, 2^-5, 0) the
+/// stored prefix sums to 1 exactly, Σ b_i ≈ +1e-16 against a threshold of
+/// about 3e-18 and `decide` fails with "no admissible online action" (20
+/// of the 44 points 2^-k tried); with hazards (100, 100.1, 100.2) five of
+/// the nine interior face nodes of a 10-cell lattice lose their only flow
+/// offline, and the loss then spreads inward one cell per step.
+///
+/// Correct: at p_n = 0 a posterior drift cannot be negative (b_n =
+/// p_n(h̄ − h_n) + inflow ≥ 0), so a negative computed b_n on the level 0 is
+/// rounding whatever its size relative to Σ|b_i|: take b_n = max(b_n, 0)
+/// there (or have the model pass b_n itself, computed as p_n(h̄ − h_n) +
+/// inflow, exactly 0 on the face).
+#[test]
+#[ignore = "review of 80c7ae4/8e22cf3: the rounding threshold 4(d+2)·eps·Σ|b_i| for the implicit \
+            drift ignores the cancellation in h̄ − h_i; face posteriors near a vertex and face \
+            nodes of models with a small relative hazard spread lose their flow"]
+fn a_face_posterior_keeps_its_flow_whatever_the_size_of_the_drift() {
+    use mm_core::joint::qvi::InformationModel;
+    let cells = 10;
+    let domain = Domain {
+        axes: vec![(0..=cells).map(|i| i as f64 / cells as f64).collect(); 2],
+        modes: 1,
+        simplex_prefix: 2,
+        maximum_nodes: 1 << 20,
+    };
+    let never = |_: &str| -> mm_core::Result<bool> { Ok(false) };
+    let gate = qvi::Gate {
+        baseline: "keep",
+        value_bound: None,
+        restricted: None,
+        gated: None,
+        increases_risk: &never,
+    };
+    // (a) online, on the face next to the vertex e_1.
+    let model = three_state_filter();
+    let value = qvi::solve(&model, &domain, &options(0.05, 0.01)).unwrap();
+    let mut failures = Vec::new();
+    for k in 1..45 {
+        let small = 2f64.powi(-k);
+        let state = State {
+            mode: 0,
+            coordinates: vec![1.0 - small, small],
+        };
+        assert_eq!(state.coordinates[0] + state.coordinates[1], 1.0);
+        assert!(model.viable(0.0, &state, false).unwrap());
+        if let Err(error) = value.decide(&model, 0.0, &state, 0.01, &gate) {
+            failures.push((k, error));
+        }
+    }
+    println!("face decisions failed at (1 − 2^-k, 2^-k, 0): {failures:?}");
+    // (b) offline, hazards with a small relative spread.
+    let close = [100.0, 100.1, 100.2];
+    let kernel: Vec<Vec<f64>> = (0..3)
+        .map(|i| {
+            (0..3)
+                .map(|j| if i == j { close[i] } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    let model = three_state_model(&kernel);
+    model.validate().unwrap();
+    let value = qvi::solve(&model, &domain, &options(0.0005, 0.0001)).unwrap();
+    // After five steps (the loss spreads to every node whose transport
+    // reaches a lost face node, one cell per step).
+    let earliest = value.slices.last().unwrap();
+    let first: Vec<(f64, f64)> = domain
+        .nodes()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(i, node)| {
+            model.viable(0.0, node, false).unwrap() && !value.slices[1].supported[*i]
+        })
+        .map(|(_, node)| (node.coordinates[0], node.coordinates[1]))
+        .collect();
+    println!("close hazards: viable nodes without a value after one step: {first:?}");
+    let lost: Vec<(f64, f64)> = domain
+        .nodes()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(i, node)| model.viable(0.0, node, false).unwrap() && !earliest.supported[*i])
+        .map(|(_, node)| (node.coordinates[0], node.coordinates[1]))
+        .collect();
+    println!("close hazards: viable nodes without a value: {lost:?}");
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(lost.is_empty(), "{lost:?}");
+}
