@@ -105,6 +105,11 @@ pub fn rollout(
     let mut fills = 0_i64;
     let mut first_fill = None;
     let mut last_fill = None;
+    // Survival since the last applied event (or the rollout start, assumed
+    // to be an event time). Predictor::sample draws the next boundary from
+    // P(tau <= a + u | tau > a) = 1 - S(a+u)/S(a); passing 0 after surviving
+    // a boundary would restart a non-exponential clock.
+    let mut age = 0.0_f64;
     for events in 0..budget.events {
         if s.resolved() && matches!(action, Action::Wait | Action::Keep) {
             // Flat waiting still occupies the complete evaluation window.
@@ -123,7 +128,7 @@ pub fn rollout(
                 events,
             });
         }
-        let event = p.sample(&s, &action, 0.0, &mut rng)?;
+        let event = p.sample(&s, &action, age, &mut rng)?;
         let mut deadline = policy.resolution_end;
         if s.time < policy.session_end {
             deadline = deadline.min(policy.session_end);
@@ -167,6 +172,7 @@ pub fn rollout(
                 }
                 s = after;
             } else {
+                age += dt;
                 action = next;
                 continue;
             }
@@ -183,6 +189,7 @@ pub fn rollout(
             s = after;
         }
         s.validate()?;
+        age = 0.0;
         maximum_loss = maximum_loss.max((protected - s.cash - s.close_value).max(0.0));
         action = policy.action(&s);
     }
@@ -535,4 +542,168 @@ pub fn solve(models: &[&dyn Predictor], r: &Request, budget: &Budget) -> Result<
         search_complete: completed,
         search_gap,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::joint::outcome::{Boundary, Mark, Status};
+    use std::cell::RefCell;
+
+    /// Scripted predictor: Keep/Post survive `keep_elapsed`; Cancel resolves
+    /// after 0.1. Records every (action, age) it is asked for.
+    struct Scripted {
+        keep_elapsed: f64,
+        post_status: Status,
+        calls: RefCell<Vec<(Action, f64)>>,
+    }
+    fn mark(status: Status) -> Mark {
+        Mark {
+            status,
+            fill_lots: 0,
+            fill_price: 0.0,
+            fee: 0.0,
+            exit_lots: 0,
+            exit_price: 0.0,
+            exit_fee: 0.0,
+            other_cash: 0.0,
+            mark_price: 100.0,
+            close_value: 0.0,
+            features: vec![],
+            pending_commands: 0,
+            unresolved_cash: false,
+            reason: "scripted".into(),
+        }
+    }
+    impl Predictor for Scripted {
+        fn version(&self) -> &str {
+            "m"
+        }
+        fn policy_version(&self) -> &str {
+            "p"
+        }
+        fn unit(&self) -> f64 {
+            1.0
+        }
+        fn sample(
+            &self,
+            state: &State,
+            action: &Action,
+            age: f64,
+            _: &mut Random,
+        ) -> Result<Boundary> {
+            self.calls.borrow_mut().push((action.clone(), age));
+            Ok(match action {
+                Action::Cancel => Boundary {
+                    elapsed: 0.1,
+                    mark: mark(Status::Canceled),
+                },
+                Action::Post { .. } => Boundary {
+                    elapsed: self.keep_elapsed,
+                    mark: mark(self.post_status),
+                },
+                _ => Boundary {
+                    elapsed: self.keep_elapsed,
+                    mark: mark(state.status),
+                },
+            })
+        }
+    }
+    fn state(status: Status, time: f64) -> State {
+        let live = status != Status::Absent;
+        State {
+            symbol: "x".into(),
+            time,
+            status,
+            side: if live { 1 } else { 0 },
+            order_price: if live { 100 } else { 0 },
+            order_lots: i64::from(live),
+            remaining: i64::from(live),
+            cumulative: 0,
+            inventory: 0,
+            cash: 0.0,
+            mark_price: 100.0,
+            close_value: 0.0,
+            order_age: 0.0,
+            pending_commands: 0,
+            unresolved_cash: false,
+            features: vec![],
+        }
+    }
+    fn policy() -> Policy {
+        Policy {
+            version: "p".into(),
+            cancel_at_order_age: 1.0,
+            cancel_after_partial: false,
+            session_end: 10.0,
+            resolution_end: 20.0,
+        }
+    }
+    fn budget() -> Budget {
+        Budget {
+            events: 100,
+            states: 100,
+            iterations: 10,
+            tolerance: 1e-9,
+        }
+    }
+
+    /// Predictor::sample's age is the survival since the previous applied
+    /// event. After surviving the order-age boundary (1s) the market clock
+    /// has age 1 when the new action (Cancel) is sampled:
+    ///   P(tau <= a + u | tau > a) = 1 - S(a+u)/S(a),
+    /// not the unconditional 1 - S(u) obtained by passing 0.
+    #[test]
+    fn resampling_after_a_boundary_keeps_the_survived_age() {
+        let p = Scripted {
+            keep_elapsed: 5.0,
+            post_status: Status::Live,
+            calls: RefCell::new(vec![]),
+        };
+        rollout(
+            &p,
+            &state(Status::Live, 0.0),
+            &Action::Keep,
+            &policy(),
+            1,
+            0.0,
+            0.0,
+            &budget(),
+        )
+        .unwrap();
+        let calls = p.calls.borrow();
+        assert_eq!(calls[0], (Action::Keep, 0.0));
+        assert_eq!(calls[1], (Action::Cancel, 1.0));
+    }
+
+    /// A Post sent before session_end is in flight: its outcome must still be
+    /// applied after session_end (design 7: M_a u = r_send + u(Gamma_pending)),
+    /// and the session-end cancel then follows. Truncating it at session_end
+    /// made the path identical to Wait.
+    #[test]
+    fn a_post_sent_before_session_end_is_not_discarded() {
+        let p = Scripted {
+            keep_elapsed: 0.2,
+            post_status: Status::Live,
+            calls: RefCell::new(vec![]),
+        };
+        let post = Action::Post {
+            side: 1,
+            price: 100,
+            lots: 1,
+        };
+        let path = rollout(
+            &p,
+            &state(Status::Absent, 9.95),
+            &post,
+            &policy(),
+            1,
+            0.0,
+            0.0,
+            &budget(),
+        )
+        .unwrap();
+        assert_eq!(path.terminal.status, Status::Canceled);
+        assert!((path.terminal.time - 10.25).abs() < 1e-12);
+    }
 }
