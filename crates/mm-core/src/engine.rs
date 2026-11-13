@@ -34,7 +34,10 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `renewal_interval_ms`.
 /// - 7: `ledger::Ledger` may carry `cash_residuals` (the exact rounding of a
 ///   cash event reported finer than the money unit).
-pub const STATE_VERSION: u32 = 7;
+/// - 8: reserved for a parallel branch.
+/// - 9: `qvi::ErrorBudget` carries an `event_tail` term and every term is an
+///   `ErrorTerm` with its source (no bare number).
+pub const STATE_VERSION: u32 = 9;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 

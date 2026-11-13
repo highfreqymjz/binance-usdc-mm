@@ -1,6 +1,6 @@
 //! Versioned continuous-value artifact and authoritative-state binding.
 use super::{
-    belief_qvi::{self, Model},
+    belief_qvi::Model,
     control::{Delivered, Plan},
     controller::{self, Identity},
     qvi::{self, InformationModel},
@@ -131,32 +131,6 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
     controller::fingerprint(&(state.ledger.position, orders, commands))
 }
 impl Artifact {
-    pub fn build(
-        request: &belief_qvi::Request,
-        binding: Binding,
-        expires_ns: u64,
-        maximum_review_seconds: f64,
-    ) -> Result<Self> {
-        let value = request.solve()?;
-        let cache_capacity = value.domain.size().unwrap_or(1).clamp(100, 10_000);
-        if binding.features.len() + request.model.hidden_states - 1 != request.model.dimension
-            || binding.mode_signatures.len() != request.model.modes.len()
-            || !maximum_review_seconds.is_finite()
-            || maximum_review_seconds <= 0.0
-        {
-            return Err("continuous value binding dimension mismatch".into());
-        }
-        Ok(Self {
-            execution: None,
-            contract_hash: None,
-            model: request.model.clone(),
-            value,
-            binding,
-            expires_ns,
-            maximum_review_seconds,
-            value_cache: Some(value_cache::ValueCache::new(cache_capacity)?),
-        })
-    }
     pub fn information_state(
         &self,
         state: &EngineState,
@@ -523,19 +497,7 @@ impl Artifact {
         })
     }
     pub fn unknown_value_errors(&self) -> Vec<&'static str> {
-        let e = &self.value.error;
-        [
-            ("interpolation", e.interpolation),
-            ("time_discretization", e.time_discretization),
-            ("state_truncation", e.state_truncation),
-            ("action_restriction", e.action_restriction),
-            ("belief_compression", e.belief_compression),
-            ("statistical", e.statistical),
-            ("structural", e.structural),
-        ]
-        .into_iter()
-        .filter_map(|(name, value)| value.is_none().then_some(name))
-        .collect()
+        self.value.error.unknown_terms()
     }
     pub fn has_unknown_value_error(&self) -> bool {
         !self.unknown_value_errors().is_empty()
@@ -558,24 +520,8 @@ impl Artifact {
         {
             return Err("invalid artifact money-contract identity".into());
         }
-        let e = &self.value.error;
-        // D7：离线 artifact 可标记未知（None），但已给出的项必须有效。
-        for (name, value) in [
-            ("interpolation", e.interpolation),
-            ("time_discretization", e.time_discretization),
-            ("state_truncation", e.state_truncation),
-            ("action_restriction", e.action_restriction),
-            ("belief_compression", e.belief_compression),
-            ("statistical", e.statistical),
-            ("structural", e.structural),
-        ] {
-            if let Some(v) = value {
-                let invalid = !v.is_finite() || v < 0.0;
-                if invalid {
-                    return Err(format!("invalid error certificate: {name}"));
-                }
-            }
-        }
+        // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
+        self.value.error.validate()?;
         if self.value.model_version != self.model.version()?
             || self.binding.mode_signatures.len() != self.model.modes.len()
             || self.binding.features.len() + self.model.hidden_states - 1 != self.model.dimension

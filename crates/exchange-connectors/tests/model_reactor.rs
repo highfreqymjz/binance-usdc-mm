@@ -12,6 +12,26 @@ use mm_core::{
     },
 };
 use std::collections::BTreeMap;
+
+/// Test-only error budget inputs: every declared term 1e-6 with a
+/// description that says so. Not an estimate of anything.
+fn test_only_errors() -> serde_json::Value {
+    let bound = || {
+        serde_json::json!({
+            "money": 1e-6,
+            "evidence_sha256": "e".repeat(64),
+            "description": "test-only: synthetic release",
+        })
+    };
+    serde_json::json!({
+        "maximum_nodes": 10_000,
+        "action_restriction": bound(),
+        "belief_compression": bound(),
+        "statistical": bound(),
+        "structural": bound(),
+        "event_tail": bound(),
+    })
+}
 fn setup() -> (tempfile::TempDir, Engine, Session, ModelRelease) {
     let example: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
@@ -43,6 +63,7 @@ fn setup() -> (tempfile::TempDir, Engine, Session, ModelRelease) {
         initial_flow: "keep".into(),
         maximum_market_age_ns: 100_000_000,
         recovery: None,
+        errors: serde_json::from_value(test_only_errors()).unwrap(),
     }
     .build()
     .unwrap();

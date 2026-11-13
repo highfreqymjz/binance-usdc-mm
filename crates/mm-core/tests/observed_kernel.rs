@@ -780,9 +780,41 @@ fn observed_fitting_supports_scheduled_categories_without_arrival_density() {
 fn unknown_value_error_is_preserved_and_invalid_claims_are_rejected() {
     let mut artifact = program().compile().unwrap().artifact;
     assert!(artifact.has_unknown_value_error());
-    artifact.value.error.statistical = Some(f64::NAN);
-    assert!(artifact.validate().is_err());
-    artifact.value.error.statistical = Some(-0.1);
+    use mm_core::joint::qvi::{ErrorSource, ErrorTerm};
+    let declared = |money: f64, hash: &str| {
+        Some(ErrorTerm {
+            money,
+            source: ErrorSource::Declared {
+                evidence_sha256: hash.into(),
+                description: "test-only".into(),
+            },
+        })
+    };
+    let hash = "a".repeat(64);
+    artifact.value.error.statistical = declared(0.5, &hash);
+    artifact.validate().unwrap();
+    for invalid in [
+        declared(f64::NAN, &hash),
+        declared(-0.1, &hash),
+        // A declared zero is an unknown written as zero.
+        declared(0.0, &hash),
+        // No inspectable evidence.
+        declared(0.5, ""),
+    ] {
+        artifact.value.error.statistical = invalid;
+        assert!(artifact.validate().is_err());
+    }
+    // A computed estimate may not claim less than factor * measured change.
+    artifact.value.error.statistical = Some(ErrorTerm {
+        money: 0.1,
+        source: ErrorSource::GridRefinement {
+            nodes: 3,
+            refined_nodes: 5,
+            compared_points: 5,
+            observed_change: 0.1,
+            factor: 2.0,
+        },
+    });
     assert!(artifact.validate().is_err());
 }
 

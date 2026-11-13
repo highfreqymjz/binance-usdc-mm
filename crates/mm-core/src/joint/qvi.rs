@@ -93,15 +93,212 @@ pub struct Slice {
     pub supported: Vec<bool>,
     pub policy: Vec<Choice>,
 }
+/// Money (settlement-currency) error budget of a released value function.
+///
+/// Every term is either unknown (`None`) or a number carried together with
+/// the evidence it came from ([`ErrorSource`]). There is no bare number: a
+/// value without a source cannot be represented, so an unknown error cannot
+/// be silently written as zero. The whole budget, sources included, is part
+/// of the artifact and therefore of its hash.
+///
+/// The numerical terms (interpolation, time discretization, state
+/// truncation) are *estimates* from re-solving the same model on a finer
+/// mesh, a halved time step and a wider domain (see
+/// `compile::Program::compile_release`). They are empirical, not proofs of a
+/// global bound. The other terms cannot be computed from the solver and must
+/// be declared by the release with an evidence hash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorBudget {
-    pub interpolation: Option<f64>,
-    pub time_discretization: Option<f64>,
-    pub state_truncation: Option<f64>,
-    pub action_restriction: Option<f64>,
-    pub belief_compression: Option<f64>,
-    pub statistical: Option<f64>,
-    pub structural: Option<f64>,
+    pub interpolation: Option<ErrorTerm>,
+    pub time_discretization: Option<ErrorTerm>,
+    pub state_truncation: Option<ErrorTerm>,
+    pub action_restriction: Option<ErrorTerm>,
+    pub belief_compression: Option<ErrorTerm>,
+    pub statistical: Option<ErrorTerm>,
+    pub structural: Option<ErrorTerm>,
+    /// Error from truncating the random number of events in a fixed physical
+    /// horizon (the certificate's `event_tail`), in the same money budget.
+    pub event_tail: Option<ErrorTerm>,
+}
+/// One error term: an upper estimate in money and where it came from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorTerm {
+    pub money: f64,
+    pub source: ErrorSource,
+}
+/// How an [`ErrorTerm`] was obtained. Every variant can be re-checked from
+/// the release inputs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ErrorSource {
+    /// Same model re-solved with every axis refined at its midpoints. The
+    /// change is the largest value difference at the refined nodes over the
+    /// released slice times; `money = factor * observed_change`.
+    GridRefinement {
+        nodes: usize,
+        refined_nodes: usize,
+        compared_points: usize,
+        observed_change: f64,
+        factor: f64,
+    },
+    /// Same model re-solved with the time step and the CFL number halved.
+    TimeStepHalving {
+        time_step: f64,
+        cfl: f64,
+        compared_points: usize,
+        observed_change: f64,
+        factor: f64,
+    },
+    /// Same model re-solved with the listed (truncated) axes widened on both
+    /// sides. An empty list means no axis is truncated (simplex and path-risk
+    /// axes are complete by construction), and the change is zero.
+    TruncationExtension {
+        extended_axes: Vec<usize>,
+        compared_points: usize,
+        observed_change: f64,
+        factor: f64,
+    },
+    /// A bound the solver cannot compute (statistical, structural, ...),
+    /// declared by the release. Must be strictly positive: a declared zero is
+    /// indistinguishable from an unknown written as zero.
+    Declared {
+        evidence_sha256: String,
+        description: String,
+    },
+}
+impl ErrorTerm {
+    pub fn validate(&self) -> Result<()> {
+        if !self.money.is_finite() || self.money < 0.0 {
+            return Err("error term is not a finite nonnegative money amount".into());
+        }
+        let measured = |compared: usize, change: f64, factor: f64, empty: bool| -> Result<()> {
+            if !change.is_finite()
+                || change < 0.0
+                || !factor.is_finite()
+                || factor < 1.0
+                || (compared == 0 && !(empty && change == 0.0))
+                // The money claimed may round, but never under-reports.
+                || self.money < factor * change * (1.0 - 1e-12)
+            {
+                return Err("error estimate does not match its measured change".into());
+            }
+            Ok(())
+        };
+        match &self.source {
+            ErrorSource::GridRefinement {
+                nodes,
+                refined_nodes,
+                compared_points,
+                observed_change,
+                factor,
+            } => {
+                if refined_nodes <= nodes {
+                    return Err("grid refinement did not refine the mesh".into());
+                }
+                measured(*compared_points, *observed_change, *factor, false)
+            }
+            ErrorSource::TimeStepHalving {
+                time_step,
+                cfl,
+                compared_points,
+                observed_change,
+                factor,
+            } => {
+                if !time_step.is_finite() || *time_step <= 0.0 || !cfl.is_finite() || *cfl <= 0.0 {
+                    return Err("invalid halved time step".into());
+                }
+                measured(*compared_points, *observed_change, *factor, false)
+            }
+            ErrorSource::TruncationExtension {
+                extended_axes,
+                compared_points,
+                observed_change,
+                factor,
+            } => measured(
+                *compared_points,
+                *observed_change,
+                *factor,
+                extended_axes.is_empty(),
+            ),
+            ErrorSource::Declared {
+                evidence_sha256,
+                description,
+            } => {
+                if self.money <= 0.0
+                    || evidence_sha256.len() != 64
+                    || !evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    || description.trim().is_empty()
+                {
+                    return Err(
+                        "declared error needs a positive bound, an evidence sha256 and a description"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+impl ErrorBudget {
+    /// Every term unknown: what a bare solve produces.
+    pub fn unknown() -> Self {
+        Self {
+            interpolation: None,
+            time_discretization: None,
+            state_truncation: None,
+            action_restriction: None,
+            belief_compression: None,
+            statistical: None,
+            structural: None,
+            event_tail: None,
+        }
+    }
+    pub fn terms(&self) -> [(&'static str, &Option<ErrorTerm>); 8] {
+        [
+            ("interpolation", &self.interpolation),
+            ("time_discretization", &self.time_discretization),
+            ("state_truncation", &self.state_truncation),
+            ("action_restriction", &self.action_restriction),
+            ("belief_compression", &self.belief_compression),
+            ("statistical", &self.statistical),
+            ("structural", &self.structural),
+            ("event_tail", &self.event_tail),
+        ]
+    }
+    pub fn unknown_terms(&self) -> Vec<&'static str> {
+        self.terms()
+            .into_iter()
+            .filter_map(|(name, term)| term.is_none().then_some(name))
+            .collect()
+    }
+    /// Known terms must be valid; unknown terms are allowed (they block new
+    /// risk at decision time instead).
+    pub fn validate(&self) -> Result<()> {
+        for (name, term) in self.terms() {
+            if let Some(term) = term {
+                term.validate()
+                    .map_err(|e| format!("invalid error certificate: {name}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+    /// Sum of all terms: a bound on the error of one action value Q, or None
+    /// when any term is unknown.
+    pub fn total(&self) -> Option<f64> {
+        let mut total = 0.0;
+        for (_, term) in self.terms() {
+            total += term.as_ref()?.money;
+        }
+        total.is_finite().then_some(total)
+    }
+    /// Bound on the error of a paired advantage Q(a) − Q(baseline): the sum
+    /// of the two Q errors (design 7.5, used when no direct bound of the
+    /// difference exists). None when any term is unknown.
+    pub fn paired_difference_bound(&self) -> Option<f64> {
+        self.total().map(|t| 2.0 * t)
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValueFunction {
@@ -154,7 +351,11 @@ impl Domain {
         }
         Ok(n)
     }
-    fn point(&self, index: usize) -> Result<State> {
+    /// Every mesh node, in index order.
+    pub fn nodes(&self) -> Result<Vec<State>> {
+        (0..self.size()?).map(|i| self.point(i)).collect()
+    }
+    pub fn point(&self, index: usize) -> Result<State> {
         let n = self.size()?;
         if index >= n {
             return Err("mesh index outside domain".into());
@@ -479,15 +680,7 @@ pub fn solve(
             policy: vec![Choice::Terminal; n],
         }],
         largest_exit_rate: 0.0,
-        error: ErrorBudget {
-            interpolation: None,
-            time_discretization: None,
-            state_truncation: None,
-            action_restriction: None,
-            belief_compression: None,
-            statistical: None,
-            structural: None,
-        },
+        error: ErrorBudget::unknown(),
     };
     let mut time = options.end;
     while time > options.start {
@@ -695,15 +888,26 @@ impl ValueFunction {
         if time > first.time + clock_tolerance || time < last.time - clock_tolerance {
             return Err("time outside value support".into());
         }
-        for slice in &self.slices {
-            if (time - slice.time).abs() <= clock_tolerance {
-                if !self_support(&self.domain, state, &slice.supported)? {
-                    return Err("state outside risk-feasible value support".into());
-                }
-                return self.domain.interpolate(state, &slice.value);
+        // Slice times strictly decrease: the slices within the clock
+        // tolerance form one run, and the first of them (in slice order) is
+        // the first slice not later than `time + tolerance`. The slice before
+        // it is also tried so that rounding of `time + tolerance` cannot skip
+        // the slice a linear scan would match first.
+        let first = self
+            .slices
+            .partition_point(|s| s.time > time + clock_tolerance);
+        if let Some(slice) = (first.saturating_sub(1)..=first)
+            .filter_map(|i| self.slices.get(i))
+            .find(|s| (time - s.time).abs() <= clock_tolerance)
+        {
+            if !self_support(&self.domain, state, &slice.supported)? {
+                return Err("state outside risk-feasible value support".into());
             }
+            return self.domain.interpolate(state, &slice.value);
         }
-        for pair in self.slices.windows(2) {
+        let after = self.slices.partition_point(|s| s.time > time);
+        if after >= 1 && after < self.slices.len() {
+            let pair = &self.slices[after - 1..=after];
             if pair[0].time > time && time > pair[1].time {
                 if !self_support(&self.domain, state, &pair[0].supported)?
                     || !self_support(&self.domain, state, &pair[1].supported)?
@@ -1058,17 +1262,7 @@ pub fn solve_adaptive(
                 capacity = true;
                 break;
             }
-            let mut refined = Vec::with_capacity(size);
-            for cell in axis.windows(2) {
-                refined.push(cell[0]);
-                let midpoint = cell[0] + (cell[1] - cell[0]) / 2.0;
-                if midpoint == cell[0] || midpoint == cell[1] {
-                    return Err("continuous mesh refinement underflow".into());
-                }
-                refined.push(midpoint);
-            }
-            refined.push(*axis.last().ok_or("empty mesh axis")?);
-            *axis = refined;
+            *axis = refine_axis(axis)?;
         }
         if capacity || domain.size().is_err() {
             return Ok(AdaptiveValue {
@@ -1120,6 +1314,54 @@ pub fn solve_adaptive(
         last_grid_change: change,
         stabilized: false,
     })
+}
+
+/// The axis with a midpoint inserted in every cell.
+pub fn refine_axis(axis: &[f64]) -> Result<Vec<f64>> {
+    let mut refined = Vec::with_capacity(axis.len() * 2);
+    for cell in axis.windows(2) {
+        refined.push(cell[0]);
+        let midpoint = cell[0] + (cell[1] - cell[0]) / 2.0;
+        if midpoint == cell[0] || midpoint == cell[1] {
+            return Err("continuous mesh refinement underflow".into());
+        }
+        refined.push(midpoint);
+    }
+    refined.push(*axis.last().ok_or("empty mesh axis")?);
+    Ok(refined)
+}
+
+/// Largest |base − other| over `points`, at every slice time of `base`, for
+/// two solutions of the same model. Points outside the support of both are
+/// skipped. `None` when the support differs at some point (the comparison
+/// then says nothing about the error there), or when nothing was compared.
+pub fn largest_value_change(
+    base: &ValueFunction,
+    other: &ValueFunction,
+    points: &[State],
+) -> Result<Option<(f64, usize)>> {
+    if base.model_version != other.model_version {
+        return Err("value comparison across different models".into());
+    }
+    let version = &base.model_version;
+    let mut largest: f64 = 0.0;
+    let mut compared = 0;
+    for slice in &base.slices {
+        for point in points {
+            let a = base.value(slice.time, point, version);
+            let b = other.value(slice.time, point, version);
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    largest = largest.max(finite((a - b).abs())?);
+                    compared += 1;
+                }
+                (Err(a), Err(b)) if a.contains("value support") && b.contains("value support") => {}
+                (Err(e), _) | (_, Err(e)) if e.contains("value support") => return Ok(None),
+                (Err(e), _) | (_, Err(e)) => return Err(e),
+            }
+        }
+    }
+    Ok((compared > 0).then_some((largest, compared)))
 }
 
 fn unsupported_operator(error: &str) -> bool {

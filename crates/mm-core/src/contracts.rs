@@ -626,13 +626,19 @@ pub struct ReleaseBuild {
     pub maximum_market_age_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ModelRecovery>,
+    /// Error budget inputs; every term of the released budget must be known.
+    pub errors: crate::joint::compile::ErrorEstimation,
 }
 impl ReleaseBuild {
     pub fn build(self) -> Result<ModelRelease> {
         if self.program.contract.is_none() {
             return Err("release requires explicit contract and units".into());
         }
-        let artifact = self.program.compile()?.artifact;
+        let artifact = self.program.compile_release(&self.errors)?.artifact;
+        let unknown = artifact.unknown_value_errors();
+        if !unknown.is_empty() {
+            return Err(format!("release error budget incomplete: {unknown:?}"));
+        }
         let release = ModelRelease {
             schema_version: 1,
             artifact_hash: crate::joint::controller::fingerprint(&artifact)?,

@@ -55,6 +55,30 @@ fn zero() -> Affine {
     }
 }
 
+/// A test-only error budget: every term declared as `money`, with a
+/// description that says so. Not an estimate of anything.
+pub(crate) fn test_only_error_budget(money: f64) -> mm_core::joint::qvi::ErrorBudget {
+    let term = || {
+        Some(mm_core::joint::qvi::ErrorTerm {
+            money,
+            source: mm_core::joint::qvi::ErrorSource::Declared {
+                evidence_sha256: fingerprint(&"test-only synthetic error budget").unwrap(),
+                description: "test-only: declared for a synthetic venue-double release".into(),
+            },
+        })
+    };
+    mm_core::joint::qvi::ErrorBudget {
+        interpolation: term(),
+        time_discretization: term(),
+        state_truncation: term(),
+        action_restriction: term(),
+        belief_compression: term(),
+        statistical: term(),
+        structural: term(),
+        event_tail: term(),
+    }
+}
+
 /// Batch signatures of the double's frames. Market and account batches
 /// carry the example's one observation label; health, request counters
 /// and deadman facts are deterministic side evidence.
@@ -173,15 +197,8 @@ pub(crate) fn posting(config: &Config, side: i8, price: i64, lots: i64) -> Model
         },
     });
     let mut artifact = program.compile().unwrap().artifact;
-    // Declared numerical errors, as the safe-exit tests set them.
-    let e = &mut artifact.value.error;
-    e.interpolation = Some(0.);
-    e.time_discretization = Some(0.);
-    e.state_truncation = Some(0.);
-    e.action_restriction = Some(0.);
-    e.belief_compression = Some(0.);
-    e.statistical = Some(0.);
-    e.structural = Some(0.);
+    // Test-only declared error budget (tiny next to the synthetic reward).
+    artifact.value.error = test_only_error_budget(1e-6);
     let release = ModelRelease {
         schema_version: 1,
         artifact_hash: fingerprint(&artifact).unwrap(),

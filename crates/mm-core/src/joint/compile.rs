@@ -89,6 +89,187 @@ pub struct RefinementReport {
     pub last_grid_change: Option<f64>,
     pub stabilized: bool,
 }
+/// Assumed convergence order p of the monotone scheme, in mesh width and in
+/// time step. One halving then changes the error by the factor 2^-p, and the
+/// error of the coarser solution is estimated as
+/// |coarse − fine| / (1 − 2^-p) (Richardson). p = 1/2 is the order monotone
+/// schemes are known to reach for nonsmooth HJB solutions, the conservative
+/// end; a smoother problem converges faster and is then over-estimated.
+pub const ASSUMED_CONVERGENCE_ORDER: f64 = 0.5;
+/// Factor on the change seen when the truncated axes are widened once: it
+/// assumes each further widening changes the value by at most half the
+/// previous one (geometric decay with ratio 1/2), so the total is at most
+/// twice the first change. This is an assumption, not a proof.
+pub const TRUNCATION_FACTOR: f64 = 2.0;
+/// Each truncated axis is widened on both sides by a quarter of its cells
+/// (at least one), with the spacing of its edge cells.
+const TRUNCATION_EXTENSION_FRACTION: f64 = 0.25;
+
+/// A release-declared bound for an error the solver cannot compute.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredBound {
+    /// Money, strictly positive (a declared zero is refused).
+    pub money: f64,
+    /// sha256 of the evidence (data set, report) the bound comes from.
+    pub evidence_sha256: String,
+    pub description: String,
+}
+impl DeclaredBound {
+    fn term(&self) -> qvi::ErrorTerm {
+        qvi::ErrorTerm {
+            money: self.money,
+            source: qvi::ErrorSource::Declared {
+                evidence_sha256: self.evidence_sha256.clone(),
+                description: self.description.clone(),
+            },
+        }
+    }
+}
+/// Inputs of the release error budget. The numerical terms are computed by
+/// re-solving the model; these are the ones that cannot be.
+///
+/// - `statistical`: parameter estimation error. With held-out data it is the
+///   held-out value error; without any, the release must still declare a
+///   conservative bound with its reasoning (there is no default).
+/// - `structural`: model misspecification (law outside the model family).
+/// - `action_restriction`: value lost by restricting the action set.
+/// - `belief_compression`: value lost by the finite hidden-state belief.
+/// - `event_tail`: error from the unbounded number of events in the horizon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorEstimation {
+    /// Node cap for the refined, halved-step and widened comparison solves.
+    pub maximum_nodes: usize,
+    pub action_restriction: DeclaredBound,
+    pub belief_compression: DeclaredBound,
+    pub statistical: DeclaredBound,
+    pub structural: DeclaredBound,
+    pub event_tail: DeclaredBound,
+}
+/// Error budget of `value` (a solution of `model` under `options`): the
+/// numerical terms re-solve the same model, the others are declared.
+pub fn estimate_errors(
+    model: &Model,
+    value: &qvi::ValueFunction,
+    options: &qvi::Options,
+    estimation: &ErrorEstimation,
+) -> Result<qvi::ErrorBudget> {
+    use qvi::{ErrorSource, ErrorTerm};
+    let richardson = 1.0 / (1.0 - 2_f64.powf(-ASSUMED_CONVERGENCE_ORDER));
+    let base = &value.domain;
+    let nodes = base.size()?;
+    let base_points = base.nodes()?;
+    let change = |other: &qvi::ValueFunction, points: &[qvi::State], what: &str| {
+        qvi::largest_value_change(value, other, points)?.ok_or_else(|| {
+            format!("{what} error estimate unavailable: value support changes or is empty")
+        })
+    };
+    // Interpolation: every axis refined at its midpoints.
+    let mut refined = base.clone();
+    for axis in &mut refined.axes {
+        *axis = qvi::refine_axis(axis)?;
+    }
+    refined.maximum_nodes = estimation.maximum_nodes;
+    let refined_nodes = refined
+        .size()
+        .map_err(|e| format!("interpolation error estimate: {e}"))?;
+    let fine = qvi::solve(model, &refined, options)?;
+    let (observed, compared) = change(&fine, &refined.nodes()?, "interpolation")?;
+    let interpolation = ErrorTerm {
+        money: richardson * observed,
+        source: ErrorSource::GridRefinement {
+            nodes,
+            refined_nodes,
+            compared_points: compared,
+            observed_change: observed,
+            factor: richardson,
+        },
+    };
+    // Time discretization: the step and the CFL number halved, so that a
+    // CFL-limited step halves too.
+    let mut halved = options.clone();
+    halved.time_step /= 2.0;
+    halved.cfl /= 2.0;
+    halved.maximum_steps = options
+        .maximum_steps
+        .checked_mul(2)
+        .ok_or("halved time step capacity overflow")?;
+    let finer = qvi::solve(model, base, &halved)?;
+    let (observed, compared) = change(&finer, &base_points, "time discretization")?;
+    let time_discretization = ErrorTerm {
+        money: richardson * observed,
+        source: ErrorSource::TimeStepHalving {
+            time_step: halved.time_step,
+            cfl: halved.cfl,
+            compared_points: compared,
+            observed_change: observed,
+            factor: richardson,
+        },
+    };
+    // State truncation: widen every axis that is not complete by
+    // construction (posterior simplex, path-risk resources).
+    let risk_axes: std::collections::BTreeSet<_> =
+        model.risk_budgets.iter().map(|b| b.axis).collect();
+    let extended_axes: Vec<usize> = (base.simplex_prefix..base.axes.len())
+        .filter(|a| !risk_axes.contains(a))
+        .collect();
+    let state_truncation = if extended_axes.is_empty() {
+        ErrorTerm {
+            money: 0.0,
+            source: ErrorSource::TruncationExtension {
+                extended_axes,
+                compared_points: 0,
+                observed_change: 0.0,
+                factor: TRUNCATION_FACTOR,
+            },
+        }
+    } else {
+        let mut wide = base.clone();
+        wide.maximum_nodes = estimation.maximum_nodes;
+        for &a in &extended_axes {
+            let axis = &wide.axes[a];
+            let n = axis.len();
+            let cells = ((n - 1) as f64 * TRUNCATION_EXTENSION_FRACTION)
+                .ceil()
+                .max(1.0) as usize;
+            let low = axis[1] - axis[0];
+            let high = axis[n - 1] - axis[n - 2];
+            let mut next: Vec<f64> = (1..=cells)
+                .rev()
+                .map(|k| axis[0] - k as f64 * low)
+                .collect();
+            next.extend_from_slice(axis);
+            next.extend((1..=cells).map(|k| axis[n - 1] + k as f64 * high));
+            wide.axes[a] = next;
+        }
+        wide.size()
+            .map_err(|e| format!("state truncation error estimate: {e}"))?;
+        let widened = qvi::solve(model, &wide, options)?;
+        let (observed, compared) = change(&widened, &base_points, "state truncation")?;
+        ErrorTerm {
+            money: TRUNCATION_FACTOR * observed,
+            source: ErrorSource::TruncationExtension {
+                extended_axes,
+                compared_points: compared,
+                observed_change: observed,
+                factor: TRUNCATION_FACTOR,
+            },
+        }
+    };
+    let budget = qvi::ErrorBudget {
+        interpolation: Some(interpolation),
+        time_discretization: Some(time_discretization),
+        state_truncation: Some(state_truncation),
+        action_restriction: Some(estimation.action_restriction.term()),
+        belief_compression: Some(estimation.belief_compression.term()),
+        statistical: Some(estimation.statistical.term()),
+        structural: Some(estimation.structural.term()),
+        event_tail: Some(estimation.event_tail.term()),
+    };
+    budget.validate()?;
+    Ok(budget)
+}
 fn flow_mut<'a>(model: &'a mut Model, mode: usize, id: &str) -> Result<&'a mut FlowSpec> {
     model
         .modes
@@ -245,6 +426,21 @@ impl Program {
         model.validate()?;
         Ok(model)
     }
+    /// The release path: compile, then attach the error budget estimated by
+    /// [`estimate_errors`]. Every term is then known and carries its source.
+    pub fn compile_release(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
+        let mut compiled = self.compile()?;
+        compiled.artifact.value.error = estimate_errors(
+            &compiled.artifact.model,
+            &compiled.artifact.value,
+            &self.numerical,
+            estimation,
+        )?;
+        compiled.artifact.validate()?;
+        Ok(compiled)
+    }
+    /// Compile with every error term unknown (an offline artifact that cannot
+    /// add risk). Releases go through [`Program::compile_release`].
     pub fn compile(&self) -> Result<Compiled> {
         if let Some(execution) = &self.execution {
             execution.validate(self)?;

@@ -20,6 +20,26 @@ const WARMUP_NS: u64 = 1_000_000;
 /// Index 100.4 in Binance fixture units (tick = 5 atoms of 0.1).
 const REFERENCE: f64 = 1004.0 / 5.0;
 
+/// Test-only error budget inputs: every declared term 1e-6 with a
+/// description that says so. Not an estimate of anything.
+fn test_only_errors() -> serde_json::Value {
+    let bound = || {
+        serde_json::json!({
+            "money": 1e-6,
+            "evidence_sha256": "e".repeat(64),
+            "description": "test-only: synthetic release",
+        })
+    };
+    serde_json::json!({
+        "maximum_nodes": 10_000,
+        "action_restriction": bound(),
+        "belief_compression": bound(),
+        "statistical": bound(),
+        "structural": bound(),
+        "event_tail": bound(),
+    })
+}
+
 fn fixture() -> (Binding, Config) {
     let example: Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
@@ -118,6 +138,7 @@ fn release(program: Value, recovery: Option<Value>) -> ModelRelease {
         },
         "initial_flow": "keep",
         "maximum_market_age_ns": 100_000_000u64,
+        "errors": test_only_errors(),
     });
     if let Some(r) = recovery {
         build["recovery"] = r;
@@ -324,6 +345,7 @@ fn malformed_observation_contract_is_rejected_at_release() {
             "batch_labels": {"mark+reference": "public_batch"},
             "initial_flow": "keep",
             "maximum_market_age_ns": 100_000_000u64,
+        "errors": test_only_errors(),
         });
         assert!(
             serde_json::from_value::<ReleaseBuild>(build.clone())
