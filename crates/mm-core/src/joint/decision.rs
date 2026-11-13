@@ -77,12 +77,14 @@ pub struct Path {
     pub terminal: State,
     pub events: usize,
 }
-/// One path of the fixed continuation. With `bounds` the path value is
-/// kept in [-F, U] by the simulation (`control::PathBounds`): after every
-/// event the executable value v = cash + close_value - initial wealth is
-/// checked and the path ends at v once v <= -R (hard stop); a stopped value
-/// below -F violates the declared range and fails the path (it is never
-/// clipped); gains above U count as zero.
+/// One path of the fixed continuation. With `bounds` a drawn path value is
+/// kept in [-F, U] (`control::PathBounds`): after every event the
+/// executable value v = cash + close_value - initial wealth is checked and
+/// the path ends at v once v <= -R (hard stop); a stopped value below -F
+/// violates the declared range and fails the path (it is never clipped);
+/// gains above U count as zero. One event can still take an undrawn path
+/// below -F, down to the model's `Predictor::worst_path_loss`, which a
+/// drawn path must respect.
 #[allow(clippy::too_many_arguments)]
 pub fn rollout(
     p: &dyn Predictor,
@@ -103,6 +105,11 @@ pub fn rollout(
     };
     if path.objective.is_nan() || path.objective < -b.loss_floor_usdc {
         return Err("decision path ended below the declared loss floor".into());
+    }
+    if p.worst_path_loss(initial, policy.resolution_end, cost)
+        .is_some_and(|l| l.is_nan() || path.objective < -l)
+    {
+        return Err("decision path ended below the model's declared worst path loss".into());
     }
     Ok(Path {
         objective: path.objective.min(b.gain_cap_usdc),
@@ -396,9 +403,11 @@ pub struct Request {
     pub maximum_evaluations: usize,
     pub deadline_millis: u64,
     /// One-sided error probability delta of the paired comparison: a
-    /// candidate is credited with the empirical Bernstein lower bound of its
-    /// paired differences at level delta (`connected::bernstein_lower_bound`
-    /// on the range F + U enforced by `path_bounds`), not mean - k SE.
+    /// candidate is credited with the lower bound of its paired differences
+    /// at level delta (`connected::tail_adjusted_lower_bound`: empirical
+    /// Bernstein on the range F + U enforced by `path_bounds` on drawn
+    /// paths, minus the Clopper-Pearson charge for undrawn paths down to
+    /// the model's `Predictor::worst_path_loss`), not mean - k SE.
     pub error_probability: f64,
     pub minimum_improvement: f64,
     pub remaining_tail_budget: f64,
@@ -488,20 +497,29 @@ fn compare(
         positive |= d.mean > 0.0;
         negative |= d.mean < 0.0;
         // Distribution-free: no normal quantile, and a zero sample variance
-        // certifies nothing (None counts as -infinity).
-        let range = cfg
+        // certifies nothing (None counts as -infinity). The floor is
+        // enforced on drawn paths only; undrawn ones reach -L_max
+        // (`Predictor::worst_path_loss`), and without that bound nothing is
+        // certified.
+        let bounds = cfg
             .path_bounds
             .as_ref()
-            .ok_or("comparison without enforced path bounds")?
-            .difference_range();
-        lower = lower.min(
-            super::connected::bernstein_lower_bound(
-                &e.differences,
-                range,
-                request.error_probability,
-            )
-            .unwrap_or(f64::NEG_INFINITY),
+            .ok_or("comparison without enforced path bounds")?;
+        let worst = m.worst_path_loss(
+            &request.initial,
+            request.policy.resolution_end,
+            cfg.operating_cost_per_second,
         );
+        let certified = match worst {
+            Some(l) if l.is_finite() && l >= 0.0 => super::connected::tail_adjusted_lower_bound(
+                &e.differences,
+                bounds.difference_range(),
+                (l - bounds.loss_floor_usdc).max(0.0),
+                request.error_probability,
+            )?,
+            _ => None,
+        };
+        lower = lower.min(certified.unwrap_or(f64::NEG_INFINITY));
         by_model.push(e);
     }
     Ok(Comparison {
@@ -816,6 +834,11 @@ mod tests {
                 mark: m,
             })
         }
+        /// One event adds at least min(gain, 0) in cash, then the flat wait
+        /// pays the operating cost to the session end.
+        fn worst_path_loss(&self, initial: &State, resolution_end: f64, cost: f64) -> Option<f64> {
+            Some((-self.gain).max(0.0) + cost * (resolution_end - initial.time))
+        }
     }
     fn bounded_request(seeds: u64) -> Request {
         let settings = |offset: u64| Settings {
@@ -899,6 +922,63 @@ mod tests {
         assert!(!proposal.retained_baseline);
         let lower = proposal.comparisons[0].robust_lower_improvement;
         assert!(lower > 0.4 && lower < 0.55, "{lower}");
+    }
+
+    /// Review counterexample for the enforced range (decision rollout): the
+    /// floor check fails a drawn path below -F, but an undrawn one is never
+    /// seen. Rare gains 0.5 + 0.1 u like Gain except that with probability
+    /// p = 1.05e-4 one event loses 10 000, so E[d] = 0.55 - 1.05 < 0. Over the
+    /// 6000 search and holdout seeds no loss is drawn here (probability
+    /// exp(-0.63) = 0.53), and the Bernstein bound on F + U = 2 alone admitted
+    /// it. The comparison must charge the declared worst path loss L_max
+    /// beyond the floor (`connected::tail_adjusted_lower_bound`), and certify
+    /// nothing when the predictor declares none.
+    struct Rare {
+        declared: Option<f64>,
+    }
+    impl Predictor for Rare {
+        fn version(&self) -> &str {
+            "m"
+        }
+        fn policy_version(&self) -> &str {
+            "p"
+        }
+        fn unit(&self) -> f64 {
+            1.0
+        }
+        fn sample(&self, _: &State, _: &Action, _: f64, rng: &mut Random) -> Result<Boundary> {
+            let mut m = mark(Status::Rejected);
+            let u = rng.uniform();
+            m.other_cash = if u < 1.05e-4 {
+                -10_000.0
+            } else {
+                0.5 + 0.1 * rng.uniform()
+            };
+            Ok(Boundary {
+                elapsed: 0.1,
+                mark: m,
+            })
+        }
+        fn worst_path_loss(&self, _: &State, _: f64, _: f64) -> Option<f64> {
+            self.declared
+        }
+    }
+    #[test]
+    fn a_rare_undrawn_loss_beyond_the_floor_does_not_win() {
+        let r = bounded_request(3000);
+        let large = Budget {
+            events: 100,
+            states: 5000,
+            iterations: 10,
+            tolerance: 1e-9,
+        };
+        for declared in [Some(10_000.0), None] {
+            let p = Rare { declared };
+            let proposal = solve(&[&p], &r, &large).unwrap();
+            assert!(proposal.excluded.is_empty(), "a loss was drawn");
+            assert!(proposal.retained_baseline, "{declared:?}");
+            assert_eq!(proposal.action, Action::Wait);
+        }
     }
 
     /// The hard stop ends a path at its executable value once it falls to

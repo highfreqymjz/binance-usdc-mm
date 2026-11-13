@@ -434,16 +434,25 @@ pub fn solve(
     // in-sample value; the holdout hit bound must also meet the mandate.
     // Range enforced by the rollouts (hard stop, loss floor, gain cap; all
     // schedules share the simulation economics, checked above).
-    let range = first
+    let bounds = first
         .simulation
         .path_bounds
         .as_ref()
-        .ok_or("controller schedule without enforced path bounds")?
-        .difference_range();
+        .ok_or("controller schedule without enforced path bounds")?;
+    // Undrawn paths can end below the floor (`PathBounds::worst_path_loss`);
+    // the largest excess over the compared schedules.
+    let mut excess = 0.0_f64;
+    for schedule in schedules {
+        excess = excess.max(bounds.tail_excess(
+            &schedule.simulation,
+            belief.hypotheses.iter().map(|h| &h.market),
+        )?);
+    }
     let (chosen, improvement) = connected::select_root(
         &values,
         base,
-        range,
+        bounds.difference_range(),
+        excess,
         limits.path_hit_probability.min(first.path_hit_probability),
     )?;
     let entry = entries.swap_remove(chosen);

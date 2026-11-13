@@ -244,6 +244,7 @@ fn controller_compares_every_root_with_the_status_quo() {
                 &proposal.holdout,
                 &proposal.baseline_holdout,
                 d.range_usdc,
+                d.tail_excess_usdc,
                 connected::SELECTION_FAMILY_ERROR,
             )
             .unwrap()
@@ -412,6 +413,13 @@ fn hard_stop_keeps_rollouts_inside_the_declared_range() {
         loss_floor_usdc: floor,
         gain_cap_usdc: 1.0,
     };
+    // The settled sweep lies inside the population bound -L_max that the
+    // comparisons charge for undrawn paths (Q = 100: L_max = 1 + 3702).
+    let worst = bounds(3.0)
+        .worst_path_loss(&request.simulation, [&belief.hypotheses[0].market])
+        .unwrap();
+    assert!((worst - 3703.0).abs() < 1e-9, "{worst}");
+    assert!(unbounded.objective >= -worst);
     request.simulation.path_bounds = Some(bounds(3.0));
     let stopped = run(&request.simulation, &belief, &model);
     assert!(stopped.stopped && !stopped.left_depth_support && !stopped.outside_bounds);
@@ -532,21 +540,26 @@ fn controller_and_connected_do_not_select_on_in_sample_values() {
 }
 
 /// Review supplement: the positive side of the root selection, end to end.
-/// offer_job with takes at 6/s, 150 holdout paths and tight bounds (stop
-/// R = 1.5, floor F = 2, cap U = 0.5). keep is -1.198 on every path; the
-/// offer is -0.1 when a take fills it (113 of the 150 paths) and -1.198
-/// otherwise, so the paired difference is 1.098 or 0 with mean 0.82716 and
-/// sample variance 1.098^2 * (113 * 37 / 150^2) * 150 / 149 = 0.22555. The
-/// empirical Bernstein bound on the enforced range F + U = 2.5 at
-/// delta = 0.025 (independent arithmetic) is
-///   0.82716 - sqrt(2 * 0.22555 * ln 80 / 150) - 7 * 5 * ln 80 / (3 * 149)
-///   = 0.82716 - 0.11480 - 0.34311 = 0.36926 > 0,
-/// and the Clopper-Pearson hit bound of 0 hits in 150 is
-/// 1 - 0.025^(1/150) = 0.0243 <= 0.05, so both entry points replace the
-/// status quo and report the range F + U (the loss threshold R would report
-/// 1.5 and a bound of 0.5065). A hit limit below the hit bound (0.01) keeps
-/// the status quo, and a request whose hard stop is not its risk loss limit
-/// is refused.
+/// offer_job with takes at 6/s, 400 holdout paths, inventory limit Q = 1 and
+/// tight bounds (stop R = 1.5, floor F = 2, cap U = 0.5). keep is -1.198 on
+/// every path; the offer is -0.1 when a take fills it (295 of the 400 paths)
+/// and -1.198 otherwise, so the paired difference is 1.098 or 0 with mean
+/// 0.809775 and sample variance 1.098^2 * (295 * 105 / 400^2) * 400 / 399 =
+/// 0.233982. Undrawn paths can end below -F: `PathBounds::worst_path_loss`
+/// with Q = 1, u = 1, [b, a] = [98, 102], maker 0.001, taker 0.002 gives
+///   D1 = 12 + 0.004 * 102 = 12.408,  D2 = 12 + 0.002 * 102 = 12.204,
+///   J = D1 + D2 + 12.408 = 37.02,  L_max = R + J = 38.52,
+/// an excess L_max - F = 36.52. The bound at delta = 0.025 is then
+/// (independent arithmetic) the empirical Bernstein bound at delta/2 on the
+/// enforced range F + U = 2.5 minus the Clopper-Pearson bound of 0 of 400
+/// at delta/2 times the excess:
+///   0.809775 - sqrt(2 * 0.233982 * ln 160 / 400) - 7 * 5 * ln 160 / (3 * 399)
+///     - (1 - 0.0125^(1/400)) * 36.52 = 0.58432 - 0.010895 * 36.52 = 0.18643 > 0,
+/// and the Clopper-Pearson hit bound of 0 hits in 400 is
+/// 1 - 0.025^(1/400) = 0.00918 <= 0.05, so both entry points replace the
+/// status quo and report the range F + U and the excess. A hit limit below
+/// the hit bound (0.005) keeps the status quo, and a request whose hard stop
+/// is not its risk loss limit is refused.
 #[test]
 fn controller_and_connected_replace_the_status_quo_on_the_enforced_range() {
     use mm_core::joint::{connected, control::PathBounds, controller};
@@ -554,8 +567,9 @@ fn controller_and_connected_replace_the_status_quo_on_the_enforced_range() {
     // Takes at 6/s: the offer stays unfilled on about 30% of paths.
     model.parameters[0].channels[0].cap = 12.0;
     let belief = Belief::new(&model, belief.hypotheses[0].market.clone(), &budget).unwrap();
-    request.holdout_seeds = (1000..1150).collect();
+    request.holdout_seeds = (1000..1400).collect();
     request.maximum_rollouts = 10_000;
+    request.simulation.constraints.max_absolute_inventory = 1;
     request.risk_loss_usdc = 1.5;
     request.simulation.path_bounds = Some(PathBounds {
         stop_loss_usdc: 1.5,
@@ -566,13 +580,14 @@ fn controller_and_connected_replace_the_status_quo_on_the_enforced_range() {
     assert_eq!(report.solution.action[0].as_deref(), Some("offer"));
     let improvement = report.improvement.as_ref().unwrap();
     assert_eq!(improvement.range_usdc, 2.5);
+    assert!((improvement.tail_excess_usdc - 36.52).abs() < 1e-9);
     assert!(
-        (improvement.lower_bound_usdc - 0.36926).abs() < 1e-4,
+        (improvement.lower_bound_usdc - 0.18643).abs() < 1e-4,
         "{}",
         improvement.lower_bound_usdc
     );
-    assert!((improvement.difference_usdc - 0.82716).abs() < 1e-4);
-    assert!((improvement.risk_upper_bound - 0.0243).abs() < 1e-4);
+    assert!((improvement.difference_usdc - 0.809775).abs() < 1e-6);
+    assert!((improvement.risk_upper_bound - 0.00918).abs() < 1e-4);
     let solve = |request: &connected::Request| {
         controller::solve(
             &identity(),
@@ -586,11 +601,13 @@ fn controller_and_connected_replace_the_status_quo_on_the_enforced_range() {
     };
     let proposal = solve(&request).unwrap();
     assert_eq!(proposal.policy.solution.action[0].as_deref(), Some("offer"));
-    assert_eq!(proposal.improvement.as_ref().unwrap().range_usdc, 2.5);
+    let improvement = proposal.improvement.as_ref().unwrap();
+    assert_eq!(improvement.range_usdc, 2.5);
+    assert!((improvement.tail_excess_usdc - 36.52).abs() < 1e-9);
 
     // The request's own hit limit binds in both entry points.
     let mut strict = request.clone();
-    strict.path_hit_probability = 0.01;
+    strict.path_hit_probability = 0.005;
     let report = connected::solve(&model, &belief, &strict, &budget).unwrap();
     assert_eq!(report.solution.action[0].as_deref(), Some("keep"));
     assert!(report.improvement.is_none());

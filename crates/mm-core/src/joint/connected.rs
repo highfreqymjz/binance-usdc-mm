@@ -136,16 +136,52 @@ pub(crate) fn root_values(
 }
 /// Family-wise one-sided error of replacing the status quo: the probability
 /// that some challenger with true paired improvement <= 0 is selected is at
-/// most this, provided every paired path difference lies in the range
-/// [-R, R] (`select_root`), which the simulation enforces
-/// (`control::PathBounds`: hard stop, loss floor F and gain cap U give
-/// R = F + U). Bonferroni over the K - 1 challengers and over the
-/// hypotheses of each challenger; no normal approximation.
+/// most this. The simulation enforces the range [-R, R], R = F + U, only on
+/// the paths it draws (`control::PathBounds`: hard stop, loss floor F, gain
+/// cap U; a drawn path below -F makes the pair not comparable). An undrawn
+/// path can still end below -F, down to -L_max
+/// (`control::PathBounds::worst_path_loss`), so the bound charges that
+/// excess L_max - F with a Clopper-Pearson bound on its probability
+/// (`tail_adjusted_lower_bound`). Bonferroni over the K - 1 challengers and
+/// over the hypotheses of each challenger; no normal approximation.
 pub const SELECTION_FAMILY_ERROR: f64 = 0.025;
 /// Fewest holdout paths per hypothesis for a paired comparison (the
 /// empirical Bernstein bound needs S - 1 >= 1; below 4 it never certifies a
 /// gain smaller than the range anyway).
 pub const MINIMUM_HOLDOUT_PATHS: usize = 4;
+/// Lower confidence bound at level delta on E[d] for S i.i.d. paired
+/// differences whose drawn values all lie in [-R, R] but whose law reaches
+/// down to -(R + excess) (excess = L_max - F >= 0; a drawn challenger value
+/// below -F is refused before this). With d_c = max(d, -R) (d above R is
+/// already clipped down, which only lowers the mean) and
+/// q = P(challenger path below -F),
+///   E[d] >= E[d_c] - q * excess,
+/// because d - d_c >= -(L_max + U) + (F + U) = -excess on that event and 0
+/// otherwise. E[d_c] gets the empirical Bernstein bound at delta/2 (the drawn
+/// values are draws of d_c) and q the Clopper-Pearson upper bound of 0 hits
+/// in S at delta/2, so with probability at least 1 - delta
+///   E[d] >= bernstein(delta/2) - q_upper(0, S, delta/2) * excess.
+/// With excess = 0 the range holds for the whole law and this is the
+/// Bernstein bound at delta. None when the Bernstein bound certifies nothing.
+pub(crate) fn tail_adjusted_lower_bound(
+    values: &[f64],
+    range: f64,
+    excess: f64,
+    delta: f64,
+) -> Result<Option<f64>> {
+    if !(excess.is_finite() && excess >= 0.0) || !(delta > 0.0 && delta < 1.0) {
+        return Err("invalid tail excess or comparison level".into());
+    }
+    if excess == 0.0 {
+        return Ok(bernstein_lower_bound(values, range, delta));
+    }
+    let Some(lower) = bernstein_lower_bound(values, range, delta / 2.0) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        lower - clopper_pearson_upper(0, values.len(), delta / 2.0)? * excess,
+    ))
+}
 /// One-sided empirical Bernstein lower confidence bound (Maurer and Pontil
 /// 2009, Theorem 4, applied to (R - x)/(2R) in [0, 1]) for the mean of S
 /// i.i.d. values in [-R, R]: with probability at least 1 - delta,
@@ -262,9 +298,11 @@ pub fn risk_upper_bound(holdout: &Holdout, delta: f64) -> Result<Option<f64>> {
 /// a hypothesis h whatever the coupling between the two rollouts, and the
 /// target is D = sum_h w_h E[d | h]. A difference above the declared range R
 /// is clipped to R (`E[min(d, R)] <= E[d]`, so a lower bound on the clipped
-/// mean bounds D from below); a difference below -R contradicts the declared
-/// range and makes the pair not comparable. Each hypothesis gets the
-/// Bernstein bound L_h at level delta/H, and
+/// mean bounds D from below); a drawn path below the floor or a difference
+/// below -R makes the pair not comparable. Undrawn paths may reach `excess`
+/// below the range (L_max - F, `control::PathBounds::tail_excess`). Each
+/// hypothesis gets the bound L_h of `tail_adjusted_lower_bound` at level
+/// delta/H, and
 ///   L = sum_h w_h L_h <= D   with probability >= 1 - delta
 /// (union bound over the H hypotheses). Returns (weighted mean, paired
 /// standard error, L); None when either holdout is not fully supported, a
@@ -274,6 +312,7 @@ pub fn paired_improvement(
     challenger: &Holdout,
     baseline: &Holdout,
     range: f64,
+    excess: f64,
     delta: f64,
 ) -> Result<Option<(f64, f64, f64)>> {
     if !(range.is_finite() && range > 0.0) || !(delta > 0.0 && delta < 1.0) {
@@ -323,7 +362,7 @@ pub fn paired_improvement(
         if values.len() < MINIMUM_HOLDOUT_PATHS {
             return Ok(None);
         }
-        let Some(l) = bernstein_lower_bound(values, range, level) else {
+        let Some(l) = tail_adjusted_lower_bound(values, range, excess, level)? else {
             return Ok(None);
         };
         lower += weight * l;
@@ -341,6 +380,10 @@ pub struct Improvement {
     pub lower_bound_usdc: f64,
     /// Declared per-path range R of the paired difference used by the bound.
     pub range_usdc: f64,
+    /// L_max - F charged for undrawn paths below the range
+    /// (`tail_adjusted_lower_bound`). Required: an improvement reported
+    /// without it was not charged for undrawn paths.
+    pub tail_excess_usdc: f64,
     /// Upper confidence bound (same level) on the selected root's holdout
     /// risk-hit probability; at most the declared hit limit.
     #[serde(default)]
@@ -354,8 +397,8 @@ pub struct Improvement {
 /// challenger therefore replaces the baseline only when the empirical
 /// Bernstein lower bound on its paired improvement at level
 /// delta = SELECTION_FAMILY_ERROR / (K - 1) is positive (`paired_improvement`
-/// with the declared range `range_usdc`); among those, the largest lower
-/// bound wins. The earlier rule D_hat - z SE > 0 with a normal quantile was
+/// with the declared range `range_usdc` and the excess `tail_excess_usdc`
+/// of undrawn paths below it); among those, the largest lower bound wins. The earlier rule D_hat - z SE > 0 with a normal quantile was
 /// not valid: with few paths the t tail is heavier, and for the typical
 /// "small gain, rare large loss" law it passed whenever no loss was drawn
 /// (SE = 0). A challenger with any unsupported holdout path, too few paths or
@@ -373,6 +416,7 @@ pub fn select_root(
     roots: &[RootValue],
     baseline: usize,
     range_usdc: f64,
+    tail_excess_usdc: f64,
     hit_limit: f64,
 ) -> Result<(usize, Option<Improvement>)> {
     let base = roots.get(baseline).ok_or("missing baseline root")?;
@@ -388,8 +432,13 @@ pub fn select_root(
         if i == baseline {
             continue;
         }
-        let Some((mean, se, lower)) =
-            paired_improvement(&r.holdout, &base.holdout, range_usdc, delta)?
+        let Some((mean, se, lower)) = paired_improvement(
+            &r.holdout,
+            &base.holdout,
+            range_usdc,
+            tail_excess_usdc,
+            delta,
+        )?
         else {
             continue;
         };
@@ -409,6 +458,7 @@ pub fn select_root(
                     standard_error_usdc: se,
                     lower_bound_usdc: lower,
                     range_usdc,
+                    tail_excess_usdc,
                     risk_upper_bound: risk,
                 },
             ));
@@ -937,17 +987,20 @@ pub fn solve(model: &HiddenModel, belief: &Belief, r: &Request, budget: &Budget)
         .iter()
         .position(|v| v.action == baseline)
         .ok_or("status-quo root rejected by the tree")?;
-    // Range of paired differences enforced by the simulation (hard stop at
-    // -risk_loss_usdc, loss floor, gain cap) and the declared hit limit.
+    // Range of drawn paired differences enforced by the simulation (hard
+    // stop at -risk_loss_usdc, loss floor, gain cap), the excess of undrawn
+    // paths below it, and the declared hit limit.
     let bounds = r
         .simulation
         .path_bounds
         .as_ref()
         .ok_or("connected request without enforced path bounds")?;
+    let excess = bounds.tail_excess(&r.simulation, belief.hypotheses.iter().map(|h| &h.market))?;
     let (index, improvement) = select_root(
         &roots,
         base,
         bounds.difference_range(),
+        excess,
         r.path_hit_probability,
     )?;
     let selected = &roots[index];
@@ -958,7 +1011,7 @@ pub fn solve(model: &HiddenModel, belief: &Belief, r: &Request, budget: &Budget)
         optimality_gap: tree.rejected.is_empty().then_some(0.0),
         randomized_upper_bound: None,
         rejected: tree.rejected, rollouts, holdout, roots, baseline, improvement,
-        semantics: "empirical scheduled-observation tree; status-quo root replaced only when a distribution-free (empirical Bernstein, simulation-enforced range) lower bound on the paired holdout improvement of a frozen continuation is positive; in-sample values are optimistic; no statistical certificate".into(),
+        semantics: "empirical scheduled-observation tree; status-quo root replaced only when a distribution-free (empirical Bernstein on the simulation-enforced range, Clopper-Pearson charge for undrawn paths below it) lower bound on the paired holdout improvement of a frozen continuation is positive; in-sample values are optimistic; no statistical certificate".into(),
     })
 }
 
@@ -1250,7 +1303,7 @@ mod tests {
                 root("keep", 0.0, sampled(&vec![0.0; s])),
                 root("post", 0.4, sampled(&values)),
             ];
-            let (i, improvement) = select_root(&roots, 0, 1.5, 1.0).unwrap();
+            let (i, improvement) = select_root(&roots, 0, 1.5, 0.0, 1.0).unwrap();
             counted += 1;
             if i == 1 {
                 wrong += 1;
@@ -1285,7 +1338,7 @@ mod tests {
             root("keep", 0.0, sampled(&vec![0.0; s])),
             root("post", 0.0, risky),
         ];
-        assert_eq!(select_root(&roots, 0, 1.0, 0.05).unwrap().0, 0);
+        assert_eq!(select_root(&roots, 0, 1.0, 0.0, 0.05).unwrap().0, 0);
         // Same challenger without hits is admitted under the same limit, and
         // its reported bound is the one-hypothesis Clopper-Pearson bound
         // 1 - delta^(1/S) for zero hits.
@@ -1294,7 +1347,7 @@ mod tests {
             p.risk_hit = false;
         }
         let roots = vec![roots[0].clone(), root("post", 0.0, safe)];
-        let (i, d) = select_root(&roots, 0, 1.0, 0.05).unwrap();
+        let (i, d) = select_root(&roots, 0, 1.0, 0.0, 0.05).unwrap();
         assert_eq!(i, 1);
         let u = d.unwrap().risk_upper_bound;
         let exact = 1.0 - SELECTION_FAMILY_ERROR.powf(1.0 / s as f64);
@@ -1333,7 +1386,7 @@ mod tests {
                     root("post", 0.5, sampled(&values)),
                 ];
                 // Declared range 5: every paired difference lies in [-5, 5].
-                if select_root(&roots, 0, 5.0, 1.0).unwrap().0 == 1 {
+                if select_root(&roots, 0, 5.0, 0.0, 1.0).unwrap().0 == 1 {
                     wrong += 1;
                 }
             }
@@ -1343,6 +1396,54 @@ mod tests {
                 "S={s}: post selected in {rate}"
             );
         }
+    }
+
+    /// Review counterexample for the enforced range: the hard stop bounds
+    /// only the paths that are drawn. Range F + U = 250 (F = 150, U = 100),
+    /// delta = 0.025. The challenger gains about 1 on every path but with
+    /// probability p = 1.05 / L one event takes it straight to -L, far below
+    /// the floor (as `control` settles a path that leaves the modelled depth
+    /// at the worst supported price), so E[d] = (1 - p) - p L < 0. Such a
+    /// path is flagged only when drawn; with n = 12 000 holdout paths none is
+    /// drawn in about exp(-n p) of the trials, the in-range values pass the
+    /// empirical Bernstein bound, and the reviewer's simulation selects it in
+    /// 75% of the trials at L = 20 000. With the worst path loss L declared
+    /// (excess L - F), the bound subtracts the Clopper-Pearson upper bound of
+    /// the out-of-range probability times L - F and the rate is below delta.
+    #[test]
+    fn a_rare_one_step_loss_beyond_the_floor_does_not_win() {
+        let (floor, gap) = (150.0, 250.0);
+        let big = 20_000.0;
+        let p = 1.05 / big;
+        let n = 12_000;
+        let mut rng = Random::new(41);
+        let (mut wrong, trials) = (0usize, 100usize);
+        for _ in 0..trials {
+            let mut flagged = false;
+            let mut challenger = Vec::with_capacity(n);
+            let mut baseline = Vec::with_capacity(n);
+            for _ in 0..n {
+                let y = if rng.uniform() < p {
+                    flagged = true;
+                    -big
+                } else {
+                    1.0 + 0.6 * (rng.uniform() - 0.5)
+                };
+                challenger.push(y);
+                baseline.push(0.1 * (rng.uniform() - 0.5));
+            }
+            let mut c = sampled(&challenger);
+            for path in &mut c.paths {
+                path.outside_bounds = path.objective_usdc < -floor;
+            }
+            assert_eq!(c.paths.iter().any(|x| x.outside_bounds), flagged);
+            let roots = vec![root("keep", 0.0, sampled(&baseline)), root("post", 1.0, c)];
+            if select_root(&roots, 0, gap, big - floor, 1.0).unwrap().0 == 1 {
+                wrong += 1;
+            }
+        }
+        let rate = wrong as f64 / trials as f64;
+        assert!(rate <= SELECTION_FAMILY_ERROR, "selected in {rate}");
     }
 
     /// Two challengers whose in-sample order is the reverse of their holdout
@@ -1369,7 +1470,7 @@ mod tests {
             root("a", 5.0, shift(0.02)),
             root("b", 1.0, shift(0.5)),
         ];
-        let (i, improvement) = select_root(&roots, 0, 1.0, 1.0).unwrap();
+        let (i, improvement) = select_root(&roots, 0, 1.0, 0.0, 1.0).unwrap();
         assert_eq!(roots[i].action, "b");
         let d = improvement.unwrap();
         assert!((d.difference_usdc - 0.5).abs() < 1e-12);
@@ -1390,18 +1491,18 @@ mod tests {
             root("keep", 0.0, sampled(&pattern)),
             root("b", 1.0, sampled(&pattern.map(|x| x + 0.5))),
         ];
-        assert_eq!(select_root(&few, 0, 1.0, 1.0).unwrap().0, 0);
+        assert_eq!(select_root(&few, 0, 1.0, 0.0, 1.0).unwrap().0, 0);
         // A difference below -R contradicts the declared range: not comparable.
         let mut outside = shift(0.5);
         outside.paths[0].objective_usdc = -2.0;
         let roots = vec![root("keep", 0.0, base.clone()), root("c", 0.0, outside)];
-        assert_eq!(select_root(&roots, 0, 1.0, 1.0).unwrap().0, 0);
+        assert_eq!(select_root(&roots, 0, 1.0, 0.0, 1.0).unwrap().0, 0);
         // An unsupported challenger never wins, however large its mean.
         let mut broken = shift(10.0);
         broken.unsupported_paths = 1;
         broken.objective_usdc = None;
         let roots = vec![root("keep", 0.0, base), root("c", 0.0, broken)];
-        assert_eq!(select_root(&roots, 0, 1.0, 1.0).unwrap().0, 0);
+        assert_eq!(select_root(&roots, 0, 1.0, 0.0, 1.0).unwrap().0, 0);
     }
 
     /// Power check: a challenger with a real gain on a declared range is
@@ -1415,7 +1516,7 @@ mod tests {
             root("keep", 0.0, sampled(&vec![0.0; s])),
             root("post", 0.0, sampled(&gains)),
         ];
-        let (i, d) = select_root(&roots, 0, 2.0, 1.0).unwrap();
+        let (i, d) = select_root(&roots, 0, 2.0, 0.0, 1.0).unwrap();
         assert_eq!(i, 1);
         let d = d.unwrap();
         assert!(d.lower_bound_usdc > 0.0 && d.lower_bound_usdc < d.difference_usdc);
@@ -1429,19 +1530,20 @@ mod tests {
     fn a_path_below_the_loss_floor_is_not_comparable() {
         let gains: Vec<f64> = (0..200).map(|i| 0.5 + 0.01 * (i % 3) as f64).collect();
         let zeros = vec![0.0; 200];
-        let clean = paired_improvement(&sampled(&gains), &sampled(&zeros), 1.0, 0.025).unwrap();
+        let clean =
+            paired_improvement(&sampled(&gains), &sampled(&zeros), 1.0, 0.0, 0.025).unwrap();
         assert!(clean.unwrap().2 > 0.0);
         let mut challenger = sampled(&gains);
         challenger.paths[7].outside_bounds = true;
         assert!(
-            paired_improvement(&challenger, &sampled(&zeros), 1.0, 0.025)
+            paired_improvement(&challenger, &sampled(&zeros), 1.0, 0.0, 0.025)
                 .unwrap()
                 .is_none()
         );
         let mut baseline = sampled(&zeros);
         baseline.paths[7].outside_bounds = true;
         assert!(
-            paired_improvement(&sampled(&gains), &baseline, 1.0, 0.025)
+            paired_improvement(&sampled(&gains), &baseline, 1.0, 0.0, 0.025)
                 .unwrap()
                 .is_none()
         );
@@ -1449,7 +1551,7 @@ mod tests {
             root("keep", 0.0, sampled(&zeros)),
             root("post", 0.5, challenger),
         ];
-        assert_eq!(select_root(&roots, 0, 1.0, 1.0).unwrap().0, 0);
+        assert_eq!(select_root(&roots, 0, 1.0, 0.0, 1.0).unwrap().0, 0);
     }
 
     /// Identical values have zero sample variance; the bound certifies
@@ -1573,7 +1675,7 @@ mod tests {
             Ok(exact(value))
         };
         let roots = root_values(&problem, truth).unwrap();
-        let (best, _) = select_root(&roots, 0, 1.0, 1.0).unwrap();
+        let (best, _) = select_root(&roots, 0, 1.0, 0.0, 1.0).unwrap();
         assert_eq!(roots[best].action, "keep");
         // Without the paired gate the highest holdout value wins; that is
         // still keep here because the values are exact.

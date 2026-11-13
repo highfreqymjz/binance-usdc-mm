@@ -140,10 +140,13 @@ pub struct Simulation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_bounds: Option<PathBounds>,
 }
-/// Per-path value range enforced by the simulation, so that a paired
-/// difference of two policies lies in [-(F + U), F + U] by construction
-/// instead of by assumption (empirical Bernstein bounds need a true range;
-/// a loss threshold is not one).
+/// Per-path value range enforced by the simulation on every path it draws:
+/// a drawn paired difference of two policies lies in [-(F + U), F + U] or
+/// the comparison refuses (empirical Bernstein bounds need a true range; a
+/// loss threshold is not one). Paths that are not drawn are not checked: one
+/// event after the last check can still take a path below -F, so the
+/// population range is [-L_max, U] with L_max = `worst_path_loss` >= F, and
+/// comparisons charge the excess L_max - F (`tail_excess`).
 ///
 /// * Hard stop R: after every simulated event the path's executable value
 ///   v = close value - initial wealth - g * elapsed is checked (close value:
@@ -179,9 +182,84 @@ impl PathBounds {
         }
         Ok(())
     }
-    /// Range of a paired path difference: |d| <= F + U.
+    /// Range of a drawn paired path difference: |d| <= F + U.
     pub fn difference_range(&self) -> f64 {
         self.loss_floor_usdc + self.gain_cap_usdc
+    }
+    /// L_max: a lower bound -L_max on the objective of every path `rollout`
+    /// can resolve from these hypotheses under `config`, drawn or not.
+    ///
+    /// The stop is checked at the top of every loop iteration of `run_path`,
+    /// so a path is resolved from a checked state with value v > -R at most
+    /// one iteration later (natural end, hard stop at the next check, or the
+    /// adverse settlement of an event leaving the modelled depth). With Q the
+    /// inventory limit (`risk` keeps -Q <= inventory - sells and
+    /// inventory + buys <= Q, so |inventory|, every resting-fill subset
+    /// position <= Q and resting bids, asks and their sum <= 2Q), u the tick
+    /// lot value, every book and own price in [b, a] = [bid_floor,
+    /// ask_ceiling] (fixed along a path), Delta = a - b, m = |maker fee|,
+    /// t = taker fee, compare every settlement with the anchor
+    /// A = cash + inventory * b * u. A subset fills its resting orders at
+    /// their limits (maker fee) and closes the position q at prices in
+    /// [b, a] with the taker fee, so every settlement value S (book walk,
+    /// worst supported price, or the cash of a flat end) satisfies
+    ///   A - D1 <= S <= A + D2,
+    ///   D1 = 3 Q Delta u + (2m + t) Q a u,  D2 = 3 Q Delta u + 2m Q a u.
+    /// In one iteration A changes only by own fills of one market event at
+    /// their limits (at most 2Q lots), reduce sweeps (at most Q lots, prices
+    /// in [b, a], taker fee), operating cost over at most
+    /// T = resolution_end - start, and at most one funding payment
+    /// (|inventory| mark u |rate| <= Q mark u rho); the objective also pays
+    /// max(g, 0) T. Hence one iteration lowers v by at most
+    ///   J = D1 + D2 + 3 Q Delta u + (2m + t) Q a u + (cost + max(g, 0)) T
+    ///       + Q mark u rho,
+    /// and at the start v_0 = S_0 - (cash + inventory mark u) >= -D1 - Q |mark - b| u.
+    /// L_max = max(R + J, D1 + Q |mark - b| u), maximised over the
+    /// hypotheses' markets. A conservative bound from the contract alone: it
+    /// does not use which events the model can actually produce.
+    pub fn worst_path_loss<'a>(
+        &self,
+        config: &Simulation,
+        markets: impl IntoIterator<Item = &'a Market>,
+    ) -> Result<f64> {
+        let q = config.constraints.max_absolute_inventory as f64;
+        let money = &config.money;
+        let (u, m, t) = (money.tick_lot_value, money.maker_fee.abs(), money.taker_fee);
+        let g = config.average_reward_rate.unwrap_or(0.0).max(0.0);
+        let rho = config
+            .funding
+            .iter()
+            .flat_map(|f| f.rates.iter().map(|(r, _)| r.abs()))
+            .fold(0.0, f64::max);
+        let mut worst = f64::NEG_INFINITY;
+        for market in markets {
+            let (b, a) = (market.bid_floor as f64, market.ask_ceiling as f64);
+            let delta = a - b;
+            let span = config.resolution_end - market.time;
+            let d1 = 3.0 * q * delta * u + (2.0 * m + t) * q * a * u;
+            let d2 = 3.0 * q * delta * u + 2.0 * m * q * a * u;
+            let step = d1
+                + d2
+                + 3.0 * q * delta * u
+                + (2.0 * m + t) * q * a * u
+                + (money.operating_cost_per_second + g) * span
+                + q * market.mark_price.abs() * u * rho;
+            let start = d1 + q * (market.mark_price - b).abs() * u;
+            worst = worst.max((self.stop_loss_usdc + step).max(start));
+        }
+        if !worst.is_finite() || worst < 0.0 {
+            return Err("worst path loss is not bounded by the simulation contract".into());
+        }
+        Ok(worst)
+    }
+    /// (L_max - F)^+: how far below the declared floor an undrawn path can
+    /// end (`worst_path_loss`), charged by `connected::paired_improvement`.
+    pub fn tail_excess<'a>(
+        &self,
+        config: &Simulation,
+        markets: impl IntoIterator<Item = &'a Market>,
+    ) -> Result<f64> {
+        Ok((self.worst_path_loss(config, markets)? - self.loss_floor_usdc).max(0.0))
     }
     /// Apply the floor flag and the gain cap to a resolved path.
     fn apply(&self, mut path: PathValue) -> PathValue {
