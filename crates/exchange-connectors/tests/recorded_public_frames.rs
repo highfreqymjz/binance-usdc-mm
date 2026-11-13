@@ -264,3 +264,114 @@ fn recorded_binance_book_matches_the_documented_snapshot_bridge() {
     assert!(engine.state().official_mark.is_none());
     assert!(engine.state().last_ticker.is_some());
 }
+
+/// Feeds `lines` (verbatim recording lines) as the daemon would and returns,
+/// per fed message, whether the committed book is valid, with the error text
+/// of a refused message.
+fn validity(
+    engine: &mut Engine,
+    session: &mut Session,
+    messages: &[String],
+) -> Vec<(bool, Option<String>)> {
+    let mut recv = 1_000u64;
+    messages
+        .iter()
+        .map(|raw| {
+            recv += 1_000;
+            let v: Value = serde_json::from_str(raw).unwrap();
+            let error = if v.get("event").is_some() || v["feed"] == "heartbeat" {
+                session.transport_at(engine, false, recv, recv).err()
+            } else {
+                session
+                    .public_at(engine, raw.as_bytes(), recv, recv)
+                    .err()
+                    .map(|e| e.to_string())
+            };
+            (committed(engine).is_some(), error)
+        })
+        .collect()
+}
+
+/// The real Kraken excerpt with one `book` message removed: the first delta
+/// after the hole must invalidate the book (seq rises by exactly 1 per
+/// message), and not one message earlier. Reviewer addition: the excerpts
+/// above hold no gap, so they cannot catch a disabled continuity check.
+#[test]
+fn recorded_kraken_book_with_one_delta_removed_invalidates_at_the_next_delta() {
+    let (_dir, mut engine, mut session) = setup(
+        include_str!("../../../examples/kraken-service.json"),
+        "PF_XMRUSD",
+        2,
+        2,
+    );
+    let mut messages: Vec<String> = KRAKEN
+        .lines()
+        .filter_map(message)
+        .map(str::to_owned)
+        .collect();
+    let deltas: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| serde_json::from_str::<Value>(m).unwrap()["feed"] == "book")
+        .map(|(i, _)| i)
+        .collect();
+    let removed = deltas[100];
+    messages.remove(removed);
+    // After removal the next delta sits at the removed index.
+    let next = removed;
+    let seen = validity(&mut engine, &mut session, &messages);
+    assert!(seen[next - 1].0, "book valid before the hole");
+    assert!(
+        !seen[next].0,
+        "book still valid after a missing seq: {:?}",
+        seen[next]
+    );
+    assert!(seen[..next].iter().all(|(_, e)| e.is_none()));
+}
+
+/// The real Binance excerpt with one bridged depthUpdate removed: the next
+/// one's `pu` no longer equals the previous `u`, so production must refuse
+/// it as a parent gap and invalidate the book there.
+#[test]
+fn recorded_binance_book_with_one_diff_removed_reports_a_parent_gap_there() {
+    let (_dir, mut engine, mut session) = setup(
+        include_str!("../../../examples/binance-service.json"),
+        "DOGEUSDC",
+        6,
+        0,
+    );
+    let mut held = Vec::new();
+    let mut ordered: Vec<String> = Vec::new();
+    let mut have_snapshot = false;
+    for line in BINANCE.lines() {
+        let v: Value = serde_json::from_str(line).unwrap();
+        if v["mk"] == "snapshot" {
+            ordered.push(v["body"].as_str().unwrap().to_owned());
+            ordered.append(&mut held);
+            have_snapshot = true;
+        } else if let Some(raw) = message(line)
+            && v["r"]["data"]["e"] == "depthUpdate"
+        {
+            if have_snapshot {
+                ordered.push(raw.to_owned());
+            } else {
+                held.push(raw.to_owned());
+            }
+        }
+    }
+    // 1 snapshot, 7 dropped (u < L), then the bridge and 11 chained diffs.
+    assert_eq!(ordered.len(), 1 + 7 + 12);
+    let removed = 1 + 7 + 4;
+    ordered.remove(removed);
+    // Stop at the first diff after the hole: later diffs are refused as
+    // "snapshot required" and replace the recorded reason.
+    ordered.truncate(removed + 1);
+    let seen = validity(&mut engine, &mut session, &ordered);
+    assert!(seen[removed - 1].0, "book valid before the hole");
+    assert!(!seen[removed].0, "book still valid after a pu gap");
+    assert!(seen.iter().all(|(_, e)| e.is_none()));
+    // The refusal is committed as a book invalidation with its reason, not
+    // returned as an error.
+    let reason = engine.state().book.invalid.clone().unwrap_or_default();
+    assert!(reason.contains("parent gap"), "{reason}");
+}
