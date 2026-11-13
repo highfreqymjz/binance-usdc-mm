@@ -158,12 +158,15 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     // reconciliation. A full cycle reads 17 to 18 times in sequence: about
     // 0.5 to 0.7 s on an idle development machine, 2.4 s on a 2-core CI
     // runner while the rest of the test binary ran (run 43337069449, then
-    // cut off by a 1400 ms bound: an unclean stop). The bound is as long as
-    // health_ttl_ms (at most 5000) allows: it must exceed refresh (800) +
-    // cycle + ping (400) + 2 × admission (1000) = 4950 < 5000. Test
-    // configuration only.
+    // cut off by a 1400 ms bound: an unclean stop), and 1.8 to 1.9 s on a
+    // development machine at a load average of 60 to 110. The bound is as
+    // long as health_ttl_ms (at most 5000) allows: it must exceed refresh
+    // (800) + cycle + ping (400) + 2 × admission (600) = 4950 < 5000. The
+    // request timeout and admission bound are 600 ms for that (one read
+    // took about 85 ms at that load). Test configuration only.
     v["execution"]["recovery"]["refresh_ms"] = 800.into();
-    v["execution"]["recovery"]["maximum_cycle_ms"] = 1_750.into();
+    v["execution"]["recovery"]["maximum_cycle_ms"] = 2_550.into();
+    v["execution"]["maximum_admission_ms"] = 600.into();
     // Light refreshes every 800 ms, full cycles at most every 8 s: at the
     // documented Binance weights 76 × 12 + 9 × 73 + 1 × 20 + 20 × 10 =
     // 1789 of the allowed 1800 per minute (`request_load`).
@@ -185,6 +188,7 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     // still the only evidence on a quiet connection; health_ttl_ms (5000)
     // stays well above it.
     v["ping_interval_ms"] = 400.into();
+    v["timeout_ms"] = 600.into();
     for key in ["requests", "safety_policy"] {
         v["core"][key] = demo["core"][key].clone();
     }
@@ -719,9 +723,9 @@ fn e2e_fault_recovery_read_connection_reset_is_retried_not_fatal_unverified_live
         "REST transport failed; mutation outcome unknown",
     );
 }
-/// Every answer held 200 ms (well within the 1000 ms request timeout):
+/// Every answer held 200 ms (well within the 600 ms request timeout):
 /// a full cycle's 17 or more reads in sequence take at least 3.4 s, past
-/// maximum_cycle_ms (1750 ms), whatever the machine's speed. Once a cycle
+/// maximum_cycle_ms (2550 ms), whatever the machine's speed. Once a cycle
 /// was abandoned for it the answers are prompt again and a later cycle
 /// completes. (It used to hold two reads 800 ms each against a 1400 ms
 /// bound.)
@@ -809,7 +813,16 @@ fn e2e_binance_deadman_renewals_arm_and_never_lapse_unverified_live() {
 fn e2e_fault_deadman_receipt_after_the_delivery_budget_is_lost_not_armed_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
-    let config = config(dir.path());
+    let mut config = config(dir.path());
+    // The receipt is held 200 ms past the delivery budget (500 ms): this
+    // test keeps a 1000 ms request timeout and admission bound, so the held
+    // answer is not a timeout, and the cycle bound that fits them (800 +
+    // 1750 + 400 + 2 × 1000 = 4950 < 5000).
+    config.timeout_ms = 1_000;
+    let execution = config.execution.as_mut().unwrap();
+    execution.maximum_admission_ms = 1_000;
+    execution.recovery.maximum_cycle_ms = 1_750;
+    config.validate().unwrap();
     let budget = config.core.safety_policy.delivery_budget_ms;
     assert!(budget + 200 < config.timeout_ms);
     venue.inject(
@@ -1359,14 +1372,14 @@ fn e2e_fault_unconverged_recovery_latches_a_bounded_halt_then_clears_unverified_
     let mut config = config(dir.path());
     let execution = config.execution.as_mut().unwrap();
     execution.recovery.refresh_ms = 100;
-    // Full cycles 1.8 s apart (above the test's 1750 ms cycle bound, as
+    // Full cycles 2.6 s apart (above the test's 2550 ms cycle bound, as
     // the spacing must be): eight failures fit the wait bound. At the
     // documented Binance weights this is far above the venue limit, so the
     // venue load check is skipped (test builds only).
     execution.recovery.light = Some(crate::auto_recovery::LightPolicy {
-        full_refresh_ms: 1_800,
-        full_spacing_ms: 1_800,
-        full_valid_ms: 1_800 + execution.recovery.health_ttl_ms,
+        full_refresh_ms: 2_600,
+        full_spacing_ms: 2_600,
+        full_valid_ms: 2_600 + execution.recovery.health_ttl_ms,
         commission_refresh_ms: 600_000,
     });
     execution.unchecked_venue_load = true;
