@@ -98,6 +98,11 @@ pub struct Hypothesis {
     pub memory: Memory,
     pub market: Market,
     pub origin: f64,
+    /// Latent events strictly before `origin` that only set the memory at
+    /// `origin` (they are not evidence of this belief). Empty asserts a
+    /// process at rest, h(origin) = 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warmup: Vec<LatentEvent>,
     pub history: Vec<LatentEvent>,
     /// Retained event snapshots allow late evidence to condition present belief
     /// without altering a previously issued decision.
@@ -181,6 +186,44 @@ pub struct Belief {
     pub diagnostics: Diagnostics,
 }
 impl Hypothesis {
+    /// Memory at `market.time` under `p`, conditioned on the whole retained
+    /// past: h(origin) = sum over warm-up events e of beta_k g(e)
+    /// exp(-beta_k (origin - t_e)) (`hawkes::warmed_memory`), then the
+    /// retained history is replayed. Used to validate the stored memory and to
+    /// re-warm a belief under another kernel.
+    pub fn rebuild_memory(&self, p: &Parameters) -> Result<Memory> {
+        let warmup: Vec<super::hawkes::ExactEvent> = self
+            .warmup
+            .iter()
+            .map(|e| -> Result<super::hawkes::ExactEvent> {
+                if e.channel >= p.channels.len() || e.mark.quantity <= 0 {
+                    return Err("invalid warm-up latent event".into());
+                }
+                Ok(super::hawkes::ExactEvent {
+                    time: e.time,
+                    channel: e.channel,
+                    mark: e.mark.clone(),
+                    features_after: Vec::new(),
+                    mark_context_after: None,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mut rebuilt = super::hawkes::warmed_memory(p, self.origin, &warmup)?;
+        for e in &self.history {
+            if !e.time.is_finite()
+                || e.time < self.origin
+                || e.time > self.market.time
+                || e.channel >= p.channels.len()
+                || e.mark.quantity <= 0
+            {
+                return Err("invalid retained latent history".into());
+            }
+            rebuilt.advance(p, e.time)?;
+            rebuilt.excite(p, e.channel, &e.mark)?;
+        }
+        rebuilt.advance(p, self.market.time)?;
+        Ok(rebuilt)
+    }
     pub fn validate(&self, model: &HiddenModel, budget: &Budget) -> Result<()> {
         let p = model
             .parameters
@@ -205,20 +248,7 @@ impl Hypothesis {
         {
             return Err("invalid posterior history or clocks".into());
         }
-        let mut rebuilt = Memory::empty(p, self.origin)?;
-        for e in &self.history {
-            if !e.time.is_finite()
-                || e.time < self.origin
-                || e.time > self.market.time
-                || e.channel >= p.channels.len()
-                || e.mark.quantity <= 0
-            {
-                return Err("invalid retained latent history".into());
-            }
-            rebuilt.advance(p, e.time)?;
-            rebuilt.excite(p, e.channel, &e.mark)?;
-        }
-        rebuilt.advance(p, self.market.time)?;
+        let rebuilt = self.rebuild_memory(p)?;
         if rebuilt
             .h
             .iter()
@@ -268,8 +298,27 @@ impl Belief {
         Ok(())
     }
 
-    pub fn new(model: &HiddenModel, mut market: Market, budget: &Budget) -> Result<Self> {
+    /// A belief whose memory starts at rest, h(origin) = 0. When the process
+    /// ran before `market.time` this omits the inherited excitation (about
+    /// n Lambda / beta expected events); use `with_warmup` when the preceding
+    /// latent events are known.
+    pub fn new(model: &HiddenModel, market: Market, budget: &Budget) -> Result<Self> {
+        Self::with_warmup(model, market, &[], budget)
+    }
+    /// A belief conditioned on the latent events before `market.time`:
+    /// every hypothesis starts from h(origin) computed from `warmup` under
+    /// its own kernel, and the warm-up is retained so validation and
+    /// re-warming under another kernel recompute the same conditioning.
+    pub fn with_warmup(
+        model: &HiddenModel,
+        mut market: Market,
+        warmup: &[LatentEvent],
+        budget: &Budget,
+    ) -> Result<Self> {
         model.validate(budget)?;
+        if warmup.len() > budget.events {
+            return Err("warm-up history capacity exhausted".into());
+        }
         market.validate()?;
         let known: Vec<_> = market
             .bids
@@ -289,12 +338,13 @@ impl Belief {
         let mut hypotheses = Vec::new();
         for (i, p) in model.prior.iter().enumerate() {
             if *p > 0.0 {
-                hypotheses.push(Hypothesis {
+                let mut h = Hypothesis {
                     weight: *p,
                     parameter: i,
                     memory: Memory::empty(&model.parameters[i], time)?,
                     market: market.clone(),
                     origin: time,
+                    warmup: warmup.to_vec(),
                     history: vec![],
                     checkpoints: vec![Checkpoint {
                         market: market.clone(),
@@ -303,7 +353,9 @@ impl Belief {
                     trade_cursors: BTreeMap::new(),
                     source_cursors: BTreeMap::new(),
                     notified: BTreeMap::new(),
-                });
+                };
+                h.memory = h.rebuild_memory(&model.parameters[i])?;
+                hypotheses.push(h);
             }
         }
         Ok(Self {

@@ -597,13 +597,9 @@ pub fn rewarm(belief: &Belief, model: &HiddenModel) -> Result<Belief> {
             .parameters
             .get(h.parameter)
             .ok_or("posterior parameter version mismatch")?;
-        let mut memory = super::hawkes::Memory::empty(p, h.origin)?;
-        for e in &h.history {
-            memory.advance(p, e.time)?;
-            memory.excite(p, e.channel, &e.mark)?;
-        }
-        memory.advance(p, h.market.time)?;
-        h.memory = memory;
+        // Same conditioning as the belief itself: warm-up before origin, then
+        // the retained history (see `Hypothesis::rebuild_memory`).
+        h.memory = h.rebuild_memory(p)?;
     }
     next.kernel_sha256 = model.fingerprint()?;
     Ok(next)
@@ -1422,5 +1418,62 @@ mod same_time_support_tests {
         let widened = p.baseline(&taken.features().unwrap()).unwrap();
         assert!((widened[1] - before[1]).abs() > 0.1);
         assert!((nll - expected).abs() < 1e-9, "{nll} vs {expected}");
+    }
+}
+
+#[cfg(test)]
+mod rewarm_tests {
+    use super::*;
+    use crate::joint::hawkes::{ExactEvent, Mark};
+    use crate::joint::inference::tests::{budget, market, model};
+    use crate::joint::market::LatentEvent;
+
+    /// A belief conditioned on latent events before its origin starts from
+    /// h(origin) = sum_e beta g(e) exp(-beta (origin - t_e)), not from rest,
+    /// and re-warming it under another kernel (as fit_aggregated does for
+    /// every candidate) must recompute that conditioning under the new beta
+    /// instead of resetting h(origin) to 0.
+    #[test]
+    fn rewarm_keeps_the_warm_up_conditioning() {
+        let a = model();
+        let mark = Mark {
+            quantity: 1,
+            offset: 0,
+        };
+        let warmup: Vec<LatentEvent> = [-0.5, -0.1]
+            .iter()
+            .map(|t| LatentEvent {
+                time: *t,
+                channel: 0,
+                mark: mark.clone(),
+            })
+            .collect();
+        let exact: Vec<ExactEvent> = warmup
+            .iter()
+            .map(|e| ExactEvent {
+                time: e.time,
+                channel: 0,
+                mark: mark.clone(),
+                features_after: vec![],
+                mark_context_after: None,
+            })
+            .collect();
+        let belief = Belief::with_warmup(&a, market(), &warmup, &budget()).unwrap();
+        belief.validate(&a, &budget()).unwrap();
+        let start = &belief.hypotheses[0].memory;
+        let expected = crate::joint::hawkes::warmed_memory(&a.parameters[0], 0.0, &exact).unwrap();
+        assert!(expected.h[0][0] > 0.1);
+        assert!((start.h[0][0] - expected.h[0][0]).abs() < 1e-12);
+        let mut b = a.clone();
+        b.parameters[0].beta = vec![3.0];
+        let warmed = rewarm(&belief, &b).unwrap();
+        warmed.validate(&b, &budget()).unwrap();
+        let expected = crate::joint::hawkes::warmed_memory(&b.parameters[0], 0.0, &exact).unwrap();
+        assert!(
+            (warmed.hypotheses[0].memory.h[0][0] - expected.h[0][0]).abs() < 1e-12,
+            "{:?} vs {:?}",
+            warmed.hypotheses[0].memory.h,
+            expected.h
+        );
     }
 }
