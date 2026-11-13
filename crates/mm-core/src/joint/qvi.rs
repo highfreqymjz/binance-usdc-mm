@@ -1917,13 +1917,19 @@ pub struct Decision {
     /// restricted value's budget, in money); `None` when either is
     /// unknown. Numerical terms are estimates (see `ErrorBudget`).
     pub epsilon_a: Option<f64>,
-    /// One-step residual ρ = T(t, x) − max_b Q̂_T(t, x, b) of the ranking
-    /// table T (Û, else Ŵ, else V̂) at the decided state: what the greedy
-    /// policy loses against T at this review (see
-    /// `ValueFunction::decide`). `None` where T has no support or no bound
-    /// B_V + B_W is known.
+    /// One-step residual ρ = T(t, x) − Q̂_T(t, x, a) of the ranking table T
+    /// (Û, else Ŵ, else V̂) at the decided state, a the greedy candidate:
+    /// what following T loses against T at this decision (see
+    /// `ValueFunction::decide`). The session ledger adds it up. `None` where
+    /// T has no support at x (and on a boundary).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual: Option<f64>,
+    /// The decision is the residual exit, not the greedy candidate: the
+    /// session's residual room (`Gate::residual_room`) could not take ρ (or
+    /// ρ was unknown), so the session's residual ledger is latched from now
+    /// on and no new risk is taken.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub residual_exit: bool,
 }
 
 /// One candidate's value under the shared Bellman stencil and information state.
@@ -2316,6 +2322,9 @@ impl ValueFunction {
         {
             return Err("invalid paired advantage error bound".into());
         }
+        if gate.residual_room.is_nan() {
+            return Err("invalid residual room".into());
+        }
         if let Some((restricted, _)) = gate.restricted
             && (restricted.model_version != self.model_version
                 || restricted.domain.axes != self.domain.axes
@@ -2340,6 +2349,7 @@ impl ValueFunction {
                 advantage: None,
                 epsilon_a: None,
                 residual: None,
+                residual_exit: false,
             });
         }
         let batches = model.batches(time, state)?;
@@ -2512,61 +2522,58 @@ impl ValueFunction {
             choice_set = candidates.clone();
             best = select(&choice_set, &|_, _| false)?;
         }
-        // Greedy residual (fifth review). For any policy π that takes a_k at
-        // the reviews t_k, U(t_0, x_0) − J^π(t_0, x_0) = E Σ_k [T(t_k, x_k) −
-        // Q_T(t_k, x_k, a_k)] for the table T it ranks with (telescoping the
-        // continuation; the model error of Q̂_T against Q_T is what the
-        // budgets estimate). A sup-norm bound on T − U does not bound that
-        // sum: off the mesh T interpolates node values of different actions
-        // and over-states max_b Q̂_T at x (a static axis between a node where
-        // a cycle pays and one where it does not: every turn loses). With
-        // D = B_V + B_W, a review whose residual ρ = T(t, x) − Q̂_T(t, x, a)
-        // stays within δ = D·dt/(end − start) keeps the session total
-        // within D. A review above δ is not certified: no new risk, and the
-        // safe exit, the no-new-risk intervention of the largest exit value
+        // Greedy residual and the session ledger (fifth review, P12 ruling
+        // B). For a policy π that takes a_k at its decisions (t_k, x_k) and
+        // ranks with the table T, telescoping the continuation gives
+        //   T(t_0, x_0) − J^π(t_0, x_0)
+        //     = E Σ_{k<τ} ρ_k + E[T(t_τ, x_τ) − J^π(t_τ, x_τ)],
+        //   ρ_k = T(t_k, x_k) − Q_T(t_k, x_k, a_k),
+        // τ any stopping decision (the session end, where J^π is the
+        // terminal value). Q̂_T is Q_T up to the online step term (the hold
+        // integral is exact for a T linear in time between slices). A
+        // sup-norm bound on T − U does not bound Σ ρ_k: off the mesh T
+        // interpolates node values of different actions and over-states
+        // max_b Q̂_T at x, so the greedy policy loses ρ at every decision
+        // (a static axis between a node where a cycle pays and one where it
+        // does not). The runtime keeps the session ledger L_k = max(0,
+        // L_{k−1} + ρ_{k−1}) ≥ Σ_{j<k} ρ_j and passes the room D − L_k
+        // (`Gate::residual_room`, D the release's `residual_budget`). A
+        // decision whose ρ fits the room is taken; otherwise (or with ρ
+        // unknown) this is the latch τ: no new risk and the residual exit,
+        // the no-new-risk intervention of the largest close-out value
         // Σ p·(reward + terminal(t, destination)) (the close-out law, no
-        // interpolated continuation); without one, the best no-new-risk
-        // candidate of T. The test is per review and stateless; a residual
-        // spread over states whose own reviews pass is not caught (the
-        // runtime would need a ledger of Σ ρ_k for that).
-        let mut residual = None;
+        // interpolated continuation), and without one the best
+        // no-new-risk candidate of T. Then Σ_{k<τ} ρ_k ≤ D on every path and
+        //   J^π(t_0, x_0) ≥ T(t_0, x_0) − D − E[T(t_τ, x_τ) − J^π(t_τ, x_τ)]
+        // (the last term the exit shortfall), up to the online step term of
+        // every decision.
+        let at = match table.value(time, state, &version) {
+            Ok(v) => Some(finite(v)?),
+            Err(error) if error.contains("value support") => None,
+            Err(error) => return Err(error),
+        };
+        let residual = at.zip(best).map(|(at, (_, found, _))| at - found);
         let mut exit: Option<(Choice, f64, f64)> = None;
-        if let (Some((_, found, _)), Some(d)) = (best, epsilon) {
-            let start = self.slices.last().ok_or("empty QVI value")?.time;
-            let at = match table.value(time, state, &version) {
-                Ok(v) => Some(finite(v)?),
-                Err(error) if error.contains("value support") => None,
-                Err(error) => return Err(error),
-            };
-            if let Some(at) = at
-                && end > start
-            {
-                let rho = at - found;
-                residual = Some(rho);
-                let allowance = d * dt / (end - start);
-                if rho > allowance {
-                    for action in model.interventions(time, state)? {
-                        if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
-                            continue;
-                        }
-                        let mut worth = 0.0;
-                        let mut closed = true;
-                        for (probability, destination, reward) in &action.outcomes {
-                            match model.terminal(time, destination) {
-                                Ok(close) if close.is_finite() => {
-                                    worth += probability * (reward + close)
-                                }
-                                _ => closed = false,
-                            }
-                        }
-                        if closed && exit.as_ref().is_none_or(|(_, v, _)| worth > *v) {
-                            exit = Some((Choice::Intervene(action.id), worth, time + dt));
-                        }
-                    }
-                    if exit.is_none() && best.is_some_and(|(_, _, risky)| risky) {
-                        best = select(&choice_set, &|_, _| false)?;
+        let residual_exit = residual.is_none_or(|rho| rho > gate.residual_room);
+        if residual_exit {
+            for action in model.interventions(time, state)? {
+                if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
+                    continue;
+                }
+                let mut worth = 0.0;
+                let mut closed = true;
+                for (probability, destination, reward) in &action.outcomes {
+                    match model.terminal(time, destination) {
+                        Ok(close) if close.is_finite() => worth += probability * (reward + close),
+                        _ => closed = false,
                     }
                 }
+                if closed && exit.as_ref().is_none_or(|(_, v, _)| worth > *v) {
+                    exit = Some((Choice::Intervene(action.id), worth, time + dt));
+                }
+            }
+            if exit.is_none() && best.is_some_and(|(_, _, risky)| risky) {
+                best = select(&choice_set, &|_, _| false)?;
             }
         }
         let continuation_value = choice_set
@@ -2609,6 +2616,7 @@ impl ValueFunction {
             advantage,
             epsilon_a: epsilon,
             residual,
+            residual_exit,
         })
     }
 }
@@ -2632,6 +2640,14 @@ pub struct Gate<'a> {
     pub gated: Option<&'a ValueFunction>,
     /// Whether the plan of the named action adds risk (posts or amends).
     pub increases_risk: &'a dyn Fn(&str) -> Result<bool>,
+    /// What is left of the session's residual budget, D − L (D the
+    /// release's `residual_budget`, L the session ledger of residuals; see
+    /// `ValueFunction::decide`): a decision whose residual ρ exceeds it, or
+    /// whose ρ is unknown, takes the residual exit instead. `f64::NEG_INFINITY`
+    /// once the ledger is latched (every decision is the exit);
+    /// `f64::INFINITY` only for a single stateless decision outside any
+    /// session (tests and offline statistics).
+    pub residual_room: f64,
 }
 /// `model` with only the actions `admits` accepts (by information state
 /// and action id): the restricted problem whose value is the gate's
@@ -2952,15 +2968,17 @@ fn gate_margins(
 /// axis between a node where a cycle pays and one where it does not: −0.569
 /// against W = −0.306 with a sup-norm error of 0.046 and no admission at
 /// all). `ValueFunction::decide` therefore measures the residual ρ of every
-/// review and certifies it only within δ = D·dt/(end − start), D = B_V +
-/// B_W, so that certified reviews lose at most D in a session; a review
-/// above δ adds no risk and takes the safe exit. What is then claimed is
-///     J^π ≥ Û − B_U − D − (exit shortfall)
-/// along paths whose reviews are all certified, with Û ≥ Ŵ (the monotone
-/// scheme maximizes over a superset of the actions: N is admitted
-/// everywhere) and |Ŵ − W| ≤ B_W. A residual spread over states whose own
-/// reviews pass is not caught by the per-review test (a session ledger of
-/// Σ ρ_k in the runtime would be).
+/// decision against the session's residual room: the runtime ledger
+/// L = max(0, L + ρ) of the session (`engine::ResidualLedger`) and the
+/// release's declared budget D (`residual_budget`). A decision whose ρ does
+/// not fit D − L latches the ledger: no new risk and the residual exit for
+/// the rest of the session. What is then claimed is
+///     J^π(t_0, x_0) ≥ Û(t_0, x_0) − D − S ≥ W(t_0, x_0) − (B_W + B_U) − D − S,
+/// S = E[Û(t_τ, x_τ) − J^π(t_τ, x_τ)] the exit shortfall at the latch τ
+/// (or the session end), up to the online step term of every decision,
+/// with Û ≥ Ŵ (the monotone scheme maximizes over a superset of the
+/// actions: N is admitted everywhere; B_U covers the two solves' different
+/// time grids) and |Ŵ − W| ≤ B_W.
 ///
 /// Why the cell samples (fifth review): the online margin test at x
 /// refuses an a that every node around x admits whenever m(t, x, a) ≤ B at
@@ -3605,6 +3623,7 @@ mod tests {
                     restricted: None,
                     gated: None,
                     increases_risk: &never,
+                    residual_room: f64::INFINITY,
                 },
             )
             .unwrap();
@@ -3749,6 +3768,7 @@ mod tests {
                         restricted: restricted_bound.map(|b| (&restricted, b)),
                         gated: gated.as_ref(),
                         increases_risk: &posts,
+                        residual_room: f64::INFINITY,
                     },
                 )
                 .unwrap()

@@ -704,6 +704,7 @@ impl ModelRelease {
             || program.baseline_action != artifact.baseline_action
             || program.expires_ns != artifact.expires_ns
             || program.maximum_review_seconds != artifact.maximum_review_seconds
+            || program.residual_budget.to_bits() != artifact.residual_budget.to_bits()
             || program.clock != artifact.clock
             || program
                 .adverse_selection

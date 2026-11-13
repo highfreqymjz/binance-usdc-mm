@@ -679,6 +679,7 @@ fn scheduled_batch_is_a_joint_probability_law_with_no_poisson_clock() {
                 restricted: None,
                 gated: None,
                 increases_risk: &|_: &str| Ok(false),
+                residual_room: f64::INFINITY,
             },
         )
         .unwrap();

@@ -357,6 +357,14 @@ pub struct Artifact {
     pub adverse_selection_sha256: Option<String>,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
+    /// Residual budget D, in money: the most the session may lose to the
+    /// one-step residuals ρ = T(t, x) − Q̂_T(t, x, a) of following the
+    /// released tables (see `qvi::ValueFunction::decide`). The kernel's
+    /// session ledger (`engine::ResidualLedger`) adds every decision's ρ;
+    /// a decision that does not fit D latches the residual exit (no new
+    /// risk) for the rest of the session. Declared by the release, part of
+    /// its identity hash; required.
+    pub residual_budget: f64,
     /// Receding-horizon clock (see [`Clock`]); None: the value function's
     /// time axis is the kernel clock in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -718,7 +726,10 @@ impl Artifact {
             value_time,
             &information,
             self.maximum_review_seconds,
-            &self.gate(&increases_risk),
+            &self.gate(
+                &increases_risk,
+                state.continuous_residual.room(self.residual_budget),
+            ),
         )?;
         if self.clock.is_some() {
             // Back onto the kernel clock: the review is the same span after
@@ -800,9 +811,14 @@ impl Artifact {
         }
     }
     /// The release's decision gate (what `propose` decides with): the
-    /// baseline action, the value budget total and the restricted value
-    /// with its budget total.
-    pub fn gate<'a>(&'a self, increases_risk: &'a dyn Fn(&str) -> Result<bool>) -> qvi::Gate<'a> {
+    /// baseline action, the value budget total, the restricted value with
+    /// its budget total, and the session's residual room (`D − L`, see
+    /// `engine::ResidualLedger::room`).
+    pub fn gate<'a>(
+        &'a self,
+        increases_risk: &'a dyn Fn(&str) -> Result<bool>,
+        residual_room: f64,
+    ) -> qvi::Gate<'a> {
         let value_bound = self.value.error.total();
         let restricted = self
             .restricted_value
@@ -822,6 +838,7 @@ impl Artifact {
                     .map(|u| &u.value)
             }),
             increases_risk,
+            residual_room,
         }
     }
     /// B_V + B_W, the gate bound, when both budgets are known.
@@ -944,6 +961,9 @@ impl Artifact {
             .is_some_and(|h| h.len() != 64 || !h.bytes().all(|v| v.is_ascii_hexdigit()))
         {
             return Err("invalid artifact money-contract identity".into());
+        }
+        if !self.residual_budget.is_finite() || self.residual_budget < 0.0 {
+            return Err("invalid residual budget".into());
         }
         // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
         self.value.error.validate()?;

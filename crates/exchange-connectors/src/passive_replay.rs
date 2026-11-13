@@ -1720,6 +1720,7 @@ impl<'a> ReleaseDecider<'a> {
             restricted: None,
             gated: None,
             increases_risk: &adds,
+            residual_room: f64::INFINITY,
         };
         for round in 0..4 {
             let mode = self
@@ -1737,6 +1738,7 @@ impl<'a> ReleaseDecider<'a> {
                     restricted: None,
                     gated: None,
                     increases_risk: &|_: &str| Ok(false),
+                    residual_room: f64::INFINITY,
                 };
                 if let Ok(d) = artifact.value.decide(
                     &model,

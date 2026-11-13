@@ -176,6 +176,7 @@ fn a_tie_with_the_baseline_keeps() {
                 restricted: None,
                 gated: None,
                 increases_risk: &never,
+                residual_room: f64::INFINITY,
             },
         )
         .unwrap();
@@ -311,6 +312,7 @@ fn a_tie_with_a_later_twin_also_keeps() {
                 restricted: None,
                 gated: None,
                 increases_risk: &never,
+                residual_room: f64::INFINITY,
             },
         )
         .unwrap();

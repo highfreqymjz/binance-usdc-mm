@@ -171,6 +171,10 @@ pub struct Program {
     pub baseline_action: String,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
+    /// Residual budget D of the release (see
+    /// `qvi_runtime::Artifact::residual_budget`), in money. Declared,
+    /// required, never derived from the error budgets.
+    pub residual_budget: f64,
     /// Own fills valued in mark-relative coordinates (see
     /// [`EdgeWealthAttachment`]); requires the execution catalog and
     /// `edge_accounting`.
@@ -1792,6 +1796,7 @@ impl Program {
                 .map(|a| a.estimate_sha256.clone()),
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
+            residual_budget: self.residual_budget,
             clock: self.clock.clone(),
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),

@@ -216,6 +216,7 @@ fn restricted_decision(r: &Released, t: f64, state: &State) -> Option<qvi::Decis
             restricted: None,
             gated: None,
             increases_risk: &increases_risk,
+            residual_room: f64::INFINITY,
         },
     )
     .ok()
@@ -1977,6 +1978,7 @@ fn the_online_step_term_covers_the_freezing_of_a_time_dependent_generator() {
                     restricted: None,
                     gated: None,
                     increases_risk: &never,
+                    residual_room: f64::INFINITY,
                 },
             )
             .unwrap();
@@ -2115,6 +2117,7 @@ fn the_online_decision_survives_a_posterior_within_the_snap_of_a_vertex() {
         restricted: None,
         gated: None,
         increases_risk: &never,
+        residual_room: f64::INFINITY,
     };
     let mut failures = Vec::new();
     for small in [1e-11, 1e-13, 1e-15, 1e-30] {
@@ -2338,6 +2341,7 @@ fn the_gated_value_between_an_admitting_and_a_refusing_node_is_not_worse_than_ne
                         restricted: Some((&restricted, restricted_bound)),
                         gated: Some(&gated),
                         increases_risk: &posts,
+                        residual_room: f64::INFINITY,
                     },
                 )
                 .unwrap(),
@@ -2455,6 +2459,7 @@ fn a_face_posterior_keeps_its_flow_whatever_the_size_of_the_drift() {
         restricted: None,
         gated: None,
         increases_risk: &never,
+        residual_room: f64::INFINITY,
     };
     // (a) online, on the face next to the vertex e_1.
     let model = three_state_filter();
@@ -2829,6 +2834,7 @@ fn the_gated_value_inside_a_cell_whose_nodes_all_admit_is_not_worse_than_never_a
                         restricted: Some((&restricted, restricted_bound)),
                         gated: Some(&gated),
                         increases_risk: &posts,
+                        residual_room: f64::INFINITY,
                     },
                 )
                 .unwrap(),
@@ -2959,6 +2965,7 @@ fn the_online_gate_refuses_a_post_one_of_its_stencil_nodes_refuses() {
                 restricted: Some((&restricted, restricted_bound)),
                 gated: Some(&gated),
                 increases_risk: &posts,
+                residual_room: f64::INFINITY,
             },
         )
         .unwrap();
@@ -3140,6 +3147,7 @@ fn the_gated_policy_at_random_off_mesh_states_of_two_axis_problems_keeps_the_no_
                                 restricted: Some((&restricted, restricted_bound)),
                                 gated: Some(&gated),
                                 increases_risk: &posts,
+                                residual_room: f64::INFINITY,
                             },
                         )
                         .unwrap(),
@@ -3333,6 +3341,7 @@ fn the_released_policy_keeps_the_no_new_risk_value_within_the_honest_sup_norm_bu
                         restricted: Some((&restricted, restricted_bound)),
                         gated: Some(&gated),
                         increases_risk: &posts,
+                        residual_room: f64::INFINITY,
                     },
                 )
                 .unwrap(),
@@ -3452,6 +3461,7 @@ fn face_and_vertex_posteriors_of_three_to_six_hidden_states_keep_their_flow() {
         restricted: None,
         gated: None,
         increases_risk: &never,
+        residual_room: f64::INFINITY,
     };
     let mut seed: u64 = 0x1234_5678_9ABC_DEF1;
     let mut uniform = move || {
@@ -3796,6 +3806,7 @@ fn an_inventory_limit_restricts_the_actions_and_keeps_every_node() {
         restricted: None,
         gated: None,
         increases_risk: &never,
+        residual_room: f64::INFINITY,
     };
     for q in [-2.0, 0.0, 1.0, 2.0] {
         value
@@ -3900,6 +3911,7 @@ fn a_state_the_truncation_term_does_not_cover_admits_no_new_risk() {
                     restricted: Some((&restricted, restricted_bound)),
                     gated: Some(&gated),
                     increases_risk: &posts,
+                    residual_room: f64::INFINITY,
                 },
             )
             .unwrap();
