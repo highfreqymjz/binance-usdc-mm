@@ -33,6 +33,10 @@ pub struct Diagnostics {
     /// Lots cut from exogenous events that would have emptied a side of the
     /// book (the simulated world keeps at least one lot per side).
     pub truncated_lots: i64,
+    /// External lots added behind own orders that rested behind a side's
+    /// last external lot, so that a cut sweep still reaches those own
+    /// orders (see `Venue::backstop_behind_own`).
+    pub backstop_lots: i64,
 }
 
 impl Diagnostics {
@@ -44,6 +48,7 @@ impl Diagnostics {
         self.unfilled_market_lots += other.unfilled_market_lots;
         self.pruned_external_lots += other.pruned_external_lots;
         self.truncated_lots += other.truncated_lots;
+        self.backstop_lots += other.backstop_lots;
     }
 }
 
@@ -198,6 +203,62 @@ impl Venue {
         last_external_end - 1
     }
 
+    /// Before an aggressor of `wanted` lots is cut by the keep-a-lot rule:
+    /// if own orders rest behind the last external lot of `makers`, put one
+    /// external lot one tick behind the deepest order of that side. The cut
+    /// then falls behind those own orders instead of in front of them: in
+    /// the uncut world the sweep would have reached them before any deeper
+    /// liquidity, so stopping in front of them would hide fills a sniped
+    /// quote suffers. The added lot is counted; nothing changes when no own
+    /// order rests behind the last external lot.
+    fn backstop_behind_own(&mut self, makers: Side, wanted: i64) -> Result<()> {
+        if wanted <= self.max_take(makers) {
+            return Ok(());
+        }
+        let mut cumulative = 0;
+        let mut last_external_end = 0;
+        let mut deepest = None;
+        for (price, _, _) in self.book.levels(makers) {
+            for o in self.book.queue(makers, price) {
+                cumulative += o.remaining;
+                if o.owner == Owner::External {
+                    last_external_end = cumulative;
+                }
+            }
+            deepest = Some(price);
+        }
+        let Some(deepest) = deepest else {
+            return Ok(());
+        };
+        if cumulative == last_external_end {
+            return Ok(());
+        }
+        let price = match makers {
+            Side::Bid => deepest - 1,
+            Side::Ask => deepest + 1,
+        };
+        if price <= 0 {
+            return Err("no price behind the deepest bid for the backstop lot".into());
+        }
+        let id = self.external_id();
+        let time = self.time;
+        self.book
+            .submit_limit(id, Owner::External, makers, price, 1, true, time)?;
+        self.diagnostics.backstop_lots += 1;
+        Ok(())
+    }
+
+    /// Market orders get the backstop first (see `backstop_behind_own`);
+    /// crossing external limits are only cut, since a backstop behind own
+    /// orders beyond the limit price would let the cut order trade past its
+    /// limit (crossing adds are counted and stay under 1% of the flow).
+    fn keep_both_sides(&mut self, event: Exogenous) -> Result<Exogenous> {
+        if let Exogenous::Market { side, quantity } = &event {
+            self.backstop_behind_own(side.opposite(), *quantity)?;
+        }
+        Ok(self.cut_to_keep_a_lot(event))
+    }
+
     /// Cut an exogenous event so it cannot remove the last external lot of a
     /// side: the simulated world has no liquidity outside the book to fall
     /// back on, and own orders alone (which the strategy may cancel) must not
@@ -205,7 +266,7 @@ impl Venue {
     /// rare backstop everywhere: in G3 the snipes sweep whole levels and
     /// the cut is 3-18% of the market-order lots (per-scenario amounts are
     /// reported and bounded, see `scenarios`).
-    fn keep_both_sides(&mut self, event: Exogenous) -> Exogenous {
+    fn cut_to_keep_a_lot(&mut self, event: Exogenous) -> Exogenous {
         let cut = |this: &mut Self, wanted: i64, allowed: i64| {
             let q = wanted.min(allowed.max(0));
             this.diagnostics.truncated_lots += wanted - q;
@@ -283,7 +344,7 @@ impl Venue {
         if let Exogenous::Market { quantity, .. } = &event {
             self.diagnostics.market_order_lots += quantity;
         }
-        let event = self.keep_both_sides(event);
+        let event = self.keep_both_sides(event)?;
         let mut fills = Vec::new();
         match &event {
             Exogenous::Limit {
@@ -351,5 +412,87 @@ impl Venue {
     /// Total quantity (own included) over all levels of a side.
     pub fn side_depth(&self, side: Side) -> i64 {
         self.book.levels(side).iter().map(|l| l.1).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn venue() -> Venue {
+        Venue::new(&VenueConfig {
+            reference: 100_000,
+            best_bid: 99_999,
+            best_ask: 100_001,
+            levels: 6,
+            lots_per_level: 20,
+            window: 12,
+        })
+        .unwrap()
+    }
+
+    /// A sweep that the keep-a-lot rule cuts must still reach own orders
+    /// resting behind the last external lot: in the uncut world they would
+    /// have been hit before any deeper liquidity, so cutting in front of
+    /// them would hide exactly the fills a sniped quote suffers.
+    #[test]
+    fn a_cut_sweep_still_reaches_own_orders_behind_the_last_external_lot() {
+        let mut v = venue();
+        let id = v.own_id().unwrap();
+        v.book
+            .submit_limit(id, Owner::Own, Side::Ask, 100_008, 2, true, SimTime(0))
+            .unwrap();
+        let mut rng = Random::new(1);
+        let a = v
+            .apply(
+                SimTime(1),
+                Exogenous::Market {
+                    side: Side::Bid,
+                    quantity: 200,
+                },
+                &mut rng,
+            )
+            .unwrap();
+        let own: i64 = a
+            .fills
+            .iter()
+            .filter(|f| f.maker_owner == Owner::Own)
+            .map(|f| f.quantity)
+            .sum();
+        assert_eq!(own, 2, "{:?}", a.fills);
+        // Every external lot in front was taken first (price-time order).
+        let external: i64 = a
+            .fills
+            .iter()
+            .filter(|f| f.maker_owner == Owner::External)
+            .map(|f| f.quantity)
+            .sum();
+        assert_eq!(external, 120);
+        // The side keeps one external lot, placed behind the own order and
+        // counted; the rest of the order is cut and counted.
+        assert_eq!(v.book.levels(Side::Ask), vec![(100_009, 1, 1)]);
+        assert_eq!(v.diagnostics.backstop_lots, 1);
+        assert_eq!(v.diagnostics.truncated_lots, 200 - 122);
+        v.book.check().unwrap();
+    }
+
+    /// Without own orders behind the last external lot the rule is as
+    /// before: no backstop, one external lot kept.
+    #[test]
+    fn without_own_orders_behind_the_cut_is_unchanged() {
+        let mut v = venue();
+        let mut rng = Random::new(1);
+        v.apply(
+            SimTime(1),
+            Exogenous::Market {
+                side: Side::Bid,
+                quantity: 200,
+            },
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(v.book.levels(Side::Ask), vec![(100_006, 1, 1)]);
+        assert_eq!(v.diagnostics.backstop_lots, 0);
+        assert_eq!(v.diagnostics.truncated_lots, 200 - 119);
     }
 }

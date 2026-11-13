@@ -108,11 +108,12 @@ fn run() -> Result<(), String> {
             );
             let d = &s.diagnostics;
             println!(
-                "  {:<20} closed world: market lots {} pruned {} truncated {} crossing adds {} unfilled {}",
+                "  {:<20} closed world: market lots {} pruned {} truncated {} backstop {} crossing adds {} unfilled {}",
                 "",
                 d.market_order_lots,
                 d.pruned_external_lots,
                 d.truncated_lots,
+                d.backstop_lots,
                 d.crossing_external_limits,
                 d.unfilled_market_lots
             );
