@@ -17,7 +17,7 @@
 //!   books the fill against its own mark at the fill, so this is the reset
 //!   displacement of the mark after an own fill.
 //!
-//! [`estimate`] groups samples into cells and gives, per cell and horizon,
+//! [`table`] groups samples into cells and gives, per cell and horizon,
 //! the mean, a time-block (cluster) standard error, a mean shrunk toward a
 //! declared conservative prior (non-positive: unknown is never favourable),
 //! and the lower bound `shrunk - z * se`. A cell with fewer than
