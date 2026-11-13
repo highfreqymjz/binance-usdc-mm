@@ -6,7 +6,7 @@ use super::{
         ExactEvent, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_conditional,
         spread_tied_events, spread_tied_times,
     },
-    inference::{Belief, HiddenModel, MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO, Observation},
+    inference::{Belief, HiddenModel, Observation},
     numeric::{Fit, FitOptions, Random, minimize},
 };
 use serde::{Deserialize, Serialize};
@@ -639,7 +639,7 @@ pub fn fit_aggregated(
         if pilot_variance > MAXIMUM_LOG_LIKELIHOOD_VARIANCE {
             return Err("particle log-likelihood variance too large: increase paths".into());
         }
-        if !(pilot_gap <= MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP) {
+        if pilot_gap.is_nan() || pilot_gap > MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP {
             return Err(
                 "paths leaving the modelled depth bias the likelihood too much: expand support"
                     .into(),
@@ -1770,7 +1770,9 @@ mod pilot_wiring_tests {
     /// exceeds MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP.
     #[test]
     fn aggregated_fit_carries_and_gates_the_support_gap() {
-        use crate::joint::inference::{DepthEvidence, tests::thin};
+        use crate::joint::inference::{
+            DepthEvidence, MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO, tests::thin,
+        };
         let (initial, book) = thin(0.4);
         let belief = Belief::new(&initial, book, &budget()).unwrap();
         let batches = |count: u64| -> Vec<Observation> {
