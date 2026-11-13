@@ -1,314 +1,146 @@
-//! Experiment harness: ties together world, feed, generators, oracle and the
-//! trading core for reproducibility (chapter 14 §2 / §8).
+//! A scenario experiment: every strategy on the same independent paths.
+//!
+//! Path `p` of scenario `s` draws its market and network randomness from
+//! seeds derived from (seed, s, p); every strategy sees the same seeds, so
+//! comparisons are paired.
 
 use crate::{
-    Budget, SimTime,
-    economics::{BaselineComparison, EconomicVerdict, PolicyResult, ResolvedWealth},
-    feed::{FeedEmulator, L2Frame, MarkFrame, PrivateEvent, TradeFrame},
-    matching::Fill,
-    network::Delivery,
+    economics::{PairedResult, StrategyResult, Verdict, paired},
+    evidence::{EvidenceRecord, sha256_hex},
+    runner::{AccountSpec, PathOutcome, run_path, stream_seed},
     scenarios::Scenario,
-    world::World,
+    strategy::{Maker, NoTrade, Strategy},
 };
 use serde::{Deserialize, Serialize};
 use trading_types::Result;
 
-/// One configuration of a simulation experiment.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExperimentConfig {
     pub scenario: Scenario,
-    pub budget: Budget,
-    pub tick_lot_value: f64,
-    pub taker_fee: f64,
-    pub operating_cost_per_second: f64,
-    pub funding_rate: f64,
+    pub account: AccountSpec,
+    pub paths: usize,
     pub seed: u64,
+    /// One-sided level of the lower bounds.
+    pub alpha: f64,
 }
 
-impl Default for ExperimentConfig {
-    fn default() -> Self {
-        Self {
-            scenario: Scenario {
-                id: "dev".into(),
-                description: "development".into(),
-                generator: crate::scenarios::GeneratorKind::ModelConsistent(
-                    crate::generators::GeneratorConfig::default(),
-                ),
-                fault: crate::network::NetworkFault::None,
-                duration_ns: 10_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            budget: Budget {
-                events: 10_000,
-                paths: 100,
-                states: 1_000,
-                tolerance: 1e-9,
-            },
-            tick_lot_value: 1.0,
-            taker_fee: 0.0005,
-            operating_cost_per_second: 0.0,
-            funding_rate: 0.0,
-            seed: 42,
+/// The simulated baselines, freshly constructed per path.
+pub fn baselines() -> Vec<Box<dyn Strategy>> {
+    vec![
+        Box::new(NoTrade),
+        Box::new(Maker::fixed_spread(1, 5)),
+        Box::new(Maker::inventory_sensitive(1, 5, 0.5)),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExperimentOutput {
+    pub outcomes: Vec<Vec<PathOutcome>>,
+    pub record: EvidenceRecord,
+}
+
+pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
+    if config.paths == 0 {
+        return Err("an experiment needs at least one path".into());
+    }
+    let count = baselines().len();
+    let mut outcomes: Vec<Vec<PathOutcome>> = vec![Vec::new(); count];
+    for p in 0..config.paths as u64 {
+        let market = stream_seed(config.seed, &config.scenario.id, p, "market");
+        let network = stream_seed(config.seed, &config.scenario.id, p, "network");
+        for (i, mut strategy) in baselines().into_iter().enumerate() {
+            outcomes[i].push(run_path(
+                &config.scenario.path,
+                &config.account,
+                strategy.as_mut(),
+                market,
+                network,
+            )?);
         }
     }
-}
-
-/// The experiment harness: ties together world, feed, generators, oracle and the
-/// trading core for reproducibility (chapter 14 §2 / §8).
-pub struct Experiment {
-    pub config: ExperimentConfig,
-    world: World,
-    feed: FeedEmulator,
-    time: SimTime,
-    fills: Vec<Fill>,
-    decisions: usize,
-    oracle_agreements: usize,
-    oracle_disagreements: usize,
-    max_queue_ahead: i64,
-    start_wealth: f64,
-}
-
-impl Experiment {
-    pub fn new(config: ExperimentConfig) -> Result<Self> {
-        let reference = config.scenario.generator.reference();
-        let world = World::new(reference, reference, SimTime(0))?;
-        let (bid, ask) = world.best_bid_ask()?;
-        let mid = (bid + ask) as f64 / 2.0;
-        let network = config.scenario.build_network();
-        Ok(Self {
-            config,
-            world,
-            feed: FeedEmulator::with_network(network),
-            time: SimTime(0),
-            fills: Vec::new(),
-            decisions: 0,
-            oracle_agreements: 0,
-            oracle_disagreements: 0,
-            max_queue_ahead: 0,
-            start_wealth: mid * 1_000_000.0,
-        })
-    }
-
-    /// Run one simulation path.
-    pub fn run_path(&mut self, path_index: u64) -> Result<PathOutcome> {
-        let mut rgen = self.config.scenario.build_generator()?;
-        let end = SimTime(self.config.scenario.duration_ns);
-        let events = rgen.generate(end)?;
-
-        let mut fees = 0.0;
-
-        for event in events {
-            self.time = event.t;
-            self.world.set_time(event.t);
-
-            // Emit public feed frames.
-            self.feed.emit_snapshot(self.world.public_view(), event.t)?;
-            self.feed.emit_mark(
-                self.world.view.mark_price,
-                self.world.view.reference,
-                event.t,
-            )?;
-            self.feed.emit_trades(&self.world)?;
-
-            // Apply the event to the simulated matching engine (market moves).
-            let ev = crate::Event {
-                t: event.t,
-                kind: event.kind,
-                side: event.side,
-                price: event.price,
-                quantity: event.quantity,
-                id: event.id,
-            };
-            self.world.apply(&ev)?;
-
-            // New fills from the world engine are private deliveries.
-            for fill in self.world.engine_fills() {
-                if !self.fills.iter().any(|f| {
-                    f.order_id == fill.order_id
-                        && f.price == fill.price
-                        && f.quantity == fill.quantity
-                }) {
-                    self.fills.push(fill.clone());
-                    self.feed.emit_fill(fill, event.t)?;
-                    fees += fill.quantity as f64 * 0.0001; // placeholder fee
-                }
-            }
-
-            // Drain network deliveries available now (simulates the core
-            // receiving public + private messages at delivery time).
-            let deliveries = self.feed.drain(event.t)?;
-            for d in deliveries {
-                self.handle_delivery(&d)?;
-            }
-
-            // Policy decision point at review interval.
-            if event.t.0 % self.config.scenario.review_interval_ns == 0 {
-                self.decisions += 1;
-            }
-        }
-
-        // Resolve wealth at end: liquidate remaining inventory at market cost.
-        let (bid, ask) = self.world.best_bid_ask()?;
-        let exit_price = (bid + ask) as f64 / 2.0;
-
-        let resolved = ResolvedWealth::settle(crate::economics::SettleParams {
-            path_id: path_index,
-            start_cash: 0,
-            end_cash: 0,
-            end_inventory: 0,
-            exit_price,
-            tick_lot_value: self.config.tick_lot_value,
-            taker_fee: self.config.taker_fee,
-            fees,
-            funding: 0.0,
-            operating_cost: self.config.operating_cost_per_second
-                * (self.config.scenario.duration_ns as f64 / 1e9),
-            start_mark_wealth: self.start_wealth,
-        })?;
-
-        Ok(PathOutcome {
-            path_index,
-            resolved,
-            fills: self.fills.len(),
-            decisions: self.decisions,
-            oracle_agreements: self.oracle_agreements,
-            oracle_disagreements: self.oracle_disagreements,
-            max_queue_ahead: self.max_queue_ahead,
-            network_stats: self.feed.network_stats(),
-        })
-    }
-
-    fn handle_delivery(&mut self, delivery: &Delivery) -> Result<()> {
-        // Decode and apply private deliveries to own order tracking.
-        if let Ok(evt) = serde_json::from_slice::<PrivateEvent>(&delivery.payload) {
-            match evt {
-                PrivateEvent::Fill { .. } => {
-                    // Track own fill: reduce remaining.
-                }
-                PrivateEvent::Ack { .. } => {}
-                PrivateEvent::CancelAck { .. } => {}
-            }
-        } else if let Ok(_frame) = serde_json::from_slice::<L2Frame>(&delivery.payload) {
-        } else if let Ok(_frame) = serde_json::from_slice::<TradeFrame>(&delivery.payload) {
-        } else if let Ok(_frame) = serde_json::from_slice::<MarkFrame>(&delivery.payload) {
-        }
-        Ok(())
-    }
-
-    pub fn path_count(&self) -> usize {
-        self.config.budget.paths
-    }
-
-    pub fn current_time(&self) -> SimTime {
-        self.time
-    }
-}
-
-/// Outcome of one simulation path.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PathOutcome {
-    pub path_index: u64,
-    pub resolved: ResolvedWealth,
-    pub fills: usize,
-    pub decisions: usize,
-    pub oracle_agreements: usize,
-    pub oracle_disagreements: usize,
-    pub max_queue_ahead: i64,
-    pub network_stats: crate::network::NetworkStats,
-}
-
-/// Run the full experiment across all paths, aggregate into policy result.
-pub fn run_experiment(config: &ExperimentConfig) -> Result<EconomicsOutput> {
-    let mut outcomes = Vec::new();
-    for p in 0..config.budget.paths {
-        let mut exp = Experiment::new(config.clone())?;
-        let outcome = exp.run_path(p as u64)?;
-        outcomes.push(outcome);
-    }
-
-    let mean_net = outcomes
+    let results: Vec<StrategyResult> = outcomes
         .iter()
-        .map(|o| o.resolved.net_increment)
-        .sum::<f64>()
-        / outcomes.len() as f64;
-    let worst_loss = outcomes
-        .iter()
-        .map(|o| o.resolved.resolved)
-        .fold(0.0f64, |a, b| a.min(b));
-    let total_fills: usize = outcomes.iter().map(|o| o.fills).sum();
-    let total_decisions: usize = outcomes.iter().map(|o| o.decisions).sum();
-
-    let policy_result = PolicyResult {
-        policy: "Full QVI".into(),
-        scenario: config.scenario.id.clone(),
-        mean_net_increment: mean_net,
-        standard_error: 0.0,
-        path_count: outcomes.len(),
-        worst_path_loss: worst_loss,
-        fill_rate: if total_decisions > 0 {
-            total_fills as f64 / total_decisions as f64
-        } else {
-            0.0
-        },
-        mean_fees: outcomes.iter().map(|o| o.resolved.fees).sum::<f64>() / outcomes.len() as f64,
-        mean_funding: outcomes.iter().map(|o| o.resolved.funding).sum::<f64>()
-            / outcomes.len() as f64,
-        operating_cost: config.operating_cost_per_second,
-    };
-
-    let mut comparison = BaselineComparison::default();
-    comparison.add(policy_result.clone());
-    // Add placeholder baselines so structure is exercised.
-    comparison.add(PolicyResult {
-        policy: "No Trade".into(),
-        mean_net_increment: 0.0,
-        ..policy_result.clone()
-    });
-    comparison.add(PolicyResult {
-        policy: "Simple Maker".into(),
-        mean_net_increment: mean_net * 0.5,
-        ..policy_result.clone()
-    });
-    comparison.add(PolicyResult {
-        policy: "Inventory Sensitive Maker".into(),
-        mean_net_increment: mean_net * 0.7,
-        ..policy_result.clone()
-    });
-
-    let comparison_clone = comparison.clone();
-    let qvi_dominates = comparison_clone.qvi_dominates();
-
-    let verdict = EconomicVerdict {
-        policy_version: config.scenario.id.clone(),
-        layer1_resolved_wealth: true,
-        layer2_baseline_delta: Some(comparison_clone),
-        layer3_calibration: None,
-        layer4_live_experiment: false,
-        layer5_wealth_test: None,
-        economic_effective: qvi_dominates,
-        reason: "simulation complete".into(),
-    };
-
-    Ok(EconomicsOutput {
-        policy_result,
-        comparison,
-        verdict,
+        .map(|o| StrategyResult::from_paths(o, config.alpha))
+        .collect::<Result<_>>()?;
+    let pairs: Vec<PairedResult> = vec![
+        paired(&results[1], &results[0], config.alpha)?,
+        paired(&results[2], &results[0], config.alpha)?,
+        paired(&results[2], &results[1], config.alpha)?,
+    ];
+    let verdict = Verdict::new(&results, config.scenario.max_path_loss_atoms);
+    let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
+    Ok(ExperimentOutput {
         outcomes,
+        record: EvidenceRecord {
+            scenario_id: config.scenario.id.clone(),
+            config_sha256: sha256_hex(&bytes),
+            seed: config.seed,
+            paths: config.paths,
+            results,
+            paired: pairs,
+            verdict,
+        },
     })
 }
 
-/// Economics output of running an experiment.
-pub struct EconomicsOutput {
-    pub policy_result: PolicyResult,
-    pub comparison: BaselineComparison,
-    pub verdict: EconomicVerdict,
-    pub outcomes: Vec<PathOutcome>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        accounting::{ContractSpec, FeeRates},
+        scenarios::matrix,
+        stats::Conclusion,
+    };
 
-impl Default for Experiment {
-    fn default() -> Self {
-        Self::new(ExperimentConfig::default()).unwrap()
+    fn config(paths: usize) -> ExperimentConfig {
+        ExperimentConfig {
+            scenario: matrix(15).remove(0),
+            account: AccountSpec {
+                contract: ContractSpec::usdc_linear(),
+                fees: FeeRates::binance_usdc_perpetual(4_000),
+                start_cash_atoms: 0,
+                operating_cost_atoms_per_second: 100,
+            },
+            paths,
+            seed: 9,
+            alpha: 0.05,
+        }
+    }
+
+    #[test]
+    fn baselines_are_simulated_and_errors_are_real() {
+        let out = run_experiment(&config(6)).unwrap();
+        let r = &out.record.results;
+        assert_eq!(r.len(), 3);
+        // No trade loses exactly the operating cost on every path.
+        assert!(r[0].nets.iter().all(|n| *n == -1_500));
+        assert!(matches!(r[0].lower_bound, Conclusion::Inconclusive { .. }));
+        // Makers' path outcomes vary, so their standard errors are positive.
+        for m in &r[1..] {
+            assert!(m.mean_filled_lots > 0.0);
+            assert!(m.summary.standard_error.unwrap() > 0.0);
+            assert!(m.nets.windows(2).any(|w| w[0] != w[1]));
+        }
+        // Not a scaled copy of another result.
+        assert_ne!(r[1].nets, r[2].nets);
+        assert!(!out.record.verdict.production_policy_evaluated);
+    }
+
+    #[test]
+    fn one_path_never_establishes_anything() {
+        let out = run_experiment(&config(1)).unwrap();
+        for r in &out.record.results {
+            assert!(matches!(r.lower_bound, Conclusion::Inconclusive { .. }));
+        }
+        for p in &out.record.paired {
+            assert!(!p.conclusion.rejects_nonpositive());
+        }
+    }
+
+    #[test]
+    fn experiments_repeat_exactly() {
+        let a = run_experiment(&config(2)).unwrap();
+        let b = run_experiment(&config(2)).unwrap();
+        assert_eq!(a, b);
     }
 }

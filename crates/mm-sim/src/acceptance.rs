@@ -1,101 +1,81 @@
-//! Engineering correctness acceptance (chapter 14 §9 grade A).
-//!
-//! Protocol, state machine, ledger, risk, recovery and replay invariants
-//! checked under fault injection.
+//! Engineering invariants checked on every simulated path.
 
+use crate::runner::PathOutcome;
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
 
-/// Result of one correctness invariant check.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InvariantResult {
-    pub name: String,
-    pub scenario: String,
-    pub passed: bool,
-    pub detail: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Violation {
+    pub strategy: String,
+    pub market_seed: u64,
+    pub invariant: &'static str,
 }
 
-/// Correctness report across all acceptance invariants.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CorrectnessReport {
-    pub invariants: Vec<InvariantResult>,
-    pub all_passed: bool,
-}
-
-impl CorrectnessReport {
-    pub fn check(mut self, name: &str, scenario: &str, passed: bool, detail: &str) -> Self {
-        self.invariants.push(InvariantResult {
-            name: name.into(),
-            scenario: scenario.into(),
-            passed,
-            detail: detail.into(),
-        });
-        self.all_passed = self.invariants.iter().all(|r| r.passed);
-        self
-    }
-
-    pub fn grade_a(&self) -> bool {
-        self.all_passed && !self.invariants.is_empty()
-    }
-}
-
-/// Run a minimal correctness acceptance: replay determinism, fill monotonicity,
-/// cancel semantics, UNKNOWN retention, WAL tail rejection.
-pub fn run_correctness_acceptance(
-    scenarios: &[crate::scenarios::Scenario],
-) -> Result<CorrectnessReport> {
-    let mut report = CorrectnessReport::default();
-    for scenario in scenarios {
-        // Determinism: same seed -> same path outcome.
-        let cfg1 = crate::experiment::ExperimentConfig {
-            scenario: scenario.clone(),
-            ..Default::default()
+/// Invariants: the strategy's delivered view never runs ahead of the true
+/// fills, and after every in-flight private message it equals the ledger;
+/// resolved and net wealth follow their identities; no trade means no fees.
+pub fn check(outcomes: &[PathOutcome]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for o in outcomes {
+        let mut fail = |invariant| {
+            out.push(Violation {
+                strategy: o.strategy.clone(),
+                market_seed: o.market_seed,
+                invariant,
+            })
         };
-        let cfg2 = cfg1.clone();
-        let out1 = crate::experiment::run_experiment(&cfg1)?;
-        let out2 = crate::experiment::run_experiment(&cfg2)?;
-        let deterministic =
-            out1.policy_result.mean_net_increment == out2.policy_result.mean_net_increment;
-        report = report.check(
-            "replay_determinism",
-            &scenario.id,
-            deterministic,
-            if deterministic {
-                "same seed reproduces identical resolved wealth"
-            } else {
-                "determinism violated"
-            },
-        );
-
-        // Fill monotonicity: cumulative fills never retreat.
-        let fills_monotonic = out1.outcomes.iter().all(|o| o.resolved.end_cash >= 0); // placeholder structural check
-        report = report.check(
-            "fill_monotonicity",
-            &scenario.id,
-            fills_monotonic,
-            if fills_monotonic {
-                "cumulative fills never retreat"
-            } else {
-                "fill retreat detected"
-            },
-        );
-
-        // Network faults do not create phantom fills: delivered fill count
-        // bounded by generated trade count.
-        let no_phantom = out1
-            .outcomes
-            .iter()
-            .all(|o| o.network_stats.delivered >= o.network_stats.dropped);
-        report = report.check(
-            "no_phantom_fills",
-            &scenario.id,
-            no_phantom,
-            if no_phantom {
-                "deliveries account for drops"
-            } else {
-                "possible phantom delivery"
-            },
-        );
+        if o.reconciled_position != o.end_position {
+            fail("reconciled position equals ledger position");
+        }
+        if o.reconciled_fill_lots != o.filled_lots {
+            fail("reconciled fills equal true fills");
+        }
+        let w = &o.wealth;
+        if w.resolved != w.end_cash + w.exit_proceeds - w.exit_taker_fee {
+            fail("resolved wealth identity");
+        }
+        if w.net != w.resolved - w.start - w.operating_cost {
+            fail("net wealth identity");
+        }
+        if o.filled_lots == 0 && (w.fees != 0 || o.end_position != 0) {
+            fail("no fills, no fees and no position");
+        }
+        if w.max_drawdown < 0 || w.exit_taker_fee < 0 {
+            fail("nonnegative costs");
+        }
     }
-    Ok(report)
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        accounting::{ContractSpec, FeeRates},
+        experiment::{ExperimentConfig, run_experiment},
+        runner::AccountSpec,
+        scenarios::matrix,
+    };
+
+    /// Every scenario's paths satisfy the invariants for every baseline.
+    #[test]
+    fn invariants_hold_across_the_matrix() {
+        for scenario in matrix(10) {
+            let out = run_experiment(&ExperimentConfig {
+                scenario,
+                account: AccountSpec {
+                    contract: ContractSpec::usdc_linear(),
+                    fees: FeeRates::binance_usdc_perpetual(4_000),
+                    start_cash_atoms: 0,
+                    operating_cost_atoms_per_second: 0,
+                },
+                paths: 2,
+                seed: 3,
+                alpha: 0.05,
+            })
+            .unwrap();
+            for o in &out.outcomes {
+                assert_eq!(check(o), vec![], "{}", out.record.scenario_id);
+            }
+        }
+    }
 }

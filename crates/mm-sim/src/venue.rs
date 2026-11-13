@@ -167,9 +167,26 @@ impl Venue {
         Ok(())
     }
 
-    /// Cut an exogenous event so it cannot empty a side of the book: the
-    /// simulated world has no liquidity outside the book to fall back on, so
-    /// the last lot of each side stays. Cut lots are counted.
+    /// Largest quantity an aggressor can take from `makers` (best first,
+    /// FIFO) and still leave at least one external lot on that side.
+    pub fn max_take(&self, makers: Side) -> i64 {
+        let mut cumulative = 0;
+        let mut last_external_end = 0;
+        for (price, _, _) in self.book.levels(makers) {
+            for o in self.book.queue(makers, price) {
+                cumulative += o.remaining;
+                if o.owner == crate::book::Owner::External {
+                    last_external_end = cumulative;
+                }
+            }
+        }
+        last_external_end - 1
+    }
+
+    /// Cut an exogenous event so it cannot remove the last external lot of a
+    /// side: the simulated world has no liquidity outside the book to fall
+    /// back on, and own orders alone (which the strategy may cancel) must not
+    /// be all that defines the touch. Cut lots are counted.
     fn keep_both_sides(&mut self, event: Exogenous) -> Exogenous {
         let cut = |this: &mut Self, wanted: i64, allowed: i64| {
             let q = wanted.min(allowed.max(0));
@@ -178,8 +195,7 @@ impl Venue {
         };
         match event {
             Exogenous::Market { side, quantity } => {
-                let depth = self.side_depth(side.opposite());
-                let q = cut(self, quantity, depth - 1);
+                let q = cut(self, quantity, self.max_take(side.opposite()));
                 if q == 0 {
                     Exogenous::Internal
                 } else {
@@ -191,8 +207,8 @@ impl Venue {
                 price,
                 quantity,
             } => {
-                let depth = self.side_depth(side);
-                let q = cut(self, quantity, depth - 1);
+                let external: i64 = self.book.levels(side).iter().map(|l| l.2).sum();
+                let q = cut(self, quantity, external - 1);
                 if q == 0 {
                     Exogenous::Internal
                 } else {
@@ -209,7 +225,6 @@ impl Venue {
                 quantity,
             } => {
                 let opposite = side.opposite();
-                let depth = self.side_depth(opposite);
                 let reachable: i64 = self
                     .book
                     .levels(opposite)
@@ -220,10 +235,11 @@ impl Venue {
                     })
                     .map(|l| l.1)
                     .sum();
-                if reachable == depth && quantity >= depth {
-                    // It would take the whole opposite side: it takes all but
-                    // one lot and nothing of it rests at a crossing price.
-                    let q = cut(self, quantity, depth - 1);
+                let allowed = self.max_take(opposite);
+                if quantity.min(reachable) > allowed {
+                    // It would take the last external lot: it takes what is
+                    // allowed and nothing of it rests at a crossing price.
+                    let q = cut(self, quantity, allowed);
                     if q == 0 {
                         Exogenous::Internal
                     } else {

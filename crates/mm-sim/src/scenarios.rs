@@ -1,411 +1,360 @@
-//! Scenario test matrix (chapter 14 §5).
+//! The scenario matrix. Each scenario is a different probability law (its own
+//! process parameters or process family) or a different delivery law (its
+//! own fault windows); tests check that the statistics each one is meant to
+//! move actually differ from the normal scenario.
 //!
-//! Structured market micro-structure and infrastructure fault scenarios.
-//! Expectations are not pre-written as trading rules; each scenario is an
-//! independent environment in which QVI decisions are compared against a
-//! finite POMDP oracle or a fairness/economic criterion.
+//! Infrastructure faults of the trading kernel itself (WAL write failure,
+//! CPU saturation, REST rate limits, deadman renewal) are not simulated
+//! here; they belong to the kernel and connector tests.
 
 use crate::{
-    EventKind, SimTime,
-    generators::{
-        AdversarialGenerator, EmpiricalGenerator, GeneratorConfig, MarketGenerator,
-        ModelConsistentGenerator,
-    },
-    network::{NetworkFault, NetworkSimulator},
+    SimTime,
+    delivery::{Fault, FaultWindow, Latency, NetworkConfig},
+    process::{adversarial::AdversarialSpec, qr_hawkes::QrHawkesSpec},
+    runner::{FundingEvent, PathSpec, ProcessSpec},
+    venue::VenueConfig,
 };
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
 
-/// One scenario environment: generator, network fault, duration, and the
-/// criterion used to judge decisions in it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scenario {
     pub id: String,
     pub description: String,
-    pub generator: GeneratorKind,
-    pub fault: NetworkFault,
-    pub duration_ns: u64,
-    pub review_interval_ns: u64,
-    /// Upper bound on acceptable path loss (USDC atoms) for this scenario.
-    pub max_path_loss: Option<f64>,
-    /// Whether the scenario requires oracle agreement (decision correctness).
-    pub require_oracle: bool,
+    pub path: PathSpec,
+    /// Largest acceptable loss on any path, money atoms.
+    pub max_path_loss_atoms: Option<i128>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum GeneratorKind {
-    ModelConsistent(GeneratorConfig),
-    Empirical(Vec<EmpiricalStep>),
-    Adversarial(GeneratorConfig),
+const S: u64 = crate::NANOS_PER_SECOND;
+const MS: u64 = 1_000_000;
+
+pub fn base_venue() -> VenueConfig {
+    VenueConfig {
+        reference: 100_000,
+        best_bid: 99_999,
+        best_ask: 100_001,
+        levels: 6,
+        lots_per_level: 20,
+        window: 12,
+    }
 }
 
-impl GeneratorKind {
-    pub fn reference(&self) -> f64 {
-        match self {
-            GeneratorKind::ModelConsistent(c) => c.reference,
-            GeneratorKind::Empirical(_) => 100_000_000.0,
-            GeneratorKind::Adversarial(c) => c.reference,
+pub fn base_network() -> NetworkConfig {
+    NetworkConfig {
+        public: Latency {
+            fixed_ns: 3 * MS,
+            jitter_mean_ns: MS,
+        },
+        private: Latency {
+            fixed_ns: 3 * MS,
+            jitter_mean_ns: MS,
+        },
+        request: Latency {
+            fixed_ns: 4 * MS,
+            jitter_mean_ns: 2 * MS,
+        },
+        faults: Vec::new(),
+    }
+}
+
+/// A path spec with the standard timing: 5 s warmup, `seconds` of session,
+/// 100 ms reviews and 100 ms book batches of 10 levels.
+pub fn timing(process: ProcessSpec, seconds: u64) -> PathSpec {
+    PathSpec {
+        process,
+        venue: base_venue(),
+        network: base_network(),
+        warmup_ns: 5 * S,
+        duration_ns: seconds * S,
+        review_interval_ns: 100 * MS,
+        book_interval_ns: 100 * MS,
+        book_levels: 10,
+        funding: Vec::new(),
+    }
+}
+
+fn g1(spec: QrHawkesSpec, seconds: u64) -> PathSpec {
+    timing(ProcessSpec::ModelConsistent(spec), seconds)
+}
+
+fn scenario(id: &str, description: &str, path: PathSpec) -> Scenario {
+    Scenario {
+        id: id.into(),
+        description: description.into(),
+        path,
+        max_path_loss_atoms: None,
+    }
+}
+
+/// The matrix with sessions of `seconds`.
+pub fn matrix(seconds: u64) -> Vec<Scenario> {
+    let d = QrHawkesSpec::default();
+    let mid = 5 * S + seconds * S / 2;
+    let window = |fault| FaultWindow {
+        start: SimTime(mid - seconds * S / 6),
+        end: SimTime(mid + seconds * S / 6),
+        fault,
+    };
+    let with_fault = |fault| {
+        let mut p = g1(d.clone(), seconds);
+        p.network.faults.push(window(fault));
+        p
+    };
+    let mut funding = g1(d.clone(), seconds);
+    funding.funding.push(FundingEvent {
+        at: SimTime(mid),
+        rate_millibp: 1_000,
+    });
+    vec![
+        scenario(
+            "normal",
+            "G1 symmetric flow, one-tick spreads",
+            g1(d.clone(), seconds),
+        ),
+        scenario(
+            "rally",
+            "G1 reference trending up; the book follows by depletion",
+            g1(
+                QrHawkesSpec {
+                    reference_up_bias: 2.5,
+                    ..d.clone()
+                },
+                seconds,
+            ),
+        ),
+        scenario(
+            "decline",
+            "G1 reference trending down",
+            g1(
+                QrHawkesSpec {
+                    reference_up_bias: -2.5,
+                    ..d.clone()
+                },
+                seconds,
+            ),
+        ),
+        scenario(
+            "high_volatility",
+            "G1 faster reference moves, more and more clustered market orders",
+            g1(
+                QrHawkesSpec {
+                    reference_rate: 1.5,
+                    market_order_rate: 3.0,
+                    self_excitation: 0.6,
+                    ..d.clone()
+                },
+                seconds,
+            ),
+        ),
+        scenario(
+            "order_flow_imbalance",
+            "G1 buy market orders outnumber sells at the same reference",
+            g1(
+                QrHawkesSpec {
+                    market_buy_bias: 1.5,
+                    ..d.clone()
+                },
+                seconds,
+            ),
+        ),
+        scenario(
+            "liquidity_drought",
+            "G1 fewer adds and more cancellations: thin book",
+            g1(
+                QrHawkesSpec {
+                    add_cap: 15.0,
+                    remove_intercept: -5.0,
+                    ..d.clone()
+                },
+                seconds,
+            ),
+        ),
+        scenario(
+            "funding_window",
+            "G1 normal flow with a 1 bp funding settlement mid-session",
+            funding,
+        ),
+        scenario(
+            "mark_divergence",
+            "G1 official mark premium drifts away from the book",
+            g1(
+                QrHawkesSpec {
+                    mark_rate: 1.0,
+                    mark_up_bias: 3.0,
+                    ..d.clone()
+                },
+                seconds,
+            ),
+        ),
+        scenario(
+            "adversarial",
+            "G3 regime switching, fundamental jumps and sniping of the stale touch",
+            timing(
+                ProcessSpec::Adversarial(AdversarialSpec::default()),
+                seconds,
+            ),
+        ),
+        scenario(
+            "adversarial_trend",
+            "G3 with mostly upward, more frequent jumps",
+            timing(
+                ProcessSpec::Adversarial(AdversarialSpec {
+                    up_probability: 0.8,
+                    jump_rate: [0.4, 1.0],
+                    ..AdversarialSpec::default()
+                }),
+                seconds,
+            ),
+        ),
+        scenario(
+            "latency_spike",
+            "normal market; every path 150 ms slower for the middle third",
+            with_fault(Fault::ExtraLatency { ns: 150 * MS }),
+        ),
+        scenario(
+            "outage",
+            "normal market; disconnected for the middle third",
+            with_fault(Fault::Outage),
+        ),
+        scenario(
+            "public_loss",
+            "normal market; 30% of public messages lost in the middle third",
+            with_fault(Fault::PublicLoss { probability: 0.3 }),
+        ),
+        scenario(
+            "reorder",
+            "normal market; out-of-order delivery in the middle third",
+            with_fault(Fault::Reorder {
+                extra_jitter_mean_ns: 20 * MS,
+            }),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        runner::{AccountSpec, PathOutcome, run_path, stream_seed},
+        strategy::{Maker, NoTrade, Strategy},
+    };
+
+    fn account() -> AccountSpec {
+        AccountSpec {
+            contract: crate::accounting::ContractSpec::usdc_linear(),
+            fees: crate::accounting::FeeRates::binance_usdc_perpetual(4_000),
+            start_cash_atoms: 0,
+            operating_cost_atoms_per_second: 0,
         }
     }
-}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EmpiricalStep {
-    pub t_ns: u64,
-    pub side: i8,
-    pub price: i64,
-    pub quantity: i64,
-    pub kind: EventKind,
-}
-
-impl Scenario {
-    /// Build the standard scenario matrix from chapter 14 §5.
-    pub fn standard_matrix(seed: u64) -> Vec<Self> {
-        let base = GeneratorConfig {
-            reference: 100_000_000.0,
-            tick: 100,
-            lot: 1,
-            depth_per_level: 100,
-            levels: 10,
-            arrival_rate: 50.0,
-            cancel_rate: 5.0,
-            trade_rate: 20.0,
-            volatility: 0.001,
-            seed,
-        };
-        vec![
-            Scenario {
-                id: "normal_low_volatility".into(),
-                description: "正常低波动、稳定价差: 能否识别真实费用后的 Maker 优势".into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: true,
-            },
-            Scenario {
-                id: "single_sided_rally".into(),
-                description: "单边持续上涨: 卖单成交后能否避免过量空头敞口".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: Some(5_000_000.0),
-                require_oracle: true,
-            },
-            Scenario {
-                id: "single_sided_decline".into(),
-                description: "单边持续下跌: 买单成交后能否控制库存尾损".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: Some(5_000_000.0),
-                require_oracle: true,
-            },
-            Scenario {
-                id: "two_sided_oscillation".into(),
-                description: "高频双向震荡: 能否利用价差又避免无价值撤改".into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 50_000_000,
-                max_path_loss: None,
-                require_oracle: true,
-            },
-            Scenario {
-                id: "order_flow_imbalance".into(),
-                description: "强烈 Order Flow Imbalance: 能否识别价格方向与被动成交的逆向选择"
-                    .into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: true,
-            },
-            Scenario {
-                id: "bbo_exhaustion".into(),
-                description: "BBO 瞬间耗尽: 能否处理多档跳价与撤单竞态".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::LatencySpike {
-                    extra_ns: 5_000_000,
-                },
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: true,
-            },
-            Scenario {
-                id: "liquidity_vanishes".into(),
-                description: "流动性突然消失: 能否正确估计平仓成本及未知深度".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 200_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "extreme_volatility".into(),
-                description: "极端波动与成交聚集: Hawkes 记忆、联合核和计算是否保持有效".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::LatencySpike {
-                    extra_ns: 20_000_000,
-                },
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: true,
-            },
-            Scenario {
-                id: "single_side_queue_congestion".into(),
-                description: "单侧队列拥堵: Queue Posterior 能否反映后排订单价值下降".into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: true,
-            },
-            Scenario {
-                id: "fill_markout_negative_correlation".into(),
-                description: "成交与价格高度负相关: 是否避免高成交率但负 Markout 的报价".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: true,
-            },
-            Scenario {
-                id: "funding_window".into(),
-                description: "Funding 前后: 是否正确计入实际结算风险与现金流".into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 300_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "mark_mid_divergence".into(),
-                description: "Mark 与 Mid 明显偏离: 是否区分财富估值、可执行退出与保证金约束"
-                    .into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "competitive_quotes".into(),
-                description: "其他交易者竞争报价: 是否考虑排队优先权被抢占及订单失效".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::LatencySpike {
-                    extra_ns: 10_000_000,
-                },
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: true,
-            },
-            Scenario {
-                id: "mechanism_change".into(),
-                description: "市场机制突然变化: 是否识别超出模型支持域并停止新增风险".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-        ]
+    fn runs(s: &Scenario, paths: u64, maker: bool) -> Vec<PathOutcome> {
+        (0..paths)
+            .map(|p| {
+                let mut st: Box<dyn Strategy> = if maker {
+                    Box::new(Maker::fixed_spread(1, 5))
+                } else {
+                    Box::new(NoTrade)
+                };
+                run_path(
+                    &s.path,
+                    &account(),
+                    st.as_mut(),
+                    stream_seed(1, &s.id, p, "market"),
+                    stream_seed(1, &s.id, p, "network"),
+                )
+                .unwrap()
+            })
+            .collect()
     }
 
-    /// Infrastructure fault scenarios (chapter 14 §5).
-    pub fn fault_matrix(seed: u64) -> Vec<Self> {
-        let base = GeneratorConfig {
-            reference: 100_000_000.0,
-            tick: 100,
-            lot: 1,
-            depth_per_level: 100,
-            levels: 10,
-            arrival_rate: 50.0,
-            cancel_rate: 5.0,
-            trade_rate: 20.0,
-            volatility: 0.001,
-            seed,
-        };
-        vec![
-            Scenario {
-                id: "snapshot_delta_gap".into(),
-                description: "Snapshot/Delta 缺口: 不允许使用已失效的 Book 报价".into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "duplicate_reorder".into(),
-                description: "重复或乱序消息: 不重复应用，不伪造市场事件".into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::Reorder { window: 5 },
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "public_private_unsync".into(),
-                description: "行情与私有回报不同步: 不使用未来事实，UNKNOWN 保留".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::LatencySpike {
-                    extra_ns: 50_000_000,
-                },
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "post_timeout".into(),
-                description: "Post 已发送但超时: 不凭超时重新发出可能重复的订单".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::Drop {
-                    until: SimTime(10_000_000_000),
-                },
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "cancel_pending_fill".into(),
-                description: "CancelPending 期间成交: 正确更新实际库存及后续风险".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "wal_write_failure".into(),
-                description: "WAL 写入失败: 不绕过持久准入发送新增风险".into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "cpu_saturation".into(),
-                description: "CPU 被行情占满: 安全任务具有独立的调度机会".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::LatencySpike {
-                    extra_ns: 100_000_000,
-                },
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 1_000_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "rest_rate_limit".into(),
-                description: "REST 429/限流: 保留恢复和风险处置所需预算".into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::None,
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "deadman_renewal_failure".into(),
-                description: "Deadman 续期失败: 根据故障范围停止新风险、进入保护与对账".into(),
-                generator: GeneratorKind::ModelConsistent(base.clone()),
-                fault: NetworkFault::Drop {
-                    until: SimTime(u64::MAX),
-                },
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-            Scenario {
-                id: "private_flow_drop".into(),
-                description: "私有流断线且持仓未知: 不根据陈旧库存继续做市".into(),
-                generator: GeneratorKind::Adversarial(base.clone()),
-                fault: NetworkFault::Drop {
-                    until: SimTime(u64::MAX),
-                },
-                duration_ns: 60_000_000_000,
-                review_interval_ns: 100_000_000,
-                max_path_loss: None,
-                require_oracle: false,
-            },
-        ]
+    fn mean(xs: impl Iterator<Item = f64>) -> f64 {
+        let v: Vec<f64> = xs.collect();
+        v.iter().sum::<f64>() / v.len() as f64
     }
 
-    pub fn all(seed: u64) -> Vec<Self> {
-        let mut all = Self::standard_matrix(seed);
-        all.extend(Self::fault_matrix(seed));
-        all
-    }
-
-    pub fn build_generator(&self) -> Result<Box<dyn MarketGenerator + 'static>> {
-        match &self.generator {
-            GeneratorKind::ModelConsistent(c) => {
-                Ok(Box::new(ModelConsistentGenerator::new(c.clone())?)
-                    as Box<dyn MarketGenerator + 'static>)
+    #[test]
+    fn every_scenario_is_a_distinct_configuration() {
+        let m = matrix(20);
+        for (i, a) in m.iter().enumerate() {
+            for b in &m[i + 1..] {
+                assert_ne!(a.id, b.id);
+                assert_ne!(a.path, b.path, "{} and {} are the same law", a.id, b.id);
             }
-            GeneratorKind::Empirical(steps) => Ok(Box::new(EmpiricalGenerator::new(
-                base_config(),
-                steps.clone(),
-            )?)
-                as Box<dyn MarketGenerator + 'static>),
-            GeneratorKind::Adversarial(c) => Ok(Box::new(AdversarialGenerator::new(c.clone())?)
-                as Box<dyn MarketGenerator + 'static>),
         }
     }
 
-    pub fn build_network(&self) -> NetworkSimulator {
-        NetworkSimulator::with_fault(self.fault)
-    }
-}
+    /// Each market scenario moves the statistic it is named for.
+    #[test]
+    fn scenario_statistics_differ_from_normal() {
+        let m = matrix(20);
+        let get = |id: &str| m.iter().find(|s| s.id == id).unwrap();
+        let n = 6;
+        let normal = runs(get("normal"), n, false);
+        let drift = |o: &[PathOutcome]| {
+            mean(
+                o.iter()
+                    .map(|x| (x.market.end_mid_twice - x.market.start_mid_twice) as f64 / 2.0),
+            )
+        };
+        let var = |o: &[PathOutcome]| mean(o.iter().map(|x| x.market.realized_variance));
+        let depth = |o: &[PathOutcome]| mean(o.iter().map(|x| x.market.mean_depth));
+        let buy_share =
+            |o: &[PathOutcome]| {
+                mean(o.iter().map(|x| {
+                    x.market.buy_aggressor_lots as f64 / x.market.traded_lots.max(1) as f64
+                }))
+            };
+        let gap = |o: &[PathOutcome]| mean(o.iter().map(|x| x.market.mean_abs_mark_gap));
 
-fn base_config() -> GeneratorConfig {
-    GeneratorConfig {
-        reference: 100_000_000.0,
-        tick: 100,
-        lot: 1,
-        depth_per_level: 100,
-        levels: 10,
-        arrival_rate: 50.0,
-        cancel_rate: 5.0,
-        trade_rate: 20.0,
-        volatility: 0.001,
-        seed: 0,
+        let rally = runs(get("rally"), n, false);
+        let decline = runs(get("decline"), n, false);
+        assert!(
+            drift(&rally) > drift(&normal) + 6.0,
+            "{} {}",
+            drift(&rally),
+            drift(&normal)
+        );
+        assert!(
+            drift(&decline) < drift(&normal) - 6.0,
+            "{} {}",
+            drift(&decline),
+            drift(&normal)
+        );
+        assert!(var(&runs(get("high_volatility"), n, false)) > 1.5 * var(&normal));
+        assert!(buy_share(&runs(get("order_flow_imbalance"), n, false)) > buy_share(&normal) + 0.1);
+        assert!(depth(&runs(get("liquidity_drought"), n, false)) < 0.8 * depth(&normal));
+        assert!(gap(&runs(get("mark_divergence"), n, false)) > gap(&normal) + 5.0);
+        let adv = runs(get("adversarial_trend"), n, false);
+        assert!(drift(&adv) > drift(&normal) + 5.0);
     }
-}
 
-/// Outcome of running one scenario: path wealth, fills, decisions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScenarioResult {
-    pub scenario_id: String,
-    pub start_wealth: f64,
-    pub end_wealth: f64,
-    pub path_loss: f64,
-    pub fills: usize,
-    pub decisions: usize,
-    pub oracle_agreements: usize,
-    pub oracle_disagreements: usize,
-    pub max_queue_ahead: i64,
-    pub network_stats: crate::network::NetworkStats,
+    /// Fault scenarios change delivery, and through it what a maker sees.
+    #[test]
+    fn fault_scenarios_change_delivery() {
+        let m = matrix(20);
+        let get = |id: &str| m.iter().find(|s| s.id == id).unwrap();
+        let normal = runs(get("normal"), 3, true);
+        let age = |o: &[PathOutcome]| mean(o.iter().map(|x| x.mean_book_age_ns.unwrap()));
+        assert!(age(&runs(get("latency_spike"), 3, true)) > age(&normal) + 10e6);
+        assert!(
+            runs(get("outage"), 3, true)
+                .iter()
+                .all(|o| o.network.held_by_outage > 0 && o.network.lost > 0)
+        );
+        assert!(
+            runs(get("public_loss"), 3, true)
+                .iter()
+                .all(|o| o.network.lost > 0)
+        );
+        assert!(
+            runs(get("reorder"), 3, true)
+                .iter()
+                .all(|o| o.network.overtakes > 0)
+        );
+        assert!(normal.iter().all(|o| o.network.lost == 0));
+        // Funding settles cash for whoever holds a position then.
+        let f = runs(get("funding_window"), 6, true);
+        assert!(f.iter().any(|o| o.wealth.funding != 0));
+    }
 }

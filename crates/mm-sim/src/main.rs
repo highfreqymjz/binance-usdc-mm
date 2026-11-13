@@ -1,55 +1,87 @@
+//! Offline scenario runner. Usage: `mm-sim <taker-fee-millibp> [paths] [seconds]`.
+//! The maker fee is 0 (Binance USDC perpetual); the taker fee is a required
+//! input (1 bp = 1000). Results describe the simulated worlds only.
 use mm_sim::{
+    accounting::{ContractSpec, FeeRates},
     experiment::{ExperimentConfig, run_experiment},
-    scenarios::Scenario,
+    runner::AccountSpec,
+    scenarios::matrix,
+    stats::Conclusion,
 };
-use std::time::SystemTime;
 
-fn main() {
-    let seed = 42;
-    let scenarios = Scenario::all(seed);
-    println!("=== Market Simulation & Validation Engine ===");
-    println!("Scenarios: {}", scenarios.len());
-    println!();
+fn usdc(atoms: f64) -> f64 {
+    atoms / 1e6
+}
 
-    let mut all_passed = true;
-    for scenario in &scenarios {
-        let config = ExperimentConfig {
-            scenario: scenario.clone(),
-            ..Default::default()
-        };
-        match run_experiment(&config) {
-            Ok(output) => {
-                let verdict = &output.verdict;
-                println!(
-                    "[{}] mean_net_increment={:.4} economic_effective={} qvi_dominates={}",
-                    scenario.id,
-                    output.policy_result.mean_net_increment,
-                    verdict.economic_effective,
-                    verdict
-                        .layer2_baseline_delta
-                        .as_ref()
-                        .is_some_and(|c| c.qvi_dominates())
-                );
-                if !verdict.economic_effective {
-                    all_passed = false;
-                }
-            }
-            Err(e) => {
-                println!("[{}] ERROR: {e}", scenario.id);
-                all_passed = false;
-            }
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 || args.len() > 4 {
+        return Err("usage: mm-sim <taker-fee-millibp> [paths] [seconds]".into());
+    }
+    let taker: i64 = args[1].parse().map_err(|_| "invalid taker fee")?;
+    let paths: usize = args
+        .get(2)
+        .map_or(Ok(20), |a| a.parse())
+        .map_err(|_| "invalid paths")?;
+    let seconds: u64 = args
+        .get(3)
+        .map_or(Ok(60), |a| a.parse())
+        .map_err(|_| "invalid seconds")?;
+    let account = AccountSpec {
+        contract: ContractSpec::usdc_linear(),
+        fees: FeeRates::binance_usdc_perpetual(taker),
+        start_cash_atoms: 0,
+        operating_cost_atoms_per_second: 0,
+    };
+    println!(
+        "mm-sim: simulated worlds only; not evidence of real profit; production policy not evaluated."
+    );
+    println!(
+        "maker fee 0, taker fee {taker} millibp, {paths} paths x {seconds} s per scenario, USDC per path"
+    );
+    for scenario in matrix(seconds) {
+        let out = run_experiment(&ExperimentConfig {
+            scenario,
+            account: account.clone(),
+            paths,
+            seed: 42,
+            alpha: 0.05,
+        })?;
+        let r = &out.record;
+        println!("[{}] config {}", r.scenario_id, &r.config_sha256[..12]);
+        for s in &r.results {
+            let lb = match &s.lower_bound {
+                Conclusion::Bound { lower, .. } => format!("{:.4}", usdc(*lower)),
+                Conclusion::Inconclusive { reason } => format!("n/a ({reason})"),
+            };
+            println!(
+                "  {:<20} mean {:>9.4} se {:>8} lower95 {} worst {:.4} fills {:.1}",
+                s.strategy,
+                usdc(s.summary.mean),
+                s.summary
+                    .standard_error
+                    .map_or("n/a".into(), |e| format!("{:.4}", usdc(e))),
+                lb,
+                usdc(s.worst_net as f64),
+                s.mean_filled_lots
+            );
+        }
+        for p in &r.paired {
+            println!(
+                "  {} - {}: mean {:.4} rejects<=0: {}",
+                p.better,
+                p.baseline,
+                usdc(p.mean_difference),
+                p.conclusion.rejects_nonpositive()
+            );
         }
     }
+    Ok(())
+}
 
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    println!();
-    println!("Experiment completed at {} ns.", now);
-    if all_passed {
-        println!("All scenarios produced resolved wealth output.");
-    } else {
-        println!("Some scenarios did not establish economic effectiveness.");
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(2);
     }
 }

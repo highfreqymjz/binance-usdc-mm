@@ -10,7 +10,7 @@
 
 use crate::{
     SimTime,
-    accounting::{Account, ContractSpec, FeeRates, Liquidity, exit_value},
+    accounting::{Account, ContractSpec, FeeRates, Liquidity},
     book::{Owner, Reject, Side, Submission},
     delivery::{Message, Network, NetworkConfig, NetworkStats, Path, RejectReason},
     process::{
@@ -23,6 +23,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Longest closing phase after the session, in 100 ms market steps.
+pub const RESOLUTION_STEPS: u32 = 600;
 use trading_types::Result;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,6 +137,7 @@ pub struct Wealth {
     pub resolved: i128,
     /// resolved - start - operating_cost.
     pub net: i128,
+    /// Fees on session fills (the exit fee is `exit_taker_fee`).
     pub fees: i128,
     pub funding: i128,
     /// Largest fall of executable wealth below the start, over reviews and
@@ -147,12 +151,19 @@ pub struct PathOutcome {
     pub market_seed: u64,
     pub network_seed: u64,
     pub wealth: Wealth,
+    /// Position at the session end, before the closing trades.
     pub end_position: i64,
+    /// Market steps the closing trades needed (0 when flat at the end).
+    pub exit_steps: u32,
+    /// Own lots filled during the session (closing trades excluded).
     pub filled_lots: i64,
     pub reviews: u64,
     pub posts: u64,
     pub cancels: u64,
     pub rejects: u64,
+    /// Reviews at which the position could not be closed against the
+    /// book's external depth (drawdown then excludes that review).
+    pub unclosable_reviews: u64,
     /// Mean age of the delivered book at reviews (review time minus the venue
     /// time of the snapshot), nanoseconds; None if no book was ever seen.
     pub mean_book_age_ns: Option<f64>,
@@ -213,6 +224,7 @@ struct Counters {
     book_age_sum: f64,
     book_age_n: u64,
     min_wealth: Option<i128>,
+    unclosable_reviews: u64,
     last_mid_twice: Option<i64>,
     market: MarketStats,
     samples: u64,
@@ -356,8 +368,12 @@ impl Run<'_> {
             self.out.book_age_n += 1;
         }
         self.sample_market()?;
-        let w = self.account.executable_wealth(&self.venue.book)?;
-        self.out.min_wealth = Some(self.out.min_wealth.map_or(w, |m| m.min(w)));
+        match self.account.executable_wealth(&self.venue.book) {
+            Ok(w) => self.out.min_wealth = Some(self.out.min_wealth.map_or(w, |m| m.min(w))),
+            // Not closable against the visible external depth right now:
+            // counted, never valued at a guess.
+            Err(_) => self.out.unclosable_reviews += 1,
+        }
         for intent in strategy.review(&self.observed) {
             let client_id = match &intent {
                 Intent::Post { side, price, lots } => {
@@ -419,6 +435,42 @@ impl Run<'_> {
         m.mean_abs_mark_gap = (m.mean_abs_mark_gap * n + gap) / (n + 1.0);
         self.out.samples += 1;
         Ok(())
+    }
+
+    /// Session-end disposition: cancel own resting orders, then close the
+    /// position with own market orders against the true book, paying the
+    /// taker fee and the book's actual prices. When the external depth is
+    /// not enough, the market keeps running in 100 ms steps (no new own
+    /// quotes) for up to `RESOLUTION_STEPS`; still open after that is an
+    /// error, never a valuation at a guessed price.
+    fn close_position(&mut self, process: &mut dyn MarketProcess) -> Result<u32> {
+        for o in self.venue.book.own_orders() {
+            self.venue.book.cancel(o.id);
+        }
+        let mut steps = 0u32;
+        loop {
+            let position = self.account.position_lots();
+            if position == 0 {
+                return Ok(steps);
+            }
+            let side = if position > 0 { Side::Ask } else { Side::Bid };
+            let q = position.abs().min(self.venue.max_take(side.opposite()));
+            if q > 0 {
+                let t = self.venue.time;
+                let e = self.venue.book.market(Owner::Own, side, q, t)?;
+                for f in &e.fills {
+                    self.account
+                        .fill(side, f.price, f.quantity, Liquidity::Taker)?;
+                }
+                continue;
+            }
+            if steps >= RESOLUTION_STEPS {
+                return Err("position not closable within the resolution window".into());
+            }
+            steps += 1;
+            let until = SimTime(self.venue.time.0 + 100_000_000);
+            while process.step(&mut self.venue, until)?.is_some() {}
+        }
     }
 
     fn publish(&mut self, t: SimTime) -> Result<()> {
@@ -528,9 +580,13 @@ pub fn run_path(
         }
     }
     let position = run.account.position_lots();
-    let exit = exit_value(&run.venue.book, &account.contract, &account.fees, position)?;
     let end_cash = run.account.cash();
-    let resolved = end_cash + exit.proceeds_atoms - exit.taker_fee_atoms;
+    let fees_before_exit = run.account.fees_atoms;
+    let session_fill_lots = run.account.filled_lots;
+    let exit_steps = run.close_position(process.as_mut())?;
+    let exit_taker_fee = run.account.fees_atoms - fees_before_exit;
+    let resolved = run.account.cash();
+    let exit_proceeds = resolved - end_cash + exit_taker_fee;
     let operating_cost = account.operating_cost(spec.duration_ns)?;
     let start = account.start_cash_atoms;
     let min_wealth = run.out.min_wealth.map_or(resolved, |m| m.min(resolved));
@@ -542,21 +598,23 @@ pub fn run_path(
         wealth: Wealth {
             start,
             end_cash,
-            exit_proceeds: exit.proceeds_atoms,
-            exit_taker_fee: exit.taker_fee_atoms,
+            exit_proceeds,
+            exit_taker_fee,
             operating_cost,
             resolved,
             net: resolved - start - operating_cost,
-            fees: run.account.fees_atoms,
+            fees: fees_before_exit,
             funding: run.account.funding_atoms,
             max_drawdown: (start - min_wealth).max(0),
         },
         end_position: position,
-        filled_lots: run.account.filled_lots,
+        exit_steps,
+        filled_lots: session_fill_lots,
         reviews: run.out.reviews,
         posts: run.out.posts,
         cancels: run.out.cancels,
         rejects: run.out.rejects,
+        unclosable_reviews: run.out.unclosable_reviews,
         mean_book_age_ns: (run.out.book_age_n > 0)
             .then(|| run.out.book_age_sum / run.out.book_age_n as f64),
         delivered_position,
