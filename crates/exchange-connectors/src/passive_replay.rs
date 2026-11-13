@@ -102,6 +102,16 @@ pub enum Event {
     },
     /// Official mark price (ticker `markPrice`), in ticks (not rounded).
     Mark(f64),
+    /// A book-ticker mid of the external reference instrument
+    /// ([`ReferencedFeed`]), in its price units, received at `rx`; with the
+    /// replayed instrument's own touch mid (ticks) as it stood before the
+    /// reference was received. `t` is 0: the consumer maps receive time to
+    /// exchange time. The feed's book may already hold the next batch while
+    /// this event is handled: consumers read only the fields.
+    Reference {
+        mid: f64,
+        local_mid: Option<f64>,
+    },
     /// The book is unknown until the next snapshot.
     Invalid,
     /// The recorder stopped.
@@ -1008,6 +1018,12 @@ pub struct SamplingOptions {
     pub from_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_ms: Option<u64>,
+    /// The reference signal binned into `reference_bin` (edges
+    /// `bins.reference_bp`) at each decision, read from a
+    /// [`ReferencedFeed`]; without it (or without a reference stream)
+    /// `reference_bin` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_signal: Option<ReferenceSignal>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1072,6 +1088,7 @@ fn cell(
     level: i64,
     bins: &Bins,
     since_change_ms: Option<u64>,
+    reference: Option<f64>,
 ) -> Option<(CellKey, i64)> {
     let (bid, bq) = book.best_bid()?;
     let (ask, aq) = book.best_ask()?;
@@ -1091,7 +1108,7 @@ fn cell(
             spread_ticks: bins.spread_bin(spread),
             imbalance_bin: bins.imbalance_bin(bq, aq)?,
             volume_bin: None,
-            reference_bin: bins.reference_bin(None),
+            reference_bin: bins.reference_bin(reference),
             hidden: None,
             since_change_bin: bins.since_change_bin(since_change_ms),
         },
@@ -1157,6 +1174,7 @@ pub fn sample_feed(
     // right after the book became valid).
     let mut last_change: Option<u64> = None;
     let mut last_mid: Option<f64> = None;
+    let mut track = ReferenceTrack::default();
     let qty = options.order_lots * options.lot;
     let resolve = |markouts: &mut VecDeque<Markout>,
                    mids: &Mids,
@@ -1203,6 +1221,10 @@ pub fn sample_feed(
     };
     while let Some(events) = feed.next_events()? {
         for e in events {
+            if let Event::Reference { mid, local_mid } = e.event {
+                track.push(e.rx, mid, local_mid.map(|m| m * options.tick));
+                continue;
+            }
             if matches!(e.event, Event::Mark(_)) {
                 continue;
             }
@@ -1324,10 +1346,13 @@ pub fn sample_feed(
             {
                 next_sample = Some(e.t - e.t % options.interval_ms + options.interval_ms);
                 let since = last_change.map(|c| e.t - c.min(e.t));
+                let reference = options
+                    .reference_signal
+                    .and_then(|s| track.signal(s, e.rx, Some(mid0 * options.tick)));
                 for side in [1i8, -1] {
                     for &level in &options.levels {
                         if let Some((key, price)) =
-                            cell(feed.book(), side, level, &options.bins, since)
+                            cell(feed.book(), side, level, &options.bins, since, reference)
                         {
                             pending.push(Pending {
                                 decided: e.t,
@@ -1417,7 +1442,10 @@ pub fn estimate_feed(
         caveats: vec![
             format!("Hypothetical orders on a public replay under the {:?} queue model (Estimate: l2book.py; Back: behind all visible, trades only; Front: first in queue): no market impact, no own toxicity (audit D2).", plan.sampling.queue),
             "Mid-price displacement of the touch mid, not the venue's official mark.".into(),
-            "hidden is not conditioned (no filtered posterior per fill); reference_bin is absent without a reference source.".into(),
+            match plan.sampling.reference_signal {
+                Some(s) => format!("reference_bin bins the external reference signal {s:?} (receive-time aligned book-ticker mids of another instrument) at each decision; absent where the reference is unknown or stale. hidden is not conditioned."),
+                None => "hidden is not conditioned (no filtered posterior per fill); reference_bin is absent without a reference source.".into(),
+            },
             "Replay results are not production evidence; not verified against a live venue.".into(),
         ],
     };
@@ -1987,6 +2015,9 @@ impl Strategy {
 pub struct ScenarioTable {
     pub estimate_sha256: String,
     pub bins: Bins,
+    /// The estimate's reference signal (what its `reference_bin` bins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_signal: Option<ReferenceSignal>,
     pub cells: BTreeMap<CellKey, f64>,
 }
 impl ScenarioTable {
@@ -2006,6 +2037,7 @@ impl ScenarioTable {
             .collect();
         Ok(Self {
             estimate_sha256: sha256_hex(bytes),
+            reference_signal: estimate.plan.sampling.reference_signal,
             bins: estimate.plan.sampling.bins,
             cells,
         })
@@ -2015,10 +2047,11 @@ impl ScenarioTable {
         book: &Book,
         side: i8,
         since_change_ms: Option<u64>,
+        reference: Option<f64>,
         maker_fee_millibp: i64,
         margin_millibp: i64,
     ) -> bool {
-        let Some((key, _)) = cell(book, side, 0, &self.bins, since_change_ms) else {
+        let Some((key, _)) = cell(book, side, 0, &self.bins, since_change_ms, reference) else {
             return false;
         };
         self.cells
@@ -2407,6 +2440,7 @@ pub fn paired_feed_with(
     if strategies.contains(&Strategy::ScenarioGated) && scenario.is_none() {
         return Err("the scenario-gated strategy needs an estimate".into());
     }
+    let mut track = ReferenceTrack::default();
     let mut mids = Mids::new(u64::MAX / 4);
     let mut runs: Vec<Run> = options
         .queue_models
@@ -2434,6 +2468,10 @@ pub fn paired_feed_with(
         for e in events {
             if let Event::Mark(m) = e.event {
                 mark_ticks = Some(m);
+                continue;
+            }
+            if let Event::Reference { mid, local_mid } = e.event {
+                track.push(e.rx, mid, local_mid.map(|m| m * options.tick));
                 continue;
             }
             let t = e.t;
@@ -2600,6 +2638,7 @@ pub fn paired_feed_with(
             };
             let since = last_change.map(|c| t - c.min(t));
             let quoting = in_window(t);
+            let local = mid.map(|m| m * options.tick);
             for run in &mut runs {
                 // Activate posts in flight.
                 for side in [1i8, -1] {
@@ -2678,6 +2717,8 @@ pub fn paired_feed_with(
                                     book,
                                     side,
                                     since,
+                                    s.reference_signal
+                                        .and_then(|sig| track.signal(sig, e.rx, local)),
                                     options.maker_fee_millibp,
                                     options.gate_margin_millibp,
                                 )
@@ -2926,6 +2967,274 @@ pub fn paired_feed_with(
     })
 }
 
+// ---------------------------------------------------------------------------
+// External reference price: another instrument's book ticker (the same
+// coin's USDT perpetual for a USDC one), aligned by the recorder's receive
+// clock.
+
+/// A reference signal observable before a quote is placed, in bp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceSignal {
+    /// Change of the reference mid over the last `window_ms` of receive
+    /// time: `(mid(now) / mid(now − window) − 1) × 10⁴`.
+    Change { window_ms: u64 },
+    /// Deviation of the reference mid from the replayed instrument's touch
+    /// mid, `ln(reference / local) × 10⁴`, less its exponential moving
+    /// average over `REFERENCE_BASIS_MS` (the two quote currencies' basis).
+    Deviation,
+}
+/// Time constant of the basis removed from [`ReferenceSignal::Deviation`].
+pub const REFERENCE_BASIS_MS: f64 = 60_000.0;
+/// A reference mid older than this is unknown.
+pub const REFERENCE_STALE_MS: u64 = 5_000;
+/// Receive-time history kept for [`ReferenceSignal::Change`].
+const REFERENCE_KEEP_MS: u64 = 10_000;
+
+/// Reference mids by receive time (ms of the recorder's monotonic clock).
+#[derive(Debug, Clone, Default)]
+pub struct ReferenceTrack {
+    quotes: VecDeque<(u64, f64)>,
+    /// (receive ms, EMA of ln(reference / local) in bp).
+    basis: Option<(u64, f64)>,
+    pub quotes_seen: u64,
+}
+impl ReferenceTrack {
+    pub fn push(&mut self, rx_ms: u64, mid: f64, local_mid: Option<f64>) {
+        if !(mid.is_finite() && mid > 0.0) {
+            return;
+        }
+        self.quotes_seen += 1;
+        self.quotes.push_back((rx_ms, mid));
+        while self
+            .quotes
+            .front()
+            .is_some_and(|q| rx_ms.saturating_sub(q.0) > REFERENCE_KEEP_MS)
+            && self.quotes.len() > 1
+        {
+            self.quotes.pop_front();
+        }
+        if let Some(local) = local_mid.filter(|l| l.is_finite() && *l > 0.0) {
+            let raw = (mid / local).ln() * 1e4;
+            self.basis = Some(match self.basis {
+                None => (rx_ms, raw),
+                Some((at, b)) => {
+                    let dt = rx_ms.saturating_sub(at) as f64;
+                    let w = 1.0 - (-dt / REFERENCE_BASIS_MS).exp();
+                    (rx_ms, b + w * (raw - b))
+                }
+            });
+        }
+    }
+    /// The reference mid in force at `rx_ms` (last quote at or before it),
+    /// unless it is older than [`REFERENCE_STALE_MS`].
+    pub fn mid_at(&self, rx_ms: u64) -> Option<f64> {
+        let i = self.quotes.partition_point(|q| q.0 <= rx_ms);
+        let (at, mid) = *self.quotes.get(i.checked_sub(1)?)?;
+        (rx_ms.saturating_sub(at) <= REFERENCE_STALE_MS).then_some(mid)
+    }
+    pub fn signal(
+        &self,
+        signal: ReferenceSignal,
+        rx_ms: u64,
+        local_mid: Option<f64>,
+    ) -> Option<f64> {
+        let now = self.mid_at(rx_ms)?;
+        match signal {
+            ReferenceSignal::Change { window_ms } => {
+                let then_at = rx_ms.checked_sub(window_ms)?;
+                // The history must reach back to the window's start.
+                if self.quotes.front().is_none_or(|q| q.0 > then_at) {
+                    return None;
+                }
+                let i = self.quotes.partition_point(|q| q.0 <= then_at);
+                let then = self.quotes.get(i.checked_sub(1)?)?.1;
+                Some((now / then - 1.0) * 1e4)
+            }
+            ReferenceSignal::Deviation => {
+                let local = local_mid.filter(|l| l.is_finite() && *l > 0.0)?;
+                let (_, basis) = self.basis?;
+                Some((now / local).ln() * 1e4 - basis)
+            }
+        }
+    }
+}
+
+/// Smallest recent `receive − exchange` time of the replayed instrument's
+/// trades (ms, over the last 60 s of receive time): maps a receive time to
+/// the exchange time it was received at, up to the inbound latency.
+#[derive(Debug, Clone, Default)]
+pub struct ReceiveOffset {
+    window: VecDeque<(u64, i64)>,
+}
+impl ReceiveOffset {
+    const WINDOW_MS: u64 = 60_000;
+    pub fn observe(&mut self, rx_ms: u64, t_ms: u64) {
+        let offset = rx_ms as i64 - t_ms as i64;
+        while self.window.back().is_some_and(|w| w.1 >= offset) {
+            self.window.pop_back();
+        }
+        self.window.push_back((rx_ms, offset));
+        while self
+            .window
+            .front()
+            .is_some_and(|w| rx_ms.saturating_sub(w.0) > Self::WINDOW_MS)
+            && self.window.len() > 1
+        {
+            self.window.pop_front();
+        }
+    }
+    pub fn exchange_time(&self, rx_ms: u64) -> Option<u64> {
+        let offset = self.window.front()?.1;
+        u64::try_from(rx_ms as i64 - offset).ok()
+    }
+}
+
+/// Book-ticker mids of one symbol in a Binance `/public` recording file
+/// (`bn-*`, `{"c":..,"w":..,"m":..,"r":{"stream":"<sym>@bookTicker",..}}`),
+/// with the recorder's monotonic receive time `m`. Other lines are skipped.
+pub struct ReferenceLines<R> {
+    reader: R,
+    stream: String,
+    buffer: String,
+    pub lines: u64,
+    pub quotes: u64,
+}
+impl<R: std::io::BufRead> ReferenceLines<R> {
+    pub fn new(reader: R, symbol: &str) -> Self {
+        Self {
+            reader,
+            stream: format!("\"stream\":\"{}@bookTicker\"", symbol.to_ascii_lowercase()),
+            buffer: String::new(),
+            lines: 0,
+            quotes: 0,
+        }
+    }
+    /// Next (receive ns, mid in price units).
+    pub fn next_quote(&mut self) -> Result<Option<(u64, f64)>> {
+        fn after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+            let at = line.find(key)? + key.len();
+            Some(&line[at..])
+        }
+        fn number(rest: &str) -> Option<&str> {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            (end > 0).then(|| &rest[..end])
+        }
+        loop {
+            self.buffer.clear();
+            if self
+                .reader
+                .read_line(&mut self.buffer)
+                .map_err(|e| e.to_string())?
+                == 0
+            {
+                return Ok(None);
+            }
+            self.lines += 1;
+            let line = self.buffer.as_str();
+            if !line.contains(self.stream.as_str()) {
+                continue;
+            }
+            // The message (stream name and data, in either key order).
+            let Some(data) = after(line, "\"r\":") else {
+                continue;
+            };
+            let m = after(line, "\"m\":").and_then(number);
+            let b = after(data, "\"b\":\"").and_then(number);
+            let a = after(data, "\"a\":\"").and_then(number);
+            if let (Some(m), Some(b), Some(a)) = (m, b, a)
+                && let (Ok(m), Ok(b), Ok(a)) =
+                    (m.parse::<u64>(), b.parse::<f64>(), a.parse::<f64>())
+                && b > 0.0
+                && a >= b
+            {
+                self.quotes += 1;
+                return Ok(Some((m, (a + b) / 2.0)));
+            }
+        }
+    }
+}
+
+/// A replay [`Feed`] with the reference instrument's book-ticker mids
+/// merged in by receive time: before each batch of the replayed
+/// instrument, every reference quote received strictly before that batch's
+/// receive time is delivered as one batch of [`Event::Reference`] (both
+/// files come from one recorder process and one monotonic clock).
+pub struct ReferencedFeed<'a, R> {
+    inner: &'a mut dyn Feed,
+    lines: ReferenceLines<R>,
+    peeked: Option<(u64, f64)>,
+    held: Option<Vec<Stamped>>,
+    exhausted: bool,
+}
+impl<'a, R: std::io::BufRead> ReferencedFeed<'a, R> {
+    pub fn new(inner: &'a mut dyn Feed, lines: ReferenceLines<R>) -> Self {
+        Self {
+            inner,
+            lines,
+            peeked: None,
+            held: None,
+            exhausted: false,
+        }
+    }
+}
+impl<R: std::io::BufRead> Feed for ReferencedFeed<'_, R> {
+    fn next_events(&mut self) -> Result<Option<Vec<Stamped>>> {
+        if let Some(batch) = self.held.take() {
+            return Ok(Some(batch));
+        }
+        let local_mid = if self.inner.valid() {
+            self.inner.book().mid()
+        } else {
+            None
+        };
+        let Some(batch) = self.inner.next_events()? else {
+            return Ok(None);
+        };
+        let Some(rx) = batch.first().map(|e| e.rx) else {
+            return Ok(Some(batch));
+        };
+        let until = rx.saturating_mul(1_000_000);
+        let mut quotes = Vec::new();
+        loop {
+            if self.peeked.is_none() && !self.exhausted {
+                self.peeked = self.lines.next_quote()?;
+                self.exhausted = self.peeked.is_none();
+            }
+            match self.peeked {
+                Some((at, mid)) if at < until => {
+                    quotes.push(Stamped {
+                        t: 0,
+                        rx: at / 1_000_000,
+                        event: Event::Reference { mid, local_mid },
+                    });
+                    self.peeked = None;
+                }
+                _ => break,
+            }
+        }
+        if quotes.is_empty() {
+            return Ok(Some(batch));
+        }
+        self.held = Some(batch);
+        Ok(Some(quotes))
+    }
+    fn book(&self) -> &Book {
+        self.inner.book()
+    }
+    fn valid(&self) -> bool {
+        self.inner.valid()
+    }
+    fn stats(&self) -> BTreeMap<String, u64> {
+        let mut stats = self.inner.stats();
+        stats.insert("reference_lines".into(), self.lines.lines);
+        stats.insert("reference_quotes".into(), self.lines.quotes);
+        stats
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3092,6 +3401,7 @@ mod tests {
             units: None,
             from_ms: None,
             until_ms: None,
+            reference_signal: None,
         }
     }
 
@@ -3259,6 +3569,76 @@ mod tests {
         .unwrap();
         let by = |s: Strategy| r.strategies.iter().find(|x| x.strategy == s).unwrap();
         assert_eq!(by(Strategy::Gated).fills, by(Strategy::FixedSpread).fills);
+    }
+
+    fn reference_line(m_ms: u64, bid: f64, ask: f64) -> String {
+        serde_json::json!({"c": 2, "w": m_ms * 1_000_000, "m": m_ms * 1_000_000,
+            "r": {"stream": "tstusdt@bookTicker", "data": {"e": "bookTicker", "s": "TSTUSDT",
+            "b": format!("{bid:.2}"), "B": "1.0", "a": format!("{ask:.2}"), "A": "1.0"}}})
+        .to_string()
+    }
+
+    // Reference book tickers are delivered before the first replayed batch
+    // received after them (receive clock), each with the local mid as it
+    // stood before that batch; the track's change and deviation signals.
+    #[test]
+    fn reference_quotes_are_merged_by_receive_time_with_causal_signals() {
+        let lines = [
+            line(
+                snap(1, &[(10_000.0, 2.0)], &[(10_002.0, 2.0)], 1_000),
+                1_000,
+            ),
+            line(delta(2, "buy", 9_999.0, 2.0, 1_500), 1_500),
+        ];
+        let quotes = [
+            reference_line(900, 100.00, 100.02),
+            reference_line(1_200, 99.98, 100.00),
+            reference_line(1_500, 99.90, 99.92),
+        ];
+        let mut inner = KrakenFeed::new(std::io::Cursor::new(lines.join("\n")), S, 1.0).unwrap();
+        let reference = ReferenceLines::new(std::io::Cursor::new(quotes.join("\n")), "TSTUSDT");
+        let mut feed = ReferencedFeed::new(&mut inner, reference);
+        let mut seen = Vec::new();
+        while let Some(batch) = feed.next_events().unwrap() {
+            for e in batch {
+                seen.push((e.rx, e.event));
+            }
+        }
+        let kinds: Vec<(u64, bool)> = seen
+            .iter()
+            .map(|(rx, e)| (*rx, matches!(e, Event::Reference { .. })))
+            .collect();
+        // 900 before the snapshot (1 000); 1 200 before the delta (1 500);
+        // 1 500 is not strictly before the delta and is never delivered.
+        assert_eq!(kinds[0], (900, true));
+        assert_eq!(kinds[1], (1_000, false));
+        assert_eq!(kinds[2], (1_200, true));
+        assert_eq!(kinds[3].0, 1_500);
+        assert!(!kinds[3].1);
+        assert_eq!(seen.len(), 4);
+        let Event::Reference { local_mid, .. } = seen[2].1 else {
+            panic!()
+        };
+        assert_eq!(local_mid, Some(10_001.0));
+        let mut track = ReferenceTrack::default();
+        track.push(900, 100.01, Some(100.01));
+        track.push(1_200, 99.99, Some(100.01));
+        let change = track
+            .signal(ReferenceSignal::Change { window_ms: 300 }, 1_200, None)
+            .unwrap();
+        assert!((change - (99.99 / 100.01 - 1.0) * 1e4).abs() < 1e-9);
+        assert!(
+            track
+                .signal(ReferenceSignal::Change { window_ms: 1_000 }, 1_200, None)
+                .is_none()
+        );
+        assert!(
+            track
+                .signal(ReferenceSignal::Deviation, 1_200, Some(100.01))
+                .unwrap()
+                < 0.0
+        );
+        assert!(track.mid_at(1_200 + REFERENCE_STALE_MS + 1).is_none());
     }
 
     #[test]

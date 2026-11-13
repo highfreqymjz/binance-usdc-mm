@@ -231,6 +231,14 @@ enum Mode {
         /// Binance: the `/market` source file (aggTrade, markPrice).
         #[arg(long)]
         market: Option<PathBuf>,
+        /// Binance: a `/public` recording file (`bn-*`) holding the book
+        /// tickers of `--reference-symbol` (the same coin's USDT
+        /// perpetual), merged by the recorder's receive clock as an
+        /// external reference price.
+        #[arg(long, requires = "reference_symbol")]
+        reference_l2: Option<PathBuf>,
+        #[arg(long, requires = "reference_l2")]
+        reference_symbol: Option<String>,
         /// New file for the estimate.
         #[arg(long)]
         output: PathBuf,
@@ -301,6 +309,14 @@ enum Mode {
         /// Least ms between two release decisions in one execution state.
         #[arg(long, default_value_t = 100)]
         release_interval_ms: u64,
+        /// Binance: a `/public` recording file (`bn-*`) holding the book
+        /// tickers of `--reference-symbol` (the same coin's USDT
+        /// perpetual), merged by the recorder's receive clock as an
+        /// external reference price.
+        #[arg(long, requires = "reference_symbol")]
+        reference_l2: Option<PathBuf>,
+        #[arg(long, requires = "reference_l2")]
+        reference_symbol: Option<String>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -403,6 +419,7 @@ fn with_feed<T>(
     units: Option<&exchange_connectors::Units>,
     l2: &PathBuf,
     market: Option<&PathBuf>,
+    reference: Option<(&PathBuf, &str)>,
     inputs: &mut Vec<exchange_connectors::training_export::Input>,
     f: impl FnOnce(&mut dyn exchange_connectors::passive_replay::Feed) -> Result<T>,
 ) -> Result<T> {
@@ -417,8 +434,8 @@ fn with_feed<T>(
     let mut public = Hashed::new(open(l2)?);
     let result = match venue {
         Venue::Kraken => {
-            if market.is_some() {
-                return Err("--market is a Binance input".into());
+            if market.is_some() || reference.is_some() {
+                return Err("--market and --reference-l2 are Binance inputs".into());
             }
             let mut feed = passive_replay::KrakenFeed::new(
                 std::io::BufReader::with_capacity(1 << 20, &mut public),
@@ -431,6 +448,9 @@ fn with_feed<T>(
             let market = market.ok_or("Binance replay needs --market (the bnm file)")?;
             let units = units.ok_or("Binance replay needs the instrument units")?;
             let mut other = Hashed::new(open(market)?);
+            let mut referenced = reference
+                .map(|(p, _)| Ok::<_, String>(Hashed::new(open(p)?)))
+                .transpose()?;
             let r = {
                 let mut feed = passive_replay::BinanceFeed::new(
                     std::io::BufReader::with_capacity(1 << 20, &mut public),
@@ -438,9 +458,22 @@ fn with_feed<T>(
                     symbol,
                     units.clone(),
                 )?;
-                f(&mut feed)
+                match (&mut referenced, reference) {
+                    (Some(hashed), Some((_, reference_symbol))) => {
+                        let lines = passive_replay::ReferenceLines::new(
+                            std::io::BufReader::with_capacity(1 << 20, hashed),
+                            reference_symbol,
+                        );
+                        let mut merged = passive_replay::ReferencedFeed::new(&mut feed, lines);
+                        f(&mut merged)
+                    }
+                    _ => f(&mut feed),
+                }
             };
             inputs.push(other.finish(&market.display().to_string()));
+            if let (Some(hashed), Some((p, _))) = (referenced, reference) {
+                inputs.push(hashed.finish(&p.display().to_string()));
+            }
             r
         }
     };
@@ -745,6 +778,8 @@ fn run() -> Result<()> {
             plan,
             l2,
             market,
+            reference_l2,
+            reference_symbol,
             output,
             gate,
         } => {
@@ -763,6 +798,7 @@ fn run() -> Result<()> {
                 plan.sampling.units.as_ref(),
                 l2,
                 market.as_ref(),
+                reference_l2.as_ref().zip(reference_symbol.as_deref()),
                 &mut inputs,
                 |feed| passive_replay::estimate_feed(feed, &plan).map(|x| x.0),
             )?;
@@ -842,6 +878,8 @@ fn run() -> Result<()> {
             estimate,
             release,
             release_interval_ms,
+            reference_l2,
+            reference_symbol,
             output,
         } => {
             use exchange_connectors::passive_replay::{self, Strategy};
@@ -902,6 +940,7 @@ fn run() -> Result<()> {
                 options.units.as_ref(),
                 l2,
                 market.as_ref(),
+                reference_l2.as_ref().zip(reference_symbol.as_deref()),
                 &mut inputs,
                 |feed| {
                     passive_replay::paired_feed_with(
@@ -916,7 +955,7 @@ fn run() -> Result<()> {
             )?;
             write_json(
                 &mut create(output)?,
-                &serde_json::json!({"inputs": inputs, "report": report,
+                &serde_json::json!({"inputs": inputs, "options": options, "report": report,
                     "release_artifact_hash": release.as_ref().map(|r| r.artifact_hash.clone()),
                     "gate_sha256": table.as_ref().map(|t| t.estimate_sha256.clone()),
                     "scenario_estimate_sha256": scenario.as_ref().map(|s| s.estimate_sha256.clone())}),
