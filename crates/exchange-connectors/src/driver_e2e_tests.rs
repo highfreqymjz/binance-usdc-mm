@@ -303,10 +303,14 @@ impl Run {
         {
             let durable = durable.clone();
             let wal = config.core_wal.clone();
+            let raw = config.evidence_wal.clone();
             let root = dir.path().join("durable");
             venue.set_on_write(Arc::new(move |request: &Logged| {
                 let mut seen = durable.lock().unwrap();
                 let copy = root.join(format!("{:04}", seen.len()));
+                // The evidence WAL first: what a later core fsync depends on
+                // is never newer in this copy than in the live files.
+                copy_wal(&raw, &copy);
                 copy_wal(&wal, &copy);
                 seen.push((copy, request.clone()));
                 drop(seen);
@@ -536,6 +540,58 @@ impl Finished {
             orders += 1;
         }
         orders
+    }
+    /// Safety invariant of the group commit: at every write the venue
+    /// received, the raw evidence on disk covers the core on disk (every
+    /// core frame of a stream record has that record, by receive time, in
+    /// the evidence WAL copy), besides the attempt
+    /// (`assert_durable_before_send`). Returns the writes checked.
+    pub fn assert_evidence_before_send(&self) -> usize {
+        let mut checked = 0;
+        for (copy, request) in &self.durable {
+            let read = |name: &str| {
+                mm_core::journal::Journal::reader_with_policy(
+                    &copy.join(name),
+                    self.config.maximum_record_bytes,
+                    mm_core::journal::TailPolicy::RepairTorn,
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+            };
+            // Every core frame of a stream record carries that record's
+            // receive time; the record must be in the evidence WAL copy.
+            let raw: std::collections::BTreeSet<u64> = read("raw.wal")
+                .into_iter()
+                .filter_map(|r| r.payload["Input"]["receive_ns"].as_u64())
+                .collect();
+            let missing: Vec<String> = read("core.wal")
+                .into_iter()
+                .filter_map(|r| {
+                    let frame = r
+                        .payload
+                        .get("EvidenceApplied")
+                        .map(|e| e["frame"].clone())
+                        .or_else(|| r.payload.get("EvidenceFrame").cloned())?;
+                    let source = frame["source"].as_str()?.to_owned();
+                    // Frames the service derives itself (history, recovery,
+                    // model) have no stream record.
+                    if source.starts_with("private/history") || source.starts_with("recovery") {
+                        return None;
+                    }
+                    let receive = frame["receive_ns"].as_u64()?;
+                    (!raw.contains(&receive)).then(|| format!("{source}@{receive}"))
+                })
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{} {}: core frames without their raw record on disk: {missing:?}",
+                request.method,
+                request.path
+            );
+            checked += 1;
+        }
+        checked
     }
     /// The runlog's reasons, in order.
     pub fn runlog_reasons(&self) -> Vec<String> {
@@ -3111,4 +3167,29 @@ fn e2e_full_cycle_reads_and_duration_are_measured_unverified_live() {
         assert!(*requests > 0);
         assert!(*ms < bound_ms, "{ms} ms\n{}", finished.diagnostics);
     }
+}
+
+/// Group commit without the service loop's mid-batch commit (PR 87):
+/// with bounds no batch reaches (a million records, an hour), observation
+/// records wait for an explicit commit. Every write the venue receives
+/// still finds, on disk at its receipt, its attempt
+/// (`assert_durable_before_send`) and all raw evidence the core WAL on disk
+/// rests on (`assert_evidence_before_send`): the attempt's own durable
+/// append commits the evidence WAL (barrier) and every deferred core record
+/// first. Loopback, not verified against the live venue.
+#[test]
+fn e2e_group_commit_writes_find_their_evidence_and_attempt_on_disk_unverified_live() {
+    let mut run = quoting_run(
+        1,
+        |_| {},
+        |config| {
+            config.wal_group_commit.maximum_records = 1_000_000;
+            config.wal_group_commit.maximum_age_ms = 3_600_000;
+        },
+        None,
+    );
+    run.wait("the cancel", |v| v.count("DELETE", "/fapi/v1/order") >= 1);
+    let finished = run.finish();
+    assert!(quoting_invariants(&finished) >= 2);
+    assert!(finished.assert_evidence_before_send() >= 2);
 }

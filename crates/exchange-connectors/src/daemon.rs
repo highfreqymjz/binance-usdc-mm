@@ -2155,9 +2155,11 @@ pub(crate) fn run_stoppable(
                                     ),
                             );
                         }
-                        if engine.commit_due() || journal.with(|j| Ok(j.commit_due()))? {
-                            commit(&journal, &mut engine)?;
-                        }
+                        // No commit here (PR 87): each journal commits on its
+                        // own when a group bound is reached at an append
+                        // (`Journal::append_deferred`), the batch is committed
+                        // at its end, and every send's durable attempt commits
+                        // all before it, raw evidence first (`bind_evidence`).
                         if let Err(reason) = applied {
                             let private = record.kind.starts_with("private");
                             runlog.emit(
