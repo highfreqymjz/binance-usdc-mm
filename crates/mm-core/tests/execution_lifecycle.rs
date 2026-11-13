@@ -300,3 +300,124 @@ fn each_batch_log_likelihood_is_written_to_the_journal() {
     let resumed = Engine::resume(&core.dir.path().join("wal"), 1 << 24).unwrap();
     assert_eq!(resumed.state().continuous_likelihood, Some(record));
 }
+
+impl Core {
+    fn mode_name(&self) -> String {
+        let modes = support::catalog().modes(1).unwrap();
+        modes[self.engine.state().continuous_state.as_ref().unwrap().mode]
+            .name
+            .clone()
+    }
+    /// A private fact, then the evidence the session applies for it.
+    fn private(&mut self, fact: Event) {
+        self.engine.apply(fact).unwrap();
+        let event = self.evidence(Some(support::PRIVATE));
+        self.engine.apply(event).unwrap();
+        self.assert_live();
+    }
+    fn assert_live(&self) {
+        let state = self.engine.state();
+        assert!(state.model_fault.is_none(), "{:?}", state.model_fault);
+        assert!(!state.halted.contains("model_observation_unsupported"));
+    }
+    fn receipt(&mut self, command_id: u64, filled: i64, terminal: bool) {
+        self.private(Event::Receipt(mm_core::engine::Receipt {
+            command_id,
+            accepted: true,
+            total: 2,
+            filled,
+            terminal,
+            evidence: format!("venue-{command_id}"),
+        }));
+    }
+    fn fill(&mut self, order_id: u64, id: u64) {
+        self.private(Event::Fill {
+            order_id,
+            trade: mm_core::ledger::Trade {
+                symbol: "BTCUSDC".into(),
+                id,
+                side: 1,
+                quantity: 1,
+                price: 990,
+                fee: Some(0),
+                fee_residual: 0,
+            },
+        });
+    }
+    fn send(&mut self, command_id: u64) {
+        let now = self.tick();
+        self.engine.take_command(command_id, now, TIME).unwrap();
+    }
+    fn last_command(&self) -> u64 {
+        *self.engine.state().commands.keys().next_back().unwrap()
+    }
+}
+
+#[test]
+fn a_release_built_on_the_release_path_decides_through_a_whole_order_life() {
+    use mm_core::joint::control::Action;
+    let mut core = Core::new(release());
+    assert_eq!(core.mode_name(), "inv0|bid:empty");
+    // Post two lots at the bid (198 ticks), a fresh order and command.
+    assert_eq!(core.decide(), Some(Choice::Intervene("post".into())));
+    let post = core.last_command();
+    let command = core.engine.state().commands[&post].command.clone();
+    assert!(matches!(
+        command.action,
+        Action::Post {
+            side: 1,
+            price: 198,
+            lots: 2,
+            ..
+        }
+    ));
+    let Action::Post { key, .. } = command.action else {
+        unreachable!()
+    };
+    assert_eq!(core.mode_name(), "inv0|bid:0/2-place-prepared");
+    // Sent, then acknowledged as resting.
+    core.send(post);
+    core.receipt(post, 0, false);
+    assert_eq!(core.mode_name(), "inv0|bid:0/2-resting");
+    assert_eq!(core.decide(), Some(Choice::Wait("keep".into())));
+    // Partial fill.
+    core.fill(key.id, 1);
+    assert_eq!(core.mode_name(), "inv1|bid:1/2-resting");
+    assert_eq!(core.decide(), Some(Choice::Wait("keep".into())));
+    // Complete fill: the order drops out of the mode.
+    core.fill(key.id, 2);
+    assert_eq!(core.mode_name(), "inv2|bid:empty");
+    assert_eq!(core.engine.state().ledger.position, 2);
+    // A new post: another order identity, same catalog shape.
+    assert_eq!(core.decide(), Some(Choice::Intervene("post".into())));
+    let repost = core.last_command();
+    let Action::Post { key: second, .. } =
+        core.engine.state().commands[&repost].command.action.clone()
+    else {
+        panic!("expected a post");
+    };
+    assert_ne!(second.id, key.id);
+    assert_eq!(core.mode_name(), "inv2|bid:0/2-place-prepared");
+    core.send(repost);
+    core.receipt(repost, 0, false);
+    assert_eq!(core.mode_name(), "inv2|bid:0/2-resting");
+    // Cancelled, sent, confirmed.
+    assert_eq!(core.decide(), Some(Choice::Intervene("cancel".into())));
+    let cancel = core.last_command();
+    assert!(matches!(
+        &core.engine.state().commands[&cancel].command.action,
+        Action::Cancel { key: k } if k.id == second.id
+    ));
+    assert_eq!(core.mode_name(), "inv2|bid:0/2-cancel-prepared");
+    core.send(cancel);
+    core.receipt(cancel, 0, true);
+    assert_eq!(core.mode_name(), "inv2|bid:empty");
+    // The model still decides after the whole cycle.
+    assert!(core.decide().is_some());
+    core.assert_live();
+    // Every evidence (5 private batches, 6 model ticks) left its
+    // log-likelihood.
+    let record = core.engine.state().continuous_likelihood.as_ref().unwrap();
+    assert_eq!(record.batches, 11, "{record:?}");
+    assert!(record.cumulative.is_finite());
+}
