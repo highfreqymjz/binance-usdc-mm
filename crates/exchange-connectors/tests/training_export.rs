@@ -521,3 +521,54 @@ fn excitation_marks_come_from_the_recorded_quantities_of_each_label() {
     assert_eq!((marks[1].quantity, marks[1].records), (4, 2));
     assert_eq!(marks[2].status, "no_data");
 }
+
+/// `calibrate` fits the Hawkes law with the dataset's own timestamp
+/// resolution and the plan's execution latency (they set the decay cap
+/// 1 / max(resolution, latency)). The recording's receive times are
+/// multiples of 10 ms, so the resolution is 0.01 s, not a nanosecond.
+#[test]
+fn the_hawkes_fit_takes_the_dataset_resolution_and_the_plan_latency() {
+    use exchange_connectors::{
+        release_calibration::{
+            HawkesChannelPlan, HawkesPlan, hawkes_request, timestamp_resolution,
+        },
+        training_export::Dataset,
+    };
+    use mm_core::joint::numeric::FitOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let dataset: Dataset = serde_json::from_slice(&exported(dir.path())).unwrap();
+    let plan = HawkesPlan {
+        memory: 0,
+        channels: vec![HawkesChannelPlan {
+            kind: mm_core::joint::hawkes::EventKind::ConsumeAsk,
+            aggressor_side: 1,
+        }],
+        mark_edges: vec![1],
+        cap_multiple: 4.0,
+        options: FitOptions {
+            iterations: 10,
+            initial_step: 0.5,
+            parameter_tolerance: 1e-3,
+            objective_tolerance: 0.0,
+        },
+        execution_latency_seconds: 0.25,
+    };
+    let request = hawkes_request(&plan, &dataset, 0.4).unwrap();
+    let times: Vec<f64> = dataset
+        .sequences
+        .iter()
+        .flat_map(|s| std::iter::once(s.start).chain(s.received.iter().map(|r| r.end)))
+        .collect();
+    assert!(times.len() > 2);
+    assert_eq!(
+        request.time_resolution,
+        timestamp_resolution(&times).unwrap()
+    );
+    assert_eq!(request.time_resolution, 0.01);
+    assert_eq!(request.execution_latency, 0.25);
+    assert_eq!(request.holdout_fraction, 0.4);
+    assert_eq!(request.cap_multiple, 4.0);
+    // Three buy-aggressor trades of the recording, each a ConsumeAsk event.
+    let events: usize = request.windows.iter().map(|w| w.events.len()).sum();
+    assert_eq!(events, 3);
+}

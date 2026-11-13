@@ -222,6 +222,32 @@ pub fn timestamp_resolution(times: &[f64]) -> Result<f64> {
     Ok(resolution)
 }
 
+/// The Hawkes fit request `calibrate` runs for `h` on `dataset`: the events
+/// of `hawkes_windows`, the timestamp resolution of every record time
+/// (`timestamp_resolution` over the sequence starts and record ends) and
+/// the plan's execution latency, which together set the decay cap
+/// 1 / max(resolution, latency).
+pub fn hawkes_request(
+    h: &HawkesPlan,
+    dataset: &Dataset,
+    holdout_fraction: f64,
+) -> Result<HawkesRequest> {
+    let times: Vec<f64> = dataset
+        .sequences
+        .iter()
+        .flat_map(|s| std::iter::once(s.start).chain(s.received.iter().map(|r| r.end)))
+        .collect();
+    Ok(HawkesRequest {
+        kinds: h.channels.iter().map(|c| c.kind).collect(),
+        windows: hawkes_windows(dataset, &h.channels),
+        mark_edges: h.mark_edges.clone(),
+        cap_multiple: h.cap_multiple,
+        holdout_fraction,
+        options: h.options.clone(),
+        time_resolution: timestamp_resolution(&times)?,
+        execution_latency: h.execution_latency_seconds,
+    })
+}
 /// Hawkes events from the dataset: public trades by aggressor side, at the
 /// record's receive time, with their summed lots as the mark. A record's
 /// events before its start are unknown (each sequence starts after a break
@@ -364,21 +390,7 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
 
     let (mut hawkes, mut hawkes_marks) = (None, Vec::new());
     if let Some(h) = &plan.hawkes {
-        let times: Vec<f64> = dataset
-            .sequences
-            .iter()
-            .flat_map(|s| std::iter::once(s.start).chain(s.received.iter().map(|r| r.end)))
-            .collect();
-        let fit = fitting::fit_hawkes(&HawkesRequest {
-            kinds: h.channels.iter().map(|c| c.kind).collect(),
-            windows: hawkes_windows(&dataset, &h.channels),
-            mark_edges: h.mark_edges.clone(),
-            cap_multiple: h.cap_multiple,
-            holdout_fraction: plan.holdout_fraction,
-            options: h.options.clone(),
-            time_resolution: timestamp_resolution(&times)?,
-            execution_latency: h.execution_latency_seconds,
-        })?;
+        let fit = fitting::fit_hawkes(&hawkes_request(h, &dataset, plan.holdout_fraction)?)?;
         if let Some(t) = fit.tie_imputation.as_ref().filter(|t| t.tied_records > 0) {
             caveats.push(format!(
                 "Hawkes: {} records share timestamps at resolution {} s and were imputed inside their cells; approximate decay bias {:.1}% at beta*delta = {:.2}",
