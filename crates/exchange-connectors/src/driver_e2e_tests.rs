@@ -154,17 +154,23 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     // "stale writer or insufficient fenced write window" in parallel
     // runs, never in serial runs of this module). Test configuration only.
     v["execution"]["lease_ms"] = 20_000.into();
-    // health_ttl_ms (5000) must exceed refresh + cycle + ping (500) + 2 ×
-    // admission (1000): 1000 + 1400 + 500 + 2000 = 4900.
-    v["execution"]["recovery"]["refresh_ms"] = 1_000.into();
-    v["execution"]["recovery"]["maximum_cycle_ms"] = 1_400.into();
-    // Light refreshes every second, full cycles at most every 6 s: at the
-    // documented Binance weights 61 × 12 + 11 × 73 + 1 × 20 + 20 × 10 =
-    // 1755 of the allowed 1800 per minute (`request_load`).
+    // The cycle bound is also how long a stop waits for its final full
+    // reconciliation. A full cycle reads 17 to 18 times in sequence: about
+    // 0.5 to 0.7 s on an idle development machine, 2.4 s on a 2-core CI
+    // runner while the rest of the test binary ran (run 43337069449, then
+    // cut off by a 1400 ms bound: an unclean stop). The bound is as long as
+    // health_ttl_ms (at most 5000) allows: it must exceed refresh (800) +
+    // cycle + ping (400) + 2 × admission (1000) = 4950 < 5000. Test
+    // configuration only.
+    v["execution"]["recovery"]["refresh_ms"] = 800.into();
+    v["execution"]["recovery"]["maximum_cycle_ms"] = 1_750.into();
+    // Light refreshes every 800 ms, full cycles at most every 8 s: at the
+    // documented Binance weights 76 × 12 + 9 × 73 + 1 × 20 + 20 × 10 =
+    // 1789 of the allowed 1800 per minute (`request_load`).
     v["execution"]["recovery"]["light"] = serde_json::json!({
-        "full_refresh_ms": 6_000,
-        "full_spacing_ms": 6_000,
-        "full_valid_ms": 11_000,
+        "full_refresh_ms": 8_000,
+        "full_spacing_ms": 8_000,
+        "full_valid_ms": 13_000,
         "commission_refresh_ms": 600_000
     });
     for key in [
@@ -175,6 +181,10 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     ] {
         v[key] = demo[key].clone();
     }
+    // The demo's 500 ms, shortened to fit the cycle bound above. A ping is
+    // still the only evidence on a quiet connection; health_ttl_ms (5000)
+    // stays well above it.
+    v["ping_interval_ms"] = 400.into();
     for key in ["requests", "safety_policy"] {
         v["core"][key] = demo["core"][key].clone();
     }
@@ -612,11 +622,28 @@ fn e2e_binance_emergency_only_startup_recovers_a_flat_account_unverified_live() 
 /// locked, retries, completes a later recovery and arms the deadman,
 /// instead of stopping. Loopback, not verified against the live venue.
 fn survives_recovery_fault(method: &str, path: &str, times: u32, inject: Inject, detail: &str) {
-    let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
     venue.inject(method, path, times, inject);
+    survives(venue, method, path, detail, |_| {});
+}
+/// `survives_recovery_fault` on a double prepared by the caller;
+/// `on_abandoned` runs once the first cycle was abandoned for `detail`.
+fn survives(
+    venue: Arc<Binance>,
+    method: &str,
+    path: &str,
+    detail: &str,
+    on_abandoned: impl Fn(&Binance),
+) {
+    let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
     let mut run = Run::start(venue, dir, config);
+    run.wait_with(detail, |run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .any(|l| l["reason"] == "recovery_abandoned" && l["detail"] == detail)
+    });
+    on_abandoned(&run.venue);
     run.wait_runlog("recovery_completed", 1);
     run.wait("the deadman armed", |v| {
         v.count("POST", "/fapi/v1/countdownCancelAll") >= 1
@@ -692,16 +719,22 @@ fn e2e_fault_recovery_read_connection_reset_is_retried_not_fatal_unverified_live
         "REST transport failed; mutation outcome unknown",
     );
 }
-/// Two reads each answered after 800 ms (within the 1000 ms request
-/// timeout) push the cycle past maximum_cycle_ms (1400 ms).
+/// Every answer held 200 ms (well within the 1000 ms request timeout):
+/// a full cycle's 17 or more reads in sequence take at least 3.4 s, past
+/// maximum_cycle_ms (1750 ms), whatever the machine's speed. Once a cycle
+/// was abandoned for it the answers are prompt again and a later cycle
+/// completes. (It used to hold two reads 800 ms each against a 1400 ms
+/// bound.)
 #[test]
 fn e2e_fault_slow_recovery_cycle_is_retried_not_fatal_unverified_live() {
-    survives_recovery_fault(
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.state.lock().unwrap().rest_latency = Some(Duration::from_millis(200));
+    survives(
+        venue,
         "GET",
-        "/fapi/v1/userTrades",
-        2,
-        Inject::Late(Duration::from_millis(800)),
+        "/fapi/v3/account",
         "recovery cycle exceeded declared time bound",
+        |venue| venue.state.lock().unwrap().rest_latency = None,
     );
 }
 
@@ -1147,6 +1180,92 @@ fn e2e_binance_termination_signal_flag_ends_with_a_clean_stop_record_unverified_
     stops_cleanly(false);
 }
 
+/// Root cause of the unclean stops seen on CI (runs 43337069449,
+/// 43201821023): the stop waits `maximum_cycle_ms` for a full
+/// reconciliation that starts after it, and on a loaded 2-core runner that
+/// cycle ran longer (2.4 s for 17 reads). The service then records the
+/// stop unclean, correctly. `halt_private_connection_lost` in those logs is
+/// the trip the service writes once the stop's wait is over, with the
+/// book's `service_stopped` (one commit), not a private connection lost
+/// before the final check. Here, after a clean first recovery, every REST
+/// answer is held 200 ms, so the stop's cycle (17 or more reads in
+/// sequence) cannot fit the bound: the stop waits the whole bound, is
+/// unclean, and the private trip comes only with the final commit.
+/// Loopback, not verified against the live venue.
+#[test]
+fn e2e_a_stop_whose_final_cycle_overruns_is_unclean_and_trips_private_last_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let config = config(dir.path());
+    let bound_ms = config.execution.as_ref().unwrap().recovery.maximum_cycle_ms;
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("recovery_completed", 1);
+    run.wait("the deadman armed", |v| {
+        v.count("POST", "/fapi/v1/countdownCancelAll") >= 1
+    });
+    run.venue.state.lock().unwrap().rest_latency = Some(Duration::from_millis(200));
+    let finished = run.finish();
+    let report = finished.report();
+    assert!(
+        !report.clean_shutdown,
+        "{}\n{}",
+        summary(report),
+        finished.diagnostics
+    );
+    let last = evidence(&finished).pop().unwrap();
+    assert_eq!(last["Stopped"]["clean"], false, "{last}");
+    let lines = runlog_lines(finished.dir.path());
+    let find = |reason: &str| {
+        lines
+            .iter()
+            .filter(|l| l["reason"] == reason)
+            .collect::<Vec<_>>()
+    };
+    let stop = find("halt_shutdown_requested");
+    let private = find("halt_private_connection_lost");
+    assert_eq!(stop.len(), 1, "{}", finished.diagnostics);
+    assert_eq!(private.len(), 1, "{}", finished.diagnostics);
+    let stopped_book: Vec<_> = find("book_invalid")
+        .into_iter()
+        .filter(|l| l["detail"] == "service_stopped")
+        .collect();
+    assert_eq!(stopped_book.len(), 1, "{}", finished.diagnostics);
+    // The private trip is the final commit's, not an earlier disconnect.
+    assert_eq!(
+        private[0]["wal_seq"], stopped_book[0]["wal_seq"],
+        "{}",
+        finished.diagnostics
+    );
+    // It came after the stop had waited its whole bound (measured).
+    let waited_ms = (private[0]["mono_ns"].as_u64().unwrap()
+        - stop[0]["mono_ns"].as_u64().unwrap())
+        / 1_000_000;
+    assert!(
+        waited_ms >= bound_ms,
+        "{waited_ms}\n{}",
+        finished.diagnostics
+    );
+    // No full reconciliation completed after the stop began.
+    let stop_index = lines
+        .iter()
+        .position(|l| l["reason"] == "halt_shutdown_requested")
+        .unwrap();
+    assert!(
+        !lines[stop_index..]
+            .iter()
+            .any(|l| l["reason"] == "recovery_completed" && l["values"]["light"].is_null()),
+        "{}",
+        finished.diagnostics
+    );
+    assert!(
+        finished
+            .runlog_reasons()
+            .iter()
+            .any(|r| r == "process_exit_unclean")
+    );
+    finished.assert_durable_before_send();
+}
+
 /// A rate-limit answer with `Retry-After` on a recovery read: nothing
 /// reaches the venue's REST host for the stated seconds, then recovery
 /// completes. Returns the request log for further checks.
@@ -1240,13 +1359,14 @@ fn e2e_fault_unconverged_recovery_latches_a_bounded_halt_then_clears_unverified_
     let mut config = config(dir.path());
     let execution = config.execution.as_mut().unwrap();
     execution.recovery.refresh_ms = 100;
-    // Full cycles 1.5 s apart: eight failures fit the wait bound. At the
+    // Full cycles 1.8 s apart (above the test's 1750 ms cycle bound, as
+    // the spacing must be): eight failures fit the wait bound. At the
     // documented Binance weights this is far above the venue limit, so the
     // venue load check is skipped (test builds only).
     execution.recovery.light = Some(crate::auto_recovery::LightPolicy {
-        full_refresh_ms: 1_500,
-        full_spacing_ms: 1_500,
-        full_valid_ms: 6_500,
+        full_refresh_ms: 1_800,
+        full_spacing_ms: 1_800,
+        full_valid_ms: 1_800 + execution.recovery.health_ttl_ms,
         commission_refresh_ms: 600_000,
     });
     execution.unchecked_venue_load = true;

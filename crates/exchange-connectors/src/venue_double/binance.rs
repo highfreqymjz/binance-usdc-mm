@@ -221,6 +221,9 @@ pub(crate) struct State {
     pub order_count_10s: Option<u64>,
     /// Interval of the book ticker, aggregate trade and mark frames.
     pub ticker_every_ms: u64,
+    /// When set, every REST answer without another fault is held this long
+    /// before it is written: a slow host (CPU-starved client and server).
+    pub rest_latency: Option<Duration>,
     /// Last public aggregate trade id.
     aggregate_trade: u64,
     rules: VecDeque<Rule>,
@@ -275,6 +278,7 @@ impl Binance {
             private_generation: 0,
             depth_sequence: 1_000,
             ticker_every_ms: 1_000,
+            rest_latency: None,
             fill_on_accept: false,
             accept_parts: vec![],
             drop_fill_events: 0,
@@ -832,6 +836,9 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
             }
         }
     })();
+    if let (Some(hold), Fault::Whole) = (s.rest_latency, &reply.fault) {
+        reply.fault = Fault::Delayed(hold);
+    }
     entry.status = reply.status;
     s.log.push(entry);
     reply
