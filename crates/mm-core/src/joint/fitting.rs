@@ -144,6 +144,327 @@ pub fn fit_diffusion(request: &DiffusionRequest) -> Result<DiffusionFit> {
     })
 }
 
+// -------------------------------------------------------- mean reversion
+
+/// Ornstein-Uhlenbeck fit of one feature: `dx = kappa (theta - x) dt +
+/// sigma dW`, by weighted least squares of `dx` on `(1, x) dt` (weights
+/// `1/dt`, the Euler likelihood) over the increments before the cutoff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeanRevertingFit {
+    pub status: String,
+    /// Per second.
+    pub kappa: f64,
+    pub theta: f64,
+    /// Per second, squared feature units.
+    pub variance: f64,
+    /// Standard errors of the least-squares estimates (theta by the delta
+    /// method), from the training increments treated as independent.
+    pub kappa_se: f64,
+    pub theta_se: f64,
+    pub train_increments: usize,
+    pub holdout_increments: usize,
+    /// Held-out standardized increments within 1 and 1.96 sd (0.683 and
+    /// 0.950 under the fitted law), and the share of held-out increments
+    /// exactly zero (a jump process a diffusion describes poorly).
+    pub holdout_coverage_1sd: Option<f64>,
+    pub holdout_coverage_2sd: Option<f64>,
+    pub holdout_zero_share: Option<f64>,
+    /// Train-part quantiles of the feature (5 %, 50 %, 95 %).
+    pub train_quantiles: Option<(f64, f64, f64)>,
+}
+pub fn fit_mean_reverting(request: &DiffusionRequest) -> Result<MeanRevertingFit> {
+    check_fraction(request.holdout_fraction)?;
+    let mut increments = Vec::new();
+    let mut levels = Vec::new();
+    for series in &request.series {
+        for w in series.windows(2) {
+            let ((t0, x0), (t1, x1)) = (w[0], w[1]);
+            if !(t0.is_finite() && t1.is_finite() && x0.is_finite() && x1.is_finite()) {
+                return Err("nonfinite mean-reverting observation".into());
+            }
+            if t1 > t0 {
+                increments.push((t1, t1 - t0, x0, x1 - x0));
+            }
+        }
+        levels.extend(series.iter().copied());
+    }
+    let empty = MeanRevertingFit {
+        status: NO_DATA.into(),
+        kappa: 0.0,
+        theta: 0.0,
+        variance: 0.0,
+        kappa_se: f64::INFINITY,
+        theta_se: f64::INFINITY,
+        train_increments: 0,
+        holdout_increments: 0,
+        holdout_coverage_1sd: None,
+        holdout_coverage_2sd: None,
+        holdout_zero_share: None,
+        train_quantiles: None,
+    };
+    if increments.len() < 10 {
+        return Ok(empty);
+    }
+    let mut times: Vec<f64> = increments.iter().map(|i| i.0).collect();
+    times.sort_by(f64::total_cmp);
+    let cutoff = request.split_time.unwrap_or_else(|| {
+        times[((times.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1]
+    });
+    let (train, holdout): (Vec<&(f64, f64, f64, f64)>, Vec<_>) =
+        increments.iter().partition(|i| i.0 <= cutoff);
+    // Normal equations of min Σ (dx - (a + b x) dt)^2 / dt.
+    let (mut s11, mut s1x, mut sxx, mut r1, mut rx) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (_, dt, x, dx) in &train {
+        s11 += dt;
+        s1x += dt * x;
+        sxx += dt * x * x;
+        r1 += dx;
+        rx += dx * x;
+    }
+    let det = s11 * sxx - s1x * s1x;
+    if train.len() < 10 || !(det > 0.0 && det.is_finite()) {
+        return Ok(MeanRevertingFit {
+            train_increments: train.len(),
+            ..empty
+        });
+    }
+    let a = (sxx * r1 - s1x * rx) / det;
+    let b = (s11 * rx - s1x * r1) / det;
+    let variance = train
+        .iter()
+        .map(|(_, dt, x, dx)| (dx - (a + b * x) * dt).powi(2) / dt)
+        .sum::<f64>()
+        / (train.len() - 2) as f64;
+    if !(b < 0.0) || !(variance > 0.0 && variance.is_finite()) {
+        return Ok(MeanRevertingFit {
+            train_increments: train.len(),
+            ..empty
+        });
+    }
+    // Covariance of (a, b): variance * (X' W X)^-1.
+    let var_a = variance * sxx / det;
+    let var_b = variance * s11 / det;
+    let cov_ab = -variance * s1x / det;
+    let theta = -a / b;
+    // theta = -a/b: gradient (-1/b, a/b^2).
+    let (ga, gb) = (-1.0 / b, a / (b * b));
+    let theta_var = ga * ga * var_a + gb * gb * var_b + 2.0 * ga * gb * cov_ab;
+    let z: Vec<f64> = holdout
+        .iter()
+        .map(|(_, dt, x, dx)| (dx - (a + b * x) * dt) / (variance * dt).sqrt())
+        .collect();
+    let share = |f: &dyn Fn(f64) -> bool| {
+        (!z.is_empty()).then(|| z.iter().filter(|x| f(**x)).count() as f64 / z.len() as f64)
+    };
+    let mut train_levels: Vec<f64> = levels
+        .iter()
+        .filter(|(t, _)| *t <= cutoff)
+        .map(|(_, x)| *x)
+        .collect();
+    train_levels.sort_by(f64::total_cmp);
+    let q = |p: f64| train_levels[((train_levels.len() - 1) as f64 * p).round() as usize];
+    Ok(MeanRevertingFit {
+        status: FITTED.into(),
+        kappa: -b,
+        theta,
+        variance,
+        kappa_se: var_b.sqrt(),
+        theta_se: theta_var.max(0.0).sqrt(),
+        train_increments: train.len(),
+        holdout_increments: holdout.len(),
+        holdout_coverage_1sd: share(&|x| x.abs() <= 1.0),
+        holdout_coverage_2sd: share(&|x| x.abs() <= 1.96),
+        holdout_zero_share: (!holdout.is_empty())
+            .then(|| holdout.iter().filter(|i| i.3 == 0.0).count() as f64 / holdout.len() as f64),
+        train_quantiles: (!train_levels.is_empty()).then(|| (q(0.05), q(0.5), q(0.95))),
+    })
+}
+/// Each series sampled every `step` seconds (the last value at or before
+/// each grid time, from its first observation): what a fit at the time
+/// scale of an order's life reads, instead of the sub-second jumps of a
+/// mark updated once a second and a touch updated every 100 ms.
+pub fn resample(series: &[Vec<(f64, f64)>], step: f64) -> Result<Vec<Vec<(f64, f64)>>> {
+    if !(step.is_finite() && step > 0.0) {
+        return Err("invalid resampling step".into());
+    }
+    Ok(series
+        .iter()
+        .map(|s| {
+            let mut out = Vec::new();
+            let Some(&(start, _)) = s.first() else {
+                return out;
+            };
+            let end = s.last().map_or(start, |x| x.0);
+            let mut i = 0;
+            let mut t = start;
+            while t <= end {
+                while i + 1 < s.len() && s[i + 1].0 <= t {
+                    i += 1;
+                }
+                out.push((t, s[i].1));
+                t += step;
+            }
+            out
+        })
+        .collect())
+}
+/// Exact discrete Ornstein-Uhlenbeck fit of series sampled every `step`
+/// seconds ([`resample`]): `x' = a + b x + e` by least squares, then
+/// `kappa = -ln(b) / step`, `theta = a / (1 - b)`, `variance = var(e) * 2
+/// kappa / (1 - b^2)`; standard errors by the delta method. Held-out
+/// statistics as [`fit_mean_reverting`].
+pub fn fit_mean_reverting_sampled(
+    request: &DiffusionRequest,
+    step: f64,
+) -> Result<MeanRevertingFit> {
+    check_fraction(request.holdout_fraction)?;
+    let sampled = resample(&request.series, step)?;
+    let mut pairs = Vec::new();
+    let mut levels = Vec::new();
+    for s in &sampled {
+        for w in s.windows(2) {
+            pairs.push((w[1].0, w[0].1, w[1].1));
+        }
+        levels.extend(s.iter().copied());
+    }
+    let mut empty = fit_mean_reverting(&DiffusionRequest {
+        series: vec![],
+        holdout_fraction: request.holdout_fraction,
+        split_time: None,
+    })?;
+    if pairs.len() < 10 {
+        return Ok(empty);
+    }
+    let mut times: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+    times.sort_by(f64::total_cmp);
+    let cutoff = request.split_time.unwrap_or_else(|| {
+        times[((times.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1]
+    });
+    let (train, holdout): (Vec<&(f64, f64, f64)>, Vec<_>) =
+        pairs.iter().partition(|p| p.0 <= cutoff);
+    let n = train.len() as f64;
+    let (mx, my) = (
+        train.iter().map(|p| p.1).sum::<f64>() / n,
+        train.iter().map(|p| p.2).sum::<f64>() / n,
+    );
+    let sxx: f64 = train.iter().map(|p| (p.1 - mx).powi(2)).sum();
+    let sxy: f64 = train.iter().map(|p| (p.1 - mx) * (p.2 - my)).sum();
+    empty.train_increments = train.len();
+    if train.len() < 10 || !(sxx > 0.0) {
+        return Ok(empty);
+    }
+    let b = sxy / sxx;
+    let a = my - b * mx;
+    let residual = train
+        .iter()
+        .map(|p| (p.2 - a - b * p.1).powi(2))
+        .sum::<f64>()
+        / (n - 2.0);
+    if !(b > 0.0 && b < 1.0) || !(residual > 0.0 && residual.is_finite()) {
+        return Ok(empty);
+    }
+    let var_b = residual / sxx;
+    let var_a = residual * (1.0 / n + mx * mx / sxx);
+    let cov_ab = -residual * mx / sxx;
+    let kappa = -b.ln() / step;
+    let theta = a / (1.0 - b);
+    let variance = residual * 2.0 * kappa / (1.0 - b * b);
+    // theta = a / (1 - b): gradient (1/(1-b), a/(1-b)^2).
+    let (ga, gb) = (1.0 / (1.0 - b), a / (1.0 - b).powi(2));
+    let theta_var = ga * ga * var_a + gb * gb * var_b + 2.0 * ga * gb * cov_ab;
+    let z: Vec<f64> = holdout
+        .iter()
+        .map(|p| (p.2 - a - b * p.1) / residual.sqrt())
+        .collect();
+    let share = |f: &dyn Fn(f64) -> bool| {
+        (!z.is_empty()).then(|| z.iter().filter(|x| f(**x)).count() as f64 / z.len() as f64)
+    };
+    let mut train_levels: Vec<f64> = levels
+        .iter()
+        .filter(|(t, _)| *t <= cutoff)
+        .map(|(_, x)| *x)
+        .collect();
+    train_levels.sort_by(f64::total_cmp);
+    let q = |p: f64| train_levels[((train_levels.len() - 1) as f64 * p).round() as usize];
+    Ok(MeanRevertingFit {
+        status: FITTED.into(),
+        kappa,
+        theta,
+        variance,
+        kappa_se: var_b.sqrt() / (b * step),
+        theta_se: theta_var.max(0.0).sqrt(),
+        train_increments: train.len(),
+        holdout_increments: holdout.len(),
+        holdout_coverage_1sd: share(&|x| x.abs() <= 1.0),
+        holdout_coverage_2sd: share(&|x| x.abs() <= 1.96),
+        holdout_zero_share: (!holdout.is_empty())
+            .then(|| holdout.iter().filter(|p| p.2 == p.1).count() as f64 / holdout.len() as f64),
+        train_quantiles: (!train_levels.is_empty()).then(|| (q(0.05), q(0.5), q(0.95))),
+    })
+}
+#[cfg(test)]
+mod mean_reverting_tests {
+    use super::*;
+    /// A simulated OU path is recovered within a few standard errors.
+    #[test]
+    fn an_ornstein_uhlenbeck_path_is_recovered() {
+        let (kappa, theta, sigma, dt) = (2.0, 1.5, 0.7, 0.01);
+        let mut x = 0.0;
+        let mut series = vec![];
+        let mut seed = 7u64;
+        let mut normal = || {
+            // Box-Muller on splitmix64.
+            let mut u = || {
+                seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = seed;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let (a, b) = (u().max(1e-300), u());
+            (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+        };
+        for i in 0..200_000 {
+            series.push((i as f64 * dt, x));
+            x += kappa * (theta - x) * dt + sigma * dt.sqrt() * normal();
+        }
+        let series_copy = series.clone();
+        let fit = fit_mean_reverting(&DiffusionRequest {
+            series: vec![series],
+            holdout_fraction: 0.3,
+            split_time: None,
+        })
+        .unwrap();
+        assert_eq!(fit.status, FITTED);
+        assert!((fit.theta - theta).abs() < 4.0 * fit.theta_se, "{fit:?}");
+        assert!((fit.kappa - kappa).abs() < 4.0 * fit.kappa_se, "{fit:?}");
+        assert!((fit.variance - sigma * sigma).abs() < 0.02, "{fit:?}");
+        let c = fit.holdout_coverage_1sd.unwrap();
+        assert!((c - 0.683).abs() < 0.01, "{c}");
+        let sampled = fit_mean_reverting_sampled(
+            &DiffusionRequest {
+                series: vec![series_copy],
+                holdout_fraction: 0.3,
+                split_time: None,
+            },
+            0.5,
+        )
+        .unwrap();
+        assert!(
+            (sampled.theta - theta).abs() < 4.0 * sampled.theta_se,
+            "{sampled:?}"
+        );
+        assert!(
+            (sampled.kappa - kappa).abs() < 4.0 * sampled.kappa_se,
+            "{sampled:?}"
+        );
+        assert!(
+            (sampled.variance - sigma * sigma).abs() < 0.05,
+            "{sampled:?}"
+        );
+    }
+}
+
 // ------------------------------------------------------------------ Hawkes
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
