@@ -6,13 +6,13 @@
 //! operating cost; both are printed with the results. Results describe the
 //! simulated worlds only.
 //!
-//! Every lower bound printed (3 per scenario plus 3 paired, over the whole
-//! matrix) uses the Bonferroni level `0.05 / (scenarios x 6)`. The
+//! Every lower bound printed (4 per scenario plus 5 paired, over the whole
+//! matrix) uses the Bonferroni level `0.05 / (scenarios x 9)`. The
 //! family-wise false-rejection rate is then at most 5% only for normal
 //! P&L; for skewed P&L the skewness-corrected bound is approximate, and at
-//! this tail level its per-bound rate under skewness -2 is about 3.0x
-//! nominal at 40 paths and 1.1x at the default 200 (so up to about 15% or
-//! 5.5% family-wise). For rare large losses the bound is not valid at all
+//! this tail level its per-bound rate under skewness -2 is about 3.4x
+//! nominal at 40 paths and 1.2x at the default 200 (so up to about 17% or
+//! 6% family-wise). For rare large losses the bound is not valid at all
 //! (see `stats`); the worst path and the loss limit speak to those.
 use mm_sim::{
     accounting::{ContractSpec, FeeRates},
@@ -55,7 +55,7 @@ fn run() -> Result<(), String> {
         operating_cost_atoms_per_second: operating_cost,
     };
     println!(
-        "mm-sim: simulated worlds only; not evidence of real profit; production policy not evaluated."
+        "mm-sim: simulated worlds only; not evidence of real profit; production policy not evaluated; strategies: three baselines and the calibrated reference policy."
     );
     let scenarios = matrix(seconds);
     let family_alpha = 0.05;
@@ -67,7 +67,7 @@ fn run() -> Result<(), String> {
         "lower bounds at one-sided level {alpha:.2e} each (Bonferroni, family-wise {family_alpha} exact for normal P&L only); skewness-corrected t"
     );
     println!(
-        "  measured per-bound false-rejection rate at this level under skewness -2: 3.0x nominal at 40 paths, 1.7x at 100, 1.1x at 200 ({paths} paths here){}",
+        "  measured per-bound false-rejection rate at this level under skewness -2: 3.4x nominal at 40 paths, 1.9x at 100, 1.2x at 200 ({paths} paths here){}",
         if paths < DEFAULT_PATHS {
             "; fewer paths than the default overstate the table"
         } else {
@@ -85,6 +85,7 @@ fn run() -> Result<(), String> {
             paths,
             seed: 42,
             alpha,
+            reference_calibration_paths: 40,
         })?;
         let r = &out.record;
         means.push((
@@ -149,6 +150,31 @@ fn run() -> Result<(), String> {
                 d.crossing_external_limits,
                 d.unfilled_market_lots
             );
+        }
+        if let Some(rf) = &r.reference {
+            let m = &rf.calibration.model;
+            println!(
+                "  reference model ({} fixed-spread paths): fill/step bid {:.3} ask {:.3}, adverse {:.3}, quiet move {:.3} x {:.2} ticks, half spread {:.2}, taker {:.1} ticks/lot; optimal value {:.4}",
+                rf.calibration.paths,
+                m.p_sell,
+                m.p_buy,
+                m.adverse,
+                m.volatility,
+                m.move_ticks,
+                m.half_spread,
+                m.taker_fee,
+                usdc(rf.optimal_value_atoms)
+            );
+            for b in &rf.baselines {
+                println!(
+                    "  {:<20} model regret {:.4} model value {:.4} simulated {:.4} model error {:.4}",
+                    b.strategy,
+                    usdc(b.model_regret_atoms),
+                    usdc(b.model_value_atoms),
+                    usdc(b.simulated_mean_atoms),
+                    usdc(b.model_error_atoms)
+                );
+            }
         }
         for p in &r.paired {
             println!(

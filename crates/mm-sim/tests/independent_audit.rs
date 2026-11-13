@@ -431,6 +431,7 @@ fn reference_solution_matches_hand_computation() {
         p_buy: 0.3,
         adverse: 0.25,
         volatility: 0.1,
+        move_ticks: 1.0,
     };
     let s = one.solve().unwrap();
     let both = Quote {
@@ -467,6 +468,7 @@ fn reference_solution_matches_hand_computation() {
         p_buy: 0.3,
         adverse: 0.25,
         volatility: 0.1,
+        move_ticks: 1.0,
     };
     let s = three.solve().unwrap();
     for (q, v) in [

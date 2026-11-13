@@ -8,9 +8,12 @@
 //!   quoted bid) and a market buy with `p_buy`; the mid then moves jointly
 //!   with that flow: after a lone sell it falls one tick with probability
 //!   `adverse`, after a lone buy it rises with `adverse`; with no arrival it
-//!   moves one tick either way with probability `volatility / 2`;
+//!   moves one step either way with probability `volatility / 2`; a step
+//!   is `move_ticks` ticks (1 in the textbook case; a calibrated model sets
+//!   it to the mean size of a nonzero mid move);
 //! - reward, marked to the mid in tick*lot units: `half_spread - maker_fee`
-//!   per filled lot plus `q' * dmid` on the post-fill inventory `q'`;
+//!   per filled lot plus `q' * dmid * move_ticks` on the post-fill
+//!   inventory `q'`;
 //! - terminal value `V_T(q) = -|q| * (exit_half_spread + taker_fee)`.
 //!
 //! `V_t(q) = max_a sum_o P(o) [r(q, a, o) + V_{t+1}(q')]`, `t = T-1 .. 0`.
@@ -20,8 +23,11 @@
 //! policy computed the same way.
 //!
 //! Information structure: the solver and every policy evaluated here see the
-//! same state `(t, q)` and nothing else. This checks decision rules inside
-//! this model; it is not a check of the full simulator.
+//! same state `(t, q)` and nothing else. Inside the simulator, `reference`
+//! calibrates this model on a scenario's own paths, runs the optimal
+//! policy as a strategy that sees only the review clock and its delivered
+//! position, and reports each baseline's regret in the calibrated model
+//! next to the simulated paired comparison.
 
 use serde::{Deserialize, Serialize};
 use trading_types::Result;
@@ -38,6 +44,8 @@ pub struct QuotingModel {
     pub p_buy: f64,
     pub adverse: f64,
     pub volatility: f64,
+    /// Ticks per mid step.
+    pub move_ticks: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,9 +82,14 @@ impl QuotingModel {
         if self.steps == 0
             || self.max_inventory <= 0
             || probs.iter().any(|p| !(0.0..=1.0).contains(p))
-            || [self.half_spread, self.exit_half_spread, self.taker_fee]
-                .iter()
-                .any(|v| !v.is_finite() || *v < 0.0)
+            || [
+                self.half_spread,
+                self.exit_half_spread,
+                self.taker_fee,
+                self.move_ticks,
+            ]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0)
             || !self.maker_fee.is_finite()
         {
             return Err("invalid quoting model".into());
@@ -125,7 +138,8 @@ impl QuotingModel {
             let sold = i64::from(a.ask && buy);
             let q2 = q + bought - sold;
             let fills = (bought + sold) as f64;
-            let r = fills * (self.half_spread - self.maker_fee) + (q2 * dmid) as f64;
+            let r =
+                fills * (self.half_spread - self.maker_fee) + (q2 * dmid) as f64 * self.move_ticks;
             v += p * (r + next[self.index(q2)]);
         }
         v
@@ -237,6 +251,7 @@ mod tests {
             p_buy: 0.2,
             adverse,
             volatility: 0.1,
+            move_ticks: 1.0,
         }
     }
 
@@ -330,7 +345,8 @@ mod tests {
                 let bought = i64::from(a.bid && sell);
                 let sold = i64::from(a.ask && buy);
                 q += bought - sold;
-                w += (bought + sold) as f64 * (m.half_spread - m.maker_fee) + (q * dmid) as f64;
+                w += (bought + sold) as f64 * (m.half_spread - m.maker_fee)
+                    + (q * dmid) as f64 * m.move_ticks;
             }
             w += m.terminal(q);
             xs.push(w);

@@ -265,33 +265,42 @@ impl Strategy for Maker {
     fn review(&mut self, o: &Observed) -> Vec<Intent> {
         let mut out = Vec::new();
         for side in [Side::Bid, Side::Ask] {
-            let sign = i64::from(side.sign());
             let desired = self.desired(o, side);
-            let mut keep = false;
-            for (id, order) in &o.orders {
-                if order.side != side
-                    || !matches!(order.state, OrderState::Pending | OrderState::Live)
-                {
-                    continue;
-                }
-                if Some(order.price) == desired && !keep {
-                    keep = true;
-                } else if order.state == OrderState::Live {
-                    out.push(Intent::Cancel { client_id: *id });
-                }
-            }
-            let Some(price) = desired else { continue };
-            // Worst case if every open order on this side filled.
-            let room = self.max_position - sign * o.position - o.open_lots(side);
-            if !keep && room >= self.lots && price > 0 {
-                out.push(Intent::Post {
-                    side,
-                    price,
-                    lots: self.lots,
-                });
-            }
+            quote_side(o, side, desired, self.lots, self.max_position, &mut out);
         }
         out
+    }
+}
+
+/// Keep one open order of `side` at `desired` (None: none at all), cancel
+/// every other live order of that side, and post `lots` at `desired` when
+/// none is open there and the position stays within `max_position` even if
+/// every open order of that side filled.
+pub fn quote_side(
+    o: &Observed,
+    side: Side,
+    desired: Option<i64>,
+    lots: i64,
+    max_position: i64,
+    out: &mut Vec<Intent>,
+) {
+    let sign = i64::from(side.sign());
+    let mut keep = false;
+    for (id, order) in &o.orders {
+        if order.side != side || !matches!(order.state, OrderState::Pending | OrderState::Live) {
+            continue;
+        }
+        if Some(order.price) == desired && !keep {
+            keep = true;
+        } else if order.state == OrderState::Live {
+            out.push(Intent::Cancel { client_id: *id });
+        }
+    }
+    let Some(price) = desired else { return };
+    // Worst case if every open order on this side filled.
+    let room = max_position - sign * o.position - o.open_lots(side);
+    if !keep && room >= lots && price > 0 {
+        out.push(Intent::Post { side, price, lots });
     }
 }
 

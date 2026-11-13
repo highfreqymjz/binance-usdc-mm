@@ -1,0 +1,295 @@
+//! The reference solution (`oracle`) wired into a scenario.
+//!
+//! 1. Calibrate: run the fixed-spread maker on the scenario's own paths,
+//!    on seeds no experiment path uses, and estimate the quoting model per
+//!    review step from the true trace: the chance that a quote at the touch
+//!    is filled within a step, the chance that the mid moves against a lone
+//!    fill, the chance of a mid move without fills and its mean size, the
+//!    half spread and the exit cost (half spread plus the taker fee, in
+//!    ticks per lot).
+//! 2. Solve the calibrated model by backward induction over the session's
+//!    review steps.
+//! 3. Run its optimal policy in the simulator as [`ReferenceMaker`]: at
+//!    each review it reads only the review clock and its delivered position
+//!    (a subset of what the baselines see) and quotes one lot at the
+//!    delivered touch on the sides the policy chooses.
+//! 4. Report, per baseline, the model regret `V*_0(0) - V^pi_0(0)` (zero
+//!    or more), the model's value of that baseline next to its simulated
+//!    mean (their difference is the model error), and, from the
+//!    experiment, the simulated paired comparison with the reference
+//!    policy on the same seeds.
+//!
+//! What this shows and does not: the calibrated model is a small Markov
+//! approximation (fills independent of the queue state, one mid-move size,
+//! no latency), so the model regret is a regret inside that approximation;
+//! the model error says how far its values are from the simulated ones.
+//! The simulated paired comparison is the evidence about the simulator. The
+//! baselines map onto the model's actions as follows: fixed spread quotes
+//! both sides within the inventory limit; inventory sensitive quotes the
+//! side that would grow the position only when flat (otherwise that quote
+//! is at least one tick behind the touch, which the model has no action
+//! for, so it counts as not quoting).
+
+use crate::{
+    oracle::{Quote, QuotingModel, Solution},
+    runner::{AccountSpec, run_path_traced, stream_seed},
+    scenarios::{BASELINE_MAX_LOTS, Scenario},
+    strategy::{Intent, Maker, Observed, Strategy, quote_side},
+};
+use serde::{Deserialize, Serialize};
+use trading_types::Result;
+
+/// What the calibration counted and the model it produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceCalibration {
+    pub paths: u64,
+    /// Review steps with an own bid (ask) at the true touch when they began.
+    pub bid_steps: u64,
+    pub ask_steps: u64,
+    /// Of those, steps in which that side was filled.
+    pub bid_fills: u64,
+    pub ask_fills: u64,
+    /// Steps with a fill on one side only, and of those, steps whose mid
+    /// moved against the fill.
+    pub lone_fills: u64,
+    pub adverse_moves: u64,
+    /// Steps without own fills, and of those, steps whose mid moved.
+    pub quiet_steps: u64,
+    pub quiet_moves: u64,
+    /// Money atoms per tick per lot.
+    pub tick_value_atoms: i128,
+    pub model: QuotingModel,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BaselineRegret {
+    pub strategy: String,
+    /// V^pi_0(0) in money atoms, less the operating cost.
+    pub model_value_atoms: f64,
+    /// V*_0(0) - V^pi_0(0) in money atoms, zero or more.
+    pub model_regret_atoms: f64,
+    pub simulated_mean_atoms: f64,
+    /// model_value_atoms - simulated_mean_atoms.
+    pub model_error_atoms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceReport {
+    pub calibration: ReferenceCalibration,
+    /// V*_0(0) in money atoms, less the operating cost.
+    pub optimal_value_atoms: f64,
+    pub baselines: Vec<BaselineRegret>,
+}
+
+fn ratio(hits: u64, of: u64) -> Result<f64> {
+    if of == 0 {
+        return Err("reference calibration saw no step of a kind it needs".into());
+    }
+    Ok(hits as f64 / of as f64)
+}
+
+/// Calibrate and solve the reference model of `scenario` on `paths`
+/// fixed-spread paths with seeds derived from (seed, scenario, path,
+/// "reference ...").
+pub fn calibrate(
+    scenario: &Scenario,
+    account: &AccountSpec,
+    seed: u64,
+    paths: u64,
+) -> Result<(ReferenceCalibration, Solution)> {
+    if paths == 0 {
+        return Err("reference calibration needs paths".into());
+    }
+    let spec = &scenario.path;
+    let mut c = ReferenceCalibration {
+        paths,
+        bid_steps: 0,
+        ask_steps: 0,
+        bid_fills: 0,
+        ask_fills: 0,
+        lone_fills: 0,
+        adverse_moves: 0,
+        quiet_steps: 0,
+        quiet_moves: 0,
+        tick_value_atoms: account.contract.notional(1, 1)?,
+        model: QuotingModel {
+            steps: 0,
+            max_inventory: 0,
+            half_spread: 0.0,
+            exit_half_spread: 0.0,
+            maker_fee: 0.0,
+            taker_fee: 0.0,
+            p_sell: 0.0,
+            p_buy: 0.0,
+            adverse: 0.0,
+            volatility: 0.0,
+            move_ticks: 0.0,
+        },
+    };
+    let (mut spread_sum, mut move_sum, mut moves) = (0.0, 0.0, 0u64);
+    for p in 0..paths {
+        let (outcome, trace) = run_path_traced(
+            spec,
+            account,
+            &mut Maker::fixed_spread(1, BASELINE_MAX_LOTS),
+            stream_seed(seed, &scenario.id, p, "reference market"),
+            stream_seed(seed, &scenario.id, p, "reference network"),
+        )?;
+        spread_sum += outcome.market.mean_spread;
+        for s in &trace {
+            let dm = s.next_mid_twice - s.mid_twice;
+            if dm != 0 {
+                moves += 1;
+                move_sum += dm.abs() as f64 / 2.0;
+            }
+            if s.bid_at_touch {
+                c.bid_steps += 1;
+                c.bid_fills += u64::from(s.bought > 0);
+            }
+            if s.ask_at_touch {
+                c.ask_steps += 1;
+                c.ask_fills += u64::from(s.sold > 0);
+            }
+            match (s.bought > 0, s.sold > 0) {
+                (true, false) => {
+                    c.lone_fills += 1;
+                    c.adverse_moves += u64::from(dm < 0);
+                }
+                (false, true) => {
+                    c.lone_fills += 1;
+                    c.adverse_moves += u64::from(dm > 0);
+                }
+                (false, false) => {
+                    c.quiet_steps += 1;
+                    c.quiet_moves += u64::from(dm != 0);
+                }
+                (true, true) => {}
+            }
+        }
+    }
+    let tick = c.tick_value_atoms as f64;
+    let reference_lot = account.contract.notional(spec.venue.reference, 1)? as f64;
+    let per_lot_ticks = |millibp: i64| reference_lot * millibp as f64 / 1e7 / tick;
+    let half_spread = spread_sum / paths as f64 / 2.0;
+    c.model = QuotingModel {
+        steps: spec.duration_ns.div_ceil(spec.review_interval_ns) as usize,
+        max_inventory: BASELINE_MAX_LOTS,
+        half_spread,
+        exit_half_spread: half_spread,
+        maker_fee: per_lot_ticks(account.fees.maker_millibp),
+        taker_fee: per_lot_ticks(account.fees.taker_millibp),
+        p_sell: ratio(c.bid_fills, c.bid_steps)?,
+        p_buy: ratio(c.ask_fills, c.ask_steps)?,
+        adverse: ratio(c.adverse_moves, c.lone_fills)?,
+        volatility: ratio(c.quiet_moves, c.quiet_steps)?,
+        move_ticks: if moves == 0 {
+            1.0
+        } else {
+            move_sum / moves as f64
+        },
+    };
+    let solution = c.model.solve()?;
+    Ok((c, solution))
+}
+
+/// The baselines' decision rules as policies of the model (see the module
+/// documentation for the mapping); None for a strategy without one.
+pub fn model_policy(strategy: &str, q_max: i64) -> Option<Box<dyn Fn(usize, i64) -> Quote>> {
+    match strategy {
+        "no trade" => Some(Box::new(|_, _| Quote {
+            bid: false,
+            ask: false,
+        })),
+        "fixed spread" => Some(Box::new(move |_, q| Quote {
+            bid: q < q_max,
+            ask: q > -q_max,
+        })),
+        "inventory sensitive" => Some(Box::new(move |_, q| Quote {
+            bid: q < q_max && q <= 0,
+            ask: q > -q_max && q >= 0,
+        })),
+        _ => None,
+    }
+}
+
+/// Model values and regrets of the baselines next to their simulated
+/// means (`simulated`: strategy name and mean net, money atoms).
+pub fn report(
+    calibration: &ReferenceCalibration,
+    solution: &Solution,
+    account: &AccountSpec,
+    duration_ns: u64,
+    simulated: &[(String, f64)],
+) -> Result<ReferenceReport> {
+    let tick = calibration.tick_value_atoms as f64;
+    let cost = account.operating_cost(duration_ns)? as f64;
+    let model = &calibration.model;
+    let mut baselines = Vec::new();
+    for (name, mean) in simulated {
+        let Some(policy) = model_policy(name, model.max_inventory) else {
+            continue;
+        };
+        let value = model.evaluate(policy.as_ref())?[0][model.max_inventory as usize];
+        let model_value_atoms = value * tick - cost;
+        baselines.push(BaselineRegret {
+            strategy: name.clone(),
+            model_value_atoms,
+            model_regret_atoms: solution.policy_regret(policy.as_ref())? * tick,
+            simulated_mean_atoms: *mean,
+            model_error_atoms: model_value_atoms - mean,
+        });
+    }
+    Ok(ReferenceReport {
+        calibration: calibration.clone(),
+        optimal_value_atoms: solution.value(0, 0) * tick - cost,
+        baselines,
+    })
+}
+
+/// The reference model's optimal policy as a simulated strategy. It reads
+/// the review clock and its delivered position only.
+#[derive(Debug, Clone)]
+pub struct ReferenceMaker {
+    solution: Solution,
+    session_start_ns: u64,
+    review_interval_ns: u64,
+}
+
+impl ReferenceMaker {
+    pub fn new(solution: Solution, session_start_ns: u64, review_interval_ns: u64) -> Self {
+        Self {
+            solution,
+            session_start_ns,
+            review_interval_ns,
+        }
+    }
+
+    /// The policy's action at review time `now_ns` with position `q`.
+    pub fn action(&self, now_ns: u64, q: i64) -> Quote {
+        let m = &self.solution.model;
+        let step =
+            (now_ns.saturating_sub(self.session_start_ns) / self.review_interval_ns) as usize;
+        let q = q.clamp(-m.max_inventory, m.max_inventory);
+        self.solution.action(step.min(m.steps - 1), q)
+    }
+}
+
+impl Strategy for ReferenceMaker {
+    fn name(&self) -> &'static str {
+        "reference"
+    }
+    fn review(&mut self, o: &Observed) -> Vec<Intent> {
+        let a = self.action(o.now.0, o.position);
+        let touch = o.book.as_ref().and_then(|b| b.touch());
+        let q_max = self.solution.model.max_inventory;
+        let mut out = Vec::new();
+        for (side, on, price) in [
+            (crate::book::Side::Bid, a.bid, touch.map(|t| t.0)),
+            (crate::book::Side::Ask, a.ask, touch.map(|t| t.1)),
+        ] {
+            let desired = if on { price } else { None };
+            quote_side(o, side, desired, 1, q_max, &mut out);
+        }
+        out
+    }
+}

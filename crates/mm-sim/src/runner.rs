@@ -249,6 +249,21 @@ pub struct MarketStats {
     pub max_abs_excursion_twice: i64,
 }
 
+/// One review step of a path as the reference model's calibration needs
+/// it (true state, not what the strategy saw): the position and own quotes
+/// at the touch when the review began, the own lots filled until the next
+/// review, and the mid at both ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepRecord {
+    pub position: i64,
+    pub bid_at_touch: bool,
+    pub ask_at_touch: bool,
+    pub bought: i64,
+    pub sold: i64,
+    pub mid_twice: i64,
+    pub next_mid_twice: i64,
+}
+
 #[derive(Debug, Clone)]
 enum Item {
     Review,
@@ -287,6 +302,8 @@ struct Counters {
     last_mid_twice: Option<i64>,
     market: MarketStats,
     samples: u64,
+    /// Present when the caller asked for the step trace.
+    trace: Option<Vec<StepRecord>>,
 }
 
 impl Run<'_> {
@@ -334,6 +351,14 @@ impl Run<'_> {
                 }
             }
             if f.maker_owner == Owner::Own {
+                if self.in_session(t)
+                    && let Some(step) = self.out.trace.as_mut().and_then(|v| v.last_mut())
+                {
+                    match f.maker_side {
+                        Side::Bid => step.bought += f.quantity,
+                        Side::Ask => step.sold += f.quantity,
+                    }
+                }
                 let (trade_id, fee, residual) =
                     self.account
                         .fill(f.maker_side, f.price, f.quantity, Liquidity::Maker)?;
@@ -447,6 +472,26 @@ impl Run<'_> {
         self.sample_market()?;
         if !self.value_wealth() {
             self.out.unclosable_reviews += 1;
+        }
+        if self.out.trace.is_some() {
+            let mid_twice = self.venue.mid_twice()?;
+            let (bid, ask) = self.venue.book.touch()?;
+            let own = self.venue.book.own_orders();
+            let at = |side, price| own.iter().any(|o| o.side == side && o.price == price);
+            let step = StepRecord {
+                position: self.account.position_lots(),
+                bid_at_touch: at(Side::Bid, bid),
+                ask_at_touch: at(Side::Ask, ask),
+                bought: 0,
+                sold: 0,
+                mid_twice,
+                next_mid_twice: mid_twice,
+            };
+            let trace = self.out.trace.as_mut().ok_or("trace missing")?;
+            if let Some(last) = trace.last_mut() {
+                last.next_mid_twice = mid_twice;
+            }
+            trace.push(step);
         }
         for intent in strategy.review(&self.observed) {
             let client_id = match &intent {
@@ -612,6 +657,28 @@ pub fn run_path(
     market_seed: u64,
     network_seed: u64,
 ) -> Result<PathOutcome> {
+    run_path_inner(spec, account, strategy, market_seed, network_seed, false).map(|(o, _)| o)
+}
+
+/// As [`run_path`], also returning the per-review step trace.
+pub fn run_path_traced(
+    spec: &PathSpec,
+    account: &AccountSpec,
+    strategy: &mut dyn Strategy,
+    market_seed: u64,
+    network_seed: u64,
+) -> Result<(PathOutcome, Vec<StepRecord>)> {
+    run_path_inner(spec, account, strategy, market_seed, network_seed, true)
+}
+
+fn run_path_inner(
+    spec: &PathSpec,
+    account: &AccountSpec,
+    strategy: &mut dyn Strategy,
+    market_seed: u64,
+    network_seed: u64,
+    traced: bool,
+) -> Result<(PathOutcome, Vec<StepRecord>)> {
     spec.validate()?;
     let mut process = spec.process.build(market_seed)?;
     let mut run = Run {
@@ -631,6 +698,7 @@ pub fn run_path(
         next_client_id: 1,
         out: Counters {
             drawdown: Some(Drawdown::new(account.start_cash_atoms)),
+            trace: traced.then(Vec::new),
             ..Counters::default()
         },
     };
@@ -676,6 +744,11 @@ pub fn run_path(
         }
     }
     run.sample_market()?;
+    let end_mid_twice = run.venue.mid_twice()?;
+    let mut trace = run.out.trace.take().unwrap_or_default();
+    if let Some(last) = trace.last_mut() {
+        last.next_mid_twice = end_mid_twice;
+    }
     let delivered_position = run.observed.position;
     // Reconciliation after the session: every in-flight private message.
     for item in run.queue.values() {
@@ -711,7 +784,7 @@ pub fn run_path(
     drawdown.observe(resolved);
     let unvalued = run.out.unclosable_reviews + run.out.unclosable_fill_points;
     let market = run.out.market.clone();
-    Ok(PathOutcome {
+    let outcome = PathOutcome {
         strategy: strategy.name().into(),
         market_seed,
         network_seed,
@@ -752,7 +825,8 @@ pub fn run_path(
         diagnostics: run.venue.diagnostics.clone(),
         network: run.network.stats.clone(),
         market,
-    })
+    };
+    Ok((outcome, trace))
 }
 
 #[cfg(test)]

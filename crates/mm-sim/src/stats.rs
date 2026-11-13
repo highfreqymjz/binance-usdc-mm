@@ -10,11 +10,11 @@
 //! and alpha = 0.05, independent simulations give false rejections of 13%
 //! at n = 5, 9% at n = 10, 7% at n = 20 and 6.0% at n = 40 (the plain t
 //! bound: 16%, 13%, 11%, 9%). The correction is weaker deeper in the tail:
-//! at the runner's per-bound Bonferroni level 0.05 / 102 (4.9e-4) the
-//! rate is about 3.0x nominal at n = 40, 1.7x at n = 100 and 1.1x at
-//! n = 200 (this crate's simulation, 1e6 / 4e5 / 4e5 samples; an
-//! independent one at 0.05 / 84 gave 2.7x, 1.5x, 1.15x), so the runner
-//! defaults to 200 paths and states the inflation it implies.
+//! at the runner's per-bound Bonferroni level 0.05 / 153 (3.3e-4) the
+//! rate is about 3.4x nominal at n = 40, 1.9x at n = 100 and 1.2x at
+//! n = 200 (this crate's simulation, 1.5e6 / 6e5 / 6e5 samples; an
+//! independent one at the shallower 0.05 / 84 gave 2.7x, 1.5x, 1.15x), so
+//! the runner defaults to 200 paths and states the inflation it implies.
 //!
 //! Not valid for rare large losses. When a path loses big with small
 //! probability (for example +1 with probability 0.95, -19 with 0.05), a
@@ -419,16 +419,16 @@ mod tests {
         1.0 - rng.exponential(1.0).unwrap()
     }
 
-    /// The runner reads every bound at the Bonferroni level 0.05 / 102.
+    /// The runner reads every bound at the Bonferroni level 0.05 / 153.
     /// At that tail level the skewness correction is not enough for few
-    /// paths: under H0 with skewness -2 the rate at n = 40 is about 3.0x
-    /// nominal (1e6 samples in release; an independent simulation gave
-    /// 2.7x at 0.05 / 84), so 102 bounds could give up to about 15%
-    /// family-wise, not 5%. At n = 200 it is about 1.1x (4e5 samples:
-    /// 1.07 +- 0.08). The runner's default path count is therefore 200.
+    /// paths: under H0 with skewness -2 the rate at n = 40 is about 3.4x
+    /// nominal (1.5e6 samples in release: 3.43 +- 0.08; an independent
+    /// simulation gave 2.7x at 0.05 / 84), so 153 bounds could give up to
+    /// about 17% family-wise, not 5%. At n = 200 it is about 1.2x (6e5
+    /// samples: 1.22 +- 0.08). The runner's default path count is 200.
     #[test]
     fn size_at_the_family_level_needs_many_paths() {
-        let alpha = 0.05 / 102.0;
+        let alpha = 0.05 / 153.0;
         let few = size(40, alpha, 120_000, 11, left_skewed);
         assert!(few > 2.0 * alpha, "n = 40: {few} vs {alpha}");
         let many = size(

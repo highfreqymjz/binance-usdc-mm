@@ -27,6 +27,7 @@ pub mod evidence;
 pub mod experiment;
 pub mod oracle;
 pub mod process;
+pub mod reference;
 pub mod runner;
 pub mod scenarios;
 pub mod stats;

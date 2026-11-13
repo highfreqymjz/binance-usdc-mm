@@ -78,6 +78,7 @@ mod tests {
                 paths: 2,
                 seed: 3,
                 alpha: 0.05,
+                reference_calibration_paths: 2,
             })
             .unwrap();
             for o in &out.outcomes {

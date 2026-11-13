@@ -2,11 +2,14 @@
 //!
 //! Path `p` of scenario `s` draws its market and network randomness from
 //! seeds derived from (seed, s, p); every strategy sees the same seeds, so
-//! comparisons are paired.
+//! comparisons are paired. Next to the three baselines runs the reference
+//! policy (the solved quoting model, calibrated on the scenario's own
+//! fixed-spread paths with seeds of their own; see `reference`).
 
 use crate::{
     economics::{PairedResult, StrategyResult, Verdict, paired},
     evidence::{EvidenceRecord, sha256_hex},
+    reference::{ReferenceMaker, calibrate, report},
     runner::{AccountSpec, PathOutcome, run_path, stream_seed},
     scenarios::{Scenario, calibrate_loss_limit},
     strategy::{Maker, NoTrade, Strategy},
@@ -22,6 +25,8 @@ pub struct ExperimentConfig {
     pub seed: u64,
     /// One-sided level of the lower bounds.
     pub alpha: f64,
+    /// Fixed-spread paths that calibrate the reference model.
+    pub reference_calibration_paths: u64,
 }
 
 /// The simulated baselines, freshly constructed per path.
@@ -36,22 +41,24 @@ pub fn baselines() -> Vec<Box<dyn Strategy>> {
 
 /// Paths per scenario when the runner is not told otherwise. At the
 /// runner's per-bound Bonferroni level the skewness-corrected bound's false
-/// rejection rate under skewness -2 is about 3.0x nominal at 40 paths and
-/// about 1.1x at 200 (see `stats`), so fewer paths than this overstate
+/// rejection rate under skewness -2 is about 3.4x nominal at 40 paths and
+/// about 1.2x at 200 (see `stats`), so fewer paths than this overstate
 /// what the table shows.
 pub const DEFAULT_PATHS: usize = 200;
 
-/// Paired comparisons each experiment reports (see `run_experiment`).
-pub const PAIRED_COMPARISONS: usize = 3;
+/// Paired comparisons each experiment reports (see `run_experiment`): the
+/// three among the baselines and the reference policy against each maker.
+pub const PAIRED_COMPARISONS: usize = 5;
 
-/// Bounds one experiment reports: one per baseline plus the paired ones.
+/// Bounds one experiment reports: one per baseline and for the reference
+/// policy, plus the paired ones.
 pub fn tests_per_experiment() -> usize {
-    baselines().len() + PAIRED_COMPARISONS
+    baselines().len() + 1 + PAIRED_COMPARISONS
 }
 
 /// Per-bound level that keeps the family-wise error of every bound over
 /// `experiments` experiments at most `family_alpha` (Bonferroni): reading
-/// 17 scenarios x 6 bounds each at 5% would show about five spurious
+/// 17 scenarios x 9 bounds each at 5% would show about eight spurious
 /// rejections when nothing works.
 pub fn per_test_alpha(family_alpha: f64, experiments: usize) -> Result<f64> {
     if !(family_alpha > 0.0 && family_alpha < 0.5) || experiments == 0 {
@@ -70,12 +77,25 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
     if config.paths == 0 {
         return Err("an experiment needs at least one path".into());
     }
-    let count = baselines().len();
+    let spec = &config.scenario.path;
+    let (calibration, solution) = calibrate(
+        &config.scenario,
+        &config.account,
+        config.seed,
+        config.reference_calibration_paths,
+    )?;
+    let count = baselines().len() + 1;
     let mut outcomes: Vec<Vec<PathOutcome>> = vec![Vec::new(); count];
     for p in 0..config.paths as u64 {
         let market = stream_seed(config.seed, &config.scenario.id, p, "market");
         let network = stream_seed(config.seed, &config.scenario.id, p, "network");
-        for (i, mut strategy) in baselines().into_iter().enumerate() {
+        let mut strategies = baselines();
+        strategies.push(Box::new(ReferenceMaker::new(
+            solution.clone(),
+            spec.warmup_ns,
+            spec.review_interval_ns,
+        )));
+        for (i, mut strategy) in strategies.into_iter().enumerate() {
             outcomes[i].push(run_path(
                 &config.scenario.path,
                 &config.account,
@@ -93,10 +113,23 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
         paired(&results[1], &results[0], config.alpha)?,
         paired(&results[2], &results[0], config.alpha)?,
         paired(&results[2], &results[1], config.alpha)?,
+        paired(&results[3], &results[1], config.alpha)?,
+        paired(&results[3], &results[2], config.alpha)?,
     ];
     debug_assert_eq!(pairs.len(), PAIRED_COMPARISONS);
     let loss_limit = calibrate_loss_limit(&config.scenario, &config.account, config.seed)?;
     let verdict = Verdict::new(&results, loss_limit.as_ref().map(|l| l.limit_atoms));
+    let simulated: Vec<(String, f64)> = results
+        .iter()
+        .map(|r| (r.strategy.clone(), r.summary.mean))
+        .collect();
+    let reference = report(
+        &calibration,
+        &solution,
+        &config.account,
+        spec.duration_ns,
+        &simulated,
+    )?;
     let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
     Ok(ExperimentOutput {
         outcomes,
@@ -108,6 +141,7 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
             results,
             paired: pairs,
             loss_limit,
+            reference: Some(reference),
             verdict,
         },
     })
@@ -134,6 +168,7 @@ mod tests {
             paths,
             seed: 9,
             alpha: 0.05,
+            reference_calibration_paths: 6,
         }
     }
 
@@ -141,7 +176,7 @@ mod tests {
     fn baselines_are_simulated_and_errors_are_real() {
         let out = run_experiment(&config(6)).unwrap();
         let r = &out.record.results;
-        assert_eq!(r.len(), 3);
+        assert_eq!(r.len(), 4);
         // No trade loses exactly the operating cost on every path.
         assert!(r[0].nets.iter().all(|n| *n == -1_500));
         assert!(matches!(r[0].lower_bound, Conclusion::Inconclusive { .. }));
@@ -166,8 +201,9 @@ mod tests {
         let m = matrix(15).len();
         let a = per_test_alpha(0.05, m).unwrap();
         assert!((a * (m * per) as f64 - 0.05).abs() < 1e-15);
-        // 17 scenarios (14 plus 3 cancellation-law variants) x 6 bounds.
-        assert!((a - 0.05 / 102.0).abs() < 1e-15, "{a}");
+        // 17 scenarios (14 plus 3 cancellation-law variants) x 9 bounds
+        // (4 strategies, 5 paired comparisons).
+        assert!((a - 0.05 / 153.0).abs() < 1e-15, "{a}");
         assert!(per_test_alpha(0.05, 0).is_err());
         assert!(per_test_alpha(0.0, m).is_err());
     }
@@ -191,6 +227,50 @@ mod tests {
             assert_eq!(r.diagnostics.truncated_lots, sum(|d| d.truncated_lots));
             assert!(r.diagnostics.market_order_lots > 0);
         }
+    }
+
+    /// The reference solution is wired into the simulation: its model is
+    /// calibrated on the scenario's own fixed-spread paths (seeds of their
+    /// own), its optimal policy runs in the simulator as a strategy that
+    /// sees only the review clock and the delivered position (less than
+    /// the baselines see), and each baseline gets a model regret
+    /// V*_0(0) - V^pi_0(0) >= 0, the model's predicted value next to its
+    /// simulated mean, and a simulated paired comparison with the
+    /// reference policy on the same seeds.
+    #[test]
+    fn the_reference_policy_is_simulated_and_compared() {
+        let out = run_experiment(&config(4)).unwrap();
+        let r = &out.record;
+        assert_eq!(r.results.len(), 4);
+        let reference = &r.results[3];
+        assert_eq!(reference.strategy, "reference");
+        assert!(reference.mean_filled_lots > 0.0);
+        let rep = r.reference.as_ref().unwrap();
+        assert!(rep.calibration.bid_steps > 0 && rep.calibration.ask_steps > 0);
+        let m = &rep.calibration.model;
+        assert!(m.p_sell > 0.0 && m.p_sell < 1.0, "{m:?}");
+        assert!(m.taker_fee > 0.0);
+        assert_eq!(rep.baselines.len(), 3);
+        for b in &rep.baselines {
+            assert!(b.model_regret_atoms >= -1e-9, "{b:?}");
+            let sim = r.results.iter().find(|x| x.strategy == b.strategy).unwrap();
+            assert_eq!(b.simulated_mean_atoms, sim.summary.mean);
+            assert!(
+                (b.model_error_atoms - (b.model_value_atoms - b.simulated_mean_atoms)).abs() < 1e-9
+            );
+        }
+        // No trade's model value is staying flat less the operating cost,
+        // exactly its simulated outcome.
+        assert_eq!(rep.baselines[0].model_value_atoms, -1_500.0);
+        assert_eq!(rep.baselines[0].model_error_atoms, 0.0);
+        let names: Vec<(&str, &str)> = r
+            .paired
+            .iter()
+            .map(|p| (p.better.as_str(), p.baseline.as_str()))
+            .collect();
+        assert!(names.contains(&("reference", "fixed spread")));
+        assert!(names.contains(&("reference", "inventory sensitive")));
+        assert_eq!(r.results.len() + r.paired.len(), tests_per_experiment());
     }
 
     #[test]
