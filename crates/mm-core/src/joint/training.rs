@@ -2,7 +2,7 @@
 //! time selection. No action labels or order-size/spread coefficients are fitted.
 use super::{
     Budget,
-    hawkes::{ExactEvent, Mark, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_conditional},
+    hawkes::{ExactEvent, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_conditional},
     inference::{Belief, HiddenModel, Observation},
     numeric::{Fit, FitOptions, Random, minimize},
 };
@@ -1053,6 +1053,7 @@ mod warmup_tests {
 #[cfg(test)]
 mod mark_tests {
     use super::*;
+    use crate::joint::hawkes::Mark;
     use std::collections::BTreeMap;
 
     /// Counterexample from the review: F uniform on 1..10, half of the
@@ -1105,18 +1106,18 @@ mod particle_tests {
     #[test]
     fn corrected_particle_log_evidence_has_smaller_bias() {
         let (n, q) = (64usize, 0.2_f64);
-        let mut log_p = vec![0.0; n + 1];
-        for k in 0..=n {
-            let mut c = 0.0;
-            for i in 0..k {
-                c += ((n - i) as f64).ln() - ((i + 1) as f64).ln();
-            }
-            log_p[k] = c + k as f64 * q.ln() + (n - k) as f64 * (-q).ln_1p();
-        }
-        let success: f64 = (1..=n).map(|k| log_p[k].exp()).sum();
+        let log_p: Vec<f64> = (0..=n)
+            .map(|k| {
+                let c: f64 = (0..k)
+                    .map(|i| ((n - i) as f64).ln() - ((i + 1) as f64).ln())
+                    .sum();
+                c + k as f64 * q.ln() + (n - k) as f64 * (-q).ln_1p()
+            })
+            .collect();
+        let success: f64 = log_p[1..].iter().map(|l| l.exp()).sum();
         let (mut raw, mut corrected) = (0.0, 0.0);
-        for k in 1..=n {
-            let w = log_p[k].exp() / success;
+        for (k, l) in log_p.iter().enumerate().skip(1) {
+            let w = l.exp() / success;
             let z = (k as f64 / n as f64).ln();
             raw += w * z;
             corrected += w * corrected_log_evidence(z, k as f64, n).unwrap().0;
