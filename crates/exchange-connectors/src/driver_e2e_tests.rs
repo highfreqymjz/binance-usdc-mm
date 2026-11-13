@@ -236,11 +236,45 @@ pub(crate) fn quoting_config(dir: &Path, price: i64) -> ConfigFile {
     config
 }
 
+/// Service runs in flight at once in this process: `MM_E2E_PARALLEL`
+/// (default 3; 1 runs them one at a time). Runs share the machine, and a
+/// recovery cycle has a declared time bound; a full cycle reads in parallel
+/// waves (about 0.15 to 0.4 s on a development machine, against a 2.55 s
+/// bound), which leaves room for a few runs side by side.
+fn parallel_runs() -> usize {
+    std::env::var("MM_E2E_PARALLEL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(3)
+}
+/// One of `parallel_runs` run slots, held for the life of a `Run`.
+struct Slot;
+static SLOTS: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+impl Slot {
+    fn take() -> Self {
+        let limit = parallel_runs();
+        let mut used = SLOTS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *used >= limit {
+            used = SLOTS.1.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += 1;
+        Self
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut used = SLOTS.0.lock().unwrap_or_else(|e| e.into_inner());
+        *used -= 1;
+        SLOTS.1.notify_one();
+    }
+}
+
 /// One service run against the double, on its own thread.
 pub(crate) struct Run {
-    /// One service run at a time in this process: the runs share the
-    /// machine, and a recovery cycle has a declared time bound.
-    _serial: std::sync::MutexGuard<'static, ()>,
+    /// At most `parallel_runs` service runs at a time in this process.
+    _slot: Slot,
     pub venue: Arc<Binance>,
     pub dir: tempfile::TempDir,
     pub config: ConfigFile,
@@ -263,8 +297,7 @@ impl Run {
         config: ConfigFile,
         on_write: Option<crate::venue_double::binance::WriteHook>,
     ) -> Self {
-        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = Slot::take();
         let stop = Arc::new(AtomicBool::new(false));
         let durable: Durable = Arc::default();
         {
@@ -322,7 +355,7 @@ impl Run {
             })
         };
         Self {
-            _serial: serial,
+            _slot: slot,
             venue,
             dir,
             config,
