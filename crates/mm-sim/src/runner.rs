@@ -1,0 +1,764 @@
+//! One simulated path: a discrete-event loop over exogenous market events,
+//! command arrivals at the venue, message deliveries, feed batches, funding
+//! settlements and strategy reviews, all on the integer nanosecond clock.
+//!
+//! Reviews are on a time grid (`warmup + k * review_interval`), independent of
+//! when market events happen. At a review the strategy sees only what has
+//! been delivered by then. Commands take effect when they arrive at the
+//! venue; fills of resting own orders happen in the matching engine whenever
+//! the market reaches them, whatever the strategy believes at the time.
+
+use crate::{
+    SimTime,
+    accounting::{Account, ContractSpec, FeeRates, Liquidity, exit_value},
+    book::{Owner, Reject, Side, Submission},
+    delivery::{Message, Network, NetworkConfig, NetworkStats, Path, RejectReason},
+    process::{
+        MarketProcess,
+        adversarial::{Adversarial, AdversarialSpec},
+        qr_hawkes::{QrHawkes, QrHawkesSpec},
+    },
+    strategy::{Intent, Observed, OrderState, OwnOrder, Strategy},
+    venue::{Applied, Diagnostics, Exogenous, Venue, VenueConfig},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use trading_types::Result;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ProcessSpec {
+    /// G1: production QR-Hawkes law (model-consistent checks).
+    ModelConsistent(QrHawkesSpec),
+    /// G3: different model family (adversarial search).
+    Adversarial(AdversarialSpec),
+}
+
+impl ProcessSpec {
+    pub fn build(&self, seed: u64) -> Result<Box<dyn MarketProcess>> {
+        Ok(match self {
+            ProcessSpec::ModelConsistent(s) => Box::new(QrHawkes::new(s, seed)?),
+            ProcessSpec::Adversarial(s) => Box::new(Adversarial::new(s, seed)?),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingEvent {
+    pub at: SimTime,
+    /// Positive: longs pay shorts. 1e-7 units (1 bp = 1000).
+    pub rate_millibp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PathSpec {
+    pub process: ProcessSpec,
+    pub venue: VenueConfig,
+    pub network: NetworkConfig,
+    /// Market-only time before the session starts (the seeded book is not a
+    /// draw from the stationary law).
+    pub warmup_ns: u64,
+    pub duration_ns: u64,
+    pub review_interval_ns: u64,
+    pub book_interval_ns: u64,
+    pub book_levels: usize,
+    pub funding: Vec<FundingEvent>,
+}
+
+impl PathSpec {
+    pub fn validate(&self) -> Result<()> {
+        self.venue.validate()?;
+        self.network.validate()?;
+        if self.duration_ns == 0
+            || self.review_interval_ns == 0
+            || self.book_interval_ns == 0
+            || self.book_levels == 0
+        {
+            return Err("invalid path timing".into());
+        }
+        Ok(())
+    }
+    pub fn session_end(&self) -> SimTime {
+        SimTime(self.warmup_ns + self.duration_ns)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSpec {
+    pub contract: ContractSpec,
+    pub fees: FeeRates,
+    pub start_cash_atoms: i128,
+    pub operating_cost_atoms_per_second: i128,
+}
+
+impl AccountSpec {
+    /// Operating cost over `ns`, rounded up to a whole atom.
+    pub fn operating_cost(&self, ns: u64) -> Result<i128> {
+        let total = self
+            .operating_cost_atoms_per_second
+            .checked_mul(i128::from(ns))
+            .ok_or("operating cost overflow")?;
+        if total < 0 {
+            return Err("negative operating cost".into());
+        }
+        Ok((total + 999_999_999) / 1_000_000_000)
+    }
+}
+
+/// Independent stream seed for (base seed, scenario, path, stream): SplitMix64
+/// of a SHA-256 digest, so different scenarios, paths and streams never share
+/// a sequence.
+pub fn stream_seed(base: u64, scenario: &str, path: u64, stream: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(base.to_le_bytes());
+    h.update(scenario.as_bytes());
+    h.update([0]);
+    h.update(path.to_le_bytes());
+    h.update(stream.as_bytes());
+    let d = h.finalize();
+    let mut z = u64::from_le_bytes(d[..8].try_into().expect("8 bytes"));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+/// Wealth on one path, money atoms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wealth {
+    pub start: i128,
+    pub end_cash: i128,
+    pub exit_proceeds: i128,
+    pub exit_taker_fee: i128,
+    pub operating_cost: i128,
+    /// end_cash + exit_proceeds - exit_taker_fee.
+    pub resolved: i128,
+    /// resolved - start - operating_cost.
+    pub net: i128,
+    pub fees: i128,
+    pub funding: i128,
+    /// Largest fall of executable wealth below the start, over reviews and
+    /// the end (0 if it never fell below).
+    pub max_drawdown: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PathOutcome {
+    pub strategy: String,
+    pub market_seed: u64,
+    pub network_seed: u64,
+    pub wealth: Wealth,
+    pub end_position: i64,
+    pub filled_lots: i64,
+    pub reviews: u64,
+    pub posts: u64,
+    pub cancels: u64,
+    pub rejects: u64,
+    /// Mean age of the delivered book at reviews (review time minus the venue
+    /// time of the snapshot), nanoseconds; None if no book was ever seen.
+    pub mean_book_age_ns: Option<f64>,
+    /// The strategy's delivered view by the session end, and after every
+    /// in-flight private message was delivered.
+    pub delivered_position: i64,
+    pub reconciled_position: i64,
+    pub reconciled_fill_lots: i64,
+    pub diagnostics: Diagnostics,
+    pub network: NetworkStats,
+    /// Statistics of the market path for scenario checks.
+    pub market: MarketStats,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MarketStats {
+    pub start_mid_twice: i64,
+    pub end_mid_twice: i64,
+    /// Sum of squared mid changes between reviews, ticks^2.
+    pub realized_variance: f64,
+    pub mean_depth: f64,
+    pub mean_spread: f64,
+    pub mean_abs_mark_gap: f64,
+    pub traded_lots: i64,
+    pub buy_aggressor_lots: i64,
+}
+
+#[derive(Debug, Clone)]
+enum Item {
+    Review,
+    Publish,
+    Funding(usize),
+    Arrive { client_id: u64, intent: Intent },
+    Deliver(Message),
+    End,
+}
+
+struct Run<'a> {
+    spec: &'a PathSpec,
+    venue: Venue,
+    network: Network,
+    account: Account,
+    observed: Observed,
+    queue: BTreeMap<(SimTime, u64), Item>,
+    seq: u64,
+    client_to_venue: BTreeMap<u64, u64>,
+    venue_to_client: BTreeMap<u64, u64>,
+    next_client_id: u64,
+    out: Counters,
+}
+
+#[derive(Default)]
+struct Counters {
+    reviews: u64,
+    posts: u64,
+    cancels: u64,
+    rejects: u64,
+    book_age_sum: f64,
+    book_age_n: u64,
+    min_wealth: Option<i128>,
+    last_mid_twice: Option<i64>,
+    market: MarketStats,
+    samples: u64,
+}
+
+impl Run<'_> {
+    fn schedule(&mut self, t: SimTime, item: Item) {
+        self.seq += 1;
+        self.queue.insert((t, self.seq), item);
+    }
+
+    fn send(&mut self, path: Path, sent: SimTime, message: Message) -> Result<()> {
+        if let Some(at) = self.network.deliver_at(path, sent)? {
+            self.schedule(at, Item::Deliver(message));
+        }
+        Ok(())
+    }
+
+    fn in_session(&self, t: SimTime) -> bool {
+        t.0 >= self.spec.warmup_ns
+    }
+
+    fn on_applied(&mut self, a: Applied) -> Result<()> {
+        let t = a.time;
+        let mut by_price: BTreeMap<i64, (Side, i64)> = BTreeMap::new();
+        for f in &a.fills {
+            let e = by_price.entry(f.price).or_insert((f.aggressor_side(), 0));
+            e.1 += f.quantity;
+            if self.in_session(t) {
+                self.out.market.traded_lots += f.quantity;
+                if f.aggressor_side() == Side::Bid {
+                    self.out.market.buy_aggressor_lots += f.quantity;
+                }
+            }
+            if f.maker_owner == Owner::Own {
+                let (trade_id, fee, residual) =
+                    self.account
+                        .fill(f.maker_side, f.price, f.quantity, Liquidity::Maker)?;
+                let client_id = *self
+                    .venue_to_client
+                    .get(&f.maker_id)
+                    .ok_or("own fill of an unknown order")?;
+                self.send(
+                    Path::Private,
+                    t,
+                    Message::Fill {
+                        venue_time: t,
+                        client_id,
+                        trade_id,
+                        side: f.maker_side,
+                        price: f.price,
+                        quantity: f.quantity,
+                        fee_atoms: fee,
+                        fee_residual: residual,
+                    },
+                )?;
+            }
+        }
+        for (price, (aggressor, quantity)) in by_price {
+            self.send(
+                Path::Public,
+                t,
+                Message::Trade {
+                    venue_time: t,
+                    aggressor,
+                    price,
+                    quantity,
+                },
+            )?;
+        }
+        if matches!(
+            a.event,
+            Exogenous::Mark { .. } | Exogenous::Reference { .. }
+        ) {
+            let m = Message::Mark {
+                venue_time: t,
+                mark: self.venue.mark,
+                reference: self.venue.reference,
+            };
+            self.send(Path::Public, t, m)?;
+        }
+        Ok(())
+    }
+
+    fn arrive(&mut self, t: SimTime, client_id: u64, intent: Intent) -> Result<()> {
+        let message = match intent {
+            Intent::Post { side, price, lots } => {
+                let id = self.venue.own_id()?;
+                match self
+                    .venue
+                    .book
+                    .submit_limit(id, Owner::Own, side, price, lots, true, t)?
+                {
+                    Submission::Accepted { fills, .. } => {
+                        if !fills.is_empty() {
+                            return Err("post-only order traded on arrival".into());
+                        }
+                        self.client_to_venue.insert(client_id, id);
+                        self.venue_to_client.insert(id, client_id);
+                        Message::Accepted {
+                            venue_time: t,
+                            client_id,
+                        }
+                    }
+                    Submission::Rejected(Reject::PostOnlyWouldCross) => {
+                        self.out.rejects += 1;
+                        Message::Rejected {
+                            venue_time: t,
+                            client_id,
+                            reason: RejectReason::PostOnlyWouldCross,
+                        }
+                    }
+                }
+            }
+            Intent::Cancel { client_id: target } => {
+                let live = self
+                    .client_to_venue
+                    .get(&target)
+                    .and_then(|id| self.venue.book.cancel(*id));
+                match live {
+                    Some(remaining) => Message::Canceled {
+                        venue_time: t,
+                        client_id: target,
+                        remaining,
+                    },
+                    None => Message::CancelRejected {
+                        venue_time: t,
+                        client_id: target,
+                    },
+                }
+            }
+        };
+        self.send(Path::Private, t, message)
+    }
+
+    fn review(&mut self, t: SimTime, strategy: &mut dyn Strategy) -> Result<()> {
+        self.out.reviews += 1;
+        self.observed.now = t;
+        if let Some(b) = &self.observed.book {
+            self.out.book_age_sum += (t.0 - b.venue_time.0.min(t.0)) as f64;
+            self.out.book_age_n += 1;
+        }
+        self.sample_market()?;
+        let w = self.account.executable_wealth(&self.venue.book)?;
+        self.out.min_wealth = Some(self.out.min_wealth.map_or(w, |m| m.min(w)));
+        for intent in strategy.review(&self.observed) {
+            let client_id = match &intent {
+                Intent::Post { side, price, lots } => {
+                    self.out.posts += 1;
+                    let id = self.next_client_id;
+                    self.next_client_id += 1;
+                    self.observed.orders.insert(
+                        id,
+                        OwnOrder {
+                            side: *side,
+                            price: *price,
+                            lots: *lots,
+                            filled: 0,
+                            state: OrderState::Pending,
+                        },
+                    );
+                    id
+                }
+                Intent::Cancel { client_id } => {
+                    let Some(o) = self.observed.orders.get_mut(client_id) else {
+                        return Err("cancel of an order the strategy never sent".into());
+                    };
+                    if o.state == OrderState::Done || o.state == OrderState::CancelPending {
+                        continue;
+                    }
+                    o.state = OrderState::CancelPending;
+                    self.out.cancels += 1;
+                    *client_id
+                }
+            };
+            if let Some(at) = self.network.deliver_at(Path::Request, t)? {
+                self.schedule(at, Item::Arrive { client_id, intent });
+            }
+        }
+        let next = SimTime(t.0 + self.spec.review_interval_ns);
+        if next < self.spec.session_end() {
+            self.schedule(next, Item::Review);
+        }
+        Ok(())
+    }
+
+    fn sample_market(&mut self) -> Result<()> {
+        let (b, a) = self.venue.book.touch()?;
+        let m = &mut self.out.market;
+        if let Some(last) = self.out.last_mid_twice {
+            let d = (b + a - last) as f64 / 2.0;
+            m.realized_variance += d * d;
+        }
+        if self.out.last_mid_twice.is_none() {
+            m.start_mid_twice = b + a;
+        }
+        m.end_mid_twice = b + a;
+        self.out.last_mid_twice = Some(b + a);
+        let n = self.out.samples as f64;
+        let depth = (self.venue.side_depth(Side::Bid) + self.venue.side_depth(Side::Ask)) as f64;
+        m.mean_depth = (m.mean_depth * n + depth) / (n + 1.0);
+        m.mean_spread = (m.mean_spread * n + (a - b) as f64) / (n + 1.0);
+        let gap = (2 * self.venue.mark - b - a).abs() as f64 / 2.0;
+        m.mean_abs_mark_gap = (m.mean_abs_mark_gap * n + gap) / (n + 1.0);
+        self.out.samples += 1;
+        Ok(())
+    }
+
+    fn publish(&mut self, t: SimTime) -> Result<()> {
+        let levels = self.spec.book_levels;
+        let top = |side| -> Vec<(i64, i64)> {
+            self.venue
+                .book
+                .levels(side)
+                .into_iter()
+                .take(levels)
+                .map(|(p, q, _)| (p, q))
+                .collect()
+        };
+        let message = Message::Book {
+            venue_time: t,
+            bids: top(Side::Bid),
+            asks: top(Side::Ask),
+        };
+        self.send(Path::Public, t, message)?;
+        let next = SimTime(t.0 + self.spec.book_interval_ns);
+        if next < self.spec.session_end() {
+            self.schedule(next, Item::Publish);
+        }
+        Ok(())
+    }
+}
+
+/// Run one path of `spec` for `strategy`. The same seeds give the same
+/// exogenous randomness to every strategy (common random numbers); the paths
+/// still differ where the strategies' orders change the book.
+pub fn run_path(
+    spec: &PathSpec,
+    account: &AccountSpec,
+    strategy: &mut dyn Strategy,
+    market_seed: u64,
+    network_seed: u64,
+) -> Result<PathOutcome> {
+    spec.validate()?;
+    let mut process = spec.process.build(market_seed)?;
+    let mut run = Run {
+        spec,
+        venue: Venue::new(&spec.venue)?,
+        network: Network::new(spec.network.clone(), network_seed)?,
+        account: Account::new(
+            account.contract.clone(),
+            account.fees,
+            account.start_cash_atoms,
+        )?,
+        observed: Observed::default(),
+        queue: BTreeMap::new(),
+        seq: 0,
+        client_to_venue: BTreeMap::new(),
+        venue_to_client: BTreeMap::new(),
+        next_client_id: 1,
+        out: Counters::default(),
+    };
+    let end = spec.session_end();
+    run.schedule(SimTime(0), Item::Publish);
+    run.schedule(SimTime(spec.warmup_ns), Item::Review);
+    for (i, f) in spec.funding.iter().enumerate() {
+        if f.at.0 >= spec.warmup_ns && f.at < end {
+            run.schedule(f.at, Item::Funding(i));
+        }
+    }
+    run.schedule(end, Item::End);
+    loop {
+        let (&(t, seq), _) = run.queue.first_key_value().ok_or("empty schedule")?;
+        // One market event at a time: it may schedule deliveries earlier
+        // than the item at the head of the queue.
+        if let Some(applied) = process.step(&mut run.venue, t)? {
+            run.on_applied(applied)?;
+            continue;
+        }
+        let item = run.queue.remove(&(t, seq)).ok_or("schedule changed")?;
+        run.venue.advance(t)?;
+        match item {
+            Item::Review => run.review(t, strategy)?,
+            Item::Publish => run.publish(t)?,
+            Item::Funding(i) => {
+                let rate = spec.funding[i].rate_millibp;
+                let id = format!("funding/{}", t.0);
+                let (delta, residual) = run.account.funding(&id, run.venue.mark, rate)?;
+                run.send(
+                    Path::Private,
+                    t,
+                    Message::Funding {
+                        venue_time: t,
+                        id,
+                        delta_atoms: delta,
+                        residual,
+                    },
+                )?;
+            }
+            Item::Arrive { client_id, intent } => run.arrive(t, client_id, intent)?,
+            Item::Deliver(m) => run.observed.apply(&m),
+            Item::End => break,
+        }
+    }
+    run.sample_market()?;
+    let delivered_position = run.observed.position;
+    // Reconciliation after the session: every in-flight private message.
+    for item in run.queue.values() {
+        if let Item::Deliver(m) = item
+            && !m.is_public()
+        {
+            run.observed.apply(m);
+        }
+    }
+    let position = run.account.position_lots();
+    let exit = exit_value(&run.venue.book, &account.contract, &account.fees, position)?;
+    let end_cash = run.account.cash();
+    let resolved = end_cash + exit.proceeds_atoms - exit.taker_fee_atoms;
+    let operating_cost = account.operating_cost(spec.duration_ns)?;
+    let start = account.start_cash_atoms;
+    let min_wealth = run.out.min_wealth.map_or(resolved, |m| m.min(resolved));
+    let market = run.out.market.clone();
+    Ok(PathOutcome {
+        strategy: strategy.name().into(),
+        market_seed,
+        network_seed,
+        wealth: Wealth {
+            start,
+            end_cash,
+            exit_proceeds: exit.proceeds_atoms,
+            exit_taker_fee: exit.taker_fee_atoms,
+            operating_cost,
+            resolved,
+            net: resolved - start - operating_cost,
+            fees: run.account.fees_atoms,
+            funding: run.account.funding_atoms,
+            max_drawdown: (start - min_wealth).max(0),
+        },
+        end_position: position,
+        filled_lots: run.account.filled_lots,
+        reviews: run.out.reviews,
+        posts: run.out.posts,
+        cancels: run.out.cancels,
+        rejects: run.out.rejects,
+        mean_book_age_ns: (run.out.book_age_n > 0)
+            .then(|| run.out.book_age_sum / run.out.book_age_n as f64),
+        delivered_position,
+        reconciled_position: run.observed.position,
+        reconciled_fill_lots: run.observed.delivered_fill_lots,
+        diagnostics: run.venue.diagnostics.clone(),
+        network: run.network.stats.clone(),
+        market,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::{
+        delivery::{Fault, FaultWindow, Latency},
+        strategy::{Maker, NoTrade},
+    };
+
+    pub(crate) fn venue() -> VenueConfig {
+        VenueConfig {
+            reference: 100_000,
+            best_bid: 99_999,
+            best_ask: 100_001,
+            levels: 6,
+            lots_per_level: 20,
+            window: 12,
+        }
+    }
+
+    pub(crate) fn network(ms: u64) -> NetworkConfig {
+        let l = Latency {
+            fixed_ns: ms * 1_000_000,
+            jitter_mean_ns: ms * 200_000,
+        };
+        NetworkConfig {
+            public: l,
+            private: l,
+            request: l,
+            faults: vec![],
+        }
+    }
+
+    pub(crate) fn spec(seconds: u64) -> PathSpec {
+        PathSpec {
+            process: ProcessSpec::ModelConsistent(QrHawkesSpec::default()),
+            venue: venue(),
+            network: network(5),
+            warmup_ns: 5 * crate::NANOS_PER_SECOND,
+            duration_ns: seconds * crate::NANOS_PER_SECOND,
+            review_interval_ns: 100_000_000,
+            book_interval_ns: 100_000_000,
+            book_levels: 10,
+            funding: vec![],
+        }
+    }
+
+    pub(crate) fn account() -> AccountSpec {
+        AccountSpec {
+            contract: ContractSpec::usdc_linear(),
+            fees: FeeRates::binance_usdc_perpetual(4_000),
+            start_cash_atoms: 0,
+            operating_cost_atoms_per_second: 0,
+        }
+    }
+
+    #[test]
+    fn reviews_follow_the_time_grid() {
+        let s = PathSpec {
+            review_interval_ns: 300_000_000,
+            ..spec(10)
+        };
+        let o = run_path(&s, &account(), &mut NoTrade, 1, 2).unwrap();
+        // k * 0.3 s < 10 s for k = 0..=33.
+        assert_eq!(o.reviews, 34);
+    }
+
+    #[test]
+    fn no_trade_loses_exactly_the_operating_cost() {
+        let a = AccountSpec {
+            operating_cost_atoms_per_second: 1_000,
+            ..account()
+        };
+        let o = run_path(&spec(10), &a, &mut NoTrade, 1, 2).unwrap();
+        assert_eq!(o.filled_lots, 0);
+        assert_eq!(o.wealth.net, -10_000);
+        assert_eq!(o.wealth.operating_cost, 10_000);
+    }
+
+    #[test]
+    fn a_maker_trades_and_its_books_reconcile() {
+        let mut m = Maker::fixed_spread(1, 5);
+        let o = run_path(&spec(30), &account(), &mut m, 3, 4).unwrap();
+        assert!(o.filled_lots > 5, "{o:?}");
+        assert_eq!(o.reconciled_position, o.end_position);
+        assert_eq!(o.reconciled_fill_lots, o.filled_lots);
+        assert!(o.end_position.abs() <= 5);
+        // Maker fee is zero; the only fee is the exit taker fee.
+        assert_eq!(o.wealth.fees, 0);
+        assert_eq!(
+            o.wealth.resolved,
+            o.wealth.end_cash + o.wealth.exit_proceeds - o.wealth.exit_taker_fee
+        );
+        assert_eq!(o.wealth.net, o.wealth.resolved - o.wealth.start);
+        if o.end_position != 0 {
+            assert!(o.wealth.exit_taker_fee > 0);
+        }
+    }
+
+    #[test]
+    fn paths_with_different_seeds_differ_and_equal_seeds_repeat() {
+        let s = spec(20);
+        let a = account();
+        let run = |m, n| run_path(&s, &a, &mut Maker::fixed_spread(1, 5), m, n).unwrap();
+        let x = run(10, 20);
+        assert_eq!(x, run(10, 20));
+        let nets: Vec<i128> = (0..4).map(|k| run(100 + k, 200 + k).wealth.net).collect();
+        assert!(nets.windows(2).any(|w| w[0] != w[1]), "{nets:?}");
+    }
+
+    /// The strategy only sees delivered messages: with every public message
+    /// lost it never learns a touch and never quotes, though the market runs.
+    #[test]
+    fn decisions_use_only_delivered_information() {
+        let mut s = spec(10);
+        s.network.faults.push(FaultWindow {
+            start: SimTime(0),
+            end: SimTime(u64::MAX / 2),
+            fault: Fault::PublicLoss { probability: 1.0 },
+        });
+        let o = run_path(&s, &account(), &mut Maker::fixed_spread(1, 5), 1, 2).unwrap();
+        assert_eq!(o.posts, 0);
+        assert!(o.diagnostics.exogenous_events > 100);
+    }
+
+    /// Latency changes what the strategy sees and therefore what it does.
+    #[test]
+    fn latency_changes_information_and_outcomes() {
+        let fast = spec(30);
+        let slow = PathSpec {
+            network: network(150),
+            ..spec(30)
+        };
+        let a = account();
+        let f = run_path(&fast, &a, &mut Maker::fixed_spread(1, 5), 7, 8).unwrap();
+        let s = run_path(&slow, &a, &mut Maker::fixed_spread(1, 5), 7, 8).unwrap();
+        assert!(s.mean_book_age_ns.unwrap() > f.mean_book_age_ns.unwrap() + 50e6);
+        assert_ne!((f.posts, f.wealth.net), (s.posts, s.wealth.net));
+        assert!(s.rejects + s.cancels > 0);
+    }
+
+    #[test]
+    fn an_outage_holds_private_messages_until_it_ends() {
+        let mut s = spec(20);
+        s.network.faults.push(FaultWindow {
+            start: SimTime(8 * crate::NANOS_PER_SECOND),
+            end: SimTime(14 * crate::NANOS_PER_SECOND),
+            fault: Fault::Outage,
+        });
+        let o = run_path(&s, &account(), &mut Maker::fixed_spread(1, 5), 5, 6).unwrap();
+        assert!(o.network.held_by_outage > 0);
+        assert!(o.network.lost > 0);
+        assert_eq!(o.reconciled_position, o.end_position);
+    }
+
+    /// Funding is a cash flow on the position at the settlement time: with
+    /// the same seeds, the run with a funding rate differs from the run with
+    /// a zero rate by exactly the booked funding, and positive rates charge
+    /// longs.
+    #[test]
+    fn funding_moves_cash_of_a_positioned_account() {
+        // A zero-rate settlement keeps the network draws aligned.
+        let mut base = spec(20);
+        base.funding.push(FundingEvent {
+            at: SimTime(15 * crate::NANOS_PER_SECOND),
+            rate_millibp: 0,
+        });
+        let mut funded = base.clone();
+        funded.funding[0].rate_millibp = 10_000;
+        let mut charged = 0;
+        for seed in 0..6 {
+            let mut m1 = Maker::inventory_sensitive(1, 5, 0.0);
+            let mut m2 = Maker::inventory_sensitive(1, 5, 0.0);
+            let with = run_path(&funded, &account(), &mut m1, seed, seed + 50).unwrap();
+            let without = run_path(&base, &account(), &mut m2, seed, seed + 50).unwrap();
+            assert_eq!(with.wealth.net - without.wealth.net, with.wealth.funding);
+            if with.wealth.funding != 0 {
+                charged += 1;
+            }
+        }
+        assert!(charged > 0);
+        let flat = run_path(&funded, &account(), &mut NoTrade, 1, 2).unwrap();
+        assert_eq!(flat.wealth.funding, 0);
+    }
+
+    #[test]
+    fn stream_seeds_are_distinct() {
+        let a = stream_seed(1, "s", 0, "market");
+        assert_ne!(a, stream_seed(1, "s", 1, "market"));
+        assert_ne!(a, stream_seed(1, "s", 0, "network"));
+        assert_ne!(a, stream_seed(1, "t", 0, "market"));
+        assert_ne!(a, stream_seed(2, "s", 0, "market"));
+        assert_eq!(a, stream_seed(1, "s", 0, "market"));
+    }
+}

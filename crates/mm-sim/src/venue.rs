@@ -67,7 +67,7 @@ pub struct Applied {
     pub fills: Vec<Fill>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VenueConfig {
     /// Initial official reference (index) price, ticks.
     pub reference: i64,
