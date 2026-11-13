@@ -126,6 +126,21 @@ mod tests {
         assert!(!out.record.verdict.production_policy_evaluated);
     }
 
+    /// Every result carries the closed-world counters of its own paths.
+    #[test]
+    fn results_report_closed_world_counters() {
+        let out = run_experiment(&config(3)).unwrap();
+        for (r, paths) in out.record.results.iter().zip(&out.outcomes) {
+            let sum = |f: fn(&crate::venue::Diagnostics) -> i64| {
+                paths.iter().map(|o| f(&o.diagnostics)).sum::<i64>()
+            };
+            assert_eq!(r.diagnostics.market_order_lots, sum(|d| d.market_order_lots));
+            assert_eq!(r.diagnostics.pruned_external_lots, sum(|d| d.pruned_external_lots));
+            assert_eq!(r.diagnostics.truncated_lots, sum(|d| d.truncated_lots));
+            assert!(r.diagnostics.market_order_lots > 0);
+        }
+    }
+
     #[test]
     fn one_path_never_establishes_anything() {
         let out = run_experiment(&config(1)).unwrap();

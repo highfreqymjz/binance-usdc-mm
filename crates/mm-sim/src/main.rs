@@ -65,6 +65,16 @@ fn run() -> Result<(), String> {
                 usdc(s.worst_net as f64),
                 s.mean_filled_lots
             );
+            let d = &s.diagnostics;
+            println!(
+                "  {:<20} closed world: market lots {} pruned {} truncated {} crossing adds {} unfilled {}",
+                "",
+                d.market_order_lots,
+                d.pruned_external_lots,
+                d.truncated_lots,
+                d.crossing_external_limits,
+                d.unfilled_market_lots
+            );
         }
         for p in &r.paired {
             println!(

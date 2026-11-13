@@ -21,6 +21,9 @@ pub const EXTERNAL_ID_BASE: u64 = 1 << 48;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostics {
     pub exogenous_events: u64,
+    /// Lots requested by exogenous market orders, before any cut: the base
+    /// against which the other counters are judged.
+    pub market_order_lots: i64,
     /// External limits that crossed on arrival and were matched.
     pub crossing_external_limits: u64,
     /// Market-order lots that found no resting liquidity (IOC remainder).
@@ -30,6 +33,18 @@ pub struct Diagnostics {
     /// Lots cut from exogenous events that would have emptied a side of the
     /// book (the simulated world keeps at least one lot per side).
     pub truncated_lots: i64,
+}
+
+impl Diagnostics {
+    /// Add another run's counters (for totals over paths).
+    pub fn add(&mut self, other: &Diagnostics) {
+        self.exogenous_events += other.exogenous_events;
+        self.market_order_lots += other.market_order_lots;
+        self.crossing_external_limits += other.crossing_external_limits;
+        self.unfilled_market_lots += other.unfilled_market_lots;
+        self.pruned_external_lots += other.pruned_external_lots;
+        self.truncated_lots += other.truncated_lots;
+    }
 }
 
 /// One exogenous change, as applied.
@@ -186,7 +201,10 @@ impl Venue {
     /// Cut an exogenous event so it cannot remove the last external lot of a
     /// side: the simulated world has no liquidity outside the book to fall
     /// back on, and own orders alone (which the strategy may cancel) must not
-    /// be all that defines the touch. Cut lots are counted.
+    /// be all that defines the touch. Cut lots are counted. This is not a
+    /// rare backstop everywhere: in G3 the snipes sweep whole levels and
+    /// the cut is 3-18% of the market-order lots (per-scenario amounts are
+    /// reported and bounded, see `scenarios`).
     fn keep_both_sides(&mut self, event: Exogenous) -> Exogenous {
         let cut = |this: &mut Self, wanted: i64, allowed: i64| {
             let q = wanted.min(allowed.max(0));
@@ -262,6 +280,9 @@ impl Venue {
     pub fn apply(&mut self, time: SimTime, event: Exogenous, rng: &mut Random) -> Result<Applied> {
         self.advance(time)?;
         self.diagnostics.exogenous_events += 1;
+        if let Exogenous::Market { quantity, .. } = &event {
+            self.diagnostics.market_order_lots += quantity;
+        }
         let event = self.keep_both_sides(event);
         let mut fills = Vec::new();
         match &event {

@@ -6,7 +6,9 @@
 //! value (published as the official reference and mark price) jumps; while
 //! the touch is stale relative to it, informed traders snipe the stale side
 //! by sweeping the whole best level, own orders included (the venue keeps
-//! the last lot of a side, see `venue::Diagnostics::truncated_lots`). Cancellations are
+//! the last lot of a side, see `venue::Diagnostics::truncated_lots`; this cut
+//! is a regular part of G3, 3-18% of the market-order lots, not a rare
+//! backstop). Cancellations are
 //! per resting external lot (rate proportional to queue length), so depth
 //! has a stationary distribution. All rates are per second.
 

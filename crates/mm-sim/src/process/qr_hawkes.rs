@@ -25,6 +25,12 @@
 //! there (IOC). External liquidity more than `window` ticks behind the touch
 //! is outside the modelled window and pruned (the production model is a
 //! local model with declared coverage; the simulator needs a closed world).
+//! Pruning is not rare: when the book trends it leaves liquidity behind, and
+//! in the rally and decline scenarios the pruned lots are 30-45% of the
+//! market-order lots. Those lots would still be on the production book and
+//! in its log-depth features, so G1 is the production law up to these
+//! closed-world rules, whose amounts every result reports and a test bounds
+//! per scenario (`scenarios`).
 //! Cancellation odds by age and queue rank are zero here, for which the
 //! simulator's uniform lot sampling is the exact production law.
 //!

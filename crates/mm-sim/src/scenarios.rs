@@ -329,6 +329,69 @@ mod tests {
         assert!(drift(&adv) > drift(&normal) + 5.0);
     }
 
+    /// Largest share of the requested market-order lots that the closed
+    /// world may prune (external lots that fell more than `window` ticks
+    /// behind the touch) and truncate (lots cut so a side keeps one
+    /// external lot), per scenario, over 3 paths x 60 s for no trade and
+    /// the fixed-spread maker together. Measured values at the time of
+    /// writing are in the comments; the limits leave about 1.5-2x room.
+    /// Neither rule is rare in the trend scenarios: there the moving book
+    /// leaves a third or more of the flow's size behind the window, and in
+    /// G3 the snipes are cut by the keep-a-lot rule.
+    fn closed_world_limits(id: &str) -> (f64, f64) {
+        match id {
+            // pruned 7%, truncated 0
+            "normal" | "funding_window" | "latency_spike" | "outage" | "public_loss"
+            | "reorder" => (0.15, 0.01),
+            // pruned 28-36%, truncated 0.3%
+            "rally" => (0.6, 0.02),
+            // pruned 41-46%, truncated 0.7-1.1%
+            "decline" => (0.7, 0.03),
+            // pruned 5-10%, truncated 0.1-0.2%
+            "high_volatility" => (0.2, 0.01),
+            // pruned 3-14%, truncated 0.2%
+            "order_flow_imbalance" => (0.25, 0.01),
+            // pruned 4-7%, truncated 1-2%
+            "liquidity_drought" => (0.15, 0.04),
+            // pruned 4-12%, truncated 0.1%
+            "mark_divergence" => (0.25, 0.01),
+            // pruned 2-5%, truncated 2.6-4%
+            "adversarial" => (0.1, 0.08),
+            // pruned 23%, truncated 12-18%
+            "adversarial_trend" => (0.4, 0.3),
+            other => panic!("no closed-world limits for scenario {other}"),
+        }
+    }
+
+    /// Where the venue applies closed-world rules the generating law does
+    /// not define, the amounts are reported per scenario and bounded by
+    /// that scenario's own limit; crossing adds stay under 1% of the market
+    /// flow and no market-order lot goes unfilled (the keep-a-lot rule cuts
+    /// a market order before it could exhaust a side).
+    #[test]
+    fn closed_world_rules_stay_within_per_scenario_limits() {
+        for s in matrix(60) {
+            let mut total = crate::venue::Diagnostics::default();
+            for maker in [false, true] {
+                for o in runs(&s, 3, maker) {
+                    total.add(&o.diagnostics);
+                }
+            }
+            let base = total.market_order_lots as f64;
+            assert!(base > 1_000.0, "{}: {total:?}", s.id);
+            let (pruned, truncated) = closed_world_limits(&s.id);
+            let share = |x: i64| x as f64 / base;
+            assert!(share(total.pruned_external_lots) < pruned, "{}: {total:?}", s.id);
+            assert!(share(total.truncated_lots) < truncated, "{}: {total:?}", s.id);
+            assert!(
+                (total.crossing_external_limits as f64) < 0.01 * base,
+                "{}: {total:?}",
+                s.id
+            );
+            assert_eq!(total.unfilled_market_lots, 0, "{}: {total:?}", s.id);
+        }
+    }
+
     /// Fault scenarios change delivery, and through it what a maker sees.
     #[test]
     fn fault_scenarios_change_delivery() {

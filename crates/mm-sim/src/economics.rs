@@ -12,6 +12,7 @@
 
 use crate::{
     runner::PathOutcome,
+    venue::Diagnostics,
     stats::{Conclusion, Summary, lower_bound, paired_lower_bound, summarize},
 };
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,9 @@ pub struct StrategyResult {
     pub mean_filled_lots: f64,
     pub mean_fees: f64,
     pub mean_funding: f64,
+    /// Closed-world counters summed over the paths (see
+    /// `venue::Diagnostics`), reported with every result.
+    pub diagnostics: Diagnostics,
 }
 
 impl StrategyResult {
@@ -57,6 +61,10 @@ impl StrategyResult {
                 .map(|o| o.wealth.funding as f64)
                 .sum::<f64>()
                 / n,
+            diagnostics: outcomes.iter().fold(Diagnostics::default(), |mut d, o| {
+                d.add(&o.diagnostics);
+                d
+            }),
             nets,
         })
     }
