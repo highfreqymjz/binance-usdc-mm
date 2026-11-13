@@ -71,6 +71,13 @@ pub struct Report {
     /// holdout value of that frozen policy; the root is chosen on the latter.
     #[serde(default)]
     pub roots: Vec<RootValue>,
+    /// The status-quo root (empty plan) every other root is compared with.
+    #[serde(default)]
+    pub baseline: String,
+    /// Paired holdout improvement of the selected root over `baseline`;
+    /// None when the baseline is retained.
+    #[serde(default)]
+    pub improvement: Option<Improvement>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RootValue {
@@ -111,18 +118,184 @@ pub(crate) fn root_values(
     }
     Ok(out)
 }
-/// Highest independent value among roots whose holdout paths are all inside
-/// the frozen policy's support; None when no root is fully supported.
-pub(crate) fn best_root(roots: &[RootValue]) -> Option<&RootValue> {
-    roots
-        .iter()
-        .filter(|r| r.holdout.unsupported_paths == 0)
-        .filter_map(|r| r.holdout.objective_usdc.map(|v| (v, r)))
-        .fold(None, |best: Option<(f64, &RootValue)>, (v, r)| match best {
-            Some((b, _)) if b >= v => best,
-            _ => Some((v, r)),
-        })
-        .map(|(_, r)| r)
+/// Family-wise one-sided error of replacing the status quo: the probability
+/// that some challenger with true paired improvement <= 0 is selected is at
+/// most this (Bonferroni over the declared challengers, normal approximation
+/// to the paired mean).
+pub const SELECTION_FAMILY_ERROR: f64 = 0.025;
+/// Standard normal quantile (Acklam's rational approximation, relative error
+/// below 1.2e-9 on (0, 1)).
+fn normal_quantile(p: f64) -> Result<f64> {
+    if !p.is_finite() || p <= 0.0 || p >= 1.0 {
+        return Err("normal quantile outside (0, 1)".into());
+    }
+    const A: [f64; 6] = [
+        -3.969683028665376e1,
+        2.209460984245205e2,
+        -2.759285104469687e2,
+        1.38357751867269e2,
+        -3.066479806614716e1,
+        2.506628277459239,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e1,
+        1.615858368580409e2,
+        -1.556989798598866e2,
+        6.680131188771972e1,
+        -1.328068155288572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-3,
+        -3.223964580411365e-1,
+        -2.400758277161838,
+        -2.549732539343734,
+        4.374664141464968,
+        2.938163982698783,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-3,
+        3.224671290700398e-1,
+        2.445134137142996,
+        3.754408661907416,
+    ];
+    let tail = |q: f64| {
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    };
+    Ok(if p < 0.02425 {
+        tail((-2.0 * p.ln()).sqrt())
+    } else if p > 1.0 - 0.02425 {
+        -tail((-2.0 * (-p).ln_1p()).sqrt())
+    } else {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    })
+}
+/// z such that a challenger replaces the status quo only when its paired
+/// holdout improvement exceeds z standard errors:
+/// z = Phi^-1(1 - SELECTION_FAMILY_ERROR / challengers).
+pub fn standard_errors_required(challengers: usize) -> Result<f64> {
+    if challengers == 0 {
+        return Err("no challenger to compare".into());
+    }
+    normal_quantile(1.0 - SELECTION_FAMILY_ERROR / challengers as f64)
+}
+/// Standard error of the weighted holdout mean sum_i w_i y_i, where the paths
+/// of hypothesis h are S_h i.i.d. seeds of equal weight w_h / S_h:
+///   Var = sum_h w_h^2 sigma_h^2 / S_h,  sigma_h^2 estimated with S_h - 1.
+/// None when some hypothesis has fewer than two paths (not estimable).
+fn weighted_standard_error(paths: &[(usize, f64, f64)]) -> Option<f64> {
+    let mut groups: BTreeMap<usize, (f64, Vec<f64>)> = BTreeMap::new();
+    for (h, w, y) in paths {
+        let g = groups.entry(*h).or_insert((*w, Vec::new()));
+        if (g.0 - w).abs() > 1e-12 * w.abs().max(1.0) {
+            return None;
+        }
+        g.1.push(*y);
+    }
+    let mut variance = 0.0;
+    for (w, ys) in groups.values() {
+        let n = ys.len() as f64;
+        if ys.len() < 2 {
+            return None;
+        }
+        let mean = ys.iter().sum::<f64>() / n;
+        let s2 = ys.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        // w = w_h / S_h, so w_h^2 sigma^2 / S_h = (n w)^2 s2 / n.
+        variance += (n * w).powi(2) * s2 / n;
+    }
+    (variance.is_finite() && !groups.is_empty()).then(|| variance.sqrt())
+}
+/// Paired improvement of `challenger` over `baseline` on common holdout
+/// paths (same hypothesis, seed and weight in the same order), as
+/// (mean, standard error). The paired differences d_i = y_i^c - y_i^b are
+/// i.i.d. over seeds within a hypothesis whatever the coupling between the two
+/// rollouts, so `weighted_standard_error` applies to them. None when either is
+/// not fully supported or the error is not estimable.
+pub fn paired_improvement(challenger: &Holdout, baseline: &Holdout) -> Result<Option<(f64, f64)>> {
+    if challenger.unsupported_paths != 0
+        || baseline.unsupported_paths != 0
+        || challenger.objective_usdc.is_none()
+        || baseline.objective_usdc.is_none()
+    {
+        return Ok(None);
+    }
+    if challenger.paths.len() != baseline.paths.len() {
+        return Err("holdout paths are not paired".into());
+    }
+    let mut d = Vec::with_capacity(baseline.paths.len());
+    let mut mean = 0.0;
+    for (c, b) in challenger.paths.iter().zip(&baseline.paths) {
+        if c.hypothesis != b.hypothesis || c.seed != b.seed || c.weight != b.weight {
+            return Err("holdout paths are not paired".into());
+        }
+        mean += b.weight * (c.objective_usdc - b.objective_usdc);
+        d.push((b.hypothesis, b.weight, c.objective_usdc - b.objective_usdc));
+    }
+    Ok(weighted_standard_error(&d).map(|se| (mean, se)))
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Improvement {
+    pub baseline: String,
+    /// Holdout mean of (selected - baseline) on common paths.
+    pub difference_usdc: f64,
+    pub standard_error_usdc: f64,
+    /// The replacement rule: difference > standard_errors_required * SE.
+    pub standard_errors_required: f64,
+}
+/// Choose between the status quo `roots[baseline]` and the other roots.
+///
+/// Selecting the maximum of K noisy holdout means is itself biased:
+/// E[max_k V_hat_k] >= max_k E[V_hat_k], so the winner's reported value is
+/// optimistic and a worse root wins often when holdout samples are few. A
+/// challenger therefore replaces the baseline only when its paired
+/// improvement D_hat over the baseline satisfies D_hat - z SE(D_hat) > 0
+/// with z = `standard_errors_required(K - 1)`; among those, the largest
+/// lower bound D_hat - z SE wins. A challenger with any unsupported holdout
+/// path, or without an estimable error, is not comparable and never wins.
+/// Returns the selected index and its improvement (None: baseline kept).
+pub fn select_root(roots: &[RootValue], baseline: usize) -> Result<(usize, Option<Improvement>)> {
+    let base = roots.get(baseline).ok_or("missing baseline root")?;
+    if roots.len() == 1 {
+        return Ok((baseline, None));
+    }
+    let z = standard_errors_required(roots.len() - 1)?;
+    let mut best: Option<(f64, usize, Improvement)> = None;
+    for (i, r) in roots.iter().enumerate() {
+        if i == baseline {
+            continue;
+        }
+        let Some((mean, se)) = paired_improvement(&r.holdout, &base.holdout)? else {
+            continue;
+        };
+        let lower = mean - z * se;
+        if lower > 0.0 && best.as_ref().is_none_or(|(b, _, _)| lower > *b) {
+            best = Some((
+                lower,
+                i,
+                Improvement {
+                    baseline: base.action.clone(),
+                    difference_usdc: mean,
+                    standard_error_usdc: se,
+                    standard_errors_required: z,
+                },
+            ));
+        }
+    }
+    Ok(match best {
+        Some((_, i, improvement)) => (i, Some(improvement)),
+        None => (baseline, None),
+    })
+}
+/// The status-quo root: the first root candidate whose plan sends nothing.
+pub fn status_quo_root(r: &Request) -> Result<&str> {
+    r.actions
+        .first()
+        .and_then(|a| a.iter().find(|c| c.plan.commands.is_empty()))
+        .map(|c| c.id.as_str())
+        .ok_or_else(|| "missing status-quo root (empty plan) for paired selection".into())
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Holdout {
@@ -131,6 +304,21 @@ pub struct Holdout {
     /// None if any validation path has missing policy support. No selective mean.
     pub objective_usdc: Option<f64>,
     pub risk_frequency: Option<f64>,
+    /// Standard error of `objective_usdc` (see `weighted_standard_error`).
+    #[serde(default)]
+    pub standard_error_usdc: Option<f64>,
+    /// Every supported path, in (hypothesis, seed) order, for paired
+    /// comparisons on common random numbers.
+    #[serde(default)]
+    pub paths: Vec<HoldoutPath>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HoldoutPath {
+    pub hypothesis: usize,
+    pub seed: u64,
+    /// Posterior weight of the hypothesis divided by the holdout seed count.
+    pub weight: f64,
+    pub objective_usdc: f64,
 }
 #[derive(Clone)]
 struct Scenario {
@@ -588,26 +776,26 @@ pub struct CompiledTree {
 
 pub fn solve(model: &HiddenModel, belief: &Belief, r: &Request, budget: &Budget) -> Result<Report> {
     let tree = compile(model, belief, r, budget)?;
-    let in_sample = tree.problem.solve()?;
     let mut rollouts = tree.rollouts;
     let roots = root_values(&tree.problem, |p, s| {
         assess(model, belief, r, budget, p, s, &mut rollouts)
     })?;
-    // Fall back to the in-sample root only to report its (unsupported)
-    // holdout: root_plan refuses any proposal with unsupported holdout paths.
-    let selected = best_root(&roots)
-        .or_else(|| {
-            roots
-                .iter()
-                .find(|v| in_sample.action[0].as_ref() == Some(&v.action))
-        })
-        .ok_or("no root action")?;
+    // The status quo is kept unless a challenger is significantly better on
+    // paired holdout paths. An unsupported baseline holdout is reported as
+    // such and root_plan refuses the report.
+    let baseline = status_quo_root(r)?.to_owned();
+    let base = roots
+        .iter()
+        .position(|v| v.action == baseline)
+        .ok_or("status-quo root rejected by the tree")?;
+    let (index, improvement) = select_root(&roots, base)?;
+    let selected = &roots[index];
     let (solution, holdout) = (selected.solution.clone(), selected.holdout.clone());
     Ok(Report {
         kernel_sha256: model.fingerprint()?, belief_sha256: hash(belief)?,
         request_sha256: hash(r)?, problem: tree.problem, solution,
-        rejected: tree.rejected, rollouts, holdout, roots,
-        semantics: "empirical scheduled-observation tree; root chosen on independent holdout value of its frozen continuation; in-sample values are optimistic; no statistical certificate".into(),
+        rejected: tree.rejected, rollouts, holdout, roots, baseline, improvement,
+        semantics: "empirical scheduled-observation tree; status-quo root replaced only by a significant paired holdout improvement of a frozen continuation; in-sample values are optimistic; no statistical certificate".into(),
     })
 }
 
@@ -625,6 +813,8 @@ pub(crate) fn assess(
         unsupported_paths: 0,
         objective_usdc: None,
         risk_frequency: None,
+        standard_error_usdc: None,
+        paths: Vec::new(),
     };
     let mut objective = 0.0;
     let mut risk = 0.0;
@@ -695,6 +885,12 @@ pub(crate) fn assess(
             result.supported_paths += 1;
             let weight = h.weight / r.holdout_seeds.len() as f64;
             objective += weight * path.objective;
+            result.paths.push(HoldoutPath {
+                hypothesis,
+                seed: *seed,
+                weight,
+                objective_usdc: path.objective,
+            });
             if path.maximum_loss > r.risk_loss_usdc || path.minimum_margin_headroom < 0.0 {
                 risk += weight;
             }
@@ -703,6 +899,12 @@ pub(crate) fn assess(
     if result.unsupported_paths == 0 {
         result.objective_usdc = Some(objective);
         result.risk_frequency = Some(risk);
+        let paths: Vec<_> = result
+            .paths
+            .iter()
+            .map(|p| (p.hypothesis, p.weight, p.objective_usdc))
+            .collect();
+        result.standard_error_usdc = weighted_standard_error(&paths);
     }
     Ok(result)
 }
@@ -781,6 +983,161 @@ pub fn observation_key(r: &Request, d: &Delivered) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::joint::numeric::Random;
+
+    /// A holdout with S paths of one hypothesis and the given objectives.
+    fn sampled(values: &[f64]) -> Holdout {
+        let w = 1.0 / values.len() as f64;
+        let paths: Vec<HoldoutPath> = values
+            .iter()
+            .enumerate()
+            .map(|(i, y)| HoldoutPath {
+                hypothesis: 0,
+                seed: 1000 + i as u64,
+                weight: w,
+                objective_usdc: *y,
+            })
+            .collect();
+        let objective = values.iter().sum::<f64>() * w;
+        let triples: Vec<_> = paths
+            .iter()
+            .map(|p| (p.hypothesis, p.weight, p.objective_usdc))
+            .collect();
+        Holdout {
+            supported_paths: values.len(),
+            unsupported_paths: 0,
+            objective_usdc: Some(objective),
+            risk_frequency: Some(0.0),
+            standard_error_usdc: weighted_standard_error(&triples),
+            paths,
+        }
+    }
+    /// An exactly known value (no sampling error is estimable).
+    fn exact(value: f64) -> Holdout {
+        Holdout {
+            supported_paths: 1,
+            unsupported_paths: 0,
+            objective_usdc: Some(value),
+            risk_frequency: Some(0.0),
+            standard_error_usdc: None,
+            paths: vec![],
+        }
+    }
+    fn root(action: &str, in_sample: f64, holdout: Holdout) -> RootValue {
+        RootValue {
+            action: action.into(),
+            in_sample_usdc: in_sample,
+            holdout,
+            solution: Solution {
+                value_usdc: vec![in_sample],
+                action: vec![Some(action.into())],
+                path_hit_probability_upper_bound: vec![0.0],
+            },
+        }
+    }
+
+    /// Review counterexample for the residual winner's curse. Keep is worth
+    /// exactly 0. Post is followed by a review whose key (8 groups, 64
+    /// in-sample scenarios) is independent of the holding payoff
+    /// X in {+1 (0.45), -1.3 (0.55)}; the frozen continuation holds in the
+    /// groups whose in-sample mean exceeds the cancel value -0.05, so its true
+    /// value is mean_g (hold_g ? -0.265 : -0.05) < 0. With S = 16 holdout
+    /// paths, taking the larger holdout mean picks post in about 23% of draws
+    /// and its reported value is biased up by about +0.047 (independent python
+    /// check: 23.2%, +0.0469). The paired gate D_hat > z SE (z = 1.96 for one
+    /// challenger) must pick post in under 2% of draws, with selection bias
+    /// E[(V_hat_sel - V_sel)] below 0.01 (python: 0.44%, +0.002).
+    #[test]
+    fn paired_gate_removes_the_holdout_winners_curse() {
+        let mut rng = Random::new(17);
+        let draw = |rng: &mut Random| if rng.uniform() < 0.45 { 1.0 } else { -1.3 };
+        let (s, groups, reps) = (16usize, 8usize, 4000usize);
+        let (mut wrong, mut bias, mut counted) = (0usize, 0.0, 0usize);
+        for _ in 0..reps {
+            let mut sums = vec![(0.0, 0usize); groups];
+            for _ in 0..64 {
+                let g = (rng.uniform() * groups as f64) as usize;
+                sums[g].0 += draw(&mut rng);
+                sums[g].1 += 1;
+            }
+            if sums.iter().any(|g| g.1 == 0) {
+                continue;
+            }
+            let hold: Vec<bool> = sums.iter().map(|g| g.0 / g.1 as f64 > -0.05).collect();
+            let truth: f64 = hold
+                .iter()
+                .map(|h| if *h { -0.265 } else { -0.05 })
+                .sum::<f64>()
+                / groups as f64;
+            let values: Vec<f64> = (0..s)
+                .map(|_| {
+                    let g = (rng.uniform() * groups as f64) as usize;
+                    let x = draw(&mut rng);
+                    if hold[g] { x } else { -0.05 }
+                })
+                .collect();
+            let roots = vec![
+                root("keep", 0.0, sampled(&vec![0.0; s])),
+                root("post", 0.4, sampled(&values)),
+            ];
+            let (i, improvement) = select_root(&roots, 0).unwrap();
+            counted += 1;
+            if i == 1 {
+                wrong += 1;
+                bias += roots[1].holdout.objective_usdc.unwrap() - truth;
+                let d = improvement.unwrap();
+                assert!(d.difference_usdc > d.standard_errors_required * d.standard_error_usdc);
+            } else {
+                assert!(improvement.is_none());
+            }
+        }
+        let rate = wrong as f64 / counted as f64;
+        let bias = bias / counted as f64;
+        assert!(counted > reps / 2);
+        assert!(rate < 0.02, "post selected in {rate} of draws");
+        assert!(bias.abs() < 0.01, "selection bias {bias}");
+    }
+
+    /// Two challengers whose in-sample order is the reverse of their holdout
+    /// order: `a` looks best in sample, `b` is clearly best on holdout. The
+    /// choice must follow the paired holdout improvement, and the reported
+    /// standard error must be the paired one.
+    #[test]
+    fn root_choice_follows_paired_holdout_not_in_sample_order() {
+        let base = sampled(&[0.0, 0.1, -0.1, 0.05, -0.05, 0.0, 0.1, -0.1]);
+        let shift = |by: f64| {
+            sampled(
+                &base
+                    .paths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| p.objective_usdc + by + if i % 2 == 0 { 0.01 } else { -0.01 })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let roots = vec![
+            root("keep", 0.0, base.clone()),
+            root("a", 5.0, shift(0.02)),
+            root("b", 1.0, shift(0.5)),
+        ];
+        let (i, improvement) = select_root(&roots, 0).unwrap();
+        assert_eq!(roots[i].action, "b");
+        let d = improvement.unwrap();
+        assert!((d.difference_usdc - 0.5).abs() < 1e-12);
+        // Paired differences are 0.5 +- 0.01: SE = sqrt(s2 / 8).
+        let s2 = 8.0 * 0.01_f64.powi(2) / 7.0;
+        assert!((d.standard_error_usdc - (s2 / 8.0).sqrt()).abs() < 1e-12);
+        assert!((d.standard_errors_required - standard_errors_required(2).unwrap()).abs() < 1e-15);
+        // z for two challengers: Phi^-1(1 - 0.0125) = 2.2414.
+        assert!((d.standard_errors_required - 2.241_402_727).abs() < 1e-6);
+        assert!((standard_errors_required(1).unwrap() - 1.959_963_985).abs() < 1e-6);
+        // An unsupported challenger never wins, however large its mean.
+        let mut broken = shift(10.0);
+        broken.unsupported_paths = 1;
+        broken.objective_usdc = None;
+        let roots = vec![root("keep", 0.0, base), root("c", 0.0, broken)];
+        assert_eq!(select_root(&roots, 0).unwrap().0, 0);
+    }
 
     /// Review counterexample. Root: keep (value 0) or post. After posting,
     /// a review observes a key independent of the holding payoff
@@ -889,16 +1246,23 @@ mod tests {
                     })
                     .sum()
             };
-            Ok(Holdout {
-                supported_paths: 1,
-                unsupported_paths: 0,
-                objective_usdc: Some(value),
-                risk_frequency: Some(0.0),
-            })
+            Ok(exact(value))
         };
         let roots = root_values(&problem, truth).unwrap();
-        let best = best_root(&roots).unwrap();
-        assert_eq!(best.action, "keep");
+        let (best, _) = select_root(&roots, 0).unwrap();
+        assert_eq!(roots[best].action, "keep");
+        // Without the paired gate the highest holdout value wins; that is
+        // still keep here because the values are exact.
+        let by_value = roots
+            .iter()
+            .max_by(|a, b| {
+                a.holdout
+                    .objective_usdc
+                    .unwrap()
+                    .total_cmp(&b.holdout.objective_usdc.unwrap())
+            })
+            .unwrap();
+        assert_eq!(by_value.action, "keep");
         let post = roots.iter().find(|r| r.action == "post").unwrap();
         assert!(post.in_sample_usdc > 0.2 && post.holdout.objective_usdc.unwrap() < 0.0);
     }
