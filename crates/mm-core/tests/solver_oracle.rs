@@ -328,6 +328,7 @@ fn finite_program(
         risk_budgets: vec![],
         memory: vec![],
         joint_wealth: vec![],
+        adverse_selection: None,
         domain: Domain {
             axes: vec![REFERENCE_AXIS.to_vec()],
             modes,
@@ -750,6 +751,7 @@ fn program_c(cells: usize, dt: f64) -> Program {
         risk_budgets: vec![],
         memory: vec![],
         joint_wealth: vec![],
+        adverse_selection: None,
         domain: Domain {
             axes: vec![(0..=cells).map(|j| j as f64 / cells as f64).collect()],
             modes: 1,
