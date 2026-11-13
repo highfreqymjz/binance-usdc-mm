@@ -86,6 +86,7 @@ fn program() -> Program {
             mode_signatures: vec!["a".repeat(64)],
             observation: vec![],
         },
+        baseline_action: "keep".into(),
         expires_ns: 1_000_000_000,
         maximum_review_seconds: 0.01,
     }
@@ -649,7 +650,17 @@ fn scheduled_batch_is_a_joint_probability_law_with_no_poisson_clock() {
     let artifact = p.compile().unwrap().artifact;
     let decision = artifact
         .value
-        .decide(&artifact.model, 0., &state, 0.02)
+        .decide(
+            &artifact.model,
+            0.,
+            &state,
+            0.02,
+            &mm_core::joint::qvi::Gate {
+                baseline: &artifact.baseline_action,
+                epsilon_difference: None,
+                increases_risk: &|_: &str| Ok(false),
+            },
+        )
         .unwrap();
     assert!((decision.value + 1.).abs() < 1e-10);
     assert_eq!(decision.next_review, 0.02);

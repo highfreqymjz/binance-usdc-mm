@@ -933,11 +933,12 @@ pub struct Decision {
     pub value: f64,
     pub continuation_value: f64,
     pub next_review: f64,
-    /// Paired action advantage of the chosen action over Keep: Q(S,a) - Q(S,Keep).
-    /// `None` when the chosen action is Keep itself or when advantage is unsupported.
+    /// Paired advantage of the chosen action over the released baseline:
+    /// Q(S,a) − Q(S,baseline). `None` when the baseline itself is chosen or
+    /// its value is unsupported.
     pub advantage: Option<f64>,
-    /// Certified upper bound on |Â - A| for the chosen action, computed under the
-    /// same model, configuration and information state. `None` means no bound.
+    /// Bound on |Â − A| used by the gate (twice the release error budget);
+    /// `None` when any error term is unknown. An estimate, not a proof.
     pub epsilon_a: Option<f64>,
 }
 
@@ -1000,16 +1001,33 @@ impl ValueFunction {
     /// Recompute the maximization at the actual continuous state, instead of
     /// rounding to a neighboring mesh policy. Waiting uses the same positive
     /// generator stencil and interpolated future value as backward solution.
+    ///
+    /// Decision gate (design 7.5): every candidate is valued under the same
+    /// stencil, step and information state, and paired with the released
+    /// baseline action. A candidate that adds risk (`gate.increases_risk`) is
+    /// admissible only when `Q(a) − Q(baseline) − epsilon_difference > 0`;
+    /// with an unknown bound, an unsupported baseline or a nonpositive lower
+    /// bound it is not. Among admissible candidates the highest value wins
+    /// and the baseline wins every tie. The candidate set is the one the
+    /// offline solve used: a scheduled batch longer than `maximum_step` is an
+    /// error here (the build refuses such a release), not silently dropped.
     pub fn decide(
         &self,
         model: &impl InformationModel,
         time: f64,
         state: &State,
         maximum_step: f64,
+        gate: &Gate<'_>,
     ) -> Result<Decision> {
         let version = model.version()?;
         if version != self.model_version || !maximum_step.is_finite() || maximum_step <= 0.0 {
             return Err("invalid online QVI contract".into());
+        }
+        if gate
+            .epsilon_difference
+            .is_some_and(|e| !e.is_finite() || e < 0.0)
+        {
+            return Err("invalid paired advantage error bound".into());
         }
         let end = self.slices.first().ok_or("empty QVI value")?.time;
         self.value(time, state, &version)?;
@@ -1051,9 +1069,10 @@ impl ValueFunction {
         }
         let center = self.value(time + dt, state, &version);
 
-        // Evaluate every waiting candidate under the same stencil, dt and
-        // information state so common numerical error cancels in pairing.
-        let mut candidates: Vec<ActionValue> = Vec::new();
+        // (choice, value, next review, supported) of every candidate, valued
+        // under the same stencil, dt and information state so that common
+        // numerical error cancels in pairing.
+        let mut candidates: Vec<(Choice, f64, f64, bool)> = Vec::new();
         for r in rows {
             let center = match &center {
                 Ok(v) => *v,
@@ -1072,40 +1091,30 @@ impl ValueFunction {
                     Err(error) => return Err(error),
                 }
             }
-            candidates.push(ActionValue {
-                id: r.id.clone(),
-                value: candidate,
-                supported,
-            });
+            candidates.push((Choice::Wait(r.id), candidate, time + dt, supported));
         }
-        let mut next_review = time + dt;
         for batch in batches {
             if batch.duration > maximum_step {
-                continue;
+                return Err(
+                    "scheduled batch longer than the review bound: online and offline action sets differ"
+                        .into(),
+                );
             }
             if let Some(candidate) = self.batch_value(model, time, &batch)? {
-                candidates.push(ActionValue {
-                    id: batch.id.clone(),
-                    value: candidate,
-                    supported: true,
-                });
-                next_review = time + batch.duration;
+                candidates.push((
+                    Choice::Wait(batch.id.clone()),
+                    candidate,
+                    time + batch.duration,
+                    true,
+                ));
             }
         }
-
-        // Select the best supported candidate.
-        let mut value = f64::NEG_INFINITY;
-        let mut choice = Choice::Boundary;
-        for c in &candidates {
-            if !c.supported || !c.value.is_finite() {
-                continue;
-            }
-            if c.value > value {
-                value = c.value;
-                choice = Choice::Wait(c.id.clone());
+        let mut continuation_value = f64::NEG_INFINITY;
+        for (_, value, _, supported) in &candidates {
+            if *supported && value.is_finite() {
+                continuation_value = continuation_value.max(*value);
             }
         }
-        let continuation_value = value;
         let rank = model.intervention_rank(state)?;
         for action in model.interventions(time, state)? {
             let mut candidate = 0.0;
@@ -1134,61 +1143,65 @@ impl ValueFunction {
             if (mass - 1.0).abs() > 1e-12 {
                 return Err("online intervention probability defect".into());
             }
-            candidates.push(ActionValue {
-                id: action.id.clone(),
-                value: candidate,
+            if supported {
+                finite(candidate)?;
+            }
+            candidates.push((
+                Choice::Intervene(action.id),
+                candidate,
+                time + dt,
                 supported,
-            });
-            if !supported {
+            ));
+        }
+
+        let id = |c: &Choice| match c {
+            Choice::Wait(id) | Choice::Intervene(id) => Some(id.clone()),
+            _ => None,
+        };
+        let baseline = candidates
+            .iter()
+            .find(|(c, value, _, supported)| {
+                *supported && value.is_finite() && id(c).as_deref() == Some(gate.baseline)
+            })
+            .map(|(_, value, _, _)| *value);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, (c, value, _, supported)) in candidates.iter().enumerate() {
+            if !*supported || !value.is_finite() {
                 continue;
             }
-            finite(candidate)?;
-            if candidate >= value {
-                value = candidate;
-                choice = Choice::Intervene(action.id);
-                next_review = time + dt;
+            let name = id(c).ok_or("candidate without an action identity")?;
+            let is_baseline = name == gate.baseline;
+            if !is_baseline && (gate.increases_risk)(&name)? {
+                let lower = baseline
+                    .zip(gate.epsilon_difference)
+                    .map(|(b, e)| value - b - e);
+                if !lower.is_some_and(|l| l > 0.0) {
+                    continue;
+                }
+            }
+            let better = match best {
+                None => true,
+                Some((j, v)) => {
+                    *value > v || (*value == v && is_baseline && id(&candidates[j].0) != Some(name))
+                }
+            };
+            if better {
+                best = Some((i, *value));
             }
         }
+        let (index, value) = best.ok_or("no admissible online action")?;
         finite(value)?;
+        let (choice, _, next_review, _) = candidates.swap_remove(index);
+        let chosen_is_baseline = id(&choice).as_deref() == Some(gate.baseline);
+        let advantage = match baseline {
+            Some(b) if !chosen_is_baseline => Some(value - b),
+            _ => None,
+        };
         let continuation_value = if continuation_value.is_finite() {
             continuation_value
         } else {
             value
         };
-
-        // Paired Action Advantage of the chosen action over Keep, computed under
-        // the same configuration so common error cancels. Keep itself has no
-        // advantage against itself.
-        let keep_value = candidates.iter().find(|c| c.id == "Keep").and_then(|c| {
-            if c.supported && c.value.is_finite() {
-                Some(c.value)
-            } else {
-                None
-            }
-        });
-        let (advantage, epsilon_a) = match (&choice, keep_value) {
-            (Choice::Wait(id) | Choice::Intervene(id), Some(kv)) if id != "Keep" => {
-                let chosen = candidates.iter().find(|c| &c.id == id).and_then(|c| {
-                    if c.supported && c.value.is_finite() {
-                        Some(c.value)
-                    } else {
-                        None
-                    }
-                });
-                match chosen {
-                    Some(cv) => {
-                        let a = cv - kv;
-                        // Bound |Â - A| conservatively by the sum of the two Q
-                        // operator errors when a tighter direct bound is unavailable.
-                        let ea = self.operator_error_sum(dt);
-                        (Some(a), Some(ea))
-                    }
-                    None => (None, None),
-                }
-            }
-            _ => (None, None),
-        };
-
         Ok(Decision {
             time,
             state: state.clone(),
@@ -1197,17 +1210,20 @@ impl ValueFunction {
             continuation_value,
             next_review,
             advantage,
-            epsilon_a,
+            epsilon_a: gate.epsilon_difference,
         })
     }
-
-    /// Conservative upper bound on the sum of the two Q-operator errors used to
-    /// certify |Â - A|. Here it is derived from the CFL time step: the explicit
-    /// Euler stencil contributes at most `dt * largest_exit_rate` per candidate,
-    /// so pairing two candidates bounds the difference by `2 * dt * rate`.
-    fn operator_error_sum(&self, dt: f64) -> f64 {
-        2.0 * dt * self.largest_exit_rate
-    }
+}
+/// What the online decision pairs every candidate against.
+pub struct Gate<'a> {
+    /// Released baseline action (normally the flow that keeps resting
+    /// orders untouched). It never needs a positive lower bound.
+    pub baseline: &'a str,
+    /// Bound on |Â − A| of any paired advantage, in money; None = unknown,
+    /// which admits no risk-increasing candidate.
+    pub epsilon_difference: Option<f64>,
+    /// Whether the plan of the named action adds risk (posts or amends).
+    pub increases_risk: &'a dyn Fn(&str) -> Result<bool>,
 }
 
 fn self_support(domain: &Domain, state: &State, supported: &[bool]) -> Result<bool> {

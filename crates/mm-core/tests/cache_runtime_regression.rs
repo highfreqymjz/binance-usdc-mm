@@ -175,7 +175,9 @@ fn hot_cold_disabled_and_deserialized_artifacts_have_identical_proposals() {
     let identity = fingerprint(&artifact).unwrap();
     let cold = artifact.propose(&engine, &delivered, 0).unwrap();
     let hot = artifact.propose(&engine, &delivered, 0).unwrap();
-    assert!(artifact.value_cache.as_ref().unwrap().is_hot());
+    // Proposals no longer consult or fill the cache (the gate needs the
+    // paired advantage, which an entry does not carry).
+    assert!(!artifact.value_cache.as_ref().unwrap().is_hot());
     assert_eq!(fingerprint(&artifact).unwrap(), identity);
     assert_eq!(fingerprint(&cold).unwrap(), fingerprint(&hot).unwrap());
     let serialized = serde_json::to_value(&artifact).unwrap();
@@ -195,26 +197,27 @@ fn hot_cold_disabled_and_deserialized_artifacts_have_identical_proposals() {
 
 #[test]
 fn hot_cache_does_not_bypass_missing_health_or_risk_contract() {
-    for increases_risk in [false, true] {
-        let (mut artifact, mut engine, delivered) = fixture(increases_risk);
-        if !increases_risk {
-            engine.health = None;
-        }
-        let cold_error = artifact.propose(&engine, &delivered, 0).unwrap_err();
-        let hot_error = artifact.propose(&engine, &delivered, 0).unwrap_err();
-        assert!(artifact.value_cache.as_ref().unwrap().is_hot());
-        assert_eq!(cold_error, hot_error);
-        artifact.value_cache = None;
-        assert_eq!(
-            artifact.propose(&engine, &delivered, 0).unwrap_err(),
-            cold_error
-        );
-        assert!(cold_error.contains(if increases_risk {
-            "new risk requires"
-        } else {
-            "account reconciliation missing"
-        }));
-    }
+    // Missing health is refused whatever the cache holds.
+    let (mut artifact, mut engine, delivered) = fixture(false);
+    engine.health = None;
+    let cold_error = artifact.propose(&engine, &delivered, 0).unwrap_err();
+    assert_eq!(
+        artifact.propose(&engine, &delivered, 0).unwrap_err(),
+        cold_error
+    );
+    artifact.value_cache = None;
+    assert_eq!(
+        artifact.propose(&engine, &delivered, 0).unwrap_err(),
+        cold_error
+    );
+    assert!(cold_error.contains("account reconciliation missing"));
+    // With unknown value errors the risk-increasing post is never chosen:
+    // the decision gate falls back to the baseline.
+    let (mut artifact, engine, delivered) = fixture(true);
+    assert!(artifact.has_unknown_value_error());
+    let proposal = artifact.propose(&engine, &delivered, 0).unwrap();
+    assert!(matches!(&proposal.decision.choice, Choice::Wait(id) if id == "keep"));
+    assert!(proposal.plan.commands.is_empty());
 }
 
 #[test]

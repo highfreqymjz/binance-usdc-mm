@@ -82,6 +82,11 @@ pub struct Artifact {
     pub model: Model,
     pub value: qvi::ValueFunction,
     pub binding: Binding,
+    /// Released baseline action every candidate is paired against: a flow
+    /// present in every mode, with no commands (it leaves orders as they
+    /// are). Risk-increasing candidates must beat it by more than the error
+    /// bound.
+    pub baseline_action: String,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
     /// Ephemeral acceleration state; never part of release identity or WAL semantics.
@@ -383,84 +388,40 @@ impl Artifact {
             ..self.clone()
         };
         let artifact_hash = controller::fingerprint(&identity)?;
-        let cached = self.value_cache.as_mut().and_then(|cache| {
-            cache
-                .lookup(
-                    &artifact_hash,
-                    information.mode,
-                    delivered.time,
-                    &self.value.domain,
-                    &information,
-                )
-                .ok()
-                .flatten()
-        });
-        let decision = if let Some(entry) = cached {
-            qvi::Decision {
-                time: delivered.time,
-                state: information.clone(),
-                choice: entry.choice,
-                value: entry.value,
-                continuation_value: entry.continuation_value,
-                next_review: entry.next_review,
-                advantage: None,
-                epsilon_a: None,
-            }
-        } else {
-            let decision = self.value.decide(
-                &self.model,
-                delivered.time,
+        // Every proposal goes through the decision gate. The value cache is
+        // not consulted: its entries cannot carry the paired advantage the
+        // gate needs, and its exact-time key never hit (audit A6).
+        let increases_risk = |id: &str| -> Result<bool> {
+            Ok(Self::adds_risk(&self.plan_for(
+                information.mode,
+                id,
                 &information,
-                self.maximum_review_seconds,
-            )?;
-            if let Some(cache) = &mut self.value_cache {
-                // The local decision operator supplies no separate operator-error
-                // certificate. The artifact's error contract remains authoritative.
-                let entry = value_cache::CacheEntry {
-                    time: delivered.time,
-                    mode: information.mode,
-                    coordinates: information
-                        .coordinates
-                        .iter()
-                        .map(|c| c.to_bits())
-                        .collect(),
-                    choice: decision.choice.clone(),
-                    value: decision.value,
-                    continuation_value: decision.continuation_value,
-                    operator_error_money: None,
-                    next_review: decision.next_review,
-                };
-                let _ = cache.insert(
-                    &artifact_hash,
-                    information.mode,
-                    delivered.time,
-                    &self.value.domain,
-                    &information,
-                    entry,
-                );
-            }
-            decision
+                state,
+            )?))
         };
+        let decision = self.value.decide(
+            &self.model,
+            delivered.time,
+            &information,
+            self.maximum_review_seconds,
+            &qvi::Gate {
+                baseline: &self.baseline_action,
+                epsilon_difference: self.value.error.paired_difference_bound(),
+                increases_risk: &increases_risk,
+            },
+        )?;
         // D1 修复：缓存命中/未命中必须走同一最终风控门，命中不得提前绕过
         // increases_risk、mark/health 同步与 contract_hash 检查。
         let plan = match &decision.choice {
-            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => match &self.execution {
-                Some(execution) => execution
-                    .instantiate(information.mode, id, &information, state)?
-                    .unwrap_or(self.model.plan(information.mode, id)?),
-                None => self.model.plan(information.mode, id)?,
-            },
+            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => {
+                self.plan_for(information.mode, id, &information, state)?
+            }
             qvi::Choice::Boundary | qvi::Choice::Terminal => {
                 return Err("resolved boundary requires session exit lifecycle".into());
             }
         };
-        // Admission is identical for a cache hit, a miss, or disabled cache.
-        let increases_risk = plan.commands.iter().any(|c| {
-            matches!(
-                c.action,
-                super::control::Action::Post { .. } | super::control::Action::Amend { .. }
-            )
-        });
+        // Admission is identical whatever the decision path.
+        let increases_risk = Self::adds_risk(&plan);
         if increases_risk
             && (self.model.risk_budgets.is_empty()
                 || self.has_unknown_value_error()
@@ -496,6 +457,30 @@ impl Artifact {
             plan,
         })
     }
+    /// The plan the named action would send now.
+    fn plan_for(
+        &self,
+        mode: usize,
+        id: &str,
+        information: &qvi::State,
+        state: &EngineState,
+    ) -> Result<Plan> {
+        match &self.execution {
+            Some(execution) => match execution.instantiate(mode, id, information, state)? {
+                Some(plan) => Ok(plan),
+                None => self.model.plan(mode, id),
+            },
+            None => self.model.plan(mode, id),
+        }
+    }
+    fn adds_risk(plan: &Plan) -> bool {
+        plan.commands.iter().any(|c| {
+            matches!(
+                c.action,
+                super::control::Action::Post { .. } | super::control::Action::Amend { .. }
+            )
+        })
+    }
     pub fn unknown_value_errors(&self) -> Vec<&'static str> {
         self.value.error.unknown_terms()
     }
@@ -522,6 +507,17 @@ impl Artifact {
         }
         // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
         self.value.error.validate()?;
+        for mode in &self.model.modes {
+            if !mode
+                .flows
+                .iter()
+                .any(|f| f.id == self.baseline_action && f.plan.commands.is_empty())
+            {
+                return Err(
+                    "released baseline action is not a command-free flow in every mode".into(),
+                );
+            }
+        }
         if self.value.model_version != self.model.version()?
             || self.binding.mode_signatures.len() != self.model.modes.len()
             || self.binding.features.len() + self.model.hidden_states - 1 != self.model.dimension

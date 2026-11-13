@@ -203,6 +203,7 @@
       "features": [],
       "mode_signatures": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
     },
+    "baseline_action": "keep",
     "expires_ns": 1000000000,
     "maximum_review_seconds": 0.01,
     "contract": {

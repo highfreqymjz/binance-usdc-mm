@@ -74,6 +74,9 @@ pub struct Program {
     pub numerical: qvi::Options,
     pub refinement: Option<qvi::Refinement>,
     pub binding: qvi_runtime::Binding,
+    /// The action every online candidate is paired against (see
+    /// `qvi_runtime::Artifact::baseline_action`). Declared, never guessed.
+    pub baseline_action: String,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
 }
@@ -446,6 +449,25 @@ impl Program {
             execution.validate(self)?;
         }
         let model = self.model()?;
+        // The online decision only reviews scheduled batches no longer than
+        // the review bound; a longer one would be in the offline action set
+        // but never online.
+        if model
+            .modes
+            .iter()
+            .flat_map(|m| &m.flows)
+            .filter_map(|f| f.scheduled.as_ref())
+            .any(|b| {
+                b.interval.partial_cmp(&self.maximum_review_seconds)
+                    != Some(std::cmp::Ordering::Less)
+                    && b.interval != self.maximum_review_seconds
+            })
+        {
+            return Err(
+                "scheduled batch interval exceeds maximum_review_seconds: online and offline action sets would differ"
+                    .into(),
+            );
+        }
         if self.domain.axes.len() != self.dimension
             || self.domain.modes != model.modes.len()
             || self.domain.simplex_prefix != self.hidden_states - 1
@@ -474,6 +496,7 @@ impl Program {
             model,
             value,
             binding: self.binding.clone(),
+            baseline_action: self.baseline_action.clone(),
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             value_cache: Some(value_cache::ValueCache::new(cache_capacity)?),

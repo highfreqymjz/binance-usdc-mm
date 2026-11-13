@@ -172,7 +172,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-request-cooldown 
 
 ## 升级与离线 WAL 工具
 
-检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 9）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`，版本 4 起内核配置多了 `price_band_gate`、合约多了可选的 `price_band`，版本 5 起账本里的成交可以带 `fee_residual`（交易所报的费用比账务单位更细时，舍入到账务单位后的精确差额）。版本 6 起安全状态多了 `confirmed`（最近一次确认的 deadman 续期）、安全策略多了可选的 `renewal_interval_ms`。版本 7 起账本可以带 `cash_residuals`（资金费、返佣、划转等现金记录比账务单位更细时的同类精确差额）。版本 8 留给另一条并行分支。版本 9 起模型的误差预算多了 `event_tail` 一项，而且每一项都带来源（`ErrorTerm`：金额加上它的计算方法或声明证据），不再是裸数字。版本 1 到 7 的检查点对本版本是“不兼容”。
+检查点保存的是内核 `State` 的完整序列化，头部记录状态结构版本（`engine::STATE_VERSION`，当前为 9）。版本 1 的检查点头部不写这个字段，所以比它更早的二进制也能读版本 1 的检查点。版本 2 起 `qvi::Decision` 多了 `advantage` 和 `epsilon_a` 两个字段，版本 3 起请求预算多了 `throttle` 和 `throttle_streak`，版本 4 起内核配置多了 `price_band_gate`、合约多了可选的 `price_band`，版本 5 起账本里的成交可以带 `fee_residual`（交易所报的费用比账务单位更细时，舍入到账务单位后的精确差额）。版本 6 起安全状态多了 `confirmed`（最近一次确认的 deadman 续期）、安全策略多了可选的 `renewal_interval_ms`。版本 7 起账本可以带 `cash_residuals`（资金费、返佣、划转等现金记录比账务单位更细时的同类精确差额）。版本 8 留给另一条并行分支。版本 9 起模型的误差预算多了 `event_tail` 一项，而且每一项都带来源（`ErrorTerm`：金额加上它的计算方法或声明证据），不再是裸数字；模型制品多了 `baseline_action`（决策门配对比较的基准动作）。版本 1 到 7 的检查点对本版本是“不兼容”。
 
 - `--resume` 沿用 WAL 里记录的内核配置。版本 4 之前建的 Binance WAL，合约里没有 `price_band`，而 exchangeInfo 列有 `PERCENT_PRICE`，所以恢复时的合约比对会拒绝启动 execution；要用价格保护，需要按新配置从新 WAL 开始。这项比对在对账恢复里进行，没有账户访问的运行不做。
 
