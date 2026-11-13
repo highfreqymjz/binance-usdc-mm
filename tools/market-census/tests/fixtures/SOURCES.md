@@ -40,3 +40,33 @@ Captured from `https://futures.kraken.com` public endpoints on 2026-11-11 ~21:38
 (`/derivatives/api/v3/tickers` trimmed to PF_XBTUSD, PF_XRPUSD and one non-perpetual,
 `/derivatives/api/v3/history?symbol=PF_XRPUSD` trimmed to 5 trades,
 `/api/history/v3/market/PF_XRPUSD/executions?count=3`). No account, no key.
+
+## l2/ — WebSocket documentation examples (NOT live messages)
+
+Copied on 2026-11-13 (UTC) from the Markdown versions of the official documentation pages
+(`<page>.md`). Each file is the text of one JSON example block; the only change is that
+`// comment` lines inside Coinbase examples were removed. Used by `tests/test_l2.py`.
+
+| file | page |
+|---|---|
+| kraken_futures/book_subscribed, book_snapshot, book_delta, error | https://docs.kraken.com/exchange/api-reference/futures-websocket/book |
+| kraken_futures/trade_snapshot, trade | https://docs.kraken.com/exchange/api-reference/futures-websocket/trade |
+| kraken_futures/ticker_subscribed, ticker | https://docs.kraken.com/exchange/api-reference/futures-websocket/ticker |
+| kraken_futures/heartbeat | https://docs.kraken.com/exchange/api-reference/futures-websocket/heartbeat |
+| coinbase/heartbeat, ticker, match | https://docs.cdp.coinbase.com/exchange/websocket-feed/channels |
+| coinbase/subscriptions | https://docs.cdp.coinbase.com/exchange/websocket-feed/overview |
+| kraken_spot/ticker_subscribe_ack, ticker_snapshot, ticker_update | https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/ticker |
+| kraken_spot/trade_subscribe_ack, trade_snapshot, trade_update | https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/trade |
+| kraken_spot/book_snapshot, book_update | https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/book |
+| kraken_spot/heartbeat, pong, status | https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/{heartbeat,ping,status} |
+| kraken_spot/checksum_guide_snapshot | https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2 |
+
+(docs.kraken.com/api/docs/... URLs redirect to the exchange/api-reference pages above.)
+
+Notes:
+* The checksum guide example reproduces its stated CRC32 (3310070434) with `l2book.KrakenSpotBook`.
+* The `book` page's own snapshot/update examples print prices without the pair's trailing
+  zeros (e.g. `0.566`), so their `checksum` values cannot be reproduced from the text; the
+  tests only parse them. On the live feed the trailing zeros are present and every checksum
+  of the trial runs matched (see README).
+* The Coinbase `match` example documents `side` as the maker side.
