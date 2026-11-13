@@ -34,7 +34,9 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `renewal_interval_ms`.
 /// - 7: `ledger::Ledger` may carry `cash_residuals` (the exact rounding of a
 ///   cash event reported finer than the money unit).
-pub const STATE_VERSION: u32 = 7;
+/// - 8: `ledger::Ledger` may carry `capital_events` (the cash events that are
+///   transfers, conversions or bonuses, left out of the loss limit).
+pub const STATE_VERSION: u32 = 8;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 
@@ -429,6 +431,11 @@ pub enum Event {
         /// Left out when zero.
         #[serde(default, skip_serializing_if = "crate::ledger::is_zero")]
         residual: i128,
+        /// A transfer, conversion or bonus: booked as cash, but no trading
+        /// gain or loss, so left out of the loss limit and protected floor
+        /// (`Ledger::trading_wealth`). Left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        capital: bool,
     },
     Trip {
         reason: String,
@@ -727,9 +734,11 @@ impl State {
         if margin > h.equity || margin.saturating_sub(existing_margin) > h.free_margin {
             return Err("reachable prefix violates account margin".into());
         }
+        // Trading wealth: transfers in or out neither widen nor use up the
+        // mandate (`Ledger::trading_wealth`).
         let wealth = self
             .ledger
-            .risk_wealth(h.mark_price, self.config.contract.money_decimals)?;
+            .trading_wealth(h.mark_price, self.config.contract.money_decimals)?;
         let loss = self
             .config
             .initial_cash
@@ -1854,10 +1863,12 @@ impl State {
                             id,
                             delta,
                             residual,
+                            capital,
                         } => Event::Cash {
                             id: id.clone(),
                             delta: *delta,
                             residual: *residual,
+                            capital: *capital,
                         },
                         Fact::Health(h) => {
                             if h.observed_ns != frame.receive_ns {
@@ -1940,7 +1951,7 @@ impl State {
                 self.safety.health = None;
                 let wealth = self
                     .ledger
-                    .risk_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
+                    .trading_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
                 let loss = self
                     .config
                     .initial_cash
@@ -2327,7 +2338,7 @@ impl State {
                     .initial_cash
                     .checked_sub(
                         self.ledger
-                            .risk_wealth(h.mark_price, self.config.contract.money_decimals)?,
+                            .trading_wealth(h.mark_price, self.config.contract.money_decimals)?,
                     )
                     .ok_or("loss overflow")?
                     .max(0);
@@ -2791,8 +2802,10 @@ impl State {
                 id,
                 delta,
                 residual,
+                capital,
             } => {
-                self.ledger.cash_event(id.clone(), *delta, *residual)?;
+                self.ledger
+                    .cash_flow(id.clone(), *delta, *residual, *capital)?;
                 self.health = None;
                 self.safety.health = None;
             }
@@ -4635,3 +4648,7 @@ mod wire_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "engine_wealth_tests.rs"]
+mod wealth_tests;

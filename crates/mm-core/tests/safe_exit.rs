@@ -2239,8 +2239,11 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 7;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v7.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 8;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v8.ckpt");
+/// The checkpoint pinned for version 7 (before the ledger could mark cash
+/// events as capital), kept to show it is refused as another structure.
+const STATE_FIXTURE_V7: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v7.ckpt");
 /// The checkpoint pinned for version 6 (before the ledger could carry a cash
 /// event's rounding residual), kept to show it is refused as another
 /// structure.
@@ -2345,14 +2348,15 @@ fn a_version_2_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     }
 }
 
-/// The checkpoints pinned for versions 3 to 6 are refused as of another
+/// The checkpoints pinned for versions 3 to 7 are refused as of another
 /// structure, never as damaged.
 #[test]
-fn a_version_3_to_6_checkpoint_is_refused_as_incompatible_not_as_damaged() {
+fn a_version_3_to_7_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     refused_as_incompatible(STATE_FIXTURE_V3, 3);
     refused_as_incompatible(STATE_FIXTURE_V4, 4);
     refused_as_incompatible(STATE_FIXTURE_V5, 5);
     refused_as_incompatible(STATE_FIXTURE_V6, 6);
+    refused_as_incompatible(STATE_FIXTURE_V7, 7);
 }
 fn refused_as_incompatible(path: &str, version: u32) {
     let bytes = std::fs::read(path).unwrap();

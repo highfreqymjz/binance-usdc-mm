@@ -275,6 +275,7 @@ fn cash_facts(rows: &[Value]) -> exchange_connectors::Result<Vec<(String, i128, 
                 id,
                 delta,
                 residual,
+                ..
             } => (id, delta, residual),
             _ => panic!("not a cash fact"),
         })
@@ -308,8 +309,41 @@ fn every_documented_income_type_is_classified() {
         // an execution's means activity elsewhere in a dedicated account.
         let other = cash_facts(&[income_row(kind, "-0.37500000", "ETHUSDC")]);
         match class {
-            IncomeClass::WalletCash => assert_eq!(other.unwrap().len(), 1, "{kind}"),
+            IncomeClass::WalletCash | IncomeClass::Capital => {
+                assert_eq!(other.unwrap().len(), 1, "{kind}")
+            }
             _ => assert!(other.is_err(), "{kind}"),
+        }
+    }
+}
+
+/// Review P10 (wealth): transfers, conversions and bonuses are capital,
+/// left out of the loss limit; rebates and funding are trading results.
+#[test]
+fn transfers_are_capital_and_rebates_are_trading_income() {
+    use mm_core::input::Fact;
+    for (kind, capital) in [
+        ("TRANSFER", true),
+        ("INTERNAL_TRANSFER", true),
+        ("CROSS_COLLATERAL_TRANSFER", true),
+        ("STRATEGY_UMFUTURES_TRANSFER", true),
+        ("COIN_SWAP_DEPOSIT", true),
+        ("COIN_SWAP_WITHDRAW", true),
+        ("AUTO_EXCHANGE", true),
+        ("WELCOME_BONUS", true),
+        ("CONTEST_REWARD", true),
+        ("BFUSD_REWARD", true),
+        ("COMMISSION_REBATE", false),
+        ("API_REBATE", false),
+        ("REFERRAL_KICKBACK", false),
+        ("FEE_RETURN", false),
+        ("FUNDING_FEE", false),
+    ] {
+        let facts =
+            history_facts::cash(&binding(), &[income_row(kind, "1.00000000", "BTCUSDC")]).unwrap();
+        match &facts[..] {
+            [Fact::Cash { capital: c, .. }] => assert_eq!(*c, capital, "{kind}"),
+            other => panic!("{kind}: {other:?}"),
         }
     }
 }

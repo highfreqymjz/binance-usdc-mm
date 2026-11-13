@@ -178,6 +178,7 @@ fn engine_classifies_market_data_risk_and_halts() {
                     id: "c".into(),
                     delta: 1,
                     residual: 0,
+                    capital: false,
                 }],
             ))),
             Class::Safety,

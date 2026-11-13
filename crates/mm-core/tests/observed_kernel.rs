@@ -533,6 +533,7 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
             id: "actual-deposit".into(),
             delta: 1000,
             residual: 0,
+            capital: false,
         }],
         delivered: Some(factual),
         continuous: Some(mm_core::input::ContinuousObservation {

@@ -206,10 +206,16 @@ pub enum IncomeClass {
     /// delivery settlement, position-limit fee): booked as cash; its
     /// `symbol`, when given, must be the bound one.
     ContractCash,
-    /// A wallet flow of the asset that no position causes (transfers,
-    /// bonuses, rebates, rewards, conversions): booked as cash whatever its
-    /// `symbol`.
+    /// A wallet flow of the asset that no position causes but trading
+    /// earns (rebates, kickbacks, fee returns) or that the account's other
+    /// activity books (options): booked as cash whatever its `symbol`, and
+    /// counted as a trading result.
     WalletCash,
+    /// A wallet flow that moves capital into or out of the account, or
+    /// gives it (transfers, conversions, bonuses, rewards): booked as cash
+    /// like `WalletCash`, but marked `capital`, so neither the loss limit
+    /// nor the protected floor counts it (`Ledger::trading_wealth`).
+    Capital,
 }
 /// Every `incomeType` listed for `GET /fapi/v1/income` (read 2026-11-11,
 /// spelling as documented, including `DELIVERED_SETTELMENT`), and how it is
@@ -221,8 +227,8 @@ pub enum IncomeClass {
 /// not listed here stops recovery.
 /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Get-Income-History>
 pub const BINANCE_INCOME_TYPES: &[(&str, IncomeClass)] = &[
-    ("TRANSFER", IncomeClass::WalletCash),
-    ("WELCOME_BONUS", IncomeClass::WalletCash),
+    ("TRANSFER", IncomeClass::Capital),
+    ("WELCOME_BONUS", IncomeClass::Capital),
     ("REALIZED_PNL", IncomeClass::FromTrades),
     ("FUNDING_FEE", IncomeClass::ContractCash),
     ("COMMISSION", IncomeClass::FromTrades),
@@ -230,19 +236,19 @@ pub const BINANCE_INCOME_TYPES: &[(&str, IncomeClass)] = &[
     ("REFERRAL_KICKBACK", IncomeClass::WalletCash),
     ("COMMISSION_REBATE", IncomeClass::WalletCash),
     ("API_REBATE", IncomeClass::WalletCash),
-    ("CONTEST_REWARD", IncomeClass::WalletCash),
-    ("CROSS_COLLATERAL_TRANSFER", IncomeClass::WalletCash),
+    ("CONTEST_REWARD", IncomeClass::Capital),
+    ("CROSS_COLLATERAL_TRANSFER", IncomeClass::Capital),
     ("OPTIONS_PREMIUM_FEE", IncomeClass::WalletCash),
     ("OPTIONS_SETTLE_PROFIT", IncomeClass::WalletCash),
-    ("INTERNAL_TRANSFER", IncomeClass::WalletCash),
-    ("AUTO_EXCHANGE", IncomeClass::WalletCash),
+    ("INTERNAL_TRANSFER", IncomeClass::Capital),
+    ("AUTO_EXCHANGE", IncomeClass::Capital),
     ("DELIVERED_SETTELMENT", IncomeClass::ContractCash),
-    ("COIN_SWAP_DEPOSIT", IncomeClass::WalletCash),
-    ("COIN_SWAP_WITHDRAW", IncomeClass::WalletCash),
+    ("COIN_SWAP_DEPOSIT", IncomeClass::Capital),
+    ("COIN_SWAP_WITHDRAW", IncomeClass::Capital),
     ("POSITION_LIMIT_INCREASE_FEE", IncomeClass::ContractCash),
-    ("STRATEGY_UMFUTURES_TRANSFER", IncomeClass::WalletCash),
+    ("STRATEGY_UMFUTURES_TRANSFER", IncomeClass::Capital),
     ("FEE_RETURN", IncomeClass::WalletCash),
-    ("BFUSD_REWARD", IncomeClass::WalletCash),
+    ("BFUSD_REWARD", IncomeClass::Capital),
     ("SPECIAL_FUNDING_FEE", IncomeClass::ContractCash),
 ];
 pub fn binance_income_class(kind: &str) -> Option<IncomeClass> {
@@ -254,7 +260,7 @@ pub fn binance_income_class(kind: &str) -> Option<IncomeClass> {
 pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
     let mut out = Vec::new();
     for row in rows {
-        let (id, delta, residual) = if binding.venue == Venue::Binance {
+        let (id, delta, residual, capital) = if binding.venue == Venue::Binance {
             let kind = row["incomeType"].as_str().ok_or("missing cash type")?;
             let class =
                 binance_income_class(kind).ok_or(format!("unsupported income type:{kind}"))?;
@@ -273,7 +279,7 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
                     return Err(format!("{kind} of another symbol in a dedicated account"));
                 }
                 IncomeClass::FromTrades => continue,
-                IncomeClass::ContractCash | IncomeClass::WalletCash => {}
+                IncomeClass::ContractCash | IncomeClass::WalletCash | IncomeClass::Capital => {}
             }
             // Income is reported to 8 decimals; finer than the money unit it
             // is booked rounded, with the exact residual kept.
@@ -285,6 +291,7 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
                 format!("income:{kind}:{}", text(&row["tranId"])?),
                 delta,
                 residual,
+                class == IncomeClass::Capital,
             )
         } else {
             if row["asset"].as_str() != Some(&binding.contract.identity.settlement_currency) {
@@ -297,6 +304,7 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
                     id: format!("kraken:account-log:{}:funding", text(&row["id"])?),
                     delta,
                     residual: 0,
+                    capital: false,
                 });
                 continue;
             }
@@ -316,12 +324,15 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
                     .checked_sub(money(&row["old_balance"], binding.contract.money_decimals)?)
                     .ok_or("cash delta overflow")?,
                 0,
+                // Moves capital; a fee credit is a trading result.
+                kind != "fee credit",
             )
         };
         out.push(Fact::Cash {
             id: format!("{}:{id}", binding.venue.name()),
             delta,
             residual,
+            capital,
         });
     }
     Ok(out)
@@ -386,6 +397,29 @@ mod order_event_tests {
     }
     fn row(event: Value) -> Value {
         json!({"uid":"e1","timestamp":1604937694000u64,"event":event})
+    }
+
+    /// Review P10 (wealth): Kraken account-log transfers are capital, a
+    /// fee credit is a trading result.
+    #[test]
+    fn kraken_transfers_are_capital_and_fee_credits_are_not() {
+        let b = binding(Venue::Kraken);
+        let currency = b.contract.identity.settlement_currency.clone();
+        for (info, capital) in [
+            ("deposit", true),
+            ("withdrawal", true),
+            ("transfer", true),
+            ("admin transfer", true),
+            ("subaccount transfer", true),
+            ("fee credit", false),
+        ] {
+            let row = json!({"id": 7, "info": info, "asset": currency,
+                "old_balance": "10", "new_balance": "12"});
+            match &cash(&b, &[row]).unwrap()[..] {
+                [Fact::Cash { capital: c, .. }] => assert_eq!(*c, capital, "{info}"),
+                other => panic!("{info}: {other:?}"),
+            }
+        }
     }
 
     #[test]
