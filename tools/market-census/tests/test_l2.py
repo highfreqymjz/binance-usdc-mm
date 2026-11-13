@@ -681,6 +681,33 @@ class ReviewGaps(unittest.TestCase):
         self.assertEqual(out, [("gap", {"kind": "trade_seq", "s": S, "expected": 7, "got": 9})])
         self.assertEqual(s.check(trade(S, 8, "buy", 1, 1, 3), 0), [])   # late, not a new gap
 
+    def test_trade_executed_before_placement_is_not_counted(self):
+        # live arrival order: the book delta for a 4-lot trade at t=1000, we join at t=1005
+        # (level already 6), then the trade message (exchange time 1000) arrives 0.7 s later.
+        recs = [rec(snap(S, 10, [(100, 10)], [(101, 4)], t=990), w=990 * 10 ** 6),
+                rec(delta(S, 11, "buy", 100, 6, t=1000), w=1050 * 10 ** 6),
+                rec(ticker(S, 100, 101, 1005), w=1060 * 10 ** 6),
+                rec(trade(S, 1, "sell", 100, 4, 1000), w=1750 * 10 ** 6),
+                rec(trade(S, 2, "sell", 99, 1, 1001), w=1760 * 10 ** 6)]   # through, also before
+        rep = lb.KFReplay(recs)
+        qe, status = lb.estimate_queue(iter(rep), rep, S, "buy", 100, 1, t0=1005)
+        self.assertEqual(status, "end")
+        self.assertEqual((qe.ahead, qe.filled), (6, 0))
+        res = lb.estimate_many(lb.KFReplay(recs), S, [(1005, "buy", 100, 1)], horizon_ms=10 ** 6)
+        self.assertEqual([(st, q.ahead, q.filled) for _, _, _, q, st in res], [("end", 6, 0)])
+
+    def test_block_and_termination_trades_do_not_move_the_queue(self):
+        q = lb.QueueEstimate("buy", 100, 1, t=0, level=5)
+        q.on_trade(10, 99, 50, "sell", ttype="block")
+        q.on_trade(11, 100, 50, "sell", ttype="termination")
+        self.assertEqual((q.ahead, q.filled), (5, 0))
+        q.on_trade(12, 100, 2, "sell", ttype="liquidation")
+        self.assertEqual(q.ahead, 3)
+        recs = [rec(snap(S, 10, [(100, 5)], [(101, 4)], t=1000)),
+                rec(dict(trade(S, 1, "sell", 99, 9, 1010), type="block"))]
+        rep = lb.KFReplay(recs)
+        self.assertEqual(lb.estimate_queue(iter(rep), rep, S, "buy", 100, 1, t0=1000)[1], "end")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,8 @@ Queue estimate assumptions (QueueEstimate) -- deliberately unfavourable to us:
     queue BEHIND us first and only the part exceeding the volume behind us reduces the
     quantity ahead. (We cannot tell who cancelled; this is the worst case for us.)
   * Increases join behind us.
+  * Only trades executed after we joined count (exchange time > placement time), and only
+    book trades (type fill/liquidation; block and termination trades are ignored).
   * We are filled only by trade evidence: a trade at our price beyond the quantity ahead
     fills us (up to our size); a trade at a price through ours (e.g. a sell below our bid)
     fills us completely. A book that merely crosses our price without a trade does not.
@@ -373,6 +375,11 @@ class Consistency(object):
 
 
 # --------------------------------------------------------------------------- queue estimate
+# Kraken Futures trade ``type`` (docs: futures-websocket/trade): fill, liquidation,
+# termination, block. Only fills and liquidations match against the order book.
+BOOK_TRADE_TYPES = frozenset([None, "fill", "liquidation"])
+
+
 class QueueEstimate(object):
     """Conservative position of a hypothetical resting order (see module docstring).
 
@@ -438,9 +445,16 @@ class QueueEstimate(object):
                 self.pend_dec.append([rx, dec])
         self.history.append((t, self.ahead, self.filled))
 
-    def on_trade(self, t, price, qty, taker_side, rx=None):
+    def on_trade(self, t, price, qty, taker_side, rx=None, ttype=None):
         rx = t if rx is None else rx
         self._expire(rx)
+        if ttype not in BOOK_TRADE_TYPES:
+            return          # block / termination trades do not execute against the book
+        if t is not None and self.t0 is not None and t <= self.t0:
+            # Executed before we joined. Trade messages arrive after the book delta they
+            # caused, so that decrease is usually already in ``level`` at placement:
+            # counting the trade again would shorten the queue ahead of us twice.
+            return
         ours = (self.side == "buy" and taker_side == "sell") or (self.side == "sell" and taker_side == "buy")
         if not ours or self.done:
             return
@@ -529,7 +543,7 @@ def estimate_queue(events, rep, s, side, price, qty, t0, horizon_ms=None, match_
         elif ev.kind == "trade":
             if skip_snapshot_trades and ev.d["snap"]:
                 continue
-            qe.on_trade(ev.t, ev.d["price"], ev.d["qty"], ev.d["side"], rx)
+            qe.on_trade(ev.t, ev.d["price"], ev.d["qty"], ev.d["side"], rx, ev.d.get("type"))
             if qe.done:
                 return qe, "filled"
         elif _invalidating(ev):
@@ -571,7 +585,7 @@ def estimate_many(rep, s, placements, horizon_ms, match_ms=2000, skip_snapshot_t
                 else:
                     qe._expire(rx)
             elif ev.kind == "trade" and not (skip_snapshot_trades and ev.d["snap"]):
-                qe.on_trade(ev.t, ev.d["price"], ev.d["qty"], ev.d["side"], rx)
+                qe.on_trade(ev.t, ev.d["price"], ev.d["qty"], ev.d["side"], rx, ev.d.get("type"))
                 if qe.done:
                     out.append((t0, side, price, qe, "filled"))
                     continue
