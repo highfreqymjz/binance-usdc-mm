@@ -194,6 +194,7 @@ fn a_scheduled_batch_longer_than_the_review_bound_is_refused_at_build() {
         let observations = std::mem::take(&mut flow.observations);
         flow.scheduled = Some(ScheduledLaw {
             interval: 0.02,
+            receipt_jitter_seconds: 0.001,
             observations,
         });
     }

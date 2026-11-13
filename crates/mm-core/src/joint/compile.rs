@@ -431,7 +431,27 @@ impl Program {
     }
     /// The release path: compile, then attach the error budget estimated by
     /// [`estimate_errors`]. Every term is then known and carries its source.
+    ///
+    /// A release must also state, for every feature the service observes,
+    /// how the received value relates to the model's own propagation
+    /// (`binding.observation`). The legacy default, an exact prediction with
+    /// zero tolerance, halts on the first real book or mark update, so it is
+    /// never implied for a release.
     pub fn compile_release(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
+        let observed = self.binding.features.iter().any(|f| {
+            !matches!(
+                f,
+                qvi_runtime::Feature::ObservedMemory { .. }
+                    | qvi_runtime::Feature::RemainingRequests
+                    | qvi_runtime::Feature::RiskBudget { .. }
+            )
+        });
+        if observed && self.binding.observation.len() != self.binding.features.len() {
+            return Err(
+                "release must declare an observation rule (Conditioned or Predicted) for every bound feature"
+                    .into(),
+            );
+        }
         let mut compiled = self.compile()?;
         compiled.artifact.value.error = estimate_errors(
             &compiled.artifact.model,

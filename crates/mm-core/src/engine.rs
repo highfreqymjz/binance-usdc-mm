@@ -38,7 +38,10 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// - 9: `qvi::ErrorBudget` carries an `event_tail` term and every term is an
 ///   `ErrorTerm` with its source (no bare number); the continuous
 ///   `Artifact` names its `baseline_action`, and a continuous decision is
-///   gated on the paired advantage over it.
+///   gated on the paired advantage over it; `State` carries
+///   `continuous_batch_time`, and `ContinuousEvidence` on a scheduled flow
+///   counts labelled batches from it within the law's declared receipt
+///   jitter (side evidence does not step the law).
 pub const STATE_VERSION: u32 = 9;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
@@ -512,6 +515,10 @@ pub struct State {
     pub continuous_resources: Vec<f64>,
     pub continuous_state: Option<crate::joint::qvi::State>,
     pub continuous_time: Option<f64>,
+    /// Receive time of the last labelled model batch (or of the prior): the
+    /// clock a scheduled batch law counts its batches from. Unlike
+    /// `continuous_time`, side evidence and decisions do not move it.
+    pub continuous_batch_time: Option<f64>,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -585,6 +592,7 @@ impl State {
             continuous_resources: Vec::new(),
             continuous_state: None,
             continuous_time: None,
+            continuous_batch_time: None,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -1598,6 +1606,7 @@ impl State {
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.model_unavailable = None;
                 self.recovery = None;
@@ -1760,6 +1769,7 @@ impl State {
                 self.activate_ready(*now_ns)?;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.last_continuous = None;
                 self.model_outages = self
@@ -2089,6 +2099,7 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
                 self.model_unavailable = None;
@@ -2135,6 +2146,7 @@ impl State {
                 }
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
                 self.model_unavailable = None;
@@ -2166,6 +2178,7 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.model_unavailable = None;
             }
@@ -2194,14 +2207,45 @@ impl State {
                 {
                     return Err("observation is conditioned on a different active flow".into());
                 }
-                let (next, _) = artifact.model.receive(
-                    initial,
-                    flow_id,
-                    start,
-                    received.time,
-                    label.as_deref(),
-                    options,
-                )?;
+                // A scheduled batch law counts labelled batches: its clock is
+                // the last batch receipt, not the last evidence or decision,
+                // and side evidence (no label) carries no batch step.
+                let scheduled = artifact
+                    .model
+                    .modes
+                    .get(initial.mode)
+                    .and_then(|m| m.flows.iter().find(|f| &f.id == flow_id))
+                    .is_some_and(|f| f.scheduled.is_some());
+                let next = match (scheduled, label.as_deref()) {
+                    (true, None) => initial.clone(),
+                    (true, Some(label)) => {
+                        let batch_start = self
+                            .continuous_batch_time
+                            .ok_or("scheduled batch clock missing")?;
+                        artifact
+                            .model
+                            .receive(
+                                initial,
+                                flow_id,
+                                batch_start,
+                                received.time,
+                                Some(label),
+                                options,
+                            )?
+                            .0
+                    }
+                    (false, label) => {
+                        artifact
+                            .model
+                            .receive(initial, flow_id, start, received.time, label, options)?
+                            .0
+                    }
+                };
+                let batch_time = if label.is_some() {
+                    Some(received.time)
+                } else {
+                    self.continuous_batch_time
+                };
                 // Observation contract before support: the released value axes
                 // bound the received state, not the model's own prediction.
                 let next = artifact.condition(self, &next, received)?;
@@ -2215,6 +2259,7 @@ impl State {
                     .collect();
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(received.time);
+                self.continuous_batch_time = batch_time;
             }
             Event::ContinuousDecision {
                 proposal,
@@ -2902,6 +2947,7 @@ impl State {
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.health = None;
                 self.position_confirmed = false;

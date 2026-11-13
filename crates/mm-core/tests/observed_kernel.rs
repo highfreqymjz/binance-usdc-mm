@@ -608,6 +608,7 @@ fn scheduled_program() -> Program {
     empty.wealth = vec![vec![constant(0.); 2]; 2];
     flow.scheduled = Some(ScheduledLaw {
         interval: 0.02,
+        receipt_jitter_seconds: 0.0,
         observations: vec![mark, empty],
     });
     p.numerical.end = 0.04;

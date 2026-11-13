@@ -292,18 +292,28 @@ fn one_tick_index_move_is_conditioned_not_faulted() {
 }
 
 #[test]
-fn undeclared_feature_contract_keeps_exact_prediction() {
-    // Without a declared observation rule the coordinate stays model-predicted
-    // with zero tolerance; a legacy release keeps its fail-closed latch.
+fn a_release_without_declared_feature_rules_is_refused_at_build() {
+    // The legacy implicit rule (exact prediction, zero tolerance) halted on
+    // the first real mark update; a release must now declare its rules.
     let dir = tempfile::tempdir().unwrap();
-    let (mut engine, mut session) = engine_at(dir.path());
+    let (engine, _session) = engine_at(dir.path());
     let signatures = vec![mode_signature(engine.state()).unwrap()];
-    let release = release(program(&engine, 1, None, &signatures), None);
-    start(&mut engine, &mut session, release);
-    session
-        .public_at(&mut engine, &mark("100.5"), 1_000, 1_001)
-        .unwrap();
-    assert!(engine.state().model_fault.is_some());
+    let build = json!({
+        "program": program(&engine, 1, None, &signatures),
+        "initial": {"mode": 0, "coordinates": [0.5, REFERENCE]},
+        "prior_evidence_hash": "a".repeat(64),
+        "risk_resources": [],
+        "support": serde_json::to_value(SupportDomain::default()).unwrap(),
+        "batch_labels": {"mark+reference": "public_batch"},
+        "initial_flow": "keep",
+        "maximum_market_age_ns": 100_000_000u64,
+        "errors": test_only_errors(),
+    });
+    let refused = serde_json::from_value::<ReleaseBuild>(build)
+        .unwrap()
+        .build()
+        .unwrap_err();
+    assert!(refused.contains("observation rule"), "{refused}");
 }
 
 #[test]
