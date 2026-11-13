@@ -44,3 +44,13 @@ fn order_sizes_beyond_the_contract_maximum_are_refused() {
     json["support"]["maximum_order_lots"] = serde_json::json!(maximum + 1);
     assert!(build(json).unwrap_err().contains("order size"));
 }
+
+/// Independent review test: the bound is 2^53 (exact in f64), not just
+/// "below i64::MAX". Synthetic example release.
+#[test]
+fn a_support_value_just_above_two_to_the_53_is_refused_as_unbounded() {
+    let mut json = example();
+    json["support"]["maximum_spread_ticks"] = serde_json::json!((1i64 << 53) + 1);
+    let refused = build(json).unwrap_err();
+    assert!(refused.contains("unbounded"), "{refused}");
+}
