@@ -46,6 +46,7 @@
 //! Synthetic parameters only: none is fitted to a market and no number here
 //! is evidence about profit.
 mod oracle;
+mod support;
 
 use mm_core::joint::{
     belief_qvi::{Affine, FlowSpec, InterventionSpec, MarkedObservation, Reset},
@@ -1383,6 +1384,33 @@ fn a_scheduled_law_drifting_a_price_axis_is_refused_at_build() {
     // Without the drift the same scheduled law builds.
     program.modes[0].flows[0].drift = vec![constant(0.0, 1)];
     program.compile().unwrap();
+}
+
+/// The continuous half of the same critic finding: between jumps a drift
+/// b_m of the official mark moves the self-financing wealth q·m·u at the
+/// rate q_i·u·b_m in hidden state i, which only the flow's wealth_rate_i
+/// could carry and the compiler cannot verify. A continuous flow drifting
+/// the mark axis of a held position is refused at build; in a flat mode
+/// (q = 0 in every hidden state) the drift books nothing and is not refused
+/// for this reason.
+#[test]
+fn a_continuous_flow_drifting_the_mark_of_a_held_position_is_refused_at_build() {
+    let base = support::program(&support::config());
+    let inventory = &base.joint_wealth[0].wealth.inventory;
+    let held = inventory.iter().position(|row| row[0] != 0).unwrap();
+    let flat = inventory.iter().position(|row| row[0] == 0).unwrap();
+    let mut program = base.clone();
+    program.modes[held].flows[0].drift[support::MARK] = constant(0.5, support::DIMENSION);
+    let refused = program.compile().map(|_| ()).unwrap_err();
+    assert!(
+        refused.contains("mark axis of a held position"),
+        "{refused}"
+    );
+    let mut program = base;
+    program.modes[flat].flows[0].drift[support::MARK] = constant(0.5, support::DIMENSION);
+    if let Err(error) = program.compile() {
+        assert!(!error.contains("mark axis of a held position"), "{error}");
+    }
 }
 
 // ---------------------------------------------------------------------------

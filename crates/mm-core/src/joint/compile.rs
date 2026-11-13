@@ -824,6 +824,41 @@ impl Program {
                 }
             }
         }
+        // The continuous half (critic finding, belief_qvi.rs:607): the
+        // self-financing wealth W = cash + q·m·u is booked at jumps as
+        // q'·m' − q·m; between jumps a drift b_m of the official mark moves
+        // it at the rate dW/dt = q_i·u·b_m(x) in hidden state i, which only
+        // the flow's own wealth_rate_i could carry. The compiler cannot tell
+        // that term apart from the other terms of wealth_rate_i (holding
+        // cost, funding), so a continuous flow that drifts the mark axis of
+        // a joint wealth attachment in a mode whose inventory is not zero in
+        // every hidden state is refused, as the scheduled law is.
+        for attachment in &self.joint_wealth {
+            let axis = attachment.wealth.mark_axis;
+            for (k, mode) in model.modes.iter().enumerate() {
+                let held = attachment
+                    .wealth
+                    .inventory
+                    .get(k)
+                    .is_some_and(|row| row.iter().any(|q| *q != 0));
+                if !held {
+                    continue;
+                }
+                for flow in mode.flows.iter().filter(|f| f.scheduled.is_none()) {
+                    let drifts = flow.drift.get(axis).is_some_and(|b| {
+                        b.intercept != 0.0
+                            || b.coefficients.iter().any(|c| *c != 0.0)
+                            || !b.nonlinear.is_empty()
+                    });
+                    if drifts {
+                        return Err(
+                            "continuous flow drifts the mark axis of a held position: the holding value change q*b_m*u is not booked"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
         if self.domain.axes.len() != self.dimension
             || self.domain.modes != model.modes.len()
             || self.domain.simplex_prefix != self.hidden_states - 1
