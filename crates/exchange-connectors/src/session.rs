@@ -49,6 +49,27 @@ pub struct Session {
     /// (`expire_fee_schedule`): no quote is decided again until a restart.
     #[serde(skip)]
     fee_schedule_expired: Option<String>,
+    /// Offline training export only (`training_export`): records the
+    /// signature and content of every committed batch. Read-only: it never
+    /// changes what is applied or decided.
+    #[serde(skip)]
+    tap: Option<ObservationTap>,
+}
+/// Signature and content of each batch the session committed, in order, as
+/// the model would have been handed them (audit A2). The schema is the one
+/// a release would declare; without one the signature is the legacy
+/// fact-type signature.
+#[derive(Clone, Debug, Default)]
+pub struct ObservationTap {
+    pub schema: Option<mm_core::observation::Schema>,
+    pub batches: Vec<TappedBatch>,
+}
+#[derive(Clone, Debug)]
+pub struct TappedBatch {
+    pub signature: String,
+    /// None when the batch content could not be quantized.
+    pub content: Option<mm_core::observation::Content>,
+    pub apply_ns: u64,
 }
 /// Halt of a Binance MARGIN_CALL. Not cleared by reconciliation.
 pub const MARGIN_CALL_HALT: &str = "margin_call";
@@ -74,6 +95,8 @@ struct ModelIngress {
     maximum_market_age_ns: u64,
     #[serde(default)]
     recovery: Option<ModelRecovery>,
+    #[serde(default)]
+    observation_schema: Option<mm_core::observation::Schema>,
 }
 
 impl Session {
@@ -110,6 +133,7 @@ impl Session {
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
             fee_schedule_expired: None,
+            tap: None,
         })
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
@@ -122,6 +146,9 @@ impl Session {
         {
             return Err("release contract identity mismatch".into());
         }
+        release
+            .support
+            .validate_release(&release.artifact, Some(&engine.state().config.contract))?;
         if let Some(active) = &engine.state().continuous {
             if mm_core::joint::controller::fingerprint(active)? != release.artifact_hash {
                 return Err("resume release differs from WAL model".into());
@@ -137,6 +164,7 @@ impl Session {
             initial_flow: release.initial_flow,
             maximum_market_age_ns: release.maximum_market_age_ns,
             recovery: release.recovery,
+            observation_schema: release.observation_schema,
         });
         Ok(())
     }
@@ -278,7 +306,7 @@ impl Session {
                     }
                     return Ok(());
                 }
-                let label = match signature {
+                let base = match signature {
                     Some(s) => config
                         .batch_labels
                         .get(s)
@@ -286,21 +314,18 @@ impl Session {
                         .clone(),
                     None => None,
                 };
-                let flow_id = engine
-                    .state()
-                    .last_continuous
-                    .as_ref()
-                    .and_then(|p| match &p.decision.choice {
-                        mm_core::joint::qvi::Choice::Wait(id) => Some(id.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| config.initial_flow.clone());
+                // The label names the execution change the batch caused, and
+                // the flow is the one the last decision left active (the
+                // baseline after an intervention, not the initial flow).
+                let label = artifact.observation_label(engine.state(), base.as_deref())?;
+                let flow_id = artifact.evidence_flow(engine.state(), &config.initial_flow);
                 engine.apply(Event::ContinuousEvidence {
                     flow_id,
                     label,
                     received: received.clone(),
                     options: config.support.propagation(),
                     now_ns: Some(now_ns),
+                    log_likelihood: None,
                 })?;
             }
             let id = engine
@@ -429,6 +454,45 @@ impl Session {
         });
         Ok(())
     }
+    /// Released signature of a batch of `facts` arriving on `before`
+    /// (`kinds` overrides the fact-type part, for a receipt the session
+    /// derives itself). The legacy fact-type signature without a model or
+    /// observation schema.
+    fn signature(
+        &self,
+        before: &mm_core::engine::State,
+        facts: &[mm_core::input::Fact],
+        kinds: Option<&str>,
+    ) -> Result<String> {
+        let schema = match &self.model {
+            Some(m) => m.observation_schema.as_ref(),
+            None => self.tap.as_ref().and_then(|t| t.schema.as_ref()),
+        };
+        match schema {
+            None => {
+                Ok(kinds.map_or_else(|| observation_bridge::batch_signature(facts), str::to_owned))
+            }
+            Some(schema) => {
+                let mut content = mm_core::observation::content(before, facts)?;
+                if let Some(kinds) = kinds {
+                    content.kinds = kinds.to_owned();
+                }
+                Ok(schema.signature(&content))
+            }
+        }
+    }
+    /// Starts (Some) or stops recording committed batches; returns the
+    /// previous recorder with what it collected.
+    pub fn set_observation_tap(&mut self, tap: Option<ObservationTap>) -> Option<ObservationTap> {
+        std::mem::replace(&mut self.tap, tap)
+    }
+    /// Takes the batches recorded since the last call.
+    pub fn take_tapped(&mut self) -> Vec<TappedBatch> {
+        self.tap
+            .as_mut()
+            .map(|t| std::mem::take(&mut t.batches))
+            .unwrap_or_default()
+    }
     /// All registered adapters, including synthetic sources, use this boundary.
     pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
         self.apply_frame(engine, frame, apply_ns, false)
@@ -445,13 +509,31 @@ impl Session {
             .source_sequences
             .get(&frame.source)
             .is_some_and(|(seq, hash)| *seq == frame.sequence && *hash == frame.evidence_hash);
-        let signature = observation_bridge::batch_signature(&frame.facts);
+        // Content is read from the canonical state before the batch: the
+        // book its trades hit and the queue its fills came from.
+        // A batch whose content cannot be quantized still reaches the core;
+        // its signature is then outside every released schema (refused).
+        let signature = self
+            .signature(engine.state(), &frame.facts, None)
+            .unwrap_or_else(|e| format!("unquantized:{e}"));
+        let content = self
+            .tap
+            .is_some()
+            .then(|| mm_core::observation::content(engine.state(), &frame.facts).ok())
+            .flatten();
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
             public_transport,
         })?;
         if !repeated {
+            if let Some(tap) = &mut self.tap {
+                tap.batches.push(TappedBatch {
+                    signature: signature.clone(),
+                    content,
+                    apply_ns,
+                });
+            }
             self.refresh_health(engine, apply_ns)?;
             self.observe_model(engine, Some(&signature), apply_ns)?;
             self.refresh_health(engine, apply_ns)?;
@@ -910,7 +992,10 @@ impl Session {
         engine.apply(Event::Receipt(
             receipt.ok_or("status does not prove command; UNKNOWN retained")?,
         ))?;
-        self.observe_model(engine, Some("receipt"), engine.state().clock_ns)?;
+        let signature = self
+            .signature(engine.state(), &[], Some("receipt"))
+            .unwrap_or_else(|e| format!("unquantized:{e}"));
+        self.observe_model(engine, Some(&signature), engine.state().clock_ns)?;
         Ok(())
     }
     /// Executes at most one already-authorized core task. Caller refreshes
@@ -956,7 +1041,10 @@ impl Session {
                     options,
                     clock,
                 )?;
-                self.observe_model(engine, Some("receipt"), clock.now_ns()?)?;
+                let signature = self
+                    .signature(engine.state(), &[], Some("receipt"))
+                    .unwrap_or_else(|e| format!("unquantized:{e}"));
+                self.observe_model(engine, Some(&signature), clock.now_ns()?)?;
                 Ok(Step::Sent(outcome))
             }
             Work::RenewDeadman => {

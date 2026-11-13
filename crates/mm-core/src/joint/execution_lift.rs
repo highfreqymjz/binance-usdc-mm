@@ -58,6 +58,12 @@ pub struct Lift {
     pub wealth: LinearWealth,
     pub dimension: usize,
     pub budget: Budget,
+    /// Largest money difference between the self-financing ledger sum of
+    /// a settlement (or reduce) and the destination's booked cash that is
+    /// taken as floating-point rounding. Declared by the lift, finite,
+    /// non-negative and below half the value of one tick on one lot, so a
+    /// fill booked one tick off is never absorbed.
+    pub cash_tolerance: f64,
 }
 impl Lift {
     pub fn attach(&self, flow: &mut FlowSpec) -> Result<()> {
@@ -66,6 +72,18 @@ impl Lift {
             return Err("delayed execution dimension mismatch".into());
         }
         self.budget.validate()?;
+        if !self.cash_tolerance.is_finite()
+            || self.cash_tolerance < 0.0
+            || self.cash_tolerance >= self.wealth.tick_lot_value / 2.0
+        {
+            return Err(
+                "settlement cash tolerance must be finite, non-negative and below half a tick-lot value"
+                    .into(),
+            );
+        }
+        let tolerance = self.cash_tolerance;
+        // A NaN difference is never within tolerance.
+        let agrees = |a: f64, b: f64| (a - b).abs() <= tolerance;
         let constant = |value| Affine {
             intercept: value,
             coefficients: vec![0.0; self.dimension],
@@ -124,7 +142,7 @@ impl Lift {
                             .inventory
                             .checked_add(i64::from(*side) * result.quantity)
                             != Some(destination.inventory)
-                        || source.cash + result.cash_delta != destination.cash
+                        || !agrees(source.cash + result.cash_delta, destination.cash)
                         || source.delivered_inventory != destination.delivered_inventory
                         || source.delivered_cash != destination.delivered_cash
                     {
@@ -166,9 +184,20 @@ impl Lift {
                         fills,
                         *cash,
                     )?;
+                    // Same cash law as the reward (wealth.rs):
+                    //   cash' = cash + settled - sum (side*lots + fee_rate*lots) u p - fee.
+                    // A leg priced off a state coordinate (price_axis) has a
+                    // state-dependent cash change that a constant booked cash
+                    // cannot represent, so it is refused here.
                     let mut inventory = source.inventory;
                     let mut account_cash = source.cash + cash;
                     for fill in fills {
+                        if fill.price_axis.is_some() {
+                            return Err(
+                                "settlement leg priced off a coordinate has no constant cash"
+                                    .into(),
+                            );
+                        }
                         inventory = inventory
                             .checked_add(
                                 i64::from(fill.side)
@@ -176,13 +205,14 @@ impl Lift {
                                     .ok_or("settlement inventory overflow")?,
                             )
                             .ok_or("settlement inventory overflow")?;
-                        account_cash -= f64::from(fill.side)
+                        account_cash -= (f64::from(fill.side) + fill.fee_rate.unwrap_or(0.0))
                             * fill.lots as f64
                             * fill.price_ticks
                             * self.wealth.tick_lot_value
                             + fill.fee;
                     }
-                    if inventory != destination.inventory || account_cash != destination.cash {
+                    if inventory != destination.inventory || !agrees(account_cash, destination.cash)
+                    {
                         return Err("execution settlement violates self-financing ledger".into());
                     }
                     value
@@ -245,5 +275,147 @@ impl Lift {
             }
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn market() -> Market {
+        serde_json::from_value(serde_json::json!({
+            "time": 0.0, "bids": {}, "asks": {}, "bid_floor": 0, "ask_ceiling": 0,
+            "reference": 100.0, "mark_price": 100.0, "fills": [], "trades": {}
+        }))
+        .unwrap()
+    }
+    fn state(inventory: i64, cash: f64) -> LatentExecution {
+        LatentExecution {
+            market: market(),
+            inventory,
+            cash,
+            delivered_inventory: 0,
+            delivered_cash: 0.0,
+        }
+    }
+    /// One sell of one lot at 0.2 ticks from 0.1 cash: in f64 the ledger
+    /// sum is 0.30000000000000004, the destination books 0.3.
+    fn lift(destination_cash: f64) -> Lift {
+        Lift {
+            source_mode: 0,
+            destination_mode: 0,
+            states: vec![state(1, 0.1), state(0, destination_cash)],
+            edges: vec![Edge {
+                source: 0,
+                destination: 1,
+                clock: Clock::MatchPrivate,
+                hazard: Hazard {
+                    knots: vec![0.0],
+                    log_rates: vec![0.0],
+                    coefficients: vec![],
+                },
+                age_axis: 0,
+                features: vec![],
+                effect: Effect::Settlement {
+                    fills: vec![FillLeg {
+                        liquidity: None,
+                        price_axis: None,
+                        fee_rate: None,
+                        side: -1,
+                        lots: 1,
+                        price_ticks: 0.2,
+                        fee: 0.0,
+                    }],
+                    cash: 0.0,
+                },
+                received_label: Some("fill".into()),
+                reset: Some(Reset {
+                    couplings: vec![],
+                    mode: 0,
+                    scale: vec![1.0],
+                    shift: vec![0.0],
+                }),
+            }],
+            wealth: LinearWealth {
+                tick_lot_value: 1.0,
+                mark_axis: 0,
+                inventory: vec![vec![1, 0]],
+            },
+            dimension: 1,
+            budget: Budget {
+                events: 1,
+                states: 2,
+                iterations: 1,
+                tolerance: 0.1,
+            },
+            cash_tolerance: 1e-9,
+        }
+    }
+    fn flow() -> FlowSpec {
+        let zero = Affine {
+            intercept: 0.0,
+            coefficients: vec![0.0],
+            nonlinear: vec![],
+        };
+        FlowSpec {
+            scheduled: None,
+            id: "keep".into(),
+            plan: Default::default(),
+            hidden_rates: vec![vec![zero.clone(); 2]; 2],
+            hidden_wealth: vec![vec![zero.clone(); 2]; 2],
+            drift: vec![zero.clone()],
+            variance: vec![zero.clone()],
+            wealth_rate: vec![zero.clone(); 2],
+            observations: vec![],
+        }
+    }
+
+    #[test]
+    fn settlement_cash_is_compared_within_the_declared_tolerance() {
+        // Rounding of the f64 sum is not a ledger violation.
+        lift(0.3).attach(&mut flow()).unwrap();
+        // A difference beyond the tolerance is.
+        let refused = lift(0.3 + 1e-6).attach(&mut flow()).unwrap_err();
+        assert!(refused.contains("self-financing"), "{refused}");
+        // The tolerance is declared, finite, and below half a tick-lot value.
+        for tolerance in [f64::NAN, -1e-9, 0.5] {
+            let mut invalid = lift(0.3);
+            invalid.cash_tolerance = tolerance;
+            assert!(invalid.attach(&mut flow()).is_err(), "{tolerance}");
+        }
+    }
+
+    /// The ledger check must use the same cash law as the reward
+    /// (wealth.rs): cash change = -(side*lots + fee_rate*lots)*u*price - fee.
+    /// Buying 1 lot at 100 ticks, u = 0.01, fee_rate 0.0004 costs 1.0004; a
+    /// destination booked without the proportional fee (-1.0) disagrees with
+    /// the value function and must be refused. A leg priced off a state
+    /// coordinate has no constant cash to compare and is refused too.
+    #[test]
+    fn settlement_check_includes_proportional_fees_and_refuses_coordinate_prices() {
+        let make = |destination_cash: f64, price_axis: Option<usize>| {
+            let mut l = lift(0.0);
+            l.states = vec![state(0, 10.0), state(1, destination_cash)];
+            l.wealth = LinearWealth {
+                tick_lot_value: 0.01,
+                mark_axis: 0,
+                inventory: vec![vec![0, 1]],
+            };
+            l.edges[0].effect = Effect::Settlement {
+                fills: vec![FillLeg {
+                    liquidity: None,
+                    price_axis,
+                    fee_rate: Some(0.0004),
+                    side: 1,
+                    lots: 1,
+                    price_ticks: 100.0,
+                    fee: 0.0,
+                }],
+                cash: 0.0,
+            };
+            l
+        };
+        make(10.0 - 1.0004, None).attach(&mut flow()).unwrap();
+        assert!(make(10.0 - 1.0, None).attach(&mut flow()).is_err());
+        assert!(make(10.0 - 1.0004, Some(0)).attach(&mut flow()).is_err());
     }
 }

@@ -244,9 +244,48 @@ pub struct Proposal {
     pub search_stop: super::anytime::StopReason,
     /// Only within this schedule's supplied finite tree; not a model error bound.
     pub finite_tree_gap: Option<f64>,
+    /// Value of the frozen policy on the request's independent holdout seeds.
+    /// Schedules and root actions are compared on this, never on the
+    /// optimistic in-sample tree value `policy.solution.value_usdc[0]`.
+    pub holdout: connected::Holdout,
+    /// Holdout of the incumbent: the status-quo root of the first schedule.
+    #[serde(default)]
+    pub baseline_holdout: connected::Holdout,
+    /// Paired holdout improvement over the incumbent with its lower
+    /// confidence bound; None when the incumbent is retained.
+    #[serde(default)]
+    pub improvement: Option<connected::Improvement>,
+    /// Number of leading schedules whose every root action was compared.
+    #[serde(default)]
+    pub compared_schedules: usize,
 }
 /// Candidate schedules share one economic horizon. Review/TTL timing is selected
 /// by the same value objective as price/quantity/cancel actions.
+///
+/// Selection bias: on the empirical tree the continuation at an information
+/// node with m scenarios is max_a of m-sample means, so the tree value is
+/// `E[max_a Q_hat] >= max_a E[Q]` (about sd(D)/sqrt(2 pi m) per node for two
+/// equal actions with paired difference D, i.e. sd(D) sqrt(G/(2 pi S)) for S
+/// scenarios in G equal groups) and grows with the number of review nodes.
+/// Comparing those values across schedules and root actions systematically
+/// favours denser review schedules and continuation-rich roots. Therefore,
+/// per schedule and per root action, the continuation is searched in-sample
+/// with the root fixed, frozen, and valued on the disjoint `holdout_seeds`
+/// (unbiased for the frozen policy). The maximum of those holdout means is
+/// still optimistic, so the incumbent (the status-quo root of the first
+/// schedule) is replaced only when a distribution-free lower confidence
+/// bound on the paired holdout improvement is positive
+/// (`connected::select_root`, range `risk_loss_usdc`), on holdout seeds
+/// common to every schedule.
+///
+/// Completeness: a schedule counts only when every root action has been
+/// searched and valued; each root reserves at least one policy evaluation
+/// for every later root. If the budget, deadline or rollout capacity ends
+/// inside the first schedule no proposal is made; inside a later schedule
+/// the search stops and that schedule is discarded as a whole. A root whose
+/// search exhausted its domain without a feasible policy is evaluated (and
+/// infeasible); a search stopped by budget or deadline without an incumbent
+/// is not.
 pub fn solve(
     identity: &Identity,
     model: &HiddenModel,
@@ -265,6 +304,7 @@ pub fn solve(
     if maximum_policies == 0 {
         return Err("missing controller evaluation budget".into());
     }
+    let baseline = connected::status_quo_root(first)?.to_owned();
     let mut expires_at = first.expires_at;
     // Validate the complete declared comparison domain before a deadline or
     // budget can stop searching it. Unsearched entries cannot change economics.
@@ -275,7 +315,9 @@ pub fn solve(
         if fingerprint(&simulation)? != economics
             || fingerprint(&request.execution)? != fingerprint(&first.execution)?
             || request.seeds != first.seeds
+            || request.holdout_seeds != first.holdout_seeds
             || request.risk_loss_usdc != first.risk_loss_usdc
+            || request.path_hit_probability != first.path_hit_probability
             || fingerprint(&request.observation_grid)? != fingerprint(&first.observation_grid)?
         {
             return Err(
@@ -289,11 +331,25 @@ pub fn solve(
     let deadline = std::time::Instant::now()
         .checked_add(duration)
         .ok_or("controller deadline overflow")?;
-    let mut best: Option<Proposal> = None;
+    struct Entry {
+        schedule: usize,
+        tree: CompiledTree,
+        result: super::anytime::SearchResult,
+        root: connected::RootValue,
+    }
+    let incomplete = |schedule: usize| -> Result<()> {
+        if schedule == 0 {
+            return Err("controller budget, deadline or rollout capacity ended before every root action of the first schedule was compared; no proposal".into());
+        }
+        Ok(())
+    };
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut compared_schedules = 0usize;
     let mut used_rollouts = 0usize;
     let mut used_policies = 0usize;
-    for request in schedules {
+    for (index, request) in schedules.iter().enumerate() {
         if used_policies >= maximum_policies || std::time::Instant::now() >= deadline {
+            incomplete(index)?;
             break;
         }
         let mut bounded = request.clone();
@@ -301,6 +357,7 @@ pub fn solve(
             .maximum_rollouts
             .min(first.maximum_rollouts.saturating_sub(used_rollouts));
         if bounded.maximum_rollouts == 0 {
+            incomplete(index)?;
             break;
         }
         let tree = match connected::compile_interruptible(model, belief, &bounded, budget, || {
@@ -315,6 +372,7 @@ pub fn solve(
                 ]
                 .contains(&e.as_str()) =>
             {
+                incomplete(index)?;
                 break;
             }
             Err(e) => return Err(e),
@@ -325,33 +383,157 @@ pub fn solve(
         if used_rollouts > first.maximum_rollouts {
             return Err("total schedule rollout capacity exceeded".into());
         }
-        let remaining = maximum_policies.saturating_sub(used_policies);
-        let report = tree.search_report(limits, remaining, deadline)?;
-        used_policies += report.evaluated_policies;
-        let Some(result) = report.best else {
-            continue;
+        let mut holdout_rollouts = tree.rollouts;
+        let compared = compare_roots(
+            &tree,
+            limits,
+            maximum_policies,
+            &mut used_policies,
+            deadline,
+            |fixed, solution| match connected::assess(
+                model,
+                belief,
+                &bounded,
+                budget,
+                &fixed.problem,
+                solution,
+                &mut holdout_rollouts,
+            ) {
+                Ok(h) => Ok(Some(h)),
+                Err(e) if e == "holdout rollout capacity exceeded" => Ok(None),
+                Err(e) => Err(e),
+            },
+        )?;
+        used_rollouts = used_rollouts
+            .checked_add(holdout_rollouts - tree.rollouts)
+            .ok_or("rollout budget overflow")?;
+        let Some(found) = compared else {
+            incomplete(index)?;
+            break;
         };
-        let policy = result.policy;
-
-        if best
-            .as_ref()
-            .is_none_or(|b| policy.solution.value_usdc[0] > b.policy.solution.value_usdc[0])
-        {
-            best = Some(Proposal {
-                identity: identity.clone(),
-                model_hash: model.fingerprint()?,
-                belief_hash: fingerprint(belief)?,
-                request_hash: fingerprint(request)?,
-                limits: limits.clone(),
-                tree,
-                policy,
-                request: request.clone(),
-                search_stop: result.stop,
-                finite_tree_gap: result.optimality_gap,
-            });
-        }
+        entries.extend(found.into_iter().map(|r| Entry {
+            schedule: index,
+            tree: r.tree,
+            result: r.result,
+            root: r.root,
+        }));
+        compared_schedules += 1;
     }
-    best.ok_or_else(|| "no feasible schedule in declared control domain".into())
+    let base = entries
+        .iter()
+        .position(|e| e.schedule == 0 && e.root.action == baseline)
+        .ok_or("status-quo root has no feasible policy within the declared session risk mandate")?;
+    let baseline_holdout = entries[base].root.holdout.clone();
+    if baseline_holdout.unsupported_paths != 0 || baseline_holdout.objective_usdc.is_none() {
+        return Err(
+            "status-quo holdout leaves its frozen policy's support; no paired comparison".into(),
+        );
+    }
+    let values: Vec<connected::RootValue> = entries.iter().map(|e| e.root.clone()).collect();
+    // The in-sample search_report(limits) check is as optimistic as the
+    // in-sample value; the holdout hit bound must also meet the mandate.
+    // Range enforced by the rollouts (hard stop, loss floor, gain cap; all
+    // schedules share the simulation economics, checked above).
+    let bounds = first
+        .simulation
+        .path_bounds
+        .as_ref()
+        .ok_or("controller schedule without enforced path bounds")?;
+    // Undrawn paths can end below the floor (`PathBounds::worst_path_loss`);
+    // the largest excess over the compared schedules.
+    let mut excess = 0.0_f64;
+    for schedule in schedules {
+        excess = excess.max(bounds.tail_excess(
+            &schedule.simulation,
+            belief.hypotheses.iter().map(|h| &h.market),
+        )?);
+    }
+    let (chosen, improvement) = connected::select_root(
+        &values,
+        base,
+        bounds.difference_range(),
+        excess,
+        limits.path_hit_probability.min(first.path_hit_probability),
+    )?;
+    let entry = entries.swap_remove(chosen);
+    let request = &schedules[entry.schedule];
+    Ok(Proposal {
+        identity: identity.clone(),
+        model_hash: model.fingerprint()?,
+        belief_hash: fingerprint(belief)?,
+        request_hash: fingerprint(request)?,
+        limits: limits.clone(),
+        tree: entry.tree,
+        policy: entry.result.policy,
+        request: request.clone(),
+        search_stop: entry.result.stop,
+        finite_tree_gap: entry.result.optimality_gap,
+        holdout: entry.root.holdout,
+        baseline_holdout,
+        improvement,
+        compared_schedules,
+    })
+}
+
+/// One root action of a schedule: its fixed-root tree, constrained search
+/// result and holdout value.
+struct RootSearch {
+    tree: CompiledTree,
+    result: super::anytime::SearchResult,
+    root: connected::RootValue,
+}
+/// Search and value every root action of one compiled schedule. Each root
+/// reserves one policy evaluation for every later root of the schedule, so
+/// an earlier root cannot starve a later one. A root whose search exhausted
+/// its domain without a feasible policy counts as compared (infeasible); a
+/// root whose search was stopped by the evaluation budget or the deadline
+/// without an incumbent, or whose holdout ran out of rollout capacity
+/// (`assess` returning None), was not compared and makes the schedule
+/// incomplete (Ok(None)).
+fn compare_roots(
+    tree: &CompiledTree,
+    limits: &RiskLimits,
+    maximum_policies: usize,
+    used_policies: &mut usize,
+    deadline: std::time::Instant,
+    mut assess: impl FnMut(&CompiledTree, &Solution) -> Result<Option<connected::Holdout>>,
+) -> Result<Option<Vec<RootSearch>>> {
+    let roots = tree.problem.nodes[0].actions.clone();
+    let mut found = Vec::with_capacity(roots.len());
+    for (k, root) in roots.iter().enumerate() {
+        // Reserve one evaluation for each later root of this schedule.
+        let later = roots.len() - k - 1;
+        let remaining = maximum_policies
+            .saturating_sub(*used_policies)
+            .saturating_sub(later);
+        if remaining == 0 || std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let mut fixed = tree.clone();
+        fixed.problem.nodes[0].actions.retain(|a| a.id == root.id);
+        let report = fixed.search_report(limits, remaining, deadline)?;
+        *used_policies += report.evaluated_policies;
+        let Some(result) = report.best else {
+            if matches!(report.stop, super::anytime::StopReason::DomainExhausted) {
+                continue; // searched completely: no feasible policy
+            }
+            return Ok(None);
+        };
+        let Some(holdout) = assess(&fixed, &result.policy.solution)? else {
+            return Ok(None);
+        };
+        found.push(RootSearch {
+            root: connected::RootValue {
+                action: root.id.clone(),
+                in_sample_usdc: result.policy.solution.value_usdc[0],
+                holdout,
+                solution: result.policy.solution.clone(),
+            },
+            tree: fixed,
+            result,
+        });
+    }
+    Ok(Some(found))
 }
 
 /// Exact finite integer-domain compilation. This only constructs legal plans;
@@ -397,4 +579,188 @@ pub fn compile_candidates(
         }
     }
     Ok(candidates)
+}
+
+#[cfg(test)]
+mod root_budget_tests {
+    use super::*;
+    use crate::joint::{
+        anytime::StopReason,
+        connected::{Holdout, LeafRisk},
+        smdp::{Action, Branch, Node, Problem},
+    };
+    use std::time::{Duration, Instant};
+
+    fn branch(next: usize, observation: &str, reward: f64, risk_hit: bool) -> Branch {
+        Branch {
+            probability: 1.0,
+            next,
+            observation: observation.into(),
+            reward_usdc: reward,
+            risk_hit,
+        }
+    }
+    /// Root 0 offers `post` (listed first) and the status quo `keep`. After
+    /// `post`, m equally likely review nodes each choose `hold` (reward 1,
+    /// risk hit) or `cancel` (reward 0.1, no hit when `cancel_safe`). The
+    /// unconstrained relaxation holds everywhere (hit probability 1), so
+    /// under a hit limit below 1 the post root needs a branch-and-bound
+    /// search; keep is feasible at its relaxation (one evaluation).
+    fn tree(m: usize, cancel_safe: bool) -> CompiledTree {
+        let terminal = 1;
+        let mut nodes = vec![
+            Node {
+                time_ns: 0,
+                actions: vec![],
+                terminal_usdc: None,
+            },
+            Node {
+                time_ns: 2,
+                actions: vec![],
+                terminal_usdc: Some(0.0),
+            },
+        ];
+        let mut risks = vec![LeafRisk {
+            node: 0,
+            action: "keep".into(),
+            branch: 0,
+            maximum_loss: 0.0,
+            minimum_margin: 1.0,
+            requests: 0,
+        }];
+        let mut post = Vec::new();
+        for i in 0..m {
+            let node = nodes.len();
+            nodes.push(Node {
+                time_ns: 1,
+                actions: vec![
+                    Action {
+                        id: "hold".into(),
+                        branches: vec![branch(terminal, "end", 1.0, true)],
+                    },
+                    Action {
+                        id: "cancel".into(),
+                        branches: vec![branch(terminal, "end", 0.1, !cancel_safe)],
+                    },
+                ],
+                terminal_usdc: None,
+            });
+            for action in ["hold", "cancel"] {
+                risks.push(LeafRisk {
+                    node,
+                    action: action.into(),
+                    branch: 0,
+                    maximum_loss: 0.0,
+                    minimum_margin: 1.0,
+                    requests: 1,
+                });
+            }
+            let mut b = branch(node, &format!("key{i}"), 0.0, false);
+            b.probability = 1.0 / m as f64;
+            post.push(b);
+        }
+        nodes[0].actions = vec![
+            Action {
+                id: "post".into(),
+                branches: post,
+            },
+            Action {
+                id: "keep".into(),
+                branches: vec![branch(terminal, "end", 0.0, false)],
+            },
+        ];
+        CompiledTree {
+            problem: Problem {
+                horizon_ns: 2,
+                nodes,
+            },
+            risks,
+            rejected: vec![],
+            rollouts: 0,
+        }
+    }
+    fn limits(hit: f64) -> RiskLimits {
+        RiskLimits {
+            path_hit_probability: hit,
+            tail_alpha: 0.95,
+            maximum_loss_es: 1.0,
+            minimum_margin: 0.0,
+            maximum_requests: 10,
+        }
+    }
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(600)
+    }
+    fn fixed(t: &CompiledTree, id: &str) -> CompiledTree {
+        let mut f = t.clone();
+        f.problem.nodes[0].actions.retain(|a| a.id == id);
+        f
+    }
+    fn compare(t: &CompiledTree, l: &RiskLimits, budget: usize) -> Option<Vec<String>> {
+        let mut used = 0;
+        compare_roots(t, l, budget, &mut used, deadline(), |_, _| {
+            Ok(Some(Holdout::default()))
+        })
+        .unwrap()
+        .map(|v| v.into_iter().map(|r| r.root.action).collect())
+    }
+
+    /// Reservation: with a budget M where the post search finds a feasible
+    /// incumbent within M - 1 evaluations but would need more than M to
+    /// exhaust its domain, post keeps an incumbent from M - 1 evaluations
+    /// and keep still gets its one evaluation. Without the reservation post
+    /// would take all M and keep would be left with none (no comparison).
+    #[test]
+    fn each_root_reserves_one_evaluation_for_every_later_root() {
+        let t = tree(4, true);
+        let l = limits(0.5);
+        let post = fixed(&t, "post");
+        let full = post.search_report(&l, 10_000, deadline()).unwrap();
+        assert_eq!(full.stop, StopReason::DomainExhausted);
+        let first_feasible = (1..full.evaluated_policies)
+            .find(|b| {
+                post.search_report(&l, *b, deadline())
+                    .unwrap()
+                    .best
+                    .is_some()
+            })
+            .unwrap();
+        let m = first_feasible + 1;
+        // Preconditions of the fixture: post alone would use all M.
+        assert!(
+            m < full.evaluated_policies,
+            "{m} vs {}",
+            full.evaluated_policies
+        );
+        let greedy = post.search_report(&l, m, deadline()).unwrap();
+        assert_eq!(greedy.evaluated_policies, m);
+        assert_eq!(
+            compare(&t, &l, m),
+            Some(vec!["post".to_string(), "keep".to_string()])
+        );
+    }
+
+    /// A root whose search was stopped by the evaluation budget before any
+    /// feasible policy was found was not compared: the schedule is
+    /// incomplete, even though the later status-quo root could be valued. A
+    /// root whose search exhausted its domain without a feasible policy was
+    /// compared (infeasible) and the others proceed.
+    #[test]
+    fn budget_stopped_root_without_incumbent_is_not_compared() {
+        let t = tree(4, true);
+        let l = limits(0.0);
+        let post = fixed(&t, "post");
+        let short = post.search_report(&l, 1, deadline()).unwrap();
+        assert!(short.best.is_none());
+        assert_eq!(short.stop, StopReason::EvaluationBudget);
+        assert_eq!(compare(&t, &l, 2), None);
+        // Cancel also hits the limit: post's domain has no feasible policy.
+        let t = tree(2, false);
+        let exhausted = fixed(&t, "post")
+            .search_report(&l, 10_000, deadline())
+            .unwrap();
+        assert!(exhausted.best.is_none());
+        assert_eq!(exhausted.stop, StopReason::DomainExhausted);
+        assert_eq!(compare(&t, &l, 10_000), Some(vec!["keep".to_string()]));
+    }
 }

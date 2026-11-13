@@ -26,6 +26,13 @@ use std::{
 pub struct ConfigFile {
     #[serde(default)]
     pub model_release: Option<crate::observation_bridge::ModelRelease>,
+    /// The release in its own file, named by sha256 ([`ReleaseFile`]):
+    /// [`load`] reads it under its own byte bound, checks the hash and
+    /// fills `model_release`. The service config then stays small
+    /// whatever the size of the value function. Exclusive with an inline
+    /// `model_release`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_release_file: Option<ReleaseFile>,
     #[serde(default = "default_wal_bytes")]
     pub maximum_core_wal_bytes: u64,
     #[serde(default = "default_wal_bytes")]
@@ -2807,18 +2814,51 @@ pub fn state_dir(config: &ConfigFile) -> PathBuf {
         _ => PathBuf::from("."),
     }
 }
-pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
+/// A model release referenced from the service config by path and hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseFile {
+    pub path: PathBuf,
+    /// sha256 of the file's bytes (lower-case hex).
+    pub sha256: String,
+    /// Byte bound of the file; at most [`MAXIMUM_RELEASE_FILE_BYTES`].
+    pub maximum_bytes: u64,
+}
+/// Largest release file a config may reference.
+pub const MAXIMUM_RELEASE_FILE_BYTES: u64 = 256 << 20;
+fn read_bounded_file(path: &Path, maximum_bytes: u64, what: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(maximum_bytes as u64 + 1)
+        .map_err(|e| format!("{what}: {e}"))?
+        .take(maximum_bytes + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > maximum_bytes {
-        return Err("service config exceeds byte bound".into());
+        .map_err(|e| format!("{what}: {e}"))?;
+    if bytes.len() as u64 > maximum_bytes {
+        return Err(format!("{what} exceeds byte bound"));
     }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    Ok(bytes)
+}
+pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
+    let bytes = read_bounded_file(path, maximum_bytes as u64, "service config")?;
+    let mut config: ConfigFile = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Some(file) = config.model_release_file.take() {
+        if config.model_release.is_some() {
+            return Err("model_release and model_release_file are exclusive".into());
+        }
+        if file.maximum_bytes > MAXIMUM_RELEASE_FILE_BYTES {
+            return Err("model release file bound exceeds the largest allowed".into());
+        }
+        let release = read_bounded_file(&file.path, file.maximum_bytes, "model release file")?;
+        if crate::passive_replay::sha256_hex(&release) != file.sha256 {
+            return Err("model release file does not match its sha256".into());
+        }
+        let release: crate::observation_bridge::ModelRelease =
+            serde_json::from_slice(&release).map_err(|e| e.to_string())?;
+        release.validate()?;
+        config.model_release = Some(release);
+    }
+    Ok(config)
 }
 
 /// A clean stop requires facts, not elapsed time or a successful cancel HTTP.
@@ -5851,3 +5891,53 @@ mod operator_halt_clear_tests {
 }
 #[cfg(test)]
 mod venue_io_tests;
+#[cfg(test)]
+mod release_file_tests {
+    /// A release in its own file is read under its own bound and only with
+    /// the sha256 the config names; never together with an inline one.
+    #[test]
+    fn a_release_file_is_loaded_only_with_its_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let build: crate::observation_bridge::ReleaseBuild =
+            serde_json::from_str(include_str!("../../../examples/release-build-kraken.json"))
+                .unwrap();
+        let release = serde_json::to_vec(&build.build().unwrap()).unwrap();
+        let release_path = dir.path().join("release.json");
+        std::fs::write(&release_path, &release).unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/kraken-shadow.json")).unwrap();
+        let write = |v: &serde_json::Value| {
+            let p = dir.path().join("config.json");
+            std::fs::write(&p, serde_json::to_vec(v).unwrap()).unwrap();
+            p
+        };
+        let file = |sha256: String, maximum_bytes: u64| serde_json::json!({"path": release_path, "sha256": sha256, "maximum_bytes": maximum_bytes});
+        let sha = crate::passive_replay::sha256_hex(&release);
+        v["model_release_file"] = file(sha.clone(), 1 << 26);
+        let loaded = super::load(&write(&v), 1 << 20).unwrap();
+        assert!(loaded.model_release.is_some());
+        assert!(loaded.model_release_file.is_none());
+        v["model_release_file"] = file("0".repeat(64), 1 << 26);
+        assert!(
+            super::load(&write(&v), 1 << 20)
+                .err()
+                .unwrap()
+                .contains("sha256")
+        );
+        v["model_release_file"] = file(sha.clone(), 100);
+        assert!(
+            super::load(&write(&v), 1 << 20)
+                .err()
+                .unwrap()
+                .contains("bound")
+        );
+        v["model_release_file"] = file(sha, 1 << 26);
+        v["model_release"] = serde_json::to_value(loaded.model_release).unwrap();
+        assert!(
+            super::load(&write(&v), 1 << 24)
+                .err()
+                .unwrap()
+                .contains("exclusive")
+        );
+    }
+}

@@ -17,6 +17,31 @@ use mm_core::{
 };
 use std::collections::BTreeMap;
 
+/// A test-only error budget: every term declared as `money`, with a
+/// description that says so. Not an estimate of anything.
+fn test_only_error_budget(money: f64) -> mm_core::joint::qvi::ErrorBudget {
+    let term = || {
+        Some(mm_core::joint::qvi::ErrorTerm {
+            money,
+            source: mm_core::joint::qvi::ErrorSource::Declared {
+                evidence_sha256: fingerprint(&"test-only synthetic error budget").unwrap(),
+                description: "test-only: declared for a synthetic safe-exit release".into(),
+            },
+        })
+    };
+    mm_core::joint::qvi::ErrorBudget {
+        interpolation: term(),
+        time_discretization: term(),
+        state_truncation: term(),
+        action_restriction: term(),
+        belief_compression: term(),
+        statistical: term(),
+        structural: term(),
+        event_tail: term(),
+        online_step: term(),
+    }
+}
+
 const MS: u64 = 1_000_000;
 const TIME: TimeRange = TimeRange {
     lower_ms: 0,
@@ -36,7 +61,33 @@ fn config(limit: bool, market: bool) -> Config {
         config.contract.market_limits = Some(config.contract.limits.clone());
     }
     config.contract.fee_schedule = Some(fees(0));
+    // Test-only: an explicit neutral (zero displacement) cell for the
+    // fixture's join bid; the adverse selection tests below replace it.
+    config.fee_gate.adverse_selection = Some(adverse_selection(0));
     config
+}
+
+/// Admission table for a join bid on the fixture's balanced touch
+/// (495 x 1 / 505 x 1: 2 ticks, or 1 tick once narrowed), displaced by
+/// `lower_millibp`.
+fn adverse_selection(lower_millibp: i64) -> mm_core::joint::adverse_selection::GateTable {
+    use mm_core::joint::adverse_selection::{GateBins, GateCell, GateTable};
+    GateTable {
+        estimate_sha256: fingerprint(&"test-only adverse selection table").unwrap(),
+        bins: GateBins {
+            imbalance_permille: vec![-200, 200],
+            spread_cap: 4,
+        },
+        cells: [1, 2]
+            .map(|spread_ticks| GateCell {
+                side: 1,
+                level_ticks: 0,
+                spread_ticks,
+                imbalance_bin: 1,
+                lower_millibp,
+            })
+            .to_vec(),
+    }
 }
 
 /// Maker fee in 1/1000 bp for the fixture's account and product.
@@ -274,14 +325,17 @@ fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
         },
     });
     let mut artifact = program.compile().unwrap().artifact;
-    let e = &mut artifact.value.error;
-    e.interpolation = Some(0.);
-    e.time_discretization = Some(0.);
-    e.state_truncation = Some(0.);
-    e.action_restriction = Some(0.);
-    e.belief_compression = Some(0.);
-    e.statistical = Some(0.);
-    e.structural = Some(0.);
+    artifact.value.error = test_only_error_budget(1e-6);
+    // The no-new-risk value the gate compares posts with, same budget.
+    if let Some(restricted) = artifact.restricted_value.as_mut() {
+        restricted.error = test_only_error_budget(1e-6);
+    }
+    // The gated value for these budgets (as the release solves it).
+    artifact.gated_value = artifact.solve_gated(&program.numerical).unwrap();
+    // Û gets the same test-only budget of its own (unknown, no new risk).
+    if let Some(gated) = artifact.gated_value.as_mut() {
+        gated.value.error = test_only_error_budget(1e-6);
+    }
     let model_hash = fingerprint(&artifact.model).unwrap();
     engine.install_continuous(artifact, vec![1.]).unwrap();
     let delivered = Delivered {
@@ -1057,6 +1111,56 @@ fn fee_gate_is_on_by_default_and_needs_an_eligible_schedule() {
     config.contract.fee_schedule = None;
     config.fee_gate.enabled = false;
     posted("fee-off", config);
+}
+
+// Audit C3: the fee gate also subtracts the conservative post-fill
+// displacement of the quote's cell. With the Kraken public baseline (a join
+// fill moves -2.43 bp against the order; a standard 2 bp maker fee) a join
+// on a 1-tick touch earns about 0.025 bp of half spread on BTC and must be
+// refused. On the fixture's 2-tick touch (101 bp half spread) the same
+// numbers scaled to the spread are used: a displacement that eats the half
+// spread net of the fee withholds the quote.
+#[test]
+fn the_fee_gate_refuses_a_quote_whose_cell_loses_to_adverse_selection() {
+    use mm_core::contracts::half_spread_covers_maker_fee;
+    // Kraken baseline on PF_XBTUSD-like units: tick 1 (atoms of 0.5 USD
+    // would only halve it), bid 100,000, 1-tick touch: fee 2 bp + margin
+    // 0.1 bp - (-2.43 bp) = 4.53 bp effective per leg.
+    let effective = 2_000 + 100 + 2_430;
+    assert!(!half_spread_covers_maker_fee(effective, 1, 100_000, 1).unwrap());
+    // Without the displacement the 1-tick spread already fails the 2 bp fee;
+    // with a rebate it would pass the old gate and fails only with C3.
+    assert!(half_spread_covers_maker_fee(-1_000 + 100, 1, 100_000, 1).unwrap());
+    assert!(!half_spread_covers_maker_fee(-1_000 + 100 + 2_430, 1, 100_000, 1).unwrap());
+    // In the kernel: maker fee 90 bp passes the 101 bp half spread alone...
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(90_000));
+    posted("as-neutral", config);
+    // ... but not once the cell's fill moves 15 bp against the order.
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(90_000));
+    config.fee_gate.adverse_selection = Some(adverse_selection(-15_000));
+    assert_quote_withheld(&mut decided("as-adverse", config));
+    // A favourable cell admits a quote the fee alone would refuse
+    // (110 bp fee, 101 bp half spread, +20 bp displacement).
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(110_000));
+    config.fee_gate.adverse_selection = Some(adverse_selection(20_000));
+    posted("as-favourable", config);
+}
+
+// Unknown adverse selection adds no risk: no table, or no cell for the
+// quote, withholds it.
+#[test]
+fn a_quote_without_an_adverse_selection_estimate_is_withheld() {
+    let mut config = quoting_config();
+    config.fee_gate.adverse_selection = None;
+    assert_quote_withheld(&mut decided("as-none", config));
+    let mut config = quoting_config();
+    let mut table = adverse_selection(0);
+    table.cells.retain(|c| c.spread_ticks != 2);
+    config.fee_gate.adverse_selection = Some(table);
+    assert_quote_withheld(&mut decided("as-other-cell", config));
 }
 
 /// The bid of `posted` with the touch narrowed after its admission: an ask
@@ -2240,10 +2344,24 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 8;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v8.ckpt");
-/// The checkpoint pinned for version 7 (before the ledger could mark cash
-/// events as capital), kept to show it is refused as another structure.
+const STATE_FIXTURE_VERSION: u32 = 12;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v12.ckpt");
+/// The checkpoint pinned for version 11 (before the gated value was solved
+/// with eroded admissions), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V11: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v11.ckpt");
+/// The checkpoint pinned for version 10 (before the continuous artifact
+/// could carry the gated value), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V10: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v10.ckpt");
+/// The checkpoint pinned for version 9 (before the error budget carried
+/// the online step term), kept to show it is refused as another structure.
+const STATE_FIXTURE_V9: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v9.ckpt");
+/// The checkpoint pinned for version 7 (before the model error budget
+/// carried a source for every term), kept to show it is refused as another
+/// structure.
 const STATE_FIXTURE_V7: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v7.ckpt");
 /// The checkpoint pinned for version 6 (before the ledger could carry a cash
 /// event's rounding residual), kept to show it is refused as another
@@ -2358,6 +2476,9 @@ fn a_version_3_to_7_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     refused_as_incompatible(STATE_FIXTURE_V5, 5);
     refused_as_incompatible(STATE_FIXTURE_V6, 6);
     refused_as_incompatible(STATE_FIXTURE_V7, 7);
+    refused_as_incompatible(STATE_FIXTURE_V9, 9);
+    refused_as_incompatible(STATE_FIXTURE_V10, 10);
+    refused_as_incompatible(STATE_FIXTURE_V11, 11);
 }
 fn refused_as_incompatible(path: &str, version: u32) {
     let bytes = std::fs::read(path).unwrap();

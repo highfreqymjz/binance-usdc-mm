@@ -203,6 +203,7 @@
       "features": [],
       "mode_signatures": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
     },
+    "baseline_action": "keep",
     "expires_ns": 1000000000,
     "maximum_review_seconds": 0.01,
     "contract": {
@@ -268,7 +269,7 @@
     "maximum_inventory_lots": 1000,
     "minimum_reference": 1,
     "maximum_reference": 100000000,
-    "minimum_official_mark": 1,
+    "minimum_official_mark": 5,
     "maximum_official_mark": 100000000,
     "max_step_seconds": 0.01,
     "max_steps": 100,
@@ -279,5 +280,33 @@
     "keep": "keep"
   },
   "initial_flow": "keep",
-  "maximum_market_age_ns": 60000000000
+  "maximum_market_age_ns": 60000000000,
+  "errors": {
+    "maximum_nodes": 1000,
+    "action_restriction": {
+      "money": 0.01,
+      "evidence_sha256": "151ba044711ae8cba176c55e6544088454496ae321aedaa7d253ab2d70e334ec",
+      "description": "format example only, not evidence: declared action-restriction bound (sha256 is of this text)"
+    },
+    "belief_compression": {
+      "money": 0.01,
+      "evidence_sha256": "7764ae1c920be689c2befea420af00958879b3a5fb6cd28281a04eac0f5ec0ac",
+      "description": "format example only, not evidence: declared belief-compression bound (sha256 is of this text)"
+    },
+    "statistical": {
+      "money": 0.01,
+      "evidence_sha256": "7454109687cc439134f8b9fca425c4bb795dad17bb045a6160b8e7649095ba28",
+      "description": "format example only, not evidence: no held-out data; declared statistical bound (sha256 is of this text)"
+    },
+    "structural": {
+      "money": 0.01,
+      "evidence_sha256": "e16c12f57854a6f365d39beb8c549c69e14f8b162c3a3c03c8be712906f5700e",
+      "description": "format example only, not evidence: declared structural bound (sha256 is of this text)"
+    },
+    "event_tail": {
+      "money": 0.01,
+      "evidence_sha256": "459b8a860c699a8b77678a5b7e4fdadd4339872a0d7c5448d146bf542edaeb73",
+      "description": "format example only, not evidence: declared event-tail bound (sha256 is of this text)"
+    }
+  }
 }
