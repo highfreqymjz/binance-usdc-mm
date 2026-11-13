@@ -85,6 +85,25 @@ pub trait InformationModel {
     fn required_times(&self) -> Result<Vec<f64>> {
         Ok(Vec::new())
     }
+    /// Per axis, whether its mesh ends are an artificial truncation (the
+    /// state can physically leave the range: price-like and Hawkes memory
+    /// axes); empty for none. A move beyond a truncated end is valued with
+    /// [`InformationModel::exit_value`] instead of being dropped, and the
+    /// probability of such a move before the horizon enters the release's
+    /// truncation error ([`exit_bound`]). The other ends are hard limits
+    /// (inventory, order and resource axes: a move beyond is an action the
+    /// model forbids there) or natural (the posterior simplex), as before.
+    /// The class follows from the axis type, never from a release field.
+    fn truncated_axes(&self) -> Result<Vec<bool>> {
+        Ok(Vec::new())
+    }
+    /// Conservative value of leaving the mesh through a truncated end at
+    /// (`time`, `state`): the value of exiting at once and adding no risk
+    /// afterwards, or a lower explicit bound. `None`: unknown, and the move
+    /// stays unsupported.
+    fn exit_value(&self, _time: f64, _state: &State) -> Result<Option<f64>> {
+        Ok(None)
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Options {
@@ -186,12 +205,19 @@ pub enum ErrorSource {
     },
     /// Same model re-solved with the listed (truncated) axes widened on both
     /// sides. An empty list means no axis is truncated (simplex and path-risk
-    /// axes are complete by construction), and the change is zero.
+    /// axes are complete by construction), and the change is zero. With
+    /// truncated axes (`InformationModel::truncated_axes`), `exit` carries
+    /// the bound on the probability of leaving through a truncated end
+    /// before the horizon and the value amplitude it multiplies
+    /// ([`exit_bound`]): `money ≥ factor * observed_change + amplitude *
+    /// probability`, valid where `ErrorBudget::covers`.
     TruncationExtension {
         extended_axes: Vec<usize>,
         compared_points: usize,
         observed_change: f64,
         factor: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit: Option<ExitBound>,
     },
     /// The online hold values at every mesh node and sampled slice times,
     /// held for the review bound, recomputed with every substep split in
@@ -216,18 +242,22 @@ impl ErrorTerm {
         if !self.money.is_finite() || self.money < 0.0 {
             return Err("error term is not a finite nonnegative money amount".into());
         }
-        let measured = |compared: usize, change: f64, factor: f64, empty: bool| -> Result<()> {
-            if !change.is_finite()
+        let measured_plus =
+            |compared: usize, change: f64, factor: f64, empty: bool, extra: f64| -> Result<()> {
+                if !change.is_finite()
                 || change < 0.0
                 || !factor.is_finite()
                 || factor < 1.0
                 || (compared == 0 && !(empty && change == 0.0))
                 // The money claimed may round, but never under-reports.
-                || self.money < factor * change * (1.0 - 1e-12)
-            {
-                return Err("error estimate does not match its measured change".into());
-            }
-            Ok(())
+                || self.money < (factor * change + extra) * (1.0 - 1e-12)
+                {
+                    return Err("error estimate does not match its measured change".into());
+                }
+                Ok(())
+            };
+        let measured = |compared: usize, change: f64, factor: f64, empty: bool| -> Result<()> {
+            measured_plus(compared, change, factor, empty, 0.0)
         };
         match &self.source {
             ErrorSource::GridRefinement {
@@ -270,12 +300,19 @@ impl ErrorTerm {
                 compared_points,
                 observed_change,
                 factor,
-            } => measured(
-                *compared_points,
-                *observed_change,
-                *factor,
-                extended_axes.is_empty(),
-            ),
+                exit,
+            } => {
+                if let Some(exit) = exit {
+                    exit.validate()?;
+                }
+                measured_plus(
+                    *compared_points,
+                    *observed_change,
+                    *factor,
+                    extended_axes.is_empty(),
+                    exit.as_ref().map_or(0.0, |e| e.amplitude * e.probability),
+                )
+            }
             ErrorSource::Declared {
                 evidence_sha256,
                 description,
@@ -339,6 +376,23 @@ impl ErrorBudget {
             }
         }
         Ok(())
+    }
+    /// Whether the budget covers (`time`, `state`): true unless its
+    /// truncation term carries an exit bound whose probability at the state
+    /// exceeds the one the term was computed with (the error there may be
+    /// larger than the term). The decision admits no new risk where it does
+    /// not.
+    pub fn covers(&self, time: f64, state: &State) -> bool {
+        match &self.state_truncation {
+            Some(ErrorTerm {
+                source:
+                    ErrorSource::TruncationExtension {
+                        exit: Some(exit), ..
+                    },
+                ..
+            }) => exit.probability_at(time, state) <= exit.probability,
+            _ => true,
+        }
     }
     /// Sum of all terms: a bound on the error of one action value Q, or None
     /// when any term is unknown.
@@ -623,6 +677,38 @@ impl Domain {
         }
         Ok((vertices.into_iter().collect(), full_stride))
     }
+    /// Whether `state` lies outside the mesh along some axis marked in
+    /// `truncated` and inside it along every other rectangular axis (with a
+    /// valid posterior): a move out through a truncated end. `false` for a
+    /// state inside the mesh, or outside along a hard axis (its
+    /// interpolation then fails as before).
+    pub fn exits(&self, state: &State, truncated: &[bool]) -> Result<bool> {
+        if state.mode >= self.modes || state.coordinates.len() != self.axes.len() {
+            return Err("continuous state dimension mismatch".into());
+        }
+        let mut out = false;
+        for (d, (axis, x)) in self
+            .axes
+            .iter()
+            .zip(&state.coordinates)
+            .enumerate()
+            .skip(self.simplex_prefix)
+        {
+            if !x.is_finite() {
+                return Ok(false);
+            }
+            if *x < axis[0] || *x > axis[axis.len() - 1] {
+                if truncated.get(d).copied().unwrap_or(false) {
+                    out = true;
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(out
+            && (self.simplex_prefix == 0
+                || posterior_remainder(&state.coordinates[..self.simplex_prefix]).is_some()))
+    }
     pub fn interpolate(&self, state: &State, values: &[f64]) -> Result<f64> {
         if values.len() != self.size()? {
             return Err("value mesh dimension mismatch".into());
@@ -730,8 +816,23 @@ struct Row {
     rate: f64,
     reward: f64,
     destinations: Vec<(f64, State)>,
+    /// Moves out of the mesh through a truncated end (rate, destination):
+    /// valued with the model's exit value, never interpolated.
+    exits: Vec<(f64, State)>,
 }
-fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Row> {
+/// The generator row of `flow` at `state`. `truncated[d]` marks an axis
+/// whose mesh ends are an artificial truncation (empty: none): there a move
+/// beyond the end (outward drift or diffusion at the end node, through a
+/// virtual node at the end cell's spacing; a jump beyond) is an exit, not
+/// an unsupported operator.
+fn row(
+    domain: &Domain,
+    state: &State,
+    flow: Flow,
+    capacity: usize,
+    truncated: &[bool],
+) -> Result<Row> {
+    let cut = |d: usize| truncated.get(d).copied().unwrap_or(false);
     if flow.id.is_empty()
         || flow.drift.len() != domain.axes.len()
         || flow.variance.len() != domain.axes.len()
@@ -741,6 +842,7 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         return Err("invalid continuous generator action".into());
     }
     let mut destinations = Vec::new();
+    let mut exits = Vec::new();
     let mut rate = 0.0;
     let mut reward = flow.wealth_rate;
     // Upwind transport: the whole drift vector b moves the state to
@@ -813,9 +915,17 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         let distance = if d < simplex {
             lattice_distance(x, b)
         } else if b > 0.0 {
-            axis.iter().find(|v| **v > x).map(|v| *v - x)
+            axis.iter().find(|v| **v > x).map(|v| *v - x).or_else(|| {
+                // A truncated end: the virtual node one end cell beyond.
+                (cut(d) && x == axis[axis.len() - 1])
+                    .then(|| axis[axis.len() - 1] - axis[axis.len() - 2])
+            })
         } else {
-            axis.iter().rev().find(|v| **v < x).map(|v| x - *v)
+            axis.iter()
+                .rev()
+                .find(|v| **v < x)
+                .map(|v| x - *v)
+                .or_else(|| (cut(d) && x == axis[0]).then(|| axis[1] - axis[0]))
         }
         .ok_or("outward drift at unresolved truncation boundary")?;
         transport_rate = transport_rate.max(b.abs() / distance);
@@ -906,8 +1016,12 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         if simplex > 0 && destination.coordinates[..simplex].iter().sum::<f64>() > 1.0 {
             project_posterior_prefix(&mut destination.coordinates[..simplex])?;
         }
-        domain.weights(&destination)?;
-        destinations.push((transport_rate, destination));
+        if domain.exits(&destination, truncated)? {
+            exits.push((transport_rate, destination));
+        } else {
+            domain.weights(&destination)?;
+            destinations.push((transport_rate, destination));
+        }
         rate += transport_rate;
     }
     for (d, axis) in domain.axes.iter().enumerate() {
@@ -923,8 +1037,9 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         if !b.is_finite() || !variance.is_finite() || variance < 0.0 {
             return Err("invalid drift/covariance".into());
         }
-        if (x == axis[0] && (b < 0.0 || variance > 0.0))
-            || (x == axis[axis.len() - 1] && (b > 0.0 || variance > 0.0))
+        if !cut(d)
+            && ((x == axis[0] && (b < 0.0 || variance > 0.0))
+                || (x == axis[axis.len() - 1] && (b > 0.0 || variance > 0.0)))
         {
             return Err("outward generator at unresolved truncation boundary".into());
         }
@@ -938,8 +1053,17 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         } else {
             Some(upper)
         };
-        let left = left_index.map_or(0.0, |i| x - axis[i]);
-        let right = right_index.map_or(0.0, |i| axis[i] - x);
+        // At a truncated end the missing neighbour is the virtual node one
+        // end cell beyond (an exit).
+        let n = axis.len();
+        let left_node = left_index
+            .map(|i| axis[i])
+            .or_else(|| cut(d).then(|| axis[0] - (axis[1] - axis[0])));
+        let right_node = right_index
+            .map(|i| axis[i])
+            .or_else(|| cut(d).then(|| axis[n - 1] + (axis[n - 1] - axis[n - 2])));
+        let left = left_node.map_or(0.0, |v| x - v);
+        let right = right_node.map_or(0.0, |v| v - x);
         for side in [-1_i8, 1] {
             let distance = if side < 0 { left } else { right };
             if distance == 0.0 {
@@ -955,11 +1079,15 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
             if intensity > 0.0 {
                 let mut destination = state.clone();
                 destination.coordinates[d] = if side < 0 {
-                    axis[left_index.ok_or("missing left stencil")?]
+                    left_node.ok_or("missing left stencil")?
                 } else {
-                    axis[right_index.ok_or("missing right stencil")?]
+                    right_node.ok_or("missing right stencil")?
                 };
-                destinations.push((intensity, destination));
+                if domain.exits(&destination, truncated)? {
+                    exits.push((intensity, destination));
+                } else {
+                    destinations.push((intensity, destination));
+                }
                 rate += intensity;
             }
         }
@@ -971,12 +1099,16 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         if jump.intensity == 0.0 {
             continue;
         }
-        domain.weights(&jump.destination)?;
         reward += jump.intensity * jump.wealth_change;
         rate += jump.intensity;
-        destinations.push((jump.intensity, jump.destination));
+        if domain.exits(&jump.destination, truncated)? {
+            exits.push((jump.intensity, jump.destination));
+        } else {
+            domain.weights(&jump.destination)?;
+            destinations.push((jump.intensity, jump.destination));
+        }
     }
-    if destinations.len() > capacity {
+    if destinations.len() + exits.len() > capacity {
         return Err("generator stencil capacity exceeded".into());
     }
     Ok(Row {
@@ -984,7 +1116,310 @@ fn row(domain: &Domain, state: &State, flow: Flow, capacity: usize) -> Result<Ro
         rate: finite(rate)?,
         reward: finite(reward)?,
         destinations,
+        exits,
     })
+}
+/// Largest exit probability a release's truncation term covers: online, no
+/// new risk is admitted at a state whose bound exceeds the one the budget
+/// was computed with (`ErrorBudget::covers`), and that one is at most this.
+pub const EXIT_PROBABILITY_LIMIT: f64 = 1e-3;
+/// Generator bounds of one truncated axis d over the mesh, every slice time
+/// and every action, with m = b_d + Σ_j λ_j Δ_j the compensated drift
+/// (jumps' means included): m ≤ `drift_up`, −m ≤ `drift_down` (both ≥ 0),
+/// and σ²_d + Σ_j λ_j Δ_j² ≤ `variance` (the rate of the martingale part's
+/// quadratic variation); a scheduled batch counts as jumps at rate
+/// 1/duration. An end is `sealed` when nothing can cross it: no diffusion
+/// on the axis, no jump towards it anywhere, and a drift at its nodes that
+/// is zero or points inward (the drift fields are Lipschitz, so the flow
+/// cannot cross a level where it does not point outward). `controlled`:
+/// some intervention moves the axis (nothing then bounds where the policy
+/// puts it, and an axis with any motion is taken to exit with probability
+/// 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitAxis {
+    pub axis: usize,
+    pub lower: f64,
+    pub upper: f64,
+    pub drift_up: f64,
+    pub drift_down: f64,
+    pub variance: f64,
+    pub lower_sealed: bool,
+    pub upper_sealed: bool,
+    pub controlled: bool,
+}
+/// Bound on the probability of leaving the mesh through a truncated end
+/// before the horizon, and the value amplitude it multiplies (see
+/// [`exit_bound`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitBound {
+    /// Horizon end T.
+    pub end: f64,
+    /// sup − inf of the released value over its supported nodes and slices
+    /// and of the exit values at the truncated ends.
+    pub amplitude: f64,
+    /// The exit probability the term covers: min(EXIT_PROBABILITY_LIMIT,
+    /// sup over mesh nodes and slice times of `probability_at`).
+    pub probability: f64,
+    pub axes: Vec<ExitAxis>,
+}
+impl ExitBound {
+    /// Upper bound on P(X leaves the mesh along a truncated axis in
+    /// [t, T] | X_t = x), uniform over policies that leave the truncated
+    /// axes to the generator.
+    ///
+    /// Per axis d, X_s − x = A_s + M_s with −D⁻ ≤ dA/ds ≤ D⁺ (`drift_down`,
+    /// `drift_up`) and M a martingale with d⟨M⟩/ds ≤ S (`variance`), both
+    /// while X is in the mesh (the bounds are maxima over it; the process
+    /// stopped at the exit is all that matters). With τ = T − t and
+    /// r⁺ = upper − x_d, an exit through the upper end needs
+    /// sup_{s≤τ} M_s ≥ r⁺ − D⁺τ, and by Doob's L² maximal (Kolmogorov)
+    /// inequality
+    ///     P(sup_{s≤τ} |M_s| ≥ a) ≤ E[M_τ²]/a² ≤ S·τ/a²,
+    /// so P⁺ ≤ S·τ/(r⁺ − D⁺τ)² for r⁺ > D⁺τ (1 otherwise); likewise through
+    /// the lower end with r⁻ = x_d − lower and D⁻. A sealed end contributes
+    /// 0, and so does a static axis (D⁺ = D⁻ = S = 0). The union bound over
+    /// ends and axes gives min(1, Σ_d (P⁺ + P⁻)). The bound is convex in x on
+    /// a mesh cell where every r > Dτ (a sum of convex terms of separate
+    /// coordinates) and increases with τ, so its value at a point is at most
+    /// the largest at the stencil nodes and slices around it.
+    pub fn probability_at(&self, time: f64, state: &State) -> f64 {
+        let tau = (self.end - time).max(0.0);
+        let mut total = 0.0;
+        for axis in &self.axes {
+            if axis.drift_up == 0.0 && axis.drift_down == 0.0 && axis.variance == 0.0 {
+                continue;
+            }
+            let Some(x) = state.coordinates.get(axis.axis).copied() else {
+                return 1.0;
+            };
+            if axis.controlled || !x.is_finite() || x < axis.lower || x > axis.upper {
+                return 1.0;
+            }
+            for (r, drift, sealed) in [
+                (axis.upper - x, axis.drift_up, axis.upper_sealed),
+                (x - axis.lower, axis.drift_down, axis.lower_sealed),
+            ] {
+                if sealed {
+                    continue;
+                }
+                let margin = r - drift * tau;
+                total += if margin <= 0.0 {
+                    1.0
+                } else {
+                    axis.variance * tau / (margin * margin)
+                };
+            }
+            if total >= 1.0 {
+                return 1.0;
+            }
+        }
+        total.min(1.0)
+    }
+    fn validate(&self) -> Result<()> {
+        if !self.end.is_finite()
+            || !self.amplitude.is_finite()
+            || self.amplitude < 0.0
+            || !self.probability.is_finite()
+            || !(0.0..=EXIT_PROBABILITY_LIMIT).contains(&self.probability)
+            || self.axes.windows(2).any(|w| w[0].axis >= w[1].axis)
+            || self.axes.iter().any(|a| {
+                !a.lower.is_finite()
+                    || !a.upper.is_finite()
+                    || a.lower >= a.upper
+                    || !a.drift_up.is_finite()
+                    || a.drift_up < 0.0
+                    || !a.drift_down.is_finite()
+                    || a.drift_down < 0.0
+                    || !a.variance.is_finite()
+                    || a.variance < 0.0
+            })
+        {
+            return Err("invalid truncation exit bound".into());
+        }
+        Ok(())
+    }
+}
+/// The truncation exit bound of `value` (a solution of `model`): `None`
+/// when the model has no truncated axis. The generator bounds are maxima
+/// over every viable mesh node, slice time and action (flows, scheduled
+/// batches; an intervention that moves a truncated axis marks it
+/// controlled), the amplitude spans the released values and the exit
+/// values one end cell beyond every truncated end, and the probability is
+/// the largest [`ExitBound::probability_at`] over the nodes and slice times,
+/// capped at [`EXIT_PROBABILITY_LIMIT`]. The truncation error at a state x
+/// with exit probability P_x is at most P_x × amplitude (the value with and
+/// without the truncation differ only on paths that exit, by at most the
+/// amplitude there); the budget term is `probability × amplitude`, valid
+/// wherever P_x ≤ `probability` (`ErrorBudget::covers`).
+pub fn exit_bound(
+    model: &impl InformationModel,
+    value: &ValueFunction,
+) -> Result<Option<ExitBound>> {
+    let domain = &value.domain;
+    let mask = truncation_mask(model, domain)?;
+    let mut axes: Vec<ExitAxis> = mask
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| **t)
+        .map(|(d, _)| ExitAxis {
+            axis: d,
+            lower: domain.axes[d][0],
+            upper: domain.axes[d][domain.axes[d].len() - 1],
+            drift_up: 0.0,
+            drift_down: 0.0,
+            variance: 0.0,
+            lower_sealed: true,
+            upper_sealed: true,
+            controlled: false,
+        })
+        .collect();
+    if axes.is_empty() {
+        return Ok(None);
+    }
+    let end = value.slices.first().ok_or("empty QVI value")?.time;
+    let nodes = domain.nodes()?;
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for slice in &value.slices {
+        for (v, ok) in slice.value.iter().zip(&slice.supported) {
+            if *ok {
+                low = low.min(*v);
+                high = high.max(*v);
+            }
+        }
+    }
+    // (mean, second moment, any move down, any move up) of the jumps.
+    let moments = |x: &State, moves: &[(f64, &State)], d: usize| {
+        let mut mean = 0.0;
+        let mut square = 0.0;
+        let (mut down, mut up) = (false, false);
+        for (rate, y) in moves {
+            let delta = y.coordinates[d] - x.coordinates[d];
+            mean += rate * delta;
+            square += rate * delta * delta;
+            down |= *rate > 0.0 && delta < 0.0;
+            up |= *rate > 0.0 && delta > 0.0;
+        }
+        (mean, square, down, up)
+    };
+    // The drift at an end node must not point outward for the end to be
+    // sealed.
+    let seal = |axis: &mut ExitAxis, x: f64, b: f64, down: bool, up: bool, s: f64| {
+        if s > 0.0 || down {
+            axis.lower_sealed = false;
+        }
+        if s > 0.0 || up {
+            axis.upper_sealed = false;
+        }
+        if x == axis.lower && b < 0.0 {
+            axis.lower_sealed = false;
+        }
+        if x == axis.upper && b > 0.0 {
+            axis.upper_sealed = false;
+        }
+    };
+    for slice in value.slices.iter().skip(1) {
+        let time = slice.time;
+        for node in &nodes {
+            if !model.viable(time, node, false)? || model.boundary(time, node)?.is_some() {
+                continue;
+            }
+            for flow in model.flows(time, node)? {
+                let moves: Vec<(f64, &State)> = flow
+                    .jumps
+                    .iter()
+                    .map(|j| (j.intensity, &j.destination))
+                    .collect();
+                for axis in &mut axes {
+                    let (mean, square, down, up) = moments(node, &moves, axis.axis);
+                    let drift = flow.drift[axis.axis];
+                    let variance = flow.variance[axis.axis];
+                    let b = drift + mean;
+                    let s = variance + square;
+                    if !b.is_finite() || !s.is_finite() {
+                        return Err("truncation exit bound overflow".into());
+                    }
+                    axis.drift_up = axis.drift_up.max(b);
+                    axis.drift_down = axis.drift_down.max(-b);
+                    axis.variance = axis.variance.max(s);
+                    seal(axis, node.coordinates[axis.axis], drift, down, up, variance);
+                }
+            }
+            for batch in model.batches(time, node)? {
+                let moves: Vec<(f64, &State)> = batch
+                    .outcomes
+                    .iter()
+                    .map(|(p, y, _)| (p / batch.duration, y))
+                    .collect();
+                for axis in &mut axes {
+                    let (mean, square, down, up) = moments(node, &moves, axis.axis);
+                    axis.drift_up = axis.drift_up.max(mean);
+                    axis.drift_down = axis.drift_down.max(-mean);
+                    axis.variance = axis.variance.max(square);
+                    seal(axis, node.coordinates[axis.axis], 0.0, down, up, 0.0);
+                }
+            }
+            for intervention in model.interventions(time, node)? {
+                for (_, y, _) in &intervention.outcomes {
+                    for axis in &mut axes {
+                        if y.coordinates[axis.axis] != node.coordinates[axis.axis] {
+                            axis.controlled = true;
+                        }
+                    }
+                }
+            }
+            // Exit values one end cell beyond each truncated end.
+            for axis in &axes {
+                let grid = &domain.axes[axis.axis];
+                let n = grid.len();
+                let x = node.coordinates[axis.axis];
+                let beyond = if x == grid[0] {
+                    Some(grid[0] - (grid[1] - grid[0]))
+                } else if x == grid[n - 1] {
+                    Some(grid[n - 1] + (grid[n - 1] - grid[n - 2]))
+                } else {
+                    None
+                };
+                if let Some(beyond) = beyond {
+                    let mut exit = node.clone();
+                    exit.coordinates[axis.axis] = beyond;
+                    if let Some(v) = model.exit_value(time, &exit)? {
+                        let v = finite(v)?;
+                        low = low.min(v);
+                        high = high.max(v);
+                    }
+                }
+            }
+        }
+    }
+    let mut bound = ExitBound {
+        end,
+        amplitude: if high >= low { high - low } else { 0.0 },
+        probability: 0.0,
+        axes,
+    };
+    let mut largest: f64 = 0.0;
+    for slice in value.slices.iter().skip(1) {
+        for node in &nodes {
+            largest = largest.max(bound.probability_at(slice.time, node));
+        }
+    }
+    bound.probability = largest.min(EXIT_PROBABILITY_LIMIT);
+    bound.validate()?;
+    Ok(Some(bound))
+}
+/// The truncation mask of `model` on `domain`: empty (no truncated axis)
+/// or one flag per axis, never on a posterior axis.
+fn truncation_mask(model: &impl InformationModel, domain: &Domain) -> Result<Vec<bool>> {
+    let mask = model.truncated_axes()?;
+    if !mask.is_empty()
+        && (mask.len() != domain.axes.len() || mask[..domain.simplex_prefix].iter().any(|t| *t))
+    {
+        return Err("invalid truncated axis classification".into());
+    }
+    Ok(mask)
 }
 /// Solve max{u_t + sup_a(L^a u + r^a), M u - u}=0 backward
 /// on a bounded mesh, with physical-time CFL subdivision and same-time impulse
@@ -1009,6 +1444,7 @@ pub fn solve(
     {
         return Err("invalid HJB-QVI physical-time/resources contract".into());
     }
+    let truncated = truncation_mask(model, domain)?;
     let states: Vec<_> = (0..n).map(|i| domain.point(i)).collect::<Result<_>>()?;
     let ranks: Vec<_> = states
         .iter()
@@ -1106,7 +1542,7 @@ pub fn solve(
                     if !ids.insert(flow.id.clone()) {
                         return Err("duplicate HJB action identity".into());
                     }
-                    let row = match row(domain, state, flow, options.maximum_branches) {
+                    let row = match row(domain, state, flow, options.maximum_branches, &truncated) {
                         Ok(row) => row,
                         Err(error) if unsupported_operator(&error) => continue,
                         Err(error) => return Err(error),
@@ -1170,6 +1606,18 @@ pub fn solve(
                 let mut value = (1.0 - dt * row.rate) * previous[i] + dt * row.reward;
                 for (rate, destination) in &row.destinations {
                     value += dt * rate * domain.interpolate(destination, previous)?;
+                }
+                // Exits through a truncated end carry the model's exit
+                // value at the step's earlier end (the coefficient time).
+                let mut exits_known = true;
+                for (rate, destination) in &row.exits {
+                    match model.exit_value(earlier(dt), destination)? {
+                        Some(exit) => value += dt * rate * finite(exit)?,
+                        None => exits_known = false,
+                    }
+                }
+                if !exits_known {
+                    continue;
                 }
                 finite(value)?;
                 if value > values[i] {
@@ -1363,6 +1811,16 @@ impl ValueFunction {
                 return Err("invalid scheduled transition probability or wealth".into());
             }
             mass += probability;
+            if self
+                .domain
+                .exits(destination, &truncation_mask(model, &self.domain)?)?
+            {
+                match model.exit_value(future, destination)? {
+                    Some(exit) => value += probability * (reward + finite(exit)?),
+                    None => supported = false,
+                }
+                continue;
+            }
             if !model.viable(future, destination, future == end)? {
                 supported = false;
                 continue;
@@ -1456,10 +1914,17 @@ impl ValueFunction {
         // Candidate order is the model's flow order at `time` (it breaks
         // ties between non-baseline candidates).
         let mut order = Vec::new();
+        let truncated = truncation_mask(model, &self.domain)?;
         for &at in &grid[..grid.len() - 1] {
             let mut map = std::collections::BTreeMap::new();
             for flow in model.flows(at, state)? {
-                match row(&self.domain, state, flow, self.domain.maximum_nodes) {
+                match row(
+                    &self.domain,
+                    state,
+                    flow,
+                    self.domain.maximum_nodes,
+                    &truncated,
+                ) {
                     Ok(r) => {
                         if rows.is_empty() {
                             order.push(r.id.clone());
@@ -1495,6 +1960,16 @@ impl ValueFunction {
                     }
                     if !inside {
                         break;
+                    }
+                }
+                // Exits: the model's exit value at both ends of the substep
+                // (linear in between, as the released value is).
+                for (intensity, destination) in &r.exits {
+                    for (slot, at) in [start, finish].into_iter().enumerate() {
+                        match model.exit_value(at, destination)? {
+                            Some(v) => g[slot] += intensity * finite(v)?,
+                            None => inside = false,
+                        }
                     }
                 }
                 if !inside {
@@ -1794,6 +2269,7 @@ impl ValueFunction {
                     && name != gate.baseline
                     && (gate.increases_risk)(&name)?
                     && value - w - e > 0.0
+                    && self.error.covers(time, state)
                 {
                     admitted.insert(name);
                 }
@@ -1989,6 +2465,12 @@ impl<M: InformationModel> InformationModel for Restricted<'_, M> {
     fn required_times(&self) -> Result<Vec<f64>> {
         self.model.required_times()
     }
+    fn truncated_axes(&self) -> Result<Vec<bool>> {
+        self.model.truncated_axes()
+    }
+    fn exit_value(&self, time: f64, state: &State) -> Result<Option<f64>> {
+        self.model.exit_value(time, state)
+    }
 }
 
 /// Slice times of `value` around `time` (see [`Gated`]). With `adjacent`
@@ -2111,7 +2593,11 @@ fn gate_margins(
     let mut margins = std::collections::BTreeMap::new();
     let end = value.slices.first().ok_or("empty QVI value")?.time;
     let dt = review.min(end - time);
-    if dt <= 0.0 || time + dt == time {
+    // Where the truncation term does not cover the state (its exit
+    // probability is above the one the term was computed with), no margin
+    // is proven. W's and U's bounds come from subsets of the same actions,
+    // so V̂'s cover implies theirs.
+    if dt <= 0.0 || time + dt == time || !value.error.covers(time, state) {
         return Ok(margins);
     }
     let w = match restricted.value(time, state, version) {
@@ -2407,6 +2893,12 @@ impl<M: InformationModel> InformationModel for Gated<'_, M> {
     /// Every slice time of V̂ (and whatever the model itself needs): the
     /// admission layers are V̂'s, so Û must have a slice at each of them
     /// (see the lemma above).
+    fn truncated_axes(&self) -> Result<Vec<bool>> {
+        self.model.truncated_axes()
+    }
+    fn exit_value(&self, time: f64, state: &State) -> Result<Option<f64>> {
+        self.model.exit_value(time, state)
+    }
     fn required_times(&self) -> Result<Vec<f64>> {
         let mut times = self.model.required_times()?;
         times.extend(self.value.slices.iter().skip(1).map(|s| s.time));
@@ -2659,7 +3151,7 @@ mod tests {
             wealth_rate: 0.0,
             implicit_drift: Some(-0.09),
         };
-        let row = super::row(&domain, &state, flow, 16).unwrap();
+        let row = super::row(&domain, &state, flow, 16, &[]).unwrap();
         assert_eq!(row.destinations.len(), 1);
         let (rate, destination) = &row.destinations[0];
         // The implicit mass 0.1 falls at rate 0.09 to its next level 0: τ = 0.1/0.09.
@@ -2681,7 +3173,7 @@ mod tests {
             wealth_rate: 0.0,
             implicit_drift: Some(-0.02),
         };
-        let row = super::row(&domain, &state, flow, 16).unwrap();
+        let row = super::row(&domain, &state, flow, 16, &[]).unwrap();
         assert!((row.rate - 0.2).abs() < 1e-9, "{}", row.rate);
     }
 

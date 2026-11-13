@@ -306,6 +306,14 @@ pub struct Model {
     pub dimension: usize,
     pub modes: Vec<Mode>,
     pub risk_budgets: Vec<RiskBudget>,
+    /// Axes whose mesh ends are an artificial truncation (price-like and
+    /// Hawkes memory coordinates): a move beyond an end is an exit valued
+    /// with the close-out (`exit_value`), not a dropped action. Derived by
+    /// the compiler from the binding's feature types
+    /// (`qvi_runtime::Feature::truncated`) and checked against them by
+    /// `Artifact::validate`, never declared by a release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_axes: Vec<usize>,
 }
 /// Writes the posterior of the unnormalized hidden masses `masses` (all n of
 /// them) into the first n − 1 coordinates of `destination`, normalized by
@@ -360,6 +368,13 @@ impl Model {
             {
                 return Err("invalid augmented path-risk resource".into());
             }
+        }
+        if self.truncated_axes.windows(2).any(|w| w[0] >= w[1])
+            || self.truncated_axes.iter().any(|a| {
+                *a < self.hidden_states - 1 || *a >= self.dimension || risk_axes.contains(a)
+            })
+        {
+            return Err("invalid truncated axis".into());
         }
         for mode in &self.modes {
             if mode.terminal.len() != self.hidden_states
@@ -765,6 +780,29 @@ impl InformationModel for Model {
     fn version(&self) -> Result<String> {
         self.validate()?;
         super::controller::fingerprint(self)
+    }
+    fn truncated_axes(&self) -> Result<Vec<bool>> {
+        if self.truncated_axes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut mask = vec![false; self.dimension];
+        for axis in &self.truncated_axes {
+            *mask.get_mut(*axis).ok_or("invalid truncated axis")? = true;
+        }
+        Ok(mask)
+    }
+    /// The close-out of `state`: the mode's resolved boundary value when it
+    /// has one, else its terminal law (the release's executable wealth of
+    /// closing the session at the state: cash, fees, unresolved orders and
+    /// exit costs), i.e. exiting now and adding no risk afterwards. `None`
+    /// where the path-risk claim at the state is not covered.
+    fn exit_value(&self, _time: f64, state: &State) -> Result<Option<f64>> {
+        let mode = self.modes.get(state.mode).ok_or("unknown exit mode")?;
+        if self.check_terminal_risk(state).is_err() {
+            return Ok(None);
+        }
+        let law = mode.resolved_boundary.as_ref().unwrap_or(&mode.terminal);
+        self.expectation(state, law).map(Some)
     }
     fn terminal(&self, _time: f64, state: &State) -> Result<f64> {
         self.check_terminal_risk(state)?;
@@ -1356,6 +1394,7 @@ mod simplex_rounding_tests {
                 resolved_boundary: None,
             }],
             risk_budgets: vec![],
+            truncated_axes: vec![],
         }
     }
     /// A mark that rules out the last hidden state leaves a posterior on

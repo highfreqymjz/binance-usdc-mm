@@ -341,14 +341,21 @@ fn estimate_model_errors(
     let extended_axes: Vec<usize> = (base.simplex_prefix..base.axes.len())
         .filter(|a| !risk_axes.contains(a))
         .collect();
+    // Plus, for the artificially truncated axes (`truncated_axes`), the
+    // exit probability bound times the value amplitude (`qvi::exit_bound`):
+    // the widening shows the change of one wider mesh, the exit term bounds
+    // the effect of the boundary value on every path that leaves the mesh.
+    let exit = qvi::exit_bound(model, value)?;
+    let exit_money = exit.as_ref().map_or(0.0, |e| e.amplitude * e.probability);
     let state_truncation = if extended_axes.is_empty() {
         ErrorTerm {
-            money: 0.0,
+            money: exit_money,
             source: ErrorSource::TruncationExtension {
                 extended_axes,
                 compared_points: 0,
                 observed_change: 0.0,
                 factor: TRUNCATION_FACTOR,
+                exit,
             },
         }
     } else {
@@ -375,12 +382,13 @@ fn estimate_model_errors(
         let widened = qvi::solve(model, &wide, options)?;
         let (observed, compared) = change(&widened, &base_points, "state truncation")?;
         ErrorTerm {
-            money: TRUNCATION_FACTOR * observed,
+            money: TRUNCATION_FACTOR * observed + exit_money,
             source: ErrorSource::TruncationExtension {
                 extended_axes,
                 compared_points: compared,
                 observed_change: observed,
                 factor: TRUNCATION_FACTOR,
+                exit,
             },
         }
     };
@@ -487,6 +495,8 @@ impl Program {
             dimension: self.dimension,
             hidden_states: self.hidden_states,
             risk_budgets: self.risk_budgets.clone(),
+            // From the feature types of the binding, not from the release.
+            truncated_axes: qvi_runtime::truncated_axes(&self.binding, self.hidden_states),
             modes: self
                 .modes
                 .iter()

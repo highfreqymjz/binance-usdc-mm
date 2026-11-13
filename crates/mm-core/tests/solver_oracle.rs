@@ -1801,6 +1801,7 @@ fn three_state_model(kernel: &[Vec<f64>]) -> mm_core::joint::belief_qvi::Model {
             resolved_boundary: None,
         }],
         risk_budgets: vec![],
+        truncated_axes: vec![],
     }
 }
 /// Independent review finding (fixed; introduced by the transport fix): on
@@ -2561,4 +2562,141 @@ fn the_gated_value_carries_its_own_budget_and_bounds_the_gated_policy() {
     let e = problem_e();
     let program = finite_program(&e, &[3, 2, 1, 0], &e_plan, E_HORIZON, E_STEP, E_REVIEW);
     gated_budget_case("e", &e, &program, E_HORIZON, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Support erosion at artificial truncation ends (fourth solver round, item 4).
+
+/// A Hawkes memory coordinate m on [0, 5] (h = 0.25, 21 nodes): decay
+/// −m, an excitation +0.5 at rate 2, reward rate 0.1 and terminal 0, so
+/// that without truncation V(t, m) = 0.1·(T − t) at every m. `truncated`
+/// marks the axis an artificial truncation (exit value: the close-out 0).
+struct Memory {
+    truncated: bool,
+}
+impl qvi::InformationModel for Memory {
+    fn version(&self) -> mm_core::Result<String> {
+        Ok(format!("memory-{}", self.truncated))
+    }
+    fn terminal(&self, _: f64, _: &State) -> mm_core::Result<f64> {
+        Ok(0.0)
+    }
+    fn boundary(&self, _: f64, _: &State) -> mm_core::Result<Option<f64>> {
+        Ok(None)
+    }
+    fn flows(&self, _: f64, state: &State) -> mm_core::Result<Vec<qvi::Flow>> {
+        let m = state.coordinates[0];
+        Ok(vec![qvi::Flow {
+            id: "keep".into(),
+            drift: vec![-m],
+            variance: vec![0.0],
+            jumps: vec![qvi::Jump {
+                intensity: 2.0,
+                destination: State {
+                    mode: 0,
+                    coordinates: vec![m + 0.5],
+                },
+                wealth_change: 0.0,
+            }],
+            wealth_rate: 0.1,
+            implicit_drift: None,
+        }])
+    }
+    fn interventions(&self, _: f64, _: &State) -> mm_core::Result<Vec<qvi::Intervention>> {
+        Ok(vec![])
+    }
+    fn intervention_rank(&self, _: &State) -> mm_core::Result<u64> {
+        Ok(0)
+    }
+    fn truncated_axes(&self) -> mm_core::Result<Vec<bool>> {
+        Ok(if self.truncated { vec![true] } else { vec![] })
+    }
+    fn exit_value(&self, _: f64, _: &State) -> mm_core::Result<Option<f64>> {
+        Ok(self.truncated.then_some(0.0))
+    }
+}
+/// Review finding (qvi.rs support mask): a move beyond a mesh end dropped
+/// the whole action and the support eroded by one node (or one jump) per
+/// step whatever the step: on this memory axis 0 of 21 nodes kept a value
+/// at T = 1 for any time step, although from m = 0 at least ten
+/// excitations are needed to leave (P ≤ P(Poisson(2) ≥ 10) ≈ 4.6e-5).
+/// A truncated axis keeps its support: a move beyond an end is an exit
+/// valued with the close-out, and the truncation error at every node stays
+/// within its exit bound P_m × amplitude (`qvi::exit_bound`), with the
+/// one-sided Doob bound P⁺ ≤ S·τ/(r⁺ − D⁺τ)² (here D⁺ = 1, S = 0.5, the
+/// lower end sealed: decay stops at 0 and no jump goes down).
+#[test]
+fn a_truncated_axis_keeps_its_support_and_its_error_within_the_exit_bound() {
+    let domain = Domain {
+        axes: vec![(0..=20).map(|i| i as f64 * 0.25).collect()],
+        modes: 1,
+        simplex_prefix: 0,
+        maximum_nodes: 64,
+    };
+    let horizon = 1.0;
+    let hard = qvi::solve(
+        &Memory { truncated: false },
+        &domain,
+        &options(horizon, 0.01),
+    )
+    .unwrap();
+    let eroded = hard
+        .slices
+        .last()
+        .unwrap()
+        .supported
+        .iter()
+        .filter(|s| **s)
+        .count();
+    println!("hard ends: {eroded} of 21 nodes supported at t = 0");
+    let model = Memory { truncated: true };
+    let value = qvi::solve(&model, &domain, &options(horizon, 0.01)).unwrap();
+    let start = value.slices.last().unwrap();
+    assert!(start.supported.iter().all(|s| *s), "{:?}", start.supported);
+    let bound = qvi::exit_bound(&model, &value).unwrap().unwrap();
+    println!("exit bound: {bound:?}");
+    assert!(
+        (bound.amplitude - 0.1 * horizon).abs() < 1e-6,
+        "{}",
+        bound.amplitude
+    );
+    assert!(bound.axes[0].lower_sealed && !bound.axes[0].upper_sealed);
+    let mut checked = 0;
+    for (i, node) in domain.nodes().unwrap().iter().enumerate() {
+        let exact = 0.1 * horizon;
+        let error = (start.value[i] - exact).abs();
+        let allowed = bound.probability_at(start.time, node) * bound.amplitude;
+        assert!(
+            error <= allowed + 1e-9,
+            "m = {}: |V̂ − V| = {error} above the exit bound {allowed}",
+            node.coordinates[0]
+        );
+        checked += 1;
+    }
+    // From m = 0: τ = 1, r⁺ = 5, D⁺ = 1, S = 2·0.5² = 0.5: P ≤ 0.5/16.
+    let p0 = bound.probability_at(0.0, &finite_state(0, 0.0));
+    assert!((p0 - 0.5 / 16.0).abs() < 1e-12, "{p0}");
+    assert_eq!(checked, 21);
+    // The budget term carries the bound: its money covers amplitude ×
+    // probability, and a state whose exit probability exceeds the one the
+    // term was computed with is not covered (no new risk is admitted there).
+    let term = |money: f64| qvi::ErrorTerm {
+        money,
+        source: qvi::ErrorSource::TruncationExtension {
+            extended_axes: vec![0],
+            compared_points: 1,
+            observed_change: 0.0,
+            factor: 2.0,
+            exit: Some(bound.clone()),
+        },
+    };
+    let owed = bound.amplitude * bound.probability;
+    assert!(term(owed).validate().is_ok());
+    assert!(term(0.5 * owed).validate().is_err());
+    let budget = ErrorBudget {
+        state_truncation: Some(term(owed)),
+        ..ErrorBudget::unknown()
+    };
+    assert!(!budget.covers(0.0, &finite_state(0, 0.0)));
+    assert!(budget.covers(horizon, &finite_state(0, 0.0)));
 }

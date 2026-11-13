@@ -50,6 +50,50 @@ pub enum Feature {
         index: usize,
     },
 }
+impl Feature {
+    /// Whether the mesh ends of this feature's axis are an artificial
+    /// truncation (fourth solver round, item 4), by the type of the axis:
+    /// - price-like axes (reference, mark, best bid/ask, the price of a
+    ///   slot or of an order: also the relative spread they define) and
+    ///   Hawkes memory: the coordinate can leave any finite range by itself;
+    ///   a move beyond an end is an exit valued with the close-out, and its
+    ///   probability before the horizon enters the truncation error
+    ///   (`qvi::exit_bound`);
+    /// - inventory, unfilled lots, remaining requests and path-risk
+    ///   resources: hard limits (a move beyond is an action the model
+    ///   forbids there, so the end is the feasible set's boundary);
+    /// - the others (ages, time, cash): kept as hard ends, the direction that
+    ///   adds no risk (a move beyond drops the action instead of valuing an
+    ///   exit), until their class is settled.
+    ///
+    /// The posterior simplex is a natural closed domain and is not a
+    /// feature.
+    pub fn truncated(&self) -> bool {
+        matches!(
+            self,
+            Feature::SlotPrice { .. }
+                | Feature::Reference
+                | Feature::MarkPrice
+                | Feature::BestBid
+                | Feature::BestAsk
+                | Feature::OrderPrice { .. }
+                | Feature::ObservedMemory { .. }
+        )
+    }
+}
+/// The information-state axes of `binding` whose ends are an artificial
+/// truncation ([`Feature::truncated`]), after the `hidden_states − 1`
+/// posterior coordinates.
+pub fn truncated_axes(binding: &Binding, hidden_states: usize) -> Vec<usize> {
+    let offset = hidden_states.saturating_sub(1);
+    binding
+        .features
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.truncated())
+        .map(|(i, _)| offset + i)
+        .collect()
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Binding {
     /// First n-1 dimensions are the joint posterior probabilities. Every other
@@ -774,6 +818,9 @@ impl Artifact {
                     "released baseline action is not a command-free flow in every mode".into(),
                 );
             }
+        }
+        if self.model.truncated_axes != truncated_axes(&self.binding, self.model.hidden_states) {
+            return Err("truncated axes differ from the binding's feature types".into());
         }
         if self.value.model_version != self.model.version()?
             || self.binding.mode_signatures.len() != self.model.modes.len()

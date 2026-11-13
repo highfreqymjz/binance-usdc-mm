@@ -63,7 +63,12 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   it, at the adjacent slice times too) on a time grid containing every
 ///   slice time of the released value, and the online gate also requires
 ///   the admission at every interpolation stencil node; a Û of version 11
-///   would count on admissions the online gate now refuses.
+///   would count on admissions the online gate now refuses. In the same
+///   version (same branch): the gated value carries its own error budget;
+///   `belief_qvi::Model` may carry `truncated_axes` (derived from the
+///   binding's feature types) and a `TruncationExtension` error source an
+///   `exit` bound; a value solved before keeps dropping moves beyond a
+///   truncated end instead of valuing them as exits.
 pub const STATE_VERSION: u32 = 12;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;

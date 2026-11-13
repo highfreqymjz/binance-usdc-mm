@@ -238,3 +238,49 @@ fn a_gated_value_with_an_unknown_budget_admits_no_new_risk() {
     );
     assert!(artifact.validate().is_ok());
 }
+
+/// Fourth solver round, item 4: whether an axis's mesh ends are an
+/// artificial truncation follows from its feature type (price-like and
+/// Hawkes memory axes), and a release cannot declare it otherwise.
+#[test]
+fn the_truncation_class_of_an_axis_follows_its_feature_type() {
+    use mm_core::joint::qvi_runtime::Feature;
+    for feature in [
+        Feature::Reference,
+        Feature::MarkPrice,
+        Feature::BestBid,
+        Feature::BestAsk,
+        Feature::SlotPrice { side: 1, index: 0 },
+        Feature::OrderPrice { order_id: 1 },
+        Feature::ObservedMemory {
+            channel: 0,
+            basis: 0,
+        },
+    ] {
+        assert!(feature.truncated(), "{feature:?}");
+    }
+    for feature in [
+        Feature::Inventory,
+        Feature::SlotUnfilledLots { side: 1, index: 0 },
+        Feature::OrderUnfilledLots { order_id: 1 },
+        Feature::RemainingRequests,
+        Feature::RiskBudget { index: 0 },
+        Feature::Cash,
+        Feature::Time,
+        Feature::MarketAge,
+        Feature::MarkReceiptAge,
+        Feature::IntentAge { command_id: 1 },
+    ] {
+        assert!(!feature.truncated(), "{feature:?}");
+    }
+    let mut artifact = artifact(1.0, None);
+    artifact.validate().unwrap();
+    let last = artifact.model.dimension - 1;
+    artifact.model.truncated_axes = if artifact.model.truncated_axes.is_empty() {
+        vec![last]
+    } else {
+        vec![]
+    };
+    let refused = artifact.validate().unwrap_err();
+    assert!(refused.contains("truncated"), "{refused}");
+}
