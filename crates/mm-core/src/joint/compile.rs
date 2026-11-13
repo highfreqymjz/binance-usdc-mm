@@ -243,9 +243,10 @@ pub fn estimate_release_errors(
     artifact.gated_value = artifact.solve_gated(options)?;
     // Û's own budget B_U, by the same estimates on the gated problem
     // (refined mesh, halved step, widened axes, split online substeps; the
-    // declared terms are the release's). It bounds how far the gated
-    // policy can fall below the no-new-risk value, W − (B_W + B_U) (see
-    // `qvi::Gated`); while it is unknown the gate admits no new risk.
+    // declared terms are the release's). It bounds |Û − U|, not the value
+    // of the policy greedy for Û: that also loses the one-step residual of
+    // every review, which the online decision certifies per review (see
+    // `qvi::Gated`); while B_U is unknown the gate admits no new risk.
     if let (Some(gated), Some(restricted)) = (&artifact.gated_value, &artifact.restricted_value) {
         let risk = |state: &qvi::State, id: &str| artifact.adds_risk_offline(state.mode, id);
         let model = qvi::Gated::new(

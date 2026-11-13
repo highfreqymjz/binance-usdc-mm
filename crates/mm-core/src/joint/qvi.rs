@@ -1772,6 +1772,13 @@ pub struct Decision {
     /// restricted value's budget, in money); `None` when either is
     /// unknown. Numerical terms are estimates (see `ErrorBudget`).
     pub epsilon_a: Option<f64>,
+    /// One-step residual ρ = T(t, x) − max_b Q̂_T(t, x, b) of the ranking
+    /// table T (Û, else Ŵ, else V̂) at the decided state: what the greedy
+    /// policy loses against T at this review (see
+    /// `ValueFunction::decide`). `None` where T has no support or no bound
+    /// B_V + B_W is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual: Option<f64>,
 }
 
 /// One candidate's value under the shared Bellman stencil and information state.
@@ -2187,6 +2194,7 @@ impl ValueFunction {
                 next_review: end,
                 advantage: None,
                 epsilon_a: None,
+                residual: None,
             });
         }
         let batches = model.batches(time, state)?;
@@ -2295,6 +2303,7 @@ impl ValueFunction {
         // with V̂ and no new risk (no other information).
         let mut choice_set = candidates.clone();
         let mut best = None;
+        let mut table: &ValueFunction = self;
         if let (Some(u), Some((w, _, _)), Some(e)) = (gate.gated, restricted, epsilon) {
             if u.model_version != self.model_version
                 || u.domain.axes != self.domain.axes
@@ -2341,6 +2350,7 @@ impl ValueFunction {
             if let Some(found) = select(&ranked, &|name, _| admitted.contains(name))? {
                 choice_set = ranked;
                 best = Some(found);
+                table = u;
             }
         }
         if best.is_none()
@@ -2350,11 +2360,69 @@ impl ValueFunction {
             if let Some(found) = select(&ranked, &|_, _| false)? {
                 choice_set = ranked;
                 best = Some(found);
+                table = w;
             }
         }
         if best.is_none() {
             choice_set = candidates.clone();
             best = select(&choice_set, &|_, _| false)?;
+        }
+        // Greedy residual (fifth review). For any policy π that takes a_k at
+        // the reviews t_k, U(t_0, x_0) − J^π(t_0, x_0) = E Σ_k [T(t_k, x_k) −
+        // Q_T(t_k, x_k, a_k)] for the table T it ranks with (telescoping the
+        // continuation; the model error of Q̂_T against Q_T is what the
+        // budgets estimate). A sup-norm bound on T − U does not bound that
+        // sum: off the mesh T interpolates node values of different actions
+        // and over-states max_b Q̂_T at x (a static axis between a node where
+        // a cycle pays and one where it does not: every turn loses). With
+        // D = B_V + B_W, a review whose residual ρ = T(t, x) − Q̂_T(t, x, a)
+        // stays within δ = D·dt/(end − start) keeps the session total
+        // within D. A review above δ is not certified: no new risk, and the
+        // safe exit, the no-new-risk intervention of the largest exit value
+        // Σ p·(reward + terminal(t, destination)) (the close-out law, no
+        // interpolated continuation); without one, the best no-new-risk
+        // candidate of T. The test is per review and stateless; a residual
+        // spread over states whose own reviews pass is not caught (the
+        // runtime would need a ledger of Σ ρ_k for that).
+        let mut residual = None;
+        let mut exit: Option<(Choice, f64, f64)> = None;
+        if let (Some((_, found, _)), Some(d)) = (best, epsilon) {
+            let start = self.slices.last().ok_or("empty QVI value")?.time;
+            let at = match table.value(time, state, &version) {
+                Ok(v) => Some(finite(v)?),
+                Err(error) if error.contains("value support") => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(at) = at
+                && end > start
+            {
+                let rho = at - found;
+                residual = Some(rho);
+                let allowance = d * dt / (end - start);
+                if rho > allowance {
+                    for action in model.interventions(time, state)? {
+                        if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
+                            continue;
+                        }
+                        let mut worth = 0.0;
+                        let mut closed = true;
+                        for (probability, destination, reward) in &action.outcomes {
+                            match model.terminal(time, destination) {
+                                Ok(close) if close.is_finite() => {
+                                    worth += probability * (reward + close)
+                                }
+                                _ => closed = false,
+                            }
+                        }
+                        if closed && exit.as_ref().is_none_or(|(_, v, _)| worth > *v) {
+                            exit = Some((Choice::Intervene(action.id), worth, time + dt));
+                        }
+                    }
+                    if exit.is_none() && best.is_some_and(|(_, _, risky)| risky) {
+                        best = select(&choice_set, &|_, _| false)?;
+                    }
+                }
+            }
         }
         let continuation_value = choice_set
             .iter()
@@ -2363,7 +2431,14 @@ impl ValueFunction {
             .fold(f64::NEG_INFINITY, f64::max);
         let (index, value, _) = best.ok_or("no admissible online action")?;
         finite(value)?;
-        let (choice, _, next_review, _) = choice_set.swap_remove(index);
+        let (choice, value, next_review) = match exit {
+            Some(exit) => exit,
+            None => {
+                let (choice, _, next_review, _) = choice_set.swap_remove(index);
+                (choice, value, next_review)
+            }
+        };
+        finite(value)?;
         let chosen_is_baseline = id(&choice).as_deref() == Some(gate.baseline);
         // The advantage the gate measured: Q̂_V(choice) − Ŵ (the reported
         // `value` is that of the ranking continuation).
@@ -2388,6 +2463,7 @@ impl ValueFunction {
             next_review,
             advantage,
             epsilon_a: epsilon,
+            residual,
         })
     }
 }
@@ -2722,15 +2798,24 @@ fn gate_margins(
 /// Consequence. Where the margin test at x also passes for every such a,
 /// every action Û's scheme counts on at the stencil of x is available to
 /// the online policy π (which takes the best of the no-new-risk actions N
-/// and the admitted ones, ranked by Q̂_U): Û(t, x) ≤ max_{b admitted}
-/// Q̂_U(t, x, b) + e(t, x), e the local consistency error between the scheme
-/// at the nodes and the online operator at x (interpolation, time step,
-/// online step). Û is then the value of following π up to the accumulation
-/// of e, which is what the numerical terms of Û's own budget B_U estimate
-/// (refined mesh, halved step, widened axes, split online substeps), so
-///     J^π ≥ Û − B_U ≥ Ŵ − B_U ≥ W − (B_W + B_U),
-/// using Û ≥ Ŵ (the monotone scheme maximizes over a superset of the
-/// actions: N is admitted everywhere) and |Ŵ − W| ≤ B_W.
+/// and the admitted ones, ranked by Q̂_U). That alone does not bound J^π by
+/// Û − B_U (fifth review: the earlier claim J^π ≥ Û − B_U ≥ W − (B_W +
+/// B_U) is not a theorem). Exactly, telescoping the continuation,
+///     Û(t_0, x_0) − J^π(t_0, x_0) = E Σ_k [Û(t_k, x_k) − Q_U(t_k, x_k, a_k)],
+/// so the greedy policy loses its one-step residual at every review, and
+/// the sum over a session's reviews is not bounded by sup|Û − U| (a static
+/// axis between a node where a cycle pays and one where it does not: −0.569
+/// against W = −0.306 with a sup-norm error of 0.046 and no admission at
+/// all). `ValueFunction::decide` therefore measures the residual ρ of every
+/// review and certifies it only within δ = D·dt/(end − start), D = B_V +
+/// B_W, so that certified reviews lose at most D in a session; a review
+/// above δ adds no risk and takes the safe exit. What is then claimed is
+///     J^π ≥ Û − B_U − D − (exit shortfall)
+/// along paths whose reviews are all certified, with Û ≥ Ŵ (the monotone
+/// scheme maximizes over a superset of the actions: N is admitted
+/// everywhere) and |Ŵ − W| ≤ B_W. A residual spread over states whose own
+/// reviews pass is not caught by the per-review test (a session ledger of
+/// Σ ρ_k in the runtime would be).
 ///
 /// Why the cell samples (fifth review): the online margin test at x
 /// refuses an a that every node around x admits whenever m(t, x, a) ≤ B at
