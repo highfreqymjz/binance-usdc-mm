@@ -124,10 +124,14 @@ struct Released {
     restricted_total: f64,
 }
 fn release(program: &Program) -> Released {
+    release_declaring(program, DECLARED)
+}
+/// `release` with every declared (non-computable) term at `money`.
+fn release_declaring(program: &Program, money: f64) -> Released {
     let mut artifact = program.compile().unwrap().artifact;
     let evidence = sha256_hex(include_str!("oracle/mod.rs").as_bytes());
     let declared = || DeclaredBound {
-        money: DECLARED,
+        money,
         evidence_sha256: evidence.clone(),
         description: "zero by construction in a reference comparison (same law, actions \
                       and belief as the reference); the type refuses a declared zero"
@@ -1324,4 +1328,267 @@ fn a_scheduled_law_drifting_a_price_axis_is_refused_at_build() {
     // Without the drift the same scheduled law builds.
     program.modes[0].flows[0].drift = vec![constant(0.0, 1)];
     program.compile().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Problem d (independent review of the T06 gate): a refused risk-increasing
+// action must leave a policy no worse than never adding risk.
+//
+// One lot long. States: 0 = long, no order (rank 2); 1 = long, ask resting
+// (rank 1); 2 = flat (rank 0, value 0). Holding the lot costs c per second.
+// "post_ask" (a Post: adds risk by the release's rule) moves 0 -> 1 at no
+// cost; the resting ask fills at rate λ for g. "flatten" (a Reduce: adds no
+// risk) pays s and goes flat; a lot left at the horizon also pays s.
+//
+// Closed forms, τ = T − t: the posted value is
+//   v(τ) = v∞ + (−s − v∞)·e^{−λτ},  v∞ = g − c/λ,
+// so V(long) = v(τ) = −s + δ(τ) with δ(τ) = (g − c/λ + s)(1 − e^{−λτ}) > 0,
+// and the no-new-risk value is W(long) = −s (flatten now; keeping only
+// costs). With δ below the gate bound B_V + B_W the post is refused, as it
+// must be. What the decision then does matters: the remaining candidates
+// are valued with the unrestricted continuation V̂, so "keep" is worth
+// V̂(t + h) − c·h = −s + δ − c·h, more than "flatten" (−s) whenever
+// δ > c·h. The decision keeps, the next review is in the same state, and it
+// keeps again: it waits for a post the gate never admits and pays c per
+// second, far below both V and W.
+const D_HORIZON: f64 = 10.0;
+const D_STEP: f64 = 0.01;
+const D_REVIEW: f64 = 0.01;
+const D_REFERENCE_STEPS: usize = 40_000;
+const D_COST: f64 = 1.0; // c, money per second while long
+const D_FILL_RATE: f64 = 1.0; // λ
+const D_FILL_REWARD: f64 = 0.512; // g
+const D_FLATTEN: f64 = 0.5; // s
+fn problem_d() -> Finite {
+    let keep = |running: f64, jumps: Vec<Jump>| Hold {
+        id: "keep".into(),
+        running,
+        jumps,
+    };
+    let flatten = || Impulse {
+        id: "flatten".into(),
+        to: 2,
+        reward: -D_FLATTEN,
+    };
+    Finite {
+        terminal: vec![-D_FLATTEN, -D_FLATTEN, 0.0],
+        holds: vec![
+            vec![keep(-D_COST, vec![])],
+            vec![keep(
+                -D_COST,
+                vec![Jump {
+                    label: "ask_fill".into(),
+                    rate: D_FILL_RATE,
+                    to: 2,
+                    reward: D_FILL_REWARD,
+                }],
+            )],
+            vec![keep(0.0, vec![])],
+        ],
+        impulses: vec![
+            vec![
+                Impulse {
+                    id: "post_ask".into(),
+                    to: 1,
+                    reward: 0.0,
+                },
+                flatten(),
+            ],
+            vec![flatten()],
+            vec![],
+        ],
+    }
+}
+fn d_plan(id: &str) -> Plan {
+    let action = match id {
+        "post_ask" => Action::Post {
+            key: OrderKey {
+                id: 2,
+                generation: 1,
+            },
+            side: -1,
+            price: 101,
+            lots: 1,
+        },
+        "flatten" => Action::Reduce {
+            side: -1,
+            lots: 1,
+            limit: None,
+        },
+        other => panic!("unknown intervention {other}"),
+    };
+    Plan {
+        commands: vec![Command {
+            id: 1,
+            after_ack: vec![],
+            action,
+        }],
+    }
+}
+/// Independent review finding (open): when the gate refuses a
+/// risk-increasing action whose proven advantage is inside the bound, the
+/// decision falls back to the best remaining candidate *valued with the
+/// unrestricted continuation* V̂, which assumes the refused action will be
+/// taken at the next review. Here that is "keep", at every review: the
+/// policy neither posts (refused) nor flattens (keep looks better by
+/// δ − c·h), and holds the lot for most of the horizon. Its value is about
+/// −8.7 against V = −0.488 and W = −0.5.
+///
+/// The property asserted is the gate's own claim, "adding risk only when
+/// it is proven better than never adding it": the gated policy must be
+/// worth at least the no-new-risk value W, up to the bounds.
+#[test]
+#[ignore = "open defect (independent review of T06 defect 2): a gate refusal falls back to \
+            candidates valued with the unrestricted continuation, so the policy waits for a \
+            post that is never admitted: value about -8.7 from long, against W = -0.5"]
+fn problem_d_a_refused_post_is_not_worse_than_never_adding_risk() {
+    let problem = problem_d();
+    let program = finite_program(&problem, &[2, 1, 0], &d_plan, D_HORIZON, D_STEP, D_REVIEW);
+    // A release with a declared model error of 0.002 per declared term (a
+    // production release declares its statistical and structural error;
+    // the reference comparisons above declare 1e-12).
+    let r = release_declaring(&program, 0.002);
+    let reference = problem.solve(D_HORIZON, D_REFERENCE_STEPS);
+    let restricted = without_risk(&problem, &r.artifact).solve(D_HORIZON, D_REFERENCE_STEPS);
+    let bound = r.total + r.restricted_total;
+    // Preconditions (closed forms above): V − W = δ(T) ≈ 0.012 at long, and
+    // the gate rightly refuses the post because δ is inside its bound.
+    let delta = reference.value(0.0, 0) - restricted.value(0.0, 0);
+    let closed = (D_FILL_REWARD - D_COST / D_FILL_RATE + D_FLATTEN)
+        * (1.0 - (-D_FILL_RATE * D_HORIZON).exp());
+    assert!((delta - closed).abs() < 1e-6, "{delta} vs {closed}");
+    assert!((restricted.value(0.0, 0) + D_FLATTEN).abs() < 1e-9);
+    assert!(
+        delta > D_COST * D_REVIEW && delta < bound,
+        "{delta} {bound}"
+    );
+    let first = decide(&r, 0.0, &finite_state(0, 100.0));
+    println!(
+        "d: budget B_V {:.3e} B_W {:.3e}; V−W at long {delta:.4}; decision at t=0: {} \
+         (advantage {:?}, epsilon {:?})",
+        r.total,
+        r.restricted_total,
+        chosen(&first),
+        first.advantage,
+        first.epsilon_a
+    );
+    assert_ne!(chosen(&first), "post_ask", "the gate must refuse the post");
+    let (_, regret) = finite_regret(&r, &problem, D_HORIZON, D_REFERENCE_STEPS, &reference);
+    let gated = reference.value(0.0, 0) - regret[0];
+    println!(
+        "d: gated policy value from long {gated:.4}; optimum {:.4}; no-new-risk {:.4}",
+        reference.value(0.0, 0),
+        restricted.value(0.0, 0)
+    );
+    assert!(
+        gated >= restricted.value(0.0, 0) - 2.0 * bound,
+        "the gated policy is worth {gated}, below the no-new-risk value {} by more than \
+         2(B_V + B_W) = {}",
+        restricted.value(0.0, 0),
+        2.0 * bound
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Independent review of the posterior transport fix (audit qvi.rs:335).
+
+/// Three hidden states, no hidden transitions, one flow "keep" whose single
+/// observed mark has hazards h = (2.91, 2.18, 1.58) by hidden state.
+fn three_state_filter() -> mm_core::joint::belief_qvi::Model {
+    use mm_core::joint::belief_qvi::{Mode, Model};
+    let d = 2;
+    let hazards = [2.91, 2.18, 1.58];
+    let diagonal: Vec<Vec<f64>> = (0..3)
+        .map(|i| {
+            (0..3)
+                .map(|j| if i == j { hazards[i] } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    Model {
+        execution_hash: None,
+        identity: identity(),
+        feature_version: "f".into(),
+        observation_version: "o".into(),
+        calibration_version: "c".into(),
+        hidden_states: 3,
+        dimension: d,
+        modes: vec![Mode {
+            resource_rank: 1,
+            flows: vec![FlowSpec {
+                scheduled: None,
+                id: "keep".into(),
+                plan: Plan::default(),
+                hidden_rates: matrix(&vec![vec![0.0; 3]; 3], d),
+                hidden_wealth: matrix(&vec![vec![0.0; 3]; 3], d),
+                drift: vec![constant(0.0, d); d],
+                variance: vec![constant(0.0, d); d],
+                wealth_rate: vec![constant(1.0, d); 3],
+                observations: vec![MarkedObservation {
+                    label: "fill".into(),
+                    kernel: matrix(&diagonal, d),
+                    wealth: matrix(&vec![vec![0.0; 3]; 3], d),
+                    reset: reset(0, d),
+                }],
+            }],
+            interventions: vec![],
+            terminal: vec![constant(0.0, d); 3],
+            resolved_boundary: None,
+        }],
+        risk_budgets: vec![],
+    }
+}
+/// Independent review finding (open, introduced by the transport fix): on
+/// the face p_3 = 0 the filter drift of the explicit masses sums to zero,
+/// b_1 + b_2 = p_1(h̄ − h_1) + p_2(h̄ − h_2) = 0, but in floating point it
+/// is ±1 ulp. `row` now derives the implicit drift b_3 = −(b_1 + b_2) from
+/// that sum and, when it rounds to a negative number at p_3 = 0, treats it
+/// as an outward drift at the simplex boundary: the flow is dropped as an
+/// unsupported operator. At p = (0.4, 0.6, 0) with the hazards above
+/// b_1 + b_2 = +2.5e-16, so the only flow of the node disappears and the
+/// node has no value, although the posterior just slides along the face to
+/// (0.3, 0.7, 0). Correct: the implicit mass on its level 0 with a drift
+/// within rounding of zero (|b_3| ≤ a few ulps of Σ|b_i|) does not move.
+#[test]
+#[ignore = "open defect (independent review of audit qvi.rs:335): the implicit posterior drift \
+            computed as -(sum of explicit drifts) is rounding noise on the face p_n = 0 and, \
+            when negative, drops the flow as outward drift; the node loses its value"]
+fn posterior_face_nodes_keep_their_flow_with_three_hidden_states() {
+    use mm_core::joint::qvi::InformationModel;
+    let model = three_state_filter();
+    model.validate().unwrap();
+    let cells = 10;
+    let domain = Domain {
+        axes: vec![(0..=cells).map(|i| i as f64 / cells as f64).collect(); 2],
+        modes: 1,
+        simplex_prefix: 2,
+        maximum_nodes: 1 << 20,
+    };
+    let face = State {
+        mode: 0,
+        coordinates: vec![0.4, 0.6],
+    };
+    // The premise: the model's explicit drifts at the face node sum to a
+    // positive rounding residue (exactly zero in real arithmetic).
+    let flows = model.flows(0.0, &face).unwrap();
+    let sum: f64 = flows[0].drift.iter().sum();
+    println!("face drift {:?}, sum {sum:e}", flows[0].drift);
+    assert!(sum.abs() < 1e-15);
+    let value = qvi::solve(&model, &domain, &options(0.05, 0.01)).unwrap();
+    let nodes = domain.nodes().unwrap();
+    let earliest = value.slices.last().unwrap();
+    let mut lost = vec![];
+    for (i, node) in nodes.iter().enumerate() {
+        let (a, b) = (node.coordinates[0], node.coordinates[1]);
+        let viable = model.viable(0.0, node, false).unwrap();
+        if viable && !earliest.supported[i] {
+            lost.push((a, b));
+        }
+    }
+    println!("viable nodes without a value: {lost:?}");
+    assert!(
+        value.value(0.0, &face, &model.version().unwrap()).is_ok(),
+        "the face node (0.4, 0.6, 0) has no value"
+    );
+    assert!(lost.is_empty(), "{lost:?}");
 }
