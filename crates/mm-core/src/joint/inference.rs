@@ -100,6 +100,11 @@ pub struct Hypothesis {
     pub checkpoints: Vec<Checkpoint>,
     pub trade_cursors: BTreeMap<String, BTreeMap<String, i64>>,
     pub source_cursors: BTreeMap<String, f64>,
+    /// Own cumulative fill already confirmed by a private report, per order
+    /// id (at least `market.initial_cumulative`). Fills beyond it are
+    /// unreported on this path and their silence is evidence.
+    #[serde(default)]
+    pub notified: BTreeMap<u64, i64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +113,12 @@ pub struct HiddenModel {
     pub prior: Vec<f64>,
     pub cancellations: Vec<Cancellation>,
     pub deliveries: Vec<Hazard>,
+    /// Delivery-law condition of private execution reports. Reports are
+    /// event-triggered, so a path with an own fill that has not been reported
+    /// by r is weighted by the report survival S(r - t_fill) of the same
+    /// delivery hazard. Required whenever a path carries an own fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_latency_features: Option<Vec<f64>>,
 }
 impl HiddenModel {
     pub fn fingerprint(&self) -> Result<String> {
@@ -140,6 +151,9 @@ impl HiddenModel {
         }
         for d in &self.deliveries {
             d.validate()?;
+            if let Some(features) = &self.private_latency_features {
+                d.cumulative(0.0, features)?;
+            }
         }
         Ok(())
     }
@@ -222,6 +236,7 @@ impl Hypothesis {
             .trade_cursors
             .iter()
             .any(|(k, c)| k.is_empty() || c.values().any(|q| *q < 0))
+            || self.notified.values().any(|q| *q < 0)
         {
             return Err("invalid observation cursors".into());
         }
@@ -283,6 +298,7 @@ impl Belief {
                     }],
                     trade_cursors: BTreeMap::new(),
                     source_cursors: BTreeMap::new(),
+                    notified: BTreeMap::new(),
                 });
             }
         }
@@ -362,9 +378,21 @@ impl Belief {
                 weight: 1.0,
             })?;
             // Uniform proposal over the timestamp interval: account for its density.
-            logs.push(h.weight.ln() + ll + delivery + if width > 0.0 { width.ln() } else { 0.0 });
+            let at_trades = at.market.trades.clone();
+            let silence = if ll.is_finite() {
+                report_silence(model, h, observation, self.available_at)?
+            } else {
+                0.0
+            };
+            logs.push(
+                h.weight.ln()
+                    + ll
+                    + delivery
+                    + silence
+                    + if width > 0.0 { width.ln() } else { 0.0 },
+            );
             h.trade_cursors
-                .insert(observation.source.clone(), at.market.trades.clone());
+                .insert(observation.source.clone(), at_trades);
             h.source_cursors.insert(observation.source.clone(), source);
         }
         let (weights, log_evidence) = normalize_log(&logs)?;
@@ -389,6 +417,73 @@ impl Belief {
         self.diagnostics = diagnostics.clone();
         Ok(diagnostics)
     }
+}
+/// Log-likelihood of the private-report stream on (previous, r], r = received.
+///
+/// Reports are event-triggered: a fill at t_f is reported after a delay with
+/// cumulative hazard H (the delivery hazard under `private_latency_features`).
+/// Per fill the sequential factors are
+///   still unreported at r:   S(r - t_f) / S(max(previous, t_f) - t_f)
+///                          = exp(-[H(r - t_f) - H(max(previous, t_f) - t_f)]),
+///   reported by this batch:  the batch's own delivery density f(r - s) is
+///                            already in the weight, and f is the density of
+///                            the whole delay from the match, so the silence
+///                            accumulated up to `previous` is removed again:
+///                            exp(+H(max(previous, t_f) - t_f)).
+/// The product telescopes to f(r - t_f) for a reported fill and to
+/// S(r - t_f) for a silent one (exact when the batch's source time is the
+/// fill time), the belief_qvi pi_j(lambda_bar - lambda_j) silence term.
+/// Assumes the private stream is complete and ordered: a fill on this path
+/// that no report covers was not reported.
+fn report_silence(
+    model: &HiddenModel,
+    h: &mut Hypothesis,
+    o: &Observation,
+    previous: f64,
+) -> Result<f64> {
+    let r = o.received_at;
+    let mut ids: BTreeSet<u64> = h.market.fills.iter().map(|f| f.key.id).collect();
+    ids.extend(o.private.iter().map(|p| p.key.id));
+    let mut log = 0.0;
+    for id in ids {
+        let confirmed = h
+            .notified
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .max(h.market.initial_cumulative.get(&id).copied().unwrap_or(0));
+        let reported = o
+            .private
+            .iter()
+            .find(|p| p.key.id == id)
+            .map_or(confirmed, |p| p.cumulative.max(confirmed));
+        let mut fills: Vec<_> = h.market.fills.iter().filter(|f| f.key.id == id).collect();
+        fills.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let mut cumulative = h.market.initial_cumulative.get(&id).copied().unwrap_or(0);
+        for f in fills {
+            cumulative = cumulative
+                .checked_add(f.quantity)
+                .ok_or("cumulative fill overflow")?;
+            if cumulative <= confirmed || f.time > r {
+                continue;
+            }
+            let features = model
+                .private_latency_features
+                .as_ref()
+                .ok_or("own fill on a path without a private report delivery law")?;
+            let hazard = &model.deliveries[h.parameter];
+            let before = hazard.cumulative((previous - f.time).max(0.0), features)?;
+            if cumulative <= reported {
+                log += before;
+            } else {
+                log -= hazard.cumulative(r - f.time, features)? - before;
+            }
+        }
+        if reported > confirmed {
+            h.notified.insert(id, reported);
+        }
+    }
+    Ok(log)
 }
 fn joint_observation(
     market: &Market,
@@ -534,4 +629,140 @@ pub fn advance_kernel(
         h.market.time = end;
     }
     Ok(event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
+    use crate::joint::market::{Level, Owner, Segment};
+
+    const FILL_RATE: f64 = 0.5;
+    const NOTIFY_RATE: f64 = 5.0;
+
+    fn budget() -> Budget {
+        Budget {
+            events: 10_000,
+            states: 20_000,
+            iterations: 1000,
+            tolerance: 1e-9,
+        }
+    }
+    /// Unit-quantity consumption of the bid at constant rate FILL_RATE.
+    fn model() -> HiddenModel {
+        HiddenModel {
+            parameters: vec![Parameters {
+                beta: vec![1.0],
+                excitation: vec![vec![vec![0.0]]],
+                channels: vec![Channel {
+                    kind: EventKind::ConsumeBid,
+                    cap: 2.0 * FILL_RATE,
+                    weights: vec![0.0; 8],
+                    mark_scale: 1.0,
+                    marks: MarkLaw {
+                        bins: vec![MarkBin {
+                            lower: 1,
+                            upper: 1,
+                            offset: 0,
+                            probability: 1.0 - 1e-12,
+                        }],
+                        tail_start: 2,
+                        tail_probability: 1e-12,
+                        tail_success: 0.5,
+                        tail_offset: 0,
+                    },
+                }],
+            }],
+            prior: vec![1.0],
+            cancellations: vec![Cancellation {
+                age_coefficient: 0.0,
+                rank_coefficient: 0.0,
+            }],
+            deliveries: vec![Hazard {
+                knots: vec![0.0],
+                log_rates: vec![NOTIFY_RATE.ln()],
+                coefficients: vec![],
+            }],
+            private_latency_features: Some(vec![]),
+        }
+    }
+    /// One own lot alone at the best bid (front of queue), deep external
+    /// liquidity behind it and on the ask.
+    fn market() -> Market {
+        let external = |q| Level {
+            segments: vec![Segment {
+                owner: Owner::External { born: 0.0 },
+                quantity: q,
+            }],
+        };
+        Market {
+            time: 0.0,
+            bids: BTreeMap::from([
+                (98, external(1000)),
+                (
+                    99,
+                    Level {
+                        segments: vec![Segment {
+                            owner: Owner::Own(OrderKey {
+                                id: 1,
+                                generation: 0,
+                            }),
+                            quantity: 1,
+                        }],
+                    },
+                ),
+            ]),
+            asks: BTreeMap::from([(101, external(1000))]),
+            bid_floor: 90,
+            ask_ceiling: 120,
+            reference: 100.0,
+            mark_price: 100.0,
+            fills: vec![],
+            initial_cumulative: BTreeMap::new(),
+            known_orders: BTreeSet::new(),
+            trades: BTreeMap::new(),
+        }
+    }
+
+    /// Two latent states at r = 1: own lot filled at T ~ Exp(lambda) (T < r)
+    /// or not. No private report arrived by r, and a report follows a fill
+    /// after Exp(kappa). Exactly,
+    ///   P(filled, silent) = int_0^r lambda e^{-lambda t} e^{-kappa (r-t)} dt
+    ///                     = lambda e^{-kappa r} (e^{(kappa-lambda) r} - 1)/(kappa - lambda),
+    ///   P(unfilled)       = e^{-lambda r},
+    /// so P(filled | silence) = 0.0990 for lambda=0.5, kappa=5, while the
+    /// prior P(filled) = 1 - e^{-0.5} = 0.393.
+    #[test]
+    fn silence_of_private_reports_is_evidence_against_fills() {
+        let model = model();
+        let mut belief = Belief::new(&model, market(), &budget()).unwrap();
+        let observation = Observation {
+            local_sequence: 1,
+            received_at: 1.0,
+            source_lower: 1.0,
+            source_upper: 1.0,
+            depth: vec![],
+            trades: vec![],
+            private: vec![],
+            source: "public".into(),
+            latency_features: vec![],
+        };
+        let mut rng = Random::new(9);
+        belief
+            .update(&model, &observation, 20_000, &mut rng, &budget())
+            .unwrap();
+        let filled: f64 = belief
+            .hypotheses
+            .iter()
+            .filter(|h| h.market.cumulative(1).unwrap() > 0)
+            .map(|h| h.weight)
+            .sum();
+        let (l, k, r) = (FILL_RATE, NOTIFY_RATE, 1.0_f64);
+        let joint = l * (-k * r).exp() * (((k - l) * r).exp() - 1.0) / (k - l);
+        let exact = joint / (joint + (-l * r).exp());
+        assert!(
+            (filled - exact).abs() < 0.01,
+            "posterior {filled} vs exact {exact}"
+        );
+    }
 }
