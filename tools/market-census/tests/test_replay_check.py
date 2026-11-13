@@ -55,3 +55,40 @@ class Books(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Distinguish(unittest.TestCase):
+    """Synthetic replay records in the market_replay output format (labelled as such)."""
+
+    def events(self, rows):
+        f = tempfile.NamedTemporaryFile("w", suffix=".ndjson", delete=False)
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    @staticmethod
+    def obs(t, bids_hash="h", best="100"):
+        return {"time": t, "reference": 1.0, "inventory": 0, "cash": 1.0, "market_source_time": 1.0,
+                "bid_levels": 1, "ask_levels": 1, "bids_hash": bids_hash, "asks_hash": "a",
+                "bids_top": [[best, 1]], "asks_top": [["101", 1]], "remaining": {}, "acknowledged": [],
+                "cumulative_fills": {}, "order_generations": {}, "terminal_orders": 0}
+
+    def test_trades_of_different_size_and_side_that_leave_the_observation_unchanged(self):
+        def trade(i, qty, side):
+            return {"i": i, "label": "trade", "obs": self.obs(i),
+                    "facts": [{"trade": {"id": i, "side": side, "price": "100", "qty": qty}}]}
+        rows = [{"i": 0, "label": "book_snapshot", "obs": self.obs(0), "facts": []},
+                trade(1, "0.1", 1), trade(2, "5.0", 1), trade(3, "5.0", -1),
+                {"i": 4, "label": "book_delta", "obs": self.obs(4, bids_hash="g"),
+                 "facts": [{"delta": {"b": [["99", "1"]], "a": [], "seq": 2, "parent": 1}}]}]
+        code, out = run(["distinguish", "--events", self.events(rows)])
+        self.assertEqual(code, 0)
+        self.assertEqual(out["observation_effect_by_label"]["trade"], {"batches": 3, "observation_unchanged": 3})
+        self.assertEqual(out["consecutive_same_label_pairs"]["trade_qty"],
+                         {"pairs": 1, "same_label_and_same_observation_change": 1})
+        self.assertEqual(out["consecutive_same_label_pairs"]["trade_side"],
+                         {"pairs": 1, "same_label_and_same_observation_change": 1})
+        self.assertEqual(out["observation_effect_by_label"]["book_delta"],
+                         {"batches": 1, "ladder_changed": 1, "best_level_changed": 0})

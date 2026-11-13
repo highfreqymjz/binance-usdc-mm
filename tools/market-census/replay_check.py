@@ -217,46 +217,74 @@ OBS_KEYS = ("reference", "inventory", "cash", "market_source_time", "bid_levels"
             "order_generations", "terminal_orders")
 
 
+def _top(obs, side):
+    rows = obs.get(side + "_top") or []
+    return tuple(rows[0]) if rows else None
+
+
 def distinguish(a):
-    """For events whose committed batch carries the same fact types, find real pairs
-    that differ in trade size, trade side or book depth, and check whether the
-    observation the model receives (label + Delivered, ``time`` excluded) differs."""
+    """T02, observed data only. For each committed batch, compare the observation the
+    model receives after it (label + Delivered, ``time`` excluded) with the one after
+    the previous record: that difference is everything the batch told the model.
+    Then pair real batches with the same label that differ in trade size, trade side
+    or depth, and ask whether what they told the model differs."""
     by_label = collections.Counter()
-    pairs = collections.defaultdict(lambda: collections.Counter())
+    effects = collections.defaultdict(collections.Counter)
+    pairs = collections.defaultdict(collections.Counter)
     examples = {}
-    prev = {}
+    prev_obs = None
+    last = {}
     for e in production_events(a.events):
+        obs = e.get("obs")
         lab = e.get("label")
-        if not lab or "obs" not in e:
+        before, prev_obs = prev_obs, obs
+        if not lab or obs is None or before is None:
             continue
-        facts = e.get("facts") or []
         by_label[lab] += 1
-        p = prev.get(lab)
-        prev[lab] = e
-        if p is None:
-            continue
-        same_obs = all(p["obs"].get(k) == e["obs"].get(k) for k in OBS_KEYS)
-        kinds = []
+        changed = sorted(k for k in OBS_KEYS if before.get(k) != obs.get(k))
+        top_changed = _top(before, "bids") != _top(obs, "bids") or _top(before, "asks") != _top(obs, "asks")
+        facts = e.get("facts") or []
+        info = {"i": e["i"], "facts": facts, "observation_change": changed, "top_changed": top_changed}
         if lab == "trade":
-            t0, t1 = p["facts"][0]["trade"], facts[0]["trade"]
-            if D(t0["qty"]) != D(t1["qty"]):
-                kinds.append("trade_qty")
-            if t0["side"] != t1["side"]:
-                kinds.append("trade_side")
-        if lab == "book_delta":
-            d0, d1 = p["facts"][0]["delta"], facts[0]["delta"]
-            if d0["b"] != d1["b"] or d0["a"] != d1["a"]:
-                kinds.append("delta_levels")
-        for k in kinds:
-            pairs[k]["pairs"] += 1
-            pairs[k]["observation_identical_except_time"] += int(same_obs)
-            pairs[k]["label_identical"] += 1
-            key = (k, same_obs)
-            if key not in examples:
-                examples[key] = {"kind": k, "observation_identical_except_time": same_obs,
-                                 "first": {"i": p["i"], "facts": p["facts"], "obs": p["obs"]},
-                                 "second": {"i": e["i"], "facts": e["facts"], "obs": e["obs"]}}
+            effects["trade"]["batches"] += 1
+            effects["trade"]["observation_unchanged"] += int(not changed)
+            t1 = facts[0]["trade"]
+            p = last.get("trade")
+            if p is not None:
+                t0 = p["facts"][0]["trade"]
+                for kind, differs in (("trade_qty", D(t0["qty"]) != D(t1["qty"])),
+                                      ("trade_side", t0["side"] != t1["side"])):
+                    if not differs:
+                        continue
+                    same = p["observation_change"] == changed
+                    pairs[kind]["pairs"] += 1
+                    pairs[kind]["same_label_and_same_observation_change"] += int(same)
+                    examples.setdefault((kind, same), {"kind": kind, "same_observation_change": same,
+                                                       "first": p, "second": info})
+            last["trade"] = info
+        elif lab == "book_delta":
+            effects["book_delta"]["batches"] += 1
+            effects["book_delta"]["ladder_changed"] += int("bids_hash" in changed or "asks_hash" in changed)
+            effects["book_delta"]["best_level_changed"] += int(top_changed)
+            p = last.get("book_delta")
+            if p is not None:
+                d0, d1 = p["facts"][0]["delta"], facts[0]["delta"]
+                if (d0["b"], d0["a"]) != (d1["b"], d1["a"]):
+                    for kind, flag in (("delta_depth_only", not top_changed and not p["top_changed"]),
+                                       ("delta_any", True)):
+                        if not flag:
+                            continue
+                        pairs[kind]["pairs"] += 1
+                        same = p["observation_change"] == changed
+                        pairs[kind]["same_label_and_same_observation_change"] += int(same)
+                        examples.setdefault((kind, same), {"kind": kind, "same_observation_change": same,
+                                                           "first": p, "second": info})
+            last["book_delta"] = info
+        else:
+            effects[lab]["batches"] += 1
+            effects[lab]["observation_unchanged"] += int(not changed)
     out = {"check": "distinguish", "labels": dict(by_label),
+           "observation_effect_by_label": dict((k, dict(v)) for k, v in effects.items()),
            "consecutive_same_label_pairs": dict((k, dict(v)) for k, v in pairs.items()),
            "examples": list(examples.values())}
     json.dump(out, sys.stdout, indent=1)
