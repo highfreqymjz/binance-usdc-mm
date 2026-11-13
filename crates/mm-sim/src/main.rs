@@ -59,7 +59,14 @@ fn run() -> Result<(), String> {
             alpha,
         })?;
         let r = &out.record;
-        println!("[{}] config {}", r.scenario_id, &r.config_sha256[..12]);
+        println!(
+            "[{}] config {} within path loss limit: {}",
+            r.scenario_id,
+            &r.config_sha256[..12],
+            r.verdict
+                .within_loss_limit
+                .map_or("not checked".into(), |w| w.to_string())
+        );
         for s in &r.results {
             let lb = match &s.lower_bound {
                 Conclusion::Bound { lower, .. } => format!("{:.4}", usdc(*lower)),

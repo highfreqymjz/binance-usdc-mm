@@ -135,3 +135,35 @@ impl Verdict {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(worst_net: i128) -> StrategyResult {
+        StrategyResult {
+            strategy: "s".into(),
+            nets: vec![worst_net],
+            summary: summarize(&[worst_net as f64]).unwrap(),
+            lower_bound: lower_bound(&[worst_net as f64], 0.05).unwrap(),
+            worst_net,
+            max_drawdown: Some(0),
+            max_drawdown_closable: 0,
+            unknown_drawdown_paths: 0,
+            mean_filled_lots: 0.0,
+            mean_fees: 0.0,
+            mean_funding: 0.0,
+            diagnostics: Diagnostics::default(),
+        }
+    }
+
+    /// The loss limit is checked against the worst path of every strategy.
+    #[test]
+    fn verdict_checks_the_loss_limit() {
+        let ok = [result(-10), result(5)];
+        assert_eq!(Verdict::new(&ok, Some(10)).within_loss_limit, Some(true));
+        let bad = [result(-11), result(5)];
+        assert_eq!(Verdict::new(&bad, Some(10)).within_loss_limit, Some(false));
+        assert_eq!(Verdict::new(&ok, None).within_loss_limit, None);
+    }
+}

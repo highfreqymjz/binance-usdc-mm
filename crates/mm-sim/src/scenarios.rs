@@ -77,12 +77,25 @@ fn g1(spec: QrHawkesSpec, seconds: u64) -> PathSpec {
     timing(ProcessSpec::ModelConsistent(spec), seconds)
 }
 
+/// Inventory limit of the simulated baseline makers, lots.
+pub const BASELINE_MAX_LOTS: i64 = 5;
+
+/// Largest acceptable loss on any one path: 1% of the baselines' largest
+/// inventory notional at the start price (5 lots at 100_000 ticks, 5 USDC),
+/// so 0.05 USDC. A risk budget the verdict checks, not a calibrated number.
+pub fn path_loss_limit_atoms() -> i128 {
+    crate::accounting::ContractSpec::usdc_linear()
+        .notional(base_venue().reference, BASELINE_MAX_LOTS)
+        .expect("fixed contract and start price")
+        / 100
+}
+
 fn scenario(id: &str, description: &str, path: PathSpec) -> Scenario {
     Scenario {
         id: id.into(),
         description: description.into(),
         path,
-        max_path_loss_atoms: None,
+        max_path_loss_atoms: Some(path_loss_limit_atoms()),
     }
 }
 
@@ -352,6 +365,21 @@ mod tests {
             drift(&g3),
             drift(&adv)
         );
+    }
+
+    /// Every scenario sets a path loss limit, so the verdict checks it.
+    #[test]
+    fn every_scenario_checks_a_loss_limit() {
+        for s in matrix(20) {
+            assert_eq!(
+                s.max_path_loss_atoms,
+                Some(path_loss_limit_atoms()),
+                "{}",
+                s.id
+            );
+        }
+        // 1% of 5 lots at the start price of 100_000 ticks (1 USDC a lot).
+        assert_eq!(path_loss_limit_atoms(), 50_000);
     }
 
     /// Largest share of the requested market-order lots that the closed

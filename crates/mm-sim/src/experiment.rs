@@ -26,10 +26,11 @@ pub struct ExperimentConfig {
 
 /// The simulated baselines, freshly constructed per path.
 pub fn baselines() -> Vec<Box<dyn Strategy>> {
+    let q = crate::scenarios::BASELINE_MAX_LOTS;
     vec![
         Box::new(NoTrade),
-        Box::new(Maker::fixed_spread(1, 5)),
-        Box::new(Maker::inventory_sensitive(1, 5, 0.5)),
+        Box::new(Maker::fixed_spread(1, q)),
+        Box::new(Maker::inventory_sensitive(1, q, 0.5)),
     ]
 }
 
