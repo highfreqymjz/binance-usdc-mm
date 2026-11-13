@@ -953,4 +953,56 @@ pub(crate) mod tests {
         let expected = (-(-l * 0.4_f64).exp_m1()) / (-(-l * 0.8_f64).exp_m1());
         assert!((early - expected).abs() < 0.03, "{early} vs {expected}");
     }
+
+    /// Independent acceptance check (second reviewer): a LONG silence. Four
+    /// silent batches at r = 1, 2, 3, 4 with fill rate lambda = 0.5 and report
+    /// hazard kappa = 5. Exactly (two latent states, filled at T or not),
+    ///   P(filled, silent to r) = lambda (e^{-lambda r} - e^{-kappa r})/(kappa - lambda),
+    ///   P(unfilled at r)       = e^{-lambda r},
+    /// so P(filled | silence to 4) = 0.1000 (the limit lambda/kappa: only
+    /// fills in the last ~1/kappa can still be unreported), while the prior
+    /// is 1 - e^{-2} = 0.865. Each batch also carries its own delivery
+    /// density kappa (delay 0), so sum_t ln Z_t - 4 ln kappa must equal
+    /// ln P(silence to 4) = ln(0.15037) = -1.8946: the per-batch survival
+    /// increments telescope and nothing is charged twice across resampling.
+    #[test]
+    fn long_silence_matches_the_exact_two_state_posterior() {
+        let model = model();
+        let mut belief = Belief::new(&model, market(), &budget()).unwrap();
+        let mut rng = Random::new(31);
+        let mut evidence = 0.0;
+        for (sequence, r) in [(1, 1.0), (2, 2.0), (3, 3.0), (4, 4.0)] {
+            evidence += belief
+                .update(
+                    &model,
+                    &batch(sequence, r, r, vec![]),
+                    20_000,
+                    &mut rng,
+                    &budget(),
+                )
+                .unwrap()
+                .log_evidence;
+        }
+        let filled: f64 = belief
+            .hypotheses
+            .iter()
+            .filter(|h| h.market.cumulative(1).unwrap() > 0)
+            .map(|h| h.weight)
+            .sum();
+        let (l, k, r) = (FILL_RATE, NOTIFY_RATE, 4.0_f64);
+        let joint = l * ((-l * r).exp() - (-k * r).exp()) / (k - l);
+        let silent = joint + (-l * r).exp();
+        let exact = joint / silent;
+        assert!((exact - 0.1).abs() < 1e-3);
+        assert!(
+            (filled - exact).abs() < 0.015,
+            "posterior {filled} vs exact {exact}"
+        );
+        assert!(
+            (evidence - 4.0 * k.ln() - silent.ln()).abs() < 0.05,
+            "log evidence {} vs exact {}",
+            evidence - 4.0 * k.ln(),
+            silent.ln()
+        );
+    }
 }
