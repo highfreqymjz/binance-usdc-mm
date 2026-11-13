@@ -1623,8 +1623,15 @@ pub struct ReleaseStats {
     pub flat_post_best: u64,
     pub flat_advantage_quantiles: Option<(f64, f64, f64)>,
     pub largest_flat_advantage: Option<f64>,
+    /// In the flat mode, per side (bid, ask): Q(post) − Q(keep), the value
+    /// of posting at the touch now against keeping, gate aside (money):
+    /// quantiles (5, 50, 95 %) and maximum.
+    pub flat_post_minus_keep_quantiles: [Option<(f64, f64, f64)>; 2],
+    pub largest_flat_post_minus_keep: [Option<f64>; 2],
     #[serde(skip)]
     advantages: Vec<f64>,
+    #[serde(skip)]
+    post_minus_keep: [Vec<f64>; 2],
 }
 /// The replay's execution state of a run: inventory and, per side,
 /// (price, cancel decided, live, filled lots).
@@ -1736,6 +1743,29 @@ impl<'a> ReleaseDecider<'a> {
                     stats.advantages.push(a);
                     stats.largest_flat_advantage =
                         Some(stats.largest_flat_advantage.map_or(a, |x: f64| x.max(a)));
+                    // Q(post) at the post's destination, against Q(keep).
+                    for k in 0..2 {
+                        let mut posted = sides;
+                        posted[k].1 = SideState::Order {
+                            total_lots: self.order_lots,
+                            filled_lots: 0,
+                            pending: OrderPending::Place(mm_core::engine::CommandStatus::Prepared),
+                        };
+                        let Some(destination) = self.mode_of(inventory, &posted) else {
+                            continue;
+                        };
+                        let at = mm_core::joint::qvi::State {
+                            mode: destination,
+                            coordinates: state.coordinates.clone(),
+                        };
+                        if let Ok(q) =
+                            artifact
+                                .value
+                                .value(time, &at, &artifact.value.model_version)
+                        {
+                            stats.post_minus_keep[k].push(q - d.continuation_value);
+                        }
+                    }
                 }
             }
             let decision = artifact
@@ -1790,6 +1820,16 @@ impl<'a> ReleaseDecider<'a> {
 }
 impl ReleaseStats {
     fn finish(&mut self) {
+        for k in 0..2 {
+            let mut v = std::mem::take(&mut self.post_minus_keep[k]);
+            if v.is_empty() {
+                continue;
+            }
+            v.sort_by(f64::total_cmp);
+            let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+            self.flat_post_minus_keep_quantiles[k] = Some((q(0.05), q(0.5), q(0.95)));
+            self.largest_flat_post_minus_keep[k] = v.last().copied();
+        }
         if self.advantages.is_empty() {
             return;
         }
