@@ -439,7 +439,7 @@ mod tests {
             left_skewed,
         );
         assert!(many < 1.6 * alpha, "n = 200: {many} vs {alpha}");
-        assert!(crate::experiment::DEFAULT_PATHS >= 200);
+        const { assert!(crate::experiment::DEFAULT_PATHS >= 200) };
     }
 
     /// Rare large losses: each path gains 1 with probability 0.95 and
