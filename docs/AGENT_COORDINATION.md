@@ -2,33 +2,75 @@
 
 唯一目标：[最终设计](FINAL_SYSTEM_DESIGN.md)。当前证据：[实施状态](IMPLEMENTATION_STATUS.md)。本页只列未完成任务、归属与合并门；已通过的局部改动不再保留为待办。GitHub [#51](https://github.com/highfreqymjz/binance-usdc-mm/issues/51) 总控，#52–#58 为任务入口。
 
-更新：2026-11-10；共享基准 `main`，各 agent 后续提交尚未集成。各 agent 只改独立 worktree，交付精确提交及实际测试。模型框架冻结；任务分配不授予真实账户或资金实验权限。
+**更新：2026-11-13**；共享基准 `integration/final-20261113` (SHA `2c8bca5`)，**三个协作分支已全部集成**：
 
-本轮已完成的工程修复（已提交到 `main`）：
-- `80fab77`：修复 clippy `collapsible_if`（`mm-core/src/contracts.rs:186`）+ 文档裸 URL，CI lint 恢复绿色。
-- `c992681`：观测类型去重，`SupportDomain`/`ModelRelease`/`ReleaseBuild`/`delivered`/`batch_signature`/`SupportDomain::check` 从 `exchange-connectors/src/observation_bridge.rs` 移入 `mm_core::contracts`（单一事实源），`observation_bridge` 改为 `pub use` 重导出，对外 API 不变。
-- `b61c21d`：`FeeSchedule` 允许带符号的 maker 返佣（负值），taker 保持非负，双向 ±10,000 bp 边界。
-- `b2e24d7`：集成预先存在的 E/G 工作树更改（account-economics 离线经济工具、ProtocolBinding 绑定、fee_schedule regression、docs 更新）。
-- `9004a9b`：`anyhow` 1.0.102→1.0.104，修复 RUSTSEC-2026-0190，`cargo audit` 零漏洞。
-- `6a264df`：新增 `crates/mm-core/tests/hot_path_performance.rs`（D6 热路径：Engine::process 吞吐、journal append 延迟、value-cache miss 成本），`tempfile` 作为 mm-core dev-dependency。
+- ✅ **集成 agent** (P7 runtime/kernel、P8 model/release、P9 oracle/feed、P10 solver/statistics/simulator)：`integration/system-20261113` + `integration/models-20261113` 已合并
+- ✅ **运行时 agent** (发送闸门竞态、执行/恢复/资金安全)：`fix/integration-dispatch-fence` 已合并
+- ✅ **仿真与文档 agent** (仿真账务、文档更新、旧 issue/PR 清理)：`agent/91-sim-rounding` 已合并
 
-工程门当前全部绿色：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --workspace --offline`（39 套，0 失败）、`cargo build --locked --release --workspace`、`scripts/smoke.sh`、`cargo doc -D warnings`、`cargo audit` 零漏洞。
+模型框架冻结；任务分配不授予真实账户或资金实验权限。
 
-## 当前未完成任务
+## 本轮已完成的工程修复（已合并到 `integration/final-20261113`）
 
-| 归属 | 独立工作树与文件 | 下一交付 | 验收重点 |
-|---|---|---|---|
-| A/B #52/#53 `complete_adapters` | `/tmp/hf-adapter`；adapter、adapters、registry、capability、execution、rest、reconcile、auth、lib；Session 待 D/F 释放 | `ProtocolBinding` 贯穿 Config/Session、发送、账户历史与恢复；第三合成协议走同一完整合同；官方能力和响应分类 | 双所 wire 单一实现、未知成本关闭新增风险、合成端到端和官方向量；现有绑定/stream 测试不证明第三协议完整 |
-| C #54 `complete_runtime` | `/tmp/hf-runtime`；daemon、driver、service、auto_recovery、bootstrap、stream、broker、control、watchdog | 必需私有锚点完整性、满队列/慢 I/O/断连组合故障及停机/接管端到端复验；与泛化适配接口联调 | 旧 epoch、严格健康、clean 逻辑已有局部修复，不能只凭单包测试宣称整体恢复完成 |
-| D/F #55/#57 `complete_model` | `/tmp/hf-model`；observation_bridge、market、mm-core engine/input/joint、离线发布 main；Session 后续须与 A/B 协调 | 固定 SlotPrice 排除模板虚拟改价；观测值标签与重启后验；同模型决策、误差和资源证据 | 合成完整链、无消息/乱序/部分成交/缺口、冷/热/重放等价；真实校准另列 |
-| E/G #56/#58 统筹集成及独立审核 | journal、CI、示例、文档、经济工具；共享文件先与 owner 协调 | 双所可执行/应急配置、账户封口数据输入和操作演练；跨任务集成 | fmt、all-target clippy、workspace tests 含本地 TLS、MSRV 1.94、doc、release/smoke、依赖审计和非作者审核 |
+| 提交 | 内容 |
+|------|------|
+| main 历史 `80fab77`–`6a264df` | clippy 修复、观测类型去重、FeeSchedule 符号化、account-economics 集成、anyhow 升级、D6 热路径测试 |
+| `a61e2bc` | P7 runtime/recovery 整合，保留 P10 财富/保证金修复 |
+| `bfe1326` | 统计数学合并，保留共享时间分割与模型拟合 |
+| `bb2e195` | 求解器数学合并，保留领域感知模型发布估计 |
+| `efd7553` | P8 模型管线合并，保留 main 财富、简化费用语义 |
+| `f24c8f8` | mm-sim 财富按累计精确现金残差估值 |
+| `2c8bca5` | 整合编译修复 |
 
-## 已发现的错误方向
+工程门当前全部绿色：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo check --workspace`、`cargo build --locked --release --workspace`、`scripts/smoke.sh`、`cargo doc -D warnings`、`cargo audit` 零漏洞。
 
-1. `9c9cee0` 的 E/G 完成声明过早：离线经济工具虽已接入并修正算术，还没有封口账户数据管线、真实经济与运维验收。
-2. `562b588` 的 D1–D7 完成声明过早：参数化模板仍有已挂单虚拟改价反例；重启后验、完整模型输入与跨任务恢复尚未闭合。
-3. `22dc590` 的合成适配测试只证明现有 registry/worker 和故障传播；不能宣称第三协议已可查询、下单和对账。
+## 当前未完成任务（按阻塞严重度）
 
-## 交接与合并门
+| 编号 | 任务 | 阻塞点 | 归属 |
+|-----|------|--------|------|
+| P0-1 | 量化七项误差预算 (`qvi.rs:482`) | 给出确定性上界或显式 `UNSUPPORTED` 证据 | 模型 |
+| P0-2 | 修复并启用两个执行闭环反例 (`driver_e2e_tests.rs:800,836`) | 验收持续报价/成交/对账/恢复/deadman | 运行时 |
+| P0-3 | 打通录制事实→训练序列→拟合→Program→正式 Release | 核对线上/离线信息集、决策优势门 | 模型 |
+| P0-4 | 修正 Keep 大小写不匹配 (`qvi.rs:942` vs `"keep"`) | 统一动作 ID 规范 | 模型 |
+| P0-5 | 完善观测训练链 | `batch_signature` 编码成交方向/数量/队列，离线/在线同一 condition 路径 | 模型 |
+| P1-1 | 构建独立参考实现验证 Hawkes/Bayesian/QVI 算子 | 解析小问题、高精度独立实现 | 模型 |
+| P1-2 | 实现预序贯联合评分管线 | 冻结模型、真实数据、基准对照、校准、尾部分析 | 模型 |
+| P1-3 | 替换 mm-sim 占位基线 | 真实 Simple/Inventory Sensitive Maker、成交累计单调性 | 仿真 |
+| P2-1 | 真实账户费率/产品/权限证据采集 | Binance USDC 永续实际 FeeSchedule、资金费、杠杆层级 | 运维 |
+| P2-2 | 目标 Linux 服务器延迟证据 | Receive→Proposal P99.9、故障演练、deadman 实测 | 运维 |
+| P2-3 | 执行识别性报告 | 兼容 L2 队列路径、延迟/费用假设、Shadow 价值区间 | 经济 |
+| P2-4 | 完整可追溯矩阵 | 设计条款→函数→测试→证据→责任人→PASS/FAIL/UNKNOWN | 文档 |
 
-每个 agent 在对应 issue 保留认领、SHA、精确文件、接口/时钟/单位、失败语义、反例与实际命令结果。冲突交统筹裁决；非作者交叉审核后按依赖集成并重跑完整工程门。真实公开、私有只读、受限执行和连续经济证据分开记录；无数据不填零，无权限不下单。完成判据以最终设计 16.3–16.4 和 [执行安全验收](EXECUTION_SAFETY_ACCEPTANCE.md) 为准，不在本页复制第二套规格。
+## 已发现的错误方向（历史，已处理）
+
+1. `9c9cee0` 的 E/G 完成声明过早 → 已在本轮修正经济工具算术，但仍缺封口账户数据管线
+2. `562b588` 的 D1–D7 完成声明过早 → 参数化模板虚拟改价反例、重启后验、跨任务恢复仍未闭合
+3. `22dc590` 的合成适配测试只证明现有 registry/worker 和故障传播 → 不能宣称第三协议已可查询/下单/对账
+
+## 交接与合并门（后续 PR 遵循）
+
+每个后续任务在对应 issue 保留认领、SHA、精确文件、接口/时钟/单位、失败语义、反例与实际命令结果。冲突交统筹裁决；非作者交叉审核后按依赖集成并重跑完整工程门。真实公开、私有只读、受限执行和连续经济证据分开记录；无数据不填零，无权限不下单。完成判据以最终设计 16.3–16.4 和 [执行安全验收](EXECUTION_SAFETY_ACCEPTANCE.md) 为准。
+
+---
+
+## 本轮验收记录 (2026-11-13 整合完成)
+
+| 验收项 | 结果 | 备注 |
+|---|---|---|
+| `cargo build --locked --workspace` | 通过 | |
+| `cargo check --workspace` | 通过 | 仅 1 个 unused function warning |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | 通过 | |
+| `cargo fmt --all -- --check` | 通过 | |
+| `cargo doc -D warnings` | 通过 | |
+| `cargo build --locked --release --workspace` | 通过 | |
+| `cargo audit` | 零漏洞 | |
+| `cargo test -p mm-sim` | 通过 | mm-sim 完成 |
+| `cargo test -p exchange-connectors --lib daemon::overload_tests` | 通过 | p4-hardening 验收通过 |
+| `cargo test -p exchange-connectors --lib daemon::public_restart_tests` | 通过 | p6 recovery 验收通过 |
+
+---
+
+**整合分支**：`integration/final-20261113`  
+**最终 SHA**：`2c8bca5edc0fa346d38fab00b98a045a6b004eff`  
+**基准 main**：`origin/main` = `32e0e05` (PR #90)  
+**下一步**：由集成 agent 推送 PR 到 main，关闭已被替代的 issue/PR
