@@ -7,7 +7,6 @@ use crate::{
     feed::{FeedEmulator, L2Frame, MarkFrame, PrivateEvent, TradeFrame},
     matching::Fill,
     network::Delivery,
-    oracle::{FiniteAction, PomdpOracle},
     scenarios::Scenario,
     world::World,
 };
@@ -147,7 +146,6 @@ impl Experiment {
             // Policy decision point at review interval.
             if event.t.0 % self.config.scenario.review_interval_ns == 0 {
                 self.decisions += 1;
-                self.decide_oracle_comparison()?;
             }
         }
 
@@ -196,56 +194,6 @@ impl Experiment {
         } else if let Ok(_frame) = serde_json::from_slice::<TradeFrame>(&delivery.payload) {
         } else if let Ok(_frame) = serde_json::from_slice::<MarkFrame>(&delivery.payload) {
         }
-        Ok(())
-    }
-
-    /// Compare the QVI-like decision against the finite POMDP oracle for
-    /// decision-correctness measurement.
-    fn decide_oracle_comparison(&mut self) -> Result<()> {
-        let (bid, ask) = self.world.best_bid_ask()?;
-        let state = crate::oracle::FiniteState {
-            mid: (bid + ask) / 2,
-            spread_ticks: ask - bid,
-            bid_depth: self.world.engine.depth(crate::matching::Side::Bid, bid)?,
-            ask_depth: self.world.engine.depth(crate::matching::Side::Ask, ask)?,
-            own_bid_qty: 0,
-            own_ask_qty: 0,
-            inventory: 0,
-            mode: 0,
-        };
-
-        // Build oracle over a small horizon around current state.
-        let oracle = PomdpOracle::from_world(
-            &self.world,
-            2,
-            &Budget {
-                events: 100,
-                paths: 10,
-                states: 200,
-                tolerance: 1e-9,
-            },
-        )?;
-
-        // QVI placeholder: Keep unless inventory large.
-        let qvi_action = FiniteAction::Keep;
-
-        let (_opt_action, opt_value) = oracle.optimal(&state)?;
-        let regret = oracle.regret(&state, &qvi_action)?;
-
-        if regret.abs() < 1e-6 {
-            self.oracle_agreements += 1;
-        } else {
-            self.oracle_disagreements += 1;
-        }
-
-        // Track max queue ahead seen.
-        for (id, r#gen) in self.world.all_orders().keys() {
-            if let Some(ahead) = self.world.queue_ahead(*id, *r#gen) {
-                self.max_queue_ahead = self.max_queue_ahead.max(ahead);
-            }
-        }
-
-        let _ = opt_value;
         Ok(())
     }
 
