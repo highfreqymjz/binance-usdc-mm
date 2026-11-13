@@ -39,7 +39,7 @@ pub struct SparseGenerator {
     pub outside: usize,
     /// State-preserving reward events need not disappear with the diagonal.
     pub reward_rates: Vec<f64>,
-    /// Hawkes memory h[channel][kernel] of each state (empty when the caller
+    /// Hawkes memory `h[channel][kernel]` of each state (empty when the caller
     /// supplied the event rates itself).
     #[serde(default)]
     pub memories: Vec<Vec<Vec<f64>>>,
@@ -457,7 +457,7 @@ fn channel_events(
     Ok(events)
 }
 
-/// Grid of memory levels per component h[channel][kernel]: ascending, first
+/// Grid of memory levels per component `h[channel][kernel]`: ascending, first
 /// level 0. The initial memory value is inserted when absent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryGrid {
@@ -487,7 +487,7 @@ fn split(levels: &[f64], y: f64) -> Option<Vec<(usize, f64)>> {
 ///   decay:  x_i -> x_{i-1} at rate beta_k x_i / (x_i - x_{i-1}), whose mean
 ///           drift is exactly -beta_k x_i;
 ///   jump:   on an event of channel j, y = x_i + beta_k g goes to the two
-///           neighbouring levels with probabilities that preserve E[h] = y;
+///           neighbouring levels with probabilities that preserve `E[h] = y`;
 ///           y above the top level leaves support.
 /// Intensities lambda_e = mu_e + sum A_ejk h_jk are affine in h, so the
 /// chain's generator is exact on affine functions and the expected event

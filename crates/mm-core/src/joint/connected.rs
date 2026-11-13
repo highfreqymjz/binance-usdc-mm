@@ -76,7 +76,7 @@ pub struct Report {
 pub struct RootValue {
     pub action: String,
     /// Empirical-tree value of the root with its in-sample continuation: an
-    /// optimistic (anticipative) estimate, E[max_a Q_hat] >= max_a E[Q].
+    /// optimistic (anticipative) estimate, `E[max_a Q_hat] >= max_a E[Q]`.
     pub in_sample_usdc: f64,
     pub holdout: Holdout,
     pub solution: Solution,

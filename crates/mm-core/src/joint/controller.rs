@@ -254,7 +254,7 @@ pub struct Proposal {
 ///
 /// Selection bias: on the empirical tree the continuation at an information
 /// node with m scenarios is max_a of m-sample means, so the tree value is
-/// E[max_a Q_hat] >= max_a E[Q] (about sd(D)/sqrt(2 pi m) per node for two
+/// `E[max_a Q_hat] >= max_a E[Q]` (about sd(D)/sqrt(2 pi m) per node for two
 /// equal actions with paired difference D, i.e. sd(D) sqrt(G/(2 pi S)) for S
 /// scenarios in G equal groups) and grows with the number of review nodes.
 /// Comparing those values across schedules and root actions systematically

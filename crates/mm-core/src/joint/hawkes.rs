@@ -199,7 +199,7 @@ pub struct Channel {
 ///   h_jk(t+dt) = exp(-beta_k dt) h_jk(t) + beta_k * g(mark),
 /// so mu and h are in 1/s, A and g = q/(q + mark_scale) are dimensionless,
 /// beta is in 1/s, and the integrated kernel (branching matrix) is
-///   B_ej = sum_k A_ejk * E[g_j],
+///   `B_ej = sum_k A_ejk * E[g_j]`,
 /// independent of beta. `validate` certifies stability of sum_k A_ejk, an
 /// upper bound of B because g < 1 (conservative, safe direction).
 #[derive(Debug, Clone, Serialize, Deserialize)]
