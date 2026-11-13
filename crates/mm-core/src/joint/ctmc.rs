@@ -181,12 +181,11 @@ fn key(market: &Market) -> Result<String> {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Propagation {
+    /// Unconditional distribution at dt. The uniformized kernel
+    /// R = I + Q/nu is stochastic, so the retained mass at each checkpoint is
+    /// at least e^{-mu}(1 - tolerance) with mu <= 1: no rescaling is needed
+    /// (and the earlier underflow `log_scale` could never become nonzero).
     pub probabilities: Vec<f64>,
-    /// Log normalization factor applied during accumulation. The true total
-    /// mass is `sum(probabilities) + unsupported_mass`, scaled by `exp(log_scale)`.
-    /// A strongly negative `log_scale` signals that probability mass underflowed
-    /// toward zero and the caller should treat the result as numerically unreliable.
-    pub log_scale: f64,
     pub poisson_error_bound: f64,
     pub unsupported_mass: f64,
     pub expected_reward: f64,
@@ -236,7 +235,6 @@ impl SparseGenerator {
             }
             return Ok(Propagation {
                 probabilities: probability,
-                log_scale: 0.0,
                 poisson_error_bound: 0.0,
                 unsupported_mass: 0.0,
                 expected_reward: reward,
@@ -255,7 +253,6 @@ impl SparseGenerator {
         let mut error = 0.0;
         let mut used = 0;
         let mut reward = 0.0;
-        let log_scale = 0.0_f64;
         let max_reward_rate = self
             .reward_rates
             .iter()
@@ -325,7 +322,6 @@ impl SparseGenerator {
             reward_error_bound,
             unsupported_mass: probability[self.outside],
             probabilities: probability,
-            log_scale,
             poisson_error_bound: error,
             expected_reward: reward,
             matrix_products: used,
@@ -479,6 +475,9 @@ mod tests {
                 "dt {dt}: {} vs {exact}",
                 p.expected_reward
             );
+            // Stochastic kernel: only the Poisson truncation loses mass.
+            let mass: f64 = p.probabilities.iter().sum();
+            assert!(mass <= 1.0 + 1e-12 && mass >= 1.0 - p.poisson_error_bound - 1e-12);
         }
     }
 }
