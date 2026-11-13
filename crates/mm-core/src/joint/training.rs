@@ -6,7 +6,7 @@ use super::{
         ExactEvent, MarkBin, MarkContext, MarkLaw, Parameters, exact_nll_conditional,
         spread_tied_events, spread_tied_times,
     },
-    inference::{Belief, HiddenModel, Observation},
+    inference::{Belief, HiddenModel, MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO, Observation},
     numeric::{Fit, FitOptions, Random, minimize},
 };
 use serde::{Deserialize, Serialize};
@@ -458,11 +458,19 @@ pub struct MarginalFit {
     /// sum_t (1/ESS_t - 1/N). The objective is bias-corrected to second
     /// order; the omitted remainder is O(variance^2).
     pub log_likelihood_variance: f64,
+    /// Upper bound G = sum_t ln(1 + rho_t) on how far the in-support
+    /// log-likelihood at the optimum lies below the full one (paths leaving
+    /// the modelled depth; see `fit_aggregated`).
+    #[serde(default)]
+    pub log_likelihood_support_gap: f64,
 }
 /// Largest total log-likelihood variance for which the second-order
 /// (delta-method) bias correction is used; beyond it the bias is not bounded
 /// by the expansion and the estimate is refused.
 pub const MAXIMUM_LOG_LIKELIHOOD_VARIANCE: f64 = 1.0;
+/// Largest total support gap G = sum_t ln(1 + rho_t) of a pilot run for
+/// which `fit_aggregated` scores a candidate (see there).
+pub const MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP: f64 = 0.1;
 /// Bias-corrected log of an unbiased particle evidence estimate.
 ///
 /// Z_hat_t is an unbiased mean over N paths; its relative variance is
@@ -551,8 +559,16 @@ fn pilot_seed(seed: u64) -> u64 {
 /// being scored by a truncated estimate.
 ///
 /// Paths leaving the modelled depth support are dropped by `Belief::update`
-/// (its `unsupported_mass`, at most MAXIMUM_UNSUPPORTED_MASS per batch), so
-/// each batch term is the in-support lower bound ln Z_in <= ln Z.
+/// and each batch term is the in-support part ln Z_in. The prior dropped
+/// mass epsilon does not bound the error: the batch evidence satisfies
+///   0 <= ln Z_t - ln Z_in,t <= ln(1 + rho_t),  rho_t = epsilon_t L_max / Z_in,t
+/// (`Diagnostics::unsupported_evidence_ratio`, at most
+/// MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO per batch or the update fails). The
+/// omitted part depends on the parameters, so the objective is uncertain by
+/// up to G = sum_t ln(1 + rho_t) nats and candidates are only resolved to
+/// that. The pilot run decides it, as it decides sufficiency: a candidate
+/// whose pilot G exceeds MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP is refused, and
+/// the estimate run's G is reported (`log_likelihood_support_gap`).
 ///
 /// The hypothesis weights of `belief` are data for this fit, not parameters:
 /// the likelihood starts from the supplied particle weights, so
@@ -609,40 +625,49 @@ pub fn fit_aggregated(
         model.validate(budget)?;
         Ok(model)
     };
-    let evaluate = |x: &[f64]| -> Result<(f64, f64)> {
+    let evaluate = |x: &[f64]| -> Result<(f64, f64, f64)> {
         let model = decode_all(x)?;
-        // Pilot: decides sufficiency only; its evidence is discarded.
+        // Pilot: decides sufficiency and support only; its evidence is discarded.
         let mut pilot = rewarm(belief, &model)?;
         let mut pilot_rng = Random::new(pilot_seed(seed));
-        let mut pilot_variance = 0.0;
+        let (mut pilot_variance, mut pilot_gap) = (0.0, 0.0);
         for observation in batches {
             let d = pilot.update(&model, observation, paths, &mut pilot_rng, budget)?;
             pilot_variance += pilot_admits(d.effective_samples, paths)?;
+            pilot_gap += d.log_evidence_gap_bound;
         }
         if pilot_variance > MAXIMUM_LOG_LIKELIHOOD_VARIANCE {
             return Err("particle log-likelihood variance too large: increase paths".into());
         }
+        if !(pilot_gap <= MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP) {
+            return Err(
+                "paths leaving the modelled depth bias the likelihood too much: expand support"
+                    .into(),
+            );
+        }
         // Estimate: independent of the pilot given the parameters.
         let mut b = rewarm(belief, &model)?;
         let mut rng = Random::new(seed);
-        let (mut loss, mut variance) = (0.0, 0.0);
+        let (mut loss, mut variance, mut gap) = (0.0, 0.0, 0.0);
         for observation in batches {
             let d = b.update(&model, observation, paths, &mut rng, budget)?;
             let (corrected, v) =
                 corrected_log_evidence(d.log_evidence, d.effective_samples, paths)?;
             loss -= corrected;
             variance += v;
+            gap += d.log_evidence_gap_bound;
         }
-        Ok((loss, variance))
+        Ok((loss, variance, gap))
     };
     let fit = minimize(&start, options, |x| Ok(evaluate(x)?.0))?;
-    let (_, log_likelihood_variance) = evaluate(&fit.parameters)?;
+    let (_, log_likelihood_variance, log_likelihood_support_gap) = evaluate(&fit.parameters)?;
     Ok(MarginalFit {
         model: decode_all(&fit.parameters)?,
         fit,
         seed,
         paths,
         log_likelihood_variance,
+        log_likelihood_support_gap,
     })
 }
 pub fn rewarm(belief: &Belief, model: &HiddenModel) -> Result<Belief> {
@@ -1732,5 +1757,78 @@ mod pilot_wiring_tests {
             pilot_only > 0 && estimate_only > 0,
             "{pilot_only} {estimate_only}"
         );
+    }
+
+    /// Batches of 0.2 s on the thin book with a heavy consumption tail
+    /// (thin(0.4): P(q >= 6) = 0.025 per take), each observing the 5
+    /// external lots at 98 untouched. Per batch the dropped mass is about
+    /// 0.095 * 0.025 = 0.0024 and Z_in about 0.9, so rho_t is about 0.0026:
+    /// every update passes its own gate, but the in-support log-likelihood
+    /// of T batches is low by up to G = sum_t ln(1 + rho_t), about 0.026 for
+    /// T = 10 and 0.16 for T = 60. The fit reports G (equal to the replayed
+    /// sum on the estimate stream) and refuses a candidate whose pilot G
+    /// exceeds MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP.
+    #[test]
+    fn aggregated_fit_carries_and_gates_the_support_gap() {
+        use crate::joint::inference::{DepthEvidence, tests::thin};
+        let (initial, book) = thin(0.4);
+        let belief = Belief::new(&initial, book, &budget()).unwrap();
+        let batches = |count: u64| -> Vec<Observation> {
+            (1..=count)
+                .map(|k| {
+                    let t = 0.2 * k as f64;
+                    Observation {
+                        local_sequence: k,
+                        received_at: t,
+                        source_lower: t,
+                        source_upper: t,
+                        depth: vec![DepthEvidence {
+                            side: 1,
+                            price: 98,
+                            lower: 5,
+                            upper: 5,
+                        }],
+                        trades: vec![],
+                        private: vec![],
+                        source: "public".into(),
+                        latency_features: vec![],
+                    }
+                })
+                .collect()
+        };
+        let options = FitOptions {
+            iterations: 1,
+            initial_step: 1e-3,
+            parameter_tolerance: 1e-4,
+            objective_tolerance: 0.0,
+        };
+        let (paths, seed) = (3000, 11);
+        let short = batches(10);
+        let fit =
+            fit_aggregated(&initial, &belief, &short, paths, seed, &options, &budget()).unwrap();
+        let mut b = rewarm(&belief, &fit.model).unwrap();
+        let mut rng = Random::new(seed);
+        let mut replay = 0.0;
+        for o in &short {
+            let d = b.update(&fit.model, o, paths, &mut rng, &budget()).unwrap();
+            assert!(d.unsupported_evidence_ratio <= MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO);
+            replay += d.unsupported_evidence_ratio.ln_1p();
+        }
+        assert!(
+            replay > 0.01 && replay < MAXIMUM_LOG_LIKELIHOOD_SUPPORT_GAP,
+            "{replay}"
+        );
+        assert!((fit.log_likelihood_support_gap - replay).abs() < 1e-12);
+        let e = fit_aggregated(
+            &initial,
+            &belief,
+            &batches(60),
+            paths,
+            seed,
+            &options,
+            &budget(),
+        )
+        .unwrap_err();
+        assert!(e.contains("bias the likelihood"), "{e}");
     }
 }

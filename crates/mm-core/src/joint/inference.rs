@@ -8,7 +8,7 @@ use super::{
         Cancellation, LatentEvent, Market, OrderKey, UNKNOWN_DEPTH, leaves_depth_support,
         next_event,
     },
-    numeric::{Random, normalize_log, positive_mass},
+    numeric::{Random, log_add, normalize_log, positive_mass},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,11 +183,30 @@ pub struct Diagnostics {
     /// support during this update (a take beyond the known levels),
     /// epsilon = dropped weight / propagated weight. The posterior is
     /// conditioned on staying in support and `log_evidence` is the
-    /// in-support part ln Z_in: for any bound L_max on a path's observation
-    /// likelihood, Z_in <= Z <= Z_in + epsilon L_max. Updates with
+    /// in-support part ln Z_in. Updates with
     /// epsilon > MAXIMUM_UNSUPPORTED_MASS fail closed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unsupported_mass: f64,
+    /// rho = epsilon L_max / Z_in: an upper bound on the dropped paths'
+    /// share of the evidence relative to the in-support evidence. The prior
+    /// mass epsilon alone does not bound the posterior: an observation that
+    /// is unlikely in support (small Z_in) can be explained mostly by the
+    /// dropped paths. With Z = Z_in + Z_out and Z_out <= epsilon L_max,
+    ///   P(out of support | observation) = Z_out / Z <= rho / (1 + rho),
+    ///   0 <= ln Z - ln Z_in <= ln(1 + rho)   (`log_evidence_gap_bound`).
+    /// L_max is evaluated per dropped path from what is known at the cut:
+    /// the depth, trade and private-cumulative indicators are bounded by 1,
+    /// the delivery density and timestamp width are those of its own source
+    /// draw, and the private-report factor is bounded by its refunds
+    /// exp(H(previous - t_f)) of the reported fills before the previous
+    /// batch (silence penalties, including those of later unknown fills,
+    /// are at most 1). Updates
+    /// with rho > MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO fail closed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unsupported_evidence_ratio: f64,
+    /// ln(1 + rho): the in-support log evidence is low by at most this.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub log_evidence_gap_bound: f64,
 }
 fn is_zero(x: &f64) -> bool {
     *x == 0.0
@@ -196,6 +215,11 @@ fn is_zero(x: &f64) -> bool {
 /// depth support before a belief update fails closed (support error budget,
 /// as the CTMC `unsupported_mass`).
 pub const MAXIMUM_UNSUPPORTED_MASS: f64 = 0.01;
+/// Largest rho = epsilon L_max / Z_in (`Diagnostics::unsupported_evidence_ratio`)
+/// accepted by a belief update: the posterior out-of-support probability is
+/// then at most rho / (1 + rho) < 0.01 and the in-support log evidence is
+/// low by at most ln(1.01) = 0.00995 nats.
+pub const MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO: f64 = 0.01;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Belief {
     pub kernel_sha256: String,
@@ -407,16 +431,15 @@ impl Belief {
         // Particle allocation samples joint (r,z,theta), preserving correlations.
         branches = resample(&branches, paths, rng_trial)?;
         let propagated: f64 = branches.iter().map(|h| h.weight).sum();
-        let mut unsupported = 0.0;
-        let mut particles = propagate_supported(
+        let (mut particles, dropped) = propagate_split(
             branches,
             model,
             observation.received_at,
             rng_trial,
             budget,
             &mut resampled_mass,
-            &mut unsupported,
         )?;
+        let unsupported: f64 = dropped.iter().map(|h| h.weight).sum();
         let unsupported_mass = unsupported / propagated;
         if !unsupported_mass.is_finite() || unsupported_mass > MAXIMUM_UNSUPPORTED_MASS {
             return Err(
@@ -481,6 +504,42 @@ impl Belief {
             h.source_cursors.insert(observation.source.clone(), source);
         }
         let (weights, log_evidence) = normalize_log(&logs)?;
+        // Evidence bound of the dropped paths (see
+        // `Diagnostics::unsupported_evidence_ratio`), on the same scale as
+        // `logs` (weight times likelihood).
+        let mut log_out = f64::NEG_INFINITY;
+        for h in &dropped {
+            let lower = observation.source_lower.max(h.origin);
+            if observation.source_upper < lower {
+                continue;
+            }
+            let width = observation.source_upper - lower;
+            let source = if width == 0.0 {
+                lower
+            } else {
+                lower + rng_trial.uniform() * width
+            };
+            let delivery = model.deliveries[h.parameter].log_likelihood(&Sample {
+                features: observation.latency_features.clone(),
+                censor: Censor::Exact(observation.received_at - source),
+                entry: 0.0,
+                weight: 1.0,
+            })?;
+            let refund = report_refund_bound(model, h, observation, self.available_at)?;
+            log_out = log_add(
+                log_out,
+                h.weight.ln() + delivery + refund + if width > 0.0 { width.ln() } else { 0.0 },
+            );
+        }
+        let unsupported_evidence_ratio = (log_out - log_evidence).exp();
+        if !unsupported_evidence_ratio.is_finite()
+            || unsupported_evidence_ratio > MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO
+        {
+            return Err(
+                "paths leaving the modelled depth may explain too much of this observation (unsupported evidence bound exceeded): expand support"
+                    .into(),
+            );
+        }
         let effective_samples = 1.0 / weights.iter().map(|p| p * p).sum::<f64>();
         let maximum_normalized_weight = weights.iter().copied().fold(0.0, f64::max);
         for (h, w) in particles.iter_mut().zip(weights) {
@@ -495,6 +554,8 @@ impl Belief {
             maximum_normalized_weight,
             exhausted: effective_samples < 2.0,
             unsupported_mass,
+            unsupported_evidence_ratio,
+            log_evidence_gap_bound: unsupported_evidence_ratio.ln_1p(),
         };
         *rng = trial_rng;
         self.hypotheses = particles;
@@ -571,6 +632,47 @@ fn report_silence(
     }
     Ok(log)
 }
+/// Upper bound on the private-report factor of `report_silence` for a path
+/// whose continuation after its cut is unknown: the silence penalties are
+/// <= 0, and a refund +H(max(previous, t_f) - t_f) is charged only for a
+/// fill that this batch reports (its cumulative at most the reported one)
+/// and is nonzero only for a fill before `previous`, which the path already
+/// holds. Sums the refunds of every such fill not yet confirmed.
+fn report_refund_bound(
+    model: &HiddenModel,
+    h: &Hypothesis,
+    o: &Observation,
+    previous: f64,
+) -> Result<f64> {
+    let mut log = 0.0;
+    for report in &o.private {
+        let id = report.key.id;
+        let confirmed = h
+            .notified
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .max(h.market.initial_cumulative.get(&id).copied().unwrap_or(0));
+        let reported = report.cumulative.max(confirmed);
+        let mut fills: Vec<_> = h.market.fills.iter().filter(|f| f.key.id == id).collect();
+        fills.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let mut cumulative = h.market.initial_cumulative.get(&id).copied().unwrap_or(0);
+        for f in fills {
+            cumulative = cumulative
+                .checked_add(f.quantity)
+                .ok_or("cumulative fill overflow")?;
+            if cumulative <= confirmed || cumulative > reported || f.time >= previous {
+                continue;
+            }
+            let features = model
+                .private_latency_features
+                .as_ref()
+                .ok_or("own fill on a path without a private report delivery law")?;
+            log += model.deliveries[h.parameter].cumulative(previous - f.time, features)?;
+        }
+    }
+    Ok(log)
+}
 fn joint_observation(
     market: &Market,
     cursor: Option<&BTreeMap<String, i64>>,
@@ -641,17 +743,8 @@ pub fn propagate(
     budget: &Budget,
     resampled_mass: &mut f64,
 ) -> Result<Vec<Hypothesis>> {
-    let mut unsupported = 0.0;
-    let out = propagate_supported(
-        paths,
-        model,
-        end,
-        rng,
-        budget,
-        resampled_mass,
-        &mut unsupported,
-    )?;
-    if unsupported > 0.0 {
+    let (out, dropped) = propagate_split(paths, model, end, rng, budget, resampled_mass)?;
+    if !dropped.is_empty() {
         return Err(UNKNOWN_DEPTH.into());
     }
     Ok(out)
@@ -663,7 +756,7 @@ pub fn propagate(
 /// so it is the explicit out-of-support branch (as the CTMC overflow state),
 /// never silently renormalised into the supported paths by the caller.
 pub fn propagate_supported(
-    mut paths: Vec<Hypothesis>,
+    paths: Vec<Hypothesis>,
     model: &HiddenModel,
     end: f64,
     rng: &mut Random,
@@ -671,6 +764,21 @@ pub fn propagate_supported(
     resampled_mass: &mut f64,
     unsupported: &mut f64,
 ) -> Result<Vec<Hypothesis>> {
+    let (out, dropped) = propagate_split(paths, model, end, rng, budget, resampled_mass)?;
+    *unsupported += dropped.iter().map(|h| h.weight).sum::<f64>();
+    Ok(out)
+}
+/// As `propagate_supported`, returning the dropped paths themselves (in
+/// their state at the cut) so the caller can bound their evidence.
+fn propagate_split(
+    mut paths: Vec<Hypothesis>,
+    model: &HiddenModel,
+    end: f64,
+    rng: &mut Random,
+    budget: &Budget,
+    resampled_mass: &mut f64,
+) -> Result<(Vec<Hypothesis>, Vec<Hypothesis>)> {
+    let mut dropped = Vec::new();
     model.validate(budget)?;
     for h in &paths {
         h.validate(model, budget)?;
@@ -695,7 +803,7 @@ pub fn propagate_supported(
                 ) {
                     Ok(b) => b,
                     Err(e) if leaves_depth_support(&e) => {
-                        *unsupported += h.weight;
+                        dropped.push(h);
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -720,7 +828,7 @@ pub fn propagate_supported(
             next = resample(&next, budget.states, rng)?;
         }
         if complete {
-            return Ok(next);
+            return Ok((next, dropped));
         }
         paths = next;
     }
@@ -854,7 +962,7 @@ pub(crate) mod tests {
     /// mark law with a geometric tail: a particle whose consumption reaches
     /// the 6 modelled lots leaves the depth support (the next best bid is
     /// unknown). With tail mass `tail`, P(q >= 6) = tail / 16 per take.
-    fn thin(tail: f64) -> (HiddenModel, Market) {
+    pub(crate) fn thin(tail: f64) -> (HiddenModel, Market) {
         let mut m = model();
         let marks = &mut m.parameters[0].channels[0].marks;
         marks.bins[0].probability = 1.0 - tail;
@@ -915,6 +1023,85 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(e.contains("unsupported"), "{e}");
         assert_eq!(serde_json::to_string(&belief).unwrap(), before);
+    }
+
+    /// Review counterexample: the prior unsupported mass is small but the
+    /// observation is explained mostly by the dropped paths. thin(0.1),
+    /// observed at r = 1: no private report and the bid at 98 holds at most
+    /// one lot, i.e. 5 of the 6 modelled lots were consumed. In support only
+    /// consumption exactly 5 matches; a sweep (consumption >= 6) leaves the
+    /// modelled depth, after which the next level is unknown and the
+    /// observation can match. An independent simulation (2e6 paths) gives
+    /// epsilon = 0.0054 but P(swept | observation) = 0.51 and
+    /// ln Z - ln Z_in = 0.72; the in-support posterior said 0. The update
+    /// must fail closed on rho = epsilon L_max / Z_in, not pass on epsilon.
+    #[test]
+    fn unsupported_paths_that_explain_the_observation_fail_closed() {
+        let (model, book) = thin(0.1);
+        let mut belief = Belief::new(&model, book, &budget()).unwrap();
+        let before = serde_json::to_string(&belief).unwrap();
+        let mut observation = silent(1.0);
+        observation.depth = vec![DepthEvidence {
+            side: 1,
+            price: 98,
+            lower: 0,
+            upper: 1,
+        }];
+        // The prior gate alone admits this update.
+        let mut probe = belief.hypotheses.clone();
+        let mut rng = Random::new(5);
+        let propagated: f64 = probe.iter().map(|h| h.weight).sum();
+        let mut unsupported = 0.0;
+        probe = propagate_supported(
+            resample(&probe, 20_000, &mut rng).unwrap(),
+            &model,
+            1.0,
+            &mut rng,
+            &budget(),
+            &mut 0.0,
+            &mut unsupported,
+        )
+        .unwrap();
+        assert!(!probe.is_empty());
+        let epsilon = unsupported / propagated;
+        assert!(
+            epsilon > 0.0 && epsilon < MAXIMUM_UNSUPPORTED_MASS,
+            "{epsilon}"
+        );
+        let mut rng = Random::new(5);
+        let e = belief
+            .update(&model, &observation, 20_000, &mut rng, &budget())
+            .unwrap_err();
+        assert!(e.contains("unsupported evidence"), "{e}");
+        assert_eq!(serde_json::to_string(&belief).unwrap(), before);
+    }
+
+    /// A small dropped mass on an observation the supported paths explain
+    /// well passes, and the evidence bound is reported:
+    /// rho <= MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO and the gap is ln(1 + rho).
+    #[test]
+    fn small_unsupported_evidence_is_reported_with_its_bound() {
+        let (model, book) = thin(0.02);
+        let mut belief = Belief::new(&model, book, &budget()).unwrap();
+        let mut rng = Random::new(3);
+        let d = belief
+            .update(&model, &silent(1.0), 20_000, &mut rng, &budget())
+            .unwrap();
+        assert!(d.unsupported_evidence_ratio > 0.0);
+        assert!(d.unsupported_evidence_ratio <= MAXIMUM_UNSUPPORTED_EVIDENCE_RATIO);
+        // Z_in is about P(silence) ~ 0.65 of the propagated mass, so rho is
+        // about epsilon / 0.65.
+        assert!(
+            d.unsupported_evidence_ratio > d.unsupported_mass
+                && d.unsupported_evidence_ratio < 3.0 * d.unsupported_mass,
+            "{} vs {}",
+            d.unsupported_evidence_ratio,
+            d.unsupported_mass
+        );
+        assert_eq!(
+            d.log_evidence_gap_bound,
+            d.unsupported_evidence_ratio.ln_1p()
+        );
     }
 
     /// Two latent states at r = 1: own lot filled at T ~ Exp(lambda) (T < r)
