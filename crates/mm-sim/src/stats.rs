@@ -19,17 +19,20 @@
 //! `size_table` (ignored by default) reproduces every number here. So the
 //! runner defaults to 200 paths and states the inflation it implies.
 //!
-//! Not valid for rare large losses. When a path loses big with small
-//! probability (for example +1 with probability 0.95, -19 with 0.05), a
-//! sample often holds no such loss; its skewness is then near zero, the
-//! correction does nothing, and the bound rejects a true zero mean far
-//! more often than alpha (about 13% at n = 40 and nominal 5%; 215x nominal
-//! at 5e-4). Short simulated sessions rarely draw such tail events, so a
-//! positive lower bound says nothing about them: the worst path, the
-//! calibrated path loss limit and the stress scenarios do. With fewer than
-//! two samples, or zero
-//! sample variance (which means duplicated paths, not certainty), no
-//! conclusion is drawn. Several bounds read together need a family-wise
+//! Not valid for rare large losses. Take a path that gains 1 with
+//! probability 0.95 and loses 19 with 0.05 (mean zero), n = 40. In the pure
+//! two-point law, 0.95^40 = 12.85% of samples (12.87% measured) hold no loss: all their
+//! values are equal, the variance is zero and no conclusion is drawn (see
+//! below); every other sample has a large loss and strong left skew, and
+//! none rejects, so the rate is 0 (1e7 samples). Add N(0, 0.3^2) noise, as
+//! real P&L has, and the no-loss samples have a small variance and skewness
+//! near zero: the correction does nothing, and they reject. The rate is
+//! then 12.87% at nominal 5% (2.57x) and 12.84% at nominal 5e-4 (257x;
+//! 1e7 samples each). Short simulated sessions rarely draw such tail
+//! events, so a positive lower bound says nothing about them: the worst
+//! path, the calibrated path loss limit and the stress scenarios do. With
+//! fewer than two samples, or zero sample variance (which means duplicated
+//! paths, not certainty), no conclusion is drawn. Several bounds read together need a family-wise
 //! level (see `experiment::per_test_alpha`).
 
 use serde::{Deserialize, Serialize};
@@ -447,20 +450,39 @@ mod tests {
 
     /// Rare large losses: each path gains 1 with probability 0.95 and
     /// loses 19 with probability 0.05, plus N(0, 0.3^2) noise, mean zero.
-    /// A sample of 40 often holds no large loss at all, its skewness is
-    /// then near zero and the correction does nothing: the nominal 5% bound
-    /// rejects about 13% of the time (an independent simulation gave
-    /// 12.9%). The bound is not valid for such P&L; only the worst path,
-    /// the loss limit and the stress scenarios speak to it.
+    /// A sample of 40 holds no large loss with probability 0.95^40 =
+    /// 12.85%; its skewness is then near zero and the correction does
+    /// nothing, so the nominal 5% bound rejects 12.87% of the time
+    /// (`size_table`, 1e7 samples; an independent simulation gave 12.9%),
+    /// and the nominal 5e-4 bound 12.84%. The bound is not valid for such
+    /// P&L; only the worst path, the loss limit and the stress scenarios
+    /// speak to it.
     #[test]
     fn rare_large_losses_defeat_the_bound() {
-        let rare = |rng: &mut Random| {
-            let (u, v) = (rng.uniform(), rng.uniform());
-            let noise = 0.3 * (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
-            (if rng.uniform() < 0.05 { -19.0 } else { 1.0 }) + noise
-        };
-        let rate = size(40, 0.05, 20_000, 13, rare);
+        let rate = size(40, 0.05, 20_000, 13, two_point_noisy);
         assert!(rate > 0.1, "{rate}");
+        let deep = size(40, 5e-4, 20_000, 14, two_point_noisy);
+        assert!(deep > 0.1, "{deep}");
+    }
+
+    /// Without the noise the same law never rejects: a sample with no loss
+    /// has forty equal values, zero variance and no conclusion (12.85% of
+    /// samples, 0.95^40), and a sample with a loss is strongly left-skewed.
+    /// So the documented failure needs the noise; the pure law shows the
+    /// zero-variance rule instead.
+    #[test]
+    fn the_pure_two_point_law_is_inconclusive_not_rejected() {
+        let (rejects, flat, total) = size_parallel(40, 0.05, 2, 20_000, 15, two_point);
+        assert_eq!(rejects, 0);
+        let share = flat as f64 / total as f64;
+        let expected = 0.95f64.powi(40);
+        let se = (expected * (1.0 - expected) / total as f64).sqrt();
+        assert!((share - expected).abs() < 4.0 * se, "{share} vs {expected}");
+        let none = [1.0; 40];
+        assert!(matches!(
+            lower_bound(&none, 0.05).unwrap(),
+            Conclusion::Inconclusive { .. }
+        ));
     }
 
     /// Rejections and zero-variance samples under H0 at level `alpha` with
@@ -507,6 +529,16 @@ mod tests {
             f += b;
         }
         (r, f, threads * per_thread as u64)
+    }
+
+    fn two_point(rng: &mut Random) -> f64 {
+        if rng.uniform() < 0.05 { -19.0 } else { 1.0 }
+    }
+
+    fn two_point_noisy(rng: &mut Random) -> f64 {
+        let (u, v) = (rng.uniform(), rng.uniform());
+        let noise = 0.3 * (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
+        two_point(rng) + noise
     }
 
     /// The measurements the documentation quotes, with their standard
@@ -568,6 +600,26 @@ mod tests {
                     quoted,
                 );
             }
+        }
+        // Rare large losses at n = 40: the pure two-point law and the same
+        // with N(0, 0.3^2) noise.
+        let (r, f, t) = size_parallel(40, 0.05, threads, per(1e7), 41, two_point);
+        println!(
+            "two-point, alpha 0.05, n 40: rejections {r} of {t}, zero variance {:.4} (0.95^40 = {:.4})",
+            f as f64 / t as f64,
+            0.95f64.powi(40)
+        );
+        assert_eq!(r, 0);
+        for (alpha, quoted, seed) in [(0.05, 2.57, 42), (5e-4, 257.0, 43)] {
+            let (r, f, t) = size_parallel(40, alpha, threads, per(1e7), seed, two_point_noisy);
+            assert_eq!(f, 0);
+            check(
+                &format!("two-point + noise, alpha {alpha}, n 40"),
+                r as f64 / t as f64,
+                t,
+                alpha,
+                quoted,
+            );
         }
     }
 
