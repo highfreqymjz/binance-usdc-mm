@@ -1176,7 +1176,7 @@ impl ExitBound {
     /// r⁺ = upper − x_d, an exit through the upper end needs
     /// sup_{s≤τ} M_s ≥ r⁺ − D⁺τ, and by Doob's L² maximal (Kolmogorov)
     /// inequality
-    ///     P(sup_{s≤τ} |M_s| ≥ a) ≤ E[M_τ²]/a² ≤ S·τ/a²,
+    ///     P(sup_{s≤τ} |M_s| ≥ a) ≤ E\[M_τ²\]/a² ≤ S·τ/a²,
     /// so P⁺ ≤ S·τ/(r⁺ − D⁺τ)² for r⁺ > D⁺τ (1 otherwise); likewise through
     /// the lower end with r⁻ = x_d − lower and D⁻. A sealed end contributes
     /// 0, and so does a static axis (D⁺ = D⁻ = S = 0). The union bound over
