@@ -2073,3 +2073,103 @@ fn a_posterior_on_the_face_survives_the_no_arrival_integration() {
         failures.first()
     );
 }
+
+/// Supplementary coverage (second independent review, audit qvi.rs:231 /
+/// 335, the lattice snap of the transport): the online decision at a
+/// posterior that is almost, but not exactly, on a vertex. Without hidden
+/// transitions the no-arrival filter drives the mass of the higher-hazard
+/// states to 0 exponentially (p_1' = p_1(h̄ − h_1) < 0) and never reaches
+/// it, so p_1 = 10^-13 with a negative drift is an ordinary interior
+/// state. `row` snaps a posterior coordinate within c·10^-12 of a level to
+/// that level and then looks for the next level in the direction of the
+/// drift; below level 0 there is none, the flow is reported as "outward
+/// drift at unresolved truncation boundary" and dropped, and the decision
+/// has no candidate left. Correct: a coordinate within the snap of 0 (or of
+/// 1) moving outward does not bound the transport step and is held at its
+/// level (its motion is below the snap), as the rounding drift of the
+/// implicit mass already is.
+#[test]
+#[ignore = "second review: at p = (1e-13, 0.3, ·) the only flow is dropped as outward drift and \
+            decide fails with 'no admissible online action'; at p = (1e-11, 0.3, ·) it decides"]
+fn the_online_decision_survives_a_posterior_within_the_snap_of_a_vertex() {
+    use mm_core::joint::qvi::InformationModel;
+    let model = three_state_filter();
+    model.validate().unwrap();
+    let cells = 10;
+    let domain = Domain {
+        axes: vec![(0..=cells).map(|i| i as f64 / cells as f64).collect(); 2],
+        modes: 1,
+        simplex_prefix: 2,
+        maximum_nodes: 1 << 20,
+    };
+    let value = qvi::solve(&model, &domain, &options(0.05, 0.01)).unwrap();
+    let never = |_: &str| -> mm_core::Result<bool> { Ok(false) };
+    let gate = qvi::Gate {
+        baseline: "keep",
+        value_bound: None,
+        restricted: None,
+        increases_risk: &never,
+    };
+    let mut failures = Vec::new();
+    for small in [1e-11, 1e-13, 1e-15, 1e-30] {
+        let state = State {
+            mode: 0,
+            coordinates: vec![small, 0.3],
+        };
+        assert!(model.viable(0.0, &state, false).unwrap());
+        let drift = &model.flows(0.0, &state).unwrap()[0].drift;
+        assert!(drift[0] < 0.0 && drift[0] > -1e-10, "{drift:?}");
+        match value.decide(&model, 0.0, &state, 0.01, &gate) {
+            Ok(decision) => assert_eq!(chosen(&decision), "keep"),
+            Err(error) => failures.push((small, error)),
+        }
+    }
+    println!("near-vertex decisions failed: {failures:?}");
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Supplementary coverage (second independent review, T06 defect 2): the
+/// gate's bound B_W is the budget of the released no-new-risk value Ŵ. It
+/// must cover |Ŵ − W| against the reference solution of the restricted
+/// problem (problem b without its risk-increasing actions) at every
+/// released slice time and mode, as the value budget covers |V̂ − V|.
+#[test]
+fn problem_b_restricted_value_stays_within_its_own_budget() {
+    let r = release(&program_b(B_STEP, B_REVIEW));
+    let w = r.artifact.restricted_value.as_ref().unwrap();
+    let reference = b_restricted_reference();
+    let version = &w.model_version;
+    let mut largest: f64 = 0.0;
+    let mut compared = 0;
+    for slice in &w.slices {
+        for m in 0..b_modes() {
+            let state = finite_state(m, 100.0);
+            if let Ok(v) = w.value(slice.time, &state, version) {
+                largest = largest.max((v - reference.value(slice.time, m)).abs());
+                compared += 1;
+            }
+        }
+    }
+    println!(
+        "b: restricted value max_abs_error={largest:.3e} over {compared} points vs B_W {:.3e}",
+        r.restricted_total
+    );
+    assert!(compared > 0);
+    assert!(
+        largest <= r.restricted_total,
+        "restricted value error {largest} exceeds its budget {}",
+        r.restricted_total
+    );
+    // And Ŵ ≤ V̂ + (B_V + B_W) wherever both exist: W ≤ V.
+    for slice in &w.slices {
+        for m in 0..b_modes() {
+            let state = finite_state(m, 100.0);
+            if let (Ok(a), Ok(b)) = (
+                w.value(slice.time, &state, version),
+                r.artifact.value.value(slice.time, &state, version),
+            ) {
+                assert!(a <= b + r.total + r.restricted_total, "{a} {b}");
+            }
+        }
+    }
+}
