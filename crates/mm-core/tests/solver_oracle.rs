@@ -278,6 +278,7 @@ fn finite_program(
     let d = 1;
     let modes = problem.modes();
     Program {
+        adverse_selection: None,
         execution: None,
         identity: identity(),
         contract: None,
@@ -703,6 +704,7 @@ fn program_c(cells: usize, dt: f64) -> Program {
     let d = 1;
     let diagonal = |v: [f64; 2]| matrix(&[vec![v[0], 0.0], vec![0.0, v[1]]], d);
     Program {
+        adverse_selection: None,
         execution: None,
         identity: identity(),
         contract: None,
