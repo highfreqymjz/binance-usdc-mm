@@ -99,7 +99,7 @@ fn run() -> Result<(), String> {
                 s.mean_filled_lots
             );
             println!(
-                "  {:<20} max drawdown {} (at closable reviews {:.4}; unknown on {} paths)",
+                "  {:<20} max peak-to-trough drawdown {} (over valued points {:.4}; unknown on {} paths)",
                 "",
                 s.max_drawdown
                     .map_or("unknown".into(), |d| format!("{:.4}", usdc(d as f64))),

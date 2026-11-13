@@ -152,14 +152,43 @@ pub struct Wealth {
     /// Fees on session fills (the exit fee is `exit_taker_fee`).
     pub fees: i128,
     pub funding: i128,
-    /// Largest fall of executable wealth below the start, over reviews and
-    /// the end (0 if it never fell below). None when some review could not
-    /// be valued because the position exceeded the book's external depth:
-    /// that is when the loss is largest, so the drawdown is then unknown.
+    /// Peak-to-trough drawdown of executable wealth,
+    /// `max_t (max_{s<=t} W_s - W_t)`, with `W` valued at the start, at
+    /// every review, right after every own fill (session and exit latency)
+    /// and at the resolved end. None when some point could not be valued
+    /// because the position exceeded the book's external depth: that is
+    /// when the loss is largest, so the drawdown is then unknown.
     pub max_drawdown: Option<i128>,
-    /// The same maximum over the closable reviews and the end only: a lower
-    /// bound on the true drawdown, equal to it when `max_drawdown` is known.
+    /// The same maximum over the points that could be valued: a lower bound
+    /// on the true drawdown, equal to it when `max_drawdown` is known.
     pub max_drawdown_closable: i128,
+    /// Highest executable wealth over the valued points (at least `start`).
+    pub peak: i128,
+    /// Points at which executable wealth was valued (start and end included).
+    pub valued_points: u64,
+}
+
+/// Running peak-to-trough drawdown of a wealth series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drawdown {
+    pub peak: i128,
+    pub max: i128,
+    pub points: u64,
+}
+
+impl Drawdown {
+    pub fn new(start: i128) -> Self {
+        Self {
+            peak: start,
+            max: 0,
+            points: 1,
+        }
+    }
+    pub fn observe(&mut self, wealth: i128) {
+        self.peak = self.peak.max(wealth);
+        self.max = self.max.max(self.peak - wealth);
+        self.points += 1;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -189,6 +218,8 @@ pub struct PathOutcome {
     /// Reviews at which the position could not be closed against the
     /// book's external depth (the path's drawdown is then unknown).
     pub unclosable_reviews: u64,
+    /// The same at own-fill valuation points.
+    pub unclosable_fill_points: u64,
     /// Mean age of the delivered book at reviews (review time minus the venue
     /// time of the snapshot), nanoseconds; None if no book was ever seen.
     pub mean_book_age_ns: Option<f64>,
@@ -248,8 +279,9 @@ struct Counters {
     rejects: u64,
     book_age_sum: f64,
     book_age_n: u64,
-    min_wealth: Option<i128>,
+    drawdown: Option<Drawdown>,
     unclosable_reviews: u64,
+    unclosable_fill_points: u64,
     last_mid_twice: Option<i64>,
     market: MarketStats,
     samples: u64,
@@ -272,8 +304,23 @@ impl Run<'_> {
         t.0 >= self.spec.warmup_ns && t < self.spec.session_end()
     }
 
+    fn value_wealth(&mut self) -> bool {
+        match self.account.executable_wealth(&self.venue.book) {
+            Ok(w) => {
+                if let Some(d) = self.out.drawdown.as_mut() {
+                    d.observe(w);
+                }
+                true
+            }
+            // Not closable against the visible external depth right now:
+            // counted, never valued at a guess.
+            Err(_) => false,
+        }
+    }
+
     fn on_applied(&mut self, a: Applied) -> Result<()> {
         let t = a.time;
+        let own_fill = a.fills.iter().any(|f| f.maker_owner == Owner::Own);
         let mut by_price: BTreeMap<i64, (Side, i64)> = BTreeMap::new();
         for f in &a.fills {
             let e = by_price.entry(f.price).or_insert((f.aggressor_side(), 0));
@@ -330,6 +377,9 @@ impl Run<'_> {
                 reference: self.venue.reference,
             };
             self.send(Path::Public, t, m)?;
+        }
+        if own_fill && !self.value_wealth() {
+            self.out.unclosable_fill_points += 1;
         }
         Ok(())
     }
@@ -393,11 +443,8 @@ impl Run<'_> {
             self.out.book_age_n += 1;
         }
         self.sample_market()?;
-        match self.account.executable_wealth(&self.venue.book) {
-            Ok(w) => self.out.min_wealth = Some(self.out.min_wealth.map_or(w, |m| m.min(w))),
-            // Not closable against the visible external depth right now:
-            // counted, never valued at a guess.
-            Err(_) => self.out.unclosable_reviews += 1,
+        if !self.value_wealth() {
+            self.out.unclosable_reviews += 1;
         }
         for intent in strategy.review(&self.observed) {
             let client_id = match &intent {
@@ -577,7 +624,10 @@ pub fn run_path(
         client_to_venue: BTreeMap::new(),
         venue_to_client: BTreeMap::new(),
         next_client_id: 1,
-        out: Counters::default(),
+        out: Counters {
+            drawdown: Some(Drawdown::new(account.start_cash_atoms)),
+            ..Counters::default()
+        },
     };
     let end = spec.session_end();
     run.schedule(SimTime(0), Item::Publish);
@@ -652,7 +702,9 @@ pub fn run_path(
     let exit_proceeds = resolved - exit_start_cash + exit_taker_fee;
     let operating_cost = account.operating_cost(spec.duration_ns)?;
     let start = account.start_cash_atoms;
-    let min_wealth = run.out.min_wealth.map_or(resolved, |m| m.min(resolved));
+    let mut drawdown = run.out.drawdown.ok_or("drawdown tracker missing")?;
+    drawdown.observe(resolved);
+    let unvalued = run.out.unclosable_reviews + run.out.unclosable_fill_points;
     let market = run.out.market.clone();
     Ok(PathOutcome {
         strategy: strategy.name().into(),
@@ -669,8 +721,10 @@ pub fn run_path(
             net: resolved - start - operating_cost,
             fees: fees_before_exit,
             funding: run.account.funding_atoms,
-            max_drawdown: (run.out.unclosable_reviews == 0).then_some((start - min_wealth).max(0)),
-            max_drawdown_closable: (start - min_wealth).max(0),
+            max_drawdown: (unvalued == 0).then_some(drawdown.max),
+            max_drawdown_closable: drawdown.max,
+            peak: drawdown.peak,
+            valued_points: drawdown.points,
         },
         end_position: position,
         exit_started,
@@ -684,6 +738,7 @@ pub fn run_path(
         cancels: run.out.cancels,
         rejects: run.out.rejects,
         unclosable_reviews: run.out.unclosable_reviews,
+        unclosable_fill_points: run.out.unclosable_fill_points,
         mean_book_age_ns: (run.out.book_age_n > 0)
             .then(|| run.out.book_age_sum / run.out.book_age_n as f64),
         delivered_position,
@@ -946,7 +1001,7 @@ pub(crate) mod tests {
             let w = &o.wealth;
             assert!(w.max_drawdown_closable >= 0);
             assert!(w.max_drawdown_closable >= w.start - w.resolved);
-            if o.unclosable_reviews > 0 {
+            if o.unclosable_reviews + o.unclosable_fill_points > 0 {
                 assert_eq!(w.max_drawdown, None, "{o:?}");
                 unknown += 1;
             } else {
@@ -958,6 +1013,49 @@ pub(crate) mod tests {
         let flat = run_path(&spec(10), &account(), &mut NoTrade, 1, 2).unwrap();
         assert_eq!(flat.unclosable_reviews, 0);
         assert_eq!(flat.wealth.max_drawdown, Some(0));
+    }
+
+    /// The drawdown is peak to trough, max_t (max_{s<=t} W_s - W_t), not the
+    /// fall below the start: 0 -> +3000 -> +500 is a 2500 drawdown.
+    #[test]
+    fn drawdown_is_measured_from_the_running_peak() {
+        let mut d = Drawdown::new(0);
+        for w in [0, 3_000, 500] {
+            d.observe(w);
+        }
+        assert_eq!(d.peak, 3_000);
+        assert_eq!(d.max, 2_500);
+        let mut below = Drawdown::new(100);
+        for w in [40, 70, 10, 90] {
+            below.observe(w);
+        }
+        assert_eq!((below.peak, below.max), (100, 90));
+        // On simulated paths: at least the fall from the peak to the end,
+        // and valued at own fills as well as on the review grid.
+        let mut fallen = 0;
+        for seed in 0..6 {
+            let o = run_path(
+                &spec(20),
+                &account(),
+                &mut Maker::fixed_spread(1, 5),
+                seed,
+                seed + 1,
+            )
+            .unwrap();
+            let w = &o.wealth;
+            assert!(w.peak >= w.start);
+            assert!(w.max_drawdown_closable >= w.peak - w.resolved, "{w:?}");
+            assert!(
+                w.valued_points > o.reviews,
+                "{} {}",
+                w.valued_points,
+                o.reviews
+            );
+            if w.max_drawdown_closable > (w.start - w.resolved).max(0) {
+                fallen += 1;
+            }
+        }
+        assert!(fallen > 0);
     }
 
     /// A settlement the session never reaches is a configuration error, not

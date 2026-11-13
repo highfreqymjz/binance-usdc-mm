@@ -42,8 +42,12 @@ pub fn check(outcomes: &[PathOutcome]) -> Vec<Violation> {
         if w.max_drawdown_closable < 0 || w.exit_taker_fee < 0 {
             fail("nonnegative costs");
         }
-        if w.max_drawdown != (o.unclosable_reviews == 0).then_some(w.max_drawdown_closable) {
-            fail("drawdown known exactly when every review was closable");
+        let all_valued = o.unclosable_reviews == 0 && o.unclosable_fill_points == 0;
+        if w.max_drawdown != all_valued.then_some(w.max_drawdown_closable) {
+            fail("drawdown known exactly when every valuation point was closable");
+        }
+        if w.peak < w.start || w.max_drawdown_closable < w.peak - w.resolved {
+            fail("drawdown is measured from the running peak");
         }
     }
     out

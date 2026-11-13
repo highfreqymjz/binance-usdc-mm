@@ -26,10 +26,11 @@ pub struct StrategyResult {
     pub summary: Summary,
     pub lower_bound: Conclusion,
     pub worst_net: i128,
-    /// Largest path drawdown; None when any path's drawdown is unknown
+    /// Largest path peak-to-trough drawdown; None when any path's drawdown is unknown
     /// (see `runner::Wealth::max_drawdown`).
     pub max_drawdown: Option<i128>,
-    /// Largest path drawdown over closable reviews: a lower bound.
+    /// Largest path peak-to-trough drawdown over the valued points: a
+    /// lower bound.
     pub max_drawdown_closable: i128,
     /// Paths whose drawdown is unknown.
     pub unknown_drawdown_paths: usize,
