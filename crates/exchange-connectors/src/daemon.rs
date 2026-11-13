@@ -2360,6 +2360,7 @@ pub(crate) fn run_stoppable(
             }
             watch.observe(&runlog, engine.state(), now);
             alert_watch.observe(&alerts, engine.state());
+            latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);
             latency.flush_if_due(&runlog);
             if drained == 0 {
                 // A short bounded park avoids an unbounded idle spin while

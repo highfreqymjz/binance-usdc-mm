@@ -3944,6 +3944,10 @@ impl Engine {
     pub fn pending_records(&self) -> usize {
         self.journal.pending_records()
     }
+    /// Batch fsyncs of the core journal since it was opened (`Journal::fsyncs`).
+    pub fn journal_fsyncs(&self) -> u64 {
+        self.journal.fsyncs()
+    }
     /// Whether `event` may be group-committed. Only observations qualify:
     /// public market evidence, derived feed health and posterior updates.
     /// None of them is an external effect, and every external effect is

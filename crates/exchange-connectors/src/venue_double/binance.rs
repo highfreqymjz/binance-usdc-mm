@@ -170,6 +170,14 @@ struct Rule {
 
 pub(crate) type WriteHook = Arc<dyn Fn(&Logged) + Send + Sync>;
 
+/// Depth frames at given offsets from `start` instead of the regular
+/// cadence (an open-loop replay of recorded arrival times).
+pub(crate) struct DepthSchedule {
+    pub start: std::time::Instant,
+    pub offsets_ns: Arc<Vec<u64>>,
+    /// Frames sent so far.
+    pub next: usize,
+}
 /// Where a write's process is killed (`Binance::kill_at`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KillMode {
@@ -250,6 +258,8 @@ pub(crate) struct State {
     pub depth_every_ms: u64,
     /// Wall ms at which each depth frame was written.
     pub depth_sent_ms: Vec<u64>,
+    /// When set, depth frames follow it (`DepthSchedule`).
+    pub depth_schedule: Option<DepthSchedule>,
     /// When set, every REST answer without another fault is held this long
     /// before it is written: a slow host (CPU-starved client and server).
     pub rest_latency: Option<Duration>,
@@ -320,6 +330,7 @@ impl Binance {
             ticker_every_ms: 1_000,
             depth_every_ms: 50,
             depth_sent_ms: vec![],
+            depth_schedule: None,
             rest_latency: None,
             fill_on_accept: false,
             accept_parts: vec![],
@@ -1395,11 +1406,29 @@ impl ws::Connection for Market {
             }
             due
         };
-        let (every, depth_every) = {
-            let s = self.state.lock().unwrap();
-            (s.ticker_every_ms, s.depth_every_ms)
+        let (every, depth_every, scheduled) = {
+            let mut s = self.state.lock().unwrap();
+            let scheduled = match (&mut s.depth_schedule, self.public) {
+                (Some(schedule), true) => {
+                    let elapsed =
+                        u64::try_from(schedule.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let first = schedule.next;
+                    while schedule.next < schedule.offsets_ns.len()
+                        && schedule.offsets_ns[schedule.next] <= elapsed
+                    {
+                        schedule.next += 1;
+                    }
+                    Some(schedule.next - first)
+                }
+                _ => None,
+            };
+            (s.ticker_every_ms, s.depth_every_ms, scheduled)
         };
-        let depth_due = self.public && due(&mut self.last_depth, depth_every);
+        let depth_due = match scheduled {
+            Some(due) => due > 0,
+            None => self.public && due(&mut self.last_depth, depth_every),
+        };
+        let depth_frames = scheduled.unwrap_or(1);
         let slow_due = due(&mut self.last_slow, every);
         if !depth_due && !slow_due {
             return Some(vec![]);
@@ -1415,6 +1444,8 @@ impl ws::Connection for Market {
         let bid = decimal(s.bid.into(), PRICE_DECIMALS);
         let ask = decimal(s.ask.into(), PRICE_DECIMALS);
         Some(if self.public {
+            // A replay sends one frame per due arrival; each covers the
+            // previous final id and the next one.
             if depth_due {
                 s.depth_sequence += 1;
                 s.depth_sent_ms.push(wall_ms());
@@ -1443,7 +1474,14 @@ impl ws::Connection for Market {
             ticker["A"] = json!("1.000");
             let mut frames = vec![];
             if depth_due {
-                frames.push(combined("btcusdc@depth@100ms", depth));
+                frames.push(combined("btcusdc@depth@100ms", depth.clone()));
+                for _ in 1..depth_frames {
+                    s.depth_sequence += 1;
+                    depth["U"] = json!(s.depth_sequence - 1);
+                    depth["u"] = json!(s.depth_sequence);
+                    depth["pu"] = json!(s.depth_sequence - 1);
+                    frames.push(combined("btcusdc@depth@100ms", depth.clone()));
+                }
             }
             if slow_due {
                 frames.push(combined("btcusdc@bookTicker", ticker));
