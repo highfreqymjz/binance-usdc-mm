@@ -1706,6 +1706,11 @@ impl<'a> ReleaseDecider<'a> {
             qvi::{Choice, Gate},
         };
         let artifact = &self.release.artifact;
+        let (_, version) = artifact.identity().map_err(|e| e.to_string())?;
+        let model = mm_core::joint::qvi_runtime::Versioned {
+            model: &artifact.model,
+            version: &version,
+        };
         let time = artifact.clock.as_ref().map_or(0.0, |c| c.decision_time);
         let adds = |id: &str| -> mm_core::Result<bool> { Ok(id.starts_with("post")) };
         let gate = Gate {
@@ -1729,7 +1734,7 @@ impl<'a> ReleaseDecider<'a> {
                     increases_risk: &|_: &str| Ok(false),
                 };
                 if let Ok(d) = artifact.value.decide(
-                    &artifact.model,
+                    &model,
                     time,
                     &state,
                     artifact.maximum_review_seconds,
@@ -1770,13 +1775,7 @@ impl<'a> ReleaseDecider<'a> {
             }
             let decision = artifact
                 .value
-                .decide(
-                    &artifact.model,
-                    time,
-                    &state,
-                    artifact.maximum_review_seconds,
-                    &gate,
-                )
+                .decide(&model, time, &state, artifact.maximum_review_seconds, &gate)
                 .map_err(|e| e.to_string())?;
             let id = match &decision.choice {
                 Choice::Wait(_) => {

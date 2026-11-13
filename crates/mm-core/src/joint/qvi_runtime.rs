@@ -300,6 +300,13 @@ pub struct Artifact {
     /// time axis is the kernel clock in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<Clock>,
+    /// The artifact's identity hash and its model's version, computed once
+    /// (an installed artifact is never mutated): every decision used to
+    /// serialize and hash the whole artifact and model again, which for a
+    /// multi-megabyte value function costs more than a review interval.
+    /// Ephemeral; never part of release identity or WAL semantics.
+    #[serde(skip)]
+    pub identity_cache: std::sync::OnceLock<(String, String)>,
     /// Ephemeral acceleration state; never part of release identity or WAL semantics.
     #[serde(skip)]
     pub value_cache: Option<value_cache::ValueCache>,
@@ -346,7 +353,56 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
         .collect();
     controller::fingerprint(&(state.ledger.position, orders, commands))
 }
+/// A model whose version is known: every operator is the model's, the
+/// version is the one computed once at the first decision.
+pub struct Versioned<'a> {
+    pub model: &'a Model,
+    pub version: &'a str,
+}
+impl qvi::InformationModel for Versioned<'_> {
+    fn version(&self) -> Result<String> {
+        Ok(self.version.to_owned())
+    }
+    fn viable(&self, time: f64, state: &qvi::State, terminal: bool) -> Result<bool> {
+        self.model.viable(time, state, terminal)
+    }
+    fn terminal(&self, time: f64, state: &qvi::State) -> Result<f64> {
+        self.model.terminal(time, state)
+    }
+    fn boundary(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
+        self.model.boundary(time, state)
+    }
+    fn flows(&self, time: f64, state: &qvi::State) -> Result<Vec<qvi::Flow>> {
+        self.model.flows(time, state)
+    }
+    fn batches(&self, time: f64, state: &qvi::State) -> Result<Vec<qvi::BatchAction>> {
+        self.model.batches(time, state)
+    }
+    fn interventions(&self, time: f64, state: &qvi::State) -> Result<Vec<qvi::Intervention>> {
+        self.model.interventions(time, state)
+    }
+    fn intervention_rank(&self, state: &qvi::State) -> Result<u64> {
+        self.model.intervention_rank(state)
+    }
+}
 impl Artifact {
+    /// The artifact's identity hash (without the ephemeral caches) and its
+    /// model's version, computed once.
+    pub fn identity(&self) -> Result<(String, String)> {
+        if let Some(cached) = self.identity_cache.get() {
+            return Ok(cached.clone());
+        }
+        let identity = Self {
+            value_cache: None,
+            identity_cache: std::sync::OnceLock::new(),
+            ..self.clone()
+        };
+        let computed = (
+            controller::fingerprint(&identity)?,
+            qvi::InformationModel::version(&self.model)?,
+        );
+        Ok(self.identity_cache.get_or_init(|| computed).clone())
+    }
     pub fn information_state(
         &self,
         state: &EngineState,
@@ -533,11 +589,11 @@ impl Artifact {
         // D2 修复：制品语义身份不得随缓存命中/未命中计数而变化。对缓存置空
         // 后的不可变快照做指纹，使 lookup/insert 无副作用，冷/热缓存与
         // 禁用缓存产生完全一致的制品身份和安全结论。
-        let identity = Self {
-            value_cache: None,
-            ..self.clone()
+        let (artifact_hash, version) = self.identity()?;
+        let model = Versioned {
+            model: &self.model,
+            version: &version,
         };
-        let artifact_hash = controller::fingerprint(&identity)?;
         // Every proposal goes through the decision gate. The value cache is
         // not consulted: its entries cannot carry the paired advantage the
         // gate needs, and its exact-time key never hit (audit A6).
@@ -554,7 +610,7 @@ impl Artifact {
             .as_ref()
             .map_or(delivered.time, |c| c.decision_time);
         let mut decision = self.value.decide(
-            &self.model,
+            &model,
             value_time,
             &information,
             self.maximum_review_seconds,

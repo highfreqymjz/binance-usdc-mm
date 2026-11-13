@@ -994,7 +994,12 @@ impl Program {
                     *rate_entry = path.weight.clone();
                     *wealth = reward;
                 } else {
-                    belief_qvi::combine_transition(rate_entry, wealth, path.weight.clone(), reward)?;
+                    belief_qvi::combine_transition(
+                        rate_entry,
+                        wealth,
+                        path.weight.clone(),
+                        reward,
+                    )?;
                 }
             }
         }
@@ -1519,6 +1524,7 @@ impl Program {
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             clock: self.clock.clone(),
+            identity_cache: std::sync::OnceLock::new(),
             value_cache: Some(value_cache::ValueCache::new(cache_capacity)?),
         };
         artifact.validate()?;
