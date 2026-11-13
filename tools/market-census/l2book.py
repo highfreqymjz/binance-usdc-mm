@@ -723,8 +723,8 @@ def report(root, out=sys.stdout, run=None):
     srcs = [s for s in ("kf", "cb", "ks") if list_files(root, s, run)]
     w = out.write
     w("# L2 trial report: %s%s\n\n" % (root, " (run %s)" % run if run else ""))
-    w("| source | files | MB (gz) | messages | span s | msg/s | gaps | reconnects | lag reconnects | clock jumps | resyncs | rejected |\n")
-    w("|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+    w("| source | files | MB (gz) | messages | span s | msg/s | gaps | reconnects | lag reconnects | clock jumps | stalls | resyncs | rejected |\n")
+    w("|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
     lat = {}
     kinds = {}
     per_conn = {}
@@ -755,10 +755,10 @@ def report(root, out=sys.stdout, run=None):
                     if k in LAG_KINDS:
                         per_conn[s][(rec.get("run_hint"), rec["c"])].append((rec["w"] - ex) / 1e6)
         span = (w1 - w0) / 1e9 if n > 1 else 0
-        w("| %s | %d | %.2f | %d | %.0f | %.1f | %d %s | %d | %d | %d | %d | %d |\n" % (
+        w("| %s | %d | %.2f | %d | %.0f | %.1f | %d %s | %d | %d | %d | %d | %d | %d |\n" % (
             s, len(files), size / 2 ** 20, n, span, n / span if span else 0, mk["gap"],
             dict(gk) if gk else "", max(0, mk["connect"] - mk["start"]), mk["lag"], mk["clock_jump"],
-            mk["resync"], mk["rejected"]))
+            mk["stall"], mk["resync"], mk["rejected"]))
     w("\n## Message kinds\n\n")
     for s in srcs:
         w("- %s: %s\n" % (s, ", ".join("%s %d" % kv for kv in kinds[s].most_common())))

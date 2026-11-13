@@ -630,6 +630,59 @@ class RecorderFake(unittest.TestCase):
         self.assertEqual([x["reason"] for x in recs if x.get("mk") == "disconnect"][0], "lag")
         self.assertGreaterEqual(len(made), 2)
 
+    def test_process_pause_writes_stall_marker_without_reconnect(self):
+        # SIGSTOP/SIGCONT: wall and monotonic both advance by the pause (synthetic 5 s)
+        made = []
+
+        async def connect(url, ping):
+            ws = FakeWS([{"type": "subscriptions", "channels": []}])
+            made.append(ws)
+            return ws
+
+        async def until(r, c):
+            for _ in range(300):
+                if made:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            c.offset += 5 * 10 ** 9
+            c.mono_extra += 5 * 10 ** 9
+            await asyncio.sleep(0.1)
+        r, _ = self.run_rec([rl.Coinbase(["BTC-USD"])], connect, until, stall_s=1.0)
+        recs = self.records("cb")
+        stalls = [x for x in recs if x.get("mk") == "stall"]
+        self.assertEqual(len(stalls), 1)
+        self.assertGreater(stalls[0]["d_mono_s"], 4.9)
+        self.assertEqual([x for x in recs if x.get("mk") == "clock_jump"], [])
+        self.assertEqual(len(made), 1)
+
+    def test_crashed_source_task_is_logged_and_others_end_cleanly(self):
+        class BadWriter(rl.RawWriter):
+            def write_line(self, w, line):
+                if '"mk":"connect"' in line:
+                    raise OSError(28, "No space left on device")
+                rl.RawWriter.write_line(self, w, line)
+        logs = []
+
+        async def connect(url, ping):
+            return FakeWS([{"type": "subscriptions", "channels": []}])
+        bad = BadWriter(self.tmp, "ks", "1")
+        good = rl.RawWriter(self.tmp, "cb", "1")
+        clocks = Clocks()
+        r = rl.Recorder([rl.KrakenSpot(["BTC/USD"]), rl.Coinbase(["BTC-USD"])], self.tmp, connect=connect,
+                        wall=clocks.wall, mono=clocks.mono, run_id="1", tick_s=0.01, log=logs.append,
+                        backoff_factory=fast_backoff, min_free_gb=0, writers={"ks": bad, "cb": good})
+
+        async def go():
+            task = asyncio.ensure_future(r.run())
+            await asyncio.sleep(0.2)
+            r.stop("test")
+            return await asyncio.wait_for(task, 5)
+        self.assertEqual(asyncio.run(go()), "test")
+        self.assertIn("ks", r.crashed)
+        self.assertTrue(any("crashed" in x and "No space" in x for x in logs))
+        self.assertEqual([x["mk"] for x in self.records("cb") if "mk" in x][-1], "end")
+
 
 class BackoffTest(unittest.TestCase):
     def test_exponential_capped_and_reset(self):

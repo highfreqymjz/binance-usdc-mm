@@ -197,7 +197,7 @@ nohup caffeinate -i python3 record_l2.py --duration 120h --out ~/Projects/kraken
   - `connect`、`subscribe_sent`、`subscribed`（全部订阅确认已收到）、`disconnect`（原因、连接时长）、`reconnect_wait`（退避秒数）；
   - `gap`：`kind` 为 `book_seq` / `book_no_snapshot`（kf 盘口 seq 跳号）、`trade_seq` / `trade_seq_reconnect`（kf 成交 seq）、`trade_id` / `trade_id_reconnect`（cb、ks 成交 id）、`heartbeat_trade_missing`（cb 心跳里的 last_trade_id 一个心跳周期后仍没收到）、`book_checksum`（ks CRC32 不符）；
   - `resync`：盘口缺口后对该品种退订再订阅，取新快照（同一品种 10 秒内最多一次）；
-  - `stale`（30 秒没有任何消息）、`ack_timeout`（15 秒内没收齐订阅确认）、`lag`（接收延迟持续 10 秒超过 5 秒，见下）、`lag_check_disabled`、`clock_jump`、`out_of_order`（cb 序号倒退）、`sub_error`（交易所返回错误）、`rejected`（握手 HTTP 4xx）。
+  - `stale`（30 秒没有任何消息）、`ack_timeout`（15 秒内没收齐订阅确认）、`lag`（接收延迟持续 10 秒超过 5 秒，见下）、`lag_check_disabled`、`clock_jump`、`stall`（进程暂停或事件循环卡住 3–30 秒，见下）、`crashed`（某一路的录制任务异常退出）、`out_of_order`（cb 序号倒退）、`sub_error`（交易所返回错误）、`rejected`（握手 HTTP 4xx）。
 - `meta/kf-instruments-r<run>.json`：Kraken Futures 合约元数据（tick size、合约乘数等），每次启动存一份。
 
 ### 健壮性
@@ -206,7 +206,7 @@ nohup caffeinate -i python3 record_l2.py --duration 120h --out ~/Projects/kraken
 - 握手返回 HTTP 4xx（含 429）：该来源本次运行内停止，不重试，写 `rejected` 标记；其余来源继续，全部被拒时进程退出，退出码 4。
 - 心跳与保活：WebSocket 协议层每 20 秒 ping 一次（Kraken Futures 文档要求至少每 60 秒 ping）；Kraken Futures 订阅 `heartbeat` 频道；Coinbase 订阅 `heartbeat` 频道，并用它的 `last_trade_id` 检查 matches 是否丢消息（文档说明 matches 可能丢）；Kraken 现货的心跳在订阅后自动推送，另外每 30 秒发一次应用层 `ping`（文档说明约 1 分钟无活动会断开）。
 - 接收延迟过大就重连：第一次 3 分钟试跑中，Kraken Futures 的第一条连接从开始就越来越慢，延迟在 80 秒内涨到 30 秒，最后 WebSocket keepalive 超时断开；重连后的新连接延迟中位数约 55 ms。本机处理能力不是瓶颈（离线回放每秒约 16 万条）。所以录制器用 book/trade/heartbeat/match 的交易所时间戳计算接收延迟，持续 10 秒超过 5 秒就写 `lag` 标记并重连（ticker 不参与，它的时间戳可能是最后一笔成交的时间）。如果连续 3 条连接从第一条消息起就落后，更可能是本机时钟不准，就停止这项检查并写 `lag_check_disabled`。
-- 睡眠唤醒：看门狗每秒比较墙钟和单调钟的增量。macOS 上单调钟在睡眠时不走、墙钟照走，两者差超过 2 秒，或者事件循环卡住超过 30 秒，就写 `clock_jump` 并让所有连接重连、重新订阅。
+- 睡眠唤醒：看门狗每秒比较墙钟和单调钟的增量。macOS 上单调钟在睡眠时不走、墙钟照走，两者差超过 2 秒，或者事件循环卡住超过 30 秒，就写 `clock_jump` 并让所有连接重连、重新订阅。如果两个钟一起走、只是看门狗晚醒了 3 秒以上（进程被 SIGSTOP、换页、虚拟机暂停），就只写 `stall` 标记（带暂停时长），不重连：审查时用 `kill -STOP` 暂停 20 秒实测，TCP 缓冲了这段数据，三路的序号、校验和都没有缺口，但这段时间里消息的接收时间晚了最多约 20 秒，做领先研究时要按 `stall` 标记剔除。原来的版本对这种暂停不写任何标记。任何一路的录制任务异常退出会写日志和 `crashed` 标记，退出码 5，不再被静默吞掉。
 - SIGINT/SIGTERM：关闭连接，写 `disconnect` 和 `end` 标记，关闭 gzip 文件。
 
 ### 读取与重建（l2book.py）

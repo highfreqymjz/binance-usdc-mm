@@ -483,7 +483,7 @@ class Recorder(object):
     def __init__(self, sources, out, duration_s=0.0, connect=websockets_connect,
                  wall=wall_ns, mono=mono_ns, run_id=None, stale_s=30.0, ack_timeout_s=15.0,
                  jump_s=2.0, tick_s=1.0, log=None, min_free_gb=1.0, backoff_factory=Backoff,
-                 sleep=asyncio.sleep, writers=None, lag_s=5.0, lag_hold_s=10.0):
+                 sleep=asyncio.sleep, writers=None, lag_s=5.0, lag_hold_s=10.0, stall_s=3.0):
         self.sources = sources
         self.out = out
         self.duration_s = duration_s
@@ -501,6 +501,7 @@ class Recorder(object):
         self.sleep = sleep
         self.lag_s = lag_s               # receive delay (wall - exchange time) that counts as lagging
         self.lag_hold_s = lag_hold_s     # ... for this long -> reconnect
+        self.stall_s = stall_s           # watchdog tick later than this -> "stall" marker
         self.writers = writers or dict((s.name, RawWriter(out, s.name, self.run_id)) for s in sources)
         self.conn_no = dict((s.name, 0) for s in sources)
         self.live = {}                   # name -> transport of the current connection
@@ -508,6 +509,7 @@ class Recorder(object):
         self.stop_ev = None              # made in run(): on Python 3.9 an Event binds to the loop
         self._stop_early = None
         self.rejected = {}
+        self.crashed = {}
         self.end_reason = "duration"
 
     # -- writing
@@ -666,6 +668,17 @@ class Recorder(object):
             while src.outbox:
                 await ws.send(json.dumps(src.outbox.pop(0)))
 
+    def _task_done(self, src, task):
+        if task.cancelled() or task.exception() is None:
+            return
+        e = task.exception()
+        self.crashed[src.name] = repr(e)[:200]
+        self.log("[%s] recorder task crashed: %r; source stopped" % (src.name, e))
+        try:
+            self.mark(src, "crashed", error=repr(e)[:200])
+        except Exception:
+            pass
+
     def kick_all(self, reason):
         self._kick_reason = reason
         for ev in self.kick.values():
@@ -688,6 +701,14 @@ class Recorder(object):
                     self.mark(s, "clock_jump", d_wall_s=round(dw, 3), d_mono_s=round(dm, 3))
                 self.log("clock jump: wall %+.1fs mono %+.1fs (sleep/wake?) -> reconnect all" % (dw, dm))
                 self.kick_all("clock_jump")
+            elif dm > max(self.stall_s, 3 * self.tick_s):
+                # The process was not scheduled (SIGSTOP, swap, a long GC, VM pause) while
+                # both clocks ran on. TCP buffered the feed, so sequences stay intact and no
+                # reconnect is needed, but receive times in this window are late by up to
+                # d_mono_s; mark it so lead-lag analysis can exclude it.
+                for s in self.sources:
+                    self.mark(s, "stall", d_wall_s=round(dw, 3), d_mono_s=round(dm, 3))
+                self.log("event loop stalled %.1fs (process paused?); receive times late" % dm)
             for wr in self.writers.values():
                 wr.flush()
             if t_end_mono is not None and m >= t_end_mono:
@@ -725,6 +746,8 @@ class Recorder(object):
                       ua=UA, pid=os.getpid(), duration_s=self.duration_s)
         t_end = self.mono() + int(self.duration_s * 1e9) if self.duration_s > 0 else None
         tasks = [asyncio.ensure_future(self.run_source(s)) for s in self.sources]
+        for s, t in zip(self.sources, tasks):
+            t.add_done_callback(lambda t, s=s: self._task_done(s, t))
         wd = asyncio.ensure_future(self.watchdog(t_end))
         stopper = asyncio.ensure_future(self.stop_ev.wait())
         await asyncio.wait(tasks + [stopper], return_when=asyncio.FIRST_COMPLETED)
@@ -738,8 +761,14 @@ class Recorder(object):
         except (asyncio.CancelledError, Exception):
             pass
         for s in self.sources:
-            self.mark(s, "end", reason=self.end_reason, stats=s.stats)
-            self.writers[s.name].close()
+            try:
+                self.mark(s, "end", reason=self.end_reason, stats=s.stats)
+            except Exception as e:   # e.g. disk full: still close the other files
+                self.log("[%s] could not write the end marker: %r" % (s.name, e))
+            try:
+                self.writers[s.name].close()
+            except Exception as e:
+                self.log("[%s] close failed: %r" % (s.name, e))
         return self.end_reason
 
 
@@ -808,7 +837,7 @@ def main(argv=None):
         for s in srcs:
             rec_log("[%s] end: %s" % (s.name, json.dumps(s.stats)))
         rec_log("done (%s)" % reason)
-        return 4 if rec.rejected else 0
+        return 4 if rec.rejected else (5 if rec.crashed else 0)
 
     return asyncio.run(go())
 
