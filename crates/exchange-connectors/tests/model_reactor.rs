@@ -72,6 +72,7 @@ fn setup() -> (tempfile::TempDir, Engine, Session, ModelRelease) {
         initial_flow: "keep".into(),
         maximum_market_age_ns: 100_000_000,
         recovery: None,
+        observation_schema: None,
         errors: serde_json::from_value(test_only_errors()).unwrap(),
     }
     .build()

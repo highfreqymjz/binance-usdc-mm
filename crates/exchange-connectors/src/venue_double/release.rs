@@ -227,6 +227,7 @@ pub(crate) fn posting(config: &Config, side: i8, price: i64, lots: i64) -> Model
         initial_flow: "keep".into(),
         maximum_market_age_ns: 3_000_000_000,
         recovery: None,
+        observation_schema: None,
     };
     release.validate().unwrap();
     release

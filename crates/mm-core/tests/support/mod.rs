@@ -515,6 +515,7 @@ pub fn build(program: Program) -> mm_core::Result<ModelRelease> {
         initial_flow: "keep".into(),
         maximum_market_age_ns: 10_000_000_000,
         recovery: None,
+        observation_schema: None,
         errors: test_only_errors(),
     }
     .build()

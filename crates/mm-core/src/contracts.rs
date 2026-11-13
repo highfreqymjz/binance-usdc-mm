@@ -603,6 +603,11 @@ pub struct ModelRelease {
     /// Absent: any outage, including restart, latches ModelFault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ModelRecovery>,
+    /// Quantization of batch content (audit A5). Absent: `batch_labels` is
+    /// keyed by the legacy fact-type signature; present: by the quantized
+    /// signature of [`crate::observation::Schema::signature`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_schema: Option<crate::observation::Schema>,
 }
 /// Released rewarm contract. Every prior (start, outage, restart) is followed by
 /// `warmup_ns` of filtering without decisions; resting orders are cancelled
@@ -656,9 +661,12 @@ impl ModelRelease {
                 return Err("release initial path-risk resource mismatch".into());
             }
         }
+        if let Some(schema) = &self.observation_schema {
+            schema.validate()?;
+        }
         for (signature, label) in &self.batch_labels {
             if label.is_none()
-                && !signature
+                && !crate::observation::kinds(signature)
                     .split('+')
                     .all(|kind| matches!(kind, "health" | "request_counters" | "deadman" | ""))
             {
@@ -705,6 +713,9 @@ pub struct ReleaseBuild {
     pub recovery: Option<ModelRecovery>,
     /// Error budget inputs; every term of the released budget must be known.
     pub errors: crate::joint::compile::ErrorEstimation,
+    /// See [`ModelRelease::observation_schema`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_schema: Option<crate::observation::Schema>,
 }
 impl ReleaseBuild {
     pub fn build(self) -> Result<ModelRelease> {
@@ -730,6 +741,7 @@ impl ReleaseBuild {
             initial_flow: self.initial_flow,
             maximum_market_age_ns: self.maximum_market_age_ns,
             recovery: self.recovery,
+            observation_schema: self.observation_schema,
         };
         release.validate()?;
         Ok(release)

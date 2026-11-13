@@ -74,6 +74,8 @@ struct ModelIngress {
     maximum_market_age_ns: u64,
     #[serde(default)]
     recovery: Option<ModelRecovery>,
+    #[serde(default)]
+    observation_schema: Option<mm_core::observation::Schema>,
 }
 
 impl Session {
@@ -140,6 +142,7 @@ impl Session {
             initial_flow: release.initial_flow,
             maximum_market_age_ns: release.maximum_market_age_ns,
             recovery: release.recovery,
+            observation_schema: release.observation_schema,
         });
         Ok(())
     }
@@ -428,6 +431,33 @@ impl Session {
         });
         Ok(())
     }
+    /// Released signature of a batch of `facts` arriving on `before`
+    /// (`kinds` overrides the fact-type part, for a receipt the session
+    /// derives itself). The legacy fact-type signature without a model or
+    /// observation schema.
+    fn signature(
+        &self,
+        before: &mm_core::engine::State,
+        facts: &[mm_core::input::Fact],
+        kinds: Option<&str>,
+    ) -> Result<String> {
+        let schema = self
+            .model
+            .as_ref()
+            .and_then(|m| m.observation_schema.as_ref());
+        match schema {
+            None => {
+                Ok(kinds.map_or_else(|| observation_bridge::batch_signature(facts), str::to_owned))
+            }
+            Some(schema) => {
+                let mut content = mm_core::observation::content(before, facts)?;
+                if let Some(kinds) = kinds {
+                    content.kinds = kinds.to_owned();
+                }
+                Ok(schema.signature(&content))
+            }
+        }
+    }
     /// All registered adapters, including synthetic sources, use this boundary.
     pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
         self.apply_frame(engine, frame, apply_ns, false)
@@ -444,7 +474,13 @@ impl Session {
             .source_sequences
             .get(&frame.source)
             .is_some_and(|(seq, hash)| *seq == frame.sequence && *hash == frame.evidence_hash);
-        let signature = observation_bridge::batch_signature(&frame.facts);
+        // Content is read from the canonical state before the batch: the
+        // book its trades hit and the queue its fills came from.
+        // A batch whose content cannot be quantized still reaches the core;
+        // its signature is then outside every released schema (refused).
+        let signature = self
+            .signature(engine.state(), &frame.facts, None)
+            .unwrap_or_else(|e| format!("unquantized:{e}"));
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
@@ -909,7 +945,8 @@ impl Session {
         engine.apply(Event::Receipt(
             receipt.ok_or("status does not prove command; UNKNOWN retained")?,
         ))?;
-        self.observe_model(engine, Some("receipt"), engine.state().clock_ns)?;
+        let signature = self.signature(engine.state(), &[], Some("receipt"))?;
+        self.observe_model(engine, Some(&signature), engine.state().clock_ns)?;
         Ok(())
     }
     /// Executes at most one already-authorized core task. Caller refreshes
@@ -955,7 +992,8 @@ impl Session {
                     options,
                     clock,
                 )?;
-                self.observe_model(engine, Some("receipt"), clock.now_ns()?)?;
+                let signature = self.signature(engine.state(), &[], Some("receipt"))?;
+                self.observe_model(engine, Some(&signature), clock.now_ns()?)?;
                 Ok(Step::Sent(outcome))
             }
             Work::RenewDeadman => {
