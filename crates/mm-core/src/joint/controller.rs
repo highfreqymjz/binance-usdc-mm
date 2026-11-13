@@ -244,9 +244,26 @@ pub struct Proposal {
     pub search_stop: super::anytime::StopReason,
     /// Only within this schedule's supplied finite tree; not a model error bound.
     pub finite_tree_gap: Option<f64>,
+    /// Value of the frozen policy on the request's independent holdout seeds.
+    /// Schedules and root actions are compared on this, never on the
+    /// optimistic in-sample tree value `policy.solution.value_usdc[0]`.
+    pub holdout: connected::Holdout,
 }
 /// Candidate schedules share one economic horizon. Review/TTL timing is selected
 /// by the same value objective as price/quantity/cancel actions.
+///
+/// Selection bias: on the empirical tree the continuation at an information
+/// node with m scenarios is max_a of m-sample means, so the tree value is
+/// E[max_a Q_hat] >= max_a E[Q] (about sd(D)/sqrt(2 pi m) per node for two
+/// equal actions with paired difference D, i.e. sd(D) sqrt(G/(2 pi S)) for S
+/// scenarios in G equal groups) and grows with the number of review nodes.
+/// Comparing those values across schedules and root actions systematically
+/// favours denser review schedules and continuation-rich roots. Therefore,
+/// per schedule and per root action, the continuation is searched in-sample
+/// with the root fixed, frozen, and valued on the disjoint `holdout_seeds`
+/// (unbiased for the frozen policy); the best holdout value wins. A frozen
+/// policy whose holdout paths leave its support is not comparable and is
+/// skipped (no partial mean).
 pub fn solve(
     identity: &Identity,
     model: &HiddenModel,
@@ -325,31 +342,62 @@ pub fn solve(
         if used_rollouts > first.maximum_rollouts {
             return Err("total schedule rollout capacity exceeded".into());
         }
-        let remaining = maximum_policies.saturating_sub(used_policies);
-        let report = tree.search_report(limits, remaining, deadline)?;
-        used_policies += report.evaluated_policies;
-        let Some(result) = report.best else {
-            continue;
-        };
-        let policy = result.policy;
-
-        if best
-            .as_ref()
-            .is_none_or(|b| policy.solution.value_usdc[0] > b.policy.solution.value_usdc[0])
-        {
-            best = Some(Proposal {
-                identity: identity.clone(),
-                model_hash: model.fingerprint()?,
-                belief_hash: fingerprint(belief)?,
-                request_hash: fingerprint(request)?,
-                limits: limits.clone(),
-                tree,
-                policy,
-                request: request.clone(),
-                search_stop: result.stop,
-                finite_tree_gap: result.optimality_gap,
-            });
+        let mut holdout_rollouts = tree.rollouts;
+        for root in tree.problem.nodes[0].actions.clone() {
+            let remaining = maximum_policies.saturating_sub(used_policies);
+            if remaining == 0 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            let mut fixed = tree.clone();
+            fixed.problem.nodes[0].actions.retain(|a| a.id == root.id);
+            let report = fixed.search_report(limits, remaining, deadline)?;
+            used_policies += report.evaluated_policies;
+            let Some(result) = report.best else {
+                continue;
+            };
+            let policy = result.policy;
+            let holdout = match connected::assess(
+                model,
+                belief,
+                &bounded,
+                budget,
+                &fixed.problem,
+                &policy.solution,
+                &mut holdout_rollouts,
+            ) {
+                Ok(h) => h,
+                Err(e) if e == "holdout rollout capacity exceeded" => break,
+                Err(e) => return Err(e),
+            };
+            let Some(value) = holdout
+                .objective_usdc
+                .filter(|_| holdout.unsupported_paths == 0)
+            else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|b| {
+                b.holdout
+                    .objective_usdc
+                    .is_none_or(|incumbent| value > incumbent)
+            }) {
+                best = Some(Proposal {
+                    identity: identity.clone(),
+                    model_hash: model.fingerprint()?,
+                    belief_hash: fingerprint(belief)?,
+                    request_hash: fingerprint(request)?,
+                    limits: limits.clone(),
+                    tree: fixed,
+                    policy,
+                    request: request.clone(),
+                    search_stop: result.stop,
+                    finite_tree_gap: result.optimality_gap,
+                    holdout,
+                });
+            }
         }
+        used_rollouts = used_rollouts
+            .checked_add(holdout_rollouts - tree.rollouts)
+            .ok_or("rollout budget overflow")?;
     }
     best.ok_or_else(|| "no feasible schedule in declared control domain".into())
 }
