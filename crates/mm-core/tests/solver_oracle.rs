@@ -1295,3 +1295,33 @@ fn refinement_reduces_the_error_at_least_at_the_assumed_order() {
     check("c", &errors);
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+/// Critic finding (belief_qvi.rs:607): a scheduled batch law advances the
+/// coordinates by their deterministic drift before its reward is valued,
+/// and its reward books q'·m'(before) − q·m(before): a drift of a price
+/// axis between batch start and `before` moves the value of the held
+/// position by q·Δm, which no term books (the batch law refuses a wealth
+/// rate). Such a law is refused at build.
+#[test]
+fn a_scheduled_law_drifting_a_price_axis_is_refused_at_build() {
+    use mm_core::joint::belief_qvi::ScheduledLaw;
+    let mut program = program_a(A_STEP);
+    let flow = &mut program.modes[0].flows[0];
+    assert_eq!(flow.id, "keep");
+    flow.drift = vec![constant(1.0, 1)];
+    flow.scheduled = Some(ScheduledLaw {
+        interval: 0.01,
+        receipt_jitter_seconds: 0.001,
+        observations: vec![MarkedObservation {
+            label: "tick".into(),
+            kernel: matrix(&[vec![1.0]], 1),
+            wealth: matrix(&[vec![0.0]], 1),
+            reset: reset(0, 1),
+        }],
+    });
+    let refused = program.compile().unwrap_err();
+    assert!(refused.contains("price axis"), "{refused}");
+    // Without the drift the same scheduled law builds.
+    program.modes[0].flows[0].drift = vec![constant(0.0, 1)];
+    program.compile().unwrap();
+}

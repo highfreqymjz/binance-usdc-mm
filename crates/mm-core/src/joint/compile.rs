@@ -789,6 +789,41 @@ impl Program {
                     .into(),
             );
         }
+        // A scheduled batch law advances the coordinates by their known
+        // drift to `before` and values its reward there, booking
+        // q'·m'(before) − q·m(before) (critic finding, belief_qvi.rs:607).
+        // A drift of a price axis over the interval would move the held
+        // position's value by q·(m(before) − m(start)), which no term books
+        // (the batch law refuses a wealth rate), so it is refused.
+        let offset = self.hidden_states.saturating_sub(1);
+        for flow in model.modes.iter().flat_map(|m| &m.flows) {
+            if flow.scheduled.is_none() {
+                continue;
+            }
+            for (axis, drift) in flow.drift.iter().enumerate().skip(offset) {
+                let priced = matches!(
+                    self.binding.features.get(axis - offset),
+                    Some(
+                        qvi_runtime::Feature::MarkPrice
+                            | qvi_runtime::Feature::Reference
+                            | qvi_runtime::Feature::BestBid
+                            | qvi_runtime::Feature::BestAsk
+                            | qvi_runtime::Feature::SlotPrice { .. }
+                            | qvi_runtime::Feature::OrderPrice { .. }
+                    )
+                );
+                if priced
+                    && (drift.intercept != 0.0
+                        || drift.coefficients.iter().any(|c| *c != 0.0)
+                        || !drift.nonlinear.is_empty())
+                {
+                    return Err(
+                        "scheduled batch law drifts a price axis: the holding value change is not booked"
+                            .into(),
+                    );
+                }
+            }
+        }
         if self.domain.axes.len() != self.dimension
             || self.domain.modes != model.modes.len()
             || self.domain.simplex_prefix != self.hidden_states - 1
