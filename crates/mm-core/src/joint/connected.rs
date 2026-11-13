@@ -248,7 +248,7 @@ pub struct Improvement {
 /// Choose between the status quo `roots[baseline]` and the other roots.
 ///
 /// Selecting the maximum of K noisy holdout means is itself biased:
-/// E[max_k V_hat_k] >= max_k E[V_hat_k], so the winner's reported value is
+/// `E[max_k V_hat_k] >= max_k E[V_hat_k]`, so the winner's reported value is
 /// optimistic and a worse root wins often when holdout samples are few. A
 /// challenger therefore replaces the baseline only when its paired
 /// improvement D_hat over the baseline satisfies D_hat - z SE(D_hat) > 0
@@ -1046,7 +1046,7 @@ mod tests {
     /// and its reported value is biased up by about +0.047 (independent python
     /// check: 23.2%, +0.0469). The paired gate D_hat > z SE (z = 1.96 for one
     /// challenger) must pick post in under 2% of draws, with selection bias
-    /// E[(V_hat_sel - V_sel)] below 0.01 (python: 0.44%, +0.002).
+    /// `E[V_hat_sel - V_sel]` below 0.01 (python: 0.44%, +0.002).
     #[test]
     fn paired_gate_removes_the_holdout_winners_curse() {
         let mut rng = Random::new(17);

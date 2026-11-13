@@ -477,13 +477,13 @@ pub fn corrected_log_evidence(
 /// Largest per-batch relative variance v_t = 1/ESS_t - 1/N accepted by
 /// `batch_log_evidence` (ESS_t >= about 33 for large N).
 ///
-/// The delta expansion E[ln Z_hat] = ln Z - v/2 + O(v^2) needs v << 1 in
+/// The delta expansion `E[ln Z_hat] = ln Z - v/2 + O(v^2)` needs v << 1 in
 /// every batch, not only in the sum: a batch where one particle matches has
 /// v = 1 - 1/N and passes a total gate of 1, but there ln Z_hat is set by the
 /// truncation K > 0 and the correction makes the bias worse. With
 /// v_t <= 0.03 the O(v^2) remainder is about 1e-3 nats per batch, and for the
 /// hit-or-miss case K ~ Binomial(N, q) the acceptance-weighted selection bias
-/// P(K >= k_min) * |E[ln Z_hat + v/2 | K >= k_min] - ln q| is below 0.005
+/// `P(K >= k_min) |E[ln Z_hat + v/2 | K >= k_min] - ln q|` is below 0.005
 /// nats for every (N, q) checked (see the particle tests).
 pub const MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE: f64 = 0.03;
 /// `corrected_log_evidence` gated per batch: refuses the batch when
@@ -1171,7 +1171,7 @@ mod particle_tests {
     /// v_t > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE, i.e. K < 1/(v_max + 1/N),
     /// where the delta expansion holds. Exact binomial expectation over K,
     /// conditioned on acceptance A: on a grid of (N, q) the
-    /// acceptance-weighted bias P(A) * |E[ln Z_hat + v/2 | A] - ln q| stays
+    /// acceptance-weighted bias `P(A) |E[ln Z_hat + v/2 | A] - ln q|` stays
     /// below 0.005 nats (the large conditional biases left only occur where
     /// P(A) < 1%), and wherever P(A) >= 1/2 the conditional bias is below
     /// 0.01 nats.
