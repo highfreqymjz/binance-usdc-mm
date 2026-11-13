@@ -538,6 +538,7 @@ fn estimate_related_errors(
                     },
                     domain,
                     numerical,
+                    None,
                 )
             },
         )
@@ -591,7 +592,7 @@ fn estimate_related_errors(
                     &artifact.baseline_action,
                     &risk,
                 )?;
-                qvi::solve(&gated_model, domain, numerical)
+                qvi::solve(&gated_model, domain, numerical, None)
             },
         )
         .map_err(|e| format!("gated value: {e}"))?;
@@ -622,7 +623,7 @@ pub fn estimate_errors_with(
         options,
         maximum_review_seconds,
         estimation,
-        &|domain, numerical| qvi::solve(&rebuild(domain)?, domain, numerical),
+        &|domain, numerical| qvi::solve(&rebuild(domain)?, domain, numerical, None),
     )
 }
 fn estimate_model_errors(
@@ -1507,7 +1508,7 @@ impl Program {
             .maximum_steps
             .checked_mul(2)
             .ok_or("doubled horizon capacity overflow")?;
-        let longer = qvi::solve(&compiled.artifact.model, &self.domain, &long)?;
+        let longer = qvi::solve(&compiled.artifact.model, &self.domain, &long, None)?;
         let (change, compared, scale) =
             Self::window_change(&compiled.artifact.value, &longer, "horizon doubling")?;
         Ok(qvi::ErrorTerm {
@@ -1744,7 +1745,7 @@ impl Program {
             };
             (result.value, Some(report))
         } else {
-            (qvi::solve(&model, &self.domain, &self.numerical)?, None)
+            (qvi::solve(&model, &self.domain, &self.numerical, None)?, None)
         };
         if let Some(clock) = &self.clock {
             // Only the slices an online decision reads: from the decision

@@ -1847,7 +1847,7 @@ fn posterior_face_nodes_keep_their_flow_with_three_hidden_states() {
     let sum: f64 = flows[0].drift.iter().sum();
     println!("face drift {:?}, sum {sum:e}", flows[0].drift);
     assert!(sum.abs() < 1e-15);
-    let value = qvi::solve(&model, &domain, &options(0.05, 0.01)).unwrap();
+    let value = qvi::solve(&model, &domain, &options(0.05, 0.01), None).unwrap();
     let nodes = domain.nodes().unwrap();
     let earliest = value.slices.last().unwrap();
     let mut lost = vec![];
@@ -1956,7 +1956,7 @@ fn the_online_step_term_covers_the_freezing_of_a_time_dependent_generator() {
         simplex_prefix: 0,
         maximum_nodes: 16,
     };
-    let value = qvi::solve(&model, &domain, &options(1.0, 0.01)).unwrap();
+    let value = qvi::solve(&model, &domain, &options(1.0, 0.01), None).unwrap();
     let review = 0.1;
     let (observed, compared) = value.online_step_change(&model, review).unwrap().unwrap();
     let richardson = 1.0 / (1.0 - 2_f64.powf(-0.5));
@@ -2107,7 +2107,7 @@ fn the_online_decision_survives_a_posterior_within_the_snap_of_a_vertex() {
         simplex_prefix: 2,
         maximum_nodes: 1 << 20,
     };
-    let value = qvi::solve(&model, &domain, &options(0.05, 0.01)).unwrap();
+    let value = qvi::solve(&model, &domain, &options(0.05, 0.01), None).unwrap();
     let never = |_: &str| -> mm_core::Result<bool> { Ok(false) };
     let gate = qvi::Gate {
         baseline: "keep",
@@ -2300,7 +2300,7 @@ fn the_gated_value_between_an_admitting_and_a_refusing_node_is_not_worse_than_ne
         maximum_nodes: 64,
     };
     let solve_options = options(E_HORIZON, E_STEP);
-    let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+    let value = qvi::solve(&model, &domain, &solve_options, None).unwrap();
     let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
     let restricted = qvi::solve(
         &qvi::Restricted {
@@ -2309,6 +2309,7 @@ fn the_gated_value_between_an_admitting_and_a_refusing_node_is_not_worse_than_ne
         },
         &domain,
         &solve_options,
+        Some(&value.slices.iter().map(|s| s.time).collect::<Vec<_>>()),
     )
     .unwrap();
     let (value_bound, restricted_bound) = (0.015, 0.015);
@@ -2319,6 +2320,7 @@ fn the_gated_value_between_an_admitting_and_a_refusing_node_is_not_worse_than_ne
         &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
         &domain,
         &solve_options,
+        None,
     )
     .unwrap();
     let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
@@ -2456,7 +2458,7 @@ fn a_face_posterior_keeps_its_flow_whatever_the_size_of_the_drift() {
     };
     // (a) online, on the face next to the vertex e_1.
     let model = three_state_filter();
-    let value = qvi::solve(&model, &domain, &options(0.05, 0.01)).unwrap();
+    let value = qvi::solve(&model, &domain, &options(0.05, 0.01), None).unwrap();
     let mut failures = Vec::new();
     for k in 1..45 {
         let small = 2f64.powi(-k);
@@ -2482,7 +2484,7 @@ fn a_face_posterior_keeps_its_flow_whatever_the_size_of_the_drift() {
         .collect();
     let model = three_state_model(&kernel);
     model.validate().unwrap();
-    let value = qvi::solve(&model, &domain, &options(0.0005, 0.0001)).unwrap();
+    let value = qvi::solve(&model, &domain, &options(0.0005, 0.0001), None).unwrap();
     // After five steps (the loss spreads to every node whose transport
     // reaches a lost face node, one cell per step).
     let earliest = value.slices.last().unwrap();
@@ -2648,6 +2650,7 @@ fn a_truncated_axis_keeps_its_support_and_its_error_within_the_exit_bound() {
         &Memory { truncated: false },
         &domain,
         &options(horizon, 0.01),
+        None,
     )
     .unwrap();
     let eroded = hard
@@ -2660,7 +2663,7 @@ fn a_truncated_axis_keeps_its_support_and_its_error_within_the_exit_bound() {
         .count();
     println!("hard ends: {eroded} of 21 nodes supported at t = 0");
     let model = Memory { truncated: true };
-    let value = qvi::solve(&model, &domain, &options(horizon, 0.01)).unwrap();
+    let value = qvi::solve(&model, &domain, &options(horizon, 0.01), None).unwrap();
     let start = value.slices.last().unwrap();
     assert!(start.supported.iter().all(|s| *s), "{:?}", start.supported);
     let bound = qvi::exit_bound(&model, &value).unwrap().unwrap();
@@ -2788,7 +2791,7 @@ fn the_gated_value_inside_a_cell_whose_nodes_all_admit_is_not_worse_than_never_a
         maximum_nodes: 64,
     };
     let solve_options = options(E_HORIZON, E_STEP);
-    let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+    let value = qvi::solve(&model, &domain, &solve_options, None).unwrap();
     let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
     let restricted = qvi::solve(
         &qvi::Restricted {
@@ -2797,6 +2800,7 @@ fn the_gated_value_inside_a_cell_whose_nodes_all_admit_is_not_worse_than_never_a
         },
         &domain,
         &solve_options,
+        Some(&value.slices.iter().map(|s| s.time).collect::<Vec<_>>()),
     )
     .unwrap();
     let (value_bound, restricted_bound) = (0.06, 0.005);
@@ -2807,6 +2811,7 @@ fn the_gated_value_inside_a_cell_whose_nodes_all_admit_is_not_worse_than_never_a
         &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
         &domain,
         &solve_options,
+        None,
     )
     .unwrap();
     let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
@@ -2919,7 +2924,7 @@ fn the_online_gate_refuses_a_post_one_of_its_stencil_nodes_refuses() {
         maximum_nodes: 64,
     };
     let solve_options = options(E_HORIZON, E_STEP);
-    let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+    let value = qvi::solve(&model, &domain, &solve_options, None).unwrap();
     let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
     let restricted = qvi::solve(
         &qvi::Restricted {
@@ -2928,6 +2933,7 @@ fn the_online_gate_refuses_a_post_one_of_its_stencil_nodes_refuses() {
         },
         &domain,
         &solve_options,
+        Some(&value.slices.iter().map(|s| s.time).collect::<Vec<_>>()),
     )
     .unwrap();
     let (value_bound, restricted_bound) = (0.015, 0.015);
@@ -2937,6 +2943,7 @@ fn the_online_gate_refuses_a_post_one_of_its_stencil_nodes_refuses() {
         &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
         &domain,
         &solve_options,
+        None,
     )
     .unwrap();
     let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
@@ -3092,7 +3099,7 @@ fn the_gated_policy_at_random_off_mesh_states_of_two_axis_problems_keeps_the_no_
             c: 0.2 * (uniform() - 0.5),
             release_slope: 0.0,
         };
-        let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+        let value = qvi::solve(&model, &domain, &solve_options, None).unwrap();
         let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
         let restricted = qvi::solve(
             &qvi::Restricted {
@@ -3101,6 +3108,7 @@ fn the_gated_policy_at_random_off_mesh_states_of_two_axis_problems_keeps_the_no_
             },
             &domain,
             &solve_options,
+            None,
         )
         .unwrap();
         let risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
@@ -3108,6 +3116,7 @@ fn the_gated_policy_at_random_off_mesh_states_of_two_axis_problems_keeps_the_no_
             &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
             &domain,
             &solve_options,
+            None,
         )
         .unwrap();
         let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
@@ -3245,7 +3254,7 @@ fn the_released_policy_keeps_the_no_new_risk_value_within_the_honest_sup_norm_bu
     };
     let solve_options = options(E_HORIZON, E_STEP);
     let version = "slot-on-two-axes";
-    let value = qvi::solve(&model, &domain, &solve_options).unwrap();
+    let value = qvi::solve(&model, &domain, &solve_options, None).unwrap();
     let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
     let restricted = qvi::solve(
         &qvi::Restricted {
@@ -3254,6 +3263,7 @@ fn the_released_policy_keeps_the_no_new_risk_value_within_the_honest_sup_norm_bu
         },
         &domain,
         &solve_options,
+        Some(&value.slices.iter().map(|s| s.time).collect::<Vec<_>>()),
     )
     .unwrap();
     let steps = 10_000;
@@ -3301,6 +3311,7 @@ fn the_released_policy_keeps_the_no_new_risk_value_within_the_honest_sup_norm_bu
         &qvi::Gated::new(&model, &value, &restricted, bound, E_REVIEW, "keep", &risk).unwrap(),
         &domain,
         &solve_options,
+        None,
     )
     .unwrap();
     let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
@@ -3497,7 +3508,7 @@ fn face_and_vertex_posteriors_of_three_to_six_hidden_states_keep_their_flow() {
                 let largest = hazards.iter().cloned().fold(0.0, f64::max);
                 let horizon = 2.0 / largest;
                 let label = format!("n={n} hazards={hazards:?} transitions={transitions}");
-                let value = match qvi::solve(&model, &domain, &options(horizon, horizon / 4.0)) {
+                let value = match qvi::solve(&model, &domain, &options(horizon, horizon / 4.0), None) {
                     Ok(value) => value,
                     Err(error) => {
                         problems.push(format!("{label}: solve: {error}"));
@@ -3673,8 +3684,8 @@ fn doubling_a_truncated_axis_changes_the_value_by_at_most_the_exit_bound() {
         (0.0, 1.0),
     ] {
         let model = RewardedMemory { r0, r1 };
-        let narrow = qvi::solve(&model, &mesh(20), &options(horizon, 0.002)).unwrap();
-        let wide = qvi::solve(&model, &mesh(40), &options(horizon, 0.002)).unwrap();
+        let narrow = qvi::solve(&model, &mesh(20), &options(horizon, 0.002), None).unwrap();
+        let wide = qvi::solve(&model, &mesh(40), &options(horizon, 0.002), None).unwrap();
         for value in [&narrow, &wide] {
             assert!(value.slices.iter().all(|s| s.supported.iter().all(|x| *x)));
         }
@@ -3765,7 +3776,7 @@ fn an_inventory_limit_restricts_the_actions_and_keeps_every_node() {
         simplex_prefix: 0,
         maximum_nodes: 16,
     };
-    let value = qvi::solve(&Inventory, &domain, &options(5.0, 0.01)).unwrap();
+    let value = qvi::solve(&Inventory, &domain, &options(5.0, 0.01), None).unwrap();
     assert!(value.slices.len() > 400);
     for slice in &value.slices {
         assert!(slice.supported.iter().all(|s| *s), "t = {}", slice.time);
@@ -3807,6 +3818,7 @@ fn a_state_the_truncation_term_does_not_cover_admits_no_new_risk() {
     };
     let solve_options = options(E_HORIZON, E_STEP);
     let no_risk = |_: &State, id: &str| -> mm_core::Result<bool> { Ok(id != "post_ask") };
+    let value = qvi::solve(&model, &domain, &solve_options, None).unwrap();
     let restricted = qvi::solve(
         &qvi::Restricted {
             model: &model,
@@ -3814,6 +3826,7 @@ fn a_state_the_truncation_term_does_not_cover_admits_no_new_risk() {
         },
         &domain,
         &solve_options,
+        Some(&value.slices.iter().map(|s| s.time).collect::<Vec<_>>()),
     )
     .unwrap();
     let (value_bound, restricted_bound) = (0.015, 0.015);
@@ -3853,7 +3866,7 @@ fn a_state_the_truncation_term_does_not_cover_admits_no_new_risk() {
     };
     let mut choices = Vec::new();
     for variance in [1e-4, 1.0] {
-        let mut value = qvi::solve(&model, &domain, &solve_options).unwrap();
+        let mut value = qvi::solve(&model, &domain, &solve_options, None).unwrap();
         value.error = budget(variance);
         value.error.validate().unwrap();
         let state = finite_state(0, 0.4);
@@ -3871,6 +3884,7 @@ fn a_state_the_truncation_term_does_not_cover_admits_no_new_risk() {
             .unwrap(),
             &domain,
             &solve_options,
+            None,
         )
         .unwrap();
         let decision = value

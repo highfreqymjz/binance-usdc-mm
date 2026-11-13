@@ -1424,10 +1424,16 @@ fn truncation_mask(model: &impl InformationModel, domain: &Domain) -> Result<Vec
 /// Solve max{u_t + sup_a(L^a u + r^a), M u - u}=0 backward
 /// on a bounded mesh, with physical-time CFL subdivision and same-time impulse
 /// closure in strictly increasing resource rank. No artificial discount.
+///
+/// If `fixed_times` is `Some`, only those slice times (in decreasing order,
+/// all within `[start, end]`) are produced instead of CFL-subdividing.
+/// This lets the restricted no-new-risk model share the released model's exact
+/// time grid, so `restricted_value` passes the "same mesh" validation.
 pub fn solve(
     model: &impl InformationModel,
     domain: &Domain,
     options: &Options,
+    fixed_times: Option<&[f64]>,
 ) -> Result<ValueFunction> {
     let n = domain.size()?;
     if !options.start.is_finite()
@@ -1452,70 +1458,216 @@ pub fn solve(
         .collect::<Result<_>>()?;
     let mut closure_order: Vec<_> = (0..n).collect();
     closure_order.sort_by_key(|&i| ranks[i]);
-    let terminal_support = states
-        .iter()
-        .map(|s| model.viable(options.end, s, true))
-        .collect::<Result<Vec<_>>>()?;
-    let terminal = states
-        .iter()
-        .zip(&terminal_support)
-        .map(|(s, valid)| {
-            if *valid {
-                finite(model.terminal(options.end, s)?)
-            } else {
-                Ok(0.0)
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
     let mut output = ValueFunction {
         model_version: model.version()?,
         domain: domain.clone(),
-        slices: vec![Slice {
-            time: options.end,
-            value: terminal,
-            supported: terminal_support,
-            policy: vec![Choice::Terminal; n],
-        }],
+        slices: Vec::new(),
         largest_exit_rate: 0.0,
         error: ErrorBudget::unknown(),
     };
-    let mut required = model.required_times()?;
-    if required.iter().any(|t| !t.is_finite()) {
-        return Err("invalid required solve time".into());
+
+    let mut times: Vec<f64> = match fixed_times {
+        Some(times) => {
+            let mut t: Vec<f64> = times.to_vec();
+            t.sort_by(|a, b| b.partial_cmp(a).unwrap());
+            if t.is_empty() || t[0] > options.end {
+                return Err("fixed solve times must not exceed options.end".into());
+            }
+            if t.last().is_none() || t.last().unwrap() < &options.start {
+                return Err("fixed solve times must not precede options.start".into());
+            }
+            // All fixed times must lie within [start, end].
+            if t.iter().any(|&tt| tt < options.start || tt > options.end) {
+                return Err("fixed solve times must lie within [start, end]".into());
+            }
+            t
+        }
+        None => {
+            let mut t = vec![options.end];
+            let mut time = options.end;
+            let mut required = model.required_times()?;
+            required.retain(|t| *t > options.start && *t < options.end);
+            required.sort_by(|a, b| b.total_cmp(a));
+            while time > options.start {
+                if output.slices.len() > options.maximum_steps {
+                    return Err("HJB-QVI time capacity exceeded".into());
+                }
+                // The next required time below `time`, landed on exactly.
+                let target = required
+                    .iter()
+                    .copied()
+                    .find(|t| *t < time)
+                    .unwrap_or(f64::NEG_INFINITY);
+                let earlier = |dt: f64| {
+                    if dt >= time - target {
+                        target
+                    } else {
+                        time - dt
+                    }
+                };
+                let mut dt = options
+                    .time_step
+                    .min(time - options.start)
+                    .min(time - target);
+                loop {
+                    let at = earlier(dt);
+                    let mut maximum: f64 = 0.0;
+                    let mut minimum_batch = f64::INFINITY;
+                    for state in &states {
+                        if !model.viable(at, state, false)? {
+                            continue;
+                        }
+                        if model.boundary(at, state)?.is_some() {
+                            continue;
+                        }
+                        let flows = model.flows(at, state)?;
+                        for flow in &flows {
+                            let row = row(domain, state, flow.clone(), options.maximum_branches, &truncated)?;
+                            maximum = maximum.max(row.rate);
+                        }
+                        let scheduled = model.batches(at, state)?;
+                        for batch in &scheduled {
+                            minimum_batch = minimum_batch.min(batch.duration);
+                        }
+                    }
+                    if minimum_batch < dt {
+                        dt = minimum_batch;
+                        if dt <= 0.0 || time - dt == time {
+                            return Err("scheduled Bellman step underflow".into());
+                        }
+                        continue;
+                    }
+                    if maximum * dt <= options.cfl {
+                        break;
+                    }
+                    dt = (dt * 0.5).min(options.cfl / maximum);
+                    if dt <= 0.0 || time - dt == time {
+                        return Err("HJB-QVI CFL step underflow".into());
+                    }
+                }
+                time = earlier(dt);
+                t.push(time);
+            }
+            t
+        }
+    };
+
+    // Remove times that are not strictly decreasing or outside the range.
+    times.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON);
+    if times.len() < 2 {
+        return Err("solve needs at least two time slices".into());
     }
-    required.retain(|t| *t > options.start && *t < options.end);
-    required.sort_by(|a, b| b.total_cmp(a));
-    let mut time = options.end;
-    while time > options.start {
+
+    // Solve backward through each time slice. With fixed_times, each fixed
+    // interval is subdivided by CFL internally; only the fixed boundaries are
+    // emitted as slices so restricted and released models share one mesh.
+    let mut previous_slice: Option<Slice> = None;
+    for k in 0..times.len() - 1 {
+        let end_time = times[k];
+        let start_time = times[k + 1];
+        let dt_fixed = end_time - start_time;
+        if dt_fixed <= 0.0 || !dt_fixed.is_finite() {
+            continue;
+        }
         if output.slices.len() > options.maximum_steps {
             return Err("HJB-QVI time capacity exceeded".into());
         }
-        // The next required time below `time`, landed on exactly.
-        let target = required
-            .iter()
-            .copied()
-            .find(|t| *t < time)
-            .unwrap_or(f64::NEG_INFINITY);
-        let earlier = |dt: f64| {
-            if dt >= time - target {
-                target
-            } else {
-                time - dt
+
+        // Terminal slice only at options.end (the first interval's end).
+        // Later intervals use the slice computed at the previous interval's
+        // end as their "previous" values.
+        if k == 0 {
+            let terminal_support = states
+                .iter()
+                .map(|s| model.viable(end_time, s, true))
+                .collect::<Result<Vec<_>>>()?;
+            let terminal = states
+                .iter()
+                .zip(&terminal_support)
+                .map(|(s, valid)| {
+                    if *valid {
+                        finite(model.terminal(end_time, s)?)
+                    } else {
+                        Ok(0.0)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            output.slices.push(Slice {
+                time: end_time,
+                value: terminal,
+                supported: terminal_support,
+                policy: vec![Choice::Terminal; n],
+            });
+            previous_slice = Some(output.slices.last().unwrap().clone());
+        }
+
+        // Backward Bellman steps from end_time down to start_time, with CFL
+        // sub-steps inside each fixed interval.
+        let mut time = end_time;
+        while time > start_time {
+            let remaining = time - start_time;
+            if output.slices.len() > options.maximum_steps {
+                return Err("HJB-QVI time capacity exceeded".into());
             }
-        };
-        let mut dt = options
-            .time_step
-            .min(time - options.start)
-            .min(time - target);
-        // Time-dependent coefficients are evaluated at the earlier endpoint.
-        // Recompile after any CFL reduction; do not reuse future coefficients.
-        let (rows, boundaries, batches) = loop {
+            let earlier = |dt: f64| {
+                if dt >= remaining {
+                    start_time
+                } else {
+                    time - dt
+                }
+            };
+            let mut dt = options.time_step.min(remaining);
+            // CFL subdivision inside this fixed interval.
+            loop {
+                let at = earlier(dt);
+                let mut maximum: f64 = 0.0;
+                let mut minimum_batch = f64::INFINITY;
+                for state in &states {
+                    if !model.viable(at, state, false)? {
+                        continue;
+                    }
+                    if model.boundary(at, state)?.is_some() {
+                        continue;
+                    }
+                    let flows = model.flows(at, state)?;
+                    for flow in &flows {
+                        let row =
+                            row(domain, state, flow.clone(), options.maximum_branches, &truncated)?;
+                        maximum = maximum.max(row.rate);
+                    }
+                    let scheduled = model.batches(at, state)?;
+                    for batch in &scheduled {
+                        minimum_batch = minimum_batch.min(batch.duration);
+                    }
+                }
+                if minimum_batch < dt {
+                    dt = minimum_batch;
+                    if dt <= 0.0 || time - dt == time {
+                        return Err("scheduled Bellman step underflow".into());
+                    }
+                    continue;
+                }
+                if maximum * dt <= options.cfl {
+                    break;
+                }
+                dt = (dt * 0.5).min(options.cfl / maximum);
+                if dt <= 0.0 || time - dt == time {
+                    return Err("HJB-QVI CFL step underflow".into());
+                }
+            }
             let at = earlier(dt);
+
+            let previous_slice_ref = previous_slice
+                .as_ref()
+                .ok_or("missing terminal slice")?;
+            let previous = &previous_slice_ref.value;
+            let mut values = vec![f64::NEG_INFINITY; n];
+            let mut supported = vec![false; n];
+            let mut policy = vec![Choice::Boundary; n];
+
             let mut all = Vec::with_capacity(n);
             let mut boundaries = Vec::with_capacity(n);
             let mut batches = Vec::with_capacity(n);
-            let mut minimum_batch = f64::INFINITY;
-            let mut maximum: f64 = 0.0;
             for state in &states {
                 if !model.viable(at, state, false)? {
                     boundaries.push(None);
@@ -1547,7 +1699,6 @@ pub fn solve(
                         Err(error) if unsupported_operator(&error) => continue,
                         Err(error) => return Err(error),
                     };
-                    maximum = maximum.max(row.rate);
                     compiled.push(row);
                 }
                 let scheduled = model.batches(at, state)?;
@@ -1563,149 +1714,133 @@ pub fn solve(
                     {
                         return Err("invalid scheduled action domain".into());
                     }
-                    minimum_batch = minimum_batch.min(batch.duration);
                 }
                 batches.push(scheduled);
                 all.push(compiled);
             }
-            if minimum_batch < dt {
-                dt = minimum_batch;
-                if dt <= 0.0 || time - dt == time {
-                    return Err("scheduled Bellman step underflow".into());
-                }
-                continue;
-            }
-            if maximum * dt <= options.cfl {
-                output.largest_exit_rate = output.largest_exit_rate.max(maximum);
-                break (all, boundaries, batches);
-            }
-            dt = (dt * 0.5).min(options.cfl / maximum);
-            if dt <= 0.0 || time - dt == time {
-                return Err("HJB-QVI CFL step underflow".into());
-            }
-        };
-        let previous_slice = output.slices.last().ok_or("missing terminal slice")?;
-        let previous = &previous_slice.value;
-        let mut supported = vec![false; n];
-        let mut values = vec![f64::NEG_INFINITY; n];
-        let mut policy = vec![Choice::Boundary; n];
-        for i in 0..n {
-            if let Some(value) = boundaries[i] {
-                values[i] = value;
-                supported[i] = true;
-                continue;
-            }
-            for row in &rows[i] {
-                if !previous_slice.supported[i]
-                    || row.destinations.iter().any(|(_, s)| {
-                        self_support(domain, s, &previous_slice.supported).is_ok_and(|valid| !valid)
-                    })
-                {
-                    continue;
-                }
-                let mut value = (1.0 - dt * row.rate) * previous[i] + dt * row.reward;
-                for (rate, destination) in &row.destinations {
-                    value += dt * rate * domain.interpolate(destination, previous)?;
-                }
-                // Exits through a truncated end carry the model's exit
-                // value at the step's earlier end (the coefficient time).
-                let mut exits_known = true;
-                for (rate, destination) in &row.exits {
-                    match model.exit_value(earlier(dt), destination)? {
-                        Some(exit) => value += dt * rate * finite(exit)?,
-                        None => exits_known = false,
-                    }
-                }
-                if !exits_known {
-                    continue;
-                }
-                finite(value)?;
-                if value > values[i] {
+
+            for i in 0..n {
+                if let Some(value) = boundaries[i] {
                     values[i] = value;
                     supported[i] = true;
-                    policy[i] = Choice::Wait(row.id.clone());
+                    continue;
                 }
-            }
-        }
-        let at = earlier(dt);
-        for i in 0..n {
-            for batch in &batches[i] {
-                if let Some(value) = output.batch_value(model, at, batch)?
-                    && (!supported[i] || value > values[i])
-                {
-                    values[i] = value;
-                    supported[i] = true;
-                    policy[i] = Choice::Wait(batch.id.clone());
-                }
-            }
-        }
-        for &i in &closure_order {
-            if boundaries[i].is_some() || !model.viable(at, &states[i], false)? {
-                continue;
-            }
-            let interventions = model.interventions(at, &states[i])?;
-            if interventions.len() > options.maximum_actions {
-                return Err("intervention action capacity exceeded".into());
-            }
-            let mut ids = std::collections::BTreeSet::new();
-            for intervention in interventions {
-                if intervention.id.is_empty()
-                    || !ids.insert(intervention.id.clone())
-                    || intervention.outcomes.is_empty()
-                    || intervention.outcomes.len() > options.maximum_branches
-                {
-                    return Err("invalid intervention domain".into());
-                }
-                let mut mass = 0.0;
-                let mut value = 0.0;
-                let mut supported_outcomes = true;
-                for (probability, destination, reward) in intervention.outcomes {
-                    if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
-                        return Err("invalid intervention outcome".into());
-                    }
-                    let stencil = domain.weights(&destination)?;
-                    if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
-                        return Err(
-                            "instantaneous control cycle or missing resource-state augmentation"
-                                .into(),
-                        );
-                    }
-                    mass += probability;
-                    if !self_support(domain, &destination, &supported)? {
-                        supported_outcomes = false;
+                for row in &all[i] {
+                    if !previous_slice_ref.supported[i]
+                        || row.destinations.iter().any(|(_, s)| {
+                            self_support(domain, s, &previous_slice_ref.supported)
+                                .is_ok_and(|valid| !valid)
+                        })
+                    {
                         continue;
                     }
-                    value += probability * (reward + domain.interpolate(&destination, &values)?);
+                    let mut value = (1.0 - dt * row.rate) * previous[i] + dt * row.reward;
+                    for (rate, destination) in &row.destinations {
+                        value += dt * rate * domain.interpolate(destination, previous)?;
+                    }
+                    // Exits through a truncated end carry the model's exit
+                    // value at the step's earlier end (the coefficient time).
+                    let mut exits_known = true;
+                    for (rate, destination) in &row.exits {
+                        match model.exit_value(at, destination)? {
+                            Some(exit) => value += dt * rate * finite(exit)?,
+                            None => exits_known = false,
+                        }
+                    }
+                    if !exits_known {
+                        continue;
+                    }
+                    finite(value)?;
+                    if value > values[i] {
+                        values[i] = value;
+                        supported[i] = true;
+                        policy[i] = Choice::Wait(row.id.clone());
+                    }
                 }
-                if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
-                    return Err("intervention law is not normalized".into());
+            }
+            for i in 0..n {
+                for batch in &batches[i] {
+                    if let Some(value) = output.batch_value(model, at, batch)?
+                        && (!supported[i] || value > values[i])
+                    {
+                        values[i] = value;
+                        supported[i] = true;
+                        policy[i] = Choice::Wait(batch.id.clone());
+                    }
                 }
-                if !supported_outcomes {
+            }
+            for &i in &closure_order {
+                if boundaries[i].is_some() || !model.viable(at, &states[i], false)? {
                     continue;
                 }
-                finite(value)?;
-                if value > values[i] {
-                    values[i] = value;
-                    supported[i] = true;
-                    policy[i] = Choice::Intervene(intervention.id);
+                let interventions = model.interventions(at, &states[i])?;
+                if interventions.len() > options.maximum_actions {
+                    return Err("intervention action capacity exceeded".into());
+                }
+                let mut ids = std::collections::BTreeSet::new();
+                for intervention in interventions {
+                    if intervention.id.is_empty()
+                        || !ids.insert(intervention.id.clone())
+                        || intervention.outcomes.is_empty()
+                        || intervention.outcomes.len() > options.maximum_branches
+                    {
+                        return Err("invalid intervention domain".into());
+                    }
+                    let mut mass = 0.0;
+                    let mut value = 0.0;
+                    let mut supported_outcomes = true;
+                    for (probability, destination, reward) in intervention.outcomes {
+                        if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
+                            return Err("invalid intervention outcome".into());
+                        }
+                        let stencil = domain.weights(&destination)?;
+                        if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
+                            return Err(
+                                "instantaneous control cycle or missing resource-state augmentation"
+                                    .into(),
+                            );
+                        }
+                        mass += probability;
+                        if !self_support(domain, &destination, &supported)? {
+                            supported_outcomes = false;
+                            continue;
+                        }
+                        value += probability * (reward + domain.interpolate(&destination, &values)?);
+                    }
+                    if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
+                        return Err("intervention law is not normalized".into());
+                    }
+                    if !supported_outcomes {
+                        continue;
+                    }
+                    finite(value)?;
+                    if value > values[i] {
+                        values[i] = value;
+                        supported[i] = true;
+                        policy[i] = Choice::Intervene(intervention.id);
+                    }
                 }
             }
-        }
-        for i in 0..n {
-            if !supported[i] {
-                values[i] = 0.0;
-            } else {
-                finite(values[i])?;
+            for i in 0..n {
+                if !supported[i] {
+                    values[i] = 0.0;
+                } else {
+                    finite(values[i])?;
+                }
+            }
+            time = at;
+            if (time - start_time).abs() < f64::EPSILON {
+                output.slices.push(Slice {
+                    time,
+                    value: values,
+                    supported,
+                    policy,
+                });
+                previous_slice = Some(output.slices.last().unwrap().clone());
             }
         }
-        time = at;
-        output.slices.push(Slice {
-            time,
-            value: values,
-            supported,
-            policy,
-        });
     }
+
     Ok(output)
 }
 impl ValueFunction {
@@ -3115,7 +3250,7 @@ pub fn solve_adaptive(
     {
         return Err("invalid continuous-state refinement contract".into());
     }
-    let mut value = solve(model, initial, options)?;
+    let mut value = solve(model, initial, options, None)?;
     let mut change = None;
     for round in 1..=refinement.maximum_rounds {
         let mut domain = value.domain.clone();
@@ -3140,7 +3275,7 @@ pub fn solve_adaptive(
                 stabilized: false,
             });
         }
-        let fine = solve(model, &domain, options)?;
+        let fine = solve(model, &domain, options, None)?;
         let coarse_start = value.slices.last().ok_or("empty coarse solution")?;
         let fine_start = fine.slices.last().ok_or("empty fine solution")?;
         let mut maximum: f64 = 0.0;
@@ -3417,6 +3552,7 @@ mod tests {
                 maximum_branches: 4,
                 cfl: 0.5,
             },
+            None,
         )
         .unwrap()
     }
@@ -3563,7 +3699,7 @@ mod tests {
             maximum_branches: 4,
             cfl: 0.5,
         };
-        let value = solve(&Post, &domain, &options).unwrap();
+        let value = solve(&Post, &domain, &options, None).unwrap();
         let admits = |_: &State, id: &str| Ok(id != "post");
         let restricted = solve(
             &Restricted {
@@ -3572,6 +3708,7 @@ mod tests {
             },
             &domain,
             &options,
+            None,
         )
         .unwrap();
         let s = State {
@@ -3586,7 +3723,7 @@ mod tests {
                 .zip(restricted_bound)
                 .map(|(v, w)| {
                     let model = Gated::new(&Post, &value, &restricted, v + w, step, "keep", &risk)?;
-                    solve(&model, &domain, &options)
+                    solve(&model, &domain, &options, None)
                 })
                 .transpose()
                 .unwrap();

@@ -26,7 +26,7 @@ fn numerical_error_terms_are_recomputable_and_follow_the_step() {
         *axis = qvi::refine_axis(axis).unwrap();
     }
     refined.maximum_nodes = 1_000_000;
-    let fine = qvi::solve(&artifact.model, &refined, &program.numerical).unwrap();
+    let fine = qvi::solve(&artifact.model, &refined, &program.numerical, None).unwrap();
     let (change, compared) =
         qvi::largest_value_change(&artifact.value, &fine, &refined.nodes().unwrap())
             .unwrap()
@@ -44,7 +44,7 @@ fn numerical_error_terms_are_recomputable_and_follow_the_step() {
     halved.time_step /= 2.0;
     halved.cfl /= 2.0;
     halved.maximum_steps *= 2;
-    let finer = qvi::solve(&artifact.model, &artifact.value.domain, &halved).unwrap();
+    let finer = qvi::solve(&artifact.model, &artifact.value.domain, &halved, None).unwrap();
     let (change, _) = qvi::largest_value_change(
         &artifact.value,
         &finer,

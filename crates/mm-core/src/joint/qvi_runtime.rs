@@ -850,7 +850,7 @@ impl Artifact {
         )?;
         Ok(Some(GatedValue {
             admission_bound: bound,
-            value: qvi::solve(&model, &self.value.domain, options)?,
+            value: qvi::solve(&model, &self.value.domain, options, None)?,
         }))
     }
     /// Whether action `id` of `mode` adds risk, decided from the release
@@ -895,8 +895,14 @@ impl Artifact {
     /// The released value's problem restricted to the actions that add no
     /// risk, solved on the released mesh with `options`: the gate's
     /// no-new-risk value Ŵ (its error budget unknown until estimated).
+    /// Shares the released model's exact time grid via `fixed_times`, so
+    /// `restricted_value` passes the "same mesh" validation.
     pub fn solve_restricted(&self, options: &qvi::Options) -> Result<qvi::ValueFunction> {
         let admits = |state: &qvi::State, id: &str| Ok(!self.adds_risk_offline(state.mode, id)?);
+        // Use the released model's exact slice times, as-is. The clock may
+        // have drained earlier slices, so value.slices[0].time may be below
+        // options.end; don't force it back up or the two meshes diverge.
+        let fixed_times: Vec<f64> = self.value.slices.iter().map(|s| s.time).collect();
         qvi::solve(
             &qvi::Restricted {
                 model: &self.model,
@@ -904,6 +910,7 @@ impl Artifact {
             },
             &self.value.domain,
             options,
+            Some(&fixed_times),
         )
     }
     fn adds_risk(plan: &Plan) -> bool {

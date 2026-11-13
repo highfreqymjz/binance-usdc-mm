@@ -1002,7 +1002,7 @@ impl Request {
         {
             return Err("belief grid/schema mismatch".into());
         }
-        qvi::solve(&self.model, &self.domain, &self.options)
+        qvi::solve(&self.model, &self.domain, &self.options, None)
     }
 }
 

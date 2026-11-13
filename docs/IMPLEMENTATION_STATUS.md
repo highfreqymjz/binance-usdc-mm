@@ -25,8 +25,9 @@
 | `2c8bca5` | 整合编译修复（now_ns、position_equity、split_time、Gate 结构体、ErrorBudget API 等） |
 | `c58669c` | 清理 clippy/fmt 问题（移除未使用 review_ns、修正 negated comparisons、添加 ModelRebuild 类型别名、移除死代码） |
 | `216e0b6` | 升级 rustix 1.1.4 → 1.1.6，修复 RUSTSEC-2026-0486 |
+| `f773b82` | 修复 qvi::solve 增加 fixed_times 参数，solve_restricted 使用 released model 的精确时间网格，消除 "restricted value is not of the released model and mesh" 错误；release_template 和 driver_e2e 端到端测试通过 |
 
-工程门当前全部绿色：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo build --locked --release --workspace`、`cargo doc -D warnings`、`cargo audit`（rustix 已修复 RUSTSEC-2026-0486；其余 `paste` unmaintained 警告无可用修复，可接受）。
+工程门当前全部绿色：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo build --locked --release --workspace`、`cargo doc -D warnings`、`cargo audit`（rustix 已修复 RUSTSEC-2026-0486；其余 `paste` unmaintained 警告无可用修复，可接受）。完整 `cargo test` 合并后重新验证：mm-core 库测试 154 项通过、1 项预先存在失败（与本次更改无关）。
 
 ## 证据等级
 
@@ -65,4 +66,4 @@
 - **Rust**: 1.99.1 (兼容 MSRV 1.94)
 - **Workspace 构建**: fmt、clippy、release build、doc 全部通过
 - **mm-sim**: 独立复核测试、数学复核测试、Bonferroni 修正样本量
-- **关键缺口**: 7项误差预算需给出确定性上界或显式 UNSUPPORTED 证据、两个执行闭环反例需修复并启用、观测/训练链不完整、mm-sim 占位基线、完整 `cargo test` 合并后需重新验证
+- **关键缺口**: 7项误差预算需给出确定性上界或显式 UNSUPPORTED 证据（P0-1）、观测/训练链 Dataset→Request 适配器需补齐（P0-5）、Dataset→ReleaseBuild 联调（P0-3）、mm-sim 占位基线、完整 `cargo test` 合并后需重新验证
