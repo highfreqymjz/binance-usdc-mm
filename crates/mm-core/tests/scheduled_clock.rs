@@ -142,3 +142,91 @@ fn a_missed_batch_or_jitter_beyond_the_declared_tolerance_is_refused() {
     let missed = evidence(&mut engine, 1.3, Some("public_batch")).unwrap_err();
     assert!(missed.contains("scheduled"), "{missed}");
 }
+
+/// Independent review check (not by the batch-clock author): the same
+/// jittered scheduled sequence with side evidence, scored offline through
+/// `observed_training::score`, gives the kernel's per-batch log-likelihoods
+/// and final posterior. Synthetic model and timestamps.
+#[test]
+fn offline_scoring_of_a_jittered_scheduled_sequence_equals_the_kernel() {
+    use mm_core::joint::observed_training::{Received, Sequence, score};
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = engine(dir.path(), 0.01);
+    let model = engine.state().continuous.as_ref().unwrap().model.clone();
+    let jitter = [0.004, -0.003, 0.0, 0.002, -0.004, 0.001];
+    let mut last = 1.0;
+    let mut online = Vec::new();
+    let mut received = Vec::new();
+    let mut record = |engine: &mut Engine, time: f64, label: Option<&str>| {
+        evidence(engine, time, label).unwrap_or_else(|e| panic!("{time}: {e}"));
+        online.push(
+            engine
+                .state()
+                .continuous_likelihood
+                .as_ref()
+                .unwrap()
+                .log_likelihood,
+        );
+        received.push(Received {
+            end: time,
+            flow: "keep".into(),
+            label: label.map(str::to_owned),
+            features: vec![],
+        });
+    };
+    for i in 1..=24 {
+        let time = 1.0 + 0.1 * i as f64 + jitter[i % jitter.len()];
+        if i % 2 == 0 {
+            record(&mut engine, (last + time) / 2.0, None);
+        }
+        let label = if i % 4 == 0 {
+            "empty_batch"
+        } else {
+            "public_batch"
+        };
+        record(&mut engine, time, Some(label));
+        last = time;
+    }
+    let labels: Vec<bool> = received.iter().map(|r| r.label.is_some()).collect();
+    let sequence = Sequence {
+        initial: State {
+            mode: 0,
+            coordinates: vec![0.5],
+        },
+        start: 1.0,
+        received,
+        observation: vec![],
+        initial_features: vec![],
+    };
+    let offline = score(
+        &model,
+        &[sequence],
+        &Propagation {
+            maximum_step: 0.01,
+            maximum_steps: 100,
+            tolerance: 1e-6,
+        },
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(offline.per_interval.len(), online.len());
+    for (i, (a, b)) in offline.per_interval.iter().zip(&online).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-12,
+            "record {i}: offline {a}, online {b}"
+        );
+    }
+    // Side evidence carries no batch step on either side.
+    for (labelled, l) in labels.iter().zip(&online) {
+        assert_eq!(*l == 0.0, !labelled);
+    }
+    assert_eq!(
+        offline.final_states[0].coordinates,
+        engine
+            .state()
+            .continuous_state
+            .as_ref()
+            .unwrap()
+            .coordinates
+    );
+}
