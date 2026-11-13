@@ -123,15 +123,18 @@ pub fn build_conditional(
                 } else {
                     usize::MAX
                 };
-                if dest == usize::MAX {
-                    *rows[i].entry(dest).or_default() += e.rate * prob;
-                    continue;
-                }
+                // The jump reward R(source, event, next) is known even when
+                // `next` overflows the state budget; only the continuation
+                // after leaving support is unknown.
                 let r = reward(&source, &e.event, &next)?;
                 if !r.is_finite() {
                     return Err("invalid CTMC reward".into());
                 }
                 rewards[i] += e.rate * prob * r;
+                if dest == usize::MAX {
+                    *rows[i].entry(dest).or_default() += e.rate * prob;
+                    continue;
+                }
                 if dest != i {
                     *rows[i].entry(dest).or_default() += e.rate * prob;
                 }
@@ -188,6 +191,15 @@ pub struct Propagation {
     pub probabilities: Vec<f64>,
     pub poisson_error_bound: f64,
     pub unsupported_mass: f64,
+    /// Reward stopped at the exit from support,
+    ///   E[int_0^{dt ^ tau} r(X_s) ds],  tau = first entry to `outside`,
+    /// including the known jump reward of transitions that leave support
+    /// through the state budget. Rewards after tau, and the jump reward of
+    /// `OutsideSupport`/coverage-exhaustion events (destination unknown), are
+    /// excluded; with a declared bound |V| <= c on that remainder the total
+    /// reward lies within expected_reward +- (reward_error_bound +
+    /// c * unsupported_mass). Callers without such a bound must fail closed
+    /// when unsupported_mass is not negligible.
     pub expected_reward: f64,
     /// Absolute truncation bound in reward units; excludes model/support error.
     pub reward_error_bound: f64,
@@ -479,5 +491,45 @@ mod tests {
             let mass: f64 = p.probabilities.iter().sum();
             assert!(mass <= 1.0 + 1e-12 && mass >= 1.0 - p.poisson_error_bound - 1e-12);
         }
+    }
+
+    /// A transition whose destination exceeds the state budget still has a
+    /// known source, event and destination, so its jump reward is known:
+    /// with one supported state, rate 2 and reward 5 per jump, the stopped
+    /// reward is 5 (1 - e^{-2T}). Only rewards AFTER leaving support are
+    /// unknown (bounded by unsupported_mass times a declared worst value).
+    #[test]
+    fn overflowing_transitions_keep_their_known_jump_reward() {
+        let market = crate::joint::market::tests::book(2);
+        let events = [RatedEvent {
+            rate: 2.0,
+            event: FrozenEvent::Market {
+                kind: EventKind::MarkUp,
+                mark: Mark {
+                    quantity: 1,
+                    offset: 0,
+                },
+            },
+        }];
+        let budget = Budget {
+            events: 100,
+            states: 1,
+            iterations: 100,
+            tolerance: 1e-9,
+        };
+        let cancel = Cancellation {
+            age_coefficient: 0.0,
+            rank_coefficient: 0.0,
+        };
+        let g = build(&market, &events, &cancel, &budget, |_, _, _| Ok(5.0)).unwrap();
+        let t = 0.7;
+        let p = g.propagate(t, 1e-12, 10_000).unwrap();
+        let exact = 5.0 * -(-2.0 * t as f64).exp_m1();
+        assert!(
+            (p.expected_reward - exact).abs() < 1e-9,
+            "{} vs {exact}",
+            p.expected_reward
+        );
+        assert!((p.unsupported_mass - (-(-2.0 * t as f64).exp_m1())).abs() < 1e-9);
     }
 }
