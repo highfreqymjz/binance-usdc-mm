@@ -65,7 +65,64 @@ pub struct Report {
     pub rejected: Vec<RejectedAction>,
     pub rollouts: usize,
     pub semantics: String,
+    /// Holdout of the selected root action's frozen policy.
     pub holdout: Holdout,
+    /// Every root action with its in-sample continuation and the independent
+    /// holdout value of that frozen policy; the root is chosen on the latter.
+    #[serde(default)]
+    pub roots: Vec<RootValue>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootValue {
+    pub action: String,
+    /// Empirical-tree value of the root with its in-sample continuation: an
+    /// optimistic (anticipative) estimate, E[max_a Q_hat] >= max_a E[Q].
+    pub in_sample_usdc: f64,
+    pub holdout: Holdout,
+    pub solution: Solution,
+}
+/// Root actions with their continuation policies.
+///
+/// The tree groups the (hypothesis, seed) scenarios by observation key and
+/// takes max_a of the group mean, so its value is Sum_o p(o) max_a Q_hat(o,a)
+/// with E[max_a Q_hat] >= max_a E[Q|o]: with one scenario per key the
+/// continuation sees that scenario's own future (non-anticipativity fails in
+/// valuation). Each root action's continuation policy is therefore solved on
+/// the tree with the root fixed, FROZEN, and valued by `evaluate` on
+/// independent samples, where a frozen observable policy can only use
+/// information up to each review time; its estimate is unbiased for that
+/// policy's value.
+pub(crate) fn root_values(
+    problem: &Problem,
+    mut evaluate: impl FnMut(&Problem, &Solution) -> Result<Holdout>,
+) -> Result<Vec<RootValue>> {
+    let mut out = Vec::new();
+    for action in &problem.nodes[0].actions {
+        let mut fixed = problem.clone();
+        fixed.nodes[0].actions.retain(|a| a.id == action.id);
+        let solution = fixed.solve()?;
+        let holdout = evaluate(&fixed, &solution)?;
+        out.push(RootValue {
+            action: action.id.clone(),
+            in_sample_usdc: solution.value_usdc[0],
+            holdout,
+            solution,
+        });
+    }
+    Ok(out)
+}
+/// Highest independent value among roots whose holdout paths are all inside
+/// the frozen policy's support; None when no root is fully supported.
+pub(crate) fn best_root(roots: &[RootValue]) -> Option<&RootValue> {
+    roots
+        .iter()
+        .filter(|r| r.holdout.unsupported_paths == 0)
+        .filter_map(|r| r.holdout.objective_usdc.map(|v| (v, r)))
+        .fold(None, |best: Option<(f64, &RootValue)>, (v, r)| match best {
+            Some((b, _)) if b >= v => best,
+            _ => Some((v, r)),
+        })
+        .map(|(_, r)| r)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Holdout {
@@ -531,26 +588,30 @@ pub struct CompiledTree {
 
 pub fn solve(model: &HiddenModel, belief: &Belief, r: &Request, budget: &Budget) -> Result<Report> {
     let tree = compile(model, belief, r, budget)?;
-    let solution = tree.problem.solve()?;
+    let in_sample = tree.problem.solve()?;
     let mut rollouts = tree.rollouts;
-    let holdout = assess(
-        model,
-        belief,
-        r,
-        budget,
-        &tree.problem,
-        &solution,
-        &mut rollouts,
-    )?;
+    let roots = root_values(&tree.problem, |p, s| {
+        assess(model, belief, r, budget, p, s, &mut rollouts)
+    })?;
+    // Fall back to the in-sample root only to report its (unsupported)
+    // holdout: root_plan refuses any proposal with unsupported holdout paths.
+    let selected = best_root(&roots)
+        .or_else(|| {
+            roots
+                .iter()
+                .find(|v| in_sample.action[0].as_ref() == Some(&v.action))
+        })
+        .ok_or("no root action")?;
+    let (solution, holdout) = (selected.solution.clone(), selected.holdout.clone());
     Ok(Report {
         kernel_sha256: model.fingerprint()?, belief_sha256: hash(belief)?,
         request_sha256: hash(r)?, problem: tree.problem, solution,
-        rejected: tree.rejected, rollouts, holdout,
-        semantics: "empirical scheduled-observation tree; shared Hawkes/queue/execution kernel; no statistical certificate".into(),
+        rejected: tree.rejected, rollouts, holdout, roots,
+        semantics: "empirical scheduled-observation tree; root chosen on independent holdout value of its frozen continuation; in-sample values are optimistic; no statistical certificate".into(),
     })
 }
 
-fn assess(
+pub(crate) fn assess(
     model: &HiddenModel,
     belief: &Belief,
     r: &Request,
@@ -715,4 +776,130 @@ pub fn observation_key(r: &Request, d: &Delivered) -> Result<String> {
     projected.reference = bucket(d.reference, grid.reference_tick)?;
     projected.market_source_time = bucket(d.time - d.market_source_time, grid.source_age_seconds)?;
     serde_json::to_string(&projected).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review counterexample. Root: keep (value 0) or post. After posting,
+    /// a review observes a key independent of the holding payoff
+    /// X in {+1 (0.45), -1.3 (0.55)}, E[X] = -0.265, and may hold (X) or
+    /// cancel (-0.05). Non-anticipative truth: Q(post) = max(-0.265, -0.05)
+    /// = -0.05 < Q(keep) = 0. With one scenario per information node the
+    /// in-sample tree takes max over the scenario's own future,
+    /// E[max(X, -0.05)] ~ 0.42, and selects post. Root selection must use the
+    /// frozen continuation's value on independent samples.
+    #[test]
+    fn root_action_is_chosen_on_independent_samples_not_in_sample_max() {
+        let mut rng = super::super::numeric::Random::new(4);
+        let m = 32;
+        let mut nodes = vec![
+            Node {
+                time_ns: 0,
+                actions: vec![],
+                terminal_usdc: None,
+            },
+            Node {
+                time_ns: 2,
+                actions: vec![],
+                terminal_usdc: Some(0.0),
+            },
+        ];
+        let mut post = Vec::new();
+        for i in 0..m {
+            let x = if rng.uniform() < 0.45 { 1.0 } else { -1.3 };
+            nodes.push(Node {
+                time_ns: 1,
+                actions: vec![
+                    Action {
+                        id: "hold".into(),
+                        branches: vec![Branch {
+                            probability: 1.0,
+                            next: 1,
+                            observation: "resolved".into(),
+                            reward_usdc: x,
+                            risk_hit: false,
+                        }],
+                    },
+                    Action {
+                        id: "cancel".into(),
+                        branches: vec![Branch {
+                            probability: 1.0,
+                            next: 1,
+                            observation: "resolved".into(),
+                            reward_usdc: -0.05,
+                            risk_hit: false,
+                        }],
+                    },
+                ],
+                terminal_usdc: None,
+            });
+            post.push(Branch {
+                probability: 1.0 / m as f64,
+                next: nodes.len() - 1,
+                observation: format!("key{i}"),
+                reward_usdc: 0.0,
+                risk_hit: false,
+            });
+        }
+        nodes[0].actions = vec![
+            Action {
+                id: "keep".into(),
+                branches: vec![Branch {
+                    probability: 1.0,
+                    next: 1,
+                    observation: "resolved".into(),
+                    reward_usdc: 0.0,
+                    risk_hit: false,
+                }],
+            },
+            Action {
+                id: "post".into(),
+                branches: post,
+            },
+        ];
+        let problem = Problem {
+            horizon_ns: 2,
+            nodes,
+        };
+        let in_sample = problem.solve().unwrap();
+        assert_eq!(in_sample.action[0].as_deref(), Some("post"));
+        assert!(in_sample.value_usdc[0] > 0.2);
+        // Independent evaluation of a frozen policy: every review key is
+        // independent of X, so hold is worth E[X] and cancel -0.05.
+        let truth = |p: &Problem, s: &Solution| -> Result<Holdout> {
+            let root = s.action[0].as_deref().unwrap();
+            let value = if root == "keep" {
+                0.0
+            } else {
+                p.nodes[0]
+                    .actions
+                    .iter()
+                    .find(|a| a.id == "post")
+                    .unwrap()
+                    .branches
+                    .iter()
+                    .map(|b| {
+                        b.probability
+                            * match s.action[b.next].as_deref() {
+                                Some("hold") => -0.265,
+                                _ => -0.05,
+                            }
+                    })
+                    .sum()
+            };
+            Ok(Holdout {
+                supported_paths: 1,
+                unsupported_paths: 0,
+                objective_usdc: Some(value),
+                risk_frequency: Some(0.0),
+            })
+        };
+        let roots = root_values(&problem, truth).unwrap();
+        let best = best_root(&roots).unwrap();
+        assert_eq!(best.action, "keep");
+        let post = roots.iter().find(|r| r.action == "post").unwrap();
+        assert!(post.in_sample_usdc > 0.2 && post.holdout.objective_usdc.unwrap() < 0.0);
+    }
 }
