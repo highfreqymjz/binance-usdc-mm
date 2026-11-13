@@ -4,7 +4,7 @@
 use crate::{
     economics::{PairedResult, StrategyResult, Verdict},
     reference::ReferenceReport,
-    scenarios::LossLimitCalibration,
+    scenarios::{ExitDepthCalibration, LossLimitCalibration},
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,8 @@ pub struct EvidenceRecord {
     pub paired: Vec<PairedResult>,
     /// The scenario's resolved path loss limit (None: not checked).
     pub loss_limit: Option<LossLimitCalibration>,
+    /// The depth assumed beyond the window when bounding drawdowns.
+    pub exit_depth: ExitDepthCalibration,
     /// The reference model, its regrets and model errors (None: not run).
     pub reference: Option<ReferenceReport>,
     pub verdict: Verdict,

@@ -34,6 +34,10 @@ pub struct StrategyResult {
     pub max_drawdown_closable: i128,
     /// Paths whose drawdown is unknown.
     pub unknown_drawdown_paths: usize,
+    /// Largest path drawdown bound (see `runner::Wealth::max_drawdown_bound`):
+    /// a conservative upper bound, equal to `max_drawdown` when that is
+    /// known; None when some path has no bound.
+    pub max_drawdown_bound: Option<i128>,
     pub mean_filled_lots: f64,
     pub mean_fees: f64,
     pub mean_funding: f64,
@@ -70,6 +74,11 @@ impl StrategyResult {
                 .iter()
                 .filter(|o| o.wealth.max_drawdown.is_none())
                 .count(),
+            max_drawdown_bound: outcomes
+                .iter()
+                .map(|o| o.wealth.max_drawdown_bound)
+                .collect::<Option<Vec<i128>>>()
+                .map(|v| v.into_iter().max().unwrap_or(0)),
             mean_filled_lots: outcomes.iter().map(|o| o.filled_lots as f64).sum::<f64>() / n,
             mean_fees: outcomes.iter().map(|o| o.wealth.fees as f64).sum::<f64>() / n,
             mean_funding: outcomes
@@ -154,6 +163,7 @@ mod tests {
             max_drawdown: Some(0),
             max_drawdown_closable: 0,
             unknown_drawdown_paths: 0,
+            max_drawdown_bound: Some(0),
             mean_filled_lots: 0.0,
             mean_fees: 0.0,
             mean_funding: 0.0,

@@ -46,6 +46,18 @@ pub fn check(outcomes: &[PathOutcome]) -> Vec<Violation> {
         if w.max_drawdown != all_valued.then_some(w.max_drawdown_closable) {
             fail("drawdown known exactly when every valuation point was closable");
         }
+        let unclosable = o.unclosable_reviews + o.unclosable_fill_points;
+        let bound_ok = match w.max_drawdown_bound {
+            Some(b) => {
+                b >= w.max_drawdown_closable
+                    && (unclosable > 0 || Some(b) == w.max_drawdown)
+                    && (o.extrapolated_points == unclosable)
+            }
+            None => unclosable > 0 && o.extrapolated_points < unclosable,
+        };
+        if !bound_ok {
+            fail("drawdown bound covers the exact value and every point");
+        }
         if w.peak < w.start || w.max_drawdown_closable < w.peak - w.resolved {
             fail("drawdown is measured from the running peak");
         }

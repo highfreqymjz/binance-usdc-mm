@@ -11,7 +11,9 @@
 //! closed at: walking the external depth of the true book (own orders are
 //! cancelled at the session end), which charges the half spread and impact,
 //! minus the taker fee on that notional. Not enough depth is an error, not a
-//! mid-price fallback.
+//! mid-price fallback. Drawdown points that exceed the depth are bounded,
+//! not valued, by [`DepthExtrapolation`] (an adverse curve beyond the
+//! window, for the upper bound on the drawdown only).
 
 use crate::book::{Book, Side};
 use mm_core::{
@@ -174,6 +176,154 @@ pub fn exit_value(
     })
 }
 
+/// How the part of an exit beyond the visible external depth is valued.
+///
+/// The closed world keeps external orders only within `window` ticks of the
+/// best price of a side, so a position larger than that side's external
+/// depth has no price in the book. The rule here prices it against the
+/// strategy: the extrapolated lots start one tick beyond the window
+/// (`best -/+ (window + 1)`, or one tick beyond the deepest external level
+/// when that is further) and continue outward at `lots` lots per
+/// `per_ticks` ticks, so the j-th extrapolated lot (j = 1, 2, ...) sits
+/// `ceil(j * per_ticks / lots) - 1` ticks beyond that start. The density is
+/// a low quantile of the external depth per tick observed on the
+/// scenario's calibration paths (see `scenarios::calibrate_exit_depth`).
+/// The taker fee is charged on the whole notional and rounded up.
+///
+/// This is a bound under one assumption: that liquidity beyond the window is
+/// at least that thin quantile's density. It is not the price the position
+/// would get, and nothing is valued at the mid or at zero cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepthExtrapolation {
+    pub window: i64,
+    pub lots: i64,
+    pub per_ticks: i64,
+}
+
+impl DepthExtrapolation {
+    pub fn validate(&self) -> Result<()> {
+        if self.window < 0 || self.lots < 1 || self.per_ticks < 1 {
+            return Err("depth extrapolation needs window >= 0 and a positive density".into());
+        }
+        Ok(())
+    }
+
+    /// Ticks beyond the extrapolation start of the j-th extrapolated lot.
+    pub fn offset(&self, j: i64) -> i64 {
+        (j * self.per_ticks + self.lots - 1) / self.lots - 1
+    }
+}
+
+/// Executable close valued from both sides when the position may exceed the
+/// visible external depth (see [`DepthExtrapolation`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitRange {
+    /// The extrapolated lots on the strategy-adverse curve, fee rounded up:
+    /// a lower bound on the exit value under the depth assumption.
+    pub low: ExitValue,
+    /// The extrapolated lots all one tick beyond the deepest external level,
+    /// fee rounded down: an upper bound in the closed world, where no
+    /// external lot rests beyond the visible ones.
+    pub high: ExitValue,
+    /// Lots beyond the visible external depth (0: low and high both equal
+    /// [`exit_value`]).
+    pub extrapolated_lots: i64,
+}
+
+impl ExitValue {
+    /// Proceeds less the fee: what the close adds to cash.
+    pub fn net_atoms(&self) -> i128 {
+        self.proceeds_atoms - self.taker_fee_atoms
+    }
+}
+
+fn taker_fee(notional: i128, fees: &FeeRates, contract: &ContractSpec, up: bool) -> Result<i128> {
+    let (fee, residual) = rate_amount(notional, fees.taker_millibp, contract.money_decimals)?;
+    Ok(match (up, residual.signum()) {
+        (true, 1) => fee + 1,
+        (false, -1) => fee - 1,
+        _ => fee,
+    })
+}
+
+/// [`exit_value`] that also values the lots beyond the visible external
+/// depth, from below and from above (see [`ExitRange`]).
+pub fn exit_range(
+    book: &Book,
+    contract: &ContractSpec,
+    fees: &FeeRates,
+    position: i64,
+    x: &DepthExtrapolation,
+) -> Result<ExitRange> {
+    x.validate()?;
+    if position == 0 {
+        let zero = ExitValue {
+            proceeds_atoms: 0,
+            taker_fee_atoms: 0,
+        };
+        return Ok(ExitRange {
+            low: zero,
+            high: zero,
+            extrapolated_lots: 0,
+        });
+    }
+    let side = if position > 0 { Side::Bid } else { Side::Ask };
+    // Price steps away from the touch: down for bids, up for asks.
+    let away = if position > 0 { -1 } else { 1 };
+    let mut left = position.abs();
+    let mut visible = 0i128;
+    let (mut best, mut deepest) = (None, None);
+    for (price, _, external) in book.levels(side) {
+        if external == 0 {
+            continue;
+        }
+        best.get_or_insert(price);
+        deepest = Some(price);
+        let n = left.min(external);
+        visible += contract.notional(price, n)?;
+        left -= n;
+        if left == 0 {
+            break;
+        }
+    }
+    let (mut low, mut high) = (visible, visible);
+    if left > 0 {
+        let (best, deepest) = best
+            .zip(deepest)
+            .ok_or("no external depth to value an exit")?;
+        let beyond_deepest = deepest + away;
+        let beyond_window = best + away * (x.window + 1);
+        let start = if away < 0 {
+            beyond_deepest.min(beyond_window)
+        } else {
+            beyond_deepest.max(beyond_window)
+        };
+        for j in 1..=left {
+            let price = start + away * x.offset(j);
+            if price <= 0 {
+                return Err("extrapolated exit price is not positive".into());
+            }
+            low += contract.notional(price, 1)?;
+        }
+        high += contract.notional(beyond_deepest, left)?;
+    }
+    let value = |notional: i128, adverse: bool| -> Result<ExitValue> {
+        Ok(ExitValue {
+            proceeds_atoms: if position > 0 { notional } else { -notional },
+            taker_fee_atoms: taker_fee(notional, fees, contract, adverse)?,
+        })
+    };
+    // The adverse curve is the smaller notional to sell a long and the
+    // larger notional to buy back a short; either way the lower value.
+    Ok(ExitRange {
+        low: value(low, true)?,
+        // Fully visible: both are the executable value, fee rounded up as
+        // in `exit_value`.
+        high: value(high, left == 0)?,
+        extrapolated_lots: left,
+    })
+}
+
 /// The true account of one strategy on one path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -262,6 +412,18 @@ impl Account {
         let exit = exit_value(book, &self.contract, &self.fees, self.position_lots())?;
         Ok(self.cash() + exit.proceeds_atoms - exit.taker_fee_atoms)
     }
+
+    /// Wealth range if the position were closed now against `book`, the
+    /// lots beyond its external depth valued by `x` (see [`ExitRange`]):
+    /// (low, high, extrapolated lots).
+    pub fn wealth_range(&self, book: &Book, x: &DepthExtrapolation) -> Result<(i128, i128, i64)> {
+        let r = exit_range(book, &self.contract, &self.fees, self.position_lots(), x)?;
+        Ok((
+            self.cash() + r.low.net_atoms(),
+            self.cash() + r.high.net_atoms(),
+            r.extrapolated_lots,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -336,6 +498,73 @@ mod tests {
         assert!(exit_value(&b, &c, &fees, 8).is_err());
         let s = exit_value(&b, &c, &fees, -3).unwrap();
         assert_eq!(s.proceeds_atoms, -c.notional(101, 3).unwrap());
+    }
+
+    /// Lots beyond the visible external depth are priced on the adverse
+    /// curve for the low value (from one tick beyond the window, at the
+    /// calibrated density, fee rounded up) and one tick beyond the deepest
+    /// external level for the high value; within the depth both equal the
+    /// executable value. Never at the mid or at zero cost.
+    #[test]
+    fn exit_range_extrapolates_beyond_the_window() {
+        let c = ContractSpec::usdc_linear();
+        let fees = FeeRates::binance_usdc_perpetual(4_000);
+        let mut b = Book::new();
+        b.submit_limit(1, Owner::External, Side::Bid, 99, 2, true, SimTime(0))
+            .unwrap();
+        b.submit_limit(2, Owner::External, Side::Bid, 97, 5, true, SimTime(0))
+            .unwrap();
+        b.submit_limit(3, Owner::Own, Side::Bid, 98, 9, true, SimTime(0))
+            .unwrap();
+        b.submit_limit(4, Owner::External, Side::Ask, 101, 5, true, SimTime(0))
+            .unwrap();
+        // Window 3, half a lot per tick: two ticks per extrapolated lot.
+        let x = DepthExtrapolation {
+            window: 3,
+            lots: 2,
+            per_ticks: 4,
+        };
+        assert_eq!((x.offset(1), x.offset(2), x.offset(3)), (1, 3, 5));
+        let n = |p, q| c.notional(p, q).unwrap();
+        let up = |v: i128| {
+            let (f, r) = rate_amount(v, 4_000, 6).unwrap();
+            f + i128::from(r > 0)
+        };
+        let down = |v: i128| {
+            let (f, r) = rate_amount(v, 4_000, 6).unwrap();
+            f - i128::from(r < 0)
+        };
+        // Long 10: 7 visible (2 at 99, 5 at 97), 3 beyond. The curve starts
+        // at 99 - 4 = 95 (further than 97 - 1): 94, 92, 90.
+        let r = exit_range(&b, &c, &fees, 10, &x).unwrap();
+        assert_eq!(r.extrapolated_lots, 3);
+        let low = n(99, 2) + n(97, 5) + n(94, 1) + n(92, 1) + n(90, 1);
+        assert_eq!(r.low.proceeds_atoms, low);
+        assert_eq!(r.low.taker_fee_atoms, up(low));
+        let high = n(99, 2) + n(97, 5) + n(96, 3);
+        assert_eq!(r.high.proceeds_atoms, high);
+        assert_eq!(r.high.taker_fee_atoms, down(high));
+        assert!(r.low.net_atoms() < r.high.net_atoms());
+        // Below the mid-price value of the whole position, fee or not.
+        assert!(r.low.net_atoms() < n(100, 10) - up(n(100, 10)));
+        // Short 8: 5 visible at 101, 3 beyond from 101 + 4 = 105: 106, 108, 110.
+        let s = exit_range(&b, &c, &fees, -8, &x).unwrap();
+        let cost = n(101, 5) + n(106, 1) + n(108, 1) + n(110, 1);
+        assert_eq!(s.low.proceeds_atoms, -cost);
+        assert_eq!(s.low.taker_fee_atoms, up(cost));
+        assert_eq!(s.high.proceeds_atoms, -(n(101, 5) + n(102, 3)));
+        assert!(s.low.net_atoms() < s.high.net_atoms());
+        // Within the visible depth: both are the executable value.
+        for q in [4, -3, 0] {
+            let r = exit_range(&b, &c, &fees, q, &x).unwrap();
+            let e = exit_value(&b, &c, &fees, q).unwrap();
+            assert_eq!((r.low, r.high, r.extrapolated_lots), (e, e, 0));
+        }
+        // A thinner density prices the extrapolated lots lower.
+        let thin = DepthExtrapolation { lots: 1, ..x };
+        let t = exit_range(&b, &c, &fees, 10, &thin).unwrap();
+        assert!(t.low.net_atoms() < r.low.net_atoms());
+        assert!(exit_range(&b, &c, &fees, 10, &DepthExtrapolation { lots: 0, ..x }).is_err());
     }
 
     #[test]

@@ -112,6 +112,15 @@ fn run() -> Result<(), String> {
                 .within_loss_limit
                 .map_or("not checked".into(), |w| w.to_string())
         );
+        let x = &r.exit_depth;
+        println!(
+            "  exit depth beyond the window (drawdown upper bounds only): {} lots per {} ticks from one tick beyond the {}-tick window (q{} over {} no-trade paths of each path's thinnest side), taker fee rounded up",
+            x.extrapolation.lots,
+            x.extrapolation.per_ticks,
+            x.extrapolation.window,
+            x.quantile,
+            x.paths
+        );
         for s in &r.results {
             let lb = match &s.lower_bound {
                 Conclusion::Bound { lower, .. } => format!("{:.4}", usdc(*lower)),
@@ -132,12 +141,14 @@ fn run() -> Result<(), String> {
                 s.mean_filled_lots
             );
             println!(
-                "  {:<20} max peak-to-trough drawdown {} (over valued points {:.4}; unknown on {} paths)",
+                "  {:<20} max peak-to-trough drawdown: exact {} (unclosable on {} paths); lower bound {:.4} (closable points only); upper bound {} (conservative, assumes the exit depth above)",
                 "",
                 s.max_drawdown
                     .map_or("unknown".into(), |d| format!("{:.4}", usdc(d as f64))),
+                s.unknown_drawdown_paths,
                 usdc(s.max_drawdown_closable as f64),
-                s.unknown_drawdown_paths
+                s.max_drawdown_bound
+                    .map_or("unknown".into(), |d| format!("{:.4}", usdc(d as f64))),
             );
             let d = &s.diagnostics;
             println!(

@@ -11,7 +11,7 @@ use crate::{
     evidence::{EvidenceRecord, sha256_hex},
     reference::{ReferenceMaker, calibrate, report},
     runner::{AccountSpec, PathOutcome, run_path, stream_seed},
-    scenarios::{Scenario, calibrate_loss_limit},
+    scenarios::{EXIT_DEPTH_QUANTILE, Scenario, calibrate_exit_depth, calibrate_loss_limit},
     strategy::{Maker, NoTrade, Strategy},
 };
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,8 @@ pub struct ExperimentConfig {
     pub seed: u64,
     /// One-sided level of the lower bounds.
     pub alpha: f64,
-    /// Fixed-spread paths that calibrate the reference model.
+    /// Fixed-spread paths that calibrate the reference model; as many
+    /// no-trade paths calibrate the exit depth extrapolation.
     pub reference_calibration_paths: u64,
 }
 
@@ -77,7 +78,18 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
     if config.paths == 0 {
         return Err("an experiment needs at least one path".into());
     }
-    let spec = &config.scenario.path;
+    let exit_depth = calibrate_exit_depth(
+        &config.scenario,
+        &config.account,
+        config.seed,
+        config.reference_calibration_paths,
+        EXIT_DEPTH_QUANTILE,
+    )?;
+    let path_spec = crate::runner::PathSpec {
+        exit_depth: Some(exit_depth.extrapolation),
+        ..config.scenario.path.clone()
+    };
+    let spec = &path_spec;
     let (calibration, solution) = calibrate(
         &config.scenario,
         &config.account,
@@ -97,7 +109,7 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
         )));
         for (i, mut strategy) in strategies.into_iter().enumerate() {
             outcomes[i].push(run_path(
-                &config.scenario.path,
+                spec,
                 &config.account,
                 strategy.as_mut(),
                 market,
@@ -141,6 +153,7 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
             results,
             paired: pairs,
             loss_limit,
+            exit_depth,
             reference: Some(reference),
             verdict,
         },
@@ -271,6 +284,37 @@ mod tests {
         assert!(names.contains(&("reference", "fixed spread")));
         assert!(names.contains(&("reference", "inventory sensitive")));
         assert_eq!(r.results.len() + r.paired.len(), tests_per_experiment());
+    }
+
+    /// Every strategy's drawdown has a conservative bound on every path,
+    /// from the exit depth calibrated on the scenario's own no-trade paths:
+    /// at least the lower bound over closable points, and the exact value
+    /// when no path had an unclosable point.
+    #[test]
+    fn every_drawdown_is_bounded() {
+        let mut c = config(4);
+        c.scenario = matrix(15)
+            .into_iter()
+            .find(|s| s.id == "adversarial_trend")
+            .unwrap();
+        let out = run_experiment(&c).unwrap();
+        let x = out.record.exit_depth.extrapolation;
+        assert_eq!(x.window, c.scenario.path.venue.window);
+        assert!(x.lots >= 1);
+        assert_eq!(out.record.exit_depth.quantile, EXIT_DEPTH_QUANTILE);
+        let mut extrapolated = 0;
+        for (r, paths) in out.record.results.iter().zip(&out.outcomes) {
+            let b = r.max_drawdown_bound.unwrap();
+            assert!(b >= r.max_drawdown_closable, "{}", r.strategy);
+            if r.unknown_drawdown_paths == 0 {
+                assert_eq!(r.max_drawdown, Some(b));
+            }
+            for o in paths {
+                assert!(o.wealth.max_drawdown_bound.is_some());
+                extrapolated += o.extrapolated_points;
+            }
+        }
+        assert!(extrapolated > 0, "no unclosable point to bound");
     }
 
     #[test]

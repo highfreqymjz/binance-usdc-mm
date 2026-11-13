@@ -9,11 +9,13 @@
 
 use crate::{
     SimTime,
-    accounting::rate_amount,
+    accounting::{DepthExtrapolation, rate_amount},
     book::CancelLaw,
     delivery::{Fault, FaultWindow, Latency, NetworkConfig},
     process::{adversarial::AdversarialSpec, qr_hawkes::QrHawkesSpec},
-    runner::{AccountSpec, FundingEvent, PathSpec, ProcessSpec, run_path, stream_seed},
+    runner::{
+        AccountSpec, FundingEvent, PathSpec, ProcessSpec, run_path, run_path_traced, stream_seed,
+    },
     strategy::NoTrade,
     venue::VenueConfig,
 };
@@ -120,6 +122,76 @@ pub fn calibrate_loss_limit(
     }))
 }
 
+/// Low quantile, across calibration paths, of each path's thinnest
+/// external side: the density of the exit extrapolation.
+pub const EXIT_DEPTH_QUANTILE: f64 = 0.05;
+
+/// The depth density that values positions beyond the visible external
+/// depth, and what it was estimated from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExitDepthCalibration {
+    pub paths: u64,
+    /// Reviews seen, each giving both sides.
+    pub reviews: u64,
+    pub quantile: f64,
+    /// That quantile of the per-path minima of one side's external lots,
+    /// spread over the window's `window + 1` ticks: the density.
+    pub extrapolation: DepthExtrapolation,
+}
+
+/// Estimate the exit extrapolation of a scenario: run no trade on `paths`
+/// seeds derived from (seed, scenario, path, "exit-depth ..."), which no
+/// experiment path uses; on each path take the thinnest external side over
+/// all reviews (a position becomes unclosable exactly when the book is
+/// thin, so a typical book would understate the slippage), and across the
+/// paths the smallest order statistic with at least `quantile` of them at
+/// or below it. Its density, those lots over the window's `window + 1`
+/// ticks, is the depth assumed beyond the window.
+pub fn calibrate_exit_depth(
+    scenario: &Scenario,
+    account: &AccountSpec,
+    seed: u64,
+    paths: u64,
+    quantile: f64,
+) -> Result<ExitDepthCalibration> {
+    if paths == 0 || !(quantile > 0.0 && quantile <= 1.0) {
+        return Err("exit depth calibration needs paths and a quantile in (0, 1]".into());
+    }
+    let (mut lots, mut reviews) = (Vec::new(), 0u64);
+    for p in 0..paths {
+        let (_, trace) = run_path_traced(
+            &scenario.path,
+            account,
+            &mut NoTrade,
+            stream_seed(seed, &scenario.id, p, "exit-depth market"),
+            stream_seed(seed, &scenario.id, p, "exit-depth network"),
+        )?;
+        reviews += trace.len() as u64;
+        let thinnest = trace
+            .iter()
+            .map(|t| t.bid_external_lots.min(t.ask_external_lots))
+            .min()
+            .ok_or("exit depth calibration saw no review")?;
+        lots.push(thinnest);
+    }
+    lots.sort_unstable();
+    let k = ((quantile * lots.len() as f64).ceil() as usize).clamp(1, lots.len()) - 1;
+    let window = scenario.path.venue.window;
+    let extrapolation = DepthExtrapolation {
+        window,
+        // A side always keeps an external lot; never assume less than one.
+        lots: lots[k].max(1),
+        per_ticks: window + 1,
+    };
+    extrapolation.validate()?;
+    Ok(ExitDepthCalibration {
+        paths,
+        reviews,
+        quantile,
+        extrapolation,
+    })
+}
+
 const S: u64 = crate::NANOS_PER_SECOND;
 const MS: u64 = 1_000_000;
 
@@ -166,6 +238,7 @@ pub fn timing(process: ProcessSpec, seconds: u64) -> PathSpec {
         book_interval_ns: 100 * MS,
         book_levels: 10,
         funding: Vec::new(),
+        exit_depth: None,
     }
 }
 
@@ -394,6 +467,45 @@ mod tests {
             start_cash_atoms: 0,
             operating_cost_atoms_per_second: 0,
         }
+    }
+
+    /// The exit extrapolation's density is a low quantile, across no-trade
+    /// calibration paths, of each path's thinnest external side, per tick
+    /// of the window: recomputed here from the traced books, and far
+    /// thinner than the typical book.
+    #[test]
+    fn exit_depth_is_a_low_quantile_of_observed_depth() {
+        let a = account();
+        let s = matrix(10).remove(0);
+        let c = calibrate_exit_depth(&s, &a, 3, 4, EXIT_DEPTH_QUANTILE).unwrap();
+        let (mut minima, mut all) = (Vec::new(), Vec::new());
+        for p in 0..4 {
+            let (_, trace) = run_path_traced(
+                &s.path,
+                &a,
+                &mut NoTrade,
+                stream_seed(3, &s.id, p, "exit-depth market"),
+                stream_seed(3, &s.id, p, "exit-depth network"),
+            )
+            .unwrap();
+            let mut thinnest = i64::MAX;
+            for t in &trace {
+                // A side always keeps an external lot.
+                assert!(t.bid_external_lots >= 1 && t.ask_external_lots >= 1);
+                thinnest = thinnest.min(t.bid_external_lots.min(t.ask_external_lots));
+                all.extend([t.bid_external_lots, t.ask_external_lots]);
+            }
+            minima.push(thinnest);
+        }
+        // 4 paths at the 5% quantile: the thinnest moment of all.
+        assert_eq!(c.extrapolation.lots, *minima.iter().min().unwrap());
+        assert_eq!(c.reviews, all.len() as u64 / 2);
+        all.sort_unstable();
+        assert!(c.extrapolation.lots * 2 <= all[all.len() / 20]);
+        assert_eq!(c.extrapolation.per_ticks, s.path.venue.window + 1);
+        assert_eq!(c.extrapolation.window, s.path.venue.window);
+        assert!(calibrate_exit_depth(&s, &a, 3, 0, 0.05).is_err());
+        assert!(calibrate_exit_depth(&s, &a, 3, 1, 0.0).is_err());
     }
 
     fn runs(s: &Scenario, paths: u64, maker: bool) -> Vec<PathOutcome> {

@@ -10,7 +10,7 @@
 
 use crate::{
     SimTime,
-    accounting::{Account, ContractSpec, FeeRates, Liquidity},
+    accounting::{Account, ContractSpec, DepthExtrapolation, FeeRates, Liquidity},
     book::{Owner, Reject, Side, Submission},
     delivery::{Message, Network, NetworkConfig, NetworkStats, Path, RejectReason},
     process::{
@@ -65,6 +65,12 @@ pub struct PathSpec {
     pub book_interval_ns: u64,
     pub book_levels: usize,
     pub funding: Vec<FundingEvent>,
+    /// How valuation points whose position exceeds the visible external
+    /// depth are bounded (see `accounting::DepthExtrapolation`); None leaves
+    /// the drawdown of such a path unknown. Experiments set it from the
+    /// scenario's calibration (`scenarios::calibrate_exit_depth`).
+    #[serde(default)]
+    pub exit_depth: Option<DepthExtrapolation>,
 }
 
 impl PathSpec {
@@ -85,6 +91,12 @@ impl PathSpec {
             .any(|f| f.at.0 < self.warmup_ns || f.at >= end)
         {
             return Err("funding settlement outside the session [warmup, end)".into());
+        }
+        if let Some(x) = &self.exit_depth {
+            x.validate()?;
+            if x.window != self.venue.window {
+                return Err("exit depth extrapolation must use the venue's window".into());
+            }
         }
         Ok(())
     }
@@ -162,18 +174,35 @@ pub struct Wealth {
     /// The same maximum over the points that could be valued: a lower bound
     /// on the true drawdown, equal to it when `max_drawdown` is known.
     pub max_drawdown_closable: i128,
+    /// A conservative upper bound on the drawdown over every point:
+    /// `max_t (max_{s<=t} H_s - L_t)`, where at a closable point `H = L =
+    /// W` and at another point `L` values the lots beyond the visible depth
+    /// on the path spec's adverse extrapolation and `H` one tick beyond the
+    /// deepest external level (`accounting::ExitRange`). Equal to
+    /// `max_drawdown` when that is known; None only when an unclosable
+    /// point occurred and the path spec sets no extrapolation.
+    pub max_drawdown_bound: Option<i128>,
     /// Highest executable wealth over the valued points (at least `start`).
     pub peak: i128,
     /// Points at which executable wealth was valued (start and end included).
     pub valued_points: u64,
 }
 
-/// Running peak-to-trough drawdown of a wealth series.
+/// Running peak-to-trough drawdown of a wealth series: exact over the
+/// points valued exactly, and a conservative bound over every point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Drawdown {
     pub peak: i128,
     pub max: i128,
     pub points: u64,
+    /// Running maximum of the high values (exact ones included).
+    pub bound_peak: i128,
+    /// `max_t (bound_peak_t - low_t)`; meaningful while `bounded`.
+    pub bound_max: i128,
+    /// Points valued only as a range.
+    pub range_points: u64,
+    /// False once a point could be valued neither exactly nor as a range.
+    pub bounded: bool,
 }
 
 impl Drawdown {
@@ -182,12 +211,29 @@ impl Drawdown {
             peak: start,
             max: 0,
             points: 1,
+            bound_peak: start,
+            bound_max: 0,
+            range_points: 0,
+            bounded: true,
         }
     }
     pub fn observe(&mut self, wealth: i128) {
         self.peak = self.peak.max(wealth);
         self.max = self.max.max(self.peak - wealth);
         self.points += 1;
+        self.bound_peak = self.bound_peak.max(wealth);
+        self.bound_max = self.bound_max.max(self.bound_peak - wealth);
+    }
+    /// A point known only to lie in `[low, high]`: the peak may have been as
+    /// high as `high` and the trough as low as `low`.
+    pub fn observe_range(&mut self, low: i128, high: i128) {
+        self.bound_peak = self.bound_peak.max(high);
+        self.bound_max = self.bound_max.max(self.bound_peak - low);
+        self.range_points += 1;
+    }
+    /// The conservative bound, None when some point had no range.
+    pub fn bound(&self) -> Option<i128> {
+        self.bounded.then_some(self.bound_max)
     }
 }
 
@@ -220,6 +266,10 @@ pub struct PathOutcome {
     pub unclosable_reviews: u64,
     /// The same at own-fill valuation points.
     pub unclosable_fill_points: u64,
+    /// Of those, points valued as a range by the path spec's extrapolation,
+    /// and the largest number of lots any of them extrapolated.
+    pub extrapolated_points: u64,
+    pub max_extrapolated_lots: i64,
     /// Mean age of the delivered book at reviews (review time minus the venue
     /// time of the snapshot), nanoseconds; None if no book was ever seen.
     pub mean_book_age_ns: Option<f64>,
@@ -256,6 +306,9 @@ pub struct MarketStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRecord {
     pub position: i64,
+    /// External lots resting on each side when the review began.
+    pub bid_external_lots: i64,
+    pub ask_external_lots: i64,
     pub bid_at_touch: bool,
     pub ask_at_touch: bool,
     pub bought: i64,
@@ -299,6 +352,8 @@ struct Counters {
     drawdown: Option<Drawdown>,
     unclosable_reviews: u64,
     unclosable_fill_points: u64,
+    extrapolated_points: u64,
+    max_extrapolated_lots: i64,
     last_mid_twice: Option<i64>,
     market: MarketStats,
     samples: u64,
@@ -323,18 +378,32 @@ impl Run<'_> {
         t.0 >= self.spec.warmup_ns && t < self.spec.session_end()
     }
 
-    fn value_wealth(&mut self) -> bool {
-        match self.account.executable_wealth(&self.venue.book) {
-            Ok(w) => {
-                if let Some(d) = self.out.drawdown.as_mut() {
-                    d.observe(w);
-                }
-                true
+    /// Value executable wealth now; false when the position is not
+    /// closable against the visible external depth. Such a point is never
+    /// valued at a guess: it is bounded by the path spec's extrapolation
+    /// when there is one, and otherwise leaves the bound unknown.
+    fn value_wealth(&mut self) -> Result<bool> {
+        if let Ok(w) = self.account.executable_wealth(&self.venue.book) {
+            if let Some(d) = self.out.drawdown.as_mut() {
+                d.observe(w);
             }
-            // Not closable against the visible external depth right now:
-            // counted, never valued at a guess.
-            Err(_) => false,
+            return Ok(true);
         }
+        let d = self
+            .out
+            .drawdown
+            .as_mut()
+            .ok_or("drawdown tracker missing")?;
+        match &self.spec.exit_depth {
+            Some(x) => {
+                let (low, high, lots) = self.account.wealth_range(&self.venue.book, x)?;
+                d.observe_range(low, high);
+                self.out.extrapolated_points += 1;
+                self.out.max_extrapolated_lots = self.out.max_extrapolated_lots.max(lots);
+            }
+            None => d.bounded = false,
+        }
+        Ok(false)
     }
 
     fn on_applied(&mut self, a: Applied) -> Result<()> {
@@ -405,7 +474,7 @@ impl Run<'_> {
             };
             self.send(Path::Public, t, m)?;
         }
-        if own_fill && !self.value_wealth() {
+        if own_fill && !self.value_wealth()? {
             self.out.unclosable_fill_points += 1;
         }
         Ok(())
@@ -470,7 +539,7 @@ impl Run<'_> {
             self.out.book_age_n += 1;
         }
         self.sample_market()?;
-        if !self.value_wealth() {
+        if !self.value_wealth()? {
             self.out.unclosable_reviews += 1;
         }
         if self.out.trace.is_some() {
@@ -478,8 +547,11 @@ impl Run<'_> {
             let (bid, ask) = self.venue.book.touch()?;
             let own = self.venue.book.own_orders();
             let at = |side, price| own.iter().any(|o| o.side == side && o.price == price);
+            let external = |side| -> i64 { self.venue.book.levels(side).iter().map(|l| l.2).sum() };
             let step = StepRecord {
                 position: self.account.position_lots(),
+                bid_external_lots: external(Side::Bid),
+                ask_external_lots: external(Side::Ask),
                 bid_at_touch: at(Side::Bid, bid),
                 ask_at_touch: at(Side::Ask, ask),
                 bought: 0,
@@ -801,6 +873,7 @@ fn run_path_inner(
             funding: run.account.funding_atoms,
             max_drawdown: (unvalued == 0).then_some(drawdown.max),
             max_drawdown_closable: drawdown.max,
+            max_drawdown_bound: drawdown.bound(),
             peak: drawdown.peak,
             valued_points: drawdown.points,
         },
@@ -817,6 +890,8 @@ fn run_path_inner(
         rejects: run.out.rejects,
         unclosable_reviews: run.out.unclosable_reviews,
         unclosable_fill_points: run.out.unclosable_fill_points,
+        extrapolated_points: run.out.extrapolated_points,
+        max_extrapolated_lots: run.out.max_extrapolated_lots,
         mean_book_age_ns: (run.out.book_age_n > 0)
             .then(|| run.out.book_age_sum / run.out.book_age_n as f64),
         delivered_position,
@@ -873,6 +948,7 @@ pub(crate) mod tests {
             book_interval_ns: 100_000_000,
             book_levels: 10,
             funding: vec![],
+            exit_depth: None,
         }
     }
 
@@ -1093,6 +1169,79 @@ pub(crate) mod tests {
         let flat = run_path(&spec(10), &account(), &mut NoTrade, 1, 2).unwrap();
         assert_eq!(flat.unclosable_reviews, 0);
         assert_eq!(flat.wealth.max_drawdown, Some(0));
+    }
+
+    /// With a depth extrapolation every path has a drawdown bound: at least
+    /// the lower bound over the closable points, the exact drawdown when
+    /// every point was closable, and every unclosable point valued as a
+    /// range. The valuation does not change the path itself, and a thinner
+    /// assumed depth never gives a smaller bound.
+    #[test]
+    fn every_path_has_a_conservative_drawdown_bound() {
+        let s = crate::scenarios::matrix(60)
+            .into_iter()
+            .find(|s| s.id == "adversarial_trend")
+            .unwrap();
+        let w = s.path.venue.window;
+        let with = |lots| PathSpec {
+            exit_depth: Some(DepthExtrapolation {
+                window: w,
+                lots,
+                per_ticks: w + 1,
+            }),
+            ..s.path.clone()
+        };
+        let (dense, thin) = (with(w + 1), with(1));
+        let mut strict = 0;
+        for seed in 0..3 {
+            let run = |spec: &PathSpec| {
+                run_path(
+                    spec,
+                    &account(),
+                    &mut Maker::fixed_spread(1, 5),
+                    stream_seed(1, &s.id, seed, "market"),
+                    stream_seed(1, &s.id, seed, "network"),
+                )
+                .unwrap()
+            };
+            let (plain, d, t) = (run(&s.path), run(&dense), run(&thin));
+            assert_eq!(plain.wealth.net, d.wealth.net);
+            assert_eq!(
+                plain.wealth.max_drawdown_closable,
+                d.wealth.max_drawdown_closable
+            );
+            let unclosable = d.unclosable_reviews + d.unclosable_fill_points;
+            assert_eq!(d.extrapolated_points, unclosable);
+            assert_eq!(plain.extrapolated_points, 0);
+            let b = d.wealth.max_drawdown_bound.unwrap();
+            assert!(b >= d.wealth.max_drawdown_closable, "{:?}", d.wealth);
+            assert!(t.wealth.max_drawdown_bound.unwrap() >= b);
+            if unclosable == 0 {
+                assert_eq!(Some(b), d.wealth.max_drawdown);
+                assert_eq!(plain.wealth.max_drawdown_bound, Some(b));
+            } else {
+                assert!(d.max_extrapolated_lots > 0);
+                assert_eq!(d.wealth.max_drawdown, None);
+                assert_eq!(plain.wealth.max_drawdown_bound, None);
+                strict += usize::from(b > d.wealth.max_drawdown_closable);
+            }
+        }
+        assert!(
+            strict > 0,
+            "no path where the bound exceeds the lower bound"
+        );
+        // The running bound takes the peak from the high values and the
+        // trough from the low ones.
+        let mut r = Drawdown::new(0);
+        r.observe(100);
+        r.observe_range(40, 300);
+        r.observe(250);
+        // The range itself counts: 300 - 40, not only peak to later trough.
+        assert_eq!((r.max, r.bound_max, r.bound()), (0, 260, Some(260)));
+        r.observe_range(-10, 20);
+        assert_eq!(r.bound(), Some(310));
+        r.bounded = false;
+        assert_eq!(r.bound(), None);
     }
 
     /// The drawdown is peak to trough, max_t (max_{s<=t} W_s - W_t), not the
