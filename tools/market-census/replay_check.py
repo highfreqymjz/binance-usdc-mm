@@ -40,7 +40,7 @@ def raw_lines(paths):
             with opener(p, "rt", encoding="utf-8") as f:
                 for line in f:
                     yield line
-        except (EOFError, OSError):
+        except EOFError:     # truncated gzip tail (file still being written)
             continue
 
 

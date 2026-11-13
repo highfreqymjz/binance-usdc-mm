@@ -92,3 +92,9 @@ class Distinguish(unittest.TestCase):
                          {"pairs": 1, "same_label_and_same_observation_change": 1})
         self.assertEqual(out["observation_effect_by_label"]["book_delta"],
                          {"batches": 1, "ladder_changed": 1, "best_level_changed": 0})
+
+
+class Inputs(unittest.TestCase):
+    def test_missing_recording_is_an_error_not_an_empty_pass(self):
+        with self.assertRaises(OSError):
+            list(rc.raw_lines(["/nonexistent/recording.ndjson.gz"]))
