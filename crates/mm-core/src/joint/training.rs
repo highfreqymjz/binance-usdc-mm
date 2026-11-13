@@ -474,12 +474,37 @@ pub fn corrected_log_evidence(
     let v = (1.0 / effective - 1.0 / paths as f64).max(0.0);
     Ok((log_evidence + 0.5 * v, v))
 }
+/// Largest per-batch relative variance v_t = 1/ESS_t - 1/N accepted by
+/// `batch_log_evidence` (ESS_t >= about 33 for large N).
+///
+/// The delta expansion E[ln Z_hat] = ln Z - v/2 + O(v^2) needs v << 1 in
+/// every batch, not only in the sum: a batch where one particle matches has
+/// v = 1 - 1/N and passes a total gate of 1, but there ln Z_hat is set by the
+/// truncation K > 0 and the correction makes the bias worse. With
+/// v_t <= 0.03 the O(v^2) remainder is about 1e-3 nats per batch, and for the
+/// hit-or-miss case K ~ Binomial(N, q) the acceptance-weighted selection bias
+/// P(K >= k_min) * |E[ln Z_hat + v/2 | K >= k_min] - ln q| is below 0.005
+/// nats for every (N, q) checked (see the particle tests).
+pub const MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE: f64 = 0.03;
+/// `corrected_log_evidence` gated per batch: refuses the batch when
+/// v_t > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE (too few effective particles
+/// for the second-order correction to bound the bias). Returns
+/// (corrected log evidence, v_t).
+pub fn batch_log_evidence(log_evidence: f64, effective: f64, paths: usize) -> Result<(f64, f64)> {
+    let (corrected, v) = corrected_log_evidence(log_evidence, effective, paths)?;
+    if v > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE {
+        return Err("particle batch has too few effective paths: increase paths".into());
+    }
+    Ok((corrected, v))
+}
 /// Maximize the bridge marginal likelihood, using common random numbers during
 /// comparison. This is a particle likelihood estimate, not an exact EM posterior.
 ///
 /// Each batch contributes the bias-corrected ln Z_hat_t (see
-/// `corrected_log_evidence`); the total variance is reported and a candidate
-/// whose variance exceeds MAXIMUM_LOG_LIKELIHOOD_VARIANCE is refused. A batch
+/// `corrected_log_evidence`). A candidate is refused when any batch has
+/// v_t > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE (`batch_log_evidence`) or the
+/// total variance exceeds MAXIMUM_LOG_LIKELIHOOD_VARIANCE; the total is
+/// reported. A batch
 /// that no path matches has Z_hat_t = 0, i.e. an infinite loss: that
 /// candidate is rejected, and at the starting point the fit fails rather than
 /// being scored by a truncated estimate.
@@ -546,8 +571,7 @@ pub fn fit_aggregated(
         let (mut loss, mut variance) = (0.0, 0.0);
         for observation in batches {
             let d = b.update(&model, observation, paths, &mut rng, budget)?;
-            let (corrected, v) =
-                corrected_log_evidence(d.log_evidence, d.effective_samples, paths)?;
+            let (corrected, v) = batch_log_evidence(d.log_evidence, d.effective_samples, paths)?;
             loss -= corrected;
             variance += v;
         }
@@ -1128,6 +1152,52 @@ mod particle_tests {
             corrected_bias.abs() < raw_bias.abs() / 3.0,
             "{corrected_bias} vs {raw_bias}"
         );
+    }
+
+    /// Low-hit regime from the review: with only the total variance gated
+    /// (sum_t v_t <= 1), one batch with a single matching particle has
+    /// v = 1 - 1/N < 1 and is accepted, and conditioning on K > 0 makes the
+    /// corrected estimate biased UP (N = 64, q = 0.02: +0.547 nats at 73%
+    /// acceptance). `batch_log_evidence` refuses any batch with
+    /// v_t > MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE, i.e. K < 1/(v_max + 1/N),
+    /// where the delta expansion holds. Exact binomial expectation over K,
+    /// conditioned on acceptance A: on a grid of (N, q) the
+    /// acceptance-weighted bias P(A) * |E[ln Z_hat + v/2 | A] - ln q| stays
+    /// below 0.005 nats (the large conditional biases left only occur where
+    /// P(A) < 1%), and wherever P(A) >= 1/2 the conditional bias is below
+    /// 0.01 nats.
+    #[test]
+    fn batch_gate_bounds_the_low_hit_selection_bias() {
+        for n in [64usize, 256, 1024, 4096] {
+            for q in [0.9, 0.5, 0.2, 0.05, 0.02, 0.002, 0.0002_f64] {
+                let ln_choose = |k: usize| -> f64 {
+                    (0..k)
+                        .map(|i| ((n - i) as f64).ln() - ((i + 1) as f64).ln())
+                        .sum()
+                };
+                let (mut accepted, mut sum) = (0.0, 0.0);
+                for k in 1..=n {
+                    let z = (k as f64 / n as f64).ln();
+                    if let Ok((corrected, _)) = batch_log_evidence(z, k as f64, n) {
+                        let w = (ln_choose(k) + k as f64 * q.ln() + (n - k) as f64 * (-q).ln_1p())
+                            .exp();
+                        accepted += w;
+                        sum += w * corrected;
+                    }
+                }
+                if accepted <= 0.0 {
+                    continue;
+                }
+                let bias = sum / accepted - q.ln();
+                assert!(
+                    accepted * bias.abs() < 0.005,
+                    "N={n} q={q}: P(accept)={accepted} bias={bias}"
+                );
+                if accepted >= 0.5 {
+                    assert!(bias.abs() < 0.01, "N={n} q={q}: bias={bias}");
+                }
+            }
+        }
     }
 
     /// The fitted vector excludes the hypothesis prior (its derivative is
