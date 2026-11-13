@@ -503,9 +503,13 @@ pub fn corrected_log_evidence(
 ///   E[estimate | pilot accepted] = E[estimate | K > 0] = ln q + O(v^2),
 /// with the K > 0 conditioning of probability (1-q)^N <= exp(-N q), which is
 /// below exp(-25) wherever the pilot accepts with appreciable probability.
-/// The exact binomial check in the particle tests bounds the conditional bias
-/// by 1e-3 nats (the O(v^2) remainder, about 6e-4 at N q = 13) on a grid
-/// that includes N q in [15, 45].
+/// Exact binomial sums (particle tests, grid N in {64, ..., 4096}, N q in
+/// [10, 45]) give a conditional bias below 1e-3 nats wherever N q >= 11.2,
+/// i.e. wherever the pilot accepts with probability above 5e-4 (the largest
+/// acceptance with a bias of 1e-3 or more is 4.1e-4, at N = 64, N q = 10.6;
+/// the O(v^2) remainder is about 6.0e-4 to 6.7e-4 at N q = 13). Below that the
+/// bias reaches 1.2e-3 to 1.4e-3 at N q = 10, where acceptance is at most
+/// 1.8e-4.
 pub const MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE: f64 = 0.03;
 /// Pilot-side sufficiency check: Ok(v_t) when the pilot batch has
 /// v_t = 1/ESS_t - 1/N <= MAXIMUM_BATCH_LOG_LIKELIHOOD_VARIANCE, an error
@@ -1235,15 +1239,19 @@ mod particle_tests {
     /// near N q = k_min (N = 64, q = 0.3: +0.226 nats at 26% acceptance).
     /// The fit gates on an independent pilot count K' (`pilot_admits`) and
     /// estimates from K with only K > 0 required. Exact binomial sums over
-    /// (K', K) on a grid that includes N q in [15, 45]: the bias conditional
+    /// (K', K) on a grid that includes N q in [10, 45]: the bias conditional
     /// on acceptance is below 1e-3 nats wherever the pilot accepts with
-    /// probability above 1e-6.
+    /// probability above 5e-4 (N = 64, N q = 10: acceptance 1.7e-4 with a
+    /// bias of 1.2e-3, so a 1e-6 acceptance cut would be false).
     #[test]
     fn batch_gate_bounds_the_low_hit_selection_bias() {
         for n in [64usize, 256, 1024, 4096] {
-            // N*q in [15, 45] straddles the gate K >= ~33 (review counterexamples:
+            // N*q in [10, 45] straddles the gate K >= ~33 (review counterexamples:
             // N=64 q=0.3, N=256 q=0.1, N=1024 q=0.03, N=4096 q=0.01).
-            let critical = [15.0, 20.0, 25.0, 30.0, 33.0, 36.0, 40.0, 45.0].map(|m| m / n as f64);
+            let critical = [
+                10.0, 10.6, 11.2, 12.0, 13.0, 15.0, 20.0, 25.0, 30.0, 33.0, 36.0, 40.0, 45.0,
+            ]
+            .map(|m| m / n as f64);
             for q in [0.9, 0.5, 0.2, 0.05, 0.02, 0.002, 0.0002_f64]
                 .into_iter()
                 .chain(critical.into_iter().filter(|q| *q < 1.0))
@@ -1269,7 +1277,7 @@ mod particle_tests {
                     matched += weight(k);
                     sum += weight(k) * corrected;
                 }
-                if admitted <= 1e-6 {
+                if admitted <= 5e-4 {
                     continue;
                 }
                 let bias = sum / matched - q.ln();
