@@ -528,6 +528,10 @@ pub struct MarketWindow {
     pub weight: f64,
     /// As `EventWindow::time_resolution`.
     pub time_resolution: f64,
+    /// As `EventWindow::warmup`: latent events strictly before
+    /// `initial.time` that only set the initial memory.
+    #[serde(default)]
+    pub warmup: Vec<super::market::LatentEvent>,
 }
 pub fn market_path_nll(
     p: &Parameters,
@@ -541,7 +545,18 @@ pub fn market_path_nll(
         return Err("invalid augmented market window".into());
     }
     let mut market = w.initial.clone();
-    let mut memory = super::hawkes::Memory::empty(p, market.time)?;
+    let warmup: Vec<ExactEvent> = w
+        .warmup
+        .iter()
+        .map(|e| ExactEvent {
+            time: e.time,
+            channel: e.channel,
+            mark: e.mark.clone(),
+            features_after: Vec::new(),
+            mark_context_after: None,
+        })
+        .collect();
+    let mut memory = super::hawkes::warmed_memory(p, market.time, &warmup)?;
     let mut nll = 0.0;
     let integrated =
         |m: &super::market::Market, h: &super::hawkes::Memory, end: f64| -> Result<f64> {
