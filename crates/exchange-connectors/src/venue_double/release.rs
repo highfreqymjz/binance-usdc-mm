@@ -200,6 +200,10 @@ pub(crate) fn posting(config: &Config, side: i8, price: i64, lots: i64) -> Model
     let mut artifact = program.compile().unwrap().artifact;
     // Test-only declared error budget (tiny next to the synthetic reward).
     artifact.value.error = test_only_error_budget(1e-6);
+    // The no-new-risk value the gate compares posts with, same budget.
+    if let Some(restricted) = artifact.restricted_value.as_mut() {
+        restricted.error = test_only_error_budget(1e-6);
+    }
     let release = ModelRelease {
         schema_version: 1,
         artifact_hash: fingerprint(&artifact).unwrap(),

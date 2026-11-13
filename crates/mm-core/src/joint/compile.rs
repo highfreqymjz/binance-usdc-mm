@@ -191,6 +191,62 @@ pub fn estimate_errors(
     maximum_review_seconds: f64,
     estimation: &ErrorEstimation,
 ) -> Result<qvi::ErrorBudget> {
+    let risk_axes = model.risk_budgets.iter().map(|b| b.axis).collect();
+    estimate_model_errors(
+        model,
+        &risk_axes,
+        value,
+        options,
+        maximum_review_seconds,
+        estimation,
+    )
+}
+/// The release error budgets of `artifact`: that of its value
+/// ([`estimate_errors`]) and, when it carries one, that of its no-new-risk
+/// restricted value, estimated the same way on the restricted problem
+/// (refined mesh, halved step, widened axes, split online substeps; the
+/// declared terms are the release's). What `Program::compile_release`
+/// attaches.
+pub fn estimate_release_errors(
+    artifact: &mut qvi_runtime::Artifact,
+    options: &qvi::Options,
+    estimation: &ErrorEstimation,
+) -> Result<()> {
+    let review = artifact.maximum_review_seconds;
+    artifact.value.error = estimate_errors(
+        &artifact.model,
+        &artifact.value,
+        options,
+        review,
+        estimation,
+    )?;
+    if let Some(restricted) = &artifact.restricted_value {
+        let admits =
+            |state: &qvi::State, id: &str| Ok(!artifact.adds_risk_offline(state.mode, id)?);
+        let model = qvi::Restricted {
+            model: &artifact.model,
+            admits: &admits,
+        };
+        let risk_axes = artifact.model.risk_budgets.iter().map(|b| b.axis).collect();
+        let error =
+            estimate_model_errors(&model, &risk_axes, restricted, options, review, estimation)
+                .map_err(|e| format!("restricted value: {e}"))?;
+        artifact
+            .restricted_value
+            .as_mut()
+            .ok_or("restricted value vanished")?
+            .error = error;
+    }
+    Ok(())
+}
+fn estimate_model_errors(
+    model: &impl qvi::InformationModel,
+    risk_axes: &std::collections::BTreeSet<usize>,
+    value: &qvi::ValueFunction,
+    options: &qvi::Options,
+    maximum_review_seconds: f64,
+    estimation: &ErrorEstimation,
+) -> Result<qvi::ErrorBudget> {
     use qvi::{ErrorSource, ErrorTerm};
     let richardson = 1.0 / (1.0 - 2_f64.powf(-ASSUMED_CONVERGENCE_ORDER));
     let base = &value.domain;
@@ -245,8 +301,6 @@ pub fn estimate_errors(
     };
     // State truncation: widen every axis that is not complete by
     // construction (posterior simplex, path-risk resources).
-    let risk_axes: std::collections::BTreeSet<_> =
-        model.risk_budgets.iter().map(|b| b.axis).collect();
     let extended_axes: Vec<usize> = (base.simplex_prefix..base.axes.len())
         .filter(|a| !risk_axes.contains(a))
         .collect();
@@ -709,13 +763,7 @@ impl Program {
         }
         self.check_adverse_selection_coverage()?;
         let mut compiled = self.compile()?;
-        compiled.artifact.value.error = estimate_errors(
-            &compiled.artifact.model,
-            &compiled.artifact.value,
-            &self.numerical,
-            self.maximum_review_seconds,
-            estimation,
-        )?;
+        estimate_release_errors(&mut compiled.artifact, &self.numerical, estimation)?;
         compiled.artifact.validate()?;
         Ok(compiled)
     }
@@ -759,7 +807,7 @@ impl Program {
             (qvi::solve(&model, &self.domain, &self.numerical)?, None)
         };
         let cache_capacity = value.domain.size().unwrap_or(1).clamp(100, 10_000);
-        let artifact = qvi_runtime::Artifact {
+        let mut artifact = qvi_runtime::Artifact {
             execution: self.execution.clone(),
             contract_hash: self
                 .contract
@@ -768,6 +816,7 @@ impl Program {
                 .transpose()?,
             model,
             value,
+            restricted_value: None,
             binding: self.binding.clone(),
             baseline_action: self.baseline_action.clone(),
             adverse_selection_sha256: self
@@ -778,6 +827,13 @@ impl Program {
             maximum_review_seconds: self.maximum_review_seconds,
             value_cache: Some(value_cache::ValueCache::new(cache_capacity)?),
         };
+        // The gate's no-new-risk baseline (T06 defect 2): the same problem
+        // with only the actions that add no risk, solved on the released
+        // mesh. Not needed when no action can add risk (it would be the
+        // value itself and the gate never consults it).
+        if artifact.can_add_risk()? {
+            artifact.restricted_value = Some(artifact.solve_restricted(&self.numerical)?);
+        }
         artifact.validate()?;
         Ok(Compiled {
             program_hash: super::controller::fingerprint(self)?,

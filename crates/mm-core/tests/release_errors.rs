@@ -98,5 +98,5 @@ fn a_bare_compile_leaves_every_error_unknown() {
     let program: mm_core::joint::compile::Program =
         serde_json::from_value(example()["program"].clone()).unwrap();
     let artifact = program.compile().unwrap().artifact;
-    assert_eq!(artifact.unknown_value_errors().len(), 8);
+    assert_eq!(artifact.unknown_value_errors().len(), 9);
 }

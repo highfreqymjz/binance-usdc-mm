@@ -76,7 +76,9 @@ fn errors(interpolation: f64, rest: f64) -> ErrorBudget {
 fn artifact(reward: f64, error: Option<ErrorBudget>) -> Artifact {
     let mut artifact = program(reward).compile().unwrap().artifact;
     if let Some(error) = error {
-        artifact.value.error = error;
+        artifact.value.error = error.clone();
+        // The no-new-risk value gets the same test-only budget.
+        artifact.restricted_value.as_mut().unwrap().error = error;
     }
     artifact
 }
@@ -92,11 +94,7 @@ fn decide(artifact: &Artifact) -> mm_core::joint::qvi::Decision {
                 coordinates: vec![0.5],
             },
             0.01,
-            &Gate {
-                baseline: &artifact.baseline_action,
-                epsilon_difference: artifact.value.error.paired_difference_bound(),
-                increases_risk: &posts,
-            },
+            &artifact.gate(&posts),
         )
         .unwrap()
 }
@@ -126,10 +124,11 @@ fn an_advantage_well_above_the_error_posts_and_reports_it() {
     );
     let advantage = decision.advantage.unwrap();
     let epsilon = decision.epsilon_a.unwrap();
-    // Waiting keeps the option to post a moment later, so the advantage of
-    // posting now is far below the reward; it still exceeds the bound.
+    // The advantage is over the no-new-risk value (never posting), so it is
+    // of the order of the reward, not of one review step.
     assert!(advantage > epsilon, "{advantage} vs {epsilon}");
-    // Nine terms of 1e-6, twice (two Q errors).
+    assert!(advantage > 50.0, "{advantage}");
+    // Nine terms of 1e-6 in each of the two budgets (value and restricted).
     assert!((epsilon - 2.0 * 9e-6).abs() < 1e-12, "{epsilon}");
 }
 
@@ -166,7 +165,8 @@ fn a_tie_with_the_baseline_keeps() {
             0.01,
             &Gate {
                 baseline: "keep",
-                epsilon_difference: None,
+                value_bound: None,
+                restricted: None,
                 increases_risk: &never,
             },
         )

@@ -324,12 +324,6 @@ impl ErrorBudget {
         }
         total.is_finite().then_some(total)
     }
-    /// Bound on the error of a paired advantage Q(a) − Q(baseline): the sum
-    /// of the two Q errors (design 7.5, used when no direct bound of the
-    /// difference exists). None when any term is unknown.
-    pub fn paired_difference_bound(&self) -> Option<f64> {
-        self.total().map(|t| 2.0 * t)
-    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValueFunction {
@@ -1151,12 +1145,13 @@ pub struct Decision {
     pub value: f64,
     pub continuation_value: f64,
     pub next_review: f64,
-    /// Paired advantage of the chosen action over the released baseline:
-    /// Q(S,a) − Q(S,baseline). `None` when the baseline itself is chosen or
-    /// its value is unsupported.
+    /// Advantage of the chosen action over the no-new-risk value:
+    /// Q̂(S,a) − Ŵ(S). `None` when the baseline itself is chosen or no
+    /// supported restricted value was given.
     pub advantage: Option<f64>,
-    /// Bound on |Â − A| used by the gate (twice the release error budget);
-    /// `None` when any error term is unknown. An estimate, not a proof.
+    /// Bound B_V + B_W on |Â − A| used by the gate (value budget plus the
+    /// restricted value's budget, in money); `None` when either is
+    /// unknown. Numerical terms are estimates (see `ErrorBudget`).
     pub epsilon_a: Option<f64>,
 }
 
@@ -1255,7 +1250,7 @@ impl ValueFunction {
         until: f64,
         split: bool,
     ) -> Result<Vec<(String, Option<f64>)>> {
-        if !(until > time) {
+        if until.partial_cmp(&time) != Some(std::cmp::Ordering::Greater) {
             return Err("online QVI step underflow".into());
         }
         let tolerance = 8.0 * f64::EPSILON * time.abs().max(until.abs()).max(1.0);
@@ -1408,13 +1403,13 @@ impl ValueFunction {
     /// rounding to a neighboring mesh policy. Waiting is valued by the exact
     /// hold integral of `hold_values` over the review step.
     ///
-    /// Decision gate (design 7.5): every candidate is valued under the same
-    /// stencil, step and information state, and paired with the released
-    /// baseline action. A candidate that adds risk (`gate.increases_risk`) is
-    /// admissible only when `Q(a) − Q(baseline) − epsilon_difference > 0`;
-    /// with an unknown bound, an unsupported baseline or a nonpositive lower
-    /// bound it is not. Among admissible candidates the highest value wins
-    /// and the baseline wins every tie. The candidate set is the one the
+    /// Decision gate (design 7.5, T06 defect 2): a candidate that adds risk
+    /// (`gate.increases_risk`) is admissible only when
+    /// `Q̂(a) − Ŵ(t, s) − (B_V + B_W) > 0`, Ŵ the released no-new-risk
+    /// value (see the derivation at the gate below); with an unknown bound,
+    /// no or an unsupported restricted value, or a nonpositive lower bound
+    /// it is not. Among admissible candidates the highest value wins and
+    /// the baseline wins every tie. The candidate set is the one the
     /// offline solve used: a scheduled batch longer than `maximum_step` is an
     /// error here (the build refuses such a release), not silently dropped.
     pub fn decide(
@@ -1430,10 +1425,20 @@ impl ValueFunction {
             return Err("invalid online QVI contract".into());
         }
         if gate
-            .epsilon_difference
-            .is_some_and(|e| !e.is_finite() || e < 0.0)
+            .value_bound
+            .into_iter()
+            .chain(gate.restricted.map(|(_, b)| b))
+            .any(|e| !e.is_finite() || e < 0.0)
         {
             return Err("invalid paired advantage error bound".into());
+        }
+        if let Some((restricted, _)) = gate.restricted
+            && (restricted.model_version != self.model_version
+                || restricted.domain.axes != self.domain.axes
+                || restricted.domain.modes != self.domain.modes
+                || restricted.domain.simplex_prefix != self.domain.simplex_prefix)
+        {
+            return Err("restricted value of another model or mesh".into());
         }
         let end = self.slices.first().ok_or("empty QVI value")?.time;
         self.value(time, state, &version)?;
@@ -1536,12 +1541,31 @@ impl ValueFunction {
             Choice::Wait(id) | Choice::Intervene(id) => Some(id.clone()),
             _ => None,
         };
-        let baseline = candidates
-            .iter()
-            .find(|(c, value, _, supported)| {
-                *supported && value.is_finite() && id(c).as_deref() == Some(gate.baseline)
-            })
-            .map(|(_, value, _, _)| *value);
+        // Gate (T06 defect 2): a risk-increasing candidate a is compared
+        // with the no-new-risk value Ŵ(t, s), the solution of the same
+        // problem restricted to actions that add no risk (keep, cancel,
+        // reduce), not with holding the baseline for one review step. Q̂(a)
+        // is "take a now, then act optimally"; Ŵ is the best that can be
+        // had without ever adding risk. With |Q̂(a) − Q(a)| ≤ B_V (the value
+        // budget, the online step included) and |Ŵ − W| ≤ B_W (the
+        // restricted solve's own budget),
+        //   Q̂(a) − Ŵ − (B_V + B_W) > 0  ⇒  Q(a) > W,
+        // i.e. adding risk then is proven better than never adding it. This
+        // advantage does not shrink with the review step (against "hold the
+        // baseline one step, then optimal" it is O(step) and never passed
+        // the bound). Unknown bounds or an unsupported Ŵ admit no new risk.
+        let restricted = match gate.restricted {
+            Some((w, bound)) => match w.value(time, state, &version) {
+                Ok(v) => Some((finite(v)?, bound)),
+                Err(error) if error.contains("value support") => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        let epsilon = gate
+            .value_bound
+            .zip(restricted.map(|(_, b)| b))
+            .map(|(v, w)| v + w);
         let mut best: Option<(usize, f64)> = None;
         for (i, (c, value, _, supported)) in candidates.iter().enumerate() {
             if !*supported || !value.is_finite() {
@@ -1550,9 +1574,7 @@ impl ValueFunction {
             let name = id(c).ok_or("candidate without an action identity")?;
             let is_baseline = name == gate.baseline;
             if !is_baseline && (gate.increases_risk)(&name)? {
-                let lower = baseline
-                    .zip(gate.epsilon_difference)
-                    .map(|(b, e)| value - b - e);
+                let lower = restricted.zip(epsilon).map(|((w, _), e)| value - w - e);
                 if !lower.is_some_and(|l| l > 0.0) {
                     continue;
                 }
@@ -1571,8 +1593,8 @@ impl ValueFunction {
         finite(value)?;
         let (choice, _, next_review, _) = candidates.swap_remove(index);
         let chosen_is_baseline = id(&choice).as_deref() == Some(gate.baseline);
-        let advantage = match baseline {
-            Some(b) if !chosen_is_baseline => Some(value - b),
+        let advantage = match restricted {
+            Some((w, _)) if !chosen_is_baseline => Some(value - w),
             _ => None,
         };
         let continuation_value = if continuation_value.is_finite() {
@@ -1588,20 +1610,76 @@ impl ValueFunction {
             continuation_value,
             next_review,
             advantage,
-            epsilon_a: gate.epsilon_difference,
+            epsilon_a: epsilon,
         })
     }
 }
-/// What the online decision pairs every candidate against.
+/// What the online decision compares every risk-increasing candidate with.
 pub struct Gate<'a> {
     /// Released baseline action (normally the flow that keeps resting
-    /// orders untouched). It never needs a positive lower bound.
+    /// orders untouched). It wins every tie and never needs a lower bound.
     pub baseline: &'a str,
-    /// Bound on |Â − A| of any paired advantage, in money; None = unknown,
-    /// which admits no risk-increasing candidate.
-    pub epsilon_difference: Option<f64>,
+    /// Bound on |Q̂(a) − Q(a)| of every candidate value, in money (the
+    /// release budget total, online step included); None = unknown, which
+    /// admits no risk-increasing candidate.
+    pub value_bound: Option<f64>,
+    /// The released no-new-risk value Ŵ (the same problem solved with only
+    /// actions that add no risk) and its own error bound; None = absent or
+    /// unknown, which admits no risk-increasing candidate.
+    pub restricted: Option<(&'a ValueFunction, f64)>,
     /// Whether the plan of the named action adds risk (posts or amends).
     pub increases_risk: &'a dyn Fn(&str) -> Result<bool>,
+}
+/// `model` with only the actions `admits` accepts (by information state
+/// and action id): the restricted problem whose value is the gate's
+/// no-new-risk baseline. Same version, terminal, boundary and resources.
+pub struct Restricted<'a, M> {
+    pub model: &'a M,
+    pub admits: &'a dyn Fn(&State, &str) -> Result<bool>,
+}
+impl<M: InformationModel> InformationModel for Restricted<'_, M> {
+    fn version(&self) -> Result<String> {
+        self.model.version()
+    }
+    fn viable(&self, time: f64, state: &State, terminal: bool) -> Result<bool> {
+        self.model.viable(time, state, terminal)
+    }
+    fn terminal(&self, time: f64, state: &State) -> Result<f64> {
+        self.model.terminal(time, state)
+    }
+    fn boundary(&self, time: f64, state: &State) -> Result<Option<f64>> {
+        self.model.boundary(time, state)
+    }
+    fn flows(&self, time: f64, state: &State) -> Result<Vec<Flow>> {
+        let mut kept = Vec::new();
+        for flow in self.model.flows(time, state)? {
+            if (self.admits)(state, &flow.id)? {
+                kept.push(flow);
+            }
+        }
+        Ok(kept)
+    }
+    fn batches(&self, time: f64, state: &State) -> Result<Vec<BatchAction>> {
+        let mut kept = Vec::new();
+        for batch in self.model.batches(time, state)? {
+            if (self.admits)(state, &batch.id)? {
+                kept.push(batch);
+            }
+        }
+        Ok(kept)
+    }
+    fn interventions(&self, time: f64, state: &State) -> Result<Vec<Intervention>> {
+        let mut kept = Vec::new();
+        for intervention in self.model.interventions(time, state)? {
+            if (self.admits)(state, &intervention.id)? {
+                kept.push(intervention);
+            }
+        }
+        Ok(kept)
+    }
+    fn intervention_rank(&self, state: &State) -> Result<u64> {
+        self.model.intervention_rank(state)
+    }
 }
 
 fn self_support(domain: &Domain, state: &State, supported: &[bool]) -> Result<bool> {
@@ -1978,7 +2056,8 @@ mod tests {
                 d,
                 &Gate {
                     baseline: "keep",
-                    epsilon_difference: None,
+                    value_bound: None,
+                    restricted: None,
                     increases_risk: &never,
                 },
             )
@@ -2003,6 +2082,138 @@ mod tests {
             "decide {} vs hold integral {exact}",
             decision.value
         );
+    }
+
+    /// Mode 0: no order, `post` (cost 0.01, adds risk) moves to mode 1,
+    /// where a fill at rate 2 earns 1 and returns to mode 0.
+    struct Post;
+    impl InformationModel for Post {
+        fn version(&self) -> Result<String> {
+            Ok("post".into())
+        }
+        fn terminal(&self, _: f64, _: &State) -> Result<f64> {
+            Ok(0.0)
+        }
+        fn boundary(&self, _: f64, _: &State) -> Result<Option<f64>> {
+            Ok(None)
+        }
+        fn flows(&self, _: f64, state: &State) -> Result<Vec<Flow>> {
+            let jumps = if state.mode == 1 {
+                vec![Jump {
+                    intensity: 2.0,
+                    destination: State {
+                        mode: 0,
+                        coordinates: state.coordinates.clone(),
+                    },
+                    wealth_change: 1.0,
+                }]
+            } else {
+                vec![]
+            };
+            Ok(vec![Flow {
+                id: "keep".into(),
+                drift: vec![0.0],
+                variance: vec![0.0],
+                jumps,
+                wealth_rate: 0.0,
+            }])
+        }
+        fn interventions(&self, _: f64, state: &State) -> Result<Vec<Intervention>> {
+            Ok(if state.mode == 0 {
+                vec![Intervention {
+                    id: "post".into(),
+                    outcomes: vec![(
+                        1.0,
+                        State {
+                            mode: 1,
+                            coordinates: state.coordinates.clone(),
+                        },
+                        -0.01,
+                    )],
+                }]
+            } else {
+                vec![]
+            })
+        }
+        fn intervention_rank(&self, state: &State) -> Result<u64> {
+            Ok(1 - state.mode as u64)
+        }
+    }
+
+    /// The gate admits a risk-increasing action exactly when its value
+    /// beats the no-new-risk value by more than the sum of both bounds, and
+    /// the advantage it tests does not shrink with the review step. Fails
+    /// if either bound is dropped (or the gate's ε set to 0), or if the
+    /// baseline is "keep for one step" again.
+    #[test]
+    fn the_gate_admits_new_risk_only_beyond_both_error_bounds() {
+        let domain = Domain {
+            axes: vec![vec![0.0, 1.0]],
+            modes: 2,
+            simplex_prefix: 0,
+            maximum_nodes: 16,
+        };
+        let options = Options {
+            start: 0.0,
+            end: 1.0,
+            time_step: 0.01,
+            maximum_steps: 10_000,
+            maximum_actions: 4,
+            maximum_branches: 4,
+            cfl: 0.5,
+        };
+        let value = solve(&Post, &domain, &options).unwrap();
+        let admits = |_: &State, id: &str| Ok(id != "post");
+        let restricted = solve(
+            &Restricted {
+                model: &Post,
+                admits: &admits,
+            },
+            &domain,
+            &options,
+        )
+        .unwrap();
+        let s = State {
+            mode: 0,
+            coordinates: vec![0.5],
+        };
+        let posts = |id: &str| Ok(id == "post");
+        let decide = |step: f64, value_bound: Option<f64>, restricted_bound: Option<f64>| {
+            value
+                .decide(
+                    &Post,
+                    0.0,
+                    &s,
+                    step,
+                    &Gate {
+                        baseline: "keep",
+                        value_bound,
+                        restricted: restricted_bound.map(|b| (&restricted, b)),
+                        increases_risk: &posts,
+                    },
+                )
+                .unwrap()
+        };
+        let free = decide(0.01, Some(0.0), Some(0.0));
+        assert_eq!(free.choice, Choice::Intervene("post".into()));
+        let advantage = free.advantage.unwrap();
+        // Posting is worth about the expected spread over the horizon, and
+        // never posting is worth 0: the advantage is O(1), not O(step).
+        assert!(advantage > 0.5, "{advantage}");
+        let short = decide(0.0001, Some(0.0), Some(0.0)).advantage.unwrap();
+        assert!((short - advantage).abs() < 1e-12, "{short} vs {advantage}");
+        let half = advantage / 2.0;
+        let chosen = |v: Option<f64>, w: Option<f64>| decide(0.01, v, w).choice;
+        let keep = Choice::Wait("keep".into());
+        let post = Choice::Intervene("post".into());
+        assert_eq!(chosen(Some(0.99 * half), Some(0.99 * half)), post);
+        assert_eq!(chosen(Some(1.01 * half), Some(1.01 * half)), keep);
+        assert_eq!(chosen(Some(1.01 * advantage), Some(0.0)), keep);
+        assert_eq!(chosen(Some(0.0), Some(1.01 * advantage)), keep);
+        assert_eq!(chosen(None, Some(0.0)), keep);
+        assert_eq!(chosen(Some(0.0), None), keep);
+        let gated = decide(0.01, Some(0.3 * half), Some(0.4 * half));
+        assert!((gated.epsilon_a.unwrap() - 0.7 * half).abs() < 1e-15);
     }
 
     /// Off the lattice the stencil is a probability law on simplex vertices

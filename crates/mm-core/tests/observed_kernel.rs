@@ -666,7 +666,8 @@ fn scheduled_batch_is_a_joint_probability_law_with_no_poisson_clock() {
             0.02,
             &mm_core::joint::qvi::Gate {
                 baseline: &artifact.baseline_action,
-                epsilon_difference: None,
+                value_bound: None,
+                restricted: None,
                 increases_risk: &|_: &str| Ok(false),
             },
         )

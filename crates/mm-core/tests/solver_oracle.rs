@@ -31,11 +31,12 @@
 //!   or until the first event, then act optimally; an intervention is its
 //!   reward plus the optimal value after it. Where the reference gap between
 //!   the best and the second-best candidate exceeds 2B (B = full release
-//!   budget; 2B is the gate's paired bound), the decision must be the
-//!   reference's best. Where the best candidate adds risk the gate admits it
-//!   only when its estimated advantage over the baseline exceeds 2B, which is
-//!   guaranteed only when the reference advantage exceeds 4B; such states
-//!   qualify only then.
+//!   budget), the decision must be the reference's best. Where the best
+//!   candidate adds risk the gate admits it only when its estimated
+//!   advantage over the release's no-new-risk value Ŵ (the problem solved
+//!   without risk-increasing actions) exceeds B + B_W (B_W the budget of
+//!   Ŵ), which is guaranteed only when the reference advantage over the
+//!   reference W exceeds 2(B + B_W); such states qualify only then.
 //! - regret: the production decision policy (decided at review times,
 //!   re-decided on every state change) evaluated under the reference model,
 //!   against the reference optimum; asserted within the paired bound 2B.
@@ -48,11 +49,11 @@ mod oracle;
 
 use mm_core::joint::{
     belief_qvi::{Affine, FlowSpec, InterventionSpec, MarkedObservation, Reset},
-    compile::{DeclaredBound, ErrorEstimation, ModeSpec, Program, estimate_errors},
+    compile::{DeclaredBound, ErrorEstimation, ModeSpec, Program, estimate_release_errors},
     control::{Action, Command, Plan},
     controller::Identity,
     market::OrderKey,
-    qvi::{self, Choice, Domain, ErrorBudget, Gate, Options, State},
+    qvi::{self, Choice, Domain, ErrorBudget, Options, State},
     qvi_runtime::{Artifact, Binding, Feature, FeatureObservation},
 };
 use oracle::{
@@ -117,8 +118,10 @@ struct Released {
     budget: ErrorBudget,
     /// interpolation + time_discretization + state_truncation + online_step.
     numerical: f64,
-    /// Every term (what the gate uses).
+    /// Every term (B_V, the bound of one candidate value in the gate).
     total: f64,
+    /// Every term of the no-new-risk value's budget (B_W); 0 without one.
+    restricted_total: f64,
 }
 fn release(program: &Program) -> Released {
     let mut artifact = program.compile().unwrap().artifact;
@@ -130,11 +133,9 @@ fn release(program: &Program) -> Released {
                       and belief as the reference); the type refuses a declared zero"
             .into(),
     };
-    let budget = estimate_errors(
-        &artifact.model,
-        &artifact.value,
+    estimate_release_errors(
+        &mut artifact,
         &program.numerical,
-        program.maximum_review_seconds,
         &ErrorEstimation {
             maximum_nodes: 1 << 22,
             action_restriction: declared(),
@@ -145,8 +146,12 @@ fn release(program: &Program) -> Released {
         },
     )
     .unwrap();
-    artifact.value.error = budget.clone();
     artifact.validate().unwrap();
+    let budget = artifact.value.error.clone();
+    let restricted_total = artifact
+        .restricted_value
+        .as_ref()
+        .map_or(0.0, |w| w.error.total().unwrap());
     let money = |t: &Option<qvi::ErrorTerm>| t.as_ref().unwrap().money;
     let numerical = money(&budget.interpolation)
         + money(&budget.time_discretization)
@@ -158,6 +163,7 @@ fn release(program: &Program) -> Released {
         budget,
         numerical,
         total,
+        restricted_total,
     }
 }
 fn adds_risk(artifact: &Artifact, mode: usize, id: &str) -> bool {
@@ -180,11 +186,7 @@ fn decide(r: &Released, t: f64, state: &State) -> qvi::Decision {
             t,
             state,
             a.maximum_review_seconds,
-            &Gate {
-                baseline: &a.baseline_action,
-                epsilon_difference: a.value.error.paired_difference_bound(),
-                increases_risk: &increases_risk,
-            },
+            &a.gate(&increases_risk),
         )
         .unwrap()
 }
@@ -210,13 +212,16 @@ struct Ranking {
     example: Option<String>,
 }
 impl Ranking {
+    /// `restricted` is the reference no-new-risk value W(t, state) and
+    /// `restricted_bound` its release budget B_W.
     fn add(
         &mut self,
         what: String,
         candidates: &[(String, f64, bool)],
-        baseline: &str,
+        restricted: f64,
         decision: &qvi::Decision,
         bound: f64,
+        restricted_bound: f64,
     ) {
         let id = chosen(decision);
         let value_of = |name: &str| {
@@ -238,8 +243,12 @@ impl Ranking {
         sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
         let (best, second) = (&sorted[0], &sorted[1]);
         let gap = best.1 - second.1;
-        let advantage = best.1 - value_of(baseline);
-        let qualifies = gap > 2.0 * bound && (!best.2 || advantage > 4.0 * bound);
+        // The gate admits a risk-increasing candidate when its estimate
+        // beats the restricted estimate by B + B_W, guaranteed when the
+        // reference advantage over W exceeds 2(B + B_W).
+        let advantage = best.1 - restricted;
+        let qualifies =
+            gap > 2.0 * bound && (!best.2 || advantage > 2.0 * (bound + restricted_bound));
         let regret = best.1 - q_chosen;
         self.max_decision_regret = self.max_decision_regret.max(regret);
         let agrees = id == best.0;
@@ -371,10 +380,13 @@ fn finite_value_error(r: &Released, reference: &FiniteSolution) -> f64 {
     }
     largest
 }
+/// `restricted`: the reference solution of the problem without the
+/// risk-increasing actions (the gate's no-new-risk value W).
 fn finite_ranking(
     r: &Released,
     problem: &Finite,
     reference: &FiniteSolution,
+    restricted: &FiniteSolution,
     times: &[f64],
 ) -> Ranking {
     let mut ranking = Ranking::default();
@@ -402,9 +414,10 @@ fn finite_ranking(
             ranking.add(
                 format!("t={t:.2} mode={m}"),
                 &candidates,
-                &r.artifact.baseline_action,
+                restricted.value(t, m),
                 &decision,
                 r.total,
+                r.restricted_total,
             );
         }
     }
@@ -650,6 +663,42 @@ fn b_plan(id: &str) -> Plan {
 fn program_b(dt: f64, review: f64) -> Program {
     let (problem, ranks) = problem_b();
     finite_program(&problem, &ranks, &b_plan, B_HORIZON, dt, review)
+}
+/// `problem` without the actions the release classifies as adding risk.
+fn without_risk(problem: &Finite, artifact: &Artifact) -> Finite {
+    Finite {
+        terminal: problem.terminal.clone(),
+        holds: problem
+            .holds
+            .iter()
+            .enumerate()
+            .map(|(m, h)| {
+                h.iter()
+                    .filter(|h| !adds_risk(artifact, m, &h.id))
+                    .cloned()
+                    .collect()
+            })
+            .collect(),
+        impulses: problem
+            .impulses
+            .iter()
+            .enumerate()
+            .map(|(m, i)| {
+                i.iter()
+                    .filter(|i| !adds_risk(artifact, m, &i.id))
+                    .cloned()
+                    .collect()
+            })
+            .collect(),
+    }
+}
+/// The reference no-new-risk value of problem b (computed once).
+fn b_restricted_reference() -> &'static FiniteSolution {
+    static REFERENCE: std::sync::OnceLock<FiniteSolution> = std::sync::OnceLock::new();
+    REFERENCE.get_or_init(|| {
+        let artifact = program_b(B_STEP, B_REVIEW).compile().unwrap().artifact;
+        without_risk(&problem_b().0, &artifact).solve(B_HORIZON, B_REFERENCE_STEPS)
+    })
 }
 /// The reference of problem b and its self-refinement change (computed once).
 fn b_reference() -> &'static (FiniteSolution, f64) {
@@ -906,7 +955,14 @@ fn problem_a_one_sided_quote_matches_the_reference() {
     let (reference, self_change) =
         finite_reference_self_check(&problem, A_HORIZON, A_REFERENCE_STEPS);
     let error = finite_value_error(&r, &reference);
-    let ranking = finite_ranking(&r, &problem, &reference, &times(A_HORIZON, 0.25, A_REVIEW));
+    // No action of problem a adds risk: W is the value itself.
+    let ranking = finite_ranking(
+        &r,
+        &problem,
+        &reference,
+        &reference,
+        &times(A_HORIZON, 0.25, A_REVIEW),
+    );
     let (regret, per_state) = finite_regret(&r, &problem, A_HORIZON, A_REFERENCE_STEPS, &reference);
     report_budget("a", &r);
     println!(
@@ -1004,12 +1060,19 @@ fn b_decisions(review: f64) -> (Released, Ranking) {
     let (problem, _) = problem_b();
     let r = release(&program_b(B_STEP, review));
     let (reference, _) = b_reference();
-    let ranking = finite_ranking(&r, &problem, reference, &times(B_HORIZON, 0.25, review));
+    let ranking = finite_ranking(
+        &r,
+        &problem,
+        reference,
+        b_restricted_reference(),
+        &times(B_HORIZON, 0.25, review),
+    );
     report_ranking(&format!("b (review {review} s)"), &ranking);
     println!(
-        "b (review {review} s): budget total {:.3e}, 2B {:.3e}",
+        "b (review {review} s): budget total {:.3e}, 2B {:.3e}, restricted budget {:.3e}",
         r.total,
-        2.0 * r.total
+        2.0 * r.total,
+        r.restricted_total
     );
     (r, ranking)
 }
@@ -1061,11 +1124,11 @@ fn problem_b_decisions_with_a_short_review_step_stay_within_the_budget() {
     assert_eq!(ranking.disagree_qualifying, 0, "{:?}", ranking.example);
 }
 
+/// T06 defect 2 (formerly ignored): with a 0.01 s review the old gate
+/// compared posting now with keeping for one step, an advantage O(step)
+/// below the bound, and never posted (regret 1.84, the whole optimal value).
+/// Slow unoptimized (about 100 s).
 #[test]
-#[ignore = "T06 defect: with a 0.1 s review the gated policy loses 1.1e-3, but with a 0.01 s \
-            review the advantage of posting now over keeping for one step is O(step) and never \
-            exceeds the paired bound 2B = 1.4e-2, so the gate never posts: regret 1.84, the \
-            whole optimal value from flat (slow: about 100 s unoptimized)"]
 fn problem_b_gated_policy_with_a_short_review_step_keeps_its_regret_within_the_paired_bound() {
     let (r, regret) = b_policy_regret(0.01);
     assert!(
@@ -1099,12 +1162,14 @@ fn problem_c_hidden_regime_pomdp_matches_the_belief_grid_reference() {
                     )
                 })
                 .collect();
+            // No action of problem c adds risk: W is the value itself.
             ranking.add(
                 format!("t={t:.2} p={p:.3}"),
                 &candidates,
-                &r.artifact.baseline_action,
+                reference.value(t, p),
                 &decision,
                 r.total,
+                r.restricted_total,
             );
         }
     }

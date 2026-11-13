@@ -226,6 +226,13 @@ pub struct Artifact {
     pub contract_hash: Option<String>,
     pub model: Model,
     pub value: qvi::ValueFunction,
+    /// The no-new-risk value Ŵ: the same problem solved with only the
+    /// actions that add no risk (`Artifact::adds_risk_offline`), with its
+    /// own error budget. The decision gate admits a risk-increasing action
+    /// only when its value beats Ŵ by more than both budgets. `None` when
+    /// no action of the model can add risk (Ŵ would equal the value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted_value: Option<qvi::ValueFunction>,
     pub binding: Binding,
     /// Released baseline action every candidate is paired against: a flow
     /// present in every mode, with no commands (it leaves orders as they
@@ -493,11 +500,7 @@ impl Artifact {
             delivered.time,
             &information,
             self.maximum_review_seconds,
-            &qvi::Gate {
-                baseline: &self.baseline_action,
-                epsilon_difference: self.value.error.paired_difference_bound(),
-                increases_risk: &increases_risk,
-            },
+            &self.gate(&increases_risk),
         )?;
         // D1 修复：缓存命中/未命中必须走同一最终风控门，命中不得提前绕过
         // increases_risk、mark/health 同步与 contract_hash 检查。
@@ -562,6 +565,73 @@ impl Artifact {
             None => self.model.plan(mode, id),
         }
     }
+    /// The release's decision gate (what `propose` decides with): the
+    /// baseline action, the value budget total and the restricted value
+    /// with its budget total.
+    pub fn gate<'a>(&'a self, increases_risk: &'a dyn Fn(&str) -> Result<bool>) -> qvi::Gate<'a> {
+        qvi::Gate {
+            baseline: &self.baseline_action,
+            value_bound: self.value.error.total(),
+            restricted: self
+                .restricted_value
+                .as_ref()
+                .and_then(|w| w.error.total().map(|b| (w, b))),
+            increases_risk,
+        }
+    }
+    /// Whether action `id` of `mode` adds risk, decided from the release
+    /// alone (no engine state): the commands of its execution template when
+    /// one exists (what `plan_for` instantiates: a template Post or Amend
+    /// instantiates to a Post or Amend, Cancel and Reduce to themselves),
+    /// otherwise of the model's plan. Same rule as `adds_risk` on the
+    /// instantiated plan, so the restricted problem drops exactly the
+    /// actions the online gate treats as risk-increasing.
+    pub fn adds_risk_offline(&self, mode: usize, id: &str) -> Result<bool> {
+        if let Some(template) = self.execution.as_ref().and_then(|e| {
+            e.templates
+                .iter()
+                .find(|t| t.mode == mode && t.action_id == id)
+        }) {
+            return Ok(template.commands.iter().any(|c| {
+                matches!(
+                    c.action,
+                    super::parametric::TemplateAction::Post { .. }
+                        | super::parametric::TemplateAction::Amend { .. }
+                )
+            }));
+        }
+        Ok(Self::adds_risk(&self.model.plan(mode, id)?))
+    }
+    /// Whether any action of any mode adds risk.
+    pub fn can_add_risk(&self) -> Result<bool> {
+        for (m, mode) in self.model.modes.iter().enumerate() {
+            for id in mode
+                .flows
+                .iter()
+                .map(|f| &f.id)
+                .chain(mode.interventions.iter().map(|i| &i.id))
+            {
+                if self.adds_risk_offline(m, id)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    /// The released value's problem restricted to the actions that add no
+    /// risk, solved on the released mesh with `options`: the gate's
+    /// no-new-risk value Ŵ (its error budget unknown until estimated).
+    pub fn solve_restricted(&self, options: &qvi::Options) -> Result<qvi::ValueFunction> {
+        let admits = |state: &qvi::State, id: &str| Ok(!self.adds_risk_offline(state.mode, id)?);
+        qvi::solve(
+            &qvi::Restricted {
+                model: &self.model,
+                admits: &admits,
+            },
+            &self.value.domain,
+            options,
+        )
+    }
     fn adds_risk(plan: &Plan) -> bool {
         plan.commands.iter().any(|c| {
             matches!(
@@ -596,6 +666,25 @@ impl Artifact {
         }
         // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
         self.value.error.validate()?;
+        if let Some(restricted) = &self.restricted_value {
+            restricted.error.validate()?;
+            if restricted.model_version != self.value.model_version
+                || restricted.domain.axes != self.value.domain.axes
+                || restricted.domain.modes != self.value.domain.modes
+                || restricted.domain.simplex_prefix != self.value.domain.simplex_prefix
+                || restricted.slices.is_empty()
+                || restricted.slices.windows(2).any(|s| s[0].time <= s[1].time)
+                || restricted.slices[0].time != self.value.slices[0].time
+                || restricted.slices.iter().any(|s| {
+                    !s.time.is_finite()
+                        || s.value.len() != s.supported.len()
+                        || s.value.len() != s.policy.len()
+                        || s.value.iter().any(|v| !v.is_finite())
+                })
+            {
+                return Err("restricted value is not of the released model and mesh".into());
+            }
+        }
         for mode in &self.model.modes {
             if !mode
                 .flows

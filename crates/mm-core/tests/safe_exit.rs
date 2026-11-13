@@ -325,6 +325,10 @@ fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
     });
     let mut artifact = program.compile().unwrap().artifact;
     artifact.value.error = test_only_error_budget(1e-6);
+    // The no-new-risk value the gate compares posts with, same budget.
+    if let Some(restricted) = artifact.restricted_value.as_mut() {
+        restricted.error = test_only_error_budget(1e-6);
+    }
     let model_hash = fingerprint(&artifact.model).unwrap();
     engine.install_continuous(artifact, vec![1.]).unwrap();
     let delivered = Delivered {
