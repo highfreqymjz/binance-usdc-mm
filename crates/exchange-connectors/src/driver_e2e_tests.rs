@@ -1009,10 +1009,9 @@ fn e2e_fault_deadman_receipt_after_the_delivery_budget_is_lost_not_armed_unverif
 /// deadline (FINAL_SYSTEM_DESIGN 15.6.1), the mark-dependent checks being
 /// made at the latest mark. With ticker, trade and mark frames every 50 ms
 /// a renewal goes out once per interval, recovery completes within its
-/// time bound and the run stops cleanly. (The name is kept from when it
-/// was an ignored known-defect test.) Loopback, unverified live.
+/// time bound and the run stops cleanly. Loopback, unverified live.
 #[test]
-fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
+fn e2e_dense_market_frames_do_not_starve_deadman_renewals_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
     venue.state.lock().unwrap().ticker_every_ms = 50;
