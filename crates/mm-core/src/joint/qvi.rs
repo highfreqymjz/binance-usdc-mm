@@ -114,7 +114,7 @@ pub struct ErrorBudget {
     /// posterior simplex the error is not zero-mean (audit qvi.rs:284):
     /// when kernels, rewards and the feasible set do not depend on the
     /// posterior, V(t, ·) is convex in p, so the mean-preserving vertex
-    /// interpolation gives I[V](p) = Σw_k V(v_k) ≥ V(p) (Jensen) and the
+    /// interpolation gives I\[V\](p) = Σw_k V(v_k) ≥ V(p) (Jensen) and the
     /// monotone scheme carries the bias upward. A grid value is therefore
     /// never a lower bound by itself; the decision gate uses it only with
     /// this two-sided term (Q̂ − B_V, Ŵ + B_W).
