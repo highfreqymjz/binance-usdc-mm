@@ -1,0 +1,1232 @@
+//! Acceptance T06: the production QVI solver against independent reference
+//! solutions of three small finite problems.
+//!
+//! Each problem is stated once in plain parameters (the `oracle` structs)
+//! and posed twice: as a production `compile::Program` (compiled by
+//! `Program::compile`, given its error budget by `compile::estimate_errors`,
+//! the function `Program::compile_release` calls, and decided by
+//! `ValueFunction::decide`, the call `qvi_runtime::Artifact::propose` makes,
+//! with the release's baseline, review bound and paired error bound), and to
+//! the reference solvers in `oracle/`, which import nothing from `mm_core`.
+//! Nothing is injected: the production value, error budget and decisions are
+//! whatever the production path computes.
+//!
+//! `compile_release` itself is not called because it refuses any model with
+//! interventions unless a parametric execution catalog names its modes
+//! (problem b); the catalog changes mode names and plan instantiation, not
+//! the solve or the error estimate.
+//!
+//! Compared, per problem:
+//! - value: max |V̂ − V| over every released slice time and every mesh node
+//!   and mesh midpoint, against the sum B_num of the three error terms the
+//!   release computes (interpolation + time_discretization +
+//!   state_truncation). The five declared terms (statistical, structural,
+//!   action_restriction, belief_compression, event_tail) are zero by
+//!   construction here (the reference uses exactly the production law,
+//!   action set and belief) and are declared at 1e-12 only because the type
+//!   refuses a declared zero; they are not counted in B_num.
+//! - action ranking: at check states, the decision of `decide` against the
+//!   reference's exact value of each candidate over the same decision step
+//!   d (= `next_review − time` reported by `decide`): hold the action for d
+//!   or until the first event, then act optimally; an intervention is its
+//!   reward plus the optimal value after it. Where the reference gap between
+//!   the best and the second-best candidate exceeds 2B (B = full release
+//!   budget; 2B is the gate's paired bound), the decision must be the
+//!   reference's best. Where the best candidate adds risk the gate admits it
+//!   only when its estimated advantage over the baseline exceeds 2B, which is
+//!   guaranteed only when the reference advantage exceeds 4B; such states
+//!   qualify only then.
+//! - regret: the production decision policy (decided at review times,
+//!   re-decided on every state change) evaluated under the reference model,
+//!   against the reference optimum; asserted within the paired bound 2B.
+//! - the value `decide` reports for its choice against the reference value
+//!   of that choice; asserted within B (the budget bounds one action value).
+//!
+//! Synthetic parameters only: none is fitted to a market and no number here
+//! is evidence about profit.
+mod oracle;
+
+use mm_core::joint::{
+    belief_qvi::{Affine, FlowSpec, InterventionSpec, MarkedObservation, Reset},
+    compile::{DeclaredBound, ErrorEstimation, ModeSpec, Program, estimate_errors},
+    control::{Action, Command, Plan},
+    controller::Identity,
+    market::OrderKey,
+    qvi::{self, Choice, Domain, ErrorBudget, Gate, Options, State},
+    qvi_runtime::{Artifact, Binding, Feature, FeatureObservation},
+};
+use oracle::{
+    Act, Belief, BeliefAction, BeliefEvent, BeliefSolution, Finite, FiniteSolution, Hold, Impulse,
+    Jump,
+};
+
+/// Declared (non-computable) terms: zero by construction, see module doc.
+const DECLARED: f64 = 1e-12;
+
+fn identity() -> Identity {
+    Identity {
+        venue: "synthetic".into(),
+        account: "t06-reference".into(),
+        instrument: "reference-problem".into(),
+        settlement_currency: "USDC".into(),
+        rules_version: 1,
+        model_version: 1,
+        mandate_version: 1,
+    }
+}
+fn constant(v: f64, dimension: usize) -> Affine {
+    Affine {
+        intercept: v,
+        coefficients: vec![0.0; dimension],
+        nonlinear: vec![],
+    }
+}
+fn matrix(values: &[Vec<f64>], dimension: usize) -> Vec<Vec<Affine>> {
+    values
+        .iter()
+        .map(|row| row.iter().map(|v| constant(*v, dimension)).collect())
+        .collect()
+}
+fn reset(mode: usize, dimension: usize) -> Reset {
+    Reset {
+        couplings: vec![],
+        mode,
+        scale: vec![1.0; dimension],
+        shift: vec![0.0; dimension],
+    }
+}
+fn options(horizon: f64, dt: f64) -> Options {
+    Options {
+        start: 0.0,
+        end: horizon,
+        time_step: dt,
+        maximum_steps: 10_000_000,
+        maximum_actions: 64,
+        maximum_branches: 64,
+        cfl: 0.5,
+    }
+}
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// The production artifact with the release error budget attached.
+struct Released {
+    artifact: Artifact,
+    budget: ErrorBudget,
+    /// interpolation + time_discretization + state_truncation.
+    numerical: f64,
+    /// Every term (what the gate uses).
+    total: f64,
+}
+fn release(program: &Program) -> Released {
+    let mut artifact = program.compile().unwrap().artifact;
+    let evidence = sha256_hex(include_str!("oracle/mod.rs").as_bytes());
+    let declared = || DeclaredBound {
+        money: DECLARED,
+        evidence_sha256: evidence.clone(),
+        description: "zero by construction in a reference comparison (same law, actions \
+                      and belief as the reference); the type refuses a declared zero"
+            .into(),
+    };
+    let budget = estimate_errors(
+        &artifact.model,
+        &artifact.value,
+        &program.numerical,
+        &ErrorEstimation {
+            maximum_nodes: 1 << 22,
+            action_restriction: declared(),
+            belief_compression: declared(),
+            statistical: declared(),
+            structural: declared(),
+            event_tail: declared(),
+        },
+    )
+    .unwrap();
+    artifact.value.error = budget.clone();
+    artifact.validate().unwrap();
+    let money = |t: &Option<qvi::ErrorTerm>| t.as_ref().unwrap().money;
+    let numerical = money(&budget.interpolation)
+        + money(&budget.time_discretization)
+        + money(&budget.state_truncation);
+    let total = budget.total().unwrap();
+    Released {
+        artifact,
+        budget,
+        numerical,
+        total,
+    }
+}
+fn adds_risk(artifact: &Artifact, mode: usize, id: &str) -> bool {
+    artifact
+        .model
+        .plan(mode, id)
+        .unwrap()
+        .commands
+        .iter()
+        .any(|c| matches!(c.action, Action::Post { .. } | Action::Amend { .. }))
+}
+/// The runtime decision: `decide` with the release's gate, as `propose`.
+fn decide(r: &Released, t: f64, state: &State) -> qvi::Decision {
+    let a = &r.artifact;
+    let mode = state.mode;
+    let increases_risk = |id: &str| -> mm_core::Result<bool> { Ok(adds_risk(a, mode, id)) };
+    a.value
+        .decide(
+            &a.model,
+            t,
+            state,
+            a.maximum_review_seconds,
+            &Gate {
+                baseline: &a.baseline_action,
+                epsilon_difference: a.value.error.paired_difference_bound(),
+                increases_risk: &increases_risk,
+            },
+        )
+        .unwrap()
+}
+fn chosen(decision: &qvi::Decision) -> String {
+    match &decision.choice {
+        Choice::Wait(id) | Choice::Intervene(id) => id.clone(),
+        other => panic!("reference problems have no boundary: {other:?}"),
+    }
+}
+
+#[derive(Debug, Default)]
+struct Ranking {
+    /// States with at least two candidates.
+    states: usize,
+    qualifying: usize,
+    disagree_qualifying: usize,
+    disagree_all: usize,
+    /// Reference value of the best candidate minus that of the chosen one.
+    max_decision_regret: f64,
+    /// |value reported by decide − reference value of the chosen candidate|.
+    max_decision_value_error: f64,
+    /// First qualifying disagreement, for the report.
+    example: Option<String>,
+}
+impl Ranking {
+    fn add(
+        &mut self,
+        what: String,
+        candidates: &[(String, f64, bool)],
+        baseline: &str,
+        decision: &qvi::Decision,
+        bound: f64,
+    ) {
+        let id = chosen(decision);
+        let value_of = |name: &str| {
+            candidates
+                .iter()
+                .find(|c| c.0 == name)
+                .unwrap_or_else(|| panic!("{what}: production action {name} not in reference"))
+                .1
+        };
+        let q_chosen = value_of(&id);
+        self.max_decision_value_error = self
+            .max_decision_value_error
+            .max((decision.value - q_chosen).abs());
+        if candidates.len() < 2 {
+            return;
+        }
+        self.states += 1;
+        let mut sorted: Vec<_> = candidates.to_vec();
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let (best, second) = (&sorted[0], &sorted[1]);
+        let gap = best.1 - second.1;
+        let advantage = best.1 - value_of(baseline);
+        let qualifies = gap > 2.0 * bound && (!best.2 || advantage > 4.0 * bound);
+        let regret = best.1 - q_chosen;
+        self.max_decision_regret = self.max_decision_regret.max(regret);
+        let agrees = id == best.0;
+        if !agrees && regret > 1e-12 {
+            self.disagree_all += 1;
+        }
+        if qualifies {
+            self.qualifying += 1;
+            if !agrees {
+                self.disagree_qualifying += 1;
+                self.example.get_or_insert(format!(
+                    "{what}: chose {id} ({q_chosen:.6}), reference best {} ({:.6}), gap {gap:.6}, 2B {:.6}",
+                    best.0,
+                    best.1,
+                    2.0 * bound
+                ));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finite, fully observed problems (a, b).
+
+/// The Reference price is an exogenous conditioned feature: quotes are
+/// relative to it, so no value depends on its level. It gives the mesh one
+/// real axis without adding interpolation error.
+const REFERENCE_AXIS: [f64; 2] = [90.0, 110.0];
+
+fn finite_program(
+    problem: &Finite,
+    ranks: &[u64],
+    plan: &dyn Fn(&str) -> Plan,
+    horizon: f64,
+    dt: f64,
+    review: f64,
+) -> Program {
+    let d = 1;
+    let modes = problem.modes();
+    Program {
+        execution: None,
+        identity: identity(),
+        contract: None,
+        feature_version: "t06-reference".into(),
+        observation_version: "t06-reference".into(),
+        calibration_version: "t06-synthetic-reference-only".into(),
+        dimension: d,
+        hidden_states: 1,
+        modes: (0..modes)
+            .map(|m| ModeSpec {
+                resource_rank: ranks[m],
+                flows: problem.holds[m]
+                    .iter()
+                    .map(|h| FlowSpec {
+                        scheduled: None,
+                        id: h.id.clone(),
+                        plan: Plan::default(),
+                        hidden_rates: matrix(&[vec![0.0]], d),
+                        hidden_wealth: matrix(&[vec![0.0]], d),
+                        drift: vec![constant(0.0, d)],
+                        variance: vec![constant(0.0, d)],
+                        wealth_rate: vec![constant(h.running, d)],
+                        observations: h
+                            .jumps
+                            .iter()
+                            .map(|j| MarkedObservation {
+                                label: j.label.clone(),
+                                kernel: matrix(&[vec![j.rate]], d),
+                                wealth: matrix(&[vec![j.reward]], d),
+                                reset: reset(j.to, d),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                interventions: problem.impulses[m]
+                    .iter()
+                    .map(|i| InterventionSpec {
+                        id: i.id.clone(),
+                        plan: plan(&i.id),
+                        reset: reset(i.to, d),
+                        wealth: constant(i.reward, d),
+                    })
+                    .collect(),
+                terminal: vec![constant(problem.terminal[m], d)],
+                resolved_boundary: None,
+            })
+            .collect(),
+        risk_budgets: vec![],
+        memory: vec![],
+        joint_wealth: vec![],
+        domain: Domain {
+            axes: vec![REFERENCE_AXIS.to_vec()],
+            modes,
+            simplex_prefix: 0,
+            maximum_nodes: 1 << 20,
+        },
+        numerical: options(horizon, dt),
+        refinement: None,
+        binding: Binding {
+            features: vec![Feature::Reference],
+            mode_signatures: (0..modes).map(|i| format!("{i:064x}")).collect(),
+            observation: vec![FeatureObservation::Conditioned],
+        },
+        baseline_action: "keep".into(),
+        expires_ns: u64::MAX,
+        maximum_review_seconds: review,
+    }
+}
+fn finite_state(mode: usize, x: f64) -> State {
+    State {
+        mode,
+        coordinates: vec![x],
+    }
+}
+/// max |V̂ − V| over every slice, mode, node and midpoint of the mesh.
+fn finite_value_error(r: &Released, reference: &FiniteSolution) -> f64 {
+    let v = &r.artifact.value;
+    let mut largest: f64 = 0.0;
+    for slice in &v.slices {
+        for m in 0..reference.values[0].len() {
+            for x in [REFERENCE_AXIS[0], 100.0, REFERENCE_AXIS[1]] {
+                let value = v
+                    .value(slice.time, &finite_state(m, x), &v.model_version)
+                    .unwrap();
+                largest = largest.max((value - reference.value(slice.time, m)).abs());
+            }
+        }
+    }
+    largest
+}
+fn finite_ranking(
+    r: &Released,
+    problem: &Finite,
+    reference: &FiniteSolution,
+    times: &[f64],
+) -> Ranking {
+    let mut ranking = Ranking::default();
+    for &t in times {
+        for m in 0..problem.modes() {
+            let decision = decide(r, t, &finite_state(m, 100.0));
+            let d = decision.next_review - t;
+            let mut candidates: Vec<(String, f64, bool)> = problem.holds[m]
+                .iter()
+                .map(|h| {
+                    (
+                        h.id.clone(),
+                        reference.hold_value(h, m, t, d),
+                        adds_risk(&r.artifact, m, &h.id),
+                    )
+                })
+                .collect();
+            candidates.extend(problem.impulses[m].iter().map(|i| {
+                (
+                    i.id.clone(),
+                    i.reward + reference.value(t, i.to),
+                    adds_risk(&r.artifact, m, &i.id),
+                )
+            }));
+            ranking.add(
+                format!("t={t:.2} mode={m}"),
+                &candidates,
+                &r.artifact.baseline_action,
+                &decision,
+                r.total,
+            );
+        }
+    }
+    ranking
+}
+/// The production decision policy (decided at every review time for every
+/// state; a state reached between reviews is decided with that review's
+/// table) evaluated under the reference model. Returns (max over states,
+/// regret per state).
+fn finite_regret(
+    r: &Released,
+    problem: &Finite,
+    horizon: f64,
+    steps: usize,
+    optimum: &FiniteSolution,
+) -> (f64, Vec<f64>) {
+    let review = r.artifact.maximum_review_seconds;
+    let reviews = (horizon / review).round() as usize;
+    let table: Vec<Vec<Act>> = (0..reviews)
+        .map(|k| {
+            let t = k as f64 * review;
+            (0..problem.modes())
+                .map(|m| {
+                    let id = chosen(&decide(r, t, &finite_state(m, 100.0)));
+                    if let Some(a) = problem.holds[m].iter().position(|h| h.id == id) {
+                        Act::Hold(a)
+                    } else {
+                        Act::Impulse(problem.impulses[m].iter().position(|i| i.id == id).unwrap())
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let policy = |t: f64, m: usize| {
+        let k = ((t / review + 1e-9).floor() as usize).min(reviews - 1);
+        table[k][m]
+    };
+    let value = problem.evaluate(horizon, steps, &policy);
+    let regret: Vec<f64> = (0..problem.modes())
+        .map(|m| optimum.value(0.0, m) - value.value(0.0, m))
+        .collect();
+    (regret.iter().copied().fold(0.0, f64::max), regret)
+}
+fn finite_reference_self_check(
+    problem: &Finite,
+    horizon: f64,
+    steps: usize,
+) -> (FiniteSolution, f64) {
+    let fine = problem.solve(horizon, steps);
+    let coarse = problem.solve(horizon, steps / 2);
+    let mut largest: f64 = 0.0;
+    for k in 0..=steps / 2 {
+        let t = horizon - k as f64 * coarse.step;
+        for m in 0..problem.modes() {
+            largest = largest.max((fine.value(t, m) - coarse.value(t, m)).abs());
+        }
+    }
+    (fine, largest)
+}
+
+// Problem a: one-sided ask with a depth choice, Poisson fills, linear
+// inventory penalty, maker fee and a liquidation cost at the horizon.
+const A_MAX_LOTS: usize = 4;
+const A_HORIZON: f64 = 5.0;
+const A_STEP: f64 = 0.01;
+const A_REVIEW: f64 = 0.1;
+const A_REFERENCE_STEPS: usize = 50_000;
+fn problem_a() -> Finite {
+    let (amplitude, decay) = (2.0, 0.7); // fill rate A·exp(−k·depth), per second
+    let tick_value = 1.0; // money per tick·lot (synthetic)
+    let maker_fee = 0.2; // money per filled lot
+    let penalty = 0.3; // money per lot·second
+    let liquidation = 2.5; // money per lot left at the horizon
+    let holds = (0..=A_MAX_LOTS)
+        .map(|q| {
+            let running = -penalty * q as f64;
+            let mut holds = vec![Hold {
+                id: "keep".into(),
+                running,
+                jumps: vec![],
+            }];
+            if q >= 1 {
+                for depth in 1..=3 {
+                    holds.push(Hold {
+                        id: format!("ask{depth}"),
+                        running,
+                        jumps: vec![Jump {
+                            label: "ask_fill".into(),
+                            rate: amplitude * (-decay * depth as f64).exp(),
+                            to: q - 1,
+                            reward: depth as f64 * tick_value - maker_fee,
+                        }],
+                    });
+                }
+            }
+            holds
+        })
+        .collect();
+    Finite {
+        terminal: (0..=A_MAX_LOTS).map(|q| -liquidation * q as f64).collect(),
+        holds,
+        impulses: vec![vec![]; A_MAX_LOTS + 1],
+    }
+}
+fn program_a(dt: f64) -> Program {
+    finite_program(
+        &problem_a(),
+        &[1; A_MAX_LOTS + 1],
+        &|_| Plan::default(),
+        A_HORIZON,
+        dt,
+        A_REVIEW,
+    )
+}
+
+// Problem b: two-sided one-lot quotes, inventory limit ±2, post/cancel
+// interventions with costs, two same-instant request slots refilled at a
+// Poisson rate (the resource rank of the intervention operator).
+const B_MAX_LOTS: i64 = 2;
+const B_SLOTS: usize = 2;
+const B_HORIZON: f64 = 3.0;
+const B_STEP: f64 = 0.01;
+const B_REVIEW: f64 = 0.1;
+const B_REFERENCE_STEPS: usize = 30_000;
+fn b_index(q: i64, bid: usize, ask: usize, slots: usize) -> usize {
+    ((((q + B_MAX_LOTS) as usize) * 2 + bid) * 2 + ask) * (B_SLOTS + 1) + slots
+}
+fn b_modes() -> usize {
+    b_index(B_MAX_LOTS, 1, 1, B_SLOTS) + 1
+}
+fn problem_b() -> (Finite, Vec<u64>) {
+    let fill_rate = 1.0; // per side, per second
+    let half_spread = 1.0; // money per lot (one tick, synthetic)
+    let maker_fee = 0.1;
+    let penalty = 0.4; // money per |lot|·second
+    let liquidation = 1.5; // money per |lot| at the horizon
+    let post_cost = 0.05;
+    let cancel_cost = 0.02;
+    let refill = 4.0; // request slots per second
+    let n = b_modes();
+    let mut terminal = vec![0.0; n];
+    let mut holds = vec![vec![]; n];
+    let mut impulses = vec![vec![]; n];
+    let mut ranks = vec![0; n];
+    for q in -B_MAX_LOTS..=B_MAX_LOTS {
+        for bid in 0..2 {
+            for ask in 0..2 {
+                for slots in 0..=B_SLOTS {
+                    let m = b_index(q, bid, ask, slots);
+                    terminal[m] = -liquidation * q.abs() as f64;
+                    ranks[m] = slots as u64;
+                    let mut jumps = vec![];
+                    if bid == 1 && q < B_MAX_LOTS {
+                        jumps.push(Jump {
+                            label: "bid_fill".into(),
+                            rate: fill_rate,
+                            to: b_index(q + 1, 0, ask, slots),
+                            reward: half_spread - maker_fee,
+                        });
+                    }
+                    if ask == 1 && q > -B_MAX_LOTS {
+                        jumps.push(Jump {
+                            label: "ask_fill".into(),
+                            rate: fill_rate,
+                            to: b_index(q - 1, bid, 0, slots),
+                            reward: half_spread - maker_fee,
+                        });
+                    }
+                    if slots < B_SLOTS {
+                        jumps.push(Jump {
+                            label: "refill".into(),
+                            rate: refill,
+                            to: b_index(q, bid, ask, slots + 1),
+                            reward: 0.0,
+                        });
+                    }
+                    holds[m].push(Hold {
+                        id: "keep".into(),
+                        running: -penalty * q.abs() as f64,
+                        jumps,
+                    });
+                    if slots >= 1 {
+                        let mut add = |id: &str, to: usize, reward: f64| {
+                            impulses[m].push(Impulse {
+                                id: id.into(),
+                                to,
+                                reward,
+                            })
+                        };
+                        if bid == 0 && q < B_MAX_LOTS {
+                            add("post_bid", b_index(q, 1, ask, slots - 1), -post_cost);
+                        }
+                        if bid == 1 {
+                            add("cancel_bid", b_index(q, 0, ask, slots - 1), -cancel_cost);
+                        }
+                        if ask == 0 && q > -B_MAX_LOTS {
+                            add("post_ask", b_index(q, bid, 1, slots - 1), -post_cost);
+                        }
+                        if ask == 1 {
+                            add("cancel_ask", b_index(q, bid, 0, slots - 1), -cancel_cost);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (
+        Finite {
+            terminal,
+            holds,
+            impulses,
+        },
+        ranks,
+    )
+}
+fn b_plan(id: &str) -> Plan {
+    let key = |id| OrderKey { id, generation: 1 };
+    let action = match id {
+        "post_bid" => Action::Post {
+            key: key(1),
+            side: 1,
+            price: 100,
+            lots: 1,
+        },
+        "post_ask" => Action::Post {
+            key: key(2),
+            side: -1,
+            price: 101,
+            lots: 1,
+        },
+        "cancel_bid" => Action::Cancel { key: key(1) },
+        "cancel_ask" => Action::Cancel { key: key(2) },
+        other => panic!("unknown intervention {other}"),
+    };
+    Plan {
+        commands: vec![Command {
+            id: 1,
+            after_ack: vec![],
+            action,
+        }],
+    }
+}
+fn program_b(dt: f64, review: f64) -> Program {
+    let (problem, ranks) = problem_b();
+    finite_program(&problem, &ranks, &b_plan, B_HORIZON, dt, review)
+}
+/// The reference of problem b and its self-refinement change (computed once).
+fn b_reference() -> &'static (FiniteSolution, f64) {
+    static REFERENCE: std::sync::OnceLock<(FiniteSolution, f64)> = std::sync::OnceLock::new();
+    REFERENCE
+        .get_or_init(|| finite_reference_self_check(&problem_b().0, B_HORIZON, B_REFERENCE_STEPS))
+}
+
+// ---------------------------------------------------------------------------
+// Problem c: hidden calm/toxic regime, observed only through public price
+// ticks (both actions) and own fills (only while quoting).
+const C_HORIZON: f64 = 2.0;
+const C_CELLS: usize = 20;
+const C_STEP: f64 = 0.01;
+const C_REVIEW: f64 = 0.05;
+const C_REFERENCE_CELLS: usize = 2000;
+const C_REFERENCE_STEPS: usize = 2000;
+fn problem_c() -> Belief {
+    let ticks = [1.0, 4.0]; // public price moves per second: calm, toxic
+    let fills = [2.0, 3.0]; // own fills per second while quoting
+    let spread = 0.5; // half-spread minus maker fee, money per fill
+    let adverse = 0.6; // loss per price move while quoting
+    let tick = |rewards| BeliefEvent {
+        label: "tick".into(),
+        rates: ticks,
+        rewards,
+    };
+    Belief {
+        switching: [0.5, 0.5],
+        actions: vec![
+            BeliefAction {
+                id: "keep".into(),
+                running: [0.0, 0.0],
+                events: vec![tick([0.0, 0.0])],
+            },
+            BeliefAction {
+                id: "quote".into(),
+                running: [0.0, 0.0],
+                events: vec![
+                    tick([-adverse, -adverse]),
+                    BeliefEvent {
+                        label: "fill".into(),
+                        rates: fills,
+                        rewards: [spread, spread],
+                    },
+                ],
+            },
+        ],
+        terminal: [0.0, 0.0],
+    }
+}
+fn program_c(cells: usize, dt: f64) -> Program {
+    let problem = problem_c();
+    let d = 1;
+    let diagonal = |v: [f64; 2]| matrix(&[vec![v[0], 0.0], vec![0.0, v[1]]], d);
+    Program {
+        execution: None,
+        identity: identity(),
+        contract: None,
+        feature_version: "t06-reference".into(),
+        observation_version: "t06-reference".into(),
+        calibration_version: "t06-synthetic-reference-only".into(),
+        dimension: d,
+        hidden_states: 2,
+        modes: vec![ModeSpec {
+            resource_rank: 1,
+            flows: problem
+                .actions
+                .iter()
+                .map(|a| FlowSpec {
+                    scheduled: None,
+                    id: a.id.clone(),
+                    plan: Plan::default(),
+                    hidden_rates: matrix(
+                        &[
+                            vec![0.0, problem.switching[0]],
+                            vec![problem.switching[1], 0.0],
+                        ],
+                        d,
+                    ),
+                    hidden_wealth: matrix(&[vec![0.0, 0.0], vec![0.0, 0.0]], d),
+                    drift: vec![constant(0.0, d)],
+                    variance: vec![constant(0.0, d)],
+                    wealth_rate: a.running.iter().map(|v| constant(*v, d)).collect(),
+                    observations: a
+                        .events
+                        .iter()
+                        .map(|e| MarkedObservation {
+                            label: e.label.clone(),
+                            kernel: diagonal(e.rates),
+                            wealth: diagonal(e.rewards),
+                            reset: reset(0, d),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            interventions: vec![],
+            terminal: problem.terminal.iter().map(|v| constant(*v, d)).collect(),
+            resolved_boundary: None,
+        }],
+        risk_budgets: vec![],
+        memory: vec![],
+        joint_wealth: vec![],
+        domain: Domain {
+            axes: vec![(0..=cells).map(|j| j as f64 / cells as f64).collect()],
+            modes: 1,
+            simplex_prefix: 1,
+            maximum_nodes: 1 << 20,
+        },
+        numerical: options(C_HORIZON, dt),
+        refinement: None,
+        binding: Binding {
+            features: vec![],
+            mode_signatures: vec!["0".repeat(64)],
+            observation: vec![],
+        },
+        baseline_action: "keep".into(),
+        expires_ns: u64::MAX,
+        maximum_review_seconds: C_REVIEW,
+    }
+}
+fn belief_state(p: f64) -> State {
+    State {
+        mode: 0,
+        coordinates: vec![p],
+    }
+}
+/// Mesh nodes and midpoints of the production posterior axis.
+fn belief_points(cells: usize) -> Vec<f64> {
+    (0..=2 * cells)
+        .map(|j| j as f64 / (2 * cells) as f64)
+        .collect()
+}
+fn belief_value_error(r: &Released, reference: &BeliefSolution, cells: usize) -> f64 {
+    let v = &r.artifact.value;
+    let mut largest: f64 = 0.0;
+    for slice in &v.slices {
+        for p in belief_points(cells) {
+            let value = v
+                .value(slice.time, &belief_state(p), &v.model_version)
+                .unwrap();
+            largest = largest.max((value - reference.value(slice.time, p)).abs());
+        }
+    }
+    largest
+}
+fn belief_reference() -> &'static (BeliefSolution, f64) {
+    static REFERENCE: std::sync::OnceLock<(BeliefSolution, f64)> = std::sync::OnceLock::new();
+    REFERENCE.get_or_init(belief_reference_uncached)
+}
+fn belief_reference_uncached() -> (BeliefSolution, f64) {
+    let problem = problem_c();
+    let fine = problem.solve(C_HORIZON, C_REFERENCE_STEPS, C_REFERENCE_CELLS);
+    let coarse = problem.solve(C_HORIZON, C_REFERENCE_STEPS / 2, C_REFERENCE_CELLS / 2);
+    let mut largest: f64 = 0.0;
+    for k in 0..=C_REFERENCE_STEPS / 2 {
+        let t = C_HORIZON - k as f64 * coarse.step;
+        for j in 0..=200 {
+            let p = j as f64 / 200.0;
+            largest = largest.max((fine.value(t, p) - coarse.value(t, p)).abs());
+        }
+    }
+    (fine, largest)
+}
+
+fn report_budget(name: &str, r: &Released) {
+    let money = |t: &Option<qvi::ErrorTerm>| t.as_ref().unwrap().money;
+    println!(
+        "{name}: budget interpolation={:.3e} time_discretization={:.3e} state_truncation={:.3e} \
+         numerical_sum={:.3e} total(with 5 declared x {DECLARED:e})={:.3e}",
+        money(&r.budget.interpolation),
+        money(&r.budget.time_discretization),
+        money(&r.budget.state_truncation),
+        r.numerical,
+        r.total
+    );
+}
+fn report_ranking(name: &str, ranking: &Ranking) {
+    println!(
+        "{name}: ranking states={} qualifying={} disagree_qualifying={} disagree_all={} \
+         max_decision_regret={:.3e} max_decision_value_error={:.3e}",
+        ranking.states,
+        ranking.qualifying,
+        ranking.disagree_qualifying,
+        ranking.disagree_all,
+        ranking.max_decision_regret,
+        ranking.max_decision_value_error
+    );
+    if let Some(example) = &ranking.example {
+        println!("{name}: first qualifying disagreement: {example}");
+    }
+}
+fn times(horizon: f64, spacing: f64, last_gap: f64) -> Vec<f64> {
+    let n = ((horizon - last_gap) / spacing).floor() as usize;
+    (0..=n).map(|k| k as f64 * spacing).collect()
+}
+
+// ---------------------------------------------------------------------------
+
+/// The reference solvers themselves: a closed form, and their own
+/// refinement (each later comparison needs reference error far below the
+/// production error it measures).
+#[test]
+fn reference_solvers_match_a_closed_form_and_their_own_refinement() {
+    // One held action, one lot: −dV/dt = λ(g − V) − φ, V(T) = −κ, so
+    // V(T − s) = g − φ/λ + (−κ − g + φ/λ)·exp(−λ s).
+    let (lambda, g, phi, kappa, horizon) = (0.8, 1.7, 0.3, 2.5, 5.0);
+    let problem = Finite {
+        terminal: vec![0.0, -kappa],
+        holds: vec![
+            vec![Hold {
+                id: "keep".into(),
+                running: 0.0,
+                jumps: vec![],
+            }],
+            vec![Hold {
+                id: "ask".into(),
+                running: -phi,
+                jumps: vec![Jump {
+                    label: "fill".into(),
+                    rate: lambda,
+                    to: 0,
+                    reward: g,
+                }],
+            }],
+        ],
+        impulses: vec![vec![], vec![]],
+    };
+    let solution = problem.solve(horizon, 5_000);
+    let mut largest: f64 = 0.0;
+    for k in 0..=50 {
+        let s = k as f64 * horizon / 50.0;
+        let exact = g - phi / lambda + (-kappa - g + phi / lambda) * (-lambda * s).exp();
+        largest = largest.max((solution.value(horizon - s, 1) - exact).abs());
+    }
+    println!("reference closed form: max error {largest:.3e}");
+    assert!(largest < 1e-12, "{largest}");
+
+    let (_, a) = finite_reference_self_check(&problem_a(), A_HORIZON, A_REFERENCE_STEPS);
+    let (_, b) = *b_reference();
+    let (_, c) = *belief_reference();
+    println!("reference self-refinement change: a={a:.3e} b={b:.3e} c={c:.3e}");
+    assert!(a < 1e-8, "{a}");
+    assert!(b < 1e-3, "{b}");
+    assert!(c < 1e-3, "{c}");
+}
+
+#[test]
+fn problem_a_one_sided_quote_matches_the_reference() {
+    let problem = problem_a();
+    let r = release(&program_a(A_STEP));
+    let (reference, self_change) =
+        finite_reference_self_check(&problem, A_HORIZON, A_REFERENCE_STEPS);
+    let error = finite_value_error(&r, &reference);
+    let ranking = finite_ranking(&r, &problem, &reference, &times(A_HORIZON, 0.25, A_REVIEW));
+    let (regret, per_state) = finite_regret(&r, &problem, A_HORIZON, A_REFERENCE_STEPS, &reference);
+    report_budget("a", &r);
+    println!(
+        "a: value max_abs_error={error:.3e} vs numerical budget {:.3e} (reference self-change {self_change:.1e})",
+        r.numerical
+    );
+    report_ranking("a", &ranking);
+    println!("a: policy regret max={regret:.3e} per inventory={per_state:?}");
+    println!(
+        "a: V*(0, q) = {:.4?}",
+        (0..=A_MAX_LOTS)
+            .map(|q| reference.value(0.0, q))
+            .collect::<Vec<_>>()
+    );
+    assert!(self_change < 0.01 * r.numerical, "reference not resolved");
+    assert!(
+        regret <= 2.0 * r.total,
+        "policy regret {regret} exceeds 2B {}",
+        2.0 * r.total
+    );
+    assert!(
+        error <= r.numerical,
+        "value error {error} exceeds the release's numerical budget {}",
+        r.numerical
+    );
+    assert!(
+        ranking.max_decision_value_error <= r.total,
+        "decision value error {} exceeds the budget {}",
+        ranking.max_decision_value_error,
+        r.total
+    );
+    assert_eq!(ranking.disagree_qualifying, 0, "{:?}", ranking.example);
+}
+
+#[test]
+fn problem_b_two_sided_quote_with_interventions_matches_the_reference() {
+    let (problem, _) = problem_b();
+    let r = release(&program_b(B_STEP, B_REVIEW));
+    let (reference, self_change) = b_reference();
+    let self_change = *self_change;
+    let error = finite_value_error(&r, reference);
+    let (regret, per_state) = finite_regret(&r, &problem, B_HORIZON, B_REFERENCE_STEPS, reference);
+    let start = b_index(0, 0, 0, B_SLOTS);
+    report_budget("b", &r);
+    println!(
+        "b: value max_abs_error={error:.3e} vs numerical budget {:.3e} (reference self-change {self_change:.1e})",
+        r.numerical
+    );
+    println!(
+        "b: policy regret max={regret:.3e}; from flat, no orders, full slots: {:.3e} (V* there {:.4})",
+        per_state[start],
+        reference.value(0.0, start)
+    );
+    // The intervention region the reference finds at t = 0 and near the end.
+    for t in [0.0, B_HORIZON - 0.3] {
+        let mut region = vec![];
+        for q in -B_MAX_LOTS..=B_MAX_LOTS {
+            for (bid, ask) in [(0, 0), (1, 1)] {
+                let m = b_index(q, bid, ask, B_SLOTS);
+                let best = problem.impulses[m]
+                    .iter()
+                    .map(|i| (i.id.as_str(), i.reward + reference.value(t, i.to)))
+                    .filter(|(_, v)| *v >= reference.value(t, m) - 1e-12)
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>();
+                let production = chosen(&decide(&r, t, &finite_state(m, 100.0)));
+                region.push(format!(
+                    "q={q:+} bid={bid} ask={ask}: ref {best:?} prod {production}"
+                ));
+            }
+        }
+        println!(
+            "b: t={t:.1} reference intervention set vs production decision:\n  {}",
+            region.join("\n  ")
+        );
+    }
+    assert!(self_change < 0.05 * r.numerical, "reference not resolved");
+    assert!(
+        error <= r.numerical,
+        "value error {error} exceeds the release's numerical budget {}",
+        r.numerical
+    );
+    assert!(
+        regret <= 2.0 * r.total,
+        "policy regret {regret} exceeds 2B {}",
+        2.0 * r.total
+    );
+}
+
+/// Decisions of problem b with review bound `review`: ranking against the
+/// reference, and the value `decide` reports for its choice against the
+/// reference value of that choice (the budget bounds the error of one action
+/// value Q).
+fn b_decisions(review: f64) -> (Released, Ranking) {
+    let (problem, _) = problem_b();
+    let r = release(&program_b(B_STEP, review));
+    let (reference, _) = b_reference();
+    let ranking = finite_ranking(&r, &problem, reference, &times(B_HORIZON, 0.25, review));
+    report_ranking(&format!("b (review {review} s)"), &ranking);
+    println!(
+        "b (review {review} s): budget total {:.3e}, 2B {:.3e}",
+        r.total,
+        2.0 * r.total
+    );
+    (r, ranking)
+}
+/// Regret of the gated production policy of problem b with review bound
+/// `review`, against the paired bound 2B.
+fn b_policy_regret(review: f64) -> (Released, f64) {
+    let (problem, _) = problem_b();
+    let r = release(&program_b(B_STEP, review));
+    let (reference, _) = b_reference();
+    let (regret, per_state) = finite_regret(&r, &problem, B_HORIZON, B_REFERENCE_STEPS, reference);
+    let start = b_index(0, 0, 0, B_SLOTS);
+    println!(
+        "b (review {review} s): policy regret max {regret:.3e} vs 2B {:.3e}; from flat, no \
+         orders, full slots {:.3e} of V* {:.4}; decision there at t=0: {}",
+        2.0 * r.total,
+        per_state[start],
+        reference.value(0.0, start),
+        chosen(&decide(&r, 0.0, &finite_state(start, 100.0)))
+    );
+    (r, regret)
+}
+
+#[test]
+#[ignore = "T06 defect: at the release review bound (0.1 s) decide values the keep candidate \
+            with one explicit step of rate·d = 0.6; that error (up to 2.7e-2) is not in the \
+            error budget (7.2e-3), so a decision is wrong where the reference gap (1.7e-2) \
+            exceeds the gate's 2B (1.4e-2): t=2.75, q=0, both quotes resting, one slot left, \
+            cancel_bid chosen, keep is better"]
+fn problem_b_decisions_at_the_release_review_bound_stay_within_the_budget() {
+    let (r, ranking) = b_decisions(B_REVIEW);
+    assert!(
+        ranking.max_decision_value_error <= r.total,
+        "decision value error {} exceeds the budget {}",
+        ranking.max_decision_value_error,
+        r.total
+    );
+    assert_eq!(ranking.disagree_qualifying, 0, "{:?}", ranking.example);
+}
+
+/// The same problem and budget with a ten times shorter review bound: the
+/// online step error shrinks and the decisions agree where the reference
+/// gap exceeds the bound. Locates the defect above in the decision step, not
+/// in the offline solution (but see the regret test below).
+#[test]
+fn problem_b_decisions_with_a_short_review_step_stay_within_the_budget() {
+    let (r, ranking) = b_decisions(0.01);
+    assert!(
+        ranking.max_decision_value_error <= r.total,
+        "decision value error {} exceeds the budget {}",
+        ranking.max_decision_value_error,
+        r.total
+    );
+    assert!(ranking.qualifying > 0);
+    assert_eq!(ranking.disagree_qualifying, 0, "{:?}", ranking.example);
+}
+
+#[test]
+#[ignore = "T06 defect: with a 0.1 s review the gated policy loses 1.1e-3, but with a 0.01 s \
+            review the advantage of posting now over keeping for one step is O(step) and never \
+            exceeds the paired bound 2B = 1.4e-2, so the gate never posts: regret 1.84, the \
+            whole optimal value from flat (slow: about 100 s unoptimized)"]
+fn problem_b_gated_policy_with_a_short_review_step_keeps_its_regret_within_the_paired_bound() {
+    let (r, regret) = b_policy_regret(0.01);
+    assert!(
+        regret <= 2.0 * r.total,
+        "policy regret {regret} exceeds 2B {}",
+        2.0 * r.total
+    );
+}
+
+#[test]
+fn problem_c_hidden_regime_pomdp_matches_the_belief_grid_reference() {
+    let problem = problem_c();
+    let r = release(&program_c(C_CELLS, C_STEP));
+    let (reference, self_change) = belief_reference();
+    let self_change = *self_change;
+    let error = belief_value_error(&r, reference, C_CELLS);
+    // Ranking at mesh nodes and midpoints.
+    let mut ranking = Ranking::default();
+    for t in times(C_HORIZON, 0.25, C_REVIEW) {
+        for p in belief_points(C_CELLS) {
+            let decision = decide(&r, t, &belief_state(p));
+            let d = decision.next_review - t;
+            let candidates: Vec<(String, f64, bool)> = problem
+                .actions
+                .iter()
+                .map(|a| {
+                    (
+                        a.id.clone(),
+                        reference.hold_value(&problem, a, t, p, d),
+                        false,
+                    )
+                })
+                .collect();
+            ranking.add(
+                format!("t={t:.2} p={p:.3}"),
+                &candidates,
+                &r.artifact.baseline_action,
+                &decision,
+                r.total,
+            );
+        }
+    }
+    // Policy regret: decisions at review times on a 201-point belief table.
+    let review = 0.025;
+    let reviews = (C_HORIZON / review).round() as usize;
+    let table: Vec<Vec<usize>> = (0..reviews)
+        .map(|k| {
+            (0..=200)
+                .map(|j| {
+                    let id = chosen(&decide(
+                        &r,
+                        k as f64 * review,
+                        &belief_state(j as f64 / 200.0),
+                    ));
+                    problem.actions.iter().position(|a| a.id == id).unwrap()
+                })
+                .collect()
+        })
+        .collect();
+    let policy = |t: f64, p: f64| {
+        let k = ((t / review + 1e-9).floor() as usize).min(reviews - 1);
+        table[k][(p * 200.0).round() as usize]
+    };
+    let value = problem.evaluate(C_HORIZON, C_REFERENCE_STEPS, C_REFERENCE_CELLS, &policy);
+    let regret = (0..=200)
+        .map(|j| {
+            let p = j as f64 / 200.0;
+            reference.value(0.0, p) - value.value(0.0, p)
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    // Threshold of the quoting region at t = 0 (reference vs production).
+    let threshold = |f: &dyn Fn(f64) -> bool| (0..=1000).map(|j| j as f64 / 1000.0).find(|p| f(*p));
+    let reference_threshold = threshold(&|p| {
+        reference.hold_value(&problem, &problem.actions[1], 0.0, p, C_REVIEW)
+            > reference.hold_value(&problem, &problem.actions[0], 0.0, p, C_REVIEW)
+    });
+    let production_threshold =
+        threshold(&|p| chosen(&decide(&r, 0.0, &belief_state(p))) == "quote");
+    report_budget("c", &r);
+    println!(
+        "c: value max_abs_error={error:.3e} vs numerical budget {:.3e} (reference self-change {self_change:.1e})",
+        r.numerical
+    );
+    report_ranking("c", &ranking);
+    println!(
+        "c: policy regret max={regret:.3e}; quote threshold P(calm) at t=0: reference {reference_threshold:?} production {production_threshold:?}; V*(0, p=0.5)={:.4}",
+        reference.value(0.0, 0.5)
+    );
+    assert!(self_change < 0.05 * r.numerical, "reference not resolved");
+    assert!(
+        regret <= 2.0 * r.total,
+        "policy regret {regret} exceeds 2B {}",
+        2.0 * r.total
+    );
+    assert!(
+        error <= r.numerical,
+        "value error {error} exceeds the release's numerical budget {}",
+        r.numerical
+    );
+    assert!(
+        ranking.max_decision_value_error <= r.total,
+        "decision value error {} exceeds the budget {}",
+        ranking.max_decision_value_error,
+        r.total
+    );
+    assert_eq!(ranking.disagree_qualifying, 0, "{:?}", ranking.example);
+}
+
+/// Halving the time step (a, b) and both the posterior mesh and the time
+/// step (c) must shrink the error at least at the order the release's
+/// Richardson factor assumes (`compile::ASSUMED_CONVERGENCE_ORDER`);
+/// otherwise its interpolation and time terms under-estimate.
+#[test]
+fn refinement_reduces_the_error_at_least_at_the_assumed_order() {
+    let assumed = mm_core::joint::compile::ASSUMED_CONVERGENCE_ORDER;
+    let mut failures = vec![];
+    let mut check = |name: &str, errors: &[(String, f64, f64)]| {
+        for pair in errors.windows(2) {
+            let order = (pair[0].1 / pair[1].1).log2();
+            println!(
+                "{name}: {} error={:.3e} budget={:.3e} -> {} error={:.3e} budget={:.3e}: observed order {order:.2}",
+                pair[0].0, pair[0].1, pair[0].2, pair[1].0, pair[1].1, pair[1].2
+            );
+            if order.is_nan() || order < assumed {
+                failures.push(format!(
+                    "{name} {} -> {}: order {order:.2}",
+                    pair[0].0, pair[1].0
+                ));
+            }
+        }
+    };
+    let a = problem_a().solve(A_HORIZON, A_REFERENCE_STEPS);
+    let errors: Vec<_> = [0.02, 0.01, 0.005]
+        .iter()
+        .map(|dt| {
+            let r = release(&program_a(*dt));
+            (format!("dt={dt}"), finite_value_error(&r, &a), r.numerical)
+        })
+        .collect();
+    check("a", &errors);
+    let (b, _) = b_reference();
+    let errors: Vec<_> = [0.02, 0.01, 0.005]
+        .iter()
+        .map(|dt| {
+            let r = release(&program_b(*dt, B_REVIEW));
+            (format!("dt={dt}"), finite_value_error(&r, b), r.numerical)
+        })
+        .collect();
+    check("b", &errors);
+    let (c, _) = belief_reference();
+    let errors: Vec<_> = [(10, 0.02), (20, 0.01), (40, 0.005)]
+        .iter()
+        .map(|(cells, dt)| {
+            let r = release(&program_c(*cells, *dt));
+            (
+                format!("cells={cells} dt={dt}"),
+                belief_value_error(&r, c, *cells),
+                r.numerical,
+            )
+        })
+        .collect();
+    check("c", &errors);
+    assert!(failures.is_empty(), "{failures:?}");
+}

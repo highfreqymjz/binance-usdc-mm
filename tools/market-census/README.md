@@ -8,7 +8,7 @@
 - `venues/binance_usdm.py`：Binance USDⓈ-M 适配器。**未经实网验证**：按官方文档编写，只用文档里的响应示例做过离线测试（来源见 `tests/fixtures/SOURCES.md`）。第一次在可访问 Binance 的机器上运行时，请按下文“首次运行检查”核对。
 - `dataset.py`：读取器。新格式之外，还有一个只读的旧格式读取器，用来读 2026-11-11 Kraken 普查的数据（不修改原文件）。
 - `record_l2.py`：逐笔 L2 盘口与跨交易所领先信号录制器（WebSocket，见下文“L2 录制”）。需要 `websockets`（在 13.1 上测试过），其余只用标准库。
-- `l2book.py`：读取 L2 录制文件，重建 Kraken Futures 逐笔盘口，保守估计排队位置，并输出试跑报告。
+- `l2book.py`：读取 L2 录制文件，重建 Kraken Futures 和 Binance USDⓈ-M 逐笔盘口，保守估计排队位置，并输出试跑报告。
 
 ## 在一台新机器上从零运行
 
@@ -141,6 +141,19 @@ PF_ZECUSD、PF_HYPEUSD、PF_NEARUSD 是 2026-11-11 普查里“一次轮询 100 
 - Coinbase：https://docs.cdp.coinbase.com/exchange/websocket-feed/overview 、…/channels 、…/rate-limits
 
 文档示例存成了测试夹具，来源见 `tests/fixtures/SOURCES.md`。
+
+### Binance USDⓈ-M 来源（`bn`，默认关闭）
+
+`--bn BTCUSDC,ETHUSDC` 或 `--bn default`（BTCUSDC、ETHUSDC、SOLUSDC、XRPUSDC、BNBUSDC、DOGEUSDC、BTCUSDT、ETHUSDT）开启。**这台 Mac 访问 Binance 返回 451，不要在这里运行**；只在允许连接 Binance 的服务器上用。不带密钥。
+
+- WebSocket 分两条连接，记成两个来源：`bn` 连 `wss://fstream.binance.com/public/stream`，每个品种订阅 `@depth@100ms`、`@bookTicker`；`bm` 连 `wss://fstream.binance.com/market/stream`，订阅 `@aggTrade`、`@markPrice@1s`。各发一条 `SUBSCRIBE`，期望 1 个确认（`{"result":null,"id":1}`）；其他回复记为 `sub_error`。`bm` 检查每个品种的 aggTrade id `a` 逐条加 1，跳号写 `gap`（`kind=agg_trade_id`）。
+- 连续性：每条 `depthUpdate` 的 `pu` 必须等于同品种上一条的 `u`，否则写 `gap`（`kind=depth_pu`），并请求新快照。重连后从头计算。
+- REST 深度快照（`/fapi/v1/depth?limit=1000`）由一个后台线程取：每条连接第一条增量之后、每次缺口之后，以及每 `snap_every_s`（默认 900 秒）一次。成功时写 `snapshot` 标记，带品种 `s`、取回时刻 `sw`/`sm` 和原文 `body`；失败写 `snapshot_failed`，30 秒后重试。
+- 交易所时间：`data.E`（毫秒），用于接收延迟；`depthUpdate`、`aggTrade` 参与延迟重连判断。
+
+`l2book.BNReplay` 按官方文档“How to manage a local order book correctly”重建盘口：盘口无效期间的增量先缓存；`snapshot` 标记（lastUpdateId = L）载入盘口后，丢掉 u < L 的增量，第一条处理的增量必须 U ≤ L ≤ u，否则记 `bridge` 并等下一个快照；之后每条 `pu` 必须等于上一条 `u`，否则记 `gap`；数量是绝对值，0 删除该价位。盘口有效时到达的周期快照不用于重建，只作为 `check` 事件：若最后处理的 u 恰好等于它的 L，就逐档比较。`connect`/`disconnect`/`clock_jump` 让所有盘口失效。
+
+为什么分两条连接：2026-11-13 的服务器样本 `bn-20261113-03-r1794538881`（5.2 分钟，8 个品种）是用旧版在 `wss://fstream.binance.com/stream` 上一条连接订阅全部四种流录的，订阅得到了确认，但样本里只有 `depthUpdate` 和 `bookTicker`，**没有一条 `aggTrade` 或 `markPriceUpdate`**。官方文档的盘口流页面只列出 `/public` 路由；仓库生产代码（`crates/exchange-connectors/src/lib.rs` 的 `public_websocket_routes`）按文档把 aggTrade 和 markPrice 放在 `/market`。改成两条连接后**还没有在实网上验证**，第一次在服务器上运行时先确认 `bm` 文件里确实有这两类消息。盘口用 `BNReplay(iter_records(root, "bn"))` 重建；成交和 mark 在 `bm` 文件里。
 
 ### 启动
 
@@ -290,5 +303,6 @@ kf 成交消息比同一事件的盘口增量晚到，所以 kf trade 的延迟�
 
 ### 已执行的验证（2026-11-13）
 
+- 2026-11-13 补充：Binance 来源和 `BNReplay` 的 13 个离线测试（订阅消息、确认与错误、首条增量触发快照并原样保存 body、`pu` 缺口与重新取快照、快照失败 30 秒后重试、周期快照、重连清零、真实 DOGEUSDC 片段的快照衔接与 bookTicker 一致、缓存衔接、缺衔接后恢复、周期快照核对、重连失效）。全部离线，没有连接 Binance。
 - 离线单元测试 `python3 -m unittest discover -s tests`：Python 3.9.6 上 73 个测试全部通过（原 36 个 + `tests/test_l2.py` 37 个，其中 7 个是审查时按变异测试补的）。新增部分覆盖三家文档示例的解析、Kraken 现货校验和指南示例（3310070434）、盘口重建与 ticker 一致、结算后不交叉、缺口与重连后等快照、成交去重、6 个手算排队例子，以及假传输层下的重连、跨连接成交缺口、睡眠唤醒（墙钟跳 1 小时）、静默断开、429 不重试、盘口缺口后发 resync、接收延迟过大重连。
 - 实网：一次 20 秒协议探测、一次 60 秒冒烟、两次 3 分钟试跑，只连上面三个公开端点和 Kraken Futures 的公开 instruments 接口，没有遇到 4xx 或限速。
