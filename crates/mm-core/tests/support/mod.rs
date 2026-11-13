@@ -12,7 +12,10 @@ use mm_core::{
     engine::Config,
     joint::{
         belief_qvi::{Affine, FlowSpec, InterventionSpec, MarkedObservation, Reset, RiskBudget},
-        compile::{JointWealthAttachment, LocalPath, ModeSpec, Program},
+        compile::{
+            AdverseSelection, AdverseSelectionReset, JointWealthAttachment, LocalPath, ModeSpec,
+            Program,
+        },
         control::Plan,
         parametric::{
             Catalog, CatalogMode, CommandKind, Execution, OrderPending, Price, SideState, Slot,
@@ -37,13 +40,36 @@ pub const PRIVATE: &str = "private";
 pub const MARKET: &str = "market";
 pub const ORDER_LOTS: i64 = 2;
 
+/// Test-only adverse selection estimate name (no estimate exists).
+pub const TEST_ESTIMATE: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
 pub fn config() -> Config {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../../examples/binance-service.json")).unwrap();
     let mut config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
     config.contract.capabilities.post_only = true;
     config.contract.capabilities.cancel = true;
+    config.fee_gate.adverse_selection = Some(neutral_adverse_selection());
     config
+}
+/// Test-only admission table: zero displacement for a join bid on any
+/// touch (every spread shares one cell, one imbalance bin). Invented.
+pub fn neutral_adverse_selection() -> mm_core::joint::adverse_selection::GateTable {
+    use mm_core::joint::adverse_selection::{GateBins, GateCell, GateTable};
+    GateTable {
+        estimate_sha256: TEST_ESTIMATE.into(),
+        bins: GateBins {
+            imbalance_permille: vec![],
+            spread_cap: 1,
+        },
+        cells: vec![GateCell {
+            side: 1,
+            level_ticks: 0,
+            spread_ticks: 1,
+            imbalance_bin: 0,
+            lower_millibp: 0,
+        }],
+    }
 }
 pub fn catalog() -> Catalog {
     Catalog {
@@ -390,7 +416,22 @@ pub fn program(config: &Config) -> Program {
         }
     }
     let n = modes.len();
+    // Test-only: zero post-fill displacement for every complete fill.
+    let adverse_selection = Some(AdverseSelection {
+        estimate_sha256: TEST_ESTIMATE.into(),
+        resets: wealth
+            .iter()
+            .map(|a| AdverseSelectionReset {
+                mode: a.mode,
+                flow: a.flow.clone(),
+                label: a.label.clone(),
+                side: 1,
+                displacement_bp: 0.0,
+            })
+            .collect(),
+    });
     Program {
+        adverse_selection,
         execution: Some(Execution {
             maximum_slots: 1,
             templates,

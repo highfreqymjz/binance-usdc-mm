@@ -60,7 +60,33 @@ fn config(limit: bool, market: bool) -> Config {
         config.contract.market_limits = Some(config.contract.limits.clone());
     }
     config.contract.fee_schedule = Some(fees(0));
+    // Test-only: an explicit neutral (zero displacement) cell for the
+    // fixture's join bid; the adverse selection tests below replace it.
+    config.fee_gate.adverse_selection = Some(adverse_selection(0));
     config
+}
+
+/// Admission table for a join bid on the fixture's balanced touch
+/// (495 x 1 / 505 x 1: 2 ticks, or 1 tick once narrowed), displaced by
+/// `lower_millibp`.
+fn adverse_selection(lower_millibp: i64) -> mm_core::joint::adverse_selection::GateTable {
+    use mm_core::joint::adverse_selection::{GateBins, GateCell, GateTable};
+    GateTable {
+        estimate_sha256: fingerprint(&"test-only adverse selection table").unwrap(),
+        bins: GateBins {
+            imbalance_permille: vec![-200, 200],
+            spread_cap: 4,
+        },
+        cells: [1, 2]
+            .map(|spread_ticks| GateCell {
+                side: 1,
+                level_ticks: 0,
+                spread_ticks,
+                imbalance_bin: 1,
+                lower_millibp,
+            })
+            .to_vec(),
+    }
 }
 
 /// Maker fee in 1/1000 bp for the fixture's account and product.
@@ -1073,6 +1099,56 @@ fn fee_gate_is_on_by_default_and_needs_an_eligible_schedule() {
     config.contract.fee_schedule = None;
     config.fee_gate.enabled = false;
     posted("fee-off", config);
+}
+
+// Audit C3: the fee gate also subtracts the conservative post-fill
+// displacement of the quote's cell. With the Kraken public baseline (a join
+// fill moves -2.43 bp against the order; a standard 2 bp maker fee) a join
+// on a 1-tick touch earns about 0.025 bp of half spread on BTC and must be
+// refused. On the fixture's 2-tick touch (101 bp half spread) the same
+// numbers scaled to the spread are used: a displacement that eats the half
+// spread net of the fee withholds the quote.
+#[test]
+fn the_fee_gate_refuses_a_quote_whose_cell_loses_to_adverse_selection() {
+    use mm_core::contracts::half_spread_covers_maker_fee;
+    // Kraken baseline on PF_XBTUSD-like units: tick 1 (atoms of 0.5 USD
+    // would only halve it), bid 100,000, 1-tick touch: fee 2 bp + margin
+    // 0.1 bp - (-2.43 bp) = 4.53 bp effective per leg.
+    let effective = 2_000 + 100 + 2_430;
+    assert!(!half_spread_covers_maker_fee(effective, 1, 100_000, 1).unwrap());
+    // Without the displacement the 1-tick spread already fails the 2 bp fee;
+    // with a rebate it would pass the old gate and fails only with C3.
+    assert!(half_spread_covers_maker_fee(-1_000 + 100, 1, 100_000, 1).unwrap());
+    assert!(!half_spread_covers_maker_fee(-1_000 + 100 + 2_430, 1, 100_000, 1).unwrap());
+    // In the kernel: maker fee 90 bp passes the 101 bp half spread alone...
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(90_000));
+    posted("as-neutral", config);
+    // ... but not once the cell's fill moves 15 bp against the order.
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(90_000));
+    config.fee_gate.adverse_selection = Some(adverse_selection(-15_000));
+    assert_quote_withheld(&mut decided("as-adverse", config));
+    // A favourable cell admits a quote the fee alone would refuse
+    // (110 bp fee, 101 bp half spread, +20 bp displacement).
+    let mut config = quoting_config();
+    config.contract.fee_schedule = Some(fees(110_000));
+    config.fee_gate.adverse_selection = Some(adverse_selection(20_000));
+    posted("as-favourable", config);
+}
+
+// Unknown adverse selection adds no risk: no table, or no cell for the
+// quote, withholds it.
+#[test]
+fn a_quote_without_an_adverse_selection_estimate_is_withheld() {
+    let mut config = quoting_config();
+    config.fee_gate.adverse_selection = None;
+    assert_quote_withheld(&mut decided("as-none", config));
+    let mut config = quoting_config();
+    let mut table = adverse_selection(0);
+    table.cells.retain(|c| c.spread_ticks != 2);
+    config.fee_gate.adverse_selection = Some(table);
+    assert_quote_withheld(&mut decided("as-other-cell", config));
 }
 
 /// The bid of `posted` with the touch narrowed after its admission: an ask

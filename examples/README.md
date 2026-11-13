@@ -97,6 +97,7 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 | 配置项 | 默认 | 含义 |
 |---|---|---|
 | `core.fee_gate.enabled` / `safety_margin_millibp` | 开 / 100 | 半价差必须盖住 maker 费加安全边际，单位是 1/1000 bp。激活报价时检查，发送前再查一次。发送前不满足就撤回，不发送。 |
+| `core.fee_gate.adverse_selection` | 无（不挂单） | 逆向选择准入表（审计 C3），由 `markout-estimate` 生成（`gate` 字段），带估计文件的 sha256。半价差 + 该报价所在格子（方向、相对本侧最优价的 tick 数、买一卖一价差、盘口不平衡分箱）的成交后位移保守下界，必须严格大于 maker 费加安全边际；没有表、或报价所在格子不在表里，一律不挂。示例配置都没有这张表，所以按示例配置运行不会挂单。模型发布包若记了逆向选择，内核装载时要求两边的估计哈希相同。 |
 | `binding.contract.price_band`（只有 Binance） | 示例为文档值 1.1500 / 0.8500 / 4 | 交易所 `PERCENT_PRICE` 价格保护：买单价格不得高于 `markPrice × multiplierUp`，卖单价格不得低于 `markPrice × multiplierDown`。字段为 `multiplier_up`、`multiplier_down`（按 `multiplier_decimals` 位小数的整数）。恢复时与 exchangeInfo 逐项比对，不同（包括一边有一边没有）就拒绝启动；Kraken 合约不能配置。`binding` 与 `core` 两处必须一致。`mm-mkconfig.py` 从 exchangeInfo 生成。 |
 | `core.maximum_orders`（Binance） | 示例 100 | 同时未终结的订单数上限。对账恢复时与 exchangeInfo 的 `MAX_NUM_ORDERS.limit`（每个账户在该合约上的挂单上限，含条件单）比较，超过就拒绝启动；交易所没有列出这个过滤器时不比较。 |
 | `core.price_band_gate.safety_margin_bp` / `maximum_mark_age_ms` | 10 / 3000 | 合约有 `price_band` 时，新挂单和改单在激活、调度和发送前都按官方标记价检查：买价须不高于 `mark × up × (1 − 余量)`，卖价须不低于 `mark × down × (1 + 余量)`，全部是精确整数运算。标记价不存在或比当前时刻早超过 `maximum_mark_age_ms`（Binance 标记价流每秒一条）时同样扣住。扣住的报价不发送：未激活的等到过期作废，已准备的撤回（`WithdrawUnsent`）。撤单和减仓不受影响。余量须小于 10000，标记价时限须大于 0。 |

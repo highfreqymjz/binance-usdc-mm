@@ -115,7 +115,7 @@ impl Bins {
     /// quantity on either side.
     pub fn imbalance_bin(&self, bid_quantity: f64, ask_quantity: f64) -> Option<usize> {
         let total = bid_quantity + ask_quantity;
-        if !(total > 0.0) || bid_quantity < 0.0 || ask_quantity < 0.0 {
+        if total.is_nan() || total <= 0.0 || bid_quantity < 0.0 || ask_quantity < 0.0 {
             return None;
         }
         let scaled = 1_000.0 * (bid_quantity - ask_quantity);
@@ -626,6 +626,58 @@ pub fn gate_table(table: &Table, bins: &Bins, estimate_sha256: &str) -> Result<G
     };
     gate.validate()?;
     Ok(gate)
+}
+
+/// The kernel's quote admission arithmetic (`engine::State::fee_gate`), as
+/// one function so that offline replays apply exactly the same gate: the
+/// quote's cell must exist in `table`, and half the round-trip spread it
+/// quotes around the touch mid must strictly exceed, on both legs, the
+/// maker fee plus `margin` minus the cell's conservative displacement.
+/// Prices, `tick` and the touch are in one integer price unit; quantities
+/// in one integer (or consistent) unit.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_passive_quote(
+    maker_fee_millibp: i64,
+    margin_millibp: i64,
+    table: Option<&GateTable>,
+    side: i64,
+    price: i128,
+    tick: i128,
+    bid: (i128, i128),
+    ask: (i128, i128),
+) -> Result<()> {
+    let cell = table
+        .ok_or("no adverse selection estimate: new quotes withheld")?
+        .lookup(side, price, tick, bid, ask)
+        .ok_or("no adverse selection estimate for this quote's cell: new quotes withheld")?;
+    let side = i128::from(side);
+    // Twice the distance from the mid, in whole ticks (rounded down).
+    let twice_edge = side * (bid.0 + ask.0 - 2 * price);
+    let spread_ticks = twice_edge / tick;
+    if spread_ticks <= 0 {
+        return Err("quote at or through the mid earns no spread".into());
+    }
+    // The fee is charged on the lower leg of the implied round trip.
+    let lower = if side > 0 {
+        price
+    } else {
+        price - spread_ticks * tick
+    };
+    // The displacement is charged on both legs like the fee: the leg edge
+    // is half spread + displacement - fee, so the fee rate is raised by it.
+    let fee = maker_fee_millibp
+        .checked_add(margin_millibp)
+        .and_then(|f| f.checked_sub(cell.lower_millibp))
+        .ok_or("fee gate margin overflow")?;
+    if !crate::contracts::half_spread_covers_maker_fee(
+        fee,
+        i64::try_from(tick).map_err(|_| "fee gate tick overflow")?,
+        i64::try_from(lower).map_err(|_| "fee gate price overflow")?,
+        i64::try_from(spread_ticks).map_err(|_| "fee gate spread overflow")?,
+    )? {
+        return Err("expected spread capture below maker fee, margin and adverse selection".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

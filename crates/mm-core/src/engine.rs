@@ -46,6 +46,9 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   an intervention `ContinuousEvidence` is conditioned on the baseline
 ///   flow only; `State` carries `continuous_likelihood` and the journal
 ///   record of `ContinuousEvidence` its audit `log_likelihood`.
+///   `Config::fee_gate` may carry an `adverse_selection` admission table
+///   and the continuous `Artifact` an `adverse_selection_sha256` (audit
+///   C3; the same batch, so the version stays 9).
 pub const STATE_VERSION: u32 = 9;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
@@ -106,21 +109,34 @@ impl PriceBandGate {
     }
 }
 /// A post or amend is admitted only while its expected spread capture, half
-/// the round-trip spread it quotes around the canonical mid, strictly exceeds
+/// the round-trip spread it quotes around the canonical mid, plus the
+/// conservative post-fill displacement of its cell (`adverse_selection`,
+/// negative when fills are followed by an adverse move), strictly exceeds
 /// the maker fee of an eligible fee schedule plus this margin. Withheld
 /// commands wait and lapse unsent; cancels and reduces are never gated.
+///
+/// Adverse selection is required while the gate is enabled: without a
+/// table, or without a cell for the quote (its side, ticks against its own
+/// touch, touch spread and top-of-book imbalance), the displacement is
+/// unknown and the quote is withheld. The table is produced offline by
+/// `exchange-connectors markout-estimate` and names the estimate file's
+/// sha256; a model release that books adverse selection must name the same
+/// estimate (checked when the model is installed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FeeGate {
     pub enabled: bool,
     /// Added to the maker fee rate, in 1/1000 bp (100 = 0.1 bp).
     pub safety_margin_millibp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adverse_selection: Option<crate::joint::adverse_selection::GateTable>,
 }
 impl Default for FeeGate {
     fn default() -> Self {
         Self {
             enabled: true,
             safety_margin_millibp: 100,
+            adverse_selection: None,
         }
     }
 }
@@ -589,6 +605,9 @@ impl State {
         config.contract.validate()?;
         config.mandate.validate()?;
         config.price_band_gate.validate()?;
+        if let Some(table) = &config.fee_gate.adverse_selection {
+            table.validate()?;
+        }
         if config.maximum_orders == 0
             || config.maximum_commands == 0
             || config.maximum_frame_facts == 0
@@ -930,6 +949,29 @@ impl State {
         }
         Ok(())
     }
+    /// A model that books adverse selection must book the estimate the fee
+    /// gate admits quotes with: otherwise the decision and the admission
+    /// would disagree about the same fills.
+    fn check_adverse_selection_estimate(
+        &self,
+        artifact: &crate::joint::qvi_runtime::Artifact,
+    ) -> Result<()> {
+        let Some(estimate) = &artifact.adverse_selection_sha256 else {
+            return Ok(());
+        };
+        let gate = self
+            .config
+            .fee_gate
+            .adverse_selection
+            .as_ref()
+            .map(|t| &t.estimate_sha256);
+        if gate != Some(estimate) {
+            return Err(
+                "model release and fee gate name different adverse selection estimates".into(),
+            );
+        }
+        Ok(())
+    }
     /// Both quote admission gates (`fee_gate`, `price_band_gate`) for a
     /// post or amend at `now_ns`: checked when it is activated, when it is
     /// sent and by the scheduler, which withdraws a prepared quote that
@@ -992,7 +1034,6 @@ impl State {
         let Some((side, price)) = self.quote_side_price(action)? else {
             return Ok(());
         };
-        let side = i128::from(side);
         let schedule = self
             .config
             .contract
@@ -1020,31 +1061,17 @@ impl State {
                 .ok_or("missing canonical ask")?
                 .0,
         );
-        // Twice the distance from the mid, in whole ticks (rounded down).
-        let twice_edge = side * (bid + ask - 2 * price);
-        let spread_ticks = twice_edge / i128::from(tick);
-        if spread_ticks <= 0 {
-            return Err("quote at or through the mid earns no spread".into());
-        }
-        // The fee is charged on the lower leg of the implied round trip.
-        let lower = if side > 0 {
-            price
-        } else {
-            price - spread_ticks * i128::from(tick)
-        };
-        let fee = schedule
-            .maker_fee_millibp
-            .checked_add(gate.safety_margin_millibp)
-            .ok_or("fee gate margin overflow")?;
-        if !crate::contracts::half_spread_covers_maker_fee(
-            fee,
-            tick,
-            i64::try_from(lower).map_err(|_| "fee gate price overflow")?,
-            i64::try_from(spread_ticks).map_err(|_| "fee gate spread overflow")?,
-        )? {
-            return Err("expected spread capture below maker fee and margin".into());
-        }
-        Ok(())
+        let quantity = |level: Option<(&i64, &i64)>| level.map_or(0, |(_, q)| i128::from(*q));
+        crate::joint::adverse_selection::admit_passive_quote(
+            schedule.maker_fee_millibp,
+            gate.safety_margin_millibp,
+            gate.adverse_selection.as_ref(),
+            side,
+            price,
+            i128::from(tick),
+            (bid, quantity(self.book.bids.last_key_value())),
+            (ask, quantity(self.book.asks.first_key_value())),
+        )
     }
     fn activate(&mut self, intent: &Intent, now: u64) -> Result<()> {
         if now >= intent.expires_ns {
@@ -2107,6 +2134,7 @@ impl State {
                             .into(),
                     );
                 }
+                self.check_adverse_selection_estimate(artifact)?;
                 artifact.model.probabilities(initial)?;
                 artifact.value.domain.weights(initial)?;
                 artifact
@@ -2191,6 +2219,7 @@ impl State {
                 risk_resources,
             } => {
                 artifact.validate()?;
+                self.check_adverse_selection_estimate(artifact)?;
                 if !artifact
                     .model
                     .identity

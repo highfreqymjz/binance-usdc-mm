@@ -43,6 +43,32 @@ pub struct JointWealthAttachment {
     pub wealth: super::wealth::LinearWealth,
     pub paths: Vec<LocalPath>,
 }
+/// Adverse selection of one own-fill label (audit C3): the self-financing
+/// wealth of the fill is booked against the mark displaced to
+/// `mark * (1 + side * displacement_bp / 10^4)` (see
+/// `joint::adverse_selection`), i.e. the post-fill reset of the mark used
+/// to value the fill. `displacement_bp` is the conservative
+/// (worst-horizon lower bound) displacement of the estimate's from-fill
+/// table for the cell of the fill, positive in the order's favour; it is
+/// written by `calibrate-release` from the estimate, not by hand.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdverseSelectionReset {
+    pub mode: usize,
+    pub flow: String,
+    pub label: String,
+    /// Side of the own fill the label reports: 1 our bid, -1 our ask.
+    pub side: i8,
+    pub displacement_bp: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdverseSelection {
+    /// sha256 of the estimate file (it names its data set); carried into
+    /// the artifact and checked against the kernel's fee gate table.
+    pub estimate_sha256: String,
+    pub resets: Vec<AdverseSelectionReset>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAttachment {
@@ -70,6 +96,10 @@ pub struct Program {
     pub memory: Vec<MemoryAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joint_wealth: Vec<JointWealthAttachment>,
+    /// Post-fill mark displacement of own fills. Required for every maker
+    /// fill of a release that can send commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adverse_selection: Option<AdverseSelection>,
     pub domain: qvi::Domain,
     pub numerical: qvi::Options,
     pub refinement: Option<qvi::Refinement>,
@@ -358,6 +388,7 @@ impl Program {
                 })
                 .collect(),
         };
+        let displacement = self.adverse_selection_factors(&model)?;
         let mut economic_labels = std::collections::BTreeSet::new();
         for attachment in &self.joint_wealth {
             let contract = self
@@ -423,6 +454,18 @@ impl Program {
                     *v += a;
                 }
             }
+            // Adverse selection: the fill is valued against the displaced
+            // mark (see `AdverseSelectionReset`).
+            if let Some(factor) = displacement.get(&(
+                attachment.mode,
+                attachment.flow.as_str(),
+                attachment.label.as_str(),
+            )) {
+                mark_after.intercept *= factor;
+                for v in &mut mark_after.coefficients {
+                    *v *= factor;
+                }
+            }
             let zero = |f: &Affine| {
                 f.intercept == 0.0
                     && f.coefficients.iter().all(|v| *v == 0.0)
@@ -471,6 +514,140 @@ impl Program {
         model.validate()?;
         Ok(model)
     }
+    /// Mark factor `1 + side * displacement_bp / 10^4` of each adverse
+    /// selection reset, keyed by (mode, flow, label). The label must exist
+    /// with a joint wealth attachment, and the template's reset of the
+    /// official mark there must be the identity (scale 1, shift 0, no
+    /// coupling): the displacement is defined once.
+    ///
+    /// The factor values the fill (its self-financing wealth) against the
+    /// displaced mark; the mark coordinate itself is not jumped. The mark
+    /// is an observed feature (conditioned on the received official mark
+    /// at the next batch), and a jump from the lower edge of the mark axis
+    /// would leave the value support.
+    fn adverse_selection_factors(
+        &self,
+        model: &Model,
+    ) -> Result<std::collections::BTreeMap<(usize, &str, &str), f64>> {
+        let mut factors = std::collections::BTreeMap::new();
+        let Some(adverse) = &self.adverse_selection else {
+            return Ok(factors);
+        };
+        let hex = adverse.estimate_sha256.len() == 64
+            && adverse
+                .estimate_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hex {
+            return Err("adverse selection estimate hash must be a sha256".into());
+        }
+        let feature = self
+            .binding
+            .features
+            .iter()
+            .position(|f| matches!(f, qvi_runtime::Feature::MarkPrice))
+            .ok_or("adverse selection needs the official mark feature")?;
+        let axis = self.hidden_states - 1 + feature;
+        for reset in &adverse.resets {
+            let factor = 1.0 + f64::from(reset.side) * reset.displacement_bp / 10_000.0;
+            if !matches!(reset.side, 1 | -1)
+                || !reset.displacement_bp.is_finite()
+                || !(factor > 0.0 && factor.is_finite())
+            {
+                return Err("invalid adverse selection reset".into());
+            }
+            if !self
+                .joint_wealth
+                .iter()
+                .any(|a| a.mode == reset.mode && a.flow == reset.flow && a.label == reset.label)
+            {
+                return Err("adverse selection reset names a label without joint wealth".into());
+            }
+            let flow = model
+                .modes
+                .get(reset.mode)
+                .and_then(|m| m.flows.iter().find(|f| f.id == reset.flow))
+                .ok_or("adverse selection names an absent mode/flow")?;
+            let observations = flow
+                .scheduled
+                .as_ref()
+                .map_or(&flow.observations, |b| &b.observations);
+            let mark = observations
+                .iter()
+                .find(|m| m.label == reset.label)
+                .ok_or("adverse selection label missing")?;
+            let coupled = mark
+                .reset
+                .couplings
+                .get(axis)
+                .is_some_and(|row| row.iter().any(|v| *v != 0.0));
+            if mark.reset.scale.get(axis) != Some(&1.0)
+                || mark.reset.shift.get(axis) != Some(&0.0)
+                || coupled
+            {
+                return Err(
+                    "adverse selection label's mark reset is not the identity: displacement defined twice"
+                        .into(),
+                );
+            }
+            if factors
+                .insert(
+                    (reset.mode, reset.flow.as_str(), reset.label.as_str()),
+                    factor,
+                )
+                .is_some()
+            {
+                return Err("duplicate adverse selection reset".into());
+            }
+        }
+        Ok(factors)
+    }
+    /// A release that can send commands books adverse selection for every
+    /// maker fill: each joint wealth attachment with a maker leg needs a
+    /// reset of its (mode, flow, label) on the side of its maker legs.
+    fn check_adverse_selection_coverage(&self) -> Result<()> {
+        if self.modes.iter().all(|m| m.interventions.is_empty()) {
+            return Ok(());
+        }
+        let resets = self
+            .adverse_selection
+            .as_ref()
+            .map(|a| a.resets.as_slice())
+            .unwrap_or_default();
+        for attachment in &self.joint_wealth {
+            let sides: std::collections::BTreeSet<i8> = attachment
+                .paths
+                .iter()
+                .flat_map(|p| &p.fills)
+                .filter(|f| matches!(f.liquidity, Some(super::wealth::Liquidity::Maker)))
+                .map(|f| f.side)
+                .collect();
+            if sides.is_empty() {
+                continue;
+            }
+            let reset = resets.iter().find(|r| {
+                r.mode == attachment.mode
+                    && r.flow == attachment.flow
+                    && r.label == attachment.label
+            });
+            match reset {
+                Some(r) if sides.len() == 1 && sides.contains(&r.side) => {}
+                Some(_) => {
+                    return Err(format!(
+                        "adverse selection reset side differs from the maker fills of {}",
+                        attachment.label
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "release that can send commands lacks adverse selection for maker fill label {}",
+                        attachment.label
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     /// The release path: compile, then attach the error budget estimated by
     /// [`estimate_errors`]. Every term is then known and carries its source.
     ///
@@ -510,6 +687,7 @@ impl Program {
                     .into(),
             );
         }
+        self.check_adverse_selection_coverage()?;
         let mut compiled = self.compile()?;
         compiled.artifact.value.error = estimate_errors(
             &compiled.artifact.model,
@@ -571,6 +749,10 @@ impl Program {
             value,
             binding: self.binding.clone(),
             baseline_action: self.baseline_action.clone(),
+            adverse_selection_sha256: self
+                .adverse_selection
+                .as_ref()
+                .map(|a| a.estimate_sha256.clone()),
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             value_cache: Some(value_cache::ValueCache::new(cache_capacity)?),

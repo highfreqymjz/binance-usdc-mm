@@ -232,6 +232,11 @@ pub struct Artifact {
     /// are). Risk-increasing candidates must beat it by more than the error
     /// bound.
     pub baseline_action: String,
+    /// sha256 of the adverse selection estimate the model books its own
+    /// fills with (`compile::AdverseSelection`); the kernel installs the
+    /// model only while its fee gate table names the same estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adverse_selection_sha256: Option<String>,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
     /// Ephemeral acceleration state; never part of release identity or WAL semantics.

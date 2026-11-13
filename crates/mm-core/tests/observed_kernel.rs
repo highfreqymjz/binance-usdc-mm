@@ -65,6 +65,7 @@ fn program() -> Program {
         risk_budgets: vec![],
         memory: vec![],
         joint_wealth: vec![],
+        adverse_selection: None,
         domain: Domain {
             axes: vec![vec![0., 0.5, 1.]],
             modes: 1,
