@@ -134,6 +134,66 @@ pub struct Simulation {
     pub funding: Vec<Funding>,
     /// Continuing operation subtracts g*elapsed; None means a finite session.
     pub average_reward_rate: Option<f64>,
+    /// Hard stop and declared value range of every rollout path; see
+    /// `PathBounds`. None: paths are unbounded (no comparison may then rely
+    /// on a range).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_bounds: Option<PathBounds>,
+}
+/// Per-path value range enforced by the simulation, so that a paired
+/// difference of two policies lies in [-(F + U), F + U] by construction
+/// instead of by assumption (empirical Bernstein bounds need a true range;
+/// a loss threshold is not one).
+///
+/// * Hard stop R: after every simulated event the path's executable value
+///   v = close value - initial wealth - g * elapsed is checked (close value:
+///   cash plus the external book walk of the position with the taker fee,
+///   minimised over whether the resting own orders fill at their limits;
+///   the worst supported price when the book does not cover the position).
+///   At v <= -R the path is closed at that value and ends (`stopped`).
+/// * Loss floor F >= R: the declared lower end of the range. A path can
+///   only end below -R by the one event that crossed the stop; if it ends
+///   below -F the declared range is violated and the path is flagged
+///   (`outside_bounds`); comparisons then refuse (they never clip a loss).
+/// * Gain cap U: the objective counts gains above U as zero
+///   (min(objective, U)), a conservative valuation of every policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathBounds {
+    pub stop_loss_usdc: f64,
+    pub loss_floor_usdc: f64,
+    pub gain_cap_usdc: f64,
+}
+impl PathBounds {
+    pub fn validate(&self) -> Result<()> {
+        if !(self.stop_loss_usdc.is_finite()
+            && self.loss_floor_usdc.is_finite()
+            && self.gain_cap_usdc.is_finite()
+            && self.stop_loss_usdc > 0.0
+            && self.loss_floor_usdc >= self.stop_loss_usdc
+            && self.gain_cap_usdc > 0.0)
+        {
+            return Err(
+                "invalid path bounds: need 0 < stop <= floor and a positive gain cap".into(),
+            );
+        }
+        Ok(())
+    }
+    /// Range of a paired path difference: |d| <= F + U.
+    pub fn difference_range(&self) -> f64 {
+        self.loss_floor_usdc + self.gain_cap_usdc
+    }
+    /// Apply the floor flag and the gain cap to a resolved path.
+    fn apply(&self, mut path: PathValue) -> PathValue {
+        if path.objective < -self.loss_floor_usdc || path.objective.is_nan() {
+            path.outside_bounds = true;
+        }
+        if path.objective > self.gain_cap_usdc {
+            path.truncated_gain_usdc = path.objective - self.gain_cap_usdc;
+            path.objective = self.gain_cap_usdc;
+        }
+        path
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delivered {
@@ -224,6 +284,15 @@ pub struct PathValue {
     /// the adverse rule of `run_path` instead of continuing.
     #[serde(default)]
     pub left_depth_support: bool,
+    /// Ended by the hard stop of `Simulation::path_bounds`.
+    #[serde(default)]
+    pub stopped: bool,
+    /// The objective lies below the declared loss floor (`PathBounds`).
+    #[serde(default)]
+    pub outside_bounds: bool,
+    /// Gain above the cap that the objective counts as zero.
+    #[serde(default)]
+    pub truncated_gain_usdc: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExecutionEvent {
@@ -357,6 +426,9 @@ impl Simulation {
         }
         for l in &self.latency {
             l.validate()?;
+        }
+        if let Some(b) = &self.path_bounds {
+            b.validate()?;
         }
         let mut last = start;
         for f in &self.funding {
@@ -660,6 +732,16 @@ impl<'a> World<'a> {
     /// the minimum over the four subsets is returned. Commands still in
     /// flight are not filled (they are not resting at the cut).
     fn adverse_settlement(&self) -> Result<f64> {
+        self.settlement(true)
+    }
+    /// Hard-stop settlement (`PathBounds`): as `adverse_settlement`, but the
+    /// position of each subset is closed by walking the current external
+    /// book (`Market::close_cash`, taker fee) when it covers it, and at the
+    /// worst supported price otherwise.
+    fn stop_settlement(&self) -> Result<f64> {
+        self.settlement(false)
+    }
+    fn settlement(&self, at_support_bound: bool) -> Result<f64> {
         let unit = self.config.money.tick_lot_value;
         let m = &self.h.market;
         let mut resting = [(0_i64, 0.0_f64), (0_i64, 0.0_f64)];
@@ -693,12 +775,22 @@ impl<'a> World<'a> {
                     .ok_or("inventory overflow")?;
                 cash += resting[1].1 - resting[1].1 * maker;
             }
-            let price = if inventory >= 0 {
-                m.bid_floor
+            let walked = if at_support_bound {
+                None
             } else {
-                m.ask_ceiling
+                m.close_cash(inventory).ok()
             };
-            let gross = price as f64 * inventory as f64 * unit;
+            let gross = match walked {
+                Some(c) => c * unit,
+                None => {
+                    let price = if inventory >= 0 {
+                        m.bid_floor
+                    } else {
+                        m.ask_ceiling
+                    };
+                    price as f64 * inventory as f64 * unit
+                }
+            };
             worst = worst.min(cash + gross - gross.abs() * taker);
         }
         if !worst.is_finite() {
@@ -972,7 +1064,10 @@ pub fn rollout_from(
         budget,
         None,
     )? {
-        RunResult::Resolved(value) => Ok(value),
+        RunResult::Resolved(value) => Ok(match &config.path_bounds {
+            Some(bounds) => bounds.apply(value),
+            None => value,
+        }),
         RunResult::Paused(_) => Err("unexpected paused rollout".into()),
     }
 }
@@ -1112,6 +1207,38 @@ fn run_path(
         if w.h.market.time >= config.horizon && horizon_wealth.is_none() {
             horizon_wealth = Some(w.mark_wealth()?);
             horizon_inventory = w.inventory;
+        }
+        // Hard stop, checked on the state reached so far (the start and
+        // after every event) before the next event is simulated.
+        if stop_at.is_none()
+            && let Some(bounds) = &config.path_bounds
+        {
+            let close = w.stop_settlement()?;
+            let value = close
+                - initial_wealth
+                - config.average_reward_rate.unwrap_or(0.0) * (w.h.market.time - start);
+            if value <= -bounds.stop_loss_usdc {
+                w.maximum_loss = w
+                    .maximum_loss
+                    .max((config.constraints.protected_wealth - close).max(0.0));
+                let horizon = horizon_wealth.unwrap_or(close);
+                let inventory = if horizon_wealth.is_some() {
+                    horizon_inventory
+                } else {
+                    0
+                };
+                let mut path = resolve(
+                    &w,
+                    hypothesis,
+                    start,
+                    initial_wealth,
+                    (horizon, inventory),
+                    close,
+                    false,
+                );
+                path.stopped = true;
+                return Ok(RunResult::Resolved(path));
+            }
         }
         if w.h.market.time >= config.continuation_end {
             w.terminal = true;
@@ -1346,6 +1473,9 @@ fn resolve(
         inventory_at_horizon: horizon_inventory,
         conditional_markout: markout,
         left_depth_support,
+        stopped: false,
+        outside_bounds: false,
+        truncated_gain_usdc: 0.0,
     }
 }
 

@@ -230,7 +230,16 @@ fn controller_compares_every_root_with_the_status_quo() {
         Some(d) => {
             assert_eq!(d.baseline, "keep");
             assert!(d.lower_bound_usdc > 0.0);
-            assert_eq!(d.range_usdc, request.risk_loss_usdc);
+            // The range is the one the simulation enforces (F + U).
+            assert_eq!(
+                d.range_usdc,
+                request
+                    .simulation
+                    .path_bounds
+                    .as_ref()
+                    .unwrap()
+                    .difference_range()
+            );
             let paired = connected::paired_improvement(
                 &proposal.holdout,
                 &proposal.baseline_holdout,
@@ -365,4 +374,66 @@ fn rollout_settles_a_sweep_beyond_the_modelled_depth_adversely() {
         report.holdout.paths.len()
     );
     assert!(report.holdout.depth_support_exits > 0);
+}
+
+/// Hard stop of `Simulation::path_bounds`: with one long lot the executable
+/// value is 99 - 100 - 0.198 = -1.198 at the first check. With R = 1 the
+/// path stops there, before the sweep that the unbounded path is settled
+/// on (-2.196); a floor F below the stopped value flags the path; gains
+/// above the cap U count as zero.
+#[test]
+fn hard_stop_keeps_rollouts_inside_the_declared_range() {
+    use mm_core::joint::control::{self, Decision, Delivered, PathBounds, Plan};
+    let mut keep = |_: &Delivered| {
+        Ok(Decision {
+            plan: Plan::default(),
+            next_review: None,
+        })
+    };
+    let (model, belief, budget, mut request) = sweeping_job();
+    let mut run = |simulation: &control::Simulation, belief: &Belief, model: &HiddenModel| {
+        control::rollout(
+            model,
+            &belief.hypotheses[0],
+            Plan::default(),
+            simulation,
+            &mut keep,
+            1,
+            &budget,
+        )
+        .unwrap()
+    };
+    request.simulation.path_bounds = None;
+    let unbounded = run(&request.simulation, &belief, &model);
+    assert!(unbounded.left_depth_support && !unbounded.stopped);
+    assert!((unbounded.objective - (-2.0 - 98.0 * 0.002)).abs() < 1e-9);
+    let bounds = |floor: f64| PathBounds {
+        stop_loss_usdc: 1.0,
+        loss_floor_usdc: floor,
+        gain_cap_usdc: 1.0,
+    };
+    request.simulation.path_bounds = Some(bounds(3.0));
+    let stopped = run(&request.simulation, &belief, &model);
+    assert!(stopped.stopped && !stopped.left_depth_support && !stopped.outside_bounds);
+    let expected = -1.0 - 99.0 * 0.002;
+    assert!(
+        (stopped.objective - expected).abs() < 1e-9,
+        "{}",
+        stopped.objective
+    );
+    request.simulation.path_bounds = Some(bounds(1.1));
+    assert!(run(&request.simulation, &belief, &model).outside_bounds);
+    // Gain cap: the fixture without events, the lot marked at 90 and closed
+    // at 99 gains 8.802; the objective counts 1.
+    let value: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/structural-hawkes.json")).unwrap();
+    let job = &value["solve_connected"];
+    let quiet: HiddenModel = serde_json::from_value(job["model"].clone()).unwrap();
+    let mut market = belief.hypotheses[0].market.clone();
+    market.mark_price = 90.0;
+    let cheap = Belief::new(&quiet, market, &budget).unwrap();
+    request.simulation.path_bounds = Some(bounds(3.0));
+    let capped = run(&request.simulation, &cheap, &quiet);
+    assert_eq!(capped.objective, 1.0);
+    assert!((capped.truncated_gain_usdc - (9.0 - 99.0 * 0.002 - 1.0)).abs() < 1e-9);
 }

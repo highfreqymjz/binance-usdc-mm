@@ -317,6 +317,7 @@ pub fn solve(
             || request.seeds != first.seeds
             || request.holdout_seeds != first.holdout_seeds
             || request.risk_loss_usdc != first.risk_loss_usdc
+            || request.path_hit_probability != first.path_hit_probability
             || fingerprint(&request.observation_grid)? != fingerprint(&first.observation_grid)?
         {
             return Err(
@@ -431,11 +432,19 @@ pub fn solve(
     let values: Vec<connected::RootValue> = entries.iter().map(|e| e.root.clone()).collect();
     // The in-sample search_report(limits) check is as optimistic as the
     // in-sample value; the holdout hit bound must also meet the mandate.
+    // Range enforced by the rollouts (hard stop, loss floor, gain cap; all
+    // schedules share the simulation economics, checked above).
+    let range = first
+        .simulation
+        .path_bounds
+        .as_ref()
+        .ok_or("controller schedule without enforced path bounds")?
+        .difference_range();
     let (chosen, improvement) = connected::select_root(
         &values,
         base,
-        first.risk_loss_usdc,
-        limits.path_hit_probability,
+        range,
+        limits.path_hit_probability.min(first.path_hit_probability),
     )?;
     let entry = entries.swap_remove(chosen);
     let request = &schedules[entry.schedule];

@@ -46,7 +46,12 @@ pub struct Request {
     pub holdout_seeds: Vec<u64>,
     pub maximum_nodes: usize,
     pub maximum_rollouts: usize,
+    /// Path loss limit R. It is enforced as the hard stop of every rollout:
+    /// `simulation.path_bounds` must be declared with stop_loss_usdc = R.
     pub risk_loss_usdc: f64,
+    /// Largest admissible holdout probability of a risk hit for a root that
+    /// replaces the status quo (`select_root` hit limit).
+    pub path_hit_probability: f64,
     pub expires_at: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,9 +136,11 @@ pub(crate) fn root_values(
 }
 /// Family-wise one-sided error of replacing the status quo: the probability
 /// that some challenger with true paired improvement <= 0 is selected is at
-/// most this, provided every paired path difference lies in the declared
-/// range [-R, R] (`select_root`). Bonferroni over the K - 1 challengers and
-/// over the hypotheses of each challenger; no normal approximation.
+/// most this, provided every paired path difference lies in the range
+/// [-R, R] (`select_root`), which the simulation enforces
+/// (`control::PathBounds`: hard stop, loss floor F and gain cap U give
+/// R = F + U). Bonferroni over the K - 1 challengers and over the
+/// hypotheses of each challenger; no normal approximation.
 pub const SELECTION_FAMILY_ERROR: f64 = 0.025;
 /// Fewest holdout paths per hypothesis for a paired comparison (the
 /// empirical Bernstein bound needs S - 1 >= 1; below 4 it never certifies a
@@ -145,15 +152,24 @@ pub const MINIMUM_HOLDOUT_PATHS: usize = 4;
 ///   E[x] >= mean - sqrt(2 V ln(2/delta) / S) - 7 (2R) ln(2/delta) / (3 (S - 1)),
 /// V the sample variance with S - 1 in the denominator. Unlike
 /// mean - z SE it holds for every law on the range, including skewed ones
-/// where SE = 0 because no rare large loss was drawn.
-fn bernstein_lower_bound(values: &[f64], range: f64, delta: f64) -> Option<f64> {
+/// where SE = 0 because no rare large loss was drawn. None (nothing is
+/// certified) with fewer than two values, a value outside the range, or a
+/// zero sample variance: identical values certify no spread of the law.
+pub(crate) fn bernstein_lower_bound(values: &[f64], range: f64, delta: f64) -> Option<f64> {
     let n = values.len();
-    if n < 2 || !(range.is_finite() && range > 0.0) || !(delta > 0.0 && delta < 1.0) {
+    if n < 2
+        || !(range.is_finite() && range > 0.0)
+        || !(delta > 0.0 && delta < 1.0)
+        || values.iter().any(|y| y.is_nan() || y.abs() > range)
+    {
         return None;
     }
     let s = n as f64;
     let mean = values.iter().sum::<f64>() / s;
     let variance = values.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / (s - 1.0);
+    if variance.is_nan() || variance <= 0.0 {
+        return None;
+    }
     let log = (2.0 / delta).ln();
     let width = 2.0 * range;
     Some(mean - (2.0 * variance * log / s).sqrt() - 7.0 * width * log / (3.0 * (s - 1.0)))
@@ -272,6 +288,14 @@ pub fn paired_improvement(
     }
     if challenger.paths.len() != baseline.paths.len() {
         return Err("holdout paths are not paired".into());
+    }
+    if challenger
+        .paths
+        .iter()
+        .chain(&baseline.paths)
+        .any(|p| p.outside_bounds)
+    {
+        return Ok(None);
     }
     let mut d = Vec::with_capacity(baseline.paths.len());
     let mut groups: BTreeMap<usize, (f64, Vec<f64>)> = BTreeMap::new();
@@ -432,6 +456,10 @@ pub struct HoldoutPath {
     /// The path breached the declared loss or margin limit (counted in
     /// `Holdout.risk_frequency`).
     pub risk_hit: bool,
+    /// The path ended below the declared loss floor
+    /// (`control::PathValue::outside_bounds`): no range-based comparison.
+    #[serde(default)]
+    pub outside_bounds: bool,
 }
 #[derive(Clone)]
 struct Scenario {
@@ -479,6 +507,12 @@ impl Request {
             || self.maximum_rollouts == 0
             || !self.risk_loss_usdc.is_finite()
             || self.risk_loss_usdc <= 0.0
+            || !(0.0..=1.0).contains(&self.path_hit_probability)
+            || self
+                .simulation
+                .path_bounds
+                .as_ref()
+                .is_none_or(|b| b.stop_loss_usdc != self.risk_loss_usdc)
             || !self.expires_at.is_finite()
             || self.expires_at <= belief.available_at
             || self.maximum_nodes > budget.states
@@ -905,10 +939,19 @@ pub fn solve(model: &HiddenModel, belief: &Belief, r: &Request, budget: &Budget)
         .iter()
         .position(|v| v.action == baseline)
         .ok_or("status-quo root rejected by the tree")?;
-    // Declared per-path range of paired differences: the path loss limit.
-    // connected::Request declares no hit-probability limit (the tree is
-    // solved unconstrained); the bound is still computed and reported.
-    let (index, improvement) = select_root(&roots, base, r.risk_loss_usdc, 1.0)?;
+    // Range of paired differences enforced by the simulation (hard stop at
+    // -risk_loss_usdc, loss floor, gain cap) and the declared hit limit.
+    let bounds = r
+        .simulation
+        .path_bounds
+        .as_ref()
+        .ok_or("connected request without enforced path bounds")?;
+    let (index, improvement) = select_root(
+        &roots,
+        base,
+        bounds.difference_range(),
+        r.path_hit_probability,
+    )?;
     let selected = &roots[index];
     let (solution, holdout) = (selected.solution.clone(), selected.holdout.clone());
     Ok(Report {
@@ -917,7 +960,7 @@ pub fn solve(model: &HiddenModel, belief: &Belief, r: &Request, budget: &Budget)
         optimality_gap: tree.rejected.is_empty().then_some(0.0),
         randomized_upper_bound: None,
         rejected: tree.rejected, rollouts, holdout, roots, baseline, improvement,
-        semantics: "empirical scheduled-observation tree; status-quo root replaced only when a distribution-free (empirical Bernstein, declared range) lower bound on the paired holdout improvement of a frozen continuation is positive; in-sample values are optimistic; no statistical certificate".into(),
+        semantics: "empirical scheduled-observation tree; status-quo root replaced only when a distribution-free (empirical Bernstein, simulation-enforced range) lower bound on the paired holdout improvement of a frozen continuation is positive; in-sample values are optimistic; no statistical certificate".into(),
     })
 }
 
@@ -1009,6 +1052,7 @@ pub(crate) fn assess(
                 weight,
                 objective_usdc: path.objective,
                 risk_hit,
+                outside_bounds: path.outside_bounds,
             });
             if risk_hit {
                 risk += weight;
@@ -1121,6 +1165,7 @@ mod tests {
                 weight: w,
                 objective_usdc: *y,
                 risk_hit: false,
+                outside_bounds: false,
             })
             .collect();
         let objective = values.iter().sum::<f64>() * w;
@@ -1376,6 +1421,17 @@ mod tests {
         assert_eq!(i, 1);
         let d = d.unwrap();
         assert!(d.lower_bound_usdc > 0.0 && d.lower_bound_usdc < d.difference_usdc);
+    }
+
+    /// Identical values have zero sample variance; the bound certifies
+    /// nothing from them (mean - 0 penalty would otherwise pass).
+    #[test]
+    fn zero_sample_variance_certifies_nothing() {
+        assert_eq!(bernstein_lower_bound(&[0.5; 400], 1.0, 0.01), None);
+        let spread: Vec<f64> = (0..400).map(|i| 0.5 + 0.01 * (i % 2) as f64).collect();
+        assert!(bernstein_lower_bound(&spread, 1.0, 0.01).unwrap() > 0.4);
+        // A value outside the declared range is not admitted either.
+        assert_eq!(bernstein_lower_bound(&[0.5, 2.0, 0.4], 1.0, 0.01), None);
     }
 
     /// Review counterexample. Root: keep (value 0) or post. After posting,
