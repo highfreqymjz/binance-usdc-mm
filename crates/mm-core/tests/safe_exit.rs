@@ -2856,3 +2856,81 @@ fn consumed_loss_and_marked_wealth_use_the_exact_cash() {
         state.config.initial_cash - booked
     );
 }
+
+fn capital(id: &str, delta: i128, capital: bool) -> Event {
+    Event::Cash {
+        id: id.into(),
+        delta,
+        residual: 0,
+        capital,
+    }
+}
+
+// Independent review of P10 (wealth): account facts measure the consumed
+// loss on trading wealth. A 25 USDC withdrawal from the 1000 USDC session
+// (loss limit 10 USDC) consumes nothing and latches no halt.
+#[test]
+fn a_withdrawal_is_not_consumed_loss_in_account_facts() {
+    let mut f = long_one("p10-withdrawal", config(false, true), Some(0));
+    f.engine
+        .apply(capital("binance:income:TRANSFER:1", -250_000, true))
+        .unwrap();
+    reconcile_filled(&mut f, 2 * MS);
+    f.engine
+        .apply(Event::Health(health(&f.engine, 2 * MS)))
+        .unwrap();
+    let state = f.engine.state();
+    assert_eq!(state.safety.consumed_loss, 0);
+    assert!(state.halted.is_empty(), "{:?}", state.halted);
+}
+
+// 9 USDC lost, 30 USDC paid in, 2 USDC more lost: 11 USDC of trading loss
+// is consumed and the budget halt latches, deposit or not.
+#[test]
+fn a_deposit_does_not_hide_consumed_loss_in_account_facts() {
+    let mut f = long_one("p10-deposit", config(false, true), Some(0));
+    for event in [
+        capital("binance:income:FUNDING_FEE:1", -90_000, false),
+        capital("binance:income:TRANSFER:2", 300_000, true),
+        capital("binance:income:FUNDING_FEE:3", -20_000, false),
+    ] {
+        f.engine.apply(event).unwrap();
+    }
+    reconcile_filled(&mut f, 2 * MS);
+    f.engine
+        .apply(Event::Health(health(&f.engine, 2 * MS)))
+        .unwrap();
+    let state = f.engine.state();
+    let gain = state.ledger.wealth(500).unwrap() - state.ledger.wealth(495).unwrap();
+    assert_eq!(state.safety.consumed_loss, 110_000 - gain);
+    assert!(state.halted.contains("risk_budget_exceeded"));
+}
+
+// Independent review of P10 (isolated margin): account facts judge an
+// isolated position on its own equity against maintenance plus the exit
+// reserve, however large the account equity.
+#[test]
+fn account_facts_judge_an_isolated_position_on_its_own_equity() {
+    for (short, halts) in [(1, true), (0, false)] {
+        let mut f = long_one(
+            &format!("p10-isolated-{short}"),
+            config(false, true),
+            Some(0),
+        );
+        reconcile_filled(&mut f, 2 * MS);
+        let contract = &f.engine.state().config.contract;
+        let needed = contract
+            .maintenance_and_exit(contract.notional(500, 1).unwrap())
+            .unwrap();
+        assert!(needed > 0);
+        let mut h = health(&f.engine, 2 * MS);
+        assert!(h.equity > 100 * needed);
+        h.position_equity = Some(needed - short);
+        f.engine.apply(Event::Health(h)).unwrap();
+        assert_eq!(
+            f.engine.state().halted.contains("risk_budget_exceeded"),
+            halts,
+            "{short}"
+        );
+    }
+}

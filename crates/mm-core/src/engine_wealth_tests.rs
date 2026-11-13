@@ -323,3 +323,266 @@ fn renewals_survive_two_losses_when_the_budget_exceeds_the_interval() {
     // The repository's configurations keep their intervals.
     assert_eq!(deadman(10_000, 100, None).renewal_interval_ms(), 3_300);
 }
+
+// ---- Independent acceptance review of P10: supplementary tests ----
+
+/// Deterministic generator for the review's randomized checks.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 11
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    /// Uniform in `[-n, n]`.
+    fn signed(&mut self, n: i64) -> i128 {
+        i128::from(self.below(2 * n as u64 + 1) as i64 - n)
+    }
+}
+
+/// Review P10 (wealth): whatever the order of fills, fees, funding,
+/// rebates and transfers (each with a rounding residual), the trading
+/// wealth of a ledger equals the marked wealth of a twin ledger that saw
+/// the same history without the transfers, at every step and after a
+/// serialization round trip. So the loss measured on it reflects trading
+/// only.
+#[test]
+fn trading_wealth_equals_a_ledger_that_never_saw_the_transfers() {
+    for seed in 0..200u64 {
+        let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9).wrapping_add(1));
+        let mut real = Ledger::new("BTCUSDC".into(), 10_000_000);
+        let mut twin = real.clone();
+        let mut transfers = 0;
+        for step in 0..60u64 {
+            let residual = rng.signed(400) * 10i128.pow(11);
+            match rng.below(5) {
+                0 | 1 => {
+                    let trade = Trade {
+                        symbol: "BTCUSDC".into(),
+                        id: step,
+                        side: if rng.below(2) == 0 { 1 } else { -1 },
+                        quantity: 1 + rng.below(3) as i64,
+                        price: 990_000 + rng.below(20_000) as i64,
+                        fee: Some(rng.signed(50)),
+                        fee_residual: residual,
+                    };
+                    real.trade(trade.clone()).unwrap();
+                    twin.trade(trade).unwrap();
+                }
+                2 => {
+                    // Funding or a rebate: a trading result.
+                    let delta = rng.signed(2_000);
+                    real.cash_flow(format!("income:{step}"), delta, residual, false)
+                        .unwrap();
+                    twin.cash_event(format!("income:{step}"), delta, residual)
+                        .unwrap();
+                }
+                _ => {
+                    // A transfer in or out: the twin never sees it.
+                    let delta = rng.signed(5_000_000);
+                    real.cash_flow(format!("transfer:{step}"), delta, residual, true)
+                        .unwrap();
+                    transfers += 1;
+                }
+            }
+            let mark = 990_000 + rng.below(20_000) as i64;
+            let expected = twin.risk_wealth(mark, 4).unwrap();
+            assert_eq!(
+                real.trading_wealth(mark, 4).unwrap(),
+                expected,
+                "seed {seed} step {step}"
+            );
+            assert_eq!(twin.trading_wealth(mark, 4).unwrap(), expected);
+            let restored: Ledger =
+                serde_json::from_str(&serde_json::to_string(&real).unwrap()).unwrap();
+            assert_eq!(restored.trading_wealth(mark, 4).unwrap(), expected);
+        }
+        assert!(transfers > 0, "seed {seed} exercised no transfer");
+    }
+}
+
+/// Account facts that admit new risk at clock 1: a large cross-margin
+/// account around the ledger's position, or its isolated position equity.
+/// The start-up halt of a new state (no reconciliation yet) is lifted so
+/// that `check_risk` reaches its margin and loss arithmetic.
+fn reconciled(s: &mut State, position_equity: Option<i128>) {
+    let mut h = health(1_000_000_000, position_equity);
+    h.valid_until_ns = 10;
+    h.reconciled_position = s.ledger.position;
+    s.health = Some(h);
+    assert!(
+        s.halted.iter().all(|h| h == "reconciliation_required"),
+        "{:?}",
+        s.halted
+    );
+    s.halted.clear();
+}
+
+/// Review P10 (wealth): the admission check (`check_risk`), not only the
+/// mark latch, measures the mandate on trading wealth. A 25 USDC withdrawal
+/// leaves new risk admissible; 11 USDC of trading loss around a 30 USDC
+/// deposit does not (limit 10 USDC).
+#[test]
+fn admission_measures_the_loss_limit_on_trading_wealth() {
+    let mut s = state();
+    cash(&mut s, "binance:income:TRANSFER:1", -250_000, true);
+    reconciled(&mut s, None);
+    s.check_risk(1).unwrap();
+
+    let mut s = state();
+    cash(&mut s, "binance:income:FUNDING_FEE:1", -90_000, false);
+    cash(&mut s, "binance:income:TRANSFER:2", 300_000, true);
+    cash(&mut s, "binance:income:FUNDING_FEE:3", -20_000, false);
+    reconciled(&mut s, None);
+    let refused = s.check_risk(1).unwrap_err().to_string();
+    assert!(
+        refused.contains("wealth loss mandate exceeded"),
+        "{refused}"
+    );
+}
+
+/// Review P10 (isolated margin): admission refuses new risk while the open
+/// isolated position's own equity is below maintenance plus the exit
+/// reserve, however large the account equity, and admits it at that level.
+#[test]
+fn admission_judges_an_isolated_position_on_its_own_equity() {
+    let mut s = state();
+    s.ledger.position = 1_000;
+    let notional = s.config.contract.notional(1_000_000, 1_000).unwrap();
+    let needed = s.config.contract.maintenance_and_exit(notional).unwrap();
+    assert!(needed > 0);
+    reconciled(&mut s, Some(needed - 1));
+    let refused = s.check_risk(1).unwrap_err().to_string();
+    assert!(refused.contains("position equity below"), "{refused}");
+    reconciled(&mut s, Some(needed));
+    s.check_risk(1).unwrap();
+    // The same account under cross margin is admitted on its equity.
+    reconciled(&mut s, None);
+    s.check_risk(1).unwrap();
+}
+
+fn resting(side: i64, quantity: i64, filled: i64) -> ManagedOrder {
+    let mut order = Order::new(side, quantity).unwrap();
+    order.filled = filled;
+    order.pending = Pending::None;
+    ManagedOrder {
+        order,
+        generation: 1,
+        price: 1_000_005,
+        reduce_only: false,
+    }
+}
+
+/// Review P10 (fee gate): a quote counts as reducing only while it and
+/// every other live order on its side together stay within the inventory.
+/// Long 2 with a 1-lot sell already resting: one more lot at the ask is a
+/// reduction; two more could open a short and face the round-trip gate
+/// (maker 0, margin 0.1 bp, one-tick spread: refused).
+#[test]
+fn other_live_orders_on_the_side_count_against_the_inventory() {
+    let mut s = gated(0, 2);
+    s.orders.insert(9, resting(-1, 1, 0));
+    s.fee_gate(&post(-1, 200_001, 1)).unwrap();
+    assert!(s.fee_gate(&post(-1, 200_001, 2)).is_err());
+    // A resting buy is on the other side and does not count.
+    s.orders.insert(8, resting(1, 5, 0));
+    s.fee_gate(&post(-1, 200_001, 1)).unwrap();
+}
+
+/// An amendment is judged on what it leaves open: a 3-lot sell with 2
+/// lots filled, amended at 3 lots, has 1 lot left, a reduction of a 1-lot
+/// long. Raised to 4 lots it could open a short: round-trip gate.
+#[test]
+fn an_amendment_reduces_by_its_unfilled_remainder() {
+    let mut s = gated(0, 1);
+    s.orders.insert(5, resting(-1, 3, 2));
+    let amend = |total_lots| Action::Amend {
+        key: crate::joint::market::OrderKey {
+            id: 5,
+            generation: 1,
+        },
+        new_generation: 2,
+        price: 200_001,
+        total_lots,
+    };
+    s.fee_gate(&amend(3)).unwrap();
+    assert!(s.fee_gate(&amend(4)).is_err());
+}
+
+/// The reducing leg in exact arithmetic, independent of the kernel's
+/// integers: passive, and worth more against the mid after its own maker
+/// fee and margin than taking the touch (half spread plus taker fee).
+fn reducing_leg_is_worth_it(side: i128, price: i128, bid: i128, ask: i128, s: &State) -> bool {
+    let fees = s.config.contract.fee_schedule.as_ref().unwrap();
+    let rate = 10_000_000i128;
+    let fee = i128::from(fees.maker_fee_millibp + s.config.fee_gate.safety_margin_millibp);
+    let taker = i128::from(fees.taker_fee_millibp);
+    let passive = if side > 0 { price < ask } else { price > bid };
+    let touch = if side > 0 { ask } else { bid };
+    // All terms times 2 * rate: side*(mid - p) - fee*p > -(ask-bid)/2 - taker*touch.
+    passive
+        && side * (bid + ask - 2 * price) * rate - 2 * fee * price
+            > -(ask - bid) * rate - 2 * taker * touch
+}
+
+/// Review P10 (fee gate): on both sides, at every price within 60 ticks of
+/// a one-tick and a wide book, for maker fees of zero (Binance USDC),
+/// positive and negative, the gate admits a reducing quote exactly when
+/// the leg is worth more than exiting at the touch; and the same quote
+/// with no inventory to reduce is never admitted more easily.
+#[test]
+fn the_reducing_gate_follows_its_inequality_for_zero_positive_and_negative_fees() {
+    for maker in [0, 2_000, 5_000, -50, -500, -3_000] {
+        for (bid, ask) in [(1_000_000i64, 1_000_005i64), (1_000_000, 1_000_100)] {
+            for side in [1i8, -1] {
+                let mut s = gated(maker, -3 * i64::from(side));
+                s.book.bids = [(bid, 10i64)].into_iter().collect();
+                s.book.asks = [(ask, 10i64)].into_iter().collect();
+                let mut flat = s.clone();
+                flat.ledger.position = 0;
+                for ticks in (bid / 5 - 60)..=(ask / 5 + 60) {
+                    let admitted = s.fee_gate(&post(side, ticks, 3)).is_ok();
+                    assert_eq!(
+                        admitted,
+                        reducing_leg_is_worth_it(
+                            i128::from(side),
+                            i128::from(ticks) * 5,
+                            i128::from(bid),
+                            i128::from(ask),
+                            &s
+                        ),
+                        "maker {maker} book {bid}/{ask} side {side} price {ticks}"
+                    );
+                    // Opening is never easier than reducing at a passive price.
+                    let passive = if side > 0 {
+                        ticks * 5 < ask
+                    } else {
+                        ticks * 5 > bid
+                    };
+                    if passive && flat.fee_gate(&post(side, ticks, 3)).is_ok() {
+                        assert!(admitted, "maker {maker} side {side} price {ticks}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Review P10 (clock): one million pseudo-random kernel clocks from 0 to
+/// 30 days. Each one's delivered time is that instant, a record carrying
+/// only the seconds recovers the same nanosecond, and a review due at
+/// those seconds is due at exactly that clock.
+#[test]
+fn a_million_clocks_up_to_thirty_days_round_trip() {
+    for ns in clocks(0, 30 * DAY_NS, 1_000_000) {
+        let seconds = ns_seconds(ns);
+        assert!(same_instant(seconds, ns), "{ns}");
+        assert_eq!(seconds_ns(seconds).ok(), Some(ns), "{ns}");
+        assert_eq!(first_ns_at(seconds).ok(), Some(ns), "{ns}");
+    }
+}
