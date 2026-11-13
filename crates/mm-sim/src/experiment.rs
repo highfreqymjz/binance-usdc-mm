@@ -41,10 +41,10 @@ pub fn baselines() -> Vec<Box<dyn Strategy>> {
 }
 
 /// Paths per scenario when the runner is not told otherwise. At the
-/// runner's per-bound Bonferroni level the skewness-corrected bound's false
-/// rejection rate under skewness -2 is about 3.4x nominal at 40 paths and
-/// about 1.2x at 200 (see `stats`), so fewer paths than this overstate
-/// what the table shows.
+/// runner's per-bound Bonferroni level 0.05 / 187 the skewness-corrected
+/// bound's false-rejection rate under skewness -2 is 3.41 +- 0.02 times
+/// nominal at 40 paths, 1.68 +- 0.01 at 100 and 1.28 +- 0.01 at 200 (see
+/// `stats`), so fewer paths than this overstate what the table shows.
 pub const DEFAULT_PATHS: usize = 200;
 
 /// Paired comparisons each experiment reports (see `run_experiment`): the

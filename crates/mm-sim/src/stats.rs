@@ -7,14 +7,17 @@
 //! inflated by the left skew typical of market-making P&L (many small gains,
 //! rare large losses). The level is exact only for normal data; for skewed
 //! data it is approximate. Under H0 with skewness -2 (mean-zero 1 - Exp(1))
-//! and alpha = 0.05, independent simulations give false rejections of 13%
-//! at n = 5, 9% at n = 10, 7% at n = 20 and 6.0% at n = 40 (the plain t
-//! bound: 16%, 13%, 11%, 9%). The correction is weaker deeper in the tail:
-//! at the runner's per-bound Bonferroni level 0.05 / 153 (3.3e-4) the
-//! rate is about 3.4x nominal at n = 40, 1.9x at n = 100 and 1.2x at
-//! n = 200 (this crate's simulation, 1.5e6 / 6e5 / 6e5 samples; an
-//! independent one at the shallower 0.05 / 84 gave 2.7x, 1.5x, 1.15x), so
-//! the runner defaults to 200 paths and states the inflation it implies.
+//! and alpha = 0.05 the false-rejection rate is 12.8% at n = 5, 9.4% at
+//! n = 10, 7.2% at n = 20 and 6.0% at n = 40 (4e6 samples each, standard
+//! error under 0.02 points; an earlier independent simulation gave the
+//! plain t bound 16%, 13%, 11%, 9%). The correction is weaker deeper in the
+//! tail: at the runner's per-bound Bonferroni level 0.05 / 187 (2.7e-4)
+//! the rate is 3.41 +- 0.02 times nominal at n = 40, 1.68 +- 0.01 at
+//! n = 100 and 1.28 +- 0.01 at n = 200 (6e7, 4e7 and 3e7 samples); at the
+//! earlier level 0.05 / 153 it is 3.22, 1.64 and 1.26 (+- 0.01; an
+//! independent simulation gave 3.24, 1.67, 1.24 +- 0.03). The test
+//! `size_table` (ignored by default) reproduces every number here. So the
+//! runner defaults to 200 paths and states the inflation it implies.
 //!
 //! Not valid for rare large losses. When a path loses big with small
 //! probability (for example +1 with probability 0.95, -19 with 0.05), a
@@ -419,22 +422,22 @@ mod tests {
         1.0 - rng.exponential(1.0).unwrap()
     }
 
-    /// The runner reads every bound at the Bonferroni level 0.05 / 153.
+    /// The runner reads every bound at the Bonferroni level 0.05 / 187.
     /// At that tail level the skewness correction is not enough for few
-    /// paths: under H0 with skewness -2 the rate at n = 40 is about 3.4x
-    /// nominal (1.5e6 samples in release: 3.43 +- 0.08; an independent
-    /// simulation gave 2.7x at 0.05 / 84), so 153 bounds could give up to
-    /// about 17% family-wise, not 5%. At n = 200 it is about 1.2x (6e5
-    /// samples: 1.22 +- 0.08). The runner's default path count is 200.
+    /// paths: under H0 with skewness -2 the rate at n = 40 is 3.41 +- 0.02
+    /// times nominal (`size_table`, 6e7 samples), so 187 bounds could give
+    /// up to about 17% family-wise, not 5%. At n = 200 it is 1.28 +- 0.01
+    /// (3e7 samples), about 6.4% family-wise. The runner's default path
+    /// count is 200.
     #[test]
     fn size_at_the_family_level_needs_many_paths() {
-        let alpha = 0.05 / 153.0;
+        let alpha = 0.05 / 187.0;
         let few = size(40, alpha, 120_000, 11, left_skewed);
         assert!(few > 2.0 * alpha, "n = 40: {few} vs {alpha}");
         let many = size(
             crate::experiment::DEFAULT_PATHS,
             alpha,
-            60_000,
+            300_000,
             12,
             left_skewed,
         );
@@ -458,6 +461,114 @@ mod tests {
         };
         let rate = size(40, 0.05, 20_000, 13, rare);
         assert!(rate > 0.1, "{rate}");
+    }
+
+    /// Rejections and zero-variance samples under H0 at level `alpha` with
+    /// `n` samples from `draw`, over `threads x per_thread` samples run in
+    /// parallel, each thread on its own seed: (rejections, zero-variance
+    /// samples, total).
+    fn size_parallel(
+        n: usize,
+        alpha: f64,
+        threads: u64,
+        per_thread: usize,
+        seed: u64,
+        draw: fn(&mut Random) -> f64,
+    ) -> (u64, u64, u64) {
+        let q = t_quantile(1.0 - alpha, (n - 1) as f64).unwrap();
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let mut rng = Random::new(
+                        (seed ^ (t + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                            .wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                    );
+                    let (mut rejects, mut flat) = (0u64, 0u64);
+                    let mut x = vec![0.0; n];
+                    for _ in 0..per_thread {
+                        for v in x.iter_mut() {
+                            *v = draw(&mut rng);
+                        }
+                        match bound_from(summarize(&x).unwrap(), q).unwrap() {
+                            Conclusion::Bound {
+                                reject_nonpositive, ..
+                            } => rejects += u64::from(reject_nonpositive),
+                            Conclusion::Inconclusive { .. } => flat += 1,
+                        }
+                    }
+                    (rejects, flat)
+                })
+            })
+            .collect();
+        let (mut r, mut f) = (0, 0);
+        for h in handles {
+            let (a, b) = h.join().unwrap();
+            r += a;
+            f += b;
+        }
+        (r, f, threads * per_thread as u64)
+    }
+
+    /// The measurements the documentation quotes, with their standard
+    /// errors; slow, so ignored by default. Reproduce with
+    /// `cargo test --release -p mm-sim --lib -- --ignored --nocapture size_table`
+    /// (about a minute on five threads). Each line is checked against the
+    /// quoted value within four standard errors; `MM_SIM_SIZE_SCALE`
+    /// scales the sample counts and turns the checks off.
+    #[test]
+    #[ignore]
+    fn size_table() {
+        let scaled: Option<f64> = std::env::var("MM_SIM_SIZE_SCALE")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let scale = scaled.unwrap_or(1.0);
+        let threads = 5;
+        let per = |total: f64| ((total * scale) as usize / threads as usize).max(1);
+        let check = |label: &str, rate: f64, total: u64, alpha: f64, quoted: f64| {
+            let se = (rate * (1.0 - rate) / total as f64).sqrt();
+            let (ratio, ratio_se) = (rate / alpha, se / alpha);
+            println!(
+                "{label}: rate {rate:.6} +- {se:.6} ({ratio:.3} +- {ratio_se:.3} x nominal) over {total} samples; quoted {quoted}"
+            );
+            if scaled.is_none() {
+                assert!(
+                    (ratio - quoted).abs() < 4.0 * ratio_se + 1e-12,
+                    "{label}: {ratio} vs quoted {quoted}"
+                );
+            }
+        };
+        let left = left_skewed as fn(&mut Random) -> f64;
+        // Skewness -2 at the 5% level.
+        for (n, quoted, seed) in [
+            (5, 0.128, 21),
+            (10, 0.094, 22),
+            (20, 0.072, 23),
+            (40, 0.060, 24),
+        ] {
+            let (r, _, t) = size_parallel(n, 0.05, threads, per(4e6), seed, left);
+            check(
+                &format!("skew -2, alpha 0.05, n {n}"),
+                r as f64 / t as f64,
+                t,
+                1.0,
+                quoted,
+            );
+        }
+        // Skewness -2 at the runner's level 0.05 / 187 and at 0.05 / 153.
+        for (level, quotes) in [(187.0, [3.41, 1.68, 1.28]), (153.0, [3.22, 1.64, 1.26])] {
+            let alpha = 0.05 / level;
+            for ((n, total), quoted) in [(40, 6e7), (100, 4e7), (200, 3e7)].into_iter().zip(quotes)
+            {
+                let (r, _, t) = size_parallel(n, alpha, threads, per(total), 31 + n as u64, left);
+                check(
+                    &format!("skew -2, alpha 0.05/{level}, n {n}"),
+                    r as f64 / t as f64,
+                    t,
+                    alpha,
+                    quoted,
+                );
+            }
+        }
     }
 
     #[test]
