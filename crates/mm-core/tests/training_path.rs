@@ -205,3 +205,76 @@ fn offline_per_batch_log_likelihood_equals_the_live_kernel() {
         offline.log_likelihood
     );
 }
+
+#[test]
+fn a_program_fit_improves_the_held_out_likelihood_over_its_template() {
+    use mm_core::joint::{
+        fitting::{FITTED, ProgramFitRequest, fit_program},
+        numeric::FitOptions,
+        observed_training::{Constraint, RateField, Transition},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::create(&dir.path().join("wal"), config(), 1 << 22).unwrap();
+    let mut program: Program =
+        serde_json::from_str(include_str!("../../../examples/observed-local-model.json")).unwrap();
+    program.identity = engine.state().config.contract.identity.clone();
+    // Events every 0.1 s: rate 10, far from the template's 1 and 3.
+    let received = (1..=200)
+        .map(|i| Received {
+            end: i as f64 * 0.1,
+            flow: "keep".into(),
+            label: Some("public_batch".into()),
+            features: vec![],
+        })
+        .collect();
+    let data = vec![Sequence {
+        initial: State {
+            mode: 0,
+            coordinates: vec![0.5],
+        },
+        start: 0.0,
+        received,
+        observation: vec![],
+        initial_features: vec![],
+    }];
+    let field = |source, destination| RateField {
+        constraint: Constraint::Nonnegative,
+        mode: 0,
+        flow: "keep".into(),
+        transition: Transition::Received {
+            label: "public_batch".into(),
+            source,
+            destination,
+        },
+        coefficient: None,
+    };
+    let fit = fit_program(&ProgramFitRequest {
+        program,
+        data,
+        parameters: vec![field(0, 0), field(1, 1)],
+        propagation: options(),
+        maximum_intervals: 1000,
+        options: FitOptions {
+            iterations: 200,
+            initial_step: 0.5,
+            parameter_tolerance: 1e-3,
+            objective_tolerance: 0.0,
+        },
+        ridge: 0.0,
+        holdout_fraction: 0.25,
+    })
+    .unwrap();
+    assert_eq!(fit.status, FITTED);
+    assert_eq!((fit.train_records, fit.holdout_records), (150, 50));
+    let (fitted, template) = (
+        fit.holdout_log_likelihood.unwrap(),
+        fit.holdout_template_log_likelihood.unwrap(),
+    );
+    assert!(
+        fitted > template + 10.0,
+        "fitted {fitted}, template {template}"
+    );
+    let labels = &fit.holdout_labels["public_batch"];
+    assert_eq!(labels.observed, 50);
+    assert!((labels.expected - 50.0).abs() < 1e-9);
+}

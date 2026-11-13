@@ -173,10 +173,22 @@ pub struct RateField {
 }
 impl RateField {
     fn field<'a>(&self, model: &'a mut Model) -> Result<&'a mut f64> {
-        let flow = model
+        let flows = &mut model
             .modes
             .get_mut(self.mode)
-            .and_then(|m| m.flows.iter_mut().find(|f| f.id == self.flow))
+            .ok_or("unknown fitted local flow")?
+            .flows;
+        self.field_in(flows)
+    }
+    /// The addressed parameter among the flows of mode `self.mode` (of a
+    /// compiled model or of a compiler program before its attachments).
+    pub fn field_in<'a>(
+        &self,
+        flows: &'a mut [super::belief_qvi::FlowSpec],
+    ) -> Result<&'a mut f64> {
+        let flow = flows
+            .iter_mut()
+            .find(|f| f.id == self.flow)
             .ok_or("unknown fitted local flow")?;
         let (matrix, source, destination) = match &self.transition {
             Transition::Scheduled {

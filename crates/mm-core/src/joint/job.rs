@@ -41,6 +41,22 @@ pub enum Job {
         rows: Vec<super::evidence::FillCalibrationRow>,
         seed: u64,
     },
+    /// Drift/variance of one feature (audit A3).
+    FitDiffusion {
+        request: super::fitting::DiffusionRequest,
+    },
+    /// Exponential Hawkes parameters of marked channels (audit A3).
+    FitHawkes {
+        request: Box<super::fitting::HawkesRequest>,
+    },
+    /// Delay hazard; without samples the prior is returned as `no_data`.
+    FitLatency {
+        request: Box<super::fitting::LatencyRequest>,
+    },
+    /// Observed rate fields fitted through the compiler program.
+    FitProgram {
+        request: Box<super::fitting::ProgramFitRequest>,
+    },
 }
 impl Job {
     pub fn run(self) -> Result<serde_json::Value> {
@@ -60,6 +76,10 @@ impl Job {
             Self::MarginalLots { scenarios, maximum_lots } => serde_json::to_value(super::evidence::marginal_lots(&scenarios, maximum_lots)?),
             Self::EconomicReport { windows } => serde_json::to_value(super::evidence::report(&windows)?),
             Self::CalibrateOutcomes { rows, seed } => serde_json::to_value(super::evidence::calibrate(&rows, seed)?),
+            Self::FitDiffusion { request } => serde_json::to_value(super::fitting::fit_diffusion(&request)?),
+            Self::FitHawkes { request } => serde_json::to_value(super::fitting::fit_hawkes(&request)?),
+            Self::FitLatency { request } => serde_json::to_value(super::fitting::fit_latency(&request)?),
+            Self::FitProgram { request } => serde_json::to_value(super::fitting::fit_program(&request)?),
         }.map_err(|e| e.to_string())
     }
 }
