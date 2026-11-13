@@ -1278,15 +1278,33 @@ fn e2e_fault_unconverged_recovery_latches_a_bounded_halt_then_clears_unverified_
         "{abandoned}\n{}",
         finished.diagnostics
     );
-    // Each retry waits at least the doubled delay (lower bounds only).
-    let at: Vec<u64> = lines
+    // Each retry waits at least the doubled delay (lower bounds only),
+    // measured at the double: the next cycle's open-orders read arrives at
+    // least the delay after the failed one did (the delay runs from the
+    // moment the service saw that failure, after its arrival). The runlog
+    // times used before carry each record's own write lag, which made a
+    // 3200 ms delay look like 3199 ms on a slow runner (CI run
+    // 43201821023). 2 ms + 0.1 % allow for millisecond truncation and the
+    // wall clock's slew against the monotonic one the delay is kept on.
+    let at: Vec<u64> = finished
+        .venue
+        .log()
         .iter()
-        .filter(|l| l["reason"] == "recovery_abandoned")
-        .map(|l| l["wall_ms"].as_u64().unwrap())
+        .filter(|l| l.method == "GET" && l.path == "/fapi/v1/openOrders")
+        .map(|l| l.at_ms)
         .collect();
-    for (k, pair) in at.windows(2).enumerate() {
+    assert!(
+        at.len() > MAXIMUM_UNCONVERGED_CYCLES as usize,
+        "{at:?}\n{}",
+        finished.diagnostics
+    );
+    for (k, pair) in at[..=MAXIMUM_UNCONVERGED_CYCLES as usize]
+        .windows(2)
+        .enumerate()
+    {
+        let delay = 100u64 << k;
         assert!(
-            pair[1] - pair[0] >= 100 << k,
+            pair[1] - pair[0] + 2 + delay / 1_000 >= delay,
             "retry {k} after {} ms\n{}",
             pair[1] - pair[0],
             finished.diagnostics
