@@ -180,12 +180,15 @@ pub struct ErrorEstimation {
     pub structural: DeclaredBound,
     pub event_tail: DeclaredBound,
 }
-/// Error budget of `value` (a solution of `model` under `options`): the
-/// numerical terms re-solve the same model, the others are declared.
+/// Error budget of `value` (a solution of `model` under `options`, decided
+/// online with review bound `maximum_review_seconds`): the numerical terms
+/// re-solve the same model, the online step term re-evaluates the online
+/// hold values with split substeps, the others are declared.
 pub fn estimate_errors(
     model: &Model,
     value: &qvi::ValueFunction,
     options: &qvi::Options,
+    maximum_review_seconds: f64,
     estimation: &ErrorEstimation,
 ) -> Result<qvi::ErrorBudget> {
     use qvi::{ErrorSource, ErrorTerm};
@@ -290,6 +293,22 @@ pub fn estimate_errors(
             },
         }
     };
+    // Online step: the hold integral is exact for the released value (see
+    // `qvi::ValueFunction::decide`); what splitting the substeps changes is
+    // the freezing of time-dependent coefficients, a first-order effect
+    // estimated with the same Richardson factor as the time step.
+    let (observed, compared) = value
+        .online_step_change(model, maximum_review_seconds)?
+        .ok_or("online step error estimate unavailable: no supported state")?;
+    let online_step = ErrorTerm {
+        money: richardson * observed,
+        source: ErrorSource::OnlineStepHalving {
+            maximum_review_seconds,
+            compared_points: compared,
+            observed_change: observed,
+            factor: richardson,
+        },
+    };
     let budget = qvi::ErrorBudget {
         interpolation: Some(interpolation),
         time_discretization: Some(time_discretization),
@@ -299,6 +318,7 @@ pub fn estimate_errors(
         statistical: Some(estimation.statistical.term()),
         structural: Some(estimation.structural.term()),
         event_tail: Some(estimation.event_tail.term()),
+        online_step: Some(online_step),
     };
     budget.validate()?;
     Ok(budget)
@@ -693,6 +713,7 @@ impl Program {
             &compiled.artifact.model,
             &compiled.artifact.value,
             &self.numerical,
+            self.maximum_review_seconds,
             estimation,
         )?;
         compiled.artifact.validate()?;

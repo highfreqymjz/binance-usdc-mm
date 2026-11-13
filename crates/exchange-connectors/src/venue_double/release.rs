@@ -76,6 +76,7 @@ pub(crate) fn test_only_error_budget(money: f64) -> mm_core::joint::qvi::ErrorBu
         statistical: term(),
         structural: term(),
         event_tail: term(),
+        online_step: term(),
     }
 }
 

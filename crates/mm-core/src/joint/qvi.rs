@@ -120,6 +120,14 @@ pub struct ErrorBudget {
     /// Error from truncating the random number of events in a fixed physical
     /// horizon (the certificate's `event_tail`), in the same money budget.
     pub event_tail: Option<ErrorTerm>,
+    /// Error of the online decision step beyond the value error: the wait
+    /// candidate is the exact hold integral for the released (piecewise
+    /// linear in time) value (`ValueFunction::decide`), so what remains is
+    /// the freezing of time-dependent generator coefficients over a
+    /// substep, measured by splitting every substep
+    /// ([`ErrorSource::OnlineStepHalving`]).
+    #[serde(default)]
+    pub online_step: Option<ErrorTerm>,
 }
 /// One error term: an upper estimate in money and where it came from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,6 +164,16 @@ pub enum ErrorSource {
     /// axes are complete by construction), and the change is zero.
     TruncationExtension {
         extended_axes: Vec<usize>,
+        compared_points: usize,
+        observed_change: f64,
+        factor: f64,
+    },
+    /// The online hold values at every mesh node and sampled slice times,
+    /// held for the review bound, recomputed with every substep split in
+    /// two (`ValueFunction::online_step_change`); `money = factor *
+    /// observed_change`.
+    OnlineStepHalving {
+        maximum_review_seconds: f64,
         compared_points: usize,
         observed_change: f64,
         factor: f64,
@@ -211,6 +229,17 @@ impl ErrorTerm {
                 }
                 measured(*compared_points, *observed_change, *factor, false)
             }
+            ErrorSource::OnlineStepHalving {
+                maximum_review_seconds,
+                compared_points,
+                observed_change,
+                factor,
+            } => {
+                if !maximum_review_seconds.is_finite() || *maximum_review_seconds <= 0.0 {
+                    return Err("invalid online review bound".into());
+                }
+                measured(*compared_points, *observed_change, *factor, false)
+            }
             ErrorSource::TruncationExtension {
                 extended_axes,
                 compared_points,
@@ -253,9 +282,10 @@ impl ErrorBudget {
             statistical: None,
             structural: None,
             event_tail: None,
+            online_step: None,
         }
     }
-    pub fn terms(&self) -> [(&'static str, &Option<ErrorTerm>); 8] {
+    pub fn terms(&self) -> [(&'static str, &Option<ErrorTerm>); 9] {
         [
             ("interpolation", &self.interpolation),
             ("time_discretization", &self.time_discretization),
@@ -265,6 +295,7 @@ impl ErrorBudget {
             ("statistical", &self.statistical),
             ("structural", &self.structural),
             ("event_tail", &self.event_tail),
+            ("online_step", &self.online_step),
         ]
     }
     pub fn unknown_terms(&self) -> Vec<&'static str> {
@@ -595,6 +626,34 @@ pub fn project_posterior_prefix(prefix: &mut [f64]) -> Result<()> {
         return Err("posterior prefix projection did not converge".into());
     }
     Ok(())
+}
+/// (e^{−x}, E(x), P(x)) with E(x) = (1 − e^{−x})/x = ∫_0^1 e^{−xv} dv and
+/// P(x) = (1 − e^{−x}(1 + x))/x² = ∫_0^1 v·e^{−xv} dv, for x ≥ 0 (E(0) = 1,
+/// P(0) = 1/2). Below x = 1/2, P comes from its alternating series
+/// Σ_n (−1)^n (n+1)/(n+2)! xⁿ (terms decrease, so the error is below the
+/// first omitted term, < 10^-17 at the stop); above, the closed forms
+/// lose at most a few ulps relative to their O(1/x) values.
+fn exponential_weights(x: f64) -> (f64, f64, f64) {
+    if x <= 0.0 {
+        return (1.0, 1.0, 0.5);
+    }
+    let decay = (-x).exp();
+    let e = -(-x).exp_m1() / x;
+    let p = if x < 0.5 {
+        let mut sum = 0.0;
+        let mut term: f64 = 0.5; // n = 0: 1/2!
+        let mut n = 0.0;
+        while term.abs() > 1e-18 {
+            sum += term;
+            // term_{n+1} / term_n = −x (n+2)/((n+1)(n+3))
+            term *= -x * (n + 2.0) / ((n + 1.0) * (n + 3.0));
+            n += 1.0;
+        }
+        sum
+    } else {
+        (-(-x).exp_m1() - x * decay) / (x * x)
+    };
+    (decay, e, p)
 }
 fn finite(x: f64) -> Result<f64> {
     if x.is_finite() {
@@ -1157,9 +1216,197 @@ impl ValueFunction {
             Ok(None)
         }
     }
+    /// Value of holding each continuous flow at `state` from `time` until
+    /// `until` or its first generator event, then acting optimally: the
+    /// candidate value of `Choice::Wait(id)` with review time `until`.
+    /// `None` where some value it needs is outside the released support.
+    ///
+    /// Derivation (audit T06 defect 1, qvi.rs:841). Under the flow's
+    /// Markov-chain generator at the frozen center s (total exit rate Λ,
+    /// reward rate r including Σλ_j·w_j, destinations y_j with rates λ_j,
+    /// Σλ_j = Λ) the hold value H solves the linear ODE
+    ///   −H'(τ) = r + Σ_j λ_j (V(τ, y_j) − H(τ)),  H(until) = V(until, s),
+    /// i.e. H(τ) = e^{−Λh}H(τ+h) + ∫_0^h e^{−Λu}(r + g(τ+u)) du with
+    /// g = Σ_j λ_j V(·, y_j). The released V̂ is linear in time between
+    /// slices, so on a substep [τ_k, τ_{k+1}] containing no slice time
+    /// g(τ_k + u) = g_k + (g_{k+1} − g_k)·u/h exactly and, with x = Λh,
+    ///   H_k = e^{−x}H_{k+1} + h·E(x)·(r + g_k) + h·P(x)·(g_{k+1} − g_k),
+    ///   E(x) = (1 − e^{−x})/x,  P(x) = (1 − e^{−x}(1 + x))/x²,
+    /// is the exact solution for V̂ (no truncation error, for any x).
+    /// Substeps are the slice times inside (time, until); coefficients are
+    /// evaluated at each substep's earlier end, the convention of the
+    /// offline step. The update is monotone and stable for every step: the
+    /// weights e^{−x}, Λh·(E − P) on g_k and Λh·P on g_{k+1} are
+    /// nonnegative (E ≥ P since ∫_0^h e^{−Λu}(1 − u/h) du ≥ 0) and sum to
+    /// e^{−x} + 1 − e^{−x} = 1. Hence |H[V̂] − H[V]| ≤ sup|V̂ − V|: the
+    /// candidate inherits the value budget, plus the coefficient-freezing
+    /// error measured by `online_step_change` (zero when the generator
+    /// does not depend on time). The former single explicit Euler step
+    /// (1 − Λ·dt)·V + dt·(r + Σλ_jV_j) with Λ·dt up to 0.9 had local error
+    /// ½(Λ·dt)²·osc V outside the budget.
+    ///
+    /// `split` halves every substep (used only to measure that error).
+    fn hold_values(
+        &self,
+        model: &impl InformationModel,
+        version: &str,
+        time: f64,
+        state: &State,
+        until: f64,
+        split: bool,
+    ) -> Result<Vec<(String, Option<f64>)>> {
+        if !(until > time) {
+            return Err("online QVI step underflow".into());
+        }
+        let tolerance = 8.0 * f64::EPSILON * time.abs().max(until.abs()).max(1.0);
+        let mut grid = vec![time];
+        for slice in self.slices.iter().rev() {
+            if slice.time > time + tolerance && slice.time < until - tolerance {
+                grid.push(slice.time);
+            }
+        }
+        grid.push(until);
+        if split {
+            let mut halved = Vec::with_capacity(2 * grid.len());
+            for w in grid.windows(2) {
+                halved.push(w[0]);
+                let mid = w[0] + (w[1] - w[0]) / 2.0;
+                if mid > w[0] && mid < w[1] {
+                    halved.push(mid);
+                }
+            }
+            halved.push(until);
+            grid = halved;
+        }
+        let supported = |value: Result<f64>| -> Result<Option<f64>> {
+            match value {
+                Ok(v) => Ok(Some(v)),
+                Err(error) if error.contains("value support") => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        // Generator rows of every flow at each substep's earlier end.
+        let mut rows: Vec<std::collections::BTreeMap<String, Row>> = Vec::new();
+        // Candidate order is the model's flow order at `time` (it breaks
+        // ties between non-baseline candidates).
+        let mut order = Vec::new();
+        for &at in &grid[..grid.len() - 1] {
+            let mut map = std::collections::BTreeMap::new();
+            for flow in model.flows(at, state)? {
+                match row(&self.domain, state, flow, self.domain.maximum_nodes) {
+                    Ok(r) => {
+                        if rows.is_empty() {
+                            order.push(r.id.clone());
+                        }
+                        map.insert(r.id.clone(), r);
+                    }
+                    Err(error) if unsupported_operator(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            rows.push(map);
+        }
+        let center = supported(self.value(until, state, version))?;
+        let mut result = Vec::new();
+        for id in &order {
+            let mut hold = center;
+            for k in (0..grid.len() - 1).rev() {
+                let Some(h_next) = hold else { break };
+                let Some(r) = rows[k].get(id) else {
+                    hold = None;
+                    break;
+                };
+                let (start, finish) = (grid[k], grid[k + 1]);
+                let h = finish - start;
+                let mut g = [0.0, 0.0];
+                let mut inside = true;
+                for (intensity, destination) in &r.destinations {
+                    for (slot, at) in [start, finish].into_iter().enumerate() {
+                        match supported(self.value(at, destination, version))? {
+                            Some(v) => g[slot] += intensity * v,
+                            None => inside = false,
+                        }
+                    }
+                    if !inside {
+                        break;
+                    }
+                }
+                if !inside {
+                    hold = None;
+                    break;
+                }
+                let x = r.rate * h;
+                let (decay, e, p) = exponential_weights(x);
+                hold = Some(finite(
+                    decay * h_next + h * e * (r.reward + g[0]) + h * p * (g[1] - g[0]),
+                )?);
+            }
+            result.push((id.clone(), hold));
+        }
+        Ok(result)
+    }
+    /// Largest change of the online hold values when every substep of
+    /// `hold_values` is split at its midpoint, over every mesh node and up
+    /// to 64 slice times (evenly spaced, the earliest included), each held
+    /// for `review` seconds (or to the end). For V̂ linear in time the
+    /// update is exact, so the change measures only rounding and the
+    /// freezing of time-dependent generator coefficients over a substep
+    /// (zero, up to rounding, for a time-independent generator). `None`
+    /// when nothing was compared.
+    pub fn online_step_change(
+        &self,
+        model: &impl InformationModel,
+        review: f64,
+    ) -> Result<Option<(f64, usize)>> {
+        if !review.is_finite() || review <= 0.0 {
+            return Err("invalid online review bound".into());
+        }
+        let version = model.version()?;
+        if version != self.model_version {
+            return Err("stale HJB-QVI model version".into());
+        }
+        let end = self.slices.first().ok_or("empty QVI value")?.time;
+        let times: Vec<f64> = self.slices[1..].iter().map(|s| s.time).collect();
+        let samples = 64.min(times.len());
+        let mut largest: f64 = 0.0;
+        let mut compared = 0;
+        let nodes = self.domain.nodes()?;
+        for j in 0..samples {
+            // Evenly spaced indices, the last (earliest) slice included.
+            let index = if samples == 1 {
+                times.len() - 1
+            } else {
+                j * (times.len() - 1) / (samples - 1)
+            };
+            let time = times[index];
+            let until = (time + review).min(end);
+            if until <= time {
+                continue;
+            }
+            for state in &nodes {
+                if !model.viable(time, state, false)? || model.boundary(time, state)?.is_some() {
+                    continue;
+                }
+                match self.value(time, state, &version) {
+                    Ok(_) => {}
+                    Err(error) if error.contains("value support") => continue,
+                    Err(error) => return Err(error),
+                }
+                let coarse = self.hold_values(model, &version, time, state, until, false)?;
+                let fine = self.hold_values(model, &version, time, state, until, true)?;
+                for ((_, a), (_, b)) in coarse.iter().zip(&fine) {
+                    if let (Some(a), Some(b)) = (a, b) {
+                        largest = largest.max(finite((a - b).abs())?);
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        Ok((compared > 0).then_some((largest, compared)))
+    }
     /// Recompute the maximization at the actual continuous state, instead of
-    /// rounding to a neighboring mesh policy. Waiting uses the same positive
-    /// generator stencil and interpolated future value as backward solution.
+    /// rounding to a neighboring mesh policy. Waiting is valued by the exact
+    /// hold integral of `hold_values` over the review step.
     ///
     /// Decision gate (design 7.5): every candidate is valued under the same
     /// stencil, step and information state, and paired with the released
@@ -1205,52 +1452,24 @@ impl ValueFunction {
                 epsilon_a: None,
             });
         }
-        let flows = model.flows(time, state)?;
         let batches = model.batches(time, state)?;
-
-        let mut rows = Vec::new();
-        let mut rate: f64 = 0.0;
-        for flow in flows {
-            let r = match row(&self.domain, state, flow, self.domain.maximum_nodes) {
-                Ok(row) => row,
-                Err(error) if unsupported_operator(&error) => continue,
-                Err(error) => return Err(error),
-            };
-            rate = rate.max(r.rate);
-            rows.push(r);
-        }
-        let dt =
-            maximum_step
-                .min(end - time)
-                .min(if rate > 0.0 { 0.9 / rate } else { maximum_step });
+        // The review step no longer depends on the generator rates (nor on
+        // the distance of an off-mesh state to its next node, audit
+        // qvi.rs:335): the hold value below is exact for any step.
+        let dt = maximum_step.min(end - time);
         if dt <= 0.0 || time + dt == time {
             return Err("online QVI step underflow".into());
         }
-        let center = self.value(time + dt, state, &version);
 
-        // (choice, value, next review, supported) of every candidate, valued
-        // under the same stencil, dt and information state so that common
-        // numerical error cancels in pairing.
+        // (choice, value, next review, supported) of every candidate.
         let mut candidates: Vec<(Choice, f64, f64, bool)> = Vec::new();
-        for r in rows {
-            let center = match &center {
-                Ok(v) => *v,
-                Err(error) if error.contains("value support") => continue,
-                Err(error) => return Err(error.clone()),
-            };
-            let mut candidate = (1.0 - dt * r.rate) * center + dt * r.reward;
-            let mut supported = true;
-            for (intensity, destination) in r.destinations {
-                match self.value(time + dt, &destination, &version) {
-                    Ok(next) => candidate += dt * intensity * next,
-                    Err(error) if error.contains("value support") => {
-                        supported = false;
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            candidates.push((Choice::Wait(r.id), candidate, time + dt, supported));
+        for (id, value) in self.hold_values(model, &version, time, state, time + dt, false)? {
+            candidates.push((
+                Choice::Wait(id),
+                value.unwrap_or(f64::NAN),
+                time + dt,
+                value.is_some(),
+            ));
         }
         for batch in batches {
             if batch.duration > maximum_step {
@@ -1652,6 +1871,138 @@ mod tests {
         };
         let row = super::row(&domain, &state, flow, 16).unwrap();
         assert!((row.rate - 0.2).abs() < 1e-9, "{}", row.rate);
+    }
+
+    /// Two modes: quoting (mode 0) earns `running` and is filled at rate
+    /// `fill` (wealth `spread`, then mode 1); mode 1 earns `after`.
+    struct Fill {
+        running: f64,
+        fill: f64,
+        spread: f64,
+        after: f64,
+    }
+    impl InformationModel for Fill {
+        fn version(&self) -> Result<String> {
+            Ok("fill".into())
+        }
+        fn terminal(&self, _: f64, _: &State) -> Result<f64> {
+            Ok(0.0)
+        }
+        fn boundary(&self, _: f64, _: &State) -> Result<Option<f64>> {
+            Ok(None)
+        }
+        fn flows(&self, _: f64, state: &State) -> Result<Vec<Flow>> {
+            let (wealth_rate, jumps) = if state.mode == 0 {
+                (
+                    self.running,
+                    vec![Jump {
+                        intensity: self.fill,
+                        destination: State {
+                            mode: 1,
+                            coordinates: state.coordinates.clone(),
+                        },
+                        wealth_change: self.spread,
+                    }],
+                )
+            } else {
+                (self.after, vec![])
+            };
+            Ok(vec![Flow {
+                id: "keep".into(),
+                drift: vec![0.0],
+                variance: vec![0.0],
+                jumps,
+                wealth_rate,
+            }])
+        }
+        fn interventions(&self, _: f64, _: &State) -> Result<Vec<Intervention>> {
+            Ok(vec![])
+        }
+        fn intervention_rank(&self, _: &State) -> Result<u64> {
+            Ok(0)
+        }
+    }
+    fn fill_value(model: &Fill) -> ValueFunction {
+        solve(
+            model,
+            &Domain {
+                axes: vec![vec![0.0, 1.0]],
+                modes: 2,
+                simplex_prefix: 0,
+                maximum_nodes: 16,
+            },
+            &Options {
+                start: 0.0,
+                end: 1.0,
+                time_step: 0.01,
+                maximum_steps: 10_000,
+                maximum_actions: 4,
+                maximum_branches: 4,
+                cfl: 0.5,
+            },
+        )
+        .unwrap()
+    }
+
+    /// The online wait candidate is the hold integral
+    ///   H = e^{−λd}V̂(t+d, s) + ∫_0^d e^{−λu}(r + λ(w + V̂(t+u, y))) du
+    /// over the released value V̂, for a review step d with λd = 1 (where a
+    /// single explicit step is off by ½(λd)²·osc V). The integral is
+    /// computed here independently by composite Simpson on V̂; a 5 % bias
+    /// in the step reward r·d (3.75e-3 here) is 10^5 times the tolerance.
+    #[test]
+    fn the_online_wait_value_is_the_exact_hold_integral_of_the_released_value() {
+        let model = Fill {
+            running: 0.3,
+            fill: 4.0,
+            spread: 1.0,
+            after: 0.2,
+        };
+        let value = fill_value(&model);
+        let version = model.version().unwrap();
+        let (t, d) = (0.203, 0.25);
+        let s = State {
+            mode: 0,
+            coordinates: vec![0.5],
+        };
+        let y = State {
+            mode: 1,
+            coordinates: vec![0.5],
+        };
+        let never = |_: &str| Ok(false);
+        let decision = value
+            .decide(
+                &model,
+                t,
+                &s,
+                d,
+                &Gate {
+                    baseline: "keep",
+                    epsilon_difference: None,
+                    increases_risk: &never,
+                },
+            )
+            .unwrap();
+        assert_eq!(decision.next_review, t + d);
+        let lambda = model.fill;
+        let integrand = |u: f64| {
+            (-lambda * u).exp()
+                * (model.running
+                    + lambda * (model.spread + value.value(t + u, &y, &version).unwrap()))
+        };
+        let n = 20_000;
+        let h = d / n as f64;
+        let mut integral = integrand(0.0) + integrand(d);
+        for k in 1..n {
+            integral += integrand(k as f64 * h) * if k % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        integral *= h / 3.0;
+        let exact = (-lambda * d).exp() * value.value(t + d, &s, &version).unwrap() + integral;
+        assert!(
+            (decision.value - exact).abs() < 1e-9,
+            "decide {} vs hold integral {exact}",
+            decision.value
+        );
     }
 
     /// Off the lattice the stencil is a probability law on simplex vertices

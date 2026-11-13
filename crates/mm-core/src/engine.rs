@@ -49,7 +49,9 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `Config::fee_gate` may carry an `adverse_selection` admission table
 ///   and the continuous `Artifact` an `adverse_selection_sha256` (audit
 ///   C3; the same batch, so the version stays 9).
-pub const STATE_VERSION: u32 = 9;
+/// - 10: `qvi::ErrorBudget` carries an `online_step` term (source
+///   `OnlineStepHalving`) for the online hold step.
+pub const STATE_VERSION: u32 = 10;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 

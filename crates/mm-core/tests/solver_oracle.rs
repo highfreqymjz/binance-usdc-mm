@@ -18,9 +18,9 @@
 //!
 //! Compared, per problem:
 //! - value: max |V̂ − V| over every released slice time and every mesh node
-//!   and mesh midpoint, against the sum B_num of the three error terms the
+//!   and mesh midpoint, against the sum B_num of the four error terms the
 //!   release computes (interpolation + time_discretization +
-//!   state_truncation). The five declared terms (statistical, structural,
+//!   state_truncation + online_step). The five declared terms (statistical, structural,
 //!   action_restriction, belief_compression, event_tail) are zero by
 //!   construction here (the reference uses exactly the production law,
 //!   action set and belief) and are declared at 1e-12 only because the type
@@ -115,7 +115,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 struct Released {
     artifact: Artifact,
     budget: ErrorBudget,
-    /// interpolation + time_discretization + state_truncation.
+    /// interpolation + time_discretization + state_truncation + online_step.
     numerical: f64,
     /// Every term (what the gate uses).
     total: f64,
@@ -134,6 +134,7 @@ fn release(program: &Program) -> Released {
         &artifact.model,
         &artifact.value,
         &program.numerical,
+        program.maximum_review_seconds,
         &ErrorEstimation {
             maximum_nodes: 1 << 22,
             action_restriction: declared(),
@@ -149,7 +150,8 @@ fn release(program: &Program) -> Released {
     let money = |t: &Option<qvi::ErrorTerm>| t.as_ref().unwrap().money;
     let numerical = money(&budget.interpolation)
         + money(&budget.time_discretization)
-        + money(&budget.state_truncation);
+        + money(&budget.state_truncation)
+        + money(&budget.online_step);
     let total = budget.total().unwrap();
     Released {
         artifact,
@@ -818,10 +820,11 @@ fn report_budget(name: &str, r: &Released) {
     let money = |t: &Option<qvi::ErrorTerm>| t.as_ref().unwrap().money;
     println!(
         "{name}: budget interpolation={:.3e} time_discretization={:.3e} state_truncation={:.3e} \
-         numerical_sum={:.3e} total(with 5 declared x {DECLARED:e})={:.3e}",
+         online_step={:.3e} numerical_sum={:.3e} total(with 5 declared x {DECLARED:e})={:.3e}",
         money(&r.budget.interpolation),
         money(&r.budget.time_discretization),
         money(&r.budget.state_truncation),
+        money(&r.budget.online_step),
         r.numerical,
         r.total
     );
@@ -1030,11 +1033,6 @@ fn b_policy_regret(review: f64) -> (Released, f64) {
 }
 
 #[test]
-#[ignore = "T06 defect: at the release review bound (0.1 s) decide values the keep candidate \
-            with one explicit step of rate·d = 0.6; that error (up to 2.7e-2) is not in the \
-            error budget (7.2e-3), so a decision is wrong where the reference gap (1.7e-2) \
-            exceeds the gate's 2B (1.4e-2): t=2.75, q=0, both quotes resting, one slot left, \
-            cancel_bid chosen, keep is better"]
 fn problem_b_decisions_at_the_release_review_bound_stay_within_the_budget() {
     let (r, ranking) = b_decisions(B_REVIEW);
     assert!(

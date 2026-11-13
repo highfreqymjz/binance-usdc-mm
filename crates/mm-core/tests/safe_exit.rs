@@ -38,6 +38,7 @@ fn test_only_error_budget(money: f64) -> mm_core::joint::qvi::ErrorBudget {
         statistical: term(),
         structural: term(),
         event_tail: term(),
+        online_step: term(),
     }
 }
 
@@ -2332,8 +2333,11 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 9;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v9.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 10;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v10.ckpt");
+/// The checkpoint pinned for version 9 (before the error budget carried
+/// the online step term), kept to show it is refused as another structure.
+const STATE_FIXTURE_V9: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v9.ckpt");
 /// The checkpoint pinned for version 7 (before the model error budget
 /// carried a source for every term), kept to show it is refused as another
 /// structure.
@@ -2451,6 +2455,7 @@ fn a_version_3_to_7_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     refused_as_incompatible(STATE_FIXTURE_V5, 5);
     refused_as_incompatible(STATE_FIXTURE_V6, 6);
     refused_as_incompatible(STATE_FIXTURE_V7, 7);
+    refused_as_incompatible(STATE_FIXTURE_V9, 9);
 }
 fn refused_as_incompatible(path: &str, version: u32) {
     let bytes = std::fs::read(path).unwrap();

@@ -70,6 +70,7 @@ fn errors(interpolation: f64, rest: f64) -> ErrorBudget {
         statistical: term(rest),
         structural: term(rest),
         event_tail: term(rest),
+        online_step: term(rest),
     }
 }
 fn artifact(reward: f64, error: Option<ErrorBudget>) -> Artifact {
@@ -128,7 +129,8 @@ fn an_advantage_well_above_the_error_posts_and_reports_it() {
     // Waiting keeps the option to post a moment later, so the advantage of
     // posting now is far below the reward; it still exceeds the bound.
     assert!(advantage > epsilon, "{advantage} vs {epsilon}");
-    assert!((epsilon - 2.0 * 8e-6).abs() < 1e-12, "{epsilon}");
+    // Nine terms of 1e-6, twice (two Q errors).
+    assert!((epsilon - 2.0 * 9e-6).abs() < 1e-12, "{epsilon}");
 }
 
 #[test]
