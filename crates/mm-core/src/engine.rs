@@ -35,7 +35,9 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// - 7: `ledger::Ledger` may carry `cash_residuals` (the exact rounding of a
 ///   cash event reported finer than the money unit).
 /// - 8: `ledger::Ledger` may carry `capital_events` (the cash events that are
-///   transfers, conversions or bonuses, left out of the loss limit).
+///   transfers, conversions or bonuses, left out of the loss limit); a
+///   delivered time is matched to the clock in integer nanoseconds
+///   (`same_instant`), and `Event::ContinuousEvidence` may carry `now_ns`.
 pub const STATE_VERSION: u32 = 8;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
@@ -313,6 +315,12 @@ pub enum Event {
         label: Option<String>,
         received: Delivered,
         options: crate::joint::belief_qvi::Propagation,
+        /// The kernel clock of `received`, in integer nanoseconds; its
+        /// `time` must be this instant (`same_instant`). Journals written
+        /// before it was recorded leave it out and the clock is recovered
+        /// from `time` (`seconds_ns`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        now_ns: Option<u64>,
     },
     ContinuousDecision {
         proposal: Box<crate::joint::qvi_runtime::Proposal>,
@@ -640,7 +648,7 @@ impl State {
     fn check_delivered(&self, delivered: &Delivered, now: u64) -> Result<()> {
         let lot = self.config.contract.units().lot;
         let money_scale = 10_f64.powi(i32::from(self.config.contract.money_decimals));
-        if seconds_ns(delivered.time)? != now
+        if !same_instant(delivered.time, now)
             || self.ledger.position % lot != 0
             || delivered.inventory != self.ledger.position / lot
             || !delivered.cash.is_finite()
@@ -1211,7 +1219,10 @@ impl State {
             .first()
             .ok_or("missing QVI terminal horizon")?
             .time;
-        Ok(now >= artifact.expires_ns || now >= seconds_ns(end)?)
+        if !end.is_finite() {
+            return Err("invalid QVI terminal horizon".into());
+        }
+        Ok(now >= artifact.expires_ns || ns_seconds(now) >= end)
     }
     fn session_settled(&self) -> bool {
         self.ledger.position == 0
@@ -1905,6 +1916,7 @@ impl State {
                             .ok_or("missing delivered observation")?
                             .clone(),
                         options: observation.options.clone(),
+                        now_ns: Some(frame.receive_ns),
                     });
                     if let Err(reason) = update {
                         // Real fills/cash/book facts cannot be rolled back because
@@ -2180,9 +2192,14 @@ impl State {
                 label,
                 received,
                 options,
+                now_ns,
             } => {
-                self.clock(seconds_ns(received.time)?)?;
-                self.check_delivered(received, seconds_ns(received.time)?)?;
+                let now = match now_ns {
+                    Some(now) => *now,
+                    None => seconds_ns(received.time)?,
+                };
+                self.clock(now)?;
+                self.check_delivered(received, now)?;
                 let artifact = self.continuous.as_ref().ok_or("continuous model missing")?;
                 let initial = self
                     .continuous_state
@@ -4056,16 +4073,72 @@ impl Engine {
     }
 }
 
+/// The controller's time, in seconds, of the kernel clock `ns`: the one
+/// projection every delivered observation is built with
+/// (`contracts::delivered`). Integer nanoseconds stay authoritative; the
+/// seconds are derived from them, never the other way round when the
+/// nanoseconds are known.
+pub(crate) fn ns_seconds(ns: u64) -> f64 {
+    ns as f64 / 1e9
+}
+/// `seconds` is the controller time of the kernel clock `ns`: its exact
+/// projection, or (as journals were checked before) within a thousandth of
+/// a nanosecond of it on the way back.
+pub(crate) fn same_instant(seconds: f64, ns: u64) -> bool {
+    seconds == ns_seconds(ns) || near_ns(seconds) == Some(ns)
+}
+/// The check every timestamp had to pass before: `seconds` times 10^9 is
+/// within 10^-3 of an integer. Past 2^43 ns (about 2.44 h) the f64 spacing
+/// is wider than that and an inexact product always fails it.
+fn near_ns(seconds: f64) -> Option<u64> {
+    let nanos = seconds * 1e9;
+    (nanos.is_finite()
+        && nanos >= 0.0
+        && nanos < u64::MAX as f64
+        && (nanos - nanos.round()).abs() <= 1e-3)
+        .then(|| nanos.round() as u64)
+}
+/// The kernel clock whose projection (`ns_seconds`) is `seconds`, for a
+/// record that carries only the seconds. Unique below about 97 days (2^53
+/// ns / 2^30, where one f64 second still separates nanoseconds); past it,
+/// two clocks may share one projection and the clock is refused unless the
+/// old check names one.
 fn seconds_ns(seconds: f64) -> Result<u64> {
     let nanos = seconds * 1e9;
-    if !nanos.is_finite()
-        || nanos < 0.0
-        || nanos >= u64::MAX as f64
-        || (nanos - nanos.round()).abs() > 1e-3
-    {
+    if !nanos.is_finite() || nanos < 0.0 || nanos >= u64::MAX as f64 {
         return Err("core timestamp cannot be represented in nanoseconds".into());
     }
-    Ok(nanos.round() as u64)
+    let guess = nanos.round() as u64;
+    let mut found = None;
+    for ns in guess.saturating_sub(4)..=guess.saturating_add(4) {
+        if ns_seconds(ns) == seconds {
+            if found.is_some() {
+                found = None;
+                break;
+            }
+            found = Some(ns);
+        }
+    }
+    found
+        .or_else(|| near_ns(seconds))
+        .ok_or_else(|| "core timestamp cannot be represented in nanoseconds".into())
+}
+/// The first kernel clock at or after the controller time `seconds`: the
+/// least `ns` with `ns_seconds(ns) >= seconds`, so that `now >= it` exactly
+/// when `ns_seconds(now) >= seconds`.
+fn first_ns_at(seconds: f64) -> Result<u64> {
+    let nanos = (seconds * 1e9).ceil();
+    if !nanos.is_finite() || nanos < 0.0 || nanos >= (u64::MAX - 8) as f64 {
+        return Err("core timestamp cannot be represented in nanoseconds".into());
+    }
+    let mut ns = nanos as u64;
+    while ns > 0 && ns_seconds(ns - 1) >= seconds {
+        ns -= 1;
+    }
+    while ns_seconds(ns) < seconds {
+        ns += 1;
+    }
+    Ok(ns)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4205,7 +4278,7 @@ impl Engine {
         }
         if self.state.continuous.is_some() {
             let at_ns = if let Some(last) = &self.state.last_continuous {
-                seconds_ns(last.decision.next_review)?
+                first_ns_at(last.decision.next_review)?
             } else {
                 now_ns
             };

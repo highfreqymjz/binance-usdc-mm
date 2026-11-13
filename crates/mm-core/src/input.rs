@@ -86,11 +86,10 @@ impl Frame {
         {
             return Err("invalid normalized evidence frame".into());
         }
-        if let Some(d) = &self.delivered {
-            let nanos = d.time * 1e9;
-            if !nanos.is_finite() || (nanos - self.receive_ns as f64).abs() > 1e-3 {
-                return Err("frame delivery clock mismatch".into());
-            }
+        if let Some(d) = &self.delivered
+            && !crate::engine::same_instant(d.time, self.receive_ns)
+        {
+            return Err("frame delivery clock mismatch".into());
         }
         Ok(())
     }
