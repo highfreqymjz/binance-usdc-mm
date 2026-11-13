@@ -1,7 +1,10 @@
 //! Evidence records for offline runs: what was run (configuration hash and
 //! seed) and what came out, so a run can be repeated and compared.
 
-use crate::economics::{PairedResult, StrategyResult, Verdict};
+use crate::{
+    economics::{PairedResult, StrategyResult, Verdict},
+    scenarios::LossLimitCalibration,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -12,6 +15,8 @@ pub struct EvidenceRecord {
     pub paths: usize,
     pub results: Vec<StrategyResult>,
     pub paired: Vec<PairedResult>,
+    /// The scenario's resolved path loss limit (None: not checked).
+    pub loss_limit: Option<LossLimitCalibration>,
     pub verdict: Verdict,
 }
 

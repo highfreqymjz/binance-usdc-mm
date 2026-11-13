@@ -80,9 +80,18 @@ fn run() -> Result<(), String> {
                 .collect(),
         ));
         println!(
-            "[{}] config {} within path loss limit: {}",
+            "[{}] config {} path loss limit {} within: {}",
             r.scenario_id,
             &r.config_sha256[..12],
+            r.loss_limit.as_ref().map_or("none".into(), |l| format!(
+                "{:.4} ({} lots x ({} + {}) ticks, q{} of {} no-trade paths, + taker fee + operating cost)",
+                usdc(l.limit_atoms as f64),
+                l.lots,
+                l.excursion_ticks,
+                l.exit_ticks,
+                l.quantile,
+                l.paths
+            )),
             r.verdict
                 .within_loss_limit
                 .map_or("not checked".into(), |w| w.to_string())

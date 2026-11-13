@@ -9,21 +9,115 @@
 
 use crate::{
     SimTime,
+    accounting::rate_amount,
     book::CancelLaw,
     delivery::{Fault, FaultWindow, Latency, NetworkConfig},
     process::{adversarial::AdversarialSpec, qr_hawkes::QrHawkesSpec},
-    runner::{FundingEvent, PathSpec, ProcessSpec},
+    runner::{AccountSpec, FundingEvent, PathSpec, ProcessSpec, run_path, stream_seed},
+    strategy::NoTrade,
     venue::VenueConfig,
 };
 use serde::{Deserialize, Serialize};
+use trading_types::Result;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scenario {
     pub id: String,
     pub description: String,
     pub path: PathSpec,
-    /// Largest acceptable loss on any path, money atoms.
-    pub max_path_loss_atoms: Option<i128>,
+    /// How the largest acceptable loss on any path is set (None: no check).
+    pub loss_limit: Option<LossLimit>,
+}
+
+/// A path loss limit calibrated to the scenario's own market: the loss of
+/// holding `lots` fully against a `quantile` move of the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LossLimit {
+    /// Inventory allowed to be fully adverse, lots.
+    pub lots: i64,
+    /// Quantile of the session's largest absolute mid excursion.
+    pub quantile: f64,
+    /// No-trade calibration paths, on seeds of their own.
+    pub calibration_paths: u64,
+}
+
+/// The resolved limit and what it is made of, money atoms unless named.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LossLimitCalibration {
+    pub lots: i64,
+    pub quantile: f64,
+    pub paths: u64,
+    /// The quantile of the largest |mid - start mid| over the session,
+    /// whole ticks rounded up.
+    pub excursion_ticks: i64,
+    /// Half the mean spread, rounded up: crossing to exit.
+    pub exit_ticks: i64,
+    /// Taker fee on closing `lots` at the start price moved by the
+    /// excursion, rounded up.
+    pub taker_fee_atoms: i128,
+    pub operating_cost_atoms: i128,
+    /// lots x (excursion + exit) ticks + taker fee + operating cost.
+    pub limit_atoms: i128,
+}
+
+/// Resolve a scenario's loss limit: run no trade on `calibration_paths`
+/// seeds derived from (seed, scenario, path, "loss-limit ..."), which no
+/// experiment path uses, and price the loss of a full adverse inventory
+/// over the `quantile` excursion with `account`'s contract and fees.
+pub fn calibrate_loss_limit(
+    scenario: &Scenario,
+    account: &AccountSpec,
+    seed: u64,
+) -> Result<Option<LossLimitCalibration>> {
+    let Some(l) = &scenario.loss_limit else {
+        return Ok(None);
+    };
+    if l.lots <= 0 || l.calibration_paths == 0 || !(0.0..=1.0).contains(&l.quantile) {
+        return Err("invalid loss limit".into());
+    }
+    let mut excursions = Vec::new();
+    let mut spread = 0.0;
+    for p in 0..l.calibration_paths {
+        let o = run_path(
+            &scenario.path,
+            account,
+            &mut NoTrade,
+            stream_seed(seed, &scenario.id, p, "loss-limit market"),
+            stream_seed(seed, &scenario.id, p, "loss-limit network"),
+        )?;
+        excursions.push(o.market.max_abs_excursion_twice);
+        spread += o.market.mean_spread;
+    }
+    excursions.sort_unstable();
+    let n = excursions.len();
+    // The smallest order statistic with at least `quantile` of the sample
+    // at or below it.
+    let k = ((l.quantile * n as f64).ceil() as usize).clamp(1, n) - 1;
+    let excursion_ticks = (excursions[k] + 1) / 2;
+    let exit_ticks = (spread / n as f64 / 2.0).ceil() as i64;
+    let contract = &account.contract;
+    let reference = scenario.path.venue.reference;
+    let exit_notional = contract.notional(reference + excursion_ticks, l.lots)?;
+    let (fee, residual) = rate_amount(
+        exit_notional,
+        account.fees.taker_millibp,
+        contract.money_decimals,
+    )?;
+    let taker_fee_atoms = fee + i128::from(residual != 0);
+    let operating_cost_atoms = account.operating_cost(scenario.path.duration_ns)?;
+    let limit_atoms = contract.notional(excursion_ticks + exit_ticks, l.lots)?
+        + taker_fee_atoms
+        + operating_cost_atoms;
+    Ok(Some(LossLimitCalibration {
+        lots: l.lots,
+        quantile: l.quantile,
+        paths: l.calibration_paths,
+        excursion_ticks,
+        exit_ticks,
+        taker_fee_atoms,
+        operating_cost_atoms,
+        limit_atoms,
+    }))
 }
 
 const S: u64 = crate::NANOS_PER_SECOND;
@@ -82,14 +176,16 @@ fn g1(spec: QrHawkesSpec, seconds: u64) -> PathSpec {
 /// Inventory limit of the simulated baseline makers, lots.
 pub const BASELINE_MAX_LOTS: i64 = 5;
 
-/// Largest acceptable loss on any one path: 1% of the baselines' largest
-/// inventory notional at the start price (5 lots at 100_000 ticks, 5 USDC),
-/// so 0.05 USDC. A risk budget the verdict checks, not a calibrated number.
-pub fn path_loss_limit_atoms() -> i128 {
-    crate::accounting::ContractSpec::usdc_linear()
-        .notional(base_venue().reference, BASELINE_MAX_LOTS)
-        .expect("fixed contract and start price")
-        / 100
+/// Every scenario's loss limit: the baselines' inventory limit held fully
+/// against the 95% quantile of the session's mid excursion, calibrated on
+/// 40 no-trade paths. Losses beyond it are not explained by inventory risk
+/// the strategy was allowed to take.
+pub fn default_loss_limit() -> LossLimit {
+    LossLimit {
+        lots: BASELINE_MAX_LOTS,
+        quantile: 0.95,
+        calibration_paths: 40,
+    }
 }
 
 fn scenario(id: &str, description: &str, path: PathSpec) -> Scenario {
@@ -97,7 +193,7 @@ fn scenario(id: &str, description: &str, path: PathSpec) -> Scenario {
         id: id.into(),
         description: description.into(),
         path,
-        max_path_loss_atoms: Some(path_loss_limit_atoms()),
+        loss_limit: Some(default_loss_limit()),
     }
 }
 
@@ -133,7 +229,7 @@ pub fn matrix(seconds: u64) -> Vec<Scenario> {
                 b.description
             ),
             path,
-            max_path_loss_atoms: b.max_path_loss_atoms,
+            loss_limit: b.loss_limit.clone(),
         });
     }
     m
@@ -287,8 +383,8 @@ fn base_matrix(seconds: u64) -> Vec<Scenario> {
 mod tests {
     use super::*;
     use crate::{
-        runner::{AccountSpec, PathOutcome, run_path, stream_seed},
-        strategy::{Maker, NoTrade, Strategy},
+        runner::PathOutcome,
+        strategy::{Maker, Strategy},
     };
 
     fn account() -> AccountSpec {
@@ -406,19 +502,85 @@ mod tests {
         );
     }
 
-    /// Every scenario sets a path loss limit, so the verdict checks it.
-    #[test]
-    fn every_scenario_checks_a_loss_limit() {
-        for s in matrix(20) {
-            assert_eq!(
-                s.max_path_loss_atoms,
-                Some(path_loss_limit_atoms()),
-                "{}",
-                s.id
-            );
+    /// Buys up to the baselines' inventory limit at the observed best bid
+    /// and holds it: the loss a full adverse inventory actually reaches.
+    struct HoldLong;
+    impl Strategy for HoldLong {
+        fn name(&self) -> &'static str {
+            "hold long"
         }
-        // 1% of 5 lots at the start price of 100_000 ticks (1 USDC a lot).
-        assert_eq!(path_loss_limit_atoms(), 50_000);
+        fn review(&mut self, o: &crate::strategy::Observed) -> Vec<crate::strategy::Intent> {
+            let Some((bid, _)) = o.book.as_ref().and_then(|b| b.touch()) else {
+                return Vec::new();
+            };
+            let open = o.open_lots(crate::book::Side::Bid);
+            let mut out = Vec::new();
+            for (id, order) in &o.orders {
+                if order.state == crate::strategy::OrderState::Live && order.price != bid {
+                    out.push(crate::strategy::Intent::Cancel { client_id: *id });
+                }
+            }
+            if o.position + open < BASELINE_MAX_LOTS {
+                out.push(crate::strategy::Intent::Post {
+                    side: crate::book::Side::Bid,
+                    price: bid,
+                    lots: 1,
+                });
+            }
+            out
+        }
+    }
+
+    /// Every scenario sets a path loss limit calibrated to the losses its
+    /// own market can produce: the baselines' inventory limit times a high
+    /// quantile of the session's mid excursion plus the exit (half the
+    /// spread and the taker fee), plus the operating cost. It grows with
+    /// the session length, and holding a full long inventory through the
+    /// decline reaches a sizeable part of it, so the check can fail.
+    #[test]
+    fn loss_limits_are_calibrated_to_reachable_losses() {
+        let short = matrix(15);
+        let long = matrix(60);
+        for s in short.iter().chain(&long) {
+            assert!(s.loss_limit.is_some(), "{}", s.id);
+        }
+        let get = |m: &[Scenario], id: &str| m.iter().find(|s| s.id == id).unwrap().clone();
+        let a = account();
+        let limit = |s: &Scenario| calibrate_loss_limit(s, &a, 1).unwrap().unwrap();
+        let (n15, n60) = (limit(&get(&short, "normal")), limit(&get(&long, "normal")));
+        assert!(n60.limit_atoms > n15.limit_atoms, "{n15:?} {n60:?}");
+        assert!(n60.excursion_ticks > n15.excursion_ticks);
+        // Operating cost is part of the net loss and of the limit.
+        let costly = AccountSpec {
+            operating_cost_atoms_per_second: 100,
+            ..account()
+        };
+        let c = calibrate_loss_limit(&get(&long, "normal"), &costly, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.limit_atoms - n60.limit_atoms, 6_000);
+        let decline = get(&long, "decline");
+        let d = limit(&decline);
+        let worst_hold_loss = (0..8)
+            .map(|p| {
+                -run_path(
+                    &decline.path,
+                    &a,
+                    &mut HoldLong,
+                    stream_seed(2, "decline", p, "market"),
+                    stream_seed(2, "decline", p, "network"),
+                )
+                .unwrap()
+                .wealth
+                .net
+            })
+            .max()
+            .unwrap();
+        assert!(
+            worst_hold_loss * 3 > d.limit_atoms,
+            "a full adverse inventory loses {worst_hold_loss}, limit {d:?}"
+        );
+        assert!(worst_hold_loss > 0);
     }
 
     /// Largest share of the requested market-order lots that the closed
@@ -511,7 +673,7 @@ mod tests {
             let mut same = t.path.clone();
             same.venue.cancel_law = CancelLaw::Uniform;
             assert_eq!(same, b.path, "{tail} differs from {base} beyond the law");
-            assert_eq!(t.max_path_loss_atoms, b.max_path_loss_atoms);
+            assert_eq!(t.loss_limit, b.loss_limit);
             let outcomes = |s: &Scenario| -> Vec<(i64, i128)> {
                 (0..4)
                     .map(|p| {

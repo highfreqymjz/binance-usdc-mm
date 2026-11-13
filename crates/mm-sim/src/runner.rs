@@ -245,6 +245,8 @@ pub struct MarketStats {
     pub mean_abs_mark_gap: f64,
     pub traded_lots: i64,
     pub buy_aggressor_lots: i64,
+    /// Largest |mid - start mid| over the samples, half ticks.
+    pub max_abs_excursion_twice: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +500,9 @@ impl Run<'_> {
             m.start_mid_twice = b + a;
         }
         m.end_mid_twice = b + a;
+        m.max_abs_excursion_twice = m
+            .max_abs_excursion_twice
+            .max((b + a - m.start_mid_twice).abs());
         self.out.last_mid_twice = Some(b + a);
         let n = self.out.samples as f64;
         let depth = (self.venue.side_depth(Side::Bid) + self.venue.side_depth(Side::Ask)) as f64;

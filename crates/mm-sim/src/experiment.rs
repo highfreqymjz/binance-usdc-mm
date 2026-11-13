@@ -8,7 +8,7 @@ use crate::{
     economics::{PairedResult, StrategyResult, Verdict, paired},
     evidence::{EvidenceRecord, sha256_hex},
     runner::{AccountSpec, PathOutcome, run_path, stream_seed},
-    scenarios::Scenario,
+    scenarios::{Scenario, calibrate_loss_limit},
     strategy::{Maker, NoTrade, Strategy},
 };
 use serde::{Deserialize, Serialize};
@@ -88,7 +88,8 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
         paired(&results[2], &results[1], config.alpha)?,
     ];
     debug_assert_eq!(pairs.len(), PAIRED_COMPARISONS);
-    let verdict = Verdict::new(&results, config.scenario.max_path_loss_atoms);
+    let loss_limit = calibrate_loss_limit(&config.scenario, &config.account, config.seed)?;
+    let verdict = Verdict::new(&results, loss_limit.as_ref().map(|l| l.limit_atoms));
     let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
     Ok(ExperimentOutput {
         outcomes,
@@ -99,6 +100,7 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
             paths: config.paths,
             results,
             paired: pairs,
+            loss_limit,
             verdict,
         },
     })
