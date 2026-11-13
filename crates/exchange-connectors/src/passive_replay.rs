@@ -1810,6 +1810,27 @@ mod tests {
         assert!((s.from_fill_bp[1] - expected).abs() < 1e-9, "{s:?}");
     }
 
+    // Independent review test: a hypothetical post that would cross the
+    // book when it becomes live (after `latency_ms`) is refused as
+    // post-only, not placed (a crossing post would fill at once, as a taker).
+    #[test]
+    fn a_post_that_crosses_when_it_becomes_live_is_refused() {
+        let lines = [
+            line(snap(1, &[(100.0, 2.0)], &[(101.0, 2.0)], 1_000), 1_000),
+            line(delta(2, "sell", 102.0, 2.0, 1_100), 1_100),
+            line(delta(3, "sell", 101.0, 0.0, 1_110), 1_110),
+            line(delta(4, "buy", 101.0, 1.0, 1_120), 1_120),
+            line(delta(5, "buy", 99.0, 1.0, 1_600), 1_600),
+        ];
+        let mut options = sampling();
+        options.latency_ms = 500;
+        let (_, report) = sample(std::io::Cursor::new(lines.join("\n")), &options).unwrap();
+        // The ask joined at 101 at 1000 is through the 101 bid at 1500.
+        assert_eq!(report.refused_marketable, 1, "{report:?}");
+        // The bid joined at 100 is still behind the touch and is placed.
+        assert_eq!(report.placed, 1, "{report:?}");
+    }
+
     fn gate(lower_millibp: i64) -> GateTable {
         GateTable {
             estimate_sha256: "ab".repeat(32),
