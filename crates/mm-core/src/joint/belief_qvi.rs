@@ -1168,7 +1168,17 @@ impl Model {
                 h *= 0.5;
                 continue;
             }
+            // Project every accepted step, not only the last one. On the
+            // face p_n = 0 the exact flow keeps Σ_{i<n} p_i = 1 (the drift
+            // sums to 0), but each RK4 step returns 1 + δ_k with
+            // |δ_k| = O(nε). Without projection the excess is a random walk
+            // Σ_k δ_k that leaves the slack 4nε after a few hundred steps,
+            // and from then on every trial is "invalid posterior simplex".
+            // project_posterior_prefix maps p ↦ p/Σ when Σ ∈ (1, 1 + 4nε]
+            // (a relative change ≤ 4nε, far below the tolerance), so the
+            // excess is reset to ≤ 0 after every step and cannot accumulate.
             current = refined;
+            qvi::project_posterior_prefix(&mut current.coordinates[..self.hidden_states - 1])?;
             now += h;
             if error < options.tolerance / 16.0 {
                 h = (h * 2.0).min(options.maximum_step);

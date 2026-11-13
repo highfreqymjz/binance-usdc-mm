@@ -2017,9 +2017,6 @@ fn the_online_step_term_covers_the_freezing_of_a_time_dependent_generator() {
 /// simplex", the step is halved without end and the call fails. The same
 /// integration from the interior prior never fails.
 #[test]
-#[ignore = "second review: rounding of the accepted RK4 steps accumulates on the face p_n = 0 \
-            (no projection between steps); with 1000 steps of 0.002 s and twice that capacity \
-            16 of 300 face posteriors end in 'no-arrival integration capacity exceeded'"]
 fn a_posterior_on_the_face_survives_the_no_arrival_integration() {
     use mm_core::joint::belief_qvi::Propagation;
     let model = three_state_model(&[
