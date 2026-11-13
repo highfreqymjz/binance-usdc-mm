@@ -969,7 +969,7 @@ pub(crate) mod tests {
             "market_batch_rate": 2.0, "private_batch_rate": 1.0,
             "own_transition_prior_rate": 2.0,
             "partial_fill_share": if order_lots > 1 { 0.3 } else { 0.0 },
-            "edge_axis": [-1.0, 0.5, 2.0],
+            "edge_axis": [-2.0, 1.0, 4.0],
             "numerical": {"start": 0.0, "end": 0.4, "time_step": 0.1, "maximum_steps": 100000,
                 "maximum_actions": 10, "maximum_branches": 1000000, "cfl": 0.5},
             "maximum_nodes": 200000, "expires_ns": 1u64 << 62, "maximum_review_seconds": 0.1,

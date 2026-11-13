@@ -1274,6 +1274,11 @@ impl State {
         let Some(artifact) = &self.continuous else {
             return Ok(false);
         };
+        // A receding-horizon release's value time is not the kernel clock:
+        // its session lasts until the release expires.
+        if artifact.clock.is_some() {
+            return Ok(now >= artifact.expires_ns);
+        }
         let end = artifact
             .value
             .slices
@@ -2142,9 +2147,14 @@ impl State {
                 self.check_adverse_selection_estimate(artifact)?;
                 artifact.model.probabilities(initial)?;
                 artifact.value.domain.weights(initial)?;
+                // A receding-horizon release is valued at its decision time.
+                let value_time = artifact
+                    .clock
+                    .as_ref()
+                    .map_or(received.time, |c| c.decision_time);
                 artifact
                     .value
-                    .value(received.time, initial, &artifact.value.model_version)?;
+                    .value(value_time, initial, &artifact.value.model_version)?;
                 artifact.check_received(self, initial, received)?;
                 for (budget, remaining) in artifact
                     .model
@@ -2197,9 +2207,14 @@ impl State {
                 }
                 artifact.model.probabilities(initial)?;
                 artifact.value.domain.weights(initial)?;
+                // A receding-horizon release is valued at its decision time.
+                let value_time = artifact
+                    .clock
+                    .as_ref()
+                    .map_or(received.time, |c| c.decision_time);
                 artifact
                     .value
-                    .value(received.time, initial, &artifact.value.model_version)?;
+                    .value(value_time, initial, &artifact.value.model_version)?;
                 artifact.check_received(self, initial, received)?;
                 for (budget, resource) in artifact
                     .model
@@ -2302,7 +2317,7 @@ impl State {
                         let batch_start = self
                             .continuous_batch_time
                             .ok_or("scheduled batch clock missing")?;
-                        artifact.model.receive(
+                        artifact.propagation_model().receive(
                             initial,
                             flow_id,
                             batch_start,
@@ -2311,7 +2326,7 @@ impl State {
                             options,
                         )?
                     }
-                    (false, label) => artifact.model.receive(
+                    (false, label) => artifact.propagation_model().receive(
                         initial,
                         flow_id,
                         start,

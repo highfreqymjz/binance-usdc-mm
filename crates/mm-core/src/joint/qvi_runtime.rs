@@ -307,6 +307,10 @@ pub struct Artifact {
     /// Ephemeral; never part of release identity or WAL semantics.
     #[serde(skip)]
     pub identity_cache: std::sync::OnceLock<(String, String)>,
+    /// The model the kernel propagates the information state with between
+    /// evidence ([`Artifact::propagation_model`]); derived, ephemeral.
+    #[serde(skip)]
+    pub propagation_cache: std::sync::OnceLock<Model>,
     /// Ephemeral acceleration state; never part of release identity or WAL semantics.
     #[serde(skip)]
     pub value_cache: Option<value_cache::ValueCache>,
@@ -395,6 +399,7 @@ impl Artifact {
         let identity = Self {
             value_cache: None,
             identity_cache: std::sync::OnceLock::new(),
+            propagation_cache: std::sync::OnceLock::new(),
             ..self.clone()
         };
         let computed = (
@@ -402,6 +407,38 @@ impl Artifact {
             qvi::InformationModel::version(&self.model)?,
         );
         Ok(self.identity_cache.get_or_init(|| computed).clone())
+    }
+    /// The model the kernel propagates the information state with between
+    /// two evidence batches: the released model with the diffusion of every
+    /// `Conditioned` feature's axis set to zero. Between receipts a
+    /// conditioned coordinate follows the model's own (drift) propagation,
+    /// which is never compared with the receipt and is replaced by it, so
+    /// its variance shapes the value function but not the filter, and the
+    /// propagation refuses a diffusion without an observed path. Variance
+    /// on any other axis is kept (and refused there, as before). The
+    /// likelihood does not read the variance.
+    pub fn propagation_model(&self) -> &Model {
+        self.propagation_cache.get_or_init(|| {
+            let mut model = self.model.clone();
+            let offset = model.hidden_states - 1;
+            let rules = self.observation_rules();
+            for mode in &mut model.modes {
+                for flow in &mut mode.flows {
+                    for (i, rule) in rules.iter().enumerate() {
+                        if *rule == FeatureObservation::Conditioned
+                            && let Some(v) = flow.variance.get_mut(offset + i)
+                        {
+                            *v = super::belief_qvi::Affine {
+                                intercept: 0.0,
+                                coefficients: vec![0.0; v.coefficients.len()],
+                                nonlinear: vec![],
+                            };
+                        }
+                    }
+                }
+            }
+            model
+        })
     }
     pub fn information_state(
         &self,

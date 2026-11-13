@@ -191,6 +191,25 @@ pub(crate) fn quoting_config(dir: &Path, price: i64) -> ConfigFile {
         contract.capabilities.amend_loses_priority = true;
     }
     config.execution.as_mut().unwrap().emergency_only = false;
+    // The release's test-only adverse selection estimate, admitted at zero
+    // displacement on both sides (invented).
+    config.core.fee_gate.adverse_selection = Some(mm_core::joint::adverse_selection::GateTable {
+        estimate_sha256: "a".repeat(64),
+        bins: mm_core::joint::adverse_selection::GateBins {
+            imbalance_permille: vec![],
+            spread_cap: 1,
+        },
+        cells: [1, -1]
+            .into_iter()
+            .map(|side| mm_core::joint::adverse_selection::GateCell {
+                side,
+                level_ticks: 0,
+                spread_ticks: 1,
+                imbalance_bin: 0,
+                lower_millibp: 0,
+            })
+            .collect(),
+    });
     config.model_release = Some(crate::venue_double::release::posting(
         &config.core,
         1,

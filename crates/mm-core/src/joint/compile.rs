@@ -1525,6 +1525,7 @@ impl Program {
             maximum_review_seconds: self.maximum_review_seconds,
             clock: self.clock.clone(),
             identity_cache: std::sync::OnceLock::new(),
+            propagation_cache: std::sync::OnceLock::new(),
             value_cache: Some(value_cache::ValueCache::new(cache_capacity)?),
         };
         artifact.validate()?;
