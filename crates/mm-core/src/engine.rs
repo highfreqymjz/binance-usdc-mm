@@ -68,7 +68,11 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `belief_qvi::Model` may carry `truncated_axes` (derived from the
 ///   binding's feature types) and a `TruncationExtension` error source an
 ///   `exit` bound; a value solved before keeps dropping moves beyond a
-///   truncated end instead of valuing them as exits.
+///   truncated end instead of valuing them as exits. Fifth solver review
+///   (same branch, still 12): the erosion also requires the admission at
+///   the centre of every cell around a node (`qvi::Gated`), so a Û solved
+///   before counts on admissions the online margin test refuses inside a
+///   cell.
 pub const STATE_VERSION: u32 = 12;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;

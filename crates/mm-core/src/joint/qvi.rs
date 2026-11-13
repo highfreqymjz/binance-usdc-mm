@@ -2518,61 +2518,112 @@ fn admission_layers(value: &ValueFunction, time: f64, adjacent: bool) -> Vec<f64
 /// of v: this set contains every node that shares an interpolation stencil
 /// with a stencil node of `state`. Same mode.
 fn cell_neighbourhood(domain: &Domain, state: &State) -> Result<Vec<usize>> {
-    let d = domain.simplex_prefix;
-    let cells = if d > 0 { domain.axes[0].len() - 1 } else { 0 };
     let mut nodes = std::collections::BTreeSet::new();
     for (index, _) in domain.weights(state)? {
-        let mode = index % domain.modes;
-        let mut digit = index / domain.modes;
-        let digits: Vec<usize> = domain
-            .axes
+        lattice_neighbours(domain, index, false, &mut |node| {
+            nodes.insert(node);
+        });
+    }
+    Ok(nodes.into_iter().collect())
+}
+/// Calls `found` with every mesh node within one lattice index of node
+/// `index` on every axis (see [`cell_neighbourhood`]), `index` included.
+/// With `diagonal`, only the nodes that differ from `index` on every
+/// rectangular axis of more than one node: the far corners of the cells
+/// that have `index` as a corner (on the posterior lattice any lattice
+/// offset is kept).
+fn lattice_neighbours(domain: &Domain, index: usize, diagonal: bool, found: &mut dyn FnMut(usize)) {
+    let d = domain.simplex_prefix;
+    let cells = if d > 0 { domain.axes[0].len() - 1 } else { 0 };
+    let mode = index % domain.modes;
+    let mut digit = index / domain.modes;
+    let digits: Vec<usize> = domain
+        .axes
+        .iter()
+        .map(|axis| {
+            let k = digit % axis.len();
+            digit /= axis.len();
+            k
+        })
+        .collect();
+    // Every per-axis offset in {−1, 0, 1}, filtered.
+    let mut offsets = vec![-1_i64; domain.axes.len()];
+    loop {
+        let moved: Vec<i64> = digits
             .iter()
-            .map(|axis| {
-                let k = digit % axis.len();
-                digit /= axis.len();
-                k
-            })
+            .zip(&offsets)
+            .map(|(k, o)| *k as i64 + o)
             .collect();
-        // Every per-axis offset in {−1, 0, 1}, filtered.
-        let mut offsets = vec![-1_i64; domain.axes.len()];
-        loop {
-            let moved: Vec<i64> = digits
-                .iter()
-                .zip(&offsets)
-                .map(|(k, o)| *k as i64 + o)
-                .collect();
-            let inside = moved
+        let inside = moved
+            .iter()
+            .zip(&domain.axes)
+            .all(|(k, axis)| *k >= 0 && (*k as usize) < axis.len());
+        let lattice = d == 0 || {
+            let used: i64 = moved[..d].iter().sum();
+            let last = cells as i64 - used;
+            let before = cells as i64 - digits[..d].iter().sum::<usize>() as i64;
+            last >= 0 && (last - before).abs() <= 1
+        };
+        let corner = !diagonal
+            || offsets
                 .iter()
                 .zip(&domain.axes)
-                .all(|(k, axis)| *k >= 0 && (*k as usize) < axis.len());
-            let lattice = d == 0 || {
-                let used: i64 = moved[..d].iter().sum();
-                let last = cells as i64 - used;
-                let before = cells as i64 - digits[..d].iter().sum::<usize>() as i64;
-                last >= 0 && (last - before).abs() <= 1
-            };
-            if inside && lattice {
-                let mut node = 0usize;
-                for (k, axis) in moved.iter().zip(&domain.axes).rev() {
-                    node = node * axis.len() + *k as usize;
-                }
-                nodes.insert(mode + domain.modes * node);
+                .skip(d)
+                .all(|(o, axis)| axis.len() == 1 || *o != 0);
+        if inside && lattice && corner {
+            let mut node = 0usize;
+            for (k, axis) in moved.iter().zip(&domain.axes).rev() {
+                node = node * axis.len() + *k as usize;
             }
-            let mut i = 0;
-            while i < offsets.len() {
-                offsets[i] += 1;
-                if offsets[i] <= 1 {
-                    break;
-                }
-                offsets[i] = -1;
-                i += 1;
-            }
-            if i == offsets.len() {
+            found(mode + domain.modes * node);
+        }
+        let mut i = 0;
+        while i < offsets.len() {
+            offsets[i] += 1;
+            if offsets[i] <= 1 {
                 break;
+            }
+            offsets[i] = -1;
+            i += 1;
+        }
+        if i == offsets.len() {
+            break;
+        }
+    }
+}
+/// The midpoints of every stencil node v of `state` and every far corner u
+/// of a cell that has v as a corner ([`lattice_neighbours`] with
+/// `diagonal`): on rectangular axes the centres of the cells around v, on
+/// the posterior lattice the midpoints of v and its lattice neighbours.
+/// The off-mesh sample points of the gated erosion (see [`Gated`]).
+fn cell_samples(domain: &Domain, state: &State) -> Result<Vec<State>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut samples = Vec::new();
+    for (index, _) in domain.weights(state)? {
+        let v = domain.point(index)?;
+        let mut corners = Vec::new();
+        lattice_neighbours(domain, index, true, &mut |u| corners.push(u));
+        for u in corners {
+            if u == index {
+                continue;
+            }
+            let u = domain.point(u)?;
+            let mid = State {
+                mode: v.mode,
+                coordinates: v
+                    .coordinates
+                    .iter()
+                    .zip(&u.coordinates)
+                    .map(|(a, b)| 0.5 * (a + b))
+                    .collect(),
+            };
+            let key: Vec<u64> = mid.coordinates.iter().map(|x| x.to_bits()).collect();
+            if seen.insert((mid.mode, key)) {
+                samples.push(mid);
             }
         }
     }
-    Ok(nodes.into_iter().collect())
+    Ok(samples)
 }
 /// The gate margins m(t, s, a) = Q̂_V(t, s, a) − Ŵ(t, s) of every supported
 /// risk-increasing candidate a at (t, s) (online candidate values of
@@ -2634,8 +2685,13 @@ fn gate_margins(
 /// stencil node of s (`cell_neighbourhood`).
 ///
 /// Offline (this problem): a ∈ A_U(t, s) iff a ∈ R(τ, u) for every
-/// τ ∈ T(t) and u ∈ N(s); at a node v, the raw admissions of every node
-/// sharing a cell with v, at t and the adjacent slice times of V̂.
+/// τ ∈ T(t) and every u ∈ N(s) ∪ C(s); at a node v, the raw admissions of
+/// every node sharing a cell with v and of the centre of every cell around
+/// v, at t and the adjacent slice times of V̂. C(s) are the off-mesh sample
+/// points of `cell_samples` (on rectangular axes the centres of the cells
+/// with a stencil node of s as a corner, on the posterior lattice the
+/// midpoints of lattice neighbours), where R is the same margin test the
+/// online gate applies at x.
 ///
 /// Online (`ValueFunction::decide`): a is admitted at (t, x) iff
 /// a ∈ R(τ, u) for every τ ∈ S(t) and every stencil node u of x (the
@@ -2674,13 +2730,20 @@ fn gate_margins(
 /// (refined mesh, halved step, widened axes, split online substeps), so
 ///     J^π ≥ Û − B_U ≥ Ŵ − B_U ≥ W − (B_W + B_U),
 /// using Û ≥ Ŵ (the monotone scheme maximizes over a superset of the
-/// actions: N is admitted everywhere) and |Ŵ − W| ≤ B_W. Where the margin
-/// test at x refuses an a that every node around x admits, the margins at
-/// the nodes (all > B) and at x (≤ B) differ by more than the interpolation
-/// of the released values explains; by the budgets the true advantage at x
-/// is then Q_V − W ≤ 2B, and refusing a forgoes at most the excess of the
-/// interpolated node margins over the margin at x, a numerical error of the
-/// released V̂ and Ŵ (the estimates, not proofs, of `ErrorBudget`).
+/// actions: N is admitted everywhere) and |Ŵ − W| ≤ B_W.
+///
+/// Why the cell samples (fifth review): the online margin test at x
+/// refuses an a that every node around x admits whenever m(t, x, a) ≤ B at
+/// x itself (a posting fee that vanishes at the nodes and not between them:
+/// V̂ interpolates it away). Û(t, x), the interpolation of node values that
+/// all count on a, then still counts on the refused action, and the ranking
+/// with Û cycles as in the third review (−0.854 against W = −0.306, 2B =
+/// 0.13): the loss is paid at every turn of the cycle, not once. Refusing a
+/// offline at every node of a cell whose centre refuses it removes that gap
+/// where a sample sees it. Between the samples it is an assumption of the
+/// same kind as the refined-mesh terms of `ErrorBudget` (measured at cell
+/// midpoints): that the margin does not dip below B and back between a
+/// cell's nodes and its centre.
 ///
 /// Never adding risk stays feasible in U (U ≥ W) and U ≤ V.
 pub struct Gated<'a, M> {
@@ -2706,8 +2769,15 @@ pub struct Gated<'a, M> {
 }
 type RawAdmissions = Vec<(
     u64,
-    std::collections::HashMap<usize, std::collections::BTreeSet<String>>,
+    std::collections::HashMap<AdmissionPoint, std::collections::BTreeSet<String>>,
 )>;
+/// Where a raw admission was evaluated: a mesh node, or an off-mesh sample
+/// point (mode, coordinate bits) of [`cell_samples`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AdmissionPoint {
+    Node(usize),
+    Sample(usize, Vec<u64>),
+}
 /// Slice times of raw admissions kept (three layers plus room).
 const RAW_ADMISSION_LAYERS: usize = 6;
 impl<'a, M: InformationModel> Gated<'a, M> {
@@ -2744,26 +2814,31 @@ impl<'a, M: InformationModel> Gated<'a, M> {
             raw: std::cell::RefCell::new(Vec::new()),
         })
     }
-    /// R(τ, u): the raw admissions at mesh node `node` of V̂ at slice time τ.
-    fn raw(&self, time: f64, node: usize) -> Result<std::collections::BTreeSet<String>> {
+    /// R(τ, u): the raw admissions at `point` (a mesh node u of V̂, or an
+    /// off-mesh sample point, `state` its coordinates) at slice time τ.
+    fn raw(
+        &self,
+        time: f64,
+        point: AdmissionPoint,
+        state: &State,
+    ) -> Result<std::collections::BTreeSet<String>> {
         if let Some(found) = self
             .raw
             .borrow()
             .iter()
             .find(|(t, _)| *t == time.to_bits())
-            .and_then(|(_, m)| m.get(&node))
+            .and_then(|(_, m)| m.get(&point))
         {
             return Ok(found.clone());
         }
-        let state = self.value.domain.point(node)?;
-        let risk = |name: &str| (self.increases_risk)(&state, name);
+        let risk = |name: &str| (self.increases_risk)(state, name);
         let admitted: std::collections::BTreeSet<String> = gate_margins(
             self.value,
             self.restricted,
             self.model,
             &self.version,
             time,
-            &state,
+            state,
             self.review,
             self.baseline,
             &risk,
@@ -2790,15 +2865,27 @@ impl<'a, M: InformationModel> Gated<'a, M> {
                 raw.len() - 1
             }
         };
-        raw[layer].1.insert(node, admitted.clone());
+        raw[layer].1.insert(point, admitted.clone());
         Ok(admitted)
     }
-    /// A_U(t, s): the raw admissions of every node of N(s) at every layer
-    /// of T(t).
+    /// A_U(t, s): the raw admissions of every node of N(s) and of every
+    /// cell sample around the stencil of s ([`cell_samples`]) at every
+    /// layer of T(t).
     fn eroded(&self, time: f64, state: &State) -> Result<std::collections::BTreeSet<String>> {
         let layers = admission_layers(self.value, time, true);
-        let nodes = match cell_neighbourhood(&self.value.domain, state) {
-            Ok(nodes) => nodes,
+        let domain = &self.value.domain;
+        let points = match cell_neighbourhood(domain, state).and_then(|nodes| {
+            let mut points = nodes
+                .into_iter()
+                .map(|node| Ok((AdmissionPoint::Node(node), domain.point(node)?)))
+                .collect::<Result<Vec<_>>>()?;
+            for sample in cell_samples(domain, state)? {
+                let key = sample.coordinates.iter().map(|x| x.to_bits()).collect();
+                points.push((AdmissionPoint::Sample(sample.mode, key), sample));
+            }
+            Ok(points)
+        }) {
+            Ok(points) => points,
             Err(error) if unsupported_operator(&error) || error.contains("value support") => {
                 return Ok(Default::default());
             }
@@ -2806,8 +2893,8 @@ impl<'a, M: InformationModel> Gated<'a, M> {
         };
         let mut admitted: Option<std::collections::BTreeSet<String>> = None;
         for &layer in &layers {
-            for &node in &nodes {
-                let raw = self.raw(layer, node)?;
+            for (point, at) in &points {
+                let raw = self.raw(layer, point.clone(), at)?;
                 let next = match admitted {
                     None => raw,
                     Some(current) => current.intersection(&raw).cloned().collect(),

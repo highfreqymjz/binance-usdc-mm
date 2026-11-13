@@ -2769,9 +2769,6 @@ impl qvi::InformationModel for SlotWithFee {
 /// least W − (B_W + B_U) for any honest B_U; here even with B_U as large as
 /// the whole B_V + B_W + margin, i.e. at least W − 2(B_V + B_W).
 #[test]
-#[ignore = "review of 6f191f4: where every stencil node admits a post and the margin at the \
-            state itself does not, the online gate refuses the post but Û still counts on it; \
-            the gated policy cycles for the whole session and falls below W − 2(B_V + B_W)"]
 fn the_gated_value_inside_a_cell_whose_nodes_all_admit_is_not_worse_than_never_adding_risk() {
     let model = SlotWithFee;
     let domain = Domain {
