@@ -2322,6 +2322,72 @@ fn e2e_fault_venue_countdown_expiry_cancels_the_bid_and_the_kernel_converges_unv
     quoting_invariants(&finished);
 }
 
+/// Fault: the venue cancels the resting bid between two reads of one full
+/// cycle: the open orders still list it, the order history read right
+/// after has it CANCELED. That is the account changing during the reads,
+/// not a contradiction: the cycle commits nothing, the account stays
+/// unreconciled until a later cycle reads a consistent account, and the
+/// service keeps running (found as a driver failure that stopped the
+/// service in a serial run of the countdown test). Loopback, not verified
+/// against the live venue.
+#[test]
+fn e2e_fault_order_cancelled_between_open_orders_and_history_is_retried_unverified_live() {
+    let mut run = quoting_run(
+        1,
+        |v| {
+            v.inject(
+                "DELETE",
+                "/fapi/v1/order",
+                1_000,
+                Inject::Error {
+                    status: 400,
+                    code: -1008,
+                    retry_after: None,
+                },
+            );
+        },
+        |_| {},
+        None,
+    );
+    run.wait("the bid", |v| v.count("POST", "/fapi/v1/order") >= 1);
+    let reads = run.venue.count("GET", "/fapi/v1/allOrders");
+    run.venue
+        .inject("GET", "/fapi/v1/allOrders", 1, Inject::CancelAllFirst);
+    run.wait("the cancel between the reads", |v| {
+        v.count("GET", "/fapi/v1/allOrders") > reads
+    });
+    let lines = runlog_lines(run.dir.path()).len();
+    run.wait_with("a full reconciliation after the cancel", |run| {
+        runlog_lines(run.dir.path())
+            .iter()
+            .skip(lines)
+            .any(|l| l["reason"] == "recovery_completed" && l["values"]["light"] != 1)
+    });
+    run.wait_with("the kernel's order closed", |run| {
+        peek(run).is_some_and(|e| e.state().orders.get(&1).is_some_and(|o| o.order.terminal))
+    });
+    let finished = run.finish();
+    let log = finished.venue.log();
+    let open = log
+        .iter()
+        .rposition(|l| l.path == "/fapi/v1/openOrders")
+        .unwrap();
+    assert!(
+        log.iter()
+            .skip(open)
+            .any(|l| l.path == "/fapi/v1/allOrders")
+    );
+    let at_venue = venue_orders(&finished);
+    assert_eq!(at_venue[0].status, "CANCELED");
+    let engine = finished.engine();
+    assert_eq!(engine.state().orders[&1].order.filled, 0);
+    assert_eq!(engine.state().ledger.position, 0);
+    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
+    assert_no(&finished, &["halt_driver_failure"]);
+    assert!(finished.result.is_ok(), "{}", finished.diagnostics);
+    quoting_invariants(&finished);
+}
+
 /// Fault: an order placed on the account by someone else appears (its
 /// NEW event on the user data stream, then in the open orders). The account
 /// stays locked: no reconciliation completes after it, and nothing is

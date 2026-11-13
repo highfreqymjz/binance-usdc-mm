@@ -155,6 +155,10 @@ pub(crate) enum Inject {
     /// (its TRADE events pushed) just before the request is handled, as
     /// when an execution races a cancel or an amendment.
     FillFirst,
+    /// Every open order is cancelled by the venue (its CANCELED events
+    /// pushed) just before the request is handled, as when the countdown
+    /// runs out between two reads of one reconciliation cycle.
+    CancelAllFirst,
 }
 #[derive(Debug, Clone)]
 struct Rule {
@@ -820,6 +824,10 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
                 if let Some((id, rest)) = open {
                     s.execute(id, rest, true, true);
                 }
+                answer(&mut s, request, &parameters, true)
+            }
+            Some(Inject::CancelAllFirst) => {
+                s.cancel_all(true);
                 answer(&mut s, request, &parameters, true)
             }
         }
