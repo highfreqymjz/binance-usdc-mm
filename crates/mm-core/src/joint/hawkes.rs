@@ -540,8 +540,10 @@ pub fn exact_nll_conditional(
     Ok(nll)
 }
 
-/// Per-channel support is the physical external quantity by signed tick offset.
-/// None denotes the original unbounded law and is forbidden for cancellation.
+/// Per-channel support is the physical external quantity by signed tick offset
+/// (cancellations) or the legal-offset indicator (additions, quantity bound
+/// i64::MAX on a legal offset, 0 otherwise). None denotes the original
+/// unbounded law and is forbidden for cancellation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarkContext {
     pub bounds: Vec<Option<BTreeMap<i64, i64>>>,
@@ -555,14 +557,20 @@ impl MarkContext {
             .iter()
             .zip(&p.channels)
             .map(|(bound, c)| match (bound, c.kind) {
-                (Some(b), EventKind::RemoveBid | EventKind::RemoveAsk) => {
-                    Ok(c.marks.bounded_mass(b)? > 0.0)
-                }
+                (
+                    Some(b),
+                    EventKind::RemoveBid
+                    | EventKind::RemoveAsk
+                    | EventKind::AddBid
+                    | EventKind::AddAsk,
+                ) => Ok(c.marks.bounded_mass(b)? > 0.0),
                 (None, EventKind::RemoveBid | EventKind::RemoveAsk) => {
                     Err("cancellation requires physical mark context".into())
                 }
+                // An addition without book context asserts that every offset
+                // of its law is legal (e.g. joining the best quote only).
                 (None, _) => Ok(true),
-                (Some(_), _) => Err("unexpected bounded non-cancellation channel".into()),
+                (Some(_), _) => Err("unexpected bounded mark channel".into()),
             })
             .collect()
     }
