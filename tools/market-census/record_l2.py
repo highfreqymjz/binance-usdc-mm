@@ -497,17 +497,22 @@ class Recorder(object):
         self.writers = writers or dict((s.name, RawWriter(out, s.name, self.run_id)) for s in sources)
         self.conn_no = dict((s.name, 0) for s in sources)
         self.live = {}                   # name -> transport of the current connection
-        self.kick = dict((s.name, asyncio.Event()) for s in sources)   # force reconnect
-        self.stop_ev = asyncio.Event()
+        self.kick = {}                   # name -> asyncio.Event (force reconnect); made in run()
+        self.stop_ev = None              # made in run(): on Python 3.9 an Event binds to the loop
+        self._stop_early = None
         self.rejected = {}
         self.end_reason = "duration"
 
     # -- writing
-    def mark(self, src, kind, **fields):
+    def mark(self, src, _mk, **fields):
+        # marker fields may themselves contain "kind" (gap markers), hence the odd name
         w, m = self.wall(), self.mono()
-        self.writers[src.name].write_line(w, encode_marker(self.conn_no[src.name], w, m, kind, fields))
+        self.writers[src.name].write_line(w, encode_marker(self.conn_no[src.name], w, m, _mk, fields))
 
     def stop(self, reason="signal"):
+        if self.stop_ev is None:
+            self._stop_early = reason
+            return
         if not self.stop_ev.is_set():
             self.end_reason = reason
             self.stop_ev.set()
@@ -670,6 +675,10 @@ class Recorder(object):
                 self.stop("all_rejected")
 
     async def run(self):
+        self.stop_ev = asyncio.Event()
+        self.kick = dict((s.name, asyncio.Event()) for s in self.sources)
+        if self._stop_early:
+            self.stop(self._stop_early)
         for s in self.sources:
             self.mark(s, "start", version=VERSION, run=self.run_id, symbols=s.symbols, url=s.url,
                       ua=UA, pid=os.getpid(), duration_s=self.duration_s)
