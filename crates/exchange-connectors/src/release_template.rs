@@ -17,7 +17,9 @@
 //!   data has no own orders, audit D2);
 //! - public and private batch rates: declared in the input;
 //! - no running reward: an order earns only through its fill, valued with
-//!   the contract's maker fee against the displaced mark.
+//!   the contract's maker fee against the displaced mark;
+//! - the mark diffusion is fitted and reported; it enters the model only
+//!   with `apply_mark_diffusion`.
 //!
 //! Restrictions, stated rather than hidden: orders are one lot, and a fill
 //! is only modelled from a resting, unfilled order (a fill before the
@@ -81,6 +83,12 @@ pub struct TemplateInput {
     /// Initial coordinates (bid, slot, mark, risk) of the flat book.
     pub initial_coordinates: Vec<f64>,
     pub holdout_fraction: f64,
+    /// Write the fitted mark drift/variance into every mode. Off: the fit
+    /// is only reported (a Brownian mark is a poor fit of a mark that
+    /// changes about once a second, and an outward drift at the edge of a
+    /// truncated mark axis leaves the value unsupported there).
+    #[serde(default)]
+    pub apply_mark_diffusion: bool,
 }
 
 fn c(v: f64) -> Affine {
@@ -469,7 +477,11 @@ pub fn template(input: &TemplateInput, fill_rate: f64) -> Result<crate::release_
         holdout_fraction: input.holdout_fraction,
         diffusion: vec![crate::release_calibration::DiffusionTarget {
             feature: MARK,
-            apply_to: (0..n).map(|m| (m, FLOW.to_string())).collect(),
+            apply_to: if input.apply_mark_diffusion {
+                (0..n).map(|m| (m, FLOW.to_string())).collect()
+            } else {
+                vec![]
+            },
         }],
         hawkes: None,
         latency: vec![],
@@ -560,5 +572,33 @@ mod tests {
         let release = build.build().unwrap();
         assert!(release.artifact.unknown_value_errors().is_empty());
         assert!(release.artifact.adverse_selection_sha256.is_some());
+        // Replayed flat-book decisions: the gate never posts more often
+        // than the same decision without the error margin.
+        let lines = [
+            serde_json::json!({"c": 1, "w": 1_000_000_000u64, "r": {"feed": "book_snapshot",
+                "product_id": "PF_XBTUSD", "timestamp": 1000, "seq": 1,
+                "bids": [{"price": 68879.0, "qty": 1.0}], "asks": [{"price": 68880.0, "qty": 1.0}]}}),
+            serde_json::json!({"c": 1, "w": 1_100_000_000u64, "r": {"feed": "ticker",
+                "product_id": "PF_XBTUSD", "time": 1100, "markPrice": 68879.5}}),
+            serde_json::json!({"c": 1, "w": 1_200_000_000u64, "r": {"feed": "book",
+                "product_id": "PF_XBTUSD", "side": "buy", "seq": 2, "price": 68878.0,
+                "qty": 1.0, "timestamp": 1200}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let report = crate::passive_replay::release_decisions(
+            std::io::Cursor::new(lines),
+            "PF_XBTUSD",
+            1.0,
+            &release,
+            BID,
+            MARK,
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(report.decisions, 1);
+        assert_eq!(report.unsupported, 0);
+        assert!(report.posts <= report.posts_without_error_margin);
+        assert!(report.epsilon_a.is_some());
     }
 }

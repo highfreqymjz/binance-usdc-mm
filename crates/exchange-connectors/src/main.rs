@@ -225,6 +225,19 @@ enum Mode {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Offline: how often a `release-template` release decides to post on
+    /// a record_l2.py Kraken Futures recording (flat book, replayed bid and
+    /// official mark, with and without the error margin). Not a session.
+    ReleaseDecisions {
+        #[arg(long)]
+        release: PathBuf,
+        #[arg(long)]
+        l2: PathBuf,
+        #[arg(long)]
+        tick: f64,
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+    },
     /// Offline: paired baselines on one record_l2.py Kraken Futures
     /// recording: no-trade, fixed-spread, inventory-sensitive and the
     /// gated rule with one cost basis, with block bootstrap intervals of the
@@ -622,6 +635,33 @@ fn run() -> Result<()> {
                     "gate_cells": table.cells.len(),
                 }),
             )
+        }
+        Mode::ReleaseDecisions {
+            release,
+            l2,
+            tick,
+            interval_ms,
+        } => {
+            use exchange_connectors::{passive_replay, release_template};
+            let release: mm_core::contracts::ModelRelease =
+                serde_json::from_slice(&std::fs::read(release).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            release.validate()?;
+            let source: Box<dyn std::io::Read> = if l2.as_os_str() == "-" {
+                Box::new(std::io::stdin().lock())
+            } else {
+                Box::new(std::fs::File::open(l2).map_err(|e| e.to_string())?)
+            };
+            let report = passive_replay::release_decisions(
+                std::io::BufReader::with_capacity(1 << 20, source),
+                &cli.symbol,
+                *tick,
+                &release,
+                release_template::BID,
+                release_template::MARK,
+                *interval_ms,
+            )?;
+            write_json(&mut std::io::stdout().lock(), &report)
         }
         Mode::ReleaseTemplate {
             input,

@@ -81,6 +81,8 @@ struct Msg {
     bids: Option<Vec<Level>>,
     asks: Option<Vec<Level>>,
     trades: Option<Vec<TradeRow>>,
+    #[serde(rename = "markPrice")]
+    mark_price: Option<f64>,
 }
 
 /// One replay event of the chosen symbol.
@@ -97,6 +99,8 @@ pub enum Event {
         book_trade: bool,
         snapshot: bool,
     },
+    /// Official mark price (ticker `markPrice`), in ticks (not rounded).
+    Mark(f64),
     /// The book is unknown until the next snapshot.
     Invalid,
     /// The recorder stopped.
@@ -385,6 +389,18 @@ impl Replay {
                     });
                 }
                 Ok(out)
+            }
+            "ticker" if ours => {
+                let Some(mark) = msg.mark_price else {
+                    return Ok(vec![]);
+                };
+                // Ticker times do not move the book clock.
+                let t = self.clock;
+                Ok(vec![Stamped {
+                    t,
+                    rx,
+                    event: Event::Mark(mark / self.tick),
+                }])
             }
             _ => Ok(vec![]),
         }
@@ -779,6 +795,9 @@ pub fn sample(
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
         for e in replay.line(&line)? {
+            if matches!(e.event, Event::Mark(_)) {
+                continue;
+            }
             // Markers before the first stamped message carry no time.
             if e.t > 0 {
                 report.first_t_ms.get_or_insert(e.t);
@@ -977,6 +996,107 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest: [u8; 32] = Sha256::digest(bytes).into();
     mm_core::journal::hex(&digest)
+}
+
+/// How often a release's flat-book decision posts on a replay (audit A8):
+/// every `interval_ms` of exchange time with a valid book and a mark, the
+/// release's initial mode and coordinates with the bid and mark replaced
+/// by the replayed best bid and official mark are decided at the value
+/// function's start time, with the release's paired gate (twice the error
+/// budget) and, for comparison, with no error margin. Not a session: no
+/// account, no own order, no batch timing; the value function's time axis
+/// is not aligned to the replay clock (each decision starts a fresh
+/// horizon).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DecisionReport {
+    pub decisions: u64,
+    pub posts: u64,
+    pub posts_without_error_margin: u64,
+    pub unsupported: u64,
+    pub epsilon_a: Option<f64>,
+    /// Largest advantage of `post` over the baseline seen without margin.
+    pub largest_post_advantage: Option<f64>,
+    pub first_t_ms: Option<u64>,
+    pub last_t_ms: Option<u64>,
+}
+pub fn release_decisions(
+    reader: impl std::io::BufRead,
+    symbol: &str,
+    tick: f64,
+    release: &mm_core::contracts::ModelRelease,
+    bid_axis: usize,
+    mark_axis: usize,
+    interval_ms: u64,
+) -> Result<DecisionReport> {
+    use mm_core::joint::qvi::{Choice, Gate};
+    let artifact = &release.artifact;
+    let value = &artifact.value;
+    let start = value.slices.last().ok_or("empty value function")?.time;
+    let maximum_step = artifact.maximum_review_seconds;
+    let epsilon = value.error.paired_difference_bound();
+    let adds = |id: &str| -> mm_core::Result<bool> {
+        Ok(id != artifact.baseline_action && id != "cancel")
+    };
+    let gate = Gate {
+        baseline: &artifact.baseline_action,
+        epsilon_difference: epsilon,
+        increases_risk: &adds,
+    };
+    let open = Gate {
+        baseline: &artifact.baseline_action,
+        epsilon_difference: Some(0.0),
+        increases_risk: &adds,
+    };
+    let mut replay = Replay::new(symbol, tick)?;
+    let mut report = DecisionReport {
+        epsilon_a: epsilon,
+        ..Default::default()
+    };
+    let mut mark: Option<f64> = None;
+    let mut next: Option<u64> = None;
+    for line in reader.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        for e in replay.line(&line)? {
+            if let Event::Mark(m) = e.event {
+                mark = Some(m);
+            }
+            if matches!(e.event, Event::Invalid | Event::End) {
+                mark = None;
+                continue;
+            }
+            if !replay.valid || next.is_some_and(|n| e.t < n) || e.t == 0 {
+                continue;
+            }
+            let (Some((bid, _)), Some(m)) = (replay.book.best_bid(), mark) else {
+                continue;
+            };
+            next = Some(e.t - e.t % interval_ms + interval_ms);
+            report.first_t_ms.get_or_insert(e.t);
+            report.last_t_ms = Some(e.t);
+            let mut state = release.initial.clone();
+            state.coordinates[bid_axis] = bid as f64;
+            state.coordinates[mark_axis] = m;
+            report.decisions += 1;
+            let decided = value.decide(&artifact.model, start, &state, maximum_step, &gate);
+            let free = value.decide(&artifact.model, start, &state, maximum_step, &open);
+            match (decided, free) {
+                (Ok(d), Ok(f)) => {
+                    if matches!(&d.choice, Choice::Intervene(id) if id == "post") {
+                        report.posts += 1;
+                    }
+                    if matches!(&f.choice, Choice::Intervene(id) if id == "post") {
+                        report.posts_without_error_margin += 1;
+                        if let Some(a) = f.advantage {
+                            report.largest_post_advantage =
+                                Some(report.largest_post_advantage.map_or(a, |x: f64| x.max(a)));
+                        }
+                    }
+                }
+                _ => report.unsupported += 1,
+            }
+        }
+    }
+    Ok(report)
 }
 
 // ---------------------------------------------------------------------------
@@ -1210,6 +1330,9 @@ pub fn paired(
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
         for e in replay.line(&line)? {
+            if matches!(e.event, Event::Mark(_)) {
+                continue;
+            }
             let t = e.t;
             last_t = t;
             if first.is_none() && replay.valid && in_window(t) {
