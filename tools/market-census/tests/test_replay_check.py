@@ -46,6 +46,13 @@ class Books(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out["result"]["unequal"], 1)
 
+    def test_one_atom_difference_on_the_ask_side_fails(self):
+        # Reviewer addition: a check that compared only the bid ladder passed every test above.
+        wrong = {"i": 12, "bids": TOP_AFTER_SNAPSHOT["bids"], "asks": [["0.065160", "38363"]]}
+        code, out = run(["books", "--src", "bn", "--symbol", "DOGEUSDC", "--levels", "1", "--samples", self.samples([wrong]), EXCERPT])
+        self.assertEqual(code, 1)
+        self.assertEqual(out["result"]["unequal"], 1)
+
     def test_sample_before_snapshot_is_reported_invalid(self):
         code, out = run(["books", "--src", "bn", "--symbol", "DOGEUSDC", "--levels", "1",
                          "--samples", self.samples([dict(TOP_AFTER_SNAPSHOT, i=6)]), EXCERPT])
