@@ -202,3 +202,62 @@ fn a_scheduled_batch_longer_than_the_review_bound_is_refused_at_build() {
     let refused = program.compile().unwrap_err();
     assert!(refused.contains("review"), "{refused}");
 }
+
+/// Independent review test: the baseline wins a tie whatever the flow
+/// order (the twin listed after keep, where a `>=` comparison would let
+/// the later candidate win).
+#[test]
+fn a_tie_with_a_later_twin_also_keeps() {
+    let mut program = program(0.0);
+    for mode in &mut program.modes {
+        let mut twin = mode.flows[0].clone();
+        twin.id = "twin".into();
+        mode.flows.push(twin);
+    }
+    let artifact = program.compile().unwrap().artifact;
+    let never = |_: &str| Ok(false);
+    let decision = artifact
+        .value
+        .decide(
+            &artifact.model,
+            0.,
+            &State {
+                mode: 1,
+                coordinates: vec![0.5],
+            },
+            0.01,
+            &Gate {
+                baseline: "keep",
+                epsilon_difference: None,
+                increases_risk: &never,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(&decision.choice, Choice::Wait(id) if id == "keep"),
+        "{:?}",
+        decision.choice
+    );
+}
+
+/// Independent review test: an advantage exactly equal to the bound is not
+/// a positive lower bound, so the post is refused (strict inequality).
+#[test]
+fn an_advantage_exactly_at_the_bound_keeps() {
+    let probe = artifact(100.0, Some(errors(1e-9, 1e-9)));
+    let advantage = decide(&probe).advantage.unwrap();
+    // Budget total = advantage / 2 exactly, so epsilon = advantage.
+    let at_bound = artifact(100.0, Some(errors(advantage / 2.0, 0.0)));
+    assert_eq!(
+        at_bound.value.error.paired_difference_bound(),
+        Some(advantage)
+    );
+    let decision = decide(&at_bound);
+    assert!(
+        matches!(&decision.choice, Choice::Wait(id) if id == "keep"),
+        "{decision:?}"
+    );
+    // Just below the bound, the same post passes.
+    let below = artifact(100.0, Some(errors(advantage / 2.0 * (1.0 - 1e-9), 0.0)));
+    assert!(matches!(&decide(&below).choice, Choice::Intervene(id) if id == "post"));
+}
