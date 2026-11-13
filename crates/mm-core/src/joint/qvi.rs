@@ -492,6 +492,61 @@ impl Domain {
         )
     }
 }
+/// Rounding slack of a posterior over `masses` hidden states stored as its
+/// first `masses − 1` probabilities.
+///
+/// A stored coordinate is c_j = fl(m_j / R) with R = fl(Σ_k m_k) over the
+/// n = `masses` nonnegative masses. With unit roundoff u = ε/2,
+/// |fl(Σ) − Σ| ≤ γ_{n−1}·Σ, each quotient adds a factor (1 + u) and
+/// summing the n − 1 stored coordinates again adds γ_{n−2}, so the
+/// computed prefix sum is at most (Σ_{j<n} m_j / Σ m)·(1 + 2n·u + O(u²))
+/// ≤ 1 + n·ε + O(ε²) (γ_k = k·u/(1 − k·u)). A prefix exceeding 1 by at
+/// most 4·n·ε (twice that bound, with room for the second-order terms and
+/// the reuse of 1 − Σ) is rounding of a point on the face p_n = 0, not a
+/// posterior outside the simplex.
+pub fn simplex_slack(masses: usize) -> f64 {
+    4.0 * masses.max(2) as f64 * f64::EPSILON
+}
+/// The implied last mass 1 − Σ of a posterior prefix: `None` when a
+/// coordinate is not finite or negative, or Σ exceeds 1 by more than
+/// [`simplex_slack`]; within the slack the last mass is 0, never negative.
+pub fn posterior_remainder(prefix: &[f64]) -> Option<f64> {
+    if prefix.iter().any(|p| !p.is_finite() || *p < 0.0) {
+        return None;
+    }
+    let total: f64 = prefix.iter().sum();
+    (total <= 1.0 + simplex_slack(prefix.len() + 1)).then(|| (1.0 - total).max(0.0))
+}
+/// Stores a posterior prefix with Σ ≤ 1 exactly: a sum above 1 within
+/// [`simplex_slack`] (rounding of a point on the face p_n = 0) is rescaled
+/// by 1/Σ, then, if rounding of that product still leaves Σ > 1, the
+/// largest coordinate is lowered one ulp at a time (at most a few ulps:
+/// the rescaled sum is 1 + O(n·ε)). A larger excess is an error.
+pub fn project_posterior_prefix(prefix: &mut [f64]) -> Result<()> {
+    if posterior_remainder(prefix).is_none() {
+        return Err("invalid posterior simplex".into());
+    }
+    let total: f64 = prefix.iter().sum();
+    if total > 1.0 {
+        for p in prefix.iter_mut() {
+            *p /= total;
+        }
+        for _ in 0..64 * (prefix.len() + 1) {
+            if prefix.iter().sum::<f64>() <= 1.0 {
+                return Ok(());
+            }
+            let largest = prefix
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .ok_or("empty posterior prefix")?;
+            prefix[largest] = prefix[largest].next_down().max(0.0);
+        }
+        return Err("posterior prefix projection did not converge".into());
+    }
+    Ok(())
+}
 fn finite(x: f64) -> Result<f64> {
     if x.is_finite() {
         Ok(x)
