@@ -231,7 +231,14 @@ def percent_price(f):
 
 def public_only(c, where):
     problems = []
-    if c.get("private") is not False:
+    # The private read-only example (examples/binance-private-readonly.json):
+    # the private stream, no order capability; the service refuses read_only
+    # with execution, a control socket or the decision shadow.
+    read_only = c.get("read_only") is True
+    if read_only:
+        if c.get("private") is not True or c.get("decision_shadow"):
+            problems.append("read_only needs private true and no decision_shadow")
+    elif c.get("private") is not False:
         problems.append("private is not false")
     for key in ("execution", "control_socket", "model_release"):
         if c.get(key) is not None:

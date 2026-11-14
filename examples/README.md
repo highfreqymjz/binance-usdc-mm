@@ -2,6 +2,13 @@
 
 部署示例针对币安单个 USDC 永续。公开观测配置和合成应急配置的用途见[运行手册](../docs/OPERATIONS.md)。
 
+| 文件 | 用途 |
+|---|---|
+| `binance-shadow.json` | 公开录制影子（下一节）；加 `"decision_shadow": true` 和 `model_release_file` 即公开决策影子 |
+| `binance-private-readonly.json` | 私有只读：`private=true`、`read_only=true`，没有下单能力；负责人步骤与 `account-check` 见 [deploy/README.md](../deploy/README.md) 的“私有只读” |
+| `binance-service.json` | 合成规则的服务示例，交易能力关闭 |
+| `binance-demo-execution.json` | demo 环境、合成规则、`emergency_only` 的执行示例（见“配了 execution 才有的约束”） |
+
 ## Binance 影子配置（`binance-shadow.json`）
 
 **未经实网验证。** 这份配置从未连过 Binance，只用官方文档示例离线测过。第一次使用前按 `BINANCE_FIRST_CONNECT_CHECKLIST.md` 第一部分逐项核对。
@@ -33,12 +40,13 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 | `public_overload.maximum` / `window_ms` | 3 / 300000 | 公开流过载时：丢掉积压，盘口失效，从快照重订阅。窗口内超过 `maximum` 次就停机。 |
 | `clock_jump.maximum_skew_ms` / `maximum_loop_gap_ms` | 2000 / 10000 | 服务时钟是单调钟，主机睡眠时（macOS、Linux）不走。每轮比较单调钟和墙钟：两者推进相差超过 `maximum_skew_ms`，或一轮超过 `maximum_loop_gap_ms`，就视为时钟跳变：丢弃排队的公开积压（计入 `shed_records`，不算过载），盘口失效并从快照重订阅，私有连接重建并重新对账，内核丢弃健康状态和已确认的 deadman（视为交易所侧可能已过期，发单前必须重新续期）。写 runlog `clock_jump` 和告警 `clock_jump`。 |
 | `public_overload.maximum_backlog_ms` | 5000 | 公开记录排队超过这个时长也算过载。有 `execution` 时改用 `execution.recovery.health_ttl_ms`。 |
+| `reference_symbol` | 无 | 只读参考品种（如同一标的的 USDT 永续），独立连接读 `bookTicker`，只供观测 `xdev`；报价旧于发布包的 `external_maximum_age_ms`（默认 1000）或断开时 `xdev=na`，不影响交易品种。 |
 
 ### WAL
 
 | 配置项 | 默认 | 含义 |
 |---|---|---|
-| `wal_group_commit` | 开，1024 条 / 5 ms | 公开行情记录按批 fsync。订单、撤单、deadman、查询之前的记录仍然立即 fsync。|
+| `wal_group_commit` | 开，1024 条 / 5 ms | 每轮排空的入站批次一次 fsync（证据 WAL 先于核心 WAL）。订单、撤单、deadman、查询之前的记录仍然立即 fsync。批次之间内核派生的记录（模型 tick、派生健康）不单独 fsync，最迟 1 s（`DERIVED_COMMIT_BOUND`）随下一次提交落盘。|
 | `core_wal_segment_bytes` / `evidence_wal_segment_bytes` | 不分段 | 按这个大小把 WAL 分段。不分段就无法归档。 |
 | `core_wal_checkpoint.enabled` | 开 | 写内核状态检查点。恢复时从最新一个验证通过的检查点开始，只重放它之后的记录。 |
 | `core_wal_checkpoint.every_records` / `every_bytes` | 200000 / 64 MiB | 达到任一条件就写一个检查点。 |
@@ -85,7 +93,7 @@ python3 deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments
 
 ### 风控和盈亏读的现金
 
-账本按账务单位记现金（`cash_product_atoms`），比账务单位更细的手续费和现金记录各自舍入，精确差额另记（`fee_residual` / `cash_residuals`）。每次舍入最多半个单位，费率和下单规模固定时会总朝一个方向偏（例如 maker 返佣 −0.0000914 每笔都记成 −0.0001）。所以亏损上限（`mark_loss_limit`、准入时的财富检查）、已消耗亏损（`consumed_loss`）和状态里的 `marked_wealth` 一律用精确现金（记账值减累计差额）向下取整到一个账务单位：不高于精确值，且差不到一个单位，与成交笔数无关。状态里的 `equivalent_cash` 仍是记账值；对账一直按精确值比较。给模型的现金观测仍是记账值（WAL 里记录的模型观测要与之逐位一致），它不参与上面这些风控判定。内核 `State` 的结构没有变，但已有事件的应用结果变了，所以与下面两项一起把 `STATE_VERSION` 升到 8（见“检查点”一节）。
+账本按账务单位记现金（`cash_product_atoms`），比账务单位更细的手续费和现金记录各自舍入，精确差额另记（`fee_residual` / `cash_residuals`）。每次舍入最多半个单位，费率和下单规模固定时会总朝一个方向偏（例如 maker 返佣 −0.0000914 每笔都记成 −0.0001）。所以亏损上限（`mark_loss_limit`、准入时的财富检查）、已消耗亏损（`consumed_loss`）和状态里的 `marked_wealth` 一律用精确现金（记账值减累计差额）向下取整到一个账务单位：不高于精确值，且差不到一个单位，与成交笔数无关。状态里的 `equivalent_cash` 仍是记账值；对账一直按精确值比较。给模型的现金观测仍是记账值（WAL 里记录的模型观测要与之逐位一致），它不参与上面这些风控判定。内核 `State` 的结构没有变，但已有事件的应用结果变了，所以当时与下面两项一起把 `STATE_VERSION` 升到 8（当前为 15，见“升级与离线 WAL 工具”）。
 
 行情事件（`Ticker`、`PublicTrade`、`ReferencePrice`、`OfficialMark`）不再清空内核的账户健康；账户健康只按自己的截止时间过期，或被成交、现金、回执等账户事件清掉（盘口快照、盘口失效和深度不连续仍会清掉它）。依赖标记价的判断改用最新标记价：准入时的保证金和亏损检查按最新标记价计算，标记价相对账户健康那一刻的不利变动从权益和可用保证金里扣掉，持仓保证金因标记价上升而增加的部分也从可用保证金里扣掉，有利变动不计入；安全联锁看到的账户状态（deadman 续期依赖它）按同样方式重算，已消耗亏损随之只升不降，预算不够时锁存 `risk_budget_exceeded`。价格带检查本来就按官方标记价及其年龄判断，不变。
 
@@ -156,7 +164,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-operator-halt \
 - 成功时：core WAL 写入内核事件 `ClearOperatorHalt`（带 halt 名和 note），runlog 记 `operator_halt_cleared`；同时锁存 `reconciliation_required`，所以重启后在一次完整、无 issue 的对账之前不会新增风险。其它已锁存的 halt 不变。stdout 打印结果和操作说明。不发告警，不向交易所发任何请求。
 - 打开 WAL 本身会写一条普通的 `Restart` 记录（和每次 `--resume` 一样），即使随后被拒绝。
 
-注意：`ClearOperatorHalt` 是新的 core WAL 事件，本版本之前的二进制不认识。它不改变状态结构，也不改变已有事件的应用语义，所以 `STATE_VERSION` 不变（仍为 8）。
+注意：`ClearOperatorHalt` 是新的 core WAL 事件，本版本之前的二进制不认识。它不改变状态结构，也不改变已有事件的应用语义，所以当时 `STATE_VERSION` 未变。
 
 如果交易所侧已经无法核实（例如账户历史有缺口），仍可按旧办法从新的 WAL 重新起算：保留旧的 `core_wal` / `evidence_wal` 供审计，配置里换新路径；`core.initial_cash` 改为账户此刻的等价现金，`execution.recovery.inception_ms` / `retained_since_ms` 改为重新起算的时刻；不带 `--resume` 启动。
 
@@ -176,7 +184,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-operator-halt \
 
 ## 升级与离线 WAL 工具
 
-检查点头部记录内核状态结构版本（`engine::STATE_VERSION`）。升级时同时核对二进制、模型制品、配置和完整 WAL；相同的状态版本号不能代替决策语义与制品兼容性核验。
+检查点头部记录内核状态结构版本（`engine::STATE_VERSION`，当前 15：已安装的发布制品在检查点和 WAL 里只存哈希，`Event::InstallRelease`；另有会话残差账本 `continuous_residual`）。升级时同时核对二进制、模型制品、配置和完整 WAL；相同的状态版本号不能代替决策语义与制品兼容性核验。读核心 WAL 的离线工具（`wal-verify`、`wal-checkpoint`、`replay --wal`）必须带 `--release FILE --release-sha256 HEX` 加载同一发布文件（文件上限 `--release-maximum-bytes`，默认 512 MiB）。
 
 - `--resume` 沿用 WAL 里记录的内核配置。版本 4 之前建的 Binance WAL，合约里没有 `price_band`，而 exchangeInfo 列有 `PERCENT_PRICE`，所以恢复时的合约比对会拒绝启动 execution；要用价格保护，需要按新配置从新 WAL 开始。这项比对在对账恢复里进行，没有账户访问的运行不做。
 
@@ -289,6 +297,8 @@ driver 启动时测一次服务器时钟偏移（`GET /fapi/v1/time`），偏移
 私有流过载，或者公开流连续过载导致停机时，先按内核的紧急计划尽力撤单，再停机。撤单走 driver 已有的路径：发送前落盘、请求预算、fencing，总时长不超过一个 `timeout_ms`。没撤完的，交给交易所的 deadman。
 
 ## 整个系统在录制上的闭环回放（`sim-replay`，SOLUSDC，2026-11-13 06 时）
+
+这是 2026-11-13 的一次记录；最新的多品种结论（maker 费 0 下 6 个 USDC 永续被动做市均为负）和发布包终端处置缺陷见[实施状态](../docs/IMPLEMENTATION_STATUS.md)。
 
 离线、反事实（设计 2.3）：录制的公开消息原样按本机接收时间进入生产 `Session` 和内核；内核装发布包自己决策；它准备的命令由模拟交易所在生产解码器重建的盘口上执行（挂单/撤单 50 ms、回报 20 ms；排在最前/最后两个界；post-only；撤单生效前仍可成交）；成交和回执作为规范私有帧经 `Session::canonical` 回到内核。所有做法同一个财富账户，收盘按最后有效盘口扫单并付 4 bp taker 费（输入），maker 0。账户健康、deadman 确认、开局对账由回放提供（报告 `assumptions`）。未经实网验证。
 

@@ -145,6 +145,7 @@ pub mod history;
 pub mod session;
 
 pub mod account;
+pub mod account_check;
 
 pub mod stream;
 

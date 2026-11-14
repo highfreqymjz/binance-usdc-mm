@@ -131,6 +131,20 @@ enum Mode {
         #[arg(long)]
         seconds: Option<u64>,
     },
+    /// Read-only startup account check of a Binance USDⓈ-M account against a
+    /// service config (`account_check`): product, maker fee exactly 0,
+    /// one-way, single-asset, isolated, auto-add margin off, and the API
+    /// key's permissions. Five reads (exchangeInfo public; commissionRate,
+    /// accountConfig, symbolConfig and the spot-host
+    /// /sapi/v1/account/apiRestrictions signed with the key from
+    /// BINANCE_API_KEY / BINANCE_API_SECRET); never writes. Prints the
+    /// verdict as JSON, writes `account_check` run log events into the
+    /// config's run log, and exits non-zero unless the account is eligible
+    /// for new risk.
+    AccountCheck {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Public discovery or authenticated read. Secrets come only from environment variables.
     Query {
         #[arg(value_enum)]
@@ -759,6 +773,78 @@ fn run() -> Result<()> {
                 seconds.map(Duration::from_secs),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
+        }
+        Mode::AccountCheck { config } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            config.validate()?;
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("account-check identity differs from the config".into());
+            }
+            let state_dir = config
+                .core_wal
+                .parent()
+                .ok_or("config core_wal has no directory")?
+                .to_path_buf();
+            exchange_connectors::network::arm(&state_dir)?;
+            let client = Client::new(
+                cli.venue,
+                cli.environment,
+                Duration::from_millis(cli.timeout_ms),
+                cli.maximum_bytes,
+            )?;
+            let credentials = Credentials::from_env(cli.venue)?;
+            let read = |query: Query| -> std::result::Result<Vec<u8>, String> {
+                let signed = client.query_wire(query, &cli.symbol, None)?.1;
+                let r = client.query(
+                    query,
+                    &cli.symbol,
+                    signed.then_some(&credentials),
+                    now_ms()?,
+                    None,
+                )?;
+                if (200..300).contains(&r.status) {
+                    Ok(r.body)
+                } else {
+                    Err(format!("HTTP {}", r.status))
+                }
+            };
+            let (info, commission, account, symbol, key) = (
+                read(Query::Instruments),
+                read(Query::Commission),
+                read(Query::AccountConfig),
+                read(Query::SymbolConfig),
+                read(Query::ApiRestrictions),
+            );
+            let readiness = exchange_connectors::account_check::evaluate(
+                &config.binding,
+                &exchange_connectors::account_check::Inputs {
+                    exchange_info: info.as_deref().map_err(String::clone),
+                    commission: commission.as_deref().map_err(String::clone),
+                    account_config: account.as_deref().map_err(String::clone),
+                    symbol_config: symbol.as_deref().map_err(String::clone),
+                    api_restrictions: key.as_deref().map_err(String::clone),
+                },
+                config.execution.is_some(),
+                config.account_check.as_ref().and_then(|c| c.key.as_ref()),
+            )?;
+            let (runlog, guard) = exchange_connectors::runlog::open(
+                config.runlog.as_ref(),
+                std::time::Instant::now(),
+                0,
+                &exchange_connectors::hash(&serde_json::to_vec(&config).unwrap_or_default()),
+                &[("account_check", 1)],
+            );
+            exchange_connectors::account_check::log(&runlog, &readiness);
+            drop(runlog);
+            drop(guard);
+            write_json(&mut std::io::stdout().lock(), &readiness)?;
+            if !readiness.eligible_for_new_risk {
+                return Err("account not eligible for new risk (see the items)".into());
+            }
+            Ok(())
         }
         Mode::Query {
             query,

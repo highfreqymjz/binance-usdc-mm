@@ -529,7 +529,11 @@ pub enum Event {
     },
     /// A prepared post or amend whose half spread no longer covers the maker
     /// fee and margin (`State::fee_gate`, checked again at the send) is
-    /// withdrawn unsent. Refused while the quote still passes the gate.
+    /// withdrawn unsent; so is every prepared quote once a stop is requested
+    /// (`SHUTDOWN_HALT`): nothing of it left the process (`Attempted` is
+    /// journaled before any send) and a stopping service sends no new risk.
+    /// Refused while the quote still passes the gate and no stop is
+    /// requested.
     WithdrawUnsent {
         command_id: u64,
         now_ns: u64,
@@ -3107,8 +3111,14 @@ impl State {
                 {
                     return Err("only a prepared quote can be withdrawn".into());
                 }
-                let Err(reason) = self.quote_gate(&intent.command.action, *now_ns) else {
-                    return Err("quote still passes its admission gates; not withdrawn".into());
+                let reason = match self.quote_gate(&intent.command.action, *now_ns) {
+                    Err(reason) => reason,
+                    Ok(()) if self.halted.contains(SHUTDOWN_HALT) => {
+                        "withdrawn unsent: stop requested".to_string()
+                    }
+                    Ok(()) => {
+                        return Err("quote still passes its admission gates; not withdrawn".into());
+                    }
                 };
                 let order_id = Self::target(&intent.command)?;
                 let order = self
@@ -4966,6 +4976,17 @@ impl Engine {
                 && now_ns >= c.expires_ns
         }) {
             return Ok(Work::ExpireUnsent { at_ns: now_ns });
+        }
+        // A stopping service sends no new risk: a quote prepared before the
+        // stop was requested is withdrawn unsent at once, so the stop can
+        // settle flat without waiting for the intent's expiry.
+        if self.state.halted.contains(SHUTDOWN_HALT)
+            && let Some((id, _)) = self.state.commands.iter().find(|(_, c)| {
+                c.status == CommandStatus::Prepared
+                    && matches!(c.command.action, Action::Post { .. } | Action::Amend { .. })
+            })
+        {
+            return Ok(Work::Withdraw { command_id: *id });
         }
         // Safe exit first: cancels and reduce-only orders wait for neither
         // reconciliation, a public book refresh nor fresh health.

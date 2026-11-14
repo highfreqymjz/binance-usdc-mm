@@ -2230,7 +2230,12 @@ fn venue_orders(finished: &Finished) -> Vec<crate::venue_double::binance::Order>
 /// has no mode for the state after its post, so the next observation halts
 /// new risk) cancels it. The cancel names the same client id, the venue
 /// cancels it, the kernel's order is terminal and unfilled, the account
-/// flat. Loopback, not verified against the live venue.
+/// flat. Once the full reconciliation after the cancel clears the account
+/// refresh, the account is flat again and the model may decide a new bid
+/// (a new intent, a new client id) before the stop: legal, and checked by
+/// `first_intent_resolved_before_any_new_placement`; the stop then cancels
+/// it, or, still prepared, it expires unsent (`driver::watchdog_may_hold`).
+/// Loopback, not verified against the live venue.
 #[test]
 fn e2e_binance_resting_bid_is_cancelled_unverified_live() {
     let mut run = quoting_run(1, |_| {}, |_| {}, None);
@@ -2246,16 +2251,14 @@ fn e2e_binance_resting_bid_is_cancelled_unverified_live() {
         post.parameters["newClientOrderId"]
     );
     assert!(cancel.at_ms >= post.at_ms);
-    let at_venue = venue_orders(&finished);
-    assert_eq!(at_venue.len(), 1);
-    assert_eq!(at_venue[0].status, "CANCELED");
+    every_order_cancelled_first_once(&finished, &post.parameters["newClientOrderId"]);
     let engine = finished.engine();
     let order = &engine.state().orders[&1];
     assert!(order.order.terminal);
     assert_eq!(order.order.filled, 0);
     assert_eq!(engine.state().ledger.position, 0);
-    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
-    assert_eq!(finished.venue.count("DELETE", "/fapi/v1/order"), 1);
+    let later = first_intent_resolved_before_any_new_placement(&finished);
+    eprintln!("placements after the first: {later}");
     assert_no(&finished, &["halt_driver_failure", "recovery_mismatch"]);
     assert!(quoting_invariants(&finished) >= 2);
     assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
@@ -2320,6 +2323,153 @@ fn placement_timeout(executed: bool) -> Run {
     });
     run
 }
+/// A definite rejection of the first placement (the venue says it did not
+/// execute): its client order id never appears in a later request, and
+/// every later placement reached the venue only after the rejection was
+/// durable in the core WAL (the core WAL copy taken at that request's
+/// receipt already holds command 1 rejected). A new decision may post a new
+/// order after the rejection; the rejected intent is never resent. Returns
+/// the placements after the first.
+fn rejected_intent_never_resent(finished: &Finished) -> usize {
+    let posts: Vec<&(PathBuf, Logged)> = finished
+        .durable
+        .iter()
+        .filter(|(_, l)| l.method == "POST" && l.path == "/fapi/v1/order")
+        .collect();
+    let (_, first) = posts.first().expect("the first placement");
+    let rejected = first.parameters["newClientOrderId"].clone();
+    for request in finished
+        .venue
+        .log()
+        .iter()
+        .skip_while(|l| {
+            !(l.method == "POST"
+                && l.path == "/fapi/v1/order"
+                && l.parameters.get("newClientOrderId") == Some(&rejected))
+        })
+        .skip(1)
+    {
+        assert!(
+            !request.parameters.values().any(|v| *v == rejected),
+            "the rejected client order id {rejected} was sent again: {} {}\n{}",
+            request.method,
+            request.path,
+            finished.diagnostics
+        );
+    }
+    for (copy, later) in posts.iter().skip(1) {
+        let engine =
+            Engine::resume(&copy.join("core.wal"), finished.config.maximum_record_bytes).unwrap();
+        let status = engine.state().commands.get(&1).map(|c| c.status);
+        assert!(
+            matches!(
+                status,
+                Some(
+                    mm_core::engine::CommandStatus::Rejected
+                        | mm_core::engine::CommandStatus::DefinitivelyRejected
+                )
+            ),
+            "placement {} reached the venue before the rejection was durable ({status:?})\n{}",
+            later.parameters["newClientOrderId"],
+            finished.diagnostics
+        );
+    }
+    posts.len() - 1
+}
+/// The first placement's intent is never placed again, and a later
+/// placement is a new decision taken only once the first is resolved: its
+/// client order id never appears in a later placement (only in cancels and
+/// queries of it), and the core WAL copy taken at every later placement's
+/// receipt holds command 1 resolved (not Attempted or Unknown) and its
+/// order terminal; the only unresolved (Attempted or Unknown) command there
+/// is the placement being sent, a post of another order (its answer may
+/// already be lost when the copy is taken). Returns the placements after
+/// the first.
+fn first_intent_resolved_before_any_new_placement(finished: &Finished) -> usize {
+    use mm_core::engine::CommandStatus;
+    let posts: Vec<&(PathBuf, Logged)> = finished
+        .durable
+        .iter()
+        .filter(|(_, l)| l.method == "POST" && l.path == "/fapi/v1/order")
+        .collect();
+    let (_, first) = posts.first().expect("the first placement");
+    let id = first.parameters["newClientOrderId"].clone();
+    for (_, later) in posts.iter().skip(1) {
+        assert_ne!(
+            later.parameters["newClientOrderId"], id,
+            "the first intent was placed again\n{}",
+            finished.diagnostics
+        );
+    }
+    for (copy, later) in posts.iter().skip(1) {
+        let engine =
+            Engine::resume(&copy.join("core.wal"), finished.config.maximum_record_bytes).unwrap();
+        let state = engine.state();
+        let first_status = state.commands.get(&1).map(|c| c.status);
+        let unresolved: Vec<_> = state
+            .commands
+            .values()
+            .filter(|c| matches!(c.status, CommandStatus::Attempted | CommandStatus::Unknown))
+            .collect();
+        let attempted = unresolved.len();
+        assert!(
+            !matches!(
+                first_status,
+                None | Some(CommandStatus::Attempted | CommandStatus::Unknown)
+            ) && state.orders.get(&1).is_some_and(|o| o.order.terminal)
+                && attempted <= 1
+                && unresolved.iter().all(|c| matches!(
+                    c.command.action,
+                    mm_core::joint::control::Action::Post { ref key, .. } if key.id != 1
+                )),
+            "placement {} reached the venue before the first intent was resolved \
+             (command 1 {first_status:?}, {attempted} unresolved; commands {:?}; orders {:?})\n{}",
+            later.parameters["newClientOrderId"],
+            state
+                .commands
+                .iter()
+                .map(|(id, c)| (*id, c.status, c.command.action.clone()))
+                .collect::<Vec<_>>(),
+            state
+                .orders
+                .iter()
+                .map(|(id, o)| (*id, o.order.terminal, o.order.pending))
+                .collect::<Vec<_>>(),
+            finished.diagnostics
+        );
+    }
+    posts.len() - 1
+}
+/// Every order of ours at the venue ended cancelled, the first placement's
+/// among them; its client order id was cancelled exactly once.
+fn every_order_cancelled_first_once(finished: &Finished, first_id: &str) {
+    let at_venue = venue_orders(finished);
+    assert!(
+        at_venue.iter().any(|o| o.client_id == first_id),
+        "{}",
+        finished.diagnostics
+    );
+    assert!(
+        at_venue.iter().all(|o| o.status == "CANCELED"),
+        "{:?}\n{}",
+        at_venue
+            .iter()
+            .map(|o| (&o.client_id, o.status))
+            .collect::<Vec<_>>(),
+        finished.diagnostics
+    );
+    let cancels = finished
+        .venue
+        .log()
+        .iter()
+        .filter(|l| {
+            l.method == "DELETE"
+                && l.path == "/fapi/v1/order"
+                && l.parameters.get("origClientOrderId").map(String::as_str) == Some(first_id)
+        })
+        .count();
+    assert!(cancels <= 1, "{}", finished.diagnostics);
+}
 fn never_placed_again(finished: &Finished) {
     assert_eq!(
         finished.venue.count("POST", "/fapi/v1/order"),
@@ -2335,6 +2485,9 @@ fn never_placed_again(finished: &Finished) {
 /// is unknown; the cancel's answer and the next full reconciliation
 /// resolve it: the order is cancelled at the venue and terminal in the
 /// kernel, no command is left unknown, the account flat and reconciled.
+/// The lost placement is never resent, and nothing is placed while it is
+/// unknown; once it is resolved the model may decide a new bid (a new
+/// intent, checked by `first_intent_resolved_before_any_new_placement`).
 /// Loopback, not verified against the live venue.
 #[test]
 fn e2e_fault_placement_answer_lost_after_execution_is_resolved_not_resent_unverified_live() {
@@ -2373,14 +2526,15 @@ fn e2e_fault_placement_answer_lost_after_execution_is_resolved_not_resent_unveri
             post.parameters["newClientOrderId"]
         );
     }
-    let at_venue = venue_orders(&finished);
-    assert_eq!(at_venue.len(), 1, "{}", finished.diagnostics);
-    assert_eq!(at_venue[0].status, "CANCELED", "{}", finished.diagnostics);
+    every_order_cancelled_first_once(&finished, &post.parameters["newClientOrderId"]);
     let engine = finished.engine();
     assert!(engine.state().orders[&1].order.terminal);
     assert_eq!(engine.state().orders[&1].order.filled, 0);
     assert_eq!(engine.state().ledger.position, 0);
-    never_placed_again(&finished);
+    let later = first_intent_resolved_before_any_new_placement(&finished);
+    eprintln!("placements after the first: {later}");
+    assert_no(&finished, &["halt_driver_failure"]);
+    quoting_invariants(&finished);
 }
 /// Scenario 5b: the placement never reached the matching engine (reset
 /// before execution). Each full cycle queries that client id and the venue
@@ -2437,8 +2591,12 @@ fn e2e_fault_placement_lost_before_execution_stays_unknown_not_resent_unverified
 }
 
 /// Fault -5022: the venue rejects the post-only bid (it would have
-/// crossed). Nothing rests, nothing is retried, no failure. Loopback, not
-/// verified against the live venue.
+/// crossed). -5022 is a definite rejection: the Binance error-code page lists
+/// it as "Due to the order could not be executed as maker, the Post Only
+/// order will be rejected" (outcome.rs `BINANCE_NOT_PLACED`, NotExecuted).
+/// The rejected intent is never resent (its client order id is never sent
+/// again) and no failure follows; a new decision may post a new bid once the
+/// rejection is durable. Loopback, not verified against the live venue.
 #[test]
 fn e2e_fault_post_only_rejected_5022_is_not_retried_unverified_live() {
     let mut run = quoting_run(
@@ -2463,23 +2621,28 @@ fn e2e_fault_post_only_rejected_5022_is_not_retried_unverified_live() {
     run.wait_runlog("recovery_completed", completed + 2);
     let finished = run.finish();
     assert_eq!(first(&finished, "POST", "/fapi/v1/order").status, 400);
-    assert!(venue_orders(&finished).is_empty());
     let engine = finished.engine();
     assert!(engine.state().orders[&1].order.terminal);
     assert_eq!(
         engine.state().commands[&1].status,
         mm_core::engine::CommandStatus::Rejected
     );
-    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
-    assert_eq!(finished.venue.count("DELETE", "/fapi/v1/order"), 0);
+    rejected_intent_never_resent(&finished);
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
 
 /// Fault 503 with -1008 (throttled by system-level protection) on the
-/// placement: nothing executed at the venue; the placement is not resent
-/// and the account stays flat. Loopback, not verified against the live
-/// venue.
+/// placement. Binance USDⓈ-M General Info separates HTTP 503 answers: one
+/// with "Unknown error, please check your request or try again later." has
+/// an UNKNOWN execution status (could have succeeded; outcome.rs keeps it
+/// Unknown and the kernel reconciles before any new risk,
+/// `e2e_fault_placement_lost_before_execution_stays_unknown_not_resent`),
+/// while -1008 on a new order is a failed operation (outcome.rs
+/// `BINANCE_THROTTLED`: "100% failure", NotExecuted). So this is a definite
+/// rejection: the intent is not resent (its client order id never sent
+/// again), nothing of it executed; a new decision may post a new bid once
+/// the rejection is durable. Loopback, not verified against the live venue.
 #[test]
 fn e2e_fault_placement_503_1008_is_not_resent_unverified_live() {
     let mut run = quoting_run(
@@ -2504,15 +2667,14 @@ fn e2e_fault_placement_503_1008_is_not_resent_unverified_live() {
     run.wait_runlog("recovery_completed", completed + 2);
     let finished = run.finish();
     assert_eq!(first(&finished, "POST", "/fapi/v1/order").status, 503);
-    assert!(venue_orders(&finished).is_empty());
     let engine = finished.engine();
     assert!(engine.state().orders[&1].order.terminal);
-    assert!(engine.state().commands.values().all(|c| !matches!(
-        c.status,
-        mm_core::engine::CommandStatus::Unknown | mm_core::engine::CommandStatus::Attempted
-    )));
-    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
-    assert_eq!(engine.state().ledger.position, 0);
+    assert!(matches!(
+        engine.state().commands[&1].status,
+        mm_core::engine::CommandStatus::Rejected
+            | mm_core::engine::CommandStatus::DefinitivelyRejected
+    ));
+    rejected_intent_never_resent(&finished);
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }

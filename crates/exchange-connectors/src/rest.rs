@@ -179,6 +179,32 @@ pub enum Query {
     Commission,
     /// Binance `GET /fapi/v1/time`.
     ServerTime,
+    /// Binance `GET /sapi/v1/account/apiRestrictions` (spot host, signed):
+    /// the key's permissions, read by the startup account check only.
+    ApiRestrictions,
+}
+/// The one path served by the spot SAPI host that this service may call.
+pub const BINANCE_API_RESTRICTIONS: &str = "/sapi/v1/account/apiRestrictions";
+/// The host a REST request goes to: the venue's own host, except the one
+/// allowed spot SAPI read. Binance requests must be USDⓈ-M (`/fapi/`) or
+/// exactly a live signed `GET` of [`BINANCE_API_RESTRICTIONS`] (on
+/// `api.binance.com`; the demo has no SAPI); every other SAPI path, method
+/// or environment is refused before anything resolves or connects.
+pub fn rest_destination(
+    venue: Venue,
+    environment: Environment,
+    method: &str,
+    path: &str,
+) -> Result<&'static str> {
+    if venue != Venue::Binance || path.starts_with("/fapi/") {
+        return Ok(venue.rest_host(environment));
+    }
+    if path == BINANCE_API_RESTRICTIONS && method == "GET" && environment == Environment::Live {
+        return Ok("api.binance.com");
+    }
+    Err(format!(
+        "egress allowlist refuses Binance {method} {path} ({environment:?}): only /fapi/ and a live GET {BINANCE_API_RESTRICTIONS}"
+    ))
 }
 #[derive(Clone)]
 pub struct Client {
@@ -431,9 +457,14 @@ impl Client {
                 ("GET", "/fapi/v1/commissionRate", true)
             }
             (Venue::Binance, Query::ServerTime) => ("GET", "/fapi/v1/time", false),
+            (Venue::Binance, Query::ApiRestrictions) => ("GET", BINANCE_API_RESTRICTIONS, true),
             (
                 Venue::Kraken,
-                Query::AccountConfig | Query::SymbolConfig | Query::Commission | Query::ServerTime,
+                Query::AccountConfig
+                | Query::SymbolConfig
+                | Query::Commission
+                | Query::ServerTime
+                | Query::ApiRestrictions,
             ) => return Err("query not supported by this venue".into()),
             (Venue::Binance, Query::Order) => {
                 params.insert("symbol".into(), symbol.into());
@@ -516,8 +547,8 @@ impl Client {
     ) -> Result<Response> {
         // After a compliance signal nothing leaves this process, cancels included.
         self.egress.check()?;
+        let host = rest_destination(self.venue, self.environment, method, path)?;
         let (encoded, headers) = self.signed_parts(path, params, credentials, timestamp_ms)?;
-        let host = self.venue.rest_host(self.environment);
         let url = format!(
             "https://{}{}{}{}",
             host,
@@ -732,6 +763,79 @@ mod egress_tests {
     }
     fn credentials() -> Credentials {
         Credentials::new("test-key".into(), b"test-secret".to_vec()).unwrap()
+    }
+
+    // The egress allowlist admits exactly one SAPI read: a live signed GET
+    // of the key's restrictions. Every other SAPI path, method or
+    // environment is refused before anything resolves or connects.
+    #[test]
+    fn the_egress_allowlist_admits_only_the_api_restrictions_read() {
+        use Environment::{Demo, Live};
+        assert_eq!(
+            rest_destination(Venue::Binance, Live, "GET", BINANCE_API_RESTRICTIONS).unwrap(),
+            "api.binance.com"
+        );
+        let edge = edge(Venue::Binance, 200, "");
+        let (wire, signed) = edge
+            .client
+            .query_wire(Query::ApiRestrictions, "BTCUSDC", None)
+            .unwrap();
+        assert!(signed);
+        assert_eq!(
+            (wire.method.as_str(), wire.path.as_str()),
+            ("GET", BINANCE_API_RESTRICTIONS)
+        );
+        assert!(wire.parameters.is_empty());
+        for (env, method, path) in [
+            (Demo, "GET", BINANCE_API_RESTRICTIONS),
+            (Live, "POST", BINANCE_API_RESTRICTIONS),
+            (Live, "DELETE", BINANCE_API_RESTRICTIONS),
+            (Live, "GET", "/sapi/v1/account/apiRestrictions/"),
+            (Live, "GET", "/sapi/v1/account/apiRestrictionsX"),
+            (
+                Live,
+                "GET",
+                "/sapi/v1/account/apiRestrictions/../../capital/withdraw/apply",
+            ),
+            (Live, "POST", "/sapi/v1/capital/withdraw/apply"),
+            (Live, "POST", "/sapi/v1/asset/transfer"),
+            (Live, "POST", "/sapi/v1/futures/transfer"),
+            (Live, "GET", "/sapi/v1/capital/config/getall"),
+            (Live, "GET", "/sapi/v1/account/status"),
+            (Live, "GET", "/sapi/v2/account/apiRestrictions"),
+            (Live, "GET", "/api/v3/account"),
+            (Live, "POST", "/api/v3/order"),
+            (Live, "GET", "/dapi/v1/account"),
+            (Live, "GET", "/papi/v1/account"),
+        ] {
+            assert!(
+                rest_destination(Venue::Binance, env, method, path).is_err(),
+                "{env:?} {method} {path}"
+            );
+        }
+        // USDⓈ-M and Kraken keep their own hosts.
+        assert_eq!(
+            rest_destination(Venue::Binance, Live, "POST", "/fapi/v1/order").unwrap(),
+            "fapi.binance.com"
+        );
+        assert_eq!(
+            rest_destination(Venue::Kraken, Demo, "GET", "/derivatives/api/v3/accounts").unwrap(),
+            "demo-futures.kraken.com"
+        );
+        // Through the client: a refused SAPI request never reaches the edge.
+        let credentials = credentials();
+        for (method, path) in [
+            ("GET", BINANCE_API_RESTRICTIONS),
+            ("POST", "/sapi/v1/capital/withdraw/apply"),
+            ("GET", "/api/v3/account"),
+        ] {
+            let error = edge
+                .client
+                .request(method, path, &BTreeMap::new(), Some(&credentials), 0)
+                .unwrap_err();
+            assert!(error.starts_with("egress allowlist refuses"), "{error}");
+        }
+        assert_eq!(edge.requests.load(Ordering::SeqCst), 0);
     }
 
     #[test]

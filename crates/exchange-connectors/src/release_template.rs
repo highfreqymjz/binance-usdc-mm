@@ -1061,6 +1061,9 @@ pub fn compare_queue_bounds(
 }
 /// The edge axis covering `coverage` of the training-part empty-side
 /// edges (see [`TemplateInput::edge_coverage`]).
+// NaN guard read as `!(in range)`; clippy 1.94 (the MSRV) folds it into
+// one long negation.
+#[allow(clippy::nonminimal_bool)]
 fn edge_axis(
     edge: &EdgeCoverage,
     dataset: &Dataset,

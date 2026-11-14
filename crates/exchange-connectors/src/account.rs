@@ -364,7 +364,9 @@ pub fn binance_mode(
     if row["marginType"] != "ISOLATED" {
         return Err("bound symbol must use isolated margin".into());
     }
-    if row["isAutoAddMargin"] != false {
+    // The Symbol Config documentation's example carries it as the string
+    // "false"; a JSON false is accepted as well, anything else refuses.
+    if row["isAutoAddMargin"] != false && row["isAutoAddMargin"] != "false" {
         return Err("auto-add margin must be explicitly disabled".into());
     }
     Ok(vec![hash(account_config_raw), hash(symbol_config_raw)])

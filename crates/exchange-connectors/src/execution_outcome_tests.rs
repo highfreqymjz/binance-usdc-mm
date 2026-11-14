@@ -1342,3 +1342,97 @@ fn query_records_wait_for_one_commit_that_precedes_every_dependent_write() {
     );
     assert_eq!(engine.pending_records(), 0);
 }
+
+/// A stop that begins while the kernel holds a prepared, never attempted
+/// quote (the race behind `halt_driver_failure` and an unclean stop in
+/// `e2e_binance_resting_bid_is_cancelled_unverified_live`): the
+/// emergency-only driver holds it instead of failing, the kernel never
+/// submits it and withdraws it unsent at once, so the stop can settle flat.
+/// Under another halt it is held and released at its expiry; without a
+/// halt the watchdog keeps refusing it.
+#[test]
+fn a_stop_withdraws_a_prepared_quote_unsent() {
+    use mm_core::engine::Work;
+    let prepared = || {
+        let b = binding(Venue::Binance);
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = reconciled(&b, dir.path());
+        post(&mut state);
+        let engine = Engine::from_state(&dir.path().join("wal"), state, 1 << 20).unwrap();
+        assert_eq!(status(&engine), CommandStatus::Prepared);
+        (dir, engine)
+    };
+    let unsent_and_released = |engine: &Engine| {
+        let intent = &engine.state().commands[&POST];
+        assert_eq!(intent.status, CommandStatus::Abandoned);
+        assert!(intent.request_serial.is_none() && intent.receipt.is_none());
+        assert!(engine.state().orders[&POST].order.terminal);
+        assert!(crate::daemon::shutdown_is_flat(engine.state()));
+        crate::driver::watchdog_may_hold(engine).unwrap();
+    };
+
+    // No halt: the kernel would submit it, the watchdog refuses.
+    let (_dir, mut engine) = prepared();
+    assert!(matches!(
+        engine.next_work(1, POST + 1).unwrap(),
+        Work::Submit { command_id: POST }
+    ));
+    let refused = crate::driver::watchdog_may_hold(&engine).unwrap_err();
+    assert_eq!(refused, "watchdog cannot submit risk-increasing commands");
+    assert!(
+        engine
+            .apply(Event::WithdrawUnsent {
+                command_id: POST,
+                now_ns: 1,
+            })
+            .is_err()
+    );
+
+    // The stop: withdrawn at once, never submitted.
+    engine
+        .apply(Event::Trip {
+            reason: mm_core::engine::SHUTDOWN_HALT.into(),
+        })
+        .unwrap();
+    crate::driver::watchdog_may_hold(&engine).unwrap();
+    assert!(matches!(
+        engine.next_work(2, POST + 1).unwrap(),
+        Work::Withdraw { command_id: POST }
+    ));
+    engine
+        .apply(Event::WithdrawUnsent {
+            command_id: POST,
+            now_ns: 2,
+        })
+        .unwrap();
+    assert_eq!(
+        engine.state().commands[&POST].resolved_evidence.as_deref(),
+        Some("withdrawn unsent: stop requested")
+    );
+    unsent_and_released(&engine);
+
+    // Another halt: held, never submitted, released unsent at its expiry.
+    let (_dir, mut engine) = prepared();
+    engine
+        .apply(Event::Trip {
+            reason: "test_halt".into(),
+        })
+        .unwrap();
+    crate::driver::watchdog_may_hold(&engine).unwrap();
+    let expires = engine.state().commands[&POST].expires_ns;
+    for now in [2, expires / 2, expires - 1] {
+        let work = engine.next_work(now, POST + 1).unwrap();
+        assert!(
+            !matches!(work, Work::Submit { .. } | Work::Withdraw { .. }),
+            "{work:?}"
+        );
+    }
+    assert!(matches!(
+        engine.next_work(expires, POST + 1).unwrap(),
+        Work::ExpireUnsent { .. }
+    ));
+    engine
+        .apply(Event::ExpireUnsent { now_ns: expires })
+        .unwrap();
+    unsent_and_released(&engine);
+}

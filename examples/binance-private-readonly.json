@@ -1,0 +1,261 @@
+{
+  "binding": {
+    "venue": "binance",
+    "environment": "live",
+    "deployment": "private-readonly",
+    "contract": {
+      "identity": {
+        "venue": "binance",
+        "account": "OWNER-SUBACCOUNT-ID",
+        "instrument": "SOLUSDC",
+        "settlement_currency": "USDC",
+        "rules_version": 1,
+        "model_version": 1,
+        "mandate_version": 1
+      },
+      "limits": {
+        "symbol": "SOLUSDC",
+        "version": 1,
+        "units": {
+          "price_decimals": 1,
+          "quantity_decimals": 3,
+          "tick": 1,
+          "lot": 1
+        },
+        "min_price": 1,
+        "max_price": 0,
+        "min_quantity": 1,
+        "max_quantity": 1000000,
+        "min_notional_product_atoms": 0
+      },
+      "market_limits": null,
+      "price_band": {
+        "multiplier_up": 11500,
+        "multiplier_down": 8500,
+        "multiplier_decimals": 4
+      },
+      "multiplier_numerator": 1,
+      "multiplier_denominator": 1,
+      "money_decimals": 4,
+      "capabilities": {
+        "post_only": false,
+        "cancel": false,
+        "amend_loses_priority": false,
+        "reduce_only_limit": false,
+        "reduce_only_market": false
+      },
+      "initial_margin_numerator": 1,
+      "initial_margin_denominator": 10,
+      "maintenance": [
+        {
+          "floor": 0,
+          "cap": 1000000000000,
+          "rate_numerator": 1,
+          "rate_denominator": 100,
+          "cumulative": 0
+        }
+      ],
+      "exit_reserve_numerator": 1,
+      "exit_reserve_denominator": 100
+    }
+  },
+  "core": {
+    "contract": {
+      "identity": {
+        "venue": "binance",
+        "account": "OWNER-SUBACCOUNT-ID",
+        "instrument": "SOLUSDC",
+        "settlement_currency": "USDC",
+        "rules_version": 1,
+        "model_version": 1,
+        "mandate_version": 1
+      },
+      "limits": {
+        "symbol": "SOLUSDC",
+        "version": 1,
+        "units": {
+          "price_decimals": 1,
+          "quantity_decimals": 3,
+          "tick": 1,
+          "lot": 1
+        },
+        "min_price": 1,
+        "max_price": 0,
+        "min_quantity": 1,
+        "max_quantity": 1000000,
+        "min_notional_product_atoms": 0
+      },
+      "market_limits": null,
+      "price_band": {
+        "multiplier_up": 11500,
+        "multiplier_down": 8500,
+        "multiplier_decimals": 4
+      },
+      "multiplier_numerator": 1,
+      "multiplier_denominator": 1,
+      "money_decimals": 4,
+      "capabilities": {
+        "post_only": false,
+        "cancel": false,
+        "amend_loses_priority": false,
+        "reduce_only_limit": false,
+        "reduce_only_market": false
+      },
+      "initial_margin_numerator": 1,
+      "initial_margin_denominator": 10,
+      "maintenance": [
+        {
+          "floor": 0,
+          "cap": 1000000000000,
+          "rate_numerator": 1,
+          "rate_denominator": 100,
+          "cumulative": 0
+        }
+      ],
+      "exit_reserve_numerator": 1,
+      "exit_reserve_denominator": 100
+    },
+    "mandate": {
+      "capital_product_atoms": 10000000,
+      "protected_product_atoms": 0,
+      "maximum_loss_product_atoms": 100000,
+      "max_absolute_quantity_atoms": 100000,
+      "experiment_loss_product_atoms": 0,
+      "provenance": "public-shadow-observation-only; PLACEHOLDER grid: rewrite limits with deploy/bin/mm-mkconfig.py from this symbol exchangeInfo before use"
+    },
+    "initial_cash": 10000000,
+    "maximum_orders": 100,
+    "maximum_book_levels": 20000,
+    "maximum_frame_facts": 1000,
+    "maximum_sources": 20,
+    "maximum_commands": 1000,
+    "requests": {
+      "budget": {
+        "version": 1,
+        "last_serial": 0,
+        "limits": {
+          "x-mbx-used-weight-1m": {
+            "window_ms": 60000,
+            "capacity": 2400
+          },
+          "x-mbx-order-count-10s": {
+            "window_ms": 10000,
+            "capacity": 300
+          },
+          "x-mbx-order-count-1m": {
+            "window_ms": 60000,
+            "capacity": 1200
+          }
+        },
+        "protected": {},
+        "usage": {},
+        "reservations": {},
+        "latest_server_lower_ms": 0,
+        "blocked_until_ms": 0,
+        "throttle": {
+          "margin_ms": 5000,
+          "maximum_ms": 259200000
+        },
+        "ready": false,
+        "maximum_reservations": 1000,
+        "maximum_windows": 100
+      },
+      "command_costs": {
+        "place": {
+          "x-mbx-order-count-10s": 1,
+          "x-mbx-order-count-1m": 1
+        },
+        "cancel": {
+          "x-mbx-used-weight-1m": 1
+        },
+        "amend": {
+          "x-mbx-order-count-10s": 1,
+          "x-mbx-order-count-1m": 1
+        },
+        "reduce": {
+          "x-mbx-order-count-10s": 1,
+          "x-mbx-order-count-1m": 1
+        },
+        "query": {
+          "x-mbx-used-weight-1m": 5
+        },
+        "deadman": {
+          "x-mbx-used-weight-1m": 10
+        }
+      }
+    },
+    "safety_policy": {
+      "provenance": "synthetic-observation-only",
+      "health_ttl_ms": 20000,
+      "countdown_ms": 10000,
+      "delivery_budget_ms": 100,
+      "renewal_interval_ms": 3300
+    },
+    "fee_gate": {
+      "enabled": true,
+      "safety_margin_millibp": 100
+    },
+    "price_band_gate": {
+      "safety_margin_bp": 10,
+      "maximum_mark_age_ms": 3000
+    }
+  },
+  "core_wal": "/var/lib/mm/binance-SOLUSDC-private/core.wal",
+  "evidence_wal": "/var/lib/mm/binance-SOLUSDC-private/evidence.wal",
+  "stop_file": "/var/lib/mm/binance-SOLUSDC-private/stop",
+  "queue_capacity": 65536,
+  "maximum_batch_records": 4096,
+  "maximum_record_bytes": 4194304,
+  "timeout_ms": 10000,
+  "reconnects": 100,
+  "reconnect_reset_after_ms": 300000,
+  "private": true,
+  "ping_interval_ms": 15000,
+  "silence_timeout_ms": 45000,
+  "wal_group_commit": {
+    "enabled": true,
+    "maximum_records": 1024,
+    "maximum_age_ms": 5
+  },
+  "clock_jump": {
+    "maximum_skew_ms": 2000,
+    "maximum_loop_gap_ms": 10000
+  },
+  "public_overload": {
+    "maximum": 3,
+    "window_ms": 300000,
+    "maximum_backlog_ms": 5000
+  },
+  "core_wal_segment_bytes": 67108864,
+  "core_wal_checkpoint": {
+    "enabled": true,
+    "every_records": 200000,
+    "every_bytes": 67108864,
+    "retained": 2,
+    "maximum_bytes": 16777216
+  },
+  "evidence_wal_segment_bytes": 67108864,
+  "evidence_wal_retained_segments": 1,
+  "archive_compression": {
+    "command": [
+      "/usr/bin/gzip",
+      "-f"
+    ],
+    "timeout_ms": 120000
+  },
+  "archive_retention": {
+    "maximum_bytes": 8589934592
+  },
+  "runlog": {
+    "directory": "/var/lib/mm/binance-SOLUSDC-private/runlog",
+    "maximum_total_bytes": 268435456
+  },
+  "alerts": {
+    "file": "/var/lib/mm/binance-SOLUSDC-private/alerts.jsonl",
+    "command": null,
+    "command_timeout_ms": 5000
+  },
+  "maximum_core_wal_bytes": 2147483648,
+  "maximum_evidence_wal_bytes": 2147483648,
+  "read_only": true
+}

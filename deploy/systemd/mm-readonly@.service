@@ -1,0 +1,76 @@
+# PRIVATE READ-ONLY service: the private stream of a real Binance USDⓈ-M
+# account, no order capability. The config must have private=true,
+# read_only=true and no execution, control_socket, decision_shadow or model
+# release (mm-shadow-run with MM_KIND=readonly refuses anything else, and the
+# service's own validation refuses read_only with any order capability).
+# The API key (read-only: Enable Reading only, no trading, no withdrawals,
+# IP-restricted) is BINANCE_API_KEY / BINANCE_API_SECRET in
+# /etc/mm/%i.env, root:root 0600, written by the account owner; systemd
+# reads it before dropping to User=mm. See deploy/README.md.
+#
+# Instance name = run directory under /var/lib/mm, e.g.
+#   mm-readonly@binance-SOLUSDC-private.service
+#     -> /var/lib/mm/binance-SOLUSDC-private/config.json
+[Unit]
+Description=Private read-only account stream %i (no orders)
+Documentation=file:///opt/mm/share/deploy/README.md
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+# At most 5 starts in 30 minutes, then the unit stays failed until
+# `systemctl reset-failed`.
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mm
+Group=mm
+EnvironmentFile=/etc/mm/%i.env
+Environment=MM_BIN=/opt/mm/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90 MM_KIND=readonly
+ExecStart=/opt/mm/bin/mm-shadow-run %i
+# Clean stop: write the stop file and wait for the service to exit by itself.
+ExecStop=/opt/mm/bin/mm-shadow-stop %i
+TimeoutStopSec=120
+KillMode=control-group
+# Restart after a crash or error exit, with back-off (30 s growing to 10 min;
+# RestartSteps/RestartMaxDelaySec need systemd 254+, older versions ignore
+# them and keep 30 s). A clean stop exits 0 and is not restarted.
+Restart=on-failure
+RestartSec=30
+RestartSteps=5
+RestartMaxDelaySec=600
+# 3: the venue refused service (compliance_halt.json). 75: a stream stopped
+# on a venue throttle it does not wait out (HTTP 418, or Retry-After past one
+# hour); a restart would connect again before the limit lifts. 78: config refused.
+RestartPreventExitStatus=3 75 78
+LimitNOFILE=65536
+UMask=0027
+
+# Hardening. Writable: this run directory only.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mm/%i
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# IPv4/IPv6 for the venue; AF_UNIX for the local resolver; AF_NETLINK for
+# glibc address lookup.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

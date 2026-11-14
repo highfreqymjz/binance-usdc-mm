@@ -245,6 +245,9 @@ pub enum Reason {
     // Added with the public, read-only decision shadow (`decision_shadow`).
     ShadowProposal,
     ShadowProposalFailed,
+    // Added with the startup account check (`account_check`).
+    AccountCheckItem,
+    AccountCheckSummary,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -469,6 +472,8 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::OperatorHaltCleared, "operator_halt_cleared"),
     (Reason::ShadowProposal, "shadow_proposal"),
     (Reason::ShadowProposalFailed, "shadow_proposal_failed"),
+    (Reason::AccountCheckItem, "account_check_item"),
+    (Reason::AccountCheckSummary, "account_check_summary"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;
