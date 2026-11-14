@@ -27,6 +27,17 @@ pub struct Ticker {
     pub ask_quantity: i64,
     pub receive_ns: u64,
 }
+/// Best bid and ask of a read-only reference instrument (another market of
+/// the same asset, for example its USDT perpetual), in this contract's
+/// price atoms (rounded to the nearest atom), at its local receive time.
+/// It feeds the `xdev` observation token only; nothing trades on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalQuote {
+    pub symbol: String,
+    pub bid: i64,
+    pub ask: i64,
+    pub receive_ns: u64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Level {
     pub price: i64,

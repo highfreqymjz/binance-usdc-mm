@@ -840,6 +840,7 @@ fn live(args: Args) -> Result<()> {
         duration: Some(Duration::from_secs(seconds)),
         reconnects: 3,
         private: false,
+        reference: false,
         origin: Instant::now(),
         base_ns,
         restart: restart.clone(),

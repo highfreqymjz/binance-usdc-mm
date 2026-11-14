@@ -1407,6 +1407,7 @@ fn capture(cli: &Cli, path: &PathBuf, seconds: u64, reconnects: u32, private: bo
             duration: Some(Duration::from_secs(seconds)),
             reconnects,
             private,
+            reference: false,
             origin: Instant::now(),
             base_ns: 0,
             restart: Default::default(),

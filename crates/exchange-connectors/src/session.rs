@@ -867,6 +867,105 @@ impl Session {
         }
         Ok(())
     }
+    /// One frame of the read-only reference stream (a Binance `bookTicker`
+    /// of the reference instrument, combined-stream form): its best bid and
+    /// ask, in this contract's price atoms, enter the core at the local
+    /// receive time as an `ExternalQuote`. It is not a model batch (no
+    /// observation label, no decision): it feeds the next market batch's
+    /// `xdev` token only. Anything else on the stream is ignored.
+    pub fn reference_at(
+        &mut self,
+        engine: &mut Engine,
+        symbol: &str,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
+    ) -> Result<Option<u64>> {
+        let v: serde_json::Value =
+            serde_json::from_slice(raw).map_err(|_| "invalid reference frame")?;
+        let data = v.get("data").unwrap_or(&v);
+        if data["e"] != "bookTicker" {
+            return Ok(None);
+        }
+        if !data["s"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(symbol))
+        {
+            return Err("reference frame of another symbol".into());
+        }
+        let decimals = engine.state().config.contract.units().price_decimals;
+        let price = |key: &str| -> Result<i64> {
+            Self::decimal_atoms(
+                data[key].as_str().ok_or("reference price missing")?,
+                decimals,
+            )
+        };
+        let quote = mm_core::facts::ExternalQuote {
+            symbol: symbol.to_ascii_uppercase(),
+            bid: price("b")?,
+            ask: price("a")?,
+            receive_ns,
+        };
+        self.reference_frame(
+            engine,
+            vec![mm_core::input::Fact::ExternalQuote(quote)],
+            raw,
+            receive_ns,
+            apply_ns,
+        )
+        .map(Some)
+    }
+    /// The reference stream ended or failed: its quote is unknown (`xdev=na`)
+    /// until the next one. The traded instrument's book is not touched.
+    pub fn reference_lost(&mut self, engine: &mut Engine, reason: &str, now_ns: u64) -> Result<()> {
+        if engine.state().external_quote.is_none() {
+            return Ok(());
+        }
+        self.reference_frame(
+            engine,
+            vec![mm_core::input::Fact::ExternalQuoteLost(reason.into())],
+            reason.as_bytes(),
+            now_ns.max(engine.state().clock_ns),
+            now_ns,
+        )
+        .map(|_| ())
+    }
+    fn reference_frame(
+        &mut self,
+        engine: &mut Engine,
+        facts: Vec<mm_core::input::Fact>,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
+    ) -> Result<u64> {
+        const SOURCE: &str = "public_reference";
+        let sequence = engine
+            .state()
+            .source_sequences
+            .get(SOURCE)
+            .map_or(0, |x| x.0)
+            .checked_add(1)
+            .ok_or("reference sequence overflow")?;
+        let identity = self.binding.contract.identity.clone();
+        let frame = Frame {
+            run_id: identity.instrument.clone(),
+            identity,
+            source: SOURCE.into(),
+            sequence,
+            receive_ns,
+            wall_time_ns: receive_ns,
+            exchange_time_ns: None,
+            evidence_hash: crate::hash(raw),
+            facts,
+            delivered: None,
+            continuous: None,
+        };
+        engine.apply(Event::EvidenceApplied {
+            frame: Box::new(frame),
+            applied_ns: apply_ns,
+            public_transport: false,
+        })
+    }
     /// The public connection's evidence ends here: the book is invalid until
     /// a fresh snapshot, for `reason`.
     pub fn disconnect_public(&mut self, engine: &mut Engine, reason: &str) -> Result<()> {
@@ -1018,6 +1117,29 @@ impl Session {
     pub fn set_clear_clock_halt_on_reconcile(&mut self, clear: bool) {
         self.clear_clock_halt_on_reconcile = clear;
     }
+    /// A decimal string as integer atoms at `decimals` places, rounded half
+    /// away from zero when it has more places.
+    fn decimal_atoms(text: &str, decimals: u8) -> Result<i64> {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        if whole.is_empty()
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err("invalid decimal price".into());
+        }
+        let places = usize::from(decimals);
+        let mut digits = String::with_capacity(whole.len() + places);
+        digits.push_str(whole);
+        let kept: String = fraction.chars().take(places).collect();
+        digits.push_str(&kept);
+        digits.extend(std::iter::repeat_n('0', places - kept.len()));
+        let mut atoms: i64 = digits.parse().map_err(|_| "decimal price overflow")?;
+        if fraction.as_bytes().get(places).is_some_and(|b| *b >= b'5') {
+            atoms = atoms.checked_add(1).ok_or("decimal price overflow")?;
+        }
+        Ok(atoms)
+    }
+
     #[cfg(test)]
     pub(crate) fn clears_clock_halt_on_reconcile(&self) -> bool {
         self.clear_clock_halt_on_reconcile

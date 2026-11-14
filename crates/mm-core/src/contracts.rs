@@ -582,6 +582,8 @@ pub fn batch_signature(facts: &[Fact]) -> String {
             Fact::ReferencePrice(_) => "reference",
             Fact::PublicTrade(_) => "trade",
             Fact::Ticker(_) => "ticker",
+            Fact::ExternalQuote(_) => "external_quote",
+            Fact::ExternalQuoteLost(_) => "external_quote_lost",
             Fact::BookSnapshot(_) => "book_snapshot",
             Fact::BookDelta(_) => "book_delta",
             Fact::BookInvalid(_) => "book_invalid",
