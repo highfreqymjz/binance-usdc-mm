@@ -47,6 +47,16 @@ pub struct Options {
     /// latching a model fault for the rest of the run.
     #[serde(default)]
     pub release_recovery: Option<mm_core::contracts::ModelRecovery>,
+    /// Deterministically lose every Nth accepted order receipt in the
+    /// production-kernel L3 replay (0 disables fault injection).
+    #[serde(default)]
+    pub unknown_receipt_every: u64,
+    /// Simulated write timeout before the lost receipt becomes UNKNOWN.
+    #[serde(default = "default_receipt_timeout_ms")]
+    pub receipt_timeout_ms: u64,
+}
+fn default_receipt_timeout_ms() -> u64 {
+    250
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
@@ -59,6 +69,7 @@ impl Options {
             || self.block_ms == 0
             || self.queues.is_empty()
             || self.bootstrap_block_lengths.is_empty()
+            || (self.unknown_receipt_every > 0 && self.receipt_timeout_ms == 0)
         {
             return Err("invalid sim-replay options".into());
         }
@@ -137,6 +148,12 @@ pub enum Report {
         command_id: u64,
         status: u16,
         body: Vec<u8>,
+    },
+    /// The venue applied a command but its write response was lost until the
+    /// simulated client timeout. Recovery must query authoritative venue
+    /// state and feed it through the production Session.
+    Timeout {
+        command_id: u64,
     },
 }
 
@@ -628,6 +645,8 @@ mod tests {
             seed: 1,
             queues: vec![QueueBound::Front],
             release_recovery: None,
+            unknown_receipt_every: 0,
+            receipt_timeout_ms: 250,
         }
     }
     fn venue(queue: QueueBound) -> Venue {

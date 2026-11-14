@@ -475,17 +475,139 @@ impl ReleaseState {
 /// serve; submitted commands go to `venue`.
 trait CommandSink {
     fn submit_arrival(&mut self, now: u64, arrival: Arrival) -> Result<()>;
+    fn reconcile_pending(&mut self, state: &mut ReleaseState, clock: &mut Clock) -> Result<()>;
 }
 
 impl CommandSink for Venue {
     fn submit_arrival(&mut self, now: u64, arrival: Arrival) -> Result<()> {
         self.submit(now, arrival)
     }
+
+    fn reconcile_pending(&mut self, _state: &mut ReleaseState, _clock: &mut Clock) -> Result<()> {
+        Err("recorded L2 venue cannot provide authoritative order recovery evidence".into())
+    }
 }
 
 impl CommandSink for crate::l3_execution::L3Execution {
     fn submit_arrival(&mut self, now: u64, arrival: Arrival) -> Result<()> {
         self.submit(now, arrival)
+    }
+
+    fn reconcile_pending(&mut self, state: &mut ReleaseState, clock: &mut Clock) -> Result<()> {
+        // Order status proves command outcome, not the fills that moved the
+        // account. Backfill exact venue trade evidence through the same
+        // private decoder before confirming cumulative order quantities.
+        let history = self.fill_history().to_vec();
+        for report in history {
+            let Report::L3Fill {
+                order_id,
+                trade_id,
+                cumulative,
+                ..
+            } = &report
+            else {
+                continue;
+            };
+            if self.fill_was_recovered(*trade_id)
+                || state
+                    .engine
+                    .state()
+                    .orders
+                    .get(order_id)
+                    .is_some_and(|managed| managed.order.filled >= *cumulative)
+            {
+                continue;
+            }
+            let now = clock.at(clock.now);
+            let raw = l3_private_fill(&state.session.binding, &report, now)?;
+            state
+                .session
+                .private_at(&mut state.engine, raw.as_bytes(), now, now)?;
+            self.mark_fill_recovered(*trade_id);
+        }
+        let pending = state
+            .engine
+            .state()
+            .commands
+            .iter()
+            .filter(|(_, command)| {
+                matches!(
+                    command.status,
+                    CommandStatus::Attempted | CommandStatus::Unknown
+                )
+            })
+            .map(|(&id, command)| (id, command.command.action.clone()))
+            .collect::<Vec<_>>();
+        for (command_id, action) in pending {
+            let order_id = match action {
+                Action::Post { key, .. } | Action::Amend { key, .. } | Action::Cancel { key } => {
+                    key.id
+                }
+                Action::Reduce { .. } => command_id,
+            };
+            let Some(status) = self.order_status(order_id)? else {
+                continue;
+            };
+            let now = clock.at(clock.now);
+            let units = state.engine.state().config.contract.units();
+            let raw = serde_json::json!({
+                "symbol": state.session.binding.contract.identity.instrument,
+                "positionSide": "BOTH",
+                "status": status.status,
+                "clientOrderId": state.session.binding.client_id(order_id)?,
+                "orderId": order_id,
+                "price": scaled_decimal(i128::from(status.price), units.price_decimals)?,
+                "side": if status.side > 0 { "BUY" } else { "SELL" },
+                "origQty": scaled_decimal(i128::from(status.total), units.quantity_decimals)?,
+                "executedQty": scaled_decimal(i128::from(status.filled), units.quantity_decimals)?,
+            });
+            let bytes = serde_json::to_vec(&raw).map_err(|error| error.to_string())?;
+            state
+                .session
+                .confirm_order(&mut state.engine, command_id, &bytes, now)?;
+        }
+        let now = clock.at(clock.now);
+        let evidence_hash = hash(
+            serde_json::to_vec(&(
+                self.cash()?,
+                self.position(),
+                &state.engine.state().source_sequences,
+            ))
+            .map_err(|error| error.to_string())?
+            .as_slice(),
+        );
+        let orders = self.account_orders(&state.session.binding, &evidence_hash)?;
+        let private_watermarks = state
+            .engine
+            .state()
+            .source_sequences
+            .iter()
+            .filter(|(source, _)| source.starts_with("private/"))
+            .map(|(source, (sequence, _))| (source.clone(), *sequence))
+            .collect();
+        let coverage = exchange_connectors::reconcile::Coverage {
+            started_ns: now,
+            completed_ns: now,
+            private_watermarks,
+            fills_complete: true,
+            cash_complete: true,
+            orders_complete: true,
+            equivalent_cash: self.cash()?,
+            equivalent_cash_tolerance: 0,
+            position: self.position(),
+            evidence_hashes: vec![evidence_hash],
+        };
+        let report = state
+            .session
+            .recover(&mut state.engine, coverage, &orders)?;
+        if !report.issues.is_empty() {
+            return Err(format!(
+                "L3 authoritative reconciliation failed: {:?}",
+                report.issues
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -669,10 +791,8 @@ fn service<V: CommandSink>(
                 }
             }
             Work::Reconcile => {
-                return Err(
-                    "production replay requires authoritative reconciliation evidence for pending commands"
-                        .into(),
-                );
+                venue.reconcile_pending(r, clock)?;
+                clock.tick();
             }
             // These tasks are driven by the outer market scheduler, which
             // supplies the next canonical frame or advances to the review
@@ -789,6 +909,9 @@ fn deliver_fixed(
                 }
                 Report::Response { .. } => {
                     return Err("recorded L2 venue emitted a raw exchange response".into());
+                }
+                Report::Timeout { .. } => {
+                    return Err("recorded L2 venue emitted an L3-only timeout fault".into());
                 }
             }
         }
@@ -1395,6 +1518,11 @@ fn deliver_l3_reports(
         let now = clock.at(at);
         match report {
             Report::L3Fill { .. } => {
+                if let Report::L3Fill { trade_id, .. } = &report
+                    && execution.fill_was_recovered(*trade_id)
+                {
+                    continue;
+                }
                 let raw = l3_private_fill(&state.session.binding, &report, now)?;
                 state
                     .session
@@ -1419,6 +1547,9 @@ fn deliver_l3_reports(
                     state.private_frame(now, vec![Fact::Receipt(receipt)])?;
                 }
                 reconcile_l3(state, execution, world, now, evidence_hash)?;
+            }
+            Report::Timeout { command_id } => {
+                state.engine.apply(Event::Timeout { command_id })?;
             }
             Report::Response {
                 command_id,
@@ -1751,6 +1882,9 @@ fn report_fact(symbol: String, report: Report) -> Result<Fact> {
         Report::Response { .. } => {
             return Err("raw exchange response is not a canonical fact".into());
         }
+        Report::Timeout { .. } => {
+            return Err("simulated client timeout is not a canonical venue fact".into());
+        }
     })
 }
 
@@ -2066,6 +2200,8 @@ mod tests {
             seed: 7,
             queues: vec![QueueBound::Front],
             release_recovery: None,
+            unknown_receipt_every: 0,
+            receipt_timeout_ms: 250,
         };
         let scratch = std::env::temp_dir().join(format!(
             "production-replay-{}-{}",

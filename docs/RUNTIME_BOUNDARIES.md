@@ -96,8 +96,14 @@ position, cash, and open-order state. Accepted post/cancel/amend/reduce reports
 use the production order-status parser and `Session::confirm_order`. Known
 post-only and no-op amendment rejections pass through the same Binance outcome
 classifier as live writes. Outcomes that classifier marks uncertain time out
-into the Core UNKNOWN state and retain their risk reservation. The L3 path
-reports its declared fee, latency, and generated-process assumptions. Release
+into the Core UNKNOWN state and retain their risk reservation. An optional
+deterministic fault setting drops every Nth accepted receipt; recovery backfills
+missing private fills from the virtual venue's exact fill history, confirms the
+command through the production order-status parser, then reconciles independent
+cash, position, and active orders. Missing or mismatched evidence fails closed.
+This fault covers lost accepted receipts, not corrupted venue history or
+arbitrary private-stream loss. The L3 path reports its declared fee, latency,
+and generated-process assumptions. Release
 reports count every command handed to the virtual venue and retain a bounded
 trace of command identity, action, Core proposal linkage, decision value and
 advantage, error bound, and Core sequence; truncation is explicit. It does not
@@ -109,14 +115,14 @@ recovery snapshot is simulator evidence, not live account evidence.
 
 At baseline `efcc513`, `exchange-connectors` had a normal dependency on
 `mm-sim`. In the current worktree, `mm-sim/src` contains 28 Rust files and
-19,202 physical lines, including tests and the standalone simulator CLI; none
+19,558 physical lines, including tests and the standalone simulator CLI; none
 are in the default connector dependency graph. Three offline-only connector
 modules add 1,918 physical lines behind `offline-tools`. Together 21,120
 physical Rust source lines are outside the default live compile graph,
 including comments and test code; this is a source count, not a count of
 machine instructions or non-test Rust statements. In this worktree snapshot,
 `crates/`, `scripts/`, `tools/`, and `deploy/` contain 229 `.rs`, `.py`, `.sh`,
-and `.toml` files with 120,746 physical lines (115,123 Rust lines); these
+and `.toml` files with 121,085 physical lines (115,462 Rust lines); these
 counts include tests and fixtures and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does

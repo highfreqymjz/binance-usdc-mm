@@ -11,12 +11,30 @@ use crate::{
 };
 use mm_core::{Result, engine::Receipt};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy)]
 struct OwnOrder {
     side: Side,
+    price_ticks: i64,
     total: i64,
     filled: i64,
+}
+#[derive(Debug, Clone, Copy)]
+struct TerminalOrder {
+    side: Side,
+    price_ticks: i64,
+    total: i64,
+    filled: i64,
+    status: &'static str,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct OrderStatus {
+    pub side: i8,
+    pub price: i64,
+    pub total: i64,
+    pub filled: i64,
+    pub status: &'static str,
 }
 
 /// Virtual exchange execution schedule attached to one L3 world.
@@ -27,10 +45,16 @@ pub struct L3Execution {
     reports: BTreeMap<(u64, u64), Report>,
     orders: BTreeMap<u64, OwnOrder>,
     completed: BTreeMap<u64, (i64, i64)>,
+    terminal_orders: BTreeMap<u64, TerminalOrder>,
+    fill_history: Vec<Report>,
+    recovered_trade_ids: BTreeSet<u64>,
     sequence: u64,
     place_ns: u64,
     cancel_ns: u64,
     report_ns: u64,
+    unknown_receipt_every: u64,
+    receipt_timeout_ns: u64,
+    receipt_count: u64,
     pub maker_fills: u64,
     pub taker_fills: u64,
     pub volume_lots: i64,
@@ -57,10 +81,16 @@ impl L3Execution {
             reports: BTreeMap::new(),
             orders: BTreeMap::new(),
             completed: BTreeMap::new(),
+            terminal_orders: BTreeMap::new(),
+            fill_history: Vec::new(),
+            recovered_trade_ids: BTreeSet::new(),
             sequence: 0,
             place_ns: latency_ns(options.place_latency_ms)?,
             cancel_ns: latency_ns(options.cancel_latency_ms)?,
             report_ns: latency_ns(options.report_latency_ms)?,
+            unknown_receipt_every: options.unknown_receipt_every,
+            receipt_timeout_ns: latency_ns(options.receipt_timeout_ms as f64)?,
+            receipt_count: 0,
             maker_fills: 0,
             taker_fills: 0,
             volume_lots: 0,
@@ -168,6 +198,105 @@ impl L3Execution {
                 })
             })
             .collect()
+    }
+
+    /// Account-side open-order snapshot for Core recovery. The venue's
+    /// accepted-command ledger is independent of Core and is also checked
+    /// against the L3 book by the ordinary report path.
+    pub fn account_orders(
+        &self,
+        binding: &exchange_connectors::execution::Binding,
+        evidence_hash: &str,
+    ) -> Result<Vec<exchange_connectors::private::Order>> {
+        self.orders
+            .iter()
+            .map(|(&id, order)| {
+                Ok(exchange_connectors::private::Order {
+                    client_id: Some(binding.client_id(id)?),
+                    exchange_order_id: id.to_string(),
+                    symbol: binding.contract.identity.instrument.clone(),
+                    price: Some(
+                        order
+                            .price_ticks
+                            .checked_mul(self.units.tick)
+                            .ok_or("L3 order price overflow")?,
+                    ),
+                    side: i64::from(order.side.sign()),
+                    total: order
+                        .total
+                        .checked_mul(self.units.lot)
+                        .ok_or("L3 order total overflow")?,
+                    filled: order
+                        .filled
+                        .checked_mul(self.units.lot)
+                        .ok_or("L3 order fill overflow")?,
+                    terminal: false,
+                    evidence_hash: evidence_hash.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// Independent Binance-shaped order status for the exact virtual venue
+    /// state. Core still validates it with `Session::confirm_order`.
+    pub fn order_status(&self, order_id: u64) -> Result<Option<OrderStatus>> {
+        if let Some(order) = self.orders.get(&order_id) {
+            let status = if order.filled == 0 {
+                "NEW"
+            } else {
+                "PARTIALLY_FILLED"
+            };
+            return Ok(Some(OrderStatus {
+                side: order.side.sign(),
+                price: order
+                    .price_ticks
+                    .checked_mul(self.units.tick)
+                    .ok_or("L3 order price overflow")?,
+                total: order
+                    .total
+                    .checked_mul(self.units.lot)
+                    .ok_or("L3 order total overflow")?,
+                filled: order
+                    .filled
+                    .checked_mul(self.units.lot)
+                    .ok_or("L3 order fill overflow")?,
+                status,
+            }));
+        }
+        Ok(self
+            .terminal_orders
+            .get(&order_id)
+            .map(|order| -> Result<OrderStatus> {
+                Ok(OrderStatus {
+                    side: order.side.sign(),
+                    price: order
+                        .price_ticks
+                        .checked_mul(self.units.tick)
+                        .ok_or("L3 order price overflow")?,
+                    total: order
+                        .total
+                        .checked_mul(self.units.lot)
+                        .ok_or("L3 order total overflow")?,
+                    filled: order
+                        .filled
+                        .checked_mul(self.units.lot)
+                        .ok_or("L3 order fill overflow")?,
+                    status: order.status,
+                })
+            })
+            .transpose()?)
+    }
+
+    pub fn fill_history(&self) -> &[Report] {
+        &self.fill_history
+    }
+
+    pub fn mark_fill_recovered(&mut self, trade_id: u64) {
+        self.recovered_trade_ids.insert(trade_id);
+    }
+
+    pub fn fill_was_recovered(&self, trade_id: u64) -> bool {
+        self.recovered_trade_ids.contains(&trade_id)
     }
 
     pub fn submit(&mut self, now: u64, arrival: Arrival) -> Result<()> {
@@ -283,6 +412,7 @@ impl L3Execution {
                             order_id,
                             OwnOrder {
                                 side,
+                                price_ticks,
                                 total: lots,
                                 filled: 0,
                             },
@@ -310,6 +440,16 @@ impl L3Execution {
                         .checked_mul(self.units.lot)
                         .ok_or("cancel fill overflow")?;
                     self.completed.insert(order_id, (total, filled));
+                    self.terminal_orders.insert(
+                        order_id,
+                        TerminalOrder {
+                            side: order.side,
+                            price_ticks: order.price_ticks,
+                            total: order.total,
+                            filled: order.filled,
+                            status: "CANCELED",
+                        },
+                    );
                     self.receipt(at, command_id, true, total, filled, true)?;
                 } else if let Some(&(total, filled)) = self.completed.get(&order_id) {
                     self.receipt(at, command_id, true, total, filled, true)?;
@@ -381,6 +521,7 @@ impl L3Execution {
                             order_id,
                             OwnOrder {
                                 side,
+                                price_ticks,
                                 total: lots,
                                 filled: old.filled,
                             },
@@ -487,6 +628,7 @@ impl L3Execution {
                 command_id,
                 OwnOrder {
                     side,
+                    price_ticks: price.unwrap_or(0),
                     total: lots,
                     filled,
                 },
@@ -494,6 +636,16 @@ impl L3Execution {
         } else {
             self.completed
                 .insert(command_id, (total_atoms, filled_atoms));
+            self.terminal_orders.insert(
+                command_id,
+                TerminalOrder {
+                    side,
+                    price_ticks: price.unwrap_or(0),
+                    total: total / self.units.lot,
+                    filled,
+                    status: if filled == lots { "FILLED" } else { "EXPIRED" },
+                },
+            );
             self.mark_order_terminal(command_id);
         }
         self.receipt(at, command_id, true, total_atoms, filled_atoms, rested == 0)?;
@@ -529,9 +681,10 @@ impl L3Execution {
             .volume_lots
             .checked_add(lots)
             .ok_or("L3 volume overflow")?;
-        let (total, filled, complete) = {
+        let (total, filled, complete, order_total, order_filled, order_price) = {
             let order = self.orders.entry(order_id).or_insert(OwnOrder {
                 side,
+                price_ticks: price,
                 total: lots,
                 filled: 0,
             });
@@ -552,6 +705,9 @@ impl L3Execution {
                     .checked_mul(self.units.lot)
                     .ok_or("L3 filled total overflow")?,
                 order.filled >= order.total,
+                order.total,
+                order.filled,
+                order.price_ticks,
             )
         };
         let price = price
@@ -560,23 +716,32 @@ impl L3Execution {
         let quantity = lots
             .checked_mul(self.units.lot)
             .ok_or("L3 fill quantity overflow")?;
-        self.schedule_report(
-            at,
-            Report::L3Fill {
-                order_id,
-                trade_id,
-                side: side.sign(),
-                quantity,
-                price,
-                fee,
-                fee_residual,
-                total,
-                cumulative: filled,
-                terminal: complete,
-            },
-        )?;
+        let report = Report::L3Fill {
+            order_id,
+            trade_id,
+            side: side.sign(),
+            quantity,
+            price,
+            fee,
+            fee_residual,
+            total,
+            cumulative: filled,
+            terminal: complete,
+        };
+        self.fill_history.push(report.clone());
+        self.schedule_report(at, report)?;
         if complete {
             self.completed.insert(order_id, (total, filled));
+            self.terminal_orders.insert(
+                order_id,
+                TerminalOrder {
+                    side,
+                    price_ticks: order_price,
+                    total: order_total,
+                    filled: order_filled,
+                    status: "FILLED",
+                },
+            );
             self.orders.remove(&order_id);
         }
         Ok(())
@@ -591,6 +756,18 @@ impl L3Execution {
         filled: i64,
         terminal: bool,
     ) -> Result<()> {
+        self.receipt_count = self
+            .receipt_count
+            .checked_add(1)
+            .ok_or("L3 receipt counter overflow")?;
+        if self.unknown_receipt_every > 0 && self.receipt_count % self.unknown_receipt_every == 0 {
+            let timeout = self
+                .receipt_timeout_ns
+                .max(self.report_ns)
+                .checked_add(1)
+                .ok_or("L3 timeout deadline overflow")?;
+            return self.schedule_report_after(at, Report::Timeout { command_id }, timeout);
+        }
         self.schedule_report(
             at,
             Report::Receipt(Receipt {
@@ -638,8 +815,12 @@ impl L3Execution {
     }
 
     fn schedule_report(&mut self, at: u64, report: Report) -> Result<()> {
+        self.schedule_report_after(at, report, self.report_ns)
+    }
+
+    fn schedule_report_after(&mut self, at: u64, report: Report, delay_ns: u64) -> Result<()> {
         let deadline = at
-            .checked_add(self.report_ns)
+            .checked_add(delay_ns)
             .ok_or("L3 report deadline overflow")?;
         let key = (deadline, self.next_sequence()?);
         self.reports.insert(key, report);
