@@ -81,6 +81,12 @@ pub struct Options {
     pub bootstrap_block_lengths: Vec<usize>,
     pub seed: u64,
     pub queues: Vec<QueueBound>,
+    /// Hypothetical, not part of the release: also run the release with
+    /// this outage contract (`ModelRelease::recovery`), so that a state
+    /// outside the value support withdraws quotes and rewarms instead of
+    /// latching a model fault for the rest of the run.
+    #[serde(default)]
+    pub release_recovery: Option<mm_core::contracts::ModelRecovery>,
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
@@ -595,6 +601,10 @@ pub struct ReleaseRun {
     pub halts: Vec<String>,
     pub model_fault: Option<String>,
     pub work: BTreeMap<String, u64>,
+    /// Seconds from the start of the replay to the model fault, if any.
+    pub fault_after_s: Option<f64>,
+    pub model_outages: u64,
+    pub recovery: Option<mm_core::contracts::ModelRecovery>,
     pub refused: BTreeMap<String, u64>,
 }
 
@@ -674,7 +684,7 @@ struct ReleaseState {
     private_sequence: u64,
     facts_version: u64,
     stats: ReleaseRun,
-    last_trade_id: u64,
+    private_transport_ns: u64,
 }
 mod tempdir {
     pub struct Dir(pub std::path::PathBuf);
@@ -719,7 +729,7 @@ impl ReleaseState {
             private_sequence: 0,
             facts_version: 0,
             stats: ReleaseRun::default(),
-            last_trade_id: 0,
+            private_transport_ns: 0,
         })
     }
     fn accounting(now: u64) -> TimeRange {
@@ -733,24 +743,24 @@ impl ReleaseState {
     /// reconciliation (an empty account), before the first decision.
     fn bootstrap(&mut self, now: u64) -> Result<()> {
         self.private_frame(now, vec![])?;
-        let dims: Vec<String> = self
+        let dims: Vec<(String, u64)> = self
             .engine
             .state()
             .config
             .requests
             .budget
             .limits
-            .keys()
-            .cloned()
+            .iter()
+            .map(|(k, l)| (k.clone(), l.window_ms))
             .collect();
         let ms = now / 1_000_000;
         self.engine.apply(Event::RequestCounters {
             time: Self::accounting(now),
             counters: dims
                 .into_iter()
-                .map(|d| CounterSnapshot {
+                .map(|(d, w)| CounterSnapshot {
                     dimension: d,
-                    window_start_ms: ms,
+                    window_start_ms: ms - ms % w.max(1),
                     used: 0,
                 })
                 .collect(),
@@ -1005,10 +1015,10 @@ fn service(r: &mut ReleaseState, venue: &mut Venue, clock: &mut Clock, commands:
                     return Ok(());
                 }
                 last_decide = true;
-                let before = r.engine.state().last_continuous.as_ref().map(|l| l.decision.value.to_bits());
+                let before = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                 r.session.tick_model(&mut r.engine, now)?;
                 clock.tick();
-                let after = r.engine.state().last_continuous.as_ref().map(|l| l.decision.value.to_bits());
+                let after = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                 if before != after {
                     r.stats.decisions += 1;
                     r.note_decision();
@@ -1073,7 +1083,7 @@ fn deliver_release(r: &mut ReleaseState, venue: &mut Venue, clock: &mut Clock, u
                 count(&mut r.stats.refused, &format!("private: {e}"));
             }
             clock.tick();
-            let decided = r.engine.state().last_continuous.as_ref().map(|l| l.decision.value.to_bits());
+            let decided = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
             service(r, venue, clock, commands)?;
             let _ = decided;
         }
@@ -1229,19 +1239,32 @@ pub fn run(
     let mut runs: Vec<Run> = vec![];
     for (i, &queue) in options.queues.iter().enumerate() {
         if let Some(r) = &release {
-            let state = ReleaseState::new(
-                binding.clone(),
-                config.clone(),
-                r.clone(),
-                &scratch.join(format!("release-{i}")),
-            )?;
-            runs.push(Run {
-                name: "release".into(),
-                venue: Venue::new(queue, money, &options),
-                kind: Kind::Release(Box::new(state)),
-                tracker: None,
-                commands: BTreeMap::new(),
-            });
+            let variants = std::iter::once(("release", None)).chain(
+                options
+                    .release_recovery
+                    .clone()
+                    .map(|c| ("release_with_recovery", Some(c))),
+            );
+            for (j, (name, recovery)) in variants.enumerate() {
+                let mut r = r.clone();
+                if recovery.is_some() {
+                    r.recovery = recovery.clone();
+                }
+                let mut state = ReleaseState::new(
+                    binding.clone(),
+                    config.clone(),
+                    r,
+                    &scratch.join(format!("release-{i}-{j}")),
+                )?;
+                state.stats.recovery = recovery;
+                runs.push(Run {
+                    name: name.into(),
+                    venue: Venue::new(queue, money, &options),
+                    kind: Kind::Release(Box::new(state)),
+                    tracker: None,
+                    commands: BTreeMap::new(),
+                });
+            }
         }
         runs.push(Run {
             name: "fixed_spread".into(),
@@ -1307,16 +1330,25 @@ pub fn run(
                         Kind::Release(r) => {
                             deliver_release(r, &mut run.venue, clock, t.saturating_sub(1), &mut run.commands)?;
                             let now = clock.at(t);
+                            // The private connection's keepalive (the
+                            // service's user-data stream stays open).
+                            if now >= r.private_transport_ns + 1_000_000_000 {
+                                r.session.transport_at(&mut r.engine, true, now, now)?;
+                                r.private_transport_ns = now;
+                            }
                             service(r, &mut run.venue, clock, &mut run.commands)?;
                             let now = clock.at(now);
-                            let before = r.engine.state().last_continuous.as_ref().map(|l| l.decision.value.to_bits());
+                            let before = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                             if let Err(e) = r.session.public_at(&mut r.engine, &raw, now, now) {
                                 count(&mut r.stats.refused, &format!("public: {e}"));
                             }
-                            let after = r.engine.state().last_continuous.as_ref().map(|l| l.decision.value.to_bits());
+                            let after = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                             if before != after {
                                 r.stats.decisions += 1;
                                 r.note_decision();
+                            }
+                            if r.stats.fault_after_s.is_none() && r.engine.state().model_fault.is_some() {
+                                r.stats.fault_after_s = Some((now - start_t) as f64 * 1e-9);
                             }
                             let own_book = r.engine.state().book.clone();
                             if let Some((taker, price, q)) = trade {
@@ -1386,6 +1418,7 @@ pub fn run(
                 stats.engine_position_lots = state.ledger.position as f64 / lot as f64;
                 stats.halts = state.halted.iter().cloned().collect();
                 stats.model_fault = state.model_fault.clone();
+                stats.model_outages = state.model_outages;
                 Some(stats)
             }
             Kind::Fixed(_) => None,
@@ -1430,7 +1463,13 @@ pub fn run(
     let mut paired = vec![];
     for &queue in &options.queues {
         let find = |s: &str| reports.iter().find(|r| r.strategy == s && r.queue == queue);
-        let pairs = [("release", "no_trade"), ("release", "fixed_spread"), ("fixed_spread", "no_trade")];
+        let pairs = [
+            ("release", "no_trade"),
+            ("release", "fixed_spread"),
+            ("release_with_recovery", "no_trade"),
+            ("release_with_recovery", "fixed_spread"),
+            ("fixed_spread", "no_trade"),
+        ];
         for (a, b) in pairs {
             let (Some(ra), Some(rb)) = (find(a), find(b)) else { continue };
             let n = ra.blocks.len().min(rb.blocks.len());
@@ -1520,6 +1559,7 @@ mod tests {
             bootstrap_block_lengths: vec![1],
             seed: 1,
             queues: vec![QueueBound::Front],
+            release_recovery: None,
         }
     }
     fn venue(queue: QueueBound) -> Venue {

@@ -290,7 +290,7 @@ impl Session {
                 };
                 engine.apply(Event::ObservedPrior {
                     initial: Box::new(initial),
-                    model_hash: mm_core::joint::controller::fingerprint(&artifact.model)?,
+                    model_hash: artifact.model_hash()?,
                     evidence_hash: config.prior_evidence_hash.clone(),
                     received: Box::new(received.clone()),
                     now_ns,
