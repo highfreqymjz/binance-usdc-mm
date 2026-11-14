@@ -124,9 +124,9 @@ directory counts, not a claim that they account for every source line excluded
 from the live build: feature-gated parts of shared files are not counted here.
 They include comments and test code, and are not machine-instruction counts.
 Across `crates/`, `scripts/`, `tools/`, and `deploy/`, this worktree snapshot
-contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,138 physical lines
-(115,494 Rust lines); these counts include tests and fixtures and exclude build
-output and Git metadata.
+contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,162 physical lines
+(115,518 Rust lines); these counts include tests, fixtures, and the current
+uncommitted worktree changes, and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does
 not depend on `mm-sim`; `mm-sim` depends on the connector's explicit offline
