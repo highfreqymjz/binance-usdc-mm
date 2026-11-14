@@ -41,14 +41,36 @@ pub struct Diagnostics {
 
 impl Diagnostics {
     /// Add another run's counters (for totals over paths).
-    pub fn add(&mut self, other: &Diagnostics) {
-        self.exogenous_events += other.exogenous_events;
-        self.market_order_lots += other.market_order_lots;
-        self.crossing_external_limits += other.crossing_external_limits;
-        self.unfilled_market_lots += other.unfilled_market_lots;
-        self.pruned_external_lots += other.pruned_external_lots;
-        self.truncated_lots += other.truncated_lots;
-        self.backstop_lots += other.backstop_lots;
+    pub fn add(&mut self, other: &Diagnostics) -> Result<()> {
+        self.exogenous_events = self
+            .exogenous_events
+            .checked_add(other.exogenous_events)
+            .ok_or("venue diagnostic event count overflow")?;
+        self.market_order_lots = self
+            .market_order_lots
+            .checked_add(other.market_order_lots)
+            .ok_or("venue diagnostic market lots overflow")?;
+        self.crossing_external_limits = self
+            .crossing_external_limits
+            .checked_add(other.crossing_external_limits)
+            .ok_or("venue diagnostic crossing count overflow")?;
+        self.unfilled_market_lots = self
+            .unfilled_market_lots
+            .checked_add(other.unfilled_market_lots)
+            .ok_or("venue diagnostic unfilled lots overflow")?;
+        self.pruned_external_lots = self
+            .pruned_external_lots
+            .checked_add(other.pruned_external_lots)
+            .ok_or("venue diagnostic pruned lots overflow")?;
+        self.truncated_lots = self
+            .truncated_lots
+            .checked_add(other.truncated_lots)
+            .ok_or("venue diagnostic truncated lots overflow")?;
+        self.backstop_lots = self
+            .backstop_lots
+            .checked_add(other.backstop_lots)
+            .ok_or("venue diagnostic backstop lots overflow")?;
+        Ok(())
     }
 }
 
@@ -169,16 +191,18 @@ impl Venue {
     }
 
     fn seed(&mut self, side: Side, price: i64, quantity: i64) -> Result<()> {
-        let id = self.external_id();
+        let id = self.external_id()?;
         self.book
             .submit_limit(id, Owner::External, side, price, quantity, true, SimTime(0))?;
         Ok(())
     }
 
-    fn external_id(&mut self) -> u64 {
+    fn external_id(&mut self) -> Result<u64> {
         let id = self.next_external_id;
-        self.next_external_id += 1;
-        id
+        self.next_external_id = id
+            .checked_add(1)
+            .ok_or("external venue order ids exhausted")?;
+        Ok(id)
     }
 
     /// A fresh venue order id for an own order.
@@ -187,13 +211,16 @@ impl Venue {
         if id >= EXTERNAL_ID_BASE {
             return Err("own order ids exhausted".into());
         }
-        self.next_own_id += 1;
+        self.next_own_id = self
+            .next_own_id
+            .checked_add(1)
+            .ok_or("own order ids exhausted")?;
         Ok(id)
     }
 
     pub fn mid_twice(&self) -> Result<i64> {
         let (b, a) = self.book.touch()?;
-        Ok(b + a)
+        b.checked_add(a).ok_or_else(|| "venue mid overflow".into())
     }
 
     pub fn advance(&mut self, time: SimTime) -> Result<()> {
@@ -206,18 +233,22 @@ impl Venue {
 
     /// Largest quantity an aggressor can take from `makers` (best first,
     /// FIFO) and still leave at least one external lot on that side.
-    pub fn max_take(&self, makers: Side) -> i64 {
-        let mut cumulative = 0;
+    pub fn max_take(&self, makers: Side) -> Result<i64> {
+        let mut cumulative = 0i64;
         let mut last_external_end = 0;
         for (price, _, _) in self.book.levels(makers) {
             for o in self.book.queue(makers, price) {
-                cumulative += o.remaining;
+                cumulative = cumulative
+                    .checked_add(o.remaining)
+                    .ok_or("venue queue quantity overflow")?;
                 if o.owner == crate::book::Owner::External {
                     last_external_end = cumulative;
                 }
             }
         }
-        last_external_end - 1
+        last_external_end
+            .checked_sub(1)
+            .ok_or_else(|| "venue external queue quantity underflow".into())
     }
 
     /// Before an aggressor of `wanted` lots is cut by the keep-a-lot rule:
@@ -229,15 +260,17 @@ impl Venue {
     /// quote suffers. The added lot is counted; nothing changes when no own
     /// order rests behind the last external lot.
     fn backstop_behind_own(&mut self, makers: Side, wanted: i64) -> Result<()> {
-        if wanted <= self.max_take(makers) {
+        if wanted <= self.max_take(makers)? {
             return Ok(());
         }
-        let mut cumulative = 0;
+        let mut cumulative = 0i64;
         let mut last_external_end = 0;
         let mut deepest = None;
         for (price, _, _) in self.book.levels(makers) {
             for o in self.book.queue(makers, price) {
-                cumulative += o.remaining;
+                cumulative = cumulative
+                    .checked_add(o.remaining)
+                    .ok_or("venue queue quantity overflow")?;
                 if o.owner == Owner::External {
                     last_external_end = cumulative;
                 }
@@ -251,17 +284,22 @@ impl Venue {
             return Ok(());
         }
         let price = match makers {
-            Side::Bid => deepest - 1,
-            Side::Ask => deepest + 1,
-        };
+            Side::Bid => deepest.checked_sub(1),
+            Side::Ask => deepest.checked_add(1),
+        }
+        .ok_or("venue backstop price overflow")?;
         if price <= 0 {
             return Err("no price behind the deepest bid for the backstop lot".into());
         }
-        let id = self.external_id();
+        let id = self.external_id()?;
         let time = self.time;
         self.book
             .submit_limit(id, Owner::External, makers, price, 1, true, time)?;
-        self.diagnostics.backstop_lots += 1;
+        self.diagnostics.backstop_lots = self
+            .diagnostics
+            .backstop_lots
+            .checked_add(1)
+            .ok_or("venue backstop diagnostic overflow")?;
         Ok(())
     }
 
@@ -273,7 +311,7 @@ impl Venue {
         if let Exogenous::Market { side, quantity } = &event {
             self.backstop_behind_own(side.opposite(), *quantity)?;
         }
-        Ok(self.cut_to_keep_a_lot(event))
+        self.cut_to_keep_a_lot(event)
     }
 
     /// Cut an exogenous event so it cannot remove the last external lot of a
@@ -283,15 +321,22 @@ impl Venue {
     /// rare backstop everywhere: in the adversarial stress world snipes sweep whole levels and
     /// the cut is 3-18% of the market-order lots (per-scenario amounts are
     /// reported and bounded, see `scenarios`).
-    fn cut_to_keep_a_lot(&mut self, event: Exogenous) -> Exogenous {
-        let cut = |this: &mut Self, wanted: i64, allowed: i64| {
+    fn cut_to_keep_a_lot(&mut self, event: Exogenous) -> Result<Exogenous> {
+        let cut = |this: &mut Self, wanted: i64, allowed: i64| -> Result<i64> {
             let q = wanted.min(allowed.max(0));
-            this.diagnostics.truncated_lots += wanted - q;
-            q
+            let truncated = wanted
+                .checked_sub(q)
+                .ok_or("venue truncated-lot delta overflow")?;
+            this.diagnostics.truncated_lots = this
+                .diagnostics
+                .truncated_lots
+                .checked_add(truncated)
+                .ok_or("venue truncated-lot diagnostic overflow")?;
+            Ok(q)
         };
-        match event {
+        Ok(match event {
             Exogenous::Market { side, quantity } => {
-                let q = cut(self, quantity, self.max_take(side.opposite()));
+                let q = cut(self, quantity, self.max_take(side.opposite())?)?;
                 if q == 0 {
                     Exogenous::Internal
                 } else {
@@ -303,8 +348,13 @@ impl Venue {
                 price,
                 quantity,
             } => {
-                let external: i64 = self.book.levels(side).iter().map(|l| l.2).sum();
-                let q = cut(self, quantity, external - 1);
+                let external = self.book.levels(side).iter().try_fold(0i64, |sum, l| {
+                    sum.checked_add(l.2).ok_or("venue side depth overflow")
+                })?;
+                let allowed = external
+                    .checked_sub(1)
+                    .ok_or("venue removable depth underflow")?;
+                let q = cut(self, quantity, allowed)?;
                 if q == 0 {
                     Exogenous::Internal
                 } else {
@@ -321,7 +371,7 @@ impl Venue {
                 quantity,
             } => {
                 let opposite = side.opposite();
-                let reachable: i64 = self
+                let reachable = self
                     .book
                     .levels(opposite)
                     .iter()
@@ -329,13 +379,14 @@ impl Venue {
                         Side::Bid => *p <= price,
                         Side::Ask => *p >= price,
                     })
-                    .map(|l| l.1)
-                    .sum();
-                let allowed = self.max_take(opposite);
+                    .try_fold(0i64, |sum, l| {
+                        sum.checked_add(l.1).ok_or("venue crossing depth overflow")
+                    })?;
+                let allowed = self.max_take(opposite)?;
                 if quantity.min(reachable) > allowed {
                     // It would take the last external lot: it takes what is
                     // allowed and nothing of it rests at a crossing price.
-                    let q = cut(self, quantity, allowed);
+                    let q = cut(self, quantity, allowed)?;
                     if q == 0 {
                         Exogenous::Internal
                     } else {
@@ -350,16 +401,66 @@ impl Venue {
                 }
             }
             other => other,
-        }
+        })
     }
 
     /// Apply an exogenous event at `time`. `rng` draws which external lots a
     /// removal takes; it belongs to the generating process.
     pub fn apply(&mut self, time: SimTime, event: Exogenous, rng: &mut Random) -> Result<Applied> {
+        let (next_reference, next_mark) = match &event {
+            Exogenous::Limit {
+                price, quantity, ..
+            }
+            | Exogenous::Remove {
+                price, quantity, ..
+            } => {
+                if *price <= 0 || *quantity <= 0 {
+                    return Err("venue limit/removal requires positive price and quantity".into());
+                }
+                (None, None)
+            }
+            Exogenous::Market { quantity, .. } => {
+                if *quantity <= 0 {
+                    return Err("venue market order requires positive quantity".into());
+                }
+                (None, None)
+            }
+            Exogenous::Reference { delta } => {
+                let price = self
+                    .reference
+                    .checked_add(*delta)
+                    .filter(|price| *price > 0)
+                    .ok_or("reference price left its positive support")?;
+                (Some(price), None)
+            }
+            Exogenous::Mark { delta } => {
+                let price = self
+                    .mark
+                    .checked_add(*delta)
+                    .filter(|price| *price > 0)
+                    .ok_or("mark price left its positive support")?;
+                (None, Some(price))
+            }
+            Exogenous::Internal => (None, None),
+        };
+        let exogenous_events = self
+            .diagnostics
+            .exogenous_events
+            .checked_add(1)
+            .ok_or("venue exogenous event count overflow")?;
+        let market_order_lots = match &event {
+            Exogenous::Market { quantity, .. } => Some(
+                self.diagnostics
+                    .market_order_lots
+                    .checked_add(*quantity)
+                    .ok_or("venue market order lot counter overflow")?,
+            ),
+            _ => None,
+        };
         self.advance(time)?;
-        self.diagnostics.exogenous_events += 1;
-        if let Exogenous::Market { quantity, .. } = &event {
-            self.diagnostics.market_order_lots += quantity;
+        self.diagnostics.exogenous_events = exogenous_events;
+        if let Some(market_order_lots) = market_order_lots {
+            self.diagnostics.market_order_lots = market_order_lots;
         }
         let event = self.keep_both_sides(event)?;
         let mut fills = Vec::new();
@@ -374,9 +475,13 @@ impl Venue {
                     Side::Ask => self.book.best(Side::Bid).is_some_and(|b| *price <= b),
                 };
                 if crossing {
-                    self.diagnostics.crossing_external_limits += 1;
+                    self.diagnostics.crossing_external_limits = self
+                        .diagnostics
+                        .crossing_external_limits
+                        .checked_add(1)
+                        .ok_or("venue crossing limit counter overflow")?;
                 }
-                let id = self.external_id();
+                let id = self.external_id()?;
                 if let Submission::Accepted { fills: f, .. } = self.book.submit_limit(
                     id,
                     Owner::External,
@@ -399,28 +504,27 @@ impl Venue {
             }
             Exogenous::Market { side, quantity } => {
                 let e = self.book.market(Owner::External, *side, *quantity, time)?;
-                self.diagnostics.unfilled_market_lots += e.unfilled;
+                self.diagnostics.unfilled_market_lots = self
+                    .diagnostics
+                    .unfilled_market_lots
+                    .checked_add(e.unfilled)
+                    .ok_or("venue unfilled market lot counter overflow")?;
                 fills = e.fills;
             }
-            Exogenous::Reference { delta } => {
-                let r = self.reference + delta;
-                if r <= 0 {
-                    return Err("reference price left its positive support".into());
-                }
-                self.reference = r;
+            Exogenous::Reference { .. } => {
+                self.reference = next_reference.ok_or("validated reference update missing")?;
             }
-            Exogenous::Mark { delta } => {
-                let m = self.mark + delta;
-                if m <= 0 {
-                    return Err("mark price left its positive support".into());
-                }
-                self.mark = m;
+            Exogenous::Mark { .. } => {
+                self.mark = next_mark.ok_or("validated mark update missing")?;
             }
             Exogenous::Internal => {}
         }
         for side in [Side::Bid, Side::Ask] {
-            self.diagnostics.pruned_external_lots +=
-                self.book.prune_external_beyond(side, self.window);
+            self.diagnostics.pruned_external_lots = self
+                .diagnostics
+                .pruned_external_lots
+                .checked_add(self.book.prune_external_beyond(side, self.window))
+                .ok_or("venue pruned external lot counter overflow")?;
         }
         // A side that empties leaves the market undefined: stop, do not guess.
         self.book.touch()?;
@@ -428,8 +532,10 @@ impl Venue {
     }
 
     /// Total quantity (own included) over all levels of a side.
-    pub fn side_depth(&self, side: Side) -> i64 {
-        self.book.levels(side).iter().map(|l| l.1).sum()
+    pub fn side_depth(&self, side: Side) -> Result<i64> {
+        Ok(self.book.levels(side).iter().try_fold(0i64, |sum, level| {
+            sum.checked_add(level.1).ok_or("venue side depth overflow")
+        })?)
     }
 }
 

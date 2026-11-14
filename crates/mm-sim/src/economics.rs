@@ -59,6 +59,10 @@ impl StrategyResult {
         let nets: Vec<i128> = outcomes.iter().map(|o| o.wealth.net).collect();
         let values: Vec<f64> = nets.iter().map(|v| *v as f64).collect();
         let n = outcomes.len() as f64;
+        let mut diagnostics = Diagnostics::default();
+        for outcome in outcomes {
+            diagnostics.add(&outcome.diagnostics)?;
+        }
         Ok(Self {
             strategy: first.strategy.clone(),
             summary: summarize(&values)?,
@@ -101,10 +105,7 @@ impl StrategyResult {
                 .map(|o| o.wealth.funding as f64)
                 .sum::<f64>()
                 / n,
-            diagnostics: outcomes.iter().fold(Diagnostics::default(), |mut d, o| {
-                d.add(&o.diagnostics);
-                d
-            }),
+            diagnostics,
             nets,
         })
     }

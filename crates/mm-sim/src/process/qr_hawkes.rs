@@ -649,7 +649,7 @@ pub(crate) mod tests {
                     market_lots += quantity;
                 }
             }
-            samples.push(v.side_depth(Side::Bid) + v.side_depth(Side::Ask));
+            samples.push(v.side_depth(Side::Bid).unwrap() + v.side_depth(Side::Ask).unwrap());
         }
         let max = *samples.iter().max().unwrap();
         let min = *samples.iter().min().unwrap();

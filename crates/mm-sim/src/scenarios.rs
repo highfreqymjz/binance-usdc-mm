@@ -796,7 +796,7 @@ mod tests {
             let mut total = crate::venue::Diagnostics::default();
             for maker in [false, true] {
                 for o in runs(&s, 3, maker) {
-                    total.add(&o.diagnostics);
+                    total.add(&o.diagnostics).unwrap();
                 }
             }
             let base = total.market_order_lots as f64;

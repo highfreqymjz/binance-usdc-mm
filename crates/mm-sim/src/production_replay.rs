@@ -509,6 +509,10 @@ impl ReleaseState {
             book_sequence: state.book.sequence,
         };
         self.engine.apply(Event::Health(health))?;
+        // Refresh the derived account feed after the independent virtual
+        // account snapshot has been committed. The preceding market frame's
+        // SystemHealth cannot include this later reconciliation evidence.
+        self.session.refresh_health(&mut self.engine, now)?;
         Ok(())
     }
     fn next_id(&self) -> Result<u64> {
@@ -812,7 +816,13 @@ fn service<V: CommandSink>(
             Work::RenewDeadman => {
                 r.engine
                     .apply(Event::DeadmanRequested { now_ns: now })
-                    .map_err(|error| format!("simulated deadman request failed: {error}"))?;
+                    .map_err(|error| {
+                        format!(
+                            "simulated deadman request failed: {error}; system_health={:?}; account_health={:?}; now={now}",
+                            r.engine.state().system_health,
+                            r.engine.state().health,
+                        )
+                    })?;
                 let generation = r
                     .engine
                     .state()

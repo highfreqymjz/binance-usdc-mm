@@ -732,7 +732,11 @@ impl Run<'_> {
             .max((b + a - m.start_mid_twice).abs());
         self.out.last_mid_twice = Some(b + a);
         let n = self.out.samples as f64;
-        let depth = (self.venue.side_depth(Side::Bid) + self.venue.side_depth(Side::Ask)) as f64;
+        let depth = self
+            .venue
+            .side_depth(Side::Bid)?
+            .checked_add(self.venue.side_depth(Side::Ask)?)
+            .ok_or("venue total depth overflow")? as f64;
         m.mean_depth = (m.mean_depth * n + depth) / (n + 1.0);
         m.mean_spread = (m.mean_spread * n + (a - b) as f64) / (n + 1.0);
         let gap = (2 * self.venue.mark - b - a).abs() as f64 / 2.0;
@@ -785,7 +789,10 @@ impl Run<'_> {
                 return Ok(steps);
             }
             let side = if position > 0 { Side::Ask } else { Side::Bid };
-            let q = position.abs().min(self.venue.max_take(side.opposite()));
+            let magnitude = position
+                .checked_abs()
+                .ok_or("simulated close position magnitude overflow")?;
+            let q = magnitude.min(self.venue.max_take(side.opposite())?);
             if q > 0 {
                 let t = self.venue.time;
                 let e = self.venue.book.market(Owner::Own, side, q, t)?;

@@ -75,7 +75,7 @@ fn closed_world_counters_count_exactly() {
     .unwrap();
     assert_eq!(v.diagnostics.pruned_external_lots, 100);
     assert_eq!(v.diagnostics.crossing_external_limits, 0);
-    assert_eq!(v.side_depth(Side::Bid), 21);
+    assert_eq!(v.side_depth(Side::Bid).unwrap(), 21);
 }
 
 /// The counters are alive on real paths: where the documentation says the
@@ -96,7 +96,7 @@ fn closed_world_counters_are_nonzero_where_the_rules_bite() {
                 stream_seed(1, &s.id, p, "network"),
             )
             .unwrap();
-            d.add(&o.diagnostics);
+            d.add(&o.diagnostics).unwrap();
         }
         d
     };

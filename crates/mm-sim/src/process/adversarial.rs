@@ -277,7 +277,7 @@ mod tests {
         for s in 1..=120u64 {
             let end = SimTime(s * crate::NANOS_PER_SECOND);
             while g.step(&mut v, end).unwrap().is_some() {}
-            depth.push(v.side_depth(Side::Bid) + v.side_depth(Side::Ask));
+            depth.push(v.side_depth(Side::Bid).unwrap() + v.side_depth(Side::Ask).unwrap());
         }
         assert_eq!(v.time.0, 120 * crate::NANOS_PER_SECOND);
         assert!(g.regime_switches >= 2, "{}", g.regime_switches);
