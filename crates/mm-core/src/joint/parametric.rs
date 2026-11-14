@@ -157,16 +157,16 @@ pub const MAXIMUM_CATALOG_MODES: usize = 4096;
 /// declares multiple slots on that side; ranks follow deterministic engine
 /// order identity. The inventory is carried by the mode (not a bound
 /// feature) within `[minimum_inventory_lots, maximum_inventory_lots]`, and
-/// the in-flight command statuses `Prepared` and `Attempted`. A command
+/// the in-flight command statuses `Waiting`, `Prepared` and `Attempted`. A command
 /// that times out (`Unknown`) already halts the kernel for
 /// reconciliation; its state is outside the catalog, so the model reports
 /// it as unsupported and adds no risk.
 ///
-/// Per slot and order total `T` lots the states are: empty; empty with an
-/// unresolved post (attempted) or cancel (prepared or attempted) whose
-/// order already completed; an order placed and not yet sent
-/// (`f = 0`); placed and sent, resting, or with a cancel prepared or sent,
-/// each for every filled quantity `0 <= f < T`.
+/// Per slot and order total `T` lots the states include: empty; an unresolved
+/// command whose order already completed; an order placed and not yet sent
+/// (`f = 0`); placed and sent, resting, or with a waiting/prepared/attempted
+/// cancel for every filled quantity `0 <= f < T`. Unknown commands remain
+/// outside the supported catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
@@ -232,11 +232,11 @@ impl SideState {
         }
     }
     fn name(&self) -> String {
-        let status = |s: &CommandStatus| format!("{s:?}").to_lowercase();
+        let status_name = |s: &CommandStatus| format!("{s:?}").to_lowercase();
         match self {
             SideState::Empty => "empty".into(),
             SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => "post-waiting".into(),
-            SideState::Orphan(kind, s) => format!("done+{}-{}", kind.name(), status(s)),
+            SideState::Orphan(kind, s) => format!("done+{}-{}", kind.name(), status_name(s)),
             SideState::Order {
                 total_lots,
                 filled_lots,
@@ -244,8 +244,8 @@ impl SideState {
             } => {
                 let pending = match pending {
                     OrderPending::Resting => "resting".into(),
-                    OrderPending::Place(s) => format!("place-{}", status(s)),
-                    OrderPending::Cancel(s) => format!("cancel-{}", status(s)),
+                    OrderPending::Place(s) => format!("place-{}", status_name(s)),
+                    OrderPending::Cancel(s) => format!("cancel-{}", status_name(s)),
                 };
                 format!("{filled_lots}/{total_lots}-{pending}")
             }
@@ -312,6 +312,7 @@ impl Catalog {
             // exists yet.
             SideState::Orphan(CommandKind::Post, CommandStatus::Waiting),
             SideState::Orphan(CommandKind::Post, Attempted),
+            SideState::Orphan(CommandKind::Cancel, CommandStatus::Waiting),
             SideState::Orphan(CommandKind::Cancel, Prepared),
             SideState::Orphan(CommandKind::Cancel, Attempted),
         ];
@@ -325,6 +326,7 @@ impl Catalog {
                 for pending in [
                     OrderPending::Place(Attempted),
                     OrderPending::Resting,
+                    OrderPending::Cancel(CommandStatus::Waiting),
                     OrderPending::Cancel(Prepared),
                     OrderPending::Cancel(Attempted),
                 ] {
@@ -387,6 +389,7 @@ impl Catalog {
                 let p = match p {
                     OrderPending::Resting => crate::orders::Pending::None,
                     OrderPending::Place(_) => crate::orders::Pending::Place,
+                    OrderPending::Cancel(CommandStatus::Waiting) => crate::orders::Pending::None,
                     OrderPending::Cancel(_) => crate::orders::Pending::Cancel,
                 };
                 slots.push((
@@ -428,7 +431,15 @@ impl Catalog {
         if lot <= 0 {
             return Err("invalid catalog lot".into());
         }
-        let states = self.side_states();
+        // Bound the Cartesian product before allocating per-fill amendment
+        // states. A valid but oversized catalog must fail closed in bounded
+        // time and memory.
+        let mut side_state_count = 6u128; // empty plus five orphan command states
+        for &total in &self.order_lots {
+            side_state_count = side_state_count
+                .checked_add(1 + 5 * total as u128)
+                .ok_or("execution slot mode count overflow")?;
+        }
         let inventory_modes =
             self.maximum_inventory_lots
                 .checked_sub(self.minimum_inventory_lots)
@@ -436,7 +447,7 @@ impl Catalog {
                 .ok_or("execution inventory mode count overflow")? as u128;
         let slot_count = u32::try_from(self.sides.len())
             .map_err(|_| "execution slot count exceeds catalog limit")?;
-        let slot_modes = (states.len() as u128)
+        let slot_modes = side_state_count
             .checked_pow(slot_count)
             .ok_or("execution slot mode count overflow")?;
         let count = inventory_modes
@@ -447,6 +458,7 @@ impl Catalog {
                 "execution mode catalog of {count} modes exceeds {MAXIMUM_CATALOG_MODES}"
             ));
         }
+        let states = self.side_states();
         let mut modes = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for inventory_lots in self.minimum_inventory_lots..=self.maximum_inventory_lots {
@@ -569,7 +581,7 @@ impl Catalog {
                 }
                 TemplateAction::Amend { .. } | TemplateAction::Reduce { .. } => {
                     return Err(
-                        "the execution catalog supports post and cancel templates only".into(),
+                        "the execution catalog does not support amend or reduce templates".into(),
                     );
                 }
             }
