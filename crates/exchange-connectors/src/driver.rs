@@ -1274,17 +1274,8 @@ impl Driver {
                 return Ok(crate::session::Step::Progress);
             }
         }
-        if self.config.emergency_only
-            && engine.state().commands.values().any(|i| {
-                i.status == mm_core::engine::CommandStatus::Prepared
-                    && matches!(
-                        i.command.action,
-                        mm_core::joint::control::Action::Post { .. }
-                            | mm_core::joint::control::Action::Amend { .. }
-                    )
-            })
-        {
-            return Err("watchdog cannot submit risk-increasing commands".into());
+        if self.config.emergency_only {
+            watchdog_may_hold(engine)?;
         }
         let safety_command = engine
             .state()
@@ -1385,6 +1376,36 @@ impl Driver {
     }
 }
 
+/// A watchdog, or a service whose stop has begun (`begin_shutdown`), never
+/// submits a quote. A quote the kernel prepared but never attempted
+/// (`Prepared`: `take_command` journals `Attempted` before any send) is not
+/// a failure while the kernel is halted: `Engine::next_work` never submits
+/// under a halt; under the stop's `SHUTDOWN_HALT` it withdraws the quote
+/// unsent at once (`Work::Withdraw`), under another halt the intent is
+/// released at its expiry (`Work::ExpireUnsent`). Only a prepared quote the
+/// kernel could still submit (no halt) is refused.
+///
+/// Seen in `e2e_binance_resting_bid_is_cancelled_unverified_live`: the kernel
+/// decided a new bid when the account refresh cleared, a few milliseconds
+/// before the test requested the stop; the stop's halt and the
+/// emergency-only switch found that bid prepared, and the service exited
+/// with `halt_driver_failure` (before this check) or, held until its
+/// expiry, did not settle flat within the stop bound (before the
+/// withdrawal).
+pub(crate) fn watchdog_may_hold(engine: &Engine) -> Result<()> {
+    let prepared_quote = engine.state().commands.values().any(|i| {
+        i.status == mm_core::engine::CommandStatus::Prepared
+            && matches!(
+                i.command.action,
+                mm_core::joint::control::Action::Post { .. }
+                    | mm_core::joint::control::Action::Amend { .. }
+            )
+    });
+    if prepared_quote && engine.state().halted.is_empty() {
+        return Err("watchdog cannot submit risk-increasing commands".into());
+    }
+    Ok(())
+}
 /// A quote write `AsyncDispatch::start` refused because it could not
 /// complete before its intent or account health deadlines
 /// (`execution::WRITE_NOT_COVERED`) is deferred, not a fatal stop: nothing
