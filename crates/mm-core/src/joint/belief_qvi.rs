@@ -748,6 +748,11 @@ impl Model {
     }
 }
 impl InformationModel for Model {
+    /// Every method of the model ignores the time: the model is its own
+    /// time-invariant base, with every action.
+    fn time_invariant_base(&self) -> Option<&(dyn InformationModel + Sync)> {
+        Some(self)
+    }
     fn viable(&self, _time: f64, state: &State, terminal: bool) -> Result<bool> {
         if state.coordinates.len() != self.dimension || state.mode >= self.modes.len() {
             return Err("invalid information state dimensions".into());

@@ -241,6 +241,39 @@ pub trait InformationModel {
     fn exit_value(&self, _time: f64, _state: &State) -> Result<Option<f64>> {
         Ok(None)
     }
+    /// A model `base` whose generator data do not depend on the time and
+    /// are this model's at every time up to a filter of the actions: at
+    /// every (t, s), `viable(t, s, false)`, `boundary`, `exit_value` are
+    /// base's, and `flows`, `batches` and `interventions` are base's (in
+    /// base's order) with only those whose id [`InformationModel::admitted`]
+    /// accepts at (t, s). The solver then evaluates base's generators once
+    /// per solve instead of once per coefficient time. None (the default):
+    /// the model is evaluated at every coefficient time.
+    fn time_invariant_base(&self) -> Option<&(dyn InformationModel + Sync)> {
+        None
+    }
+    /// Whether [`InformationModel::admitted`] refuses some action and
+    /// whether it depends on the time (read with a time-invariant base).
+    fn action_filter(&self) -> ActionFilter {
+        ActionFilter::None
+    }
+    /// Whether the action `id` of the time-invariant base is an action of
+    /// this model at (`time`, `state`) (see
+    /// [`InformationModel::time_invariant_base`]).
+    fn admitted(&self, _time: f64, _state: &State, _id: &str) -> Result<bool> {
+        Ok(true)
+    }
+}
+/// How a model's actions are filtered from its time-invariant base
+/// ([`InformationModel::time_invariant_base`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ActionFilter {
+    /// Every action of the base.
+    None,
+    /// A filter that does not depend on the time.
+    Static,
+    /// A filter that depends on the time.
+    Timed,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Options {
@@ -1758,6 +1791,53 @@ pub fn solve_values(
 ) -> Result<ValueFunction> {
     solve_recording(model, domain, options, fixed_times, false)
 }
+/// Which slices of a solve its caller reads: the solve keeps only those
+/// (and its first and last slice), and the values it keeps are the same
+/// bits. A solve whose model has scheduled batches, or is not
+/// time-invariant ([`InformationModel::time_invariant_base`]), keeps every
+/// slice (a batch reads the slices up to its duration ahead).
+#[derive(Debug, Clone, Copy)]
+pub enum Keep<'a> {
+    /// Every slice.
+    All,
+    /// The slices at or before `top` and the last one at or after it: the
+    /// receding-horizon window (`Program::compile_value`) and what reads
+    /// only times at or before `top`.
+    Below(f64),
+    /// What [`ValueFunction::value`] reads at the given times: the slices
+    /// within a band around each and their neighbours.
+    Around(&'a [f64]),
+}
+impl Keep<'_> {
+    /// Whether a slice at `time` whose neighbours in the full sequence are
+    /// at `upper` (later) and `lower` (earlier) is read.
+    fn keeps(&self, time: f64, upper: f64, lower: f64, end: f64) -> bool {
+        match self {
+            Keep::All => true,
+            Keep::Below(top) => time <= *top || lower < *top,
+            Keep::Around(times) => times.iter().any(|&q| {
+                // Far wider than the value lookup's clock tolerance
+                // (8 ε max(|t|, |end|, 1)): every slice that lookup can
+                // match, and the neighbours it interpolates between.
+                let band = 1e-9 * q.abs().max(end.abs()).max(1.0);
+                lower <= q + band && upper >= q - band
+            }),
+        }
+    }
+}
+/// [`solve`] or [`solve_values`] keeping only the slices `keep` names (and
+/// those at `fixed_times`, as there); with the times of every slice the
+/// full solve would return (in slice order).
+pub fn solve_keeping(
+    model: &(impl InformationModel + Sync),
+    domain: &Domain,
+    options: &Options,
+    fixed_times: Option<&[f64]>,
+    record_policy: bool,
+    keep: Keep<'_>,
+) -> Result<(ValueFunction, Vec<f64>)> {
+    solve_kept(model, domain, options, fixed_times, record_policy, keep)
+}
 fn solve_recording(
     model: &(impl InformationModel + Sync),
     domain: &Domain,
@@ -1765,6 +1845,79 @@ fn solve_recording(
     fixed_times: Option<&[f64]>,
     record_policy: bool,
 ) -> Result<ValueFunction> {
+    solve_kept(
+        model,
+        domain,
+        options,
+        fixed_times,
+        record_policy,
+        Keep::All,
+    )
+    .map(|(v, _)| v)
+}
+/// The slices a pruning solve has produced: the one not yet decided (its
+/// lower neighbour unknown) and its upper neighbour, the fixed time to
+/// match next, the first fixed-time error, and the times of every slice the
+/// full solve returns.
+struct Pruning<'a> {
+    keep: Keep<'a>,
+    end: f64,
+    fixed: Option<&'a [f64]>,
+    pending: Option<Slice>,
+    upper: f64,
+    first: bool,
+    next_fixed: usize,
+    fixed_error: Option<String>,
+    times: Vec<f64>,
+}
+impl Pruning<'_> {
+    /// Decide the pending slice now that its lower neighbour is at `lower`
+    /// (−∞ for the last), into `kept`, and make `slice` the pending one.
+    fn push(&mut self, slice: Option<Slice>, kept: &mut Vec<Slice>) {
+        let lower = slice.as_ref().map_or(f64::NEG_INFINITY, |s| s.time);
+        if let Some(previous) = self.pending.take() {
+            let time = previous.time;
+            // The fixed-time filter, run as the slices come (the same
+            // test as the one after a full solve).
+            let matched = match self.fixed {
+                None => true,
+                Some(times) => match times.get(self.next_fixed) {
+                    None => false,
+                    Some(_) if self.fixed_error.is_some() => false,
+                    Some(&t) if (time - t).abs() < f64::EPSILON => {
+                        self.next_fixed += 1;
+                        true
+                    }
+                    Some(&t) if time > t => false,
+                    Some(_) => {
+                        self.fixed_error = Some("fixed solve time not on the solved grid".into());
+                        false
+                    }
+                },
+            };
+            if matched {
+                self.times.push(time);
+            }
+            let read = self.first
+                || lower == f64::NEG_INFINITY
+                || self.keep.keeps(time, self.upper, lower, self.end);
+            if matched && read {
+                kept.push(previous);
+            }
+            self.first = false;
+            self.upper = time;
+        }
+        self.pending = slice;
+    }
+}
+fn solve_kept(
+    model: &(impl InformationModel + Sync),
+    domain: &Domain,
+    options: &Options,
+    fixed_times: Option<&[f64]>,
+    record_policy: bool,
+    keep: Keep<'_>,
+) -> Result<(ValueFunction, Vec<f64>)> {
     let n = domain.size()?;
     if !options.start.is_finite()
         || !options.end.is_finite()
@@ -1801,12 +1954,15 @@ fn solve_recording(
         options,
         truncated: &truncated,
         record_policy,
+        invariant: model
+            .time_invariant_base()
+            .map(|base| (base, model.action_filter())),
     };
-    // The generators of every node at the last coefficient time asked: the
-    // step-size search and the Bellman step at the accepted time read the
-    // same evaluation, so each node's flows are evaluated once per time
-    // instead of three times (time grid, CFL check, Bellman step).
-    let mut cache: Option<Generators> = None;
+    // The generators of every node at the last coefficient time asked (of
+    // a time-invariant model: once per solve, its actions filtered at each
+    // time): the step-size search and the Bellman step at the accepted
+    // time read the same evaluation.
+    let mut cache = StepCache::default();
 
     // Slice times: the physical-time CFL subdivision from `options.end`
     // down to `options.start`, landing on every required time (and every
@@ -1861,7 +2017,7 @@ fn solve_recording(
             }
         })
         .collect::<Result<Vec<_>>>()?;
-    output.slices.push(Slice {
+    let terminal = Slice {
         time: options.end,
         value: terminal,
         supported: terminal_support,
@@ -1870,7 +2026,37 @@ fn solve_recording(
         } else {
             Vec::new()
         },
-    });
+    };
+    // Pruning: only where no batch reads slices ahead, which a
+    // time-invariant model's generators show before the first step.
+    let mut pruning = None;
+    if mesh.invariant.is_some() && (fixed.is_some() || !matches!(keep, Keep::All)) {
+        mesh.base(model, &mut cache, options.end)?;
+        let batches = cache.generators.as_ref().is_some_and(|g| {
+            g.nodes.iter().any(
+                |node| matches!(node, NodeGenerator::Inside { batches, .. } if !batches.is_empty()),
+            )
+        });
+        if !batches {
+            pruning = Some(Pruning {
+                keep,
+                end: options.end,
+                fixed: fixed.as_deref(),
+                pending: None,
+                upper: f64::INFINITY,
+                first: true,
+                next_fixed: 0,
+                fixed_error: None,
+                times: Vec::new(),
+            });
+        }
+    }
+    // Every slice produced (the terminal one included).
+    let mut produced = 1usize;
+    match &mut pruning {
+        Some(pruning) => pruning.push(Some(terminal), &mut output.slices),
+        None => output.slices.push(terminal),
+    }
     loop {
         let mut next = None;
         while generated > options.start {
@@ -1911,16 +2097,18 @@ fn solve_recording(
             let remaining = time - start_time;
             let dt = options.time_step.min(remaining);
             let (dt, at) = mesh.cfl_step(model, &mut cache, time, start_time, dt)?;
-            let generators = cache.as_ref().ok_or("missing generator evaluation")?;
-            output.largest_exit_rate = output.largest_exit_rate.max(generators.largest_exit);
-            let previous = match &substep {
-                Some(slice) => slice,
-                None => output.slices.last().ok_or("missing terminal slice")?,
+            output.largest_exit_rate = output.largest_exit_rate.max(cache.active()?.largest_exit);
+            let previous = match (&substep, &pruning) {
+                (Some(slice), _) => slice,
+                (None, Some(pruning)) => {
+                    pruning.pending.as_ref().ok_or("missing terminal slice")?
+                }
+                (None, None) => output.slices.last().ok_or("missing terminal slice")?,
             };
             let (values, supported, policy) = mesh.bellman(
                 model,
                 &output,
-                generators,
+                &cache,
                 previous,
                 &ranks,
                 &closure_order,
@@ -1935,12 +2123,29 @@ fn solve_recording(
                 policy,
             };
             if (time - start_time).abs() < f64::EPSILON {
-                output.slices.push(slice);
+                produced += 1;
+                match &mut pruning {
+                    Some(pruning) => pruning.push(Some(slice), &mut output.slices),
+                    None => output.slices.push(slice),
+                }
                 substep = None;
             } else {
                 substep = Some(slice);
             }
         }
+    }
+    if let Some(mut pruning) = pruning {
+        pruning.push(None, &mut output.slices);
+        if produced < 2 {
+            return Err("solve needs at least two time slices".into());
+        }
+        if let Some(error) = pruning.fixed_error {
+            return Err(error);
+        }
+        if fixed.as_ref().is_some_and(|t| pruning.next_fixed < t.len()) {
+            return Err("fixed solve time not on the solved grid".into());
+        }
+        return Ok((output, pruning.times));
     }
     if output.slices.len() < 2 {
         return Err("solve needs at least two time slices".into());
@@ -1964,8 +2169,8 @@ fn solve_recording(
         }
         output.slices = slices;
     }
-
-    Ok(output)
+    let times = output.slices.iter().map(|s| s.time).collect();
+    Ok((output, times))
 }
 /// Nodes per parallel chunk at least (smaller meshes run on one thread).
 const PARALLEL_NODES: usize = 128;
@@ -1977,39 +2182,116 @@ struct Mesh<'a> {
     truncated: &'a [bool],
     /// Whether slices carry the policy (see [`solve_values`]).
     record_policy: bool,
+    /// The model's time-invariant base and how its actions are filtered
+    /// ([`InformationModel::time_invariant_base`]): None re-evaluates the
+    /// model itself at every coefficient time.
+    invariant: Option<(&'a (dyn InformationModel + Sync), ActionFilter)>,
 }
-/// One node's generator data at a coefficient time.
+/// One outcome of a same-time intervention: (probability, reward, stencil
+/// of the destination; None outside the value support).
+type ImpulseOutcome = (f64, f64, Option<Vec<(usize, f64)>>);
+/// One intervention of a node: its id, its outcome count and its outcomes
+/// (an outcome error kept, raised only where the intervention is an
+/// action of the step, as the per-step evaluation raised it).
+struct Impulse {
+    id: String,
+    count: usize,
+    outcomes: Result<Vec<ImpulseOutcome>>,
+}
+/// One continuous flow of a node: its id, its generator row (None where
+/// the operator is not supported there, as for the step-size rule) and the
+/// model's exit value of each of the row's exits (kept, raised where used).
+struct FlowRow {
+    id: String,
+    row: Option<Row>,
+    exit_values: Vec<Result<Option<f64>>>,
+}
+/// One node's generator data (every action of the model, before a filter).
 enum NodeGenerator {
     /// Not viable at that time: no value, no action.
     Outside,
     /// The model's boundary value there.
     Boundary(f64),
     Inside {
-        /// How many continuous flows the model listed.
-        flows: usize,
-        rows: Vec<Row>,
+        flows: Vec<FlowRow>,
         batches: Vec<BatchAction>,
+        /// The node's interventions (an error of the model's list kept).
+        interventions: Result<Vec<Impulse>>,
     },
 }
-/// Every node's generator data at time `at` (bits), with the largest
-/// total rate and the shortest scheduled batch the step-size rule needs.
+/// Which actions of a node are actions at a coefficient time (filtered
+/// models): one flag per flow, batch and intervention of its generator.
+#[derive(Default)]
+struct Mask {
+    flows: Vec<bool>,
+    batches: Vec<bool>,
+    interventions: Vec<bool>,
+}
+/// Every node's generator data: of the model at time `at` (bits), or of
+/// its time-invariant base (`at` None), with the masks of a static filter.
 struct Generators {
-    at: u64,
+    at: Option<u64>,
     nodes: Vec<NodeGenerator>,
+    /// The step-size data and masks when they do not depend on the time:
+    /// unfiltered, or a static filter.
+    fixed: Option<Active>,
+    /// Whether the action-domain checks of `fixed` passed (flows and
+    /// batches, interventions).
+    checked: std::sync::atomic::AtomicBool,
+    checked_interventions: std::sync::atomic::AtomicBool,
+}
+/// The actions of every node at a coefficient time: their masks (None:
+/// every action of the generator) and the largest total rate, the largest
+/// exit rate and the shortest scheduled batch of the step-size rule.
+struct Active {
+    at: u64,
+    masks: Option<Vec<Mask>>,
     maximum: f64,
     /// The largest total rate of moves out through a truncated end.
     largest_exit: f64,
     minimum_batch: f64,
 }
+/// What the step-size search and the Bellman step read at a coefficient
+/// time: the generators and, where they depend on the time, the actions.
+#[derive(Default)]
+struct StepCache {
+    generators: Option<Generators>,
+    active: Option<Active>,
+}
+impl StepCache {
+    fn active(&self) -> Result<&Active> {
+        let generators = self
+            .generators
+            .as_ref()
+            .ok_or("missing generator evaluation")?;
+        generators
+            .fixed
+            .as_ref()
+            .or(self.active.as_ref())
+            .ok_or_else(|| "missing generator evaluation".into())
+    }
+}
+impl Mask {
+    fn flow(masks: &Option<Vec<Mask>>, node: usize, k: usize) -> bool {
+        masks.as_ref().is_none_or(|m| m[node].flows[k])
+    }
+    fn batch(masks: &Option<Vec<Mask>>, node: usize, k: usize) -> bool {
+        masks.as_ref().is_none_or(|m| m[node].batches[k])
+    }
+    fn intervention(masks: &Option<Vec<Mask>>, node: usize, k: usize) -> bool {
+        masks.as_ref().is_none_or(|m| m[node].interventions[k])
+    }
+}
 impl Mesh<'_> {
-    /// The generators of every node at `at`, in node order; a row error is
-    /// an error (as the step-size rule always required).
-    fn generators(&self, model: &(impl InformationModel + Sync), at: f64) -> Result<Generators> {
+    /// The generator data of every node of `model` at `at`, in node order;
+    /// a row error is an error (as the step-size rule always required).
+    fn generators(
+        &self,
+        model: &(dyn InformationModel + Sync),
+        at: f64,
+    ) -> Result<Vec<NodeGenerator>> {
         let parts = split_range(self.states.len(), PARALLEL_NODES, &|range| {
             let mut nodes = Vec::with_capacity(range.len());
-            let mut maximum: f64 = 0.0;
-            let mut largest_exit: f64 = 0.0;
-            let mut minimum_batch = f64::INFINITY;
             for state in &self.states[range] {
                 if !model.viable(at, state, false)? {
                     nodes.push(NodeGenerator::Outside);
@@ -2019,15 +2301,15 @@ impl Mesh<'_> {
                     nodes.push(NodeGenerator::Boundary(value));
                     continue;
                 }
-                let flows = model.flows(at, state)?;
-                let count = flows.len();
-                let mut rows = Vec::with_capacity(count);
-                for flow in flows {
+                let found = model.flows(at, state)?;
+                let mut flows = Vec::with_capacity(found.len());
+                for flow in found {
+                    let id = flow.id.clone();
                     // A flow whose generator is not supported here (for
                     // example outward motion at an untruncated end) is not
                     // an action at this node, in the step-size rule as in
                     // the Bellman step.
-                    let row = match row(
+                    let mut row = match row(
                         self.domain,
                         state,
                         flow,
@@ -2036,49 +2318,244 @@ impl Mesh<'_> {
                         true,
                     ) {
                         Ok(row) => row,
-                        Err(error) if unsupported_operator(&error) => continue,
+                        Err(error) if unsupported_operator(&error) => {
+                            flows.push(FlowRow {
+                                id,
+                                row: None,
+                                exit_values: Vec::new(),
+                            });
+                            continue;
+                        }
                         Err(error) => return Err(error),
                     };
-                    maximum = maximum.max(row.rate);
-                    largest_exit = largest_exit.max(row.exits.iter().map(|(r, _)| r).sum());
+                    // Exits through a truncated end carry the model's exit
+                    // value at the coefficient time.
+                    let exit_values = row
+                        .exits
+                        .iter()
+                        .map(|(_, destination)| model.exit_value(at, destination))
+                        .collect();
                     // The Bellman step reads the destinations' stencils
-                    // only: their coordinates are freed here.
-                    let mut row = row;
+                    // and the exit values only: coordinates are freed here.
                     for (_, destination) in &mut row.destinations {
                         destination.coordinates = Vec::new();
                     }
-                    rows.push(row);
+                    for (_, destination) in &mut row.exits {
+                        destination.coordinates = Vec::new();
+                    }
+                    flows.push(FlowRow {
+                        id,
+                        row: Some(row),
+                        exit_values,
+                    });
                 }
                 let batches = model.batches(at, state)?;
-                for batch in &batches {
-                    minimum_batch = minimum_batch.min(batch.duration);
-                }
+                let interventions = self.impulses(model, at, state);
                 nodes.push(NodeGenerator::Inside {
-                    flows: count,
-                    rows,
+                    flows,
                     batches,
+                    interventions,
                 });
             }
-            Ok((nodes, maximum, largest_exit, minimum_batch))
+            Ok(nodes)
+        })?;
+        Ok(parts.into_iter().flatten().collect())
+    }
+    /// The interventions of `model` at (`at`, `state`) with their outcomes'
+    /// stencils. They do not depend on the values.
+    fn impulses(
+        &self,
+        model: &(dyn InformationModel + Sync),
+        at: f64,
+        state: &State,
+    ) -> Result<Vec<Impulse>> {
+        let interventions = model.interventions(at, state)?;
+        Ok(interventions
+            .into_iter()
+            .map(|intervention| {
+                let count = intervention.outcomes.len();
+                let outcomes = intervention
+                    .outcomes
+                    .into_iter()
+                    .map(|(probability, destination, reward)| {
+                        if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
+                            return Err("invalid intervention outcome".to_string());
+                        }
+                        // An outcome outside the value support (a post
+                        // behind the touch from the top of the edge axis)
+                        // makes its intervention no action at this node,
+                        // as an unsupported flow is not in the step-size
+                        // rule.
+                        let stencil = match self.domain.stencil(&destination) {
+                            Ok(stencil) => Some(stencil),
+                            Err(e) if *e == *"continuous state outside value support" => None,
+                            Err(e) => return Err(e),
+                        };
+                        Ok((probability, reward, stencil))
+                    })
+                    .collect::<Result<Vec<_>>>();
+                Impulse {
+                    id: intervention.id,
+                    count,
+                    outcomes,
+                }
+            })
+            .collect())
+    }
+    /// The masks of `filter` at `at` (None: no filter) and the step-size
+    /// data of the actions they keep.
+    fn activate(
+        &self,
+        model: &(impl InformationModel + Sync),
+        nodes: &[NodeGenerator],
+        filter: bool,
+        at: f64,
+    ) -> Result<Active> {
+        let parts = split_range(nodes.len(), PARALLEL_NODES, &|range| {
+            let mut masks = Vec::with_capacity(if filter { range.len() } else { 0 });
+            let mut maximum: f64 = 0.0;
+            let mut largest_exit: f64 = 0.0;
+            let mut minimum_batch = f64::INFINITY;
+            for i in range {
+                let NodeGenerator::Inside {
+                    flows,
+                    batches,
+                    interventions,
+                } = &nodes[i]
+                else {
+                    if filter {
+                        masks.push(Mask::default());
+                    }
+                    continue;
+                };
+                let state = &self.states[i];
+                let mut mask = Mask::default();
+                for flow in flows {
+                    let kept = !filter || model.admitted(at, state, &flow.id)?;
+                    if filter {
+                        mask.flows.push(kept);
+                    }
+                    if let (true, Some(row)) = (kept, &flow.row) {
+                        maximum = maximum.max(row.rate);
+                        largest_exit = largest_exit.max(row.exits.iter().map(|(r, _)| r).sum());
+                    }
+                }
+                for batch in batches {
+                    let kept = !filter || model.admitted(at, state, &batch.id)?;
+                    if filter {
+                        mask.batches.push(kept);
+                    }
+                    if kept {
+                        minimum_batch = minimum_batch.min(batch.duration);
+                    }
+                }
+                if filter {
+                    // The model's list error is raised by the Bellman step
+                    // (an unfiltered list error is an error whatever the
+                    // filter keeps).
+                    if let Ok(interventions) = interventions {
+                        for intervention in interventions {
+                            mask.interventions
+                                .push(model.admitted(at, state, &intervention.id)?);
+                        }
+                    }
+                    masks.push(mask);
+                }
+            }
+            Ok((masks, maximum, largest_exit, minimum_batch))
         })?;
         // max and min are exact, so the split does not change them.
-        let mut nodes = Vec::with_capacity(self.states.len());
+        let mut masks = Vec::with_capacity(if filter { nodes.len() } else { 0 });
         let mut maximum: f64 = 0.0;
         let mut largest_exit: f64 = 0.0;
         let mut minimum_batch = f64::INFINITY;
         for (part, part_maximum, part_exit, part_minimum) in parts {
-            nodes.extend(part);
+            masks.extend(part);
             maximum = maximum.max(part_maximum);
             largest_exit = largest_exit.max(part_exit);
             minimum_batch = minimum_batch.min(part_minimum);
         }
-        Ok(Generators {
+        Ok(Active {
             at: at.to_bits(),
-            nodes,
+            masks: filter.then_some(masks),
             maximum,
             largest_exit,
             minimum_batch,
         })
+    }
+    /// Make `cache` hold the generators and actions at `at`: a
+    /// time-invariant model's base is evaluated once per solve (and a
+    /// static filter's masks with it), a timed filter's masks at each time,
+    /// any other model at each time.
+    fn evaluate(
+        &self,
+        model: &(impl InformationModel + Sync),
+        cache: &mut StepCache,
+        at: f64,
+    ) -> Result<()> {
+        match self.invariant {
+            Some((_, filter)) => {
+                self.base(model, cache, at)?;
+                if filter == ActionFilter::Timed
+                    && cache.active.as_ref().is_none_or(|a| a.at != at.to_bits())
+                {
+                    cache.active = None;
+                    let nodes = &cache
+                        .generators
+                        .as_ref()
+                        .ok_or("missing generator evaluation")?
+                        .nodes;
+                    cache.active = Some(self.activate(model, nodes, true, at)?);
+                }
+            }
+            None => {
+                if cache
+                    .generators
+                    .as_ref()
+                    .is_none_or(|g| g.at != Some(at.to_bits()))
+                {
+                    // Free the previous evaluation before building the next.
+                    cache.generators = None;
+                    let nodes = self.generators(model, at)?;
+                    let fixed = self.activate(model, &nodes, false, at)?;
+                    cache.generators = Some(Generators {
+                        at: Some(at.to_bits()),
+                        nodes,
+                        fixed: Some(fixed),
+                        checked: false.into(),
+                        checked_interventions: false.into(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Make `cache` hold the generators of the time-invariant base
+    /// (evaluated at `at` the first time), with a static filter's masks.
+    fn base(
+        &self,
+        model: &(impl InformationModel + Sync),
+        cache: &mut StepCache,
+        at: f64,
+    ) -> Result<()> {
+        let Some((base, filter)) = self.invariant else {
+            return Err("no time-invariant base".into());
+        };
+        if cache.generators.is_none() {
+            let nodes = self.generators(base, at)?;
+            let fixed = match filter {
+                ActionFilter::Timed => None,
+                _ => Some(self.activate(model, &nodes, filter == ActionFilter::Static, at)?),
+            };
+            cache.generators = Some(Generators {
+                at: None,
+                nodes,
+                fixed,
+                checked: false.into(),
+                checked_interventions: false.into(),
+            });
+        }
+        Ok(())
     }
     /// The step from `time` towards `target` (landed on exactly): starting
     /// from `dt`, shortened to the shortest scheduled batch and halved
@@ -2087,7 +2564,7 @@ impl Mesh<'_> {
     fn cfl_step(
         &self,
         model: &(impl InformationModel + Sync),
-        cache: &mut Option<Generators>,
+        cache: &mut StepCache,
         time: f64,
         target: f64,
         mut dt: f64,
@@ -2101,13 +2578,9 @@ impl Mesh<'_> {
         };
         loop {
             let at = earlier(dt);
-            if cache.as_ref().is_none_or(|c| c.at != at.to_bits()) {
-                // Free the previous evaluation before building the next.
-                *cache = None;
-                *cache = Some(self.generators(model, at)?);
-            }
-            let generators = cache.as_ref().ok_or("missing generator evaluation")?;
-            let (maximum, minimum_batch) = (generators.maximum, generators.minimum_batch);
+            self.evaluate(model, cache, at)?;
+            let active = cache.active()?;
+            let (maximum, minimum_batch) = (active.maximum, active.minimum_batch);
             if minimum_batch < dt {
                 dt = minimum_batch;
                 if dt <= 0.0 || time - dt == time {
@@ -2124,54 +2597,43 @@ impl Mesh<'_> {
             }
         }
     }
-    /// One explicit Bellman step of length `dt` at coefficient time `at`
-    /// from `previous_slice`, then the same-time impulse closure in
-    /// increasing resource rank: (values, support, policy).
-    #[allow(clippy::too_many_arguments)]
-    fn bellman(
-        &self,
-        model: &(impl InformationModel + Sync),
-        output: &ValueFunction,
-        generators: &Generators,
-        previous_slice: &Slice,
-        ranks: &[u64],
-        closure_order: &[usize],
-        at: f64,
-        dt: f64,
-    ) -> Result<(Vec<f64>, Vec<bool>, Vec<Choice>)> {
-        let n = self.states.len();
-        let domain = self.domain;
+    /// The action-domain checks of every node's actions, in node order.
+    fn check_domain(&self, nodes: &[NodeGenerator], masks: &Option<Vec<Mask>>) -> Result<()> {
         let options = self.options;
-        let previous = &previous_slice.value;
-        let mut values = vec![f64::NEG_INFINITY; n];
-        let mut supported = vec![false; n];
-        let mut policy = vec![Choice::Boundary; n];
-        // The action-domain checks of every node first, in node order.
-        for node in &generators.nodes {
-            let NodeGenerator::Inside {
-                flows,
-                rows,
-                batches,
-            } = node
-            else {
+        for (i, node) in nodes.iter().enumerate() {
+            let NodeGenerator::Inside { flows, batches, .. } = node else {
                 if let NodeGenerator::Boundary(value) = node {
                     finite(*value)?;
                 }
                 continue;
             };
-            if *flows > options.maximum_actions {
+            let admitted = (0..flows.len())
+                .filter(|&k| Mask::flow(masks, i, k))
+                .count();
+            if admitted > options.maximum_actions {
                 return Err("excessive HJB action domain".into());
             }
             let mut ids = std::collections::BTreeSet::new();
-            for row in rows {
-                if !ids.insert(row.id.as_str()) {
+            let mut rows = 0;
+            for (k, flow) in flows.iter().enumerate() {
+                if flow.row.is_none() || !Mask::flow(masks, i, k) {
+                    continue;
+                }
+                rows += 1;
+                if !ids.insert(flow.id.as_str()) {
                     return Err("duplicate HJB action identity".into());
                 }
             }
-            if batches.len() + rows.len() > options.maximum_actions {
+            let kept = (0..batches.len())
+                .filter(|&k| Mask::batch(masks, i, k))
+                .count();
+            if kept + rows > options.maximum_actions {
                 return Err("excessive joint Bellman action domain".into());
             }
-            for batch in batches {
+            for (k, batch) in batches.iter().enumerate() {
+                if !Mask::batch(masks, i, k) {
+                    continue;
+                }
                 if batch.id.is_empty()
                     || !ids.insert(batch.id.as_str())
                     || !batch.duration.is_finite()
@@ -2182,13 +2644,56 @@ impl Mesh<'_> {
                 }
             }
         }
+        Ok(())
+    }
+    /// One explicit Bellman step of length `dt` at coefficient time `at`
+    /// from `previous_slice`, then the same-time impulse closure in
+    /// increasing resource rank: (values, support, policy).
+    #[allow(clippy::too_many_arguments)]
+    fn bellman(
+        &self,
+        model: &(impl InformationModel + Sync),
+        output: &ValueFunction,
+        cache: &StepCache,
+        previous_slice: &Slice,
+        ranks: &[u64],
+        closure_order: &[usize],
+        at: f64,
+        dt: f64,
+    ) -> Result<(Vec<f64>, Vec<bool>, Vec<Choice>)> {
+        let n = self.states.len();
+        let options = self.options;
+        let previous = &previous_slice.value;
+        let generators = cache
+            .generators
+            .as_ref()
+            .ok_or("missing generator evaluation")?;
+        let nodes = &generators.nodes;
+        let active = cache.active()?;
+        let masks = &active.masks;
+        let mut values = vec![f64::NEG_INFINITY; n];
+        let mut supported = vec![false; n];
+        let mut policy = vec![Choice::Boundary; n];
+        // The action-domain checks of every node first, in node order (once
+        // per solve where the actions do not depend on the time).
+        let fixed = generators.fixed.is_some() && generators.at.is_none();
+        if !fixed
+            || !generators
+                .checked
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.check_domain(nodes, masks)?;
+            generators
+                .checked
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // Continuous flows, then scheduled batches, of each node: a node's
         // candidates read only the previous slice and its own row.
         let waits = split_range(n, PARALLEL_NODES, &|range| {
             let mut result = Vec::with_capacity(range.len());
             for i in range {
                 let mut best = (f64::NEG_INFINITY, false, Choice::Boundary);
-                let (rows, batches) = match &generators.nodes[i] {
+                let (flows, batches) = match &nodes[i] {
                     NodeGenerator::Outside => {
                         result.push(best);
                         continue;
@@ -2197,9 +2702,15 @@ impl Mesh<'_> {
                         result.push((*value, true, Choice::Boundary));
                         continue;
                     }
-                    NodeGenerator::Inside { rows, batches, .. } => (rows, batches),
+                    NodeGenerator::Inside { flows, batches, .. } => (flows, batches),
                 };
-                for row in rows {
+                for (k, flow) in flows.iter().enumerate() {
+                    let Some(row) = &flow.row else {
+                        continue;
+                    };
+                    if !Mask::flow(masks, i, k) {
+                        continue;
+                    }
                     if !previous_slice.supported[i]
                         || row.spans.iter().any(|span| {
                             span.as_ref().is_ok_and(|&(a, l)| {
@@ -2220,9 +2731,9 @@ impl Mesh<'_> {
                     // Exits through a truncated end carry the model's exit
                     // value at the step's earlier end (the coefficient time).
                     let mut exits_known = true;
-                    for (rate, destination) in &row.exits {
-                        match model.exit_value(at, destination)? {
-                            Some(exit) => value += dt * rate * finite(exit)?,
+                    for ((rate, _), exit) in row.exits.iter().zip(&flow.exit_values) {
+                        match exit.as_ref().map_err(Clone::clone)? {
+                            Some(exit) => value += dt * rate * finite(*exit)?,
                             None => exits_known = false,
                         }
                     }
@@ -2234,7 +2745,10 @@ impl Mesh<'_> {
                         best = (value, true, self.choice(|| Choice::Wait(row.id.clone())));
                     }
                 }
-                for batch in batches {
+                for (k, batch) in batches.iter().enumerate() {
+                    if !Mask::batch(masks, i, k) {
+                        continue;
+                    }
                     if let Some(value) = output.batch_value(model, at, batch)?
                         && (!best.1 || value > best.0)
                     {
@@ -2250,64 +2764,55 @@ impl Mesh<'_> {
             supported[i] = support;
             policy[i] = choice;
         }
-        // Same-time interventions in increasing resource rank. The model's
+        // Same-time interventions in increasing resource rank: the
         // interventions and their destinations' stencils do not depend on
-        // the values: they are evaluated for every node first, across
-        // threads (most of the cost; a release's ranks are often one per
-        // mode, too small to split). The closure then runs in rank order on
-        // them, with the same arithmetic in the same order.
-        type Outcomes = Vec<(f64, f64, Option<Vec<(usize, f64)>>)>;
-        let impulses = split_range(n, PARALLEL_NODES, &|range| {
-            let mut found: Vec<Vec<(String, Outcomes)>> = Vec::with_capacity(range.len());
-            for i in range {
-                if !matches!(generators.nodes[i], NodeGenerator::Inside { .. }) {
-                    found.push(Vec::new());
+        // the values (evaluated with the generators); the action-domain
+        // checks of the step's interventions first, in node order (once per
+        // solve where the actions do not depend on the time), then the
+        // closure in rank order, with the same arithmetic in the same order.
+        let check = !fixed
+            || !generators
+                .checked_interventions
+                .load(std::sync::atomic::Ordering::Relaxed);
+        for (i, node) in nodes.iter().enumerate().filter(|_| check) {
+            let NodeGenerator::Inside { interventions, .. } = node else {
+                continue;
+            };
+            let interventions = interventions.as_ref().map_err(Clone::clone)?;
+            let admitted = (0..interventions.len())
+                .filter(|&k| Mask::intervention(masks, i, k))
+                .count();
+            if admitted > options.maximum_actions {
+                return Err("intervention action capacity exceeded".into());
+            }
+            let mut ids = std::collections::BTreeSet::new();
+            for (k, intervention) in interventions.iter().enumerate() {
+                if !Mask::intervention(masks, i, k) {
                     continue;
                 }
-                let interventions = model.interventions(at, &self.states[i])?;
-                if interventions.len() > options.maximum_actions {
-                    return Err("intervention action capacity exceeded".into());
+                if intervention.id.is_empty()
+                    || !ids.insert(intervention.id.as_str())
+                    || intervention.count == 0
+                    || intervention.count > options.maximum_branches
+                {
+                    return Err("invalid intervention domain".into());
                 }
-                let mut ids = std::collections::BTreeSet::new();
-                let mut node = Vec::with_capacity(interventions.len());
-                for intervention in interventions {
-                    if intervention.id.is_empty()
-                        || !ids.insert(intervention.id.clone())
-                        || intervention.outcomes.is_empty()
-                        || intervention.outcomes.len() > options.maximum_branches
-                    {
-                        return Err("invalid intervention domain".into());
-                    }
-                    let mut outcomes = Vec::with_capacity(intervention.outcomes.len());
-                    for (probability, destination, reward) in intervention.outcomes {
-                        if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
-                            return Err("invalid intervention outcome".into());
-                        }
-                        // An outcome outside the value support (a post
-                        // behind the touch from the top of the edge axis)
-                        // makes its intervention no action at this node, as
-                        // an unsupported flow is not in the step-size rule.
-                        let stencil = match domain.stencil(&destination) {
-                            Ok(stencil) => Some(stencil),
-                            Err(e) if *e == *"continuous state outside value support" => None,
-                            Err(e) => return Err(e),
-                        };
-                        outcomes.push((probability, reward, stencil));
-                    }
-                    node.push((intervention.id, outcomes));
-                }
-                found.push(node);
+                intervention.outcomes.as_ref().map_err(Clone::clone)?;
             }
-            Ok(found)
-        })?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+        }
+        generators
+            .checked_interventions
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         for &i in closure_order {
-            if !matches!(generators.nodes[i], NodeGenerator::Inside { .. }) {
+            let NodeGenerator::Inside { interventions, .. } = &nodes[i] else {
                 continue;
-            }
-            for (id, outcomes) in &impulses[i] {
+            };
+            let interventions = interventions.as_ref().map_err(Clone::clone)?;
+            for (k, intervention) in interventions.iter().enumerate() {
+                if !Mask::intervention(masks, i, k) {
+                    continue;
+                }
+                let outcomes = intervention.outcomes.as_ref().map_err(Clone::clone)?;
                 let mut mass = 0.0;
                 let mut value = 0.0;
                 let mut supported_outcomes = true;
@@ -2340,7 +2845,7 @@ impl Mesh<'_> {
                 if value > values[i] {
                     values[i] = value;
                     supported[i] = true;
-                    policy[i] = self.choice(|| Choice::Intervene(id.clone()));
+                    policy[i] = self.choice(|| Choice::Intervene(intervention.id.clone()));
                 }
             }
         }
@@ -3324,6 +3829,15 @@ impl<M: InformationModel> InformationModel for Restricted<'_, M> {
     fn exit_value(&self, time: f64, state: &State) -> Result<Option<f64>> {
         self.model.exit_value(time, state)
     }
+    fn time_invariant_base(&self) -> Option<&(dyn InformationModel + Sync)> {
+        self.model.time_invariant_base()
+    }
+    fn action_filter(&self) -> ActionFilter {
+        self.model.action_filter().max(ActionFilter::Static)
+    }
+    fn admitted(&self, time: f64, state: &State, id: &str) -> Result<bool> {
+        Ok(self.model.admitted(time, state, id)? && (self.admits)(state, id)?)
+    }
 }
 
 /// Slice times of `value` around `time` (see [`Gated`]). With `adjacent`
@@ -3742,6 +4256,11 @@ impl<'a, M: InformationModel> Gated<'a, M> {
     /// layer of T(t).
     fn eroded(&self, time: f64, state: &State) -> Result<std::collections::BTreeSet<String>> {
         let layers = admission_layers(self.value, time, true);
+        // No layer (outside V̂'s window): nothing is admitted, whatever the
+        // points (`admitted` below stays None).
+        if layers.is_empty() {
+            return Ok(Default::default());
+        }
         let domain = &self.value.domain;
         let points = match cell_neighbourhood(domain, state).and_then(|nodes| {
             let mut points = nodes
@@ -3863,6 +4382,15 @@ impl<M: InformationModel> InformationModel for Gated<'_, M> {
         let mut times = self.model.required_times()?;
         times.extend(self.value.slices.iter().skip(1).map(|s| s.time));
         Ok(times)
+    }
+    fn time_invariant_base(&self) -> Option<&(dyn InformationModel + Sync)> {
+        self.model.time_invariant_base()
+    }
+    fn action_filter(&self) -> ActionFilter {
+        ActionFilter::Timed
+    }
+    fn admitted(&self, time: f64, state: &State, id: &str) -> Result<bool> {
+        Ok(self.model.admitted(time, state, id)? && self.admits(time, state, id)?)
     }
 }
 

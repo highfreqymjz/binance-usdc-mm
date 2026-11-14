@@ -699,9 +699,9 @@ fn restricted_errors(
             options,
             review,
             estimation,
-            &|domain, numerical| {
+            &|domain, numerical, times| {
                 let rebuilt = rebuilt(domain)?;
-                qvi::solve_values(
+                qvi::solve_keeping(
                     &qvi::Restricted {
                         model: &rebuilt,
                         admits: &admits,
@@ -709,7 +709,10 @@ fn restricted_errors(
                     domain,
                     numerical,
                     None,
+                    false,
+                    qvi::Keep::Around(times),
                 )
+                .map(|(value, _)| value)
             },
         )
         .map_err(|e| format!("restricted value: {e}"))?;
@@ -754,7 +757,7 @@ fn gated_errors(
             options,
             review,
             estimation,
-            &|domain, numerical| {
+            &|domain, numerical, times| {
                 let rebuilt = match rebuild {
                     Some(build) => build(domain)?,
                     None => artifact.model.clone(),
@@ -768,7 +771,15 @@ fn gated_errors(
                     &artifact.baseline_action,
                     &risk,
                 )?;
-                qvi::solve_values(&gated_model, domain, numerical, None)
+                qvi::solve_keeping(
+                    &gated_model,
+                    domain,
+                    numerical,
+                    None,
+                    false,
+                    qvi::Keep::Around(times),
+                )
+                .map(|(value, _)| value)
             },
         )
         .map_err(|e| format!("gated value: {e}"))?;
@@ -799,7 +810,17 @@ pub fn estimate_errors_with(
         options,
         maximum_review_seconds,
         estimation,
-        &|domain, numerical| qvi::solve_values(&rebuild(domain)?, domain, numerical, None),
+        &|domain, numerical, times| {
+            qvi::solve_keeping(
+                &rebuild(domain)?,
+                domain,
+                numerical,
+                None,
+                false,
+                qvi::Keep::Around(times),
+            )
+            .map(|(value, _)| value)
+        },
     )
 }
 /// An alternative of the released problem a computed declared term
@@ -848,7 +869,7 @@ fn estimate_model_errors(
     options: &qvi::Options,
     maximum_review_seconds: f64,
     estimation: &ErrorEstimation,
-    solve_on: &(dyn Fn(&qvi::Domain, &qvi::Options) -> Result<qvi::ValueFunction> + Sync),
+    solve_on: &(dyn Fn(&qvi::Domain, &qvi::Options, &[f64]) -> Result<qvi::ValueFunction> + Sync),
 ) -> Result<qvi::ErrorBudget> {
     use qvi::{ErrorSource, ErrorTerm};
     let richardson = 1.0 / (1.0 - 2_f64.powf(-ASSUMED_CONVERGENCE_ORDER));
@@ -856,10 +877,13 @@ fn estimate_model_errors(
     let nodes = base.size()?;
     let base_points = base.nodes()?;
     // A comparison re-solve, measured against the value where it is
-    // solved (so that its slices are freed as soon as it is measured).
+    // solved (so that its slices are freed as soon as it is measured); it
+    // keeps only the slices that measurement reads (around the value's
+    // slice times, `qvi::Keep::Around`).
+    let times: Vec<f64> = value.slices.iter().map(|s| s.time).collect();
     let change =
         |domain: &qvi::Domain, numerical: &qvi::Options, points: &[qvi::State], what: &str| {
-            let other = solve_on(domain, numerical)?;
+            let other = solve_on(domain, numerical, &times)?;
             let (observed, compared) = value_change(value, &other, points)?.ok_or_else(|| {
                 format!("{what} error estimate unavailable: value support changes or is empty")
             })?;
@@ -2073,14 +2097,22 @@ impl Program {
             "statistical"
         };
         let program = &alternative.program;
-        let (model, value, _) = program.compile_value(false)?;
+        // V′ and W′ are read on the released window only (the window
+        // changes, and Û′'s tables on it): their solves keep only the
+        // slices at or before its top (`qvi::Keep::Below`).
+        let top = artifact
+            .value
+            .slices
+            .first()
+            .ok_or("empty released value")?
+            .time;
+        let (model, value, _, times) = program.compile_value(false, Some(top))?;
         let value_change = Self::window_change(&artifact.value, &value, what)?;
         let (restricted, restricted_change) = match &artifact.restricted_value {
             Some(released) => {
                 let admits =
                     |state: &qvi::State, id: &str| Ok(!artifact.adds_risk_offline(state.mode, id)?);
-                let times: Vec<f64> = value.slices.iter().map(|s| s.time).collect();
-                let other = qvi::solve_values(
+                let (other, _) = qvi::solve_keeping(
                     &qvi::Restricted {
                         model: &model,
                         admits: &admits,
@@ -2088,6 +2120,8 @@ impl Program {
                     &program.domain,
                     &program.numerical,
                     Some(&times),
+                    false,
+                    qvi::Keep::Below(top),
                 )?;
                 let change = Self::window_change(released, &other, what)?;
                 (Some(other), Some(change))
@@ -2192,10 +2226,20 @@ impl Program {
     /// value it adds for the gate. The statistical perturbation compares
     /// values only, so it solves only this, without the policy
     /// (`record_policy` false: `qvi::solve_values`).
+    /// With `below`, only the slices at or before that time (and the first
+    /// one at or after it) are kept (`qvi::Keep::Below`); the times of
+    /// every slice of the full value are returned with it.
+    #[allow(clippy::type_complexity)]
     fn compile_value(
         &self,
         record_policy: bool,
-    ) -> Result<(Model, qvi::ValueFunction, Option<RefinementReport>)> {
+        below: Option<f64>,
+    ) -> Result<(
+        Model,
+        qvi::ValueFunction,
+        Option<RefinementReport>,
+        Vec<f64>,
+    )> {
         if let Some(execution) = &self.execution {
             execution.validate(self)?;
         }
@@ -2296,23 +2340,36 @@ impl Program {
                 "adaptive refinement moves the domain an edge taper or clock is tied to".into(),
             );
         }
-        let (mut value, refinement) = if let Some(options) = &self.refinement {
+        // A receding-horizon clock keeps the window up to one review bound
+        // after the decision time (below): the solve keeps only those
+        // slices (`qvi::Keep::Below`).
+        let reach = self
+            .clock
+            .as_ref()
+            .map(|clock| clock.decision_time + self.maximum_review_seconds);
+        let (mut value, refinement, mut times) = if let Some(options) = &self.refinement {
             let result = qvi::solve_adaptive(&model, &self.domain, &self.numerical, options)?;
             let report = RefinementReport {
                 rounds: result.rounds,
                 last_grid_change: result.last_grid_change,
                 stabilized: result.stabilized,
             };
-            (result.value, Some(report))
+            let times = result.value.slices.iter().map(|s| s.time).collect();
+            (result.value, Some(report), times)
         } else {
-            (
-                if record_policy {
-                    qvi::solve(&model, &self.domain, &self.numerical, None)?
-                } else {
-                    qvi::solve_values(&model, &self.domain, &self.numerical, None)?
-                },
+            let keep = match reach.or(below) {
+                Some(top) if top.is_finite() => qvi::Keep::Below(top),
+                _ => qvi::Keep::All,
+            };
+            let (value, times) = qvi::solve_keeping(
+                &model,
+                &self.domain,
+                &self.numerical,
                 None,
-            )
+                record_policy,
+                keep,
+            )?;
+            (value, None, times)
         };
         if let Some(clock) = &self.clock {
             // Only the slices an online decision reads: from the decision
@@ -2335,13 +2392,18 @@ impl Program {
                 .rposition(|s| s.time >= reach)
                 .ok_or("receding-horizon clock: no slice covers the review bound")?;
             value.slices.drain(..keep);
+            let keep = times
+                .iter()
+                .rposition(|t| *t >= reach)
+                .ok_or("receding-horizon clock: no slice covers the review bound")?;
+            times.drain(..keep);
         }
-        Ok((model, value, refinement))
+        Ok((model, value, refinement, times))
     }
     /// Compile with every error term unknown (an offline artifact that cannot
     /// add risk). Releases go through [`Program::compile_release`].
     pub fn compile(&self) -> Result<Compiled> {
-        let (model, value, refinement) = self.compile_value(true)?;
+        let (model, value, refinement, _) = self.compile_value(true, None)?;
         let mut artifact = qvi_runtime::Artifact {
             execution: self.execution.clone(),
             contract_hash: self
