@@ -23,7 +23,7 @@
 | `deploy` | Binance 公开只读采集部署；实盘服务完整交付仍待完成 |
 | `examples` | 明确标注的合成配置与离线样例，不代表账户规则 |
 
-生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`account-economics` 和 `mm-sim` 是离线工具，不是并行实盘策略入口。
+生产不运行训练、全域求解或策略晋级作业。`account-economics` 和 `mm-sim` 是离线工具，不是并行实盘策略入口。
 
 ## 公开只读入口
 
