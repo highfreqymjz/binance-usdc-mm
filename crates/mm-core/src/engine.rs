@@ -4445,6 +4445,7 @@ impl Engine {
         delivered: Delivered,
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
+        self.state.check_delivered(&delivered, now_ns)?;
         let state = self.state.clone();
         self.state
             .continuous
