@@ -240,15 +240,16 @@ pub fn generate(spec: &Spec, symbol: &str) -> Result<Recording> {
     {
         return Err("invalid generated recording specification".into());
     }
-    // A serialized snapshot contains one bid and one ask entry for every
-    // configured level. Each minimal JSON pair `["1","1"]` is 9 bytes,
-    // so reject an impossible output budget before allocating the L3 book.
+    // Reserve enough output budget for the configured seed depth before
+    // allocating the L3 book. Warmup may prune levels, so this is a
+    // conservative resource preflight, not a lower bound on the final frame.
+    // Each minimal JSON pair `["1","1"]` is 9 bytes on each side.
     let levels = u64::try_from(spec.venue.levels).map_err(|_| "generated level count overflow")?;
     let minimum_snapshot_bytes = levels
         .checked_mul(18)
         .ok_or("generated snapshot size overflow")?;
     if minimum_snapshot_bytes > spec.maximum_bytes {
-        return Err("initial generated snapshot exceeds maximum_bytes".into());
+        return Err("configured venue seed exceeds maximum_bytes preflight".into());
     }
     let end_ns = spec
         .warmup_ns

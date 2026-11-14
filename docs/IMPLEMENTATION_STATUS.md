@@ -23,7 +23,7 @@
 - `wal-verify` / `wal-checkpoint` 已从 live CLI 移入 `exchange-offline`，报告工具和 CLI 用例同步；Binance census 移除无效单值 venue/source 参数，systemd 入口收为单一 `mm-census.service`。
 - 仅用于 adapter 边界/fault conformance 的 synthetic stream adapter 已从生产 connector 模块移到 integration-test support；默认 registry 只注册 Binance。
 - 当前工作树通过 `cargo check --locked --workspace --all-features`，也通过 `cargo check --locked -p mm-sim --all-features`；本轮没有运行测试。`git diff --check` 通过。编译不代表运行时、实盘、经济或目标主机验收。
-- 后续主干修复 `344ea04` 收紧生成市场配置：拒绝超出 `i64` 的层数和无法表示的盘口端点，逐档 bid/ask 价格使用 checked arithmetic；生成器在分配 L3 盘口前核验快照最低输出字节预算。`cargo check --locked --workspace --all-features` 通过；未运行测试。
+- 后续主干修复 `344ea04` 收紧生成市场配置：拒绝超出 `i64` 的层数和无法表示的盘口端点，逐档 bid/ask 价格使用 checked arithmetic；生成器在分配 L3 盘口前核验配置种子深度的保守字节预算（warmup 可能修剪档位，因此不代表最终快照大小）。`cargo check --locked --workspace --all-features` 通过；未运行测试。
 - `recording::generate` 不再复制未消费的初始 L3 venue 和事件带；`maximum_bytes` 现在限制实际产生的 Binance public/market 记录，不把不可消费的临时事件带算作输出。
 - 静态检查不代表模型校准、联合转移误差、隐藏队列、真实账户闭环或目标主机部署已验收。
 
