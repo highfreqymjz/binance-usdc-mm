@@ -65,10 +65,13 @@ pub use crate::{
 pub struct RunReport {
     pub strategy: String,
     pub queue: QueueBound,
-    /// Net wealth change after fees and the closing sweep, USDC.
-    pub net_usdc: f64,
+    /// Resolved net wealth change after fees and the closing sweep, USDC.
+    /// `None` means visible L2 depth could not resolve the terminal position.
+    pub net_usdc: Option<f64>,
     pub net_before_close_usdc: f64,
-    pub close_usdc: f64,
+    /// Terminal resolution value relative to pre-close marked wealth.
+    /// `None` means the position could not be fully liquidated from visible depth.
+    pub close_usdc: Option<f64>,
     pub close_covered: bool,
     pub fees_usdc: f64,
     pub maker_fills: u64,
@@ -85,6 +88,8 @@ pub struct RunReport {
     /// Wealth change of each accounting block (USDC); the close is in the last.
     #[serde(skip)]
     pub blocks: Vec<f64>,
+    #[serde(skip)]
+    mark_blocks: Vec<f64>,
     pub commands: BTreeMap<String, u64>,
     pub release: Option<ReleaseRun>,
 }
@@ -1027,7 +1032,10 @@ pub struct Paired {
     pub b: String,
     pub queue: QueueBound,
     pub blocks: usize,
-    pub per_hour_usdc: f64,
+    /// Paired mark-to-market comparison; retained even for unresolved terminals.
+    pub per_hour_marked_usdc: f64,
+    /// Resolved net comparison. `None` if either run could not close from visible depth.
+    pub per_hour_usdc: Option<f64>,
     /// Widest 95 % circular block bootstrap interval of the per-hour
     /// difference over the block lengths.
     pub per_hour_95: Option<(f64, f64)>,
@@ -1320,9 +1328,19 @@ pub fn run(
                 i128::from(m2.unwrap_or(0)),
                 i128::from(run.venue.position()),
             )? / -2;
-        let net = run.venue.cash()? + close;
-        let mut blocks = tracker.blocks.clone();
-        let tail = (before - tracker.last_wealth) as f64 / usdc + marked_close as f64 / usdc;
+        let resolved_close = covered.then_some(marked_close);
+        let net = covered
+            .then(|| run.venue.cash().map(|cash| cash + close))
+            .transpose()?;
+        let mut mark_blocks = tracker.blocks.clone();
+        let mark_tail = (before - tracker.last_wealth) as f64 / usdc;
+        if let Some(b) = mark_blocks.last_mut() {
+            *b += mark_tail;
+        } else {
+            mark_blocks.push(mark_tail);
+        }
+        let mut blocks = mark_blocks.clone();
+        let tail = mark_tail + resolved_close.unwrap_or(0) as f64 / usdc;
         if let Some(b) = blocks.last_mut() {
             *b += tail;
         } else {
@@ -1353,9 +1371,9 @@ pub fn run(
         reports.push(RunReport {
             strategy: run.name.clone(),
             queue: run.venue.queue,
-            net_usdc: net as f64 / usdc,
+            net_usdc: net.map(|value| value as f64 / usdc),
             net_before_close_usdc: before as f64 / usdc,
-            close_usdc: marked_close as f64 / usdc,
+            close_usdc: resolved_close.map(|value| value as f64 / usdc),
             close_covered: covered,
             fees_usdc: run.venue.fees_fine()? as f64 / 1e18,
             maker_fills: run.venue.maker_fills,
@@ -1371,6 +1389,7 @@ pub fn run(
             inventory_path: tracker.path.clone(),
             hourly_wealth_usdc: tracker.hourly.clone(),
             blocks,
+            mark_blocks,
             commands: run.commands.clone(),
             release,
         });
@@ -1381,7 +1400,10 @@ pub fn run(
         reports.push(RunReport {
             strategy: "no_trade".into(),
             queue,
+            net_usdc: Some(0.0),
+            close_usdc: Some(0.0),
             blocks: vec![0.0; nblocks],
+            mark_blocks: vec![0.0; nblocks],
             close_covered: true,
             ..Default::default()
         });
@@ -1401,19 +1423,28 @@ pub fn run(
             let (Some(ra), Some(rb)) = (find(a), find(b)) else {
                 continue;
             };
-            let n = ra.blocks.len().min(rb.blocks.len());
+            let n = ra.mark_blocks.len().min(rb.mark_blocks.len());
+            let marked_diff: Vec<f64> = (0..n)
+                .map(|i| ra.mark_blocks[i] - rb.mark_blocks[i])
+                .collect();
+            let marked_mean = marked_diff.iter().sum::<f64>() / n.max(1) as f64;
+            let resolved = ra.close_covered && rb.close_covered;
             let diff: Vec<f64> = (0..n).map(|i| ra.blocks[i] - rb.blocks[i]).collect();
-            let mean = diff.iter().sum::<f64>() / n.max(1) as f64;
+            let mean = resolved.then(|| diff.iter().sum::<f64>() / n.max(1) as f64);
             let mut by = BTreeMap::new();
             let mut widest: Option<(f64, f64)> = None;
             for &l in &options.bootstrap_block_lengths {
-                let ci = passive_replay::circular_block_bootstrap_95(
-                    &diff,
-                    l,
-                    options.bootstrap,
-                    options.seed,
-                )
-                .map(|(lo, hi)| (lo * blocks_per_hour, hi * blocks_per_hour));
+                let ci = resolved
+                    .then(|| {
+                        passive_replay::circular_block_bootstrap_95(
+                            &diff,
+                            l,
+                            options.bootstrap,
+                            options.seed,
+                        )
+                    })
+                    .flatten()
+                    .map(|(lo, hi)| (lo * blocks_per_hour, hi * blocks_per_hour));
                 if let Some((lo, hi)) = ci {
                     widest = Some(match widest {
                         Some((a, b)) if b - a >= hi - lo => (a, b),
@@ -1427,7 +1458,8 @@ pub fn run(
                 b: b.into(),
                 queue,
                 blocks: n,
-                per_hour_usdc: mean * blocks_per_hour,
+                per_hour_marked_usdc: marked_mean * blocks_per_hour,
+                per_hour_usdc: mean.map(|value| value * blocks_per_hour),
                 per_hour_95: widest,
                 by_block_length: by,
             });
@@ -1448,7 +1480,7 @@ pub fn run(
             "hypothetical own orders: no market impact; queue position bracketed by front/back".into(),
             "account health is supplied by the replay (equity = engine ledger wealth at the mark) whenever the scheduler asks and no command is in flight; deadman renewals are confirmed at once; one complete reconciliation of an empty account at the start".into(),
             "fees: maker and taker rates are inputs, not account rates".into(),
-            "the closing sweep takes the last valid book at the end with the taker fee".into(),
+            "the closing sweep takes the last valid book at the end with the taker fee; if visible L2 depth cannot resolve the position, terminal value and resolved net are omitted rather than extrapolated".into(),
             "model structural error is not estimated by replay; only the release's declared error budget is reported".into(),
             "public data cannot identify own queue position, cancel races or actual fees; a restricted live experiment is needed (FINAL_SYSTEM_DESIGN 16.4)".into(),
         ],
@@ -2122,9 +2154,9 @@ pub fn run_generated(
     let report = RunReport {
         strategy: "production_l3".into(),
         queue: options.queues[0],
-        net_usdc: (net - initial_cash) as f64 / usdc,
+        net_usdc: Some((net - initial_cash) as f64 / usdc),
         net_before_close_usdc: before_close as f64 / usdc,
-        close_usdc: (net - initial_cash - before_close) as f64 / usdc,
+        close_usdc: Some((net - initial_cash - before_close) as f64 / usdc),
         close_covered: true,
         fees_usdc: execution.fees_fine()? as f64 / 1e18,
         maker_fills: execution.maker_fills,
@@ -2272,7 +2304,7 @@ mod tests {
                 && live[0].commands.get("post").copied().unwrap_or(0) > 0,
             "a production Engine decision must reach the L3 virtual venue: {live:?}"
         );
-        assert!(live[0].net_usdc.is_finite());
+        assert!(live[0].net_usdc.is_some_and(f64::is_finite));
         assert!(live[0].net_before_close_usdc.is_finite());
         assert!(live[0].fees_usdc.is_finite());
         assert!(live[0].close_covered);
