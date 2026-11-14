@@ -1,7 +1,7 @@
 //! Bounded history pagination. Preserve page proofs and reject stalled cursors;
 //! completion describes only the requested retained range, never all-time history.
 use crate::{
-    Result, Venue,
+    Result,
     execution::{Binding, WireRequest},
     hash,
     rest::Response,
@@ -24,17 +24,15 @@ pub const BINANCE_RETENTION_MS: u64 = 88 * 86_400_000;
 
 /// Earliest time the venue still serves for every history kind used by
 /// recovery.
-pub fn retention_floor(venue: Venue, now_ms: u64) -> u64 {
-    let _ = venue;
+pub fn binance_retention_floor(now_ms: u64) -> u64 {
     now_ms.saturating_sub(BINANCE_RETENTION_MS)
 }
 
 /// Split [since, before) into contiguous ranges each accepted by `Pager::new`.
-pub fn windows(venue: Venue, since_ms: u64, before_ms: u64) -> Result<Vec<(u64, u64)>> {
+pub fn binance_windows(since_ms: u64, before_ms: u64) -> Result<Vec<(u64, u64)>> {
     if since_ms >= before_ms {
         return Err("invalid bounded history interval".into());
     }
-    let _ = venue;
     let step = BINANCE_MAX_RANGE_MS;
     let mut out = Vec::new();
     let mut start = since_ms;
@@ -130,7 +128,7 @@ impl Pager {
                 // keeps rows without a symbol (TRANSFER has `"symbol": ""`
                 // in its example), and every row of the settlement asset
                 // moves the wallet reconciled with the ledger.
-                // `history_facts::cash` classifies each row.
+                // `binance_history_facts::cash` classifies each row.
                 // Get Income History has symbol, incomeType, startTime,
                 // endTime (inclusive), limit (max 1000), recvWindow and
                 // timestamp; no page cursor.
@@ -268,23 +266,20 @@ mod tests {
     #[test]
     fn binance_ranges_are_split_at_seven_days() {
         let w = BINANCE_MAX_RANGE_MS;
+        assert_eq!(binance_windows(10, 10 + w).unwrap(), vec![(10, 10 + w)]);
         assert_eq!(
-            windows(Venue::Binance, 10, 10 + w).unwrap(),
-            vec![(10, 10 + w)]
-        );
-        assert_eq!(
-            windows(Venue::Binance, 10, 11 + w).unwrap(),
+            binance_windows(10, 11 + w).unwrap(),
             vec![(10, 10 + w), (10 + w, 11 + w)]
         );
         assert_eq!(
-            windows(Venue::Binance, 10, 10 + 5 * w).unwrap(),
+            binance_windows(10, 10 + 5 * w).unwrap(),
             (0..5)
                 .map(|i| (10 + i * w, 10 + (i + 1) * w))
                 .collect::<Vec<_>>()
         );
-        assert!(windows(Venue::Binance, 10, 10).is_err());
-        assert_eq!(retention_floor(Venue::Binance, 5), 0);
-        assert_eq!(retention_floor(Venue::Binance, 5), 0);
+        assert!(binance_windows(10, 10).is_err());
+        assert_eq!(binance_retention_floor(5), 0);
+        assert_eq!(binance_retention_floor(5), 0);
     }
 
     fn binance_binding() -> Binding {

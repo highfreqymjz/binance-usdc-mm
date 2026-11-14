@@ -2,9 +2,9 @@
 //! already include execution, inventory, delivery and path-risk mechanisms.
 //! This does not infer a market model from public data.
 use super::smdp::{Action, Branch, Node, Problem};
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use crate::Result;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Outcome {

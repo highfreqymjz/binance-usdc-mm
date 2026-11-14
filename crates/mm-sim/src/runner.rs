@@ -131,15 +131,17 @@ impl AccountSpec {
 /// of a SHA-256 digest, so different scenarios, paths and streams never share
 /// a sequence.
 pub fn stream_seed(base: u64, scenario: &str, path: u64, stream: &str) -> u64 {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(base.to_le_bytes());
-    h.update(scenario.as_bytes());
-    h.update([0]);
-    h.update(path.to_le_bytes());
-    h.update(stream.as_bytes());
-    let d = h.finalize();
-    let mut z = u64::from_le_bytes(d[..8].try_into().expect("8 bytes"));
+    let mut material = Vec::with_capacity(16 + scenario.len() + stream.len());
+    material.extend_from_slice(&base.to_le_bytes());
+    material.extend_from_slice(scenario.as_bytes());
+    material.push(0);
+    material.extend_from_slice(&path.to_le_bytes());
+    material.extend_from_slice(stream.as_bytes());
+    let digest = exchange_connectors::hash(&material);
+    let prefix: [u8; 8] = std::array::from_fn(|i| {
+        u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).expect("SHA-256 hex byte")
+    });
+    let mut z = u64::from_le_bytes(prefix);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     z ^ (z >> 31)
@@ -1630,6 +1632,7 @@ pub(crate) mod tests {
     #[test]
     fn stream_seeds_are_distinct() {
         let a = stream_seed(1, "s", 0, "market");
+        assert_eq!(a, 6_608_034_155_595_037_846);
         assert_ne!(a, stream_seed(1, "s", 1, "market"));
         assert_ne!(a, stream_seed(1, "s", 0, "network"));
         assert_ne!(a, stream_seed(1, "t", 0, "market"));

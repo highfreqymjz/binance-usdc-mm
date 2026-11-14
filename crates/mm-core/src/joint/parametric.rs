@@ -153,16 +153,16 @@ pub fn execution_label(base: &str, destination: &str) -> String {
 pub const MAXIMUM_CATALOG_MODES: usize = 4096;
 /// Generator of the finite execution mode set.
 ///
-/// First version (a design limit, not a property of the venue): at most
-/// one active order per side, posted and cancelled only (no amend or
-/// reduce templates), the inventory carried by the mode (not a bound
+/// Each entry in `sides` is one ordered logical slot. Repeating a side
+/// declares multiple slots on that side; ranks follow deterministic engine
+/// order identity. The inventory is carried by the mode (not a bound
 /// feature) within `[minimum_inventory_lots, maximum_inventory_lots]`, and
 /// the in-flight command statuses `Prepared` and `Attempted`. A command
 /// that times out (`Unknown`) already halts the kernel for
 /// reconciliation; its state is outside the catalog, so the model reports
 /// it as unsupported and adds no risk.
 ///
-/// Per side and order total `T` lots the states are: empty; empty with an
+/// Per slot and order total `T` lots the states are: empty; empty with an
 /// unresolved post (attempted) or cancel (prepared or attempted) whose
 /// order already completed; an order placed and not yet sent
 /// (`f = 0`); placed and sent, resting, or with a cancel prepared or sent,
@@ -170,7 +170,8 @@ pub const MAXIMUM_CATALOG_MODES: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
-    /// Sides that may hold an order: 1 buys (bid), -1 sells (ask).
+    /// One entry per logical order slot; 1 buys (bid), -1 sells (ask).
+    /// Repeated sides allocate multiple ranked slots to that side.
     pub sides: Vec<i8>,
     /// Order totals a template may post, in lots.
     pub order_lots: Vec<i64>,
@@ -286,6 +287,22 @@ fn encode(
     super::controller::fingerprint(&(inventory, slots, pending))
 }
 impl Catalog {
+    fn canonical_slots(&self, sides: &[(i8, SideState)]) -> Vec<(i8, SideState)> {
+        let mut canonical = sides.to_vec();
+        for side in [-1, 1] {
+            let mut states: Vec<_> = sides
+                .iter()
+                .filter(|(s, _)| *s == side)
+                .map(|(_, state)| *state)
+                .collect();
+            states.sort_by_key(|state| !matches!(state, SideState::Order { .. }));
+            let mut states = states.into_iter();
+            for (_, state) in canonical.iter_mut().filter(|(s, _)| *s == side) {
+                *state = states.next().expect("same side slot count");
+            }
+        }
+        canonical
+    }
     fn side_states(&self) -> Vec<SideState> {
         use CommandStatus::{Attempted, Prepared};
         let mut states = vec![
@@ -322,14 +339,10 @@ impl Catalog {
         states
     }
     fn validate(&self) -> Result<()> {
-        let mut sides = self.sides.clone();
-        sides.sort_unstable();
-        sides.dedup();
         let mut lots = self.order_lots.clone();
         lots.sort_unstable();
         lots.dedup();
         if self.sides.is_empty()
-            || sides.len() != self.sides.len()
             || self.sides.iter().any(|s| ![-1, 1].contains(s))
             || self.order_lots.is_empty()
             || lots.len() != self.order_lots.len()
@@ -355,6 +368,7 @@ impl Catalog {
         // Engine order: ask side (-1) before bid side (1).
         let mut ordered = sides.to_vec();
         ordered.sort_by_key(|(side, _)| *side);
+        let mut ranks = std::collections::BTreeMap::<i8, usize>::new();
         for (side, state) in &ordered {
             if let Some((kind, status)) = state.command() {
                 pending.push((kind.name(), *side, status));
@@ -365,6 +379,11 @@ impl Catalog {
                 pending: p,
             } = state
             {
+                // Active orders are ranked by their relative order identity;
+                // empty catalog positions do not create gaps in that rank.
+                let rank = ranks.entry(*side).or_default();
+                let slot_rank = *rank;
+                *rank += 1;
                 let p = match p {
                     OrderPending::Resting => crate::orders::Pending::None,
                     OrderPending::Place(_) => crate::orders::Pending::Place,
@@ -372,7 +391,7 @@ impl Catalog {
                 };
                 slots.push((
                     i64::from(*side),
-                    0,
+                    slot_rank,
                     atoms(*total_lots)?,
                     atoms(*filled_lots)?,
                     p,
@@ -384,9 +403,20 @@ impl Catalog {
     }
     fn name(inventory_lots: i64, sides: &[(i8, SideState)]) -> String {
         let mut name = format!("inv{inventory_lots}");
+        let mut counts = std::collections::BTreeMap::<i8, usize>::new();
+        for (side, _) in sides {
+            *counts.entry(*side).or_default() += 1;
+        }
+        let mut ranks = std::collections::BTreeMap::<i8, usize>::new();
         for (side, state) in sides {
             let tag = if *side == 1 { "bid" } else { "ask" };
-            name.push_str(&format!("|{tag}:{}", state.name()));
+            let rank = ranks.entry(*side).or_default();
+            if counts.get(side).copied().unwrap_or_default() > 1 {
+                name.push_str(&format!("|{tag}[{rank}]:{}", state.name()));
+            } else {
+                name.push_str(&format!("|{tag}:{}", state.name()));
+            }
+            *rank += 1;
         }
         name
     }
@@ -423,6 +453,7 @@ impl Catalog {
                     .collect();
             }
             for sides in combinations {
+                let sides = self.canonical_slots(&sides);
                 let signature = self.signature(lot, inventory_lots, &sides)?;
                 if seen.insert(signature.clone()) {
                     modes.push(CatalogMode {
@@ -450,28 +481,40 @@ impl Catalog {
                     if !self.order_lots.contains(lots) {
                         return Err("post template lots outside the execution catalog".into());
                     }
-                    let state = sides
-                        .iter_mut()
-                        .find(|(s, _)| s == side)
-                        .map(|(_, s)| s)
-                        .ok_or("post template side outside the execution catalog")?;
-                    if *state != SideState::Empty {
-                        return Err(
-                            "post template in a mode whose side is not empty (one order per side)"
-                                .into(),
-                        );
-                    }
-                    // A complete fill must stay inside the catalog inventory.
+                    // The sum of every remaining own order on this side can
+                    // fill before another decision. Bound that full prefix,
+                    // rather than validating each order in isolation.
+                    let remaining = sides.iter().filter(|(s, _)| s == side).try_fold(
+                        *lots,
+                        |sum, (_, state)| match state {
+                            SideState::Order {
+                                total_lots,
+                                filled_lots,
+                                ..
+                            } => sum
+                                .checked_add(total_lots - filled_lots)
+                                .ok_or_else(|| "catalog outstanding quantity overflow".to_string()),
+                            _ => Ok(sum),
+                        },
+                    )?;
                     let reach = mode
                         .inventory_lots
-                        .checked_add(i64::from(*side) * lots)
+                        .checked_add(i64::from(*side) * remaining)
                         .ok_or("catalog inventory overflow")?;
-                    if reach < self.minimum_inventory_lots || reach > self.maximum_inventory_lots {
+                    if (*side > 0 && reach > self.maximum_inventory_lots)
+                        || (*side < 0 && reach < self.minimum_inventory_lots)
+                    {
                         return Err(
-                            "post template could fill beyond the execution catalog inventory"
+                            "combined same-side orders could fill beyond the execution catalog inventory"
                                 .into(),
                         );
                     }
+                    let state = sides
+                        .iter_mut()
+                        .filter(|(s, _)| s == side)
+                        .map(|(_, s)| s)
+                        .find(|s| **s == SideState::Empty)
+                        .ok_or("post template has no empty slot on its side")?;
                     *state = SideState::Order {
                         total_lots: *lots,
                         filled_lots: 0,
@@ -479,17 +522,26 @@ impl Catalog {
                     };
                 }
                 TemplateAction::Cancel { slot } => {
+                    let mut rank = 0usize;
                     let state = sides
                         .iter_mut()
-                        .find(|(s, _)| *s == slot.side)
-                        .map(|(_, s)| s)
+                        .filter(|(s, _)| *s == slot.side)
+                        .find_map(|(_, state)| {
+                            if matches!(state, SideState::Order { .. }) {
+                                let selected = rank == slot.index;
+                                rank += 1;
+                                selected.then_some(state)
+                            } else {
+                                None
+                            }
+                        })
                         .ok_or("cancel template side outside the execution catalog")?;
                     match state {
                         SideState::Order {
                             total_lots,
                             filled_lots,
                             pending: OrderPending::Resting,
-                        } if slot.index == 0 => {
+                        } => {
                             *state = SideState::Order {
                                 total_lots: *total_lots,
                                 filled_lots: *filled_lots,
@@ -706,7 +758,7 @@ impl Execution {
             );
         }
         if self.maximum_slots != catalog.sides.len() {
-            return Err("execution catalog allows one active order per side".into());
+            return Err("execution slot count differs from catalog".into());
         }
         let modes = catalog.modes(lot)?;
         let signatures: Vec<_> = modes.iter().map(|m| m.signature.clone()).collect();

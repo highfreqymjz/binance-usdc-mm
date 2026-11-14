@@ -37,6 +37,8 @@ pub enum Effect {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Edge {
+    /// Stable identity used by offline latency calibration plans.
+    pub id: String,
     pub source: usize,
     pub destination: usize,
     pub clock: Clock,
@@ -222,6 +224,7 @@ impl Lift {
                 intercept: 0.0,
                 coefficients: vec![0.0; self.dimension],
                 nonlinear: vec![Nonlinear::Hazard {
+                    id: edge.id.clone(),
                     hazard: Box::new(edge.hazard.clone()),
                     age_axis: edge.age_axis,
                     features: edge.features.clone(),
@@ -305,6 +308,7 @@ mod tests {
             destination_mode: 0,
             states: vec![state(1, 0.1), state(0, destination_cash)],
             edges: vec![Edge {
+                id: "test-match-private".into(),
                 source: 0,
                 destination: 1,
                 clock: Clock::MatchPrivate,

@@ -1,4 +1,4 @@
-//! Offline WAL tools of the unified binary: `wal-checkpoint` writes a
+//! Offline WAL tools: `wal-checkpoint` writes a
 //! checkpoint of a service's core WAL, `wal-verify` checks the chain and
 //! every checkpoint. No network, no credentials.
 use exchange_connectors::daemon;
@@ -20,7 +20,7 @@ fn service_wal(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn tool(args: &[&str]) -> (bool, serde_json::Value, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
+    let out = Command::new(env!("CARGO_BIN_EXE_exchange-offline"))
         .args(["--venue", "binance", "--symbol", "BTCUSDC"])
         .args(args)
         .env_clear()
@@ -60,7 +60,7 @@ fn wal_checkpoint_then_wal_verify_agree_with_a_full_replay() {
     assert_eq!(checks[0]["digest"], checks[0]["full_replay_digest"]);
     assert_eq!(checks[0]["head_digest"], report["full_replay"]);
     // The WAL belongs to another instrument than the command line names.
-    let out = Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
+    let out = Command::new(env!("CARGO_BIN_EXE_exchange-offline"))
         .args([
             "--venue",
             "binance",

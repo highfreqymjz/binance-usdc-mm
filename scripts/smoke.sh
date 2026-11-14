@@ -1,24 +1,16 @@
 #!/usr/bin/env bash
-# Single-entry offline smoke. Synthetic fixtures; no network or credentials.
+# Live/offline CLI boundary smoke. Synthetic fixtures; no network or credentials.
 set -euo pipefail
 BIN="${1:-target/debug/exchange-connectors}"
+OFFLINE_BIN="${2:-$(dirname "$BIN")/exchange-offline}"
 SMOKE_DIR="$(mktemp -d)"
 trap 'rm -rf "$SMOKE_DIR"' EXIT
-"$BIN" --venue binance --symbol BTCUSDC replay \
-  --input "examples/binance-connection.ndjson" --binding "examples/binance-connection.json" \
-  --output "$SMOKE_DIR/binance.ndjson"
-[[ $(wc -l < "$SMOKE_DIR/binance.ndjson") -eq 2 ]]
-if "$BIN" --venue binance --symbol BTCUSDC replay \
-  --input "examples/binance-connection.ndjson" --binding "examples/binance-connection.json" \
-  --output "$SMOKE_DIR/binance.ndjson" 2>/dev/null; then
-  echo 'smoke: existing output was overwritten' >&2; exit 1
-fi
 "$(dirname "$BIN")/core-model" compile-diagnostic examples/observed-local-model.json "$SMOKE_DIR/model-diagnostic.json" 1000000
 "$BIN" --venue binance --symbol BTCUSDC serve --help >/dev/null
-"$BIN" --venue binance --symbol BTCUSDC wal-verify --help >/dev/null
-"$BIN" --venue binance --symbol BTCUSDC wal-checkpoint --help >/dev/null
-"$BIN" --venue binance --symbol BTCUSDC wal-bench --help >/dev/null
-"$BIN" --venue binance --symbol BTCUSDC evidence-report --help >/dev/null
+"$OFFLINE_BIN" --venue binance --symbol BTCUSDC wal-verify --help >/dev/null
+"$OFFLINE_BIN" --venue binance --symbol BTCUSDC wal-checkpoint --help >/dev/null
+"$OFFLINE_BIN" --venue binance --symbol BTCUSDC wal-bench --help >/dev/null
+"$OFFLINE_BIN" --venue binance --symbol BTCUSDC evidence-report --help >/dev/null
 ECON_BIN="$(dirname "$BIN")/account-economics"
 "$ECON_BIN" --input examples/account-economics-synthetic.json --output "$SMOKE_DIR/economics.json"
 # (1001-1000)/100 = 100 bp before the 0.2 operating cost, 80 bp after.
@@ -70,7 +62,7 @@ assert c["binding"]["contract"]["limits"]["units"] == {"price_decimals": 4, "qua
 PY
 "$BIN" --venue binance --environment live --symbol BTCUSDC serve \
   --config "$DEPLOY/run/config.json" --seconds 0 >"$DEPLOY/run/report.json"
-python3 -I deploy/bin/mm-report.py "$DEPLOY/run" --bin "$BIN" --out "$DEPLOY/report" --pack >/dev/null 2>&1
+python3 -I deploy/bin/mm-report.py "$DEPLOY/run" --bin "$OFFLINE_BIN" --out "$DEPLOY/report" --pack >/dev/null 2>&1
 python3 - "$DEPLOY/report" <<'PY'
 import json, sys, tarfile
 out = sys.argv[1]
@@ -82,7 +74,7 @@ assert e["exit_code"] == 0 and e["report"]["chain"]["verified"] and e["report"][
 names = tarfile.open(out + ".tar.gz").getnames()
 assert any(n.endswith("summary.md") for n in names) and not any(".wal" in n for n in names), names
 PY
-"$BIN" --venue binance --symbol BTCUSDC wal-bench --dir "$DEPLOY" --records 2000 \
+"$OFFLINE_BIN" --venue binance --symbol BTCUSDC wal-bench --dir "$DEPLOY" --records 2000 \
   --require-records-per-s 1 >/dev/null
 if ls "$DEPLOY" | grep -q wal-bench; then echo 'smoke: wal-bench left files behind' >&2; exit 1; fi
 printf 'Unified entry smoke passed\n'

@@ -5,7 +5,6 @@ pub mod adverse_selection;
 pub mod control;
 pub mod ctmc;
 pub mod evidence;
-pub mod statistics;
 pub mod hawkes;
 pub mod latency;
 pub mod market;
@@ -13,9 +12,10 @@ pub mod mpc;
 pub mod numeric;
 pub mod observable;
 pub mod smdp;
+pub mod statistics;
 
-use serde::{Deserialize, Serialize};
 use crate::Result;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Budget {
@@ -47,8 +47,6 @@ pub mod belief_qvi;
 
 pub mod qvi_runtime;
 
-pub mod value_cache;
-
 pub mod wealth;
 
 pub mod queue_lift;
@@ -58,7 +56,6 @@ pub mod execution_lift;
 pub mod compile;
 
 pub mod certificate;
-
 
 pub mod observed_training;
 

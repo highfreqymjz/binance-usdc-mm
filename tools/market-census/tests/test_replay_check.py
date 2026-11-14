@@ -36,25 +36,25 @@ class Books(unittest.TestCase):
 
     def test_equal_top_of_book_passes(self):
         path = self.samples([dict(TOP_AFTER_SNAPSHOT, i=12)])
-        code, out = run(["books", "--src", "bn", "--symbol", "DOGEUSDC", "--levels", "1", "--samples", path, EXCERPT])
+        code, out = run(["books", "--symbol", "DOGEUSDC", "--levels", "1", "--samples", path, EXCERPT])
         self.assertEqual(code, 0)
         self.assertEqual(out["result"], {"samples": 1, "levels_compared": 2, "equal": 1})
 
     def test_one_atom_difference_fails(self):
         wrong = {"i": 12, "bids": [["0.065150", "64259"]], "asks": TOP_AFTER_SNAPSHOT["asks"]}
-        code, out = run(["books", "--src", "bn", "--symbol", "DOGEUSDC", "--levels", "1", "--samples", self.samples([wrong]), EXCERPT])
+        code, out = run(["books", "--symbol", "DOGEUSDC", "--levels", "1", "--samples", self.samples([wrong]), EXCERPT])
         self.assertEqual(code, 1)
         self.assertEqual(out["result"]["unequal"], 1)
 
     def test_one_atom_difference_on_the_ask_side_fails(self):
         # Reviewer addition: a check that compared only the bid ladder passed every test above.
         wrong = {"i": 12, "bids": TOP_AFTER_SNAPSHOT["bids"], "asks": [["0.065160", "38363"]]}
-        code, out = run(["books", "--src", "bn", "--symbol", "DOGEUSDC", "--levels", "1", "--samples", self.samples([wrong]), EXCERPT])
+        code, out = run(["books", "--symbol", "DOGEUSDC", "--levels", "1", "--samples", self.samples([wrong]), EXCERPT])
         self.assertEqual(code, 1)
         self.assertEqual(out["result"]["unequal"], 1)
 
     def test_sample_before_snapshot_is_reported_invalid(self):
-        code, out = run(["books", "--src", "bn", "--symbol", "DOGEUSDC", "--levels", "1",
+        code, out = run(["books", "--symbol", "DOGEUSDC", "--levels", "1",
                          "--samples", self.samples([dict(TOP_AFTER_SNAPSHOT, i=6)]), EXCERPT])
         self.assertEqual(code, 1)
         self.assertEqual(out["result"]["independent_invalid"], 1)

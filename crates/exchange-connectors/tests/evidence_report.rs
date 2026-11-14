@@ -193,7 +193,7 @@ fn exchange_minus_receive_is_reported_against_its_floor() {
         w.public(
             0,
             (1_000 + i * 10 + extra) * MS,
-            depth(i, i-1, t0 + i * 10),
+            depth(i, i - 1, t0 + i * 10),
         );
     }
     drop(w);
@@ -336,7 +336,7 @@ fn deleted_or_compressed_archive_segments_are_named_not_hidden() {
 }
 
 fn cli(wal: &Path, venue: &str, symbol: &str) -> (bool, Value, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
+    let out = Command::new(env!("CARGO_BIN_EXE_exchange-offline"))
         .args(["--venue", venue, "--symbol", symbol, "evidence-report"])
         .args(["--wal", wal.to_str().unwrap()])
         .env_clear()

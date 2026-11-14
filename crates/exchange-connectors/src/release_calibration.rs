@@ -23,9 +23,11 @@ use crate::{
 use mm_core::{
     contracts::ReleaseBuild,
     joint::{
+        belief_qvi::{Affine, Nonlinear},
+        compile::Program as JointProgram,
         fitting::{
             self, DiffusionFit, DiffusionRequest, EventWindow, HawkesFit, HawkesRequest,
-            LatencyFit, LatencyRequest, ProgramFit, ProgramFitRequest,
+            LatencyFit, LatencyRequest, MeanRevertingFit, ProgramFit, ProgramFitRequest,
         },
         hawkes::EventKind,
         latency::{Hazard, Sample},
@@ -43,6 +45,18 @@ pub struct DiffusionTarget {
     pub feature: usize,
     /// (mode, flow) whose drift/variance on the feature's axis receive the
     /// fit; empty: report only.
+    #[serde(default)]
+    pub apply_to: Vec<(usize, String)>,
+}
+/// Fits a feature's mean-reverting dynamics and applies the OU drift and
+/// variance to declared flows. `sampling_seconds` is the fit's explicit
+/// observation scale; an empty `apply_to` records a fit without changing the
+/// release template.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeanRevertingTarget {
+    pub feature: usize,
+    pub sampling_seconds: f64,
     #[serde(default)]
     pub apply_to: Vec<(usize, String)>,
 }
@@ -69,6 +83,8 @@ pub struct HawkesPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LatencyPlan {
+    /// Stable id of one or more `Nonlinear::Hazard` execution edges in the
+    /// release template. A fitted hazard is written into every matching edge.
     pub name: String,
     pub prior: Hazard,
     /// Own-order delay samples. A public recording has none.
@@ -76,6 +92,89 @@ pub struct LatencyPlan {
     pub samples: Vec<Sample>,
     pub ridge: f64,
     pub options: FitOptions,
+}
+
+fn fit_hazard_affine(value: &mut Affine, id: &str, hazard: &Hazard) -> usize {
+    fn nested(term: &mut Nonlinear, id: &str, hazard: &Hazard) -> usize {
+        match term {
+            Nonlinear::Hazard {
+                id: target,
+                hazard: value,
+                ..
+            } if target == id => {
+                **value = hazard.clone();
+                1
+            }
+            Nonlinear::Product { left, right } => {
+                fit_hazard_affine(left, id, hazard) + fit_hazard_affine(right, id, hazard)
+            }
+            Nonlinear::Quotient {
+                numerator,
+                denominator,
+            } => {
+                fit_hazard_affine(numerator, id, hazard)
+                    + fit_hazard_affine(denominator, id, hazard)
+            }
+            Nonlinear::Exponential { field, .. } | Nonlinear::Logistic { field, .. } => {
+                fit_hazard_affine(field, id, hazard)
+            }
+            Nonlinear::HawkesMark { features, .. } => features
+                .iter_mut()
+                .map(|feature| fit_hazard_affine(feature, id, hazard))
+                .sum(),
+            Nonlinear::Queue { .. } | Nonlinear::Hazard { .. } => 0,
+        }
+    }
+    value
+        .nonlinear
+        .iter_mut()
+        .map(|term| nested(term, id, hazard))
+        .sum()
+}
+
+fn fit_hazard_program(program: &mut JointProgram, id: &str, hazard: &Hazard) -> usize {
+    fn one(value: &mut Affine, id: &str, hazard: &Hazard) -> usize {
+        fit_hazard_affine(value, id, hazard)
+    }
+    fn many(values: &mut [Affine], id: &str, hazard: &Hazard) -> usize {
+        values.iter_mut().map(|v| one(v, id, hazard)).sum()
+    }
+    fn matrix(values: &mut [Vec<Affine>], id: &str, hazard: &Hazard) -> usize {
+        values.iter_mut().map(|row| many(row, id, hazard)).sum()
+    }
+    let mut found = 0;
+    for mode in &mut program.modes {
+        found += many(&mut mode.terminal, id, hazard);
+        if let Some(boundary) = &mut mode.resolved_boundary {
+            found += many(boundary, id, hazard);
+        }
+        for flow in &mut mode.flows {
+            found += matrix(&mut flow.hidden_rates, id, hazard);
+            found += matrix(&mut flow.hidden_wealth, id, hazard);
+            found += many(&mut flow.drift, id, hazard);
+            found += many(&mut flow.variance, id, hazard);
+            found += many(&mut flow.wealth_rate, id, hazard);
+            for observation in flow.observations.iter_mut().chain(
+                flow.scheduled
+                    .iter_mut()
+                    .flat_map(|law| &mut law.observations),
+            ) {
+                found += matrix(&mut observation.kernel, id, hazard);
+                found += matrix(&mut observation.wealth, id, hazard);
+            }
+        }
+        for intervention in &mut mode.interventions {
+            found += one(&mut intervention.wealth, id, hazard);
+        }
+    }
+    for budget in &mut program.risk_budgets {
+        for rows in &mut budget.terminal_loss {
+            for value in rows {
+                found += one(value, id, hazard);
+            }
+        }
+    }
+    found
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +191,8 @@ pub struct Plan {
     pub holdout_fraction: f64,
     #[serde(default)]
     pub diffusion: Vec<DiffusionTarget>,
+    #[serde(default)]
+    pub mean_reverting: Vec<MeanRevertingTarget>,
     #[serde(default)]
     pub hawkes: Option<HawkesPlan>,
     #[serde(default)]
@@ -149,6 +250,8 @@ pub struct Report {
     #[serde(default)]
     pub split_time: Option<f64>,
     pub diffusion: Vec<(usize, DiffusionFit)>,
+    #[serde(default)]
+    pub mean_reverting: Vec<(usize, MeanRevertingFit)>,
     pub hawkes: Option<HawkesFit>,
     pub hawkes_marks: Vec<MarkQuantity>,
     pub latency: Vec<(String, LatencyFit)>,
@@ -449,6 +552,25 @@ pub fn split_time(dataset: &Dataset, holdout_fraction: f64) -> Result<Option<f64
     Ok(Some(times[k.saturating_sub(1)]))
 }
 
+fn feature_series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
+    dataset
+        .sequences
+        .iter()
+        .map(|s| {
+            let mut v = Vec::new();
+            if let Some(Some(x)) = s.initial_features.get(feature) {
+                v.push((s.start, *x));
+            }
+            for r in &s.received {
+                if let Some(Some(x)) = r.features.get(feature) {
+                    v.push((r.end, *x));
+                }
+            }
+            v
+        })
+        .collect()
+}
+
 /// Runs the plan on the dataset (`dataset_bytes` are the dataset file's
 /// bytes, which identify it). Returns the build request and the report.
 pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Report)> {
@@ -466,6 +588,12 @@ pub fn calibrate_with(
         return Err("unknown training dataset format".into());
     }
     check_contract(plan, &dataset)?;
+    let mut latency_ids = std::collections::BTreeSet::new();
+    for target in &plan.latency {
+        if target.name.is_empty() || !latency_ids.insert(target.name.as_str()) {
+            return Err("latency calibration ids must be non-empty and unique".into());
+        }
+    }
     let dataset_sha256 = crate::hash(dataset_bytes);
     let plan_sha256 = crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
     let mut build = plan.template.clone();
@@ -483,24 +611,8 @@ pub fn calibrate_with(
 
     let mut diffusion = Vec::new();
     for target in &plan.diffusion {
-        let series = dataset
-            .sequences
-            .iter()
-            .map(|s| {
-                let mut v = Vec::new();
-                if let Some(Some(x)) = s.initial_features.get(target.feature) {
-                    v.push((s.start, *x));
-                }
-                for r in &s.received {
-                    if let Some(Some(x)) = r.features.get(target.feature) {
-                        v.push((r.end, *x));
-                    }
-                }
-                v
-            })
-            .collect();
         let fit = fitting::fit_diffusion(&DiffusionRequest {
-            series,
+            series: feature_series(&dataset, target.feature),
             holdout_fraction: plan.holdout_fraction,
             split_time,
         })?;
@@ -526,6 +638,54 @@ pub fn calibrate_with(
             }
         }
         diffusion.push((target.feature, fit));
+    }
+
+    let mut mean_reverting = Vec::new();
+    for target in &plan.mean_reverting {
+        if !(target.sampling_seconds.is_finite() && target.sampling_seconds > 0.0) {
+            return Err(format!(
+                "invalid mean-reverting sampling_seconds for feature {}",
+                target.feature
+            ));
+        }
+        let fit = fitting::fit_mean_reverting_sampled(
+            &DiffusionRequest {
+                series: feature_series(&dataset, target.feature),
+                holdout_fraction: plan.holdout_fraction,
+                split_time,
+            },
+            target.sampling_seconds,
+        )?;
+        if fit.status == fitting::NO_DATA {
+            no_data.push(format!(
+                "mean-reverting dynamics of feature {}",
+                target.feature
+            ));
+        } else {
+            for (mode, flow) in &target.apply_to {
+                let f = build
+                    .program
+                    .modes
+                    .get_mut(*mode)
+                    .and_then(|m| m.flows.iter_mut().find(|f| &f.id == flow))
+                    .ok_or("mean-reverting target flow absent")?;
+                let axis = offset + target.feature;
+                let drift = f
+                    .drift
+                    .get_mut(axis)
+                    .ok_or("mean-reverting drift axis absent")?;
+                drift.intercept = fit.kappa * fit.theta;
+                *drift
+                    .coefficients
+                    .get_mut(axis)
+                    .ok_or("mean-reverting coefficient axis absent")? = -fit.kappa;
+                f.variance
+                    .get_mut(axis)
+                    .ok_or("mean-reverting variance axis absent")?
+                    .intercept = fit.variance;
+            }
+        }
+        mean_reverting.push((target.feature, fit));
     }
 
     let (mut hawkes, mut hawkes_marks) = (None, Vec::new());
@@ -584,10 +744,15 @@ pub fn calibrate_with(
             options: l.options.clone(),
         })?;
         if fit.status == fitting::NO_DATA {
-            no_data.push(format!(
-                "delay hazard {}: no data, conservative prior kept",
-                l.name
-            ));
+            no_data.push(format!("delay hazard {}: no data", l.name));
+        } else {
+            let targets = fit_hazard_program(&mut build.program, &l.name, &fit.hazard);
+            if targets == 0 {
+                return Err(format!(
+                    "fitted delay hazard {} has no matching execution edge in the release template",
+                    l.name
+                ));
+            }
         }
         latency.push((l.name.clone(), fit));
     }
@@ -631,6 +796,12 @@ pub fn calibrate_with(
                 );
             }
         };
+    if !no_data.is_empty() {
+        return Err(format!(
+            "calibration has requested targets without data; refusing to emit a ReleaseBuild: {}",
+            no_data.join(", ")
+        ));
+    }
     let mut report = Report {
         split_time,
         adverse_selection_sha256,
@@ -639,6 +810,7 @@ pub fn calibrate_with(
         plan_sha256,
         calibration_version: String::new(),
         diffusion,
+        mean_reverting,
         hawkes,
         hawkes_marks,
         latency,

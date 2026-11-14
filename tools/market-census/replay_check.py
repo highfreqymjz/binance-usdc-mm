@@ -2,7 +2,7 @@
 """Independent checks of the production replay (crates/exchange-connectors/examples/market_replay.rs).
 
   # book: production samples vs an independent rebuild of the same recording
-  python3 replay_check.py books --src bn --symbol BTCUSDC  --samples s.ndjson REC.ndjson.gz
+  python3 replay_check.py books --symbol BTCUSDC  --samples s.ndjson REC.ndjson.gz
   # sequence semantics in the raw recording vs the gaps production reported
   # T02: same fact type, different size/side/depth -> is the observation different?
   python3 replay_check.py distinguish --events events.ndjson.gz
@@ -111,7 +111,7 @@ def books(a):
     rep = l2book.BNReplay(records, symbols={a.symbol})
     for _ in rep:
         pass
-    out = {"check": "books", "src": a.src, "symbol": a.symbol, "levels_per_side": n_levels,
+    out = {"check": "books", "src": "bn", "symbol": a.symbol, "levels_per_side": n_levels,
            "production_samples": len(samples), "result": dict(result),
            "independent_stats": dict(rep.stats), "first_mismatches": mismatches}
     json.dump(out, sys.stdout, indent=1, default=str)
@@ -154,7 +154,7 @@ def sequences(a):
             prod_gaps.append(e["i"])
             prod_reasons[e["book"]["reason"]] += 1
     book_jumps = [j["i"] for j in jumps if j["kind"] in ("book", "pu")]
-    out = {"check": "sequences", "src": a.src, "symbol": a.symbol, "book_deltas_in_recording": deltas,
+    out = {"check": "sequences", "src": "bn", "symbol": a.symbol, "book_deltas_in_recording": deltas,
            "raw_jumps": jumps,
            "production_gap_lines": prod_gaps, "production_gap_reasons": dict(prod_reasons),
            "raw_book_jumps_without_production_gap": sorted(set(book_jumps) - set(prod_gaps)),
@@ -248,13 +248,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("books")
-    b.add_argument("--src", choices=("bn",), required=True)
     b.add_argument("--symbol", required=True)
     b.add_argument("--samples", required=True)
     b.add_argument("--levels", type=int, default=10)
     b.add_argument("recordings", nargs="+")
     s = sub.add_parser("sequences")
-    s.add_argument("--src", choices=("bn",), required=True)
     s.add_argument("--symbol", required=True)
     s.add_argument("--events", required=True)
     s.add_argument("recordings", nargs="+")

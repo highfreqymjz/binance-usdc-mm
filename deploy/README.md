@@ -10,12 +10,13 @@
 
 ```sh
 cargo build --locked --release -p exchange-connectors
+cargo build --locked --release -p exchange-connectors --features offline-tools --bin exchange-offline
 sudo useradd --system --home-dir /var/lib/mm --shell /usr/sbin/nologin mm
 sudo deploy/bin/mm-install.sh --no-build
 sudo systemctl daemon-reload
 ```
 
-安装器提供 `--dry-run`、`--prefix`、`--unit-dir`、`--config-dir`、`--state-root`、`--user`、`--target-dir`。安装二进制、包装脚本、Binance 示例、公开数据工具与 systemd 模板，并记录提交与二进制 hash。
+安装器提供 `--dry-run`、`--prefix`、`--unit-dir`、`--config-dir`、`--state-root`、`--user`、`--target-dir`。安装 live `exchange-connectors` 与离线运维 `exchange-offline` 二进制、包装脚本、Binance 示例、公开数据工具与 systemd 模板，并记录提交与二进制 hash。
 
 ## 首次 Binance 公开连接
 
@@ -38,10 +39,12 @@ sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC \
 
 ## 运维工具
 
+`exchange-connectors` 是 live 服务和只读查询入口。连接器录制分析、拟合、证据报告及 WAL 检查/基准只在独立 `exchange-offline` 中启用；完整生产 Core 模拟由 `mm-sim-replay` 构建并按需运行，不由部署包安装。手动运行连接器离线命令时使用 `--venue binance --symbol <symbol>` 前缀。安装器分别构建并安装 live 与运维二进制，systemd 服务始终指向 live 二进制。
+
 - `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查。
 - `mm-shadow-stop`：写停止标记并等待公开服务结束；不证明真实账户已撤单或清仓。
 - `mm-report.py`：整理运行状态与证据报告；不把合成或公开成交当账户收益。
-- `mm-census@binance`：公开 REST 采集；模型研究工具按需离线运行。
+- `mm-census`：Binance 公开 REST 普查采集；`/etc/mm/census.env` 只配置 `CENSUS_HOURS` 和逗号分隔的 `CENSUS_SYMBOLS`，模型研究工具按需离线运行。
 
 ## 升级与数据
 

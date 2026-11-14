@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Public market-data census collector (read-only REST; no account, no keys, no orders).
 
-  python3 collect.py --venue binance --hours 120 --out data            # USDC perpetuals
-  python3 collect.py --venue binance --symbols BTCUSDC,ETHUSDC --hours 1 --out data
-  python3 collect.py --venue binance --estimate-only --symbols-count 30 --hours 120
+  python3 collect.py --hours 120 --out data            # USDC perpetuals
+  python3 collect.py --symbols BTCUSDC,ETHUSDC --hours 1 --out data
+  python3 collect.py --estimate-only --symbols-count 30 --hours 120
 
-Output: <out>/<venue>/{book,trades,gaps}-YYYYMMDD-HH.ndjson.gz (format: venues/common.py).
+Output: <out>/binance/{book,trades,gaps}-YYYYMMDD-HH.ndjson.gz (format: venues/common.py).
 Resume: rerun the same command with the same --out; per-symbol trade cursors live in
 <out>/<venue>/state.json. --hours counts from the start of each run.
 Exit: Ctrl-C / SIGTERM finishes the current request, saves state and exits (second Ctrl-C
@@ -54,7 +54,6 @@ def dir_size(d):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--venue", default="binance", choices=["binance"])
     ap.add_argument("--symbols", default="auto",
                     help="comma list, or auto for USDC perpetuals from exchangeInfo")
     ap.add_argument("--hours", type=float, default=24.0)
@@ -79,7 +78,7 @@ def main(argv=None):
 
     os.makedirs(a.out, exist_ok=True)
     stopper = Stopper()
-    writer = HourlyWriter(a.out, a.venue)
+    writer = HourlyWriter(a.out, "binance")
     state = State(os.path.join(writer.dir, "state.json"))
     log = lambda s: print(time.strftime("%Y-%m-%d %H:%M:%S ") + s, flush=True)  # noqa: E731
     ad = binance_usdm.BinanceUsdm(urllib_fetch, writer, state, stopper, log=log,
@@ -101,7 +100,7 @@ def main(argv=None):
     est = estimate_bytes(len(syms), a.hours, a.book_interval, tph)
     free = shutil.disk_usage(a.out).free
     log("%s: %d symbols, %.2f h -> %s; estimated disk ~%s (free %s)" % (
-        a.venue, len(syms), a.hours, writer.dir, human(est), human(free)))
+        "binance", len(syms), a.hours, writer.dir, human(est), human(free)))
     if est * 2 > free - a.min_free_gb * 2 ** 30:
         log("WARNING: estimated size x2 exceeds free disk minus --min-free-gb; will stop early if needed")
     t_start = time.time()

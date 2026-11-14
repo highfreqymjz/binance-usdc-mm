@@ -564,7 +564,7 @@ pub fn validate_execution_freshness(
 ///   are charged to, leaving the rest to orders and cancels; a cycle that
 ///   waits for budget runs past `maximum_cycle_ms` and is abandoned.
 /// - The same load, at the venue's documented per-endpoint costs, fits in
-///   three quarters of every venue rate-limit pool (`request_load::check`):
+///   three quarters of the Binance USD-M request-weight pool (`binance_request_load::check`):
 ///   the configured budget charges every read the same `query` cost, the
 ///   venue does not.
 pub fn validate_execution_timing(
@@ -628,14 +628,14 @@ pub fn validate_execution_timing(
     // request budget (`stream::run_with_clock`, `broker::permit`): without
     // a cost, each connection fails at its first permit.
     use mm_core::service::Kind;
-    let stream_kinds: &[Kind] = match config.binding.venue {
-        crate::Venue::Binance => &[
-            Kind::WsConnect,
-            Kind::WsMessage,
-            Kind::PublicRead,
-            Kind::ListenKey,
-        ],
-    };
+    // The active adapter is Binance USD-M; these are the stream request
+    // classes charged to the core admission budget.
+    let stream_kinds = [
+        Kind::WsConnect,
+        Kind::WsMessage,
+        Kind::PublicRead,
+        Kind::ListenKey,
+    ];
     for kind in stream_kinds {
         if !core.requests.command_costs.contains_key(kind.cost_key()) {
             return Err(format!(
@@ -651,7 +651,7 @@ pub fn validate_execution_timing(
     #[cfg(not(test))]
     let unchecked = false;
     if !unchecked {
-        crate::request_load::check(&config.binding, recovery, interval)?;
+        crate::binance_request_load::check(&config.binding, recovery, interval)?;
     }
     // (what, queries each, period): the cycles that start at most once per
     // period.
@@ -3140,7 +3140,7 @@ mod execution_timing_tests {
         assert_eq!(config.binding.environment, crate::Environment::Demo);
         let execution = config.execution.as_ref().unwrap();
         assert!(execution.emergency_only);
-        let loads = crate::request_load::loads(
+        let loads = crate::binance_request_load::loads(
             &config.binding,
             &execution.recovery,
             config.core.safety_policy.renewal_interval_ms(),

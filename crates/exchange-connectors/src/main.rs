@@ -2,18 +2,16 @@ use clap::{Parser, Subcommand};
 use exchange_connectors::{
     Environment, Result, Venue,
     auth::Credentials,
-    execution::Binding,
-    market::MarketAdapter,
     rest::{Client, Query},
 };
 use serde::Serialize;
 use std::{
-    io::{BufRead, Write},
+    io::Write,
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[derive(Parser)]
-#[command(about = "Binance USD-M connections and deterministic replay")]
+#[command(about = "Binance USD-M service and operator commands")]
 struct Cli {
     #[arg(long, value_enum)]
     venue: Venue,
@@ -47,6 +45,7 @@ impl From<TailPolicy> for mm_core::journal::TailPolicy {
 #[derive(Subcommand)]
 enum Mode {
     /// Offline compile and pack a fixed model release; never authenticates or sends.
+    #[cfg(feature = "offline-tools")]
     BuildRelease {
         #[arg(long)]
         input: PathBuf,
@@ -57,6 +56,7 @@ enum Mode {
     /// support, provenance of every error term, and (unless
     /// `--structural-only`) a full rebuild from the release's own program
     /// and error inputs that must give the same artifact hash.
+    #[cfg(feature = "offline-tools")]
     VerifyRelease {
         #[arg(long)]
         input: PathBuf,
@@ -163,6 +163,7 @@ enum Mode {
     /// Offline and read-only: verify a core WAL's hash chain and every
     /// checkpoint beside it, and print a JSON report. Exits non-zero when the
     /// state cannot be rebuilt or two rebuilds disagree.
+    #[cfg(feature = "offline-tools")]
     WalVerify {
         #[arg(long)]
         wal: PathBuf,
@@ -174,6 +175,7 @@ enum Mode {
     /// Offline: write a checkpoint of a core WAL after record --through
     /// (default: its last record), replaying from the newest usable
     /// checkpoint or from record 1. The WAL itself is not modified.
+    #[cfg(feature = "offline-tools")]
     WalCheckpoint {
         #[arg(long)]
         wal: PathBuf,
@@ -186,12 +188,14 @@ enum Mode {
     /// clock, exchange-minus-receive time, silences and rates per data
     /// category, faults. JSON on stdout, a summary on stderr; exits non-zero
     /// when the chain is damaged.
+    #[cfg(feature = "offline-tools")]
     EvidenceReport {
         #[arg(long)]
         wal: PathBuf,
     },
     /// Offline: fit the declared full-model parameter plan on an exported
     /// dataset and write the canonical `ReleaseBuild` request and fit report.
+    #[cfg(feature = "offline-tools")]
     CalibrateRelease {
         #[arg(long)]
         plan: PathBuf,
@@ -212,6 +216,7 @@ enum Mode {
     /// record_l2.py recording (decompressed ndjson, `-` for stdin): Binance USD-M
     /// estimate, and the kernel's fee gate table naming the estimate file's
     /// sha256. Never connects or authenticates.
+    #[cfg(feature = "offline-tools")]
     MarkoutEstimate {
         /// `passive_replay::EstimatePlan`.
         #[arg(long)]
@@ -231,6 +236,7 @@ enum Mode {
     /// Offline: an estimate's scenario and gate cells (per-fill edge
     /// against the order price) checked on a control estimate sampled with
     /// the same plan on a later, disjoint replay.
+    #[cfg(feature = "offline-tools")]
     MarkoutValidate {
         #[arg(long)]
         estimate: PathBuf,
@@ -248,6 +254,7 @@ enum Mode {
     /// scenario-gated rule with one cost basis, under each queue model,
     /// with circular block bootstrap intervals of the paired differences.
     /// Hypothetical orders (no impact).
+    #[cfg(feature = "offline-tools")]
     PairedBaseline {
         /// `passive_replay::PairedOptions`.
         #[arg(long)]
@@ -265,53 +272,12 @@ enum Mode {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Offline closed loop through the production Session and Engine: replay
-    /// a Binance recording, execute every admitted command in a simulated
-    /// venue, and return private fills and receipts through the canonical
-    /// session path. Never connects or authenticates.
-    SimReplay {
-        #[arg(long)]
-        service: PathBuf,
-        #[arg(long)]
-        release: Option<PathBuf>,
-        #[arg(long)]
-        gate: Option<PathBuf>,
-        #[arg(long)]
-        options: PathBuf,
-        #[arg(long)]
-        l2: PathBuf,
-        #[arg(long)]
-        market: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        /// Scratch directory (must not exist) for replay kernel journals.
-        #[arg(long)]
-        scratch: PathBuf,
-    },
-    /// Offline: generate a calibrated high-frequency public market and send
-    /// its Binance-format frames through exactly the SimReplay production path.
-    SimGenerate {
-        #[arg(long)]
-        service: PathBuf,
-        #[arg(long)]
-        release: Option<PathBuf>,
-        #[arg(long)]
-        gate: Option<PathBuf>,
-        #[arg(long)]
-        options: PathBuf,
-        #[arg(long)]
-        generator: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        /// Scratch directory (must not exist) for replay kernel journals.
-        #[arg(long)]
-        scratch: PathBuf,
-    },
     /// Offline: replay a public recording (an evidence WAL, or one
     /// record_l2.py source file as decompressed ndjson, `-` for stdin)
     /// through the session and write observed training sequences with each
     /// record's received features. Prints the dataset's sha256. Never
     /// connects or authenticates.
+    #[cfg(feature = "offline-tools")]
     ExportTraining {
         /// Service config whose `binding` and `core` the replay kernel uses.
         #[arg(long)]
@@ -341,6 +307,7 @@ enum Mode {
     /// commit, segment rotation) for --records records, then its files are
     /// removed. Prints a JSON report; exits non-zero below
     /// --require-records-per-s.
+    #[cfg(feature = "offline-tools")]
     WalBench {
         #[arg(long)]
         dir: PathBuf,
@@ -372,21 +339,7 @@ enum Mode {
         #[arg(long)]
         require_records_per_s: Option<f64>,
     },
-    /// Normalize archived public book evidence. Optional WAL receives canonical facts only.
-    Replay {
-        #[arg(long)]
-        input: PathBuf,
-        #[arg(long)]
-        binding: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        wal: Option<PathBuf>,
-        #[arg(long, default_value_t = 20000)]
-        maximum_levels: usize,
-    },
 }
-use exchange_connectors::stream::Record;
 fn now_ms() -> Result<u64> {
     u64::try_from(
         SystemTime::now()
@@ -399,10 +352,9 @@ fn now_ms() -> Result<u64> {
 /// Opens a recording (`-`: stdin) with its running sha256 and runs `f` on
 /// the venue's replay feed; the inputs read are appended to `inputs`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "offline-tools")]
 fn with_feed<T>(
-    _venue: Venue,
     symbol: &str,
-    _tick: f64,
     units: Option<&exchange_connectors::Units>,
     l2: &PathBuf,
     market: Option<&PathBuf>,
@@ -426,7 +378,7 @@ fn with_feed<T>(
             std::io::BufReader::with_capacity(1 << 20, &mut public),
             std::io::BufReader::with_capacity(1 << 20, &mut other),
             symbol,
-            units.clone(),
+            *units,
         )?;
         let r = f(&mut feed)?;
         inputs.push(other.finish(&market_path.display().to_string()));
@@ -449,6 +401,7 @@ fn create(path: &PathBuf) -> Result<std::fs::File> {
         .open(path)
         .map_err(|e| e.to_string())
 }
+#[cfg(feature = "offline-tools")]
 fn read_bounded(path: &PathBuf, maximum: usize) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -480,14 +433,57 @@ fn main() {
 }
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(feature = "offline-tools")]
+    if matches!(
+        &cli.command,
+        Mode::BuildRelease { .. }
+            | Mode::VerifyRelease { .. }
+            | Mode::WalVerify { .. }
+            | Mode::WalCheckpoint { .. }
+            | Mode::EvidenceReport { .. }
+            | Mode::CalibrateRelease { .. }
+            | Mode::MarkoutEstimate { .. }
+            | Mode::MarkoutValidate { .. }
+            | Mode::PairedBaseline { .. }
+            | Mode::ExportTraining { .. }
+            | Mode::WalBench { .. }
+    ) {
+        return Err("offline commands are available only through exchange-offline".into());
+    }
+    run_cli(cli)
+}
+#[cfg(feature = "offline-tools")]
+pub fn run_offline() -> Result<()> {
+    let cli = Cli::parse();
+    if !matches!(
+        &cli.command,
+        Mode::BuildRelease { .. }
+            | Mode::VerifyRelease { .. }
+            | Mode::WalVerify { .. }
+            | Mode::WalCheckpoint { .. }
+            | Mode::EvidenceReport { .. }
+            | Mode::CalibrateRelease { .. }
+            | Mode::MarkoutEstimate { .. }
+            | Mode::MarkoutValidate { .. }
+            | Mode::PairedBaseline { .. }
+            | Mode::ExportTraining { .. }
+            | Mode::WalBench { .. }
+    ) {
+        return Err("exchange-offline accepts only offline commands".into());
+    }
+    run_cli(cli)
+}
+fn run_cli(cli: Cli) -> Result<()> {
     exchange_connectors::validate_symbol(&cli.symbol)?;
     match &cli.command {
+        #[cfg(feature = "offline-tools")]
         Mode::BuildRelease { input, output } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
             let request: exchange_connectors::observation_bridge::ReleaseBuild =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             write_json(&mut create(output)?, &request.build()?)
         }
+        #[cfg(feature = "offline-tools")]
         Mode::VerifyRelease {
             input,
             structural_only,
@@ -681,6 +677,7 @@ fn run() -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
+        #[cfg(feature = "offline-tools")]
         Mode::WalVerify { wal, full_replay } => {
             let report =
                 mm_core::engine::Engine::verify_offline(wal, cli.maximum_bytes, *full_replay)?;
@@ -701,6 +698,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(feature = "offline-tools")]
         Mode::WalCheckpoint { wal, through } => {
             let written = mm_core::engine::Engine::write_checkpoint_offline_report(
                 wal,
@@ -709,6 +707,7 @@ fn run() -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &written)
         }
+        #[cfg(feature = "offline-tools")]
         Mode::MarkoutEstimate {
             plan,
             l2,
@@ -725,9 +724,7 @@ fn run() -> Result<()> {
             }
             let mut inputs = Vec::new();
             let mut estimate = with_feed(
-                cli.venue,
                 &plan.sampling.symbol,
-                plan.sampling.tick,
                 plan.sampling.units.as_ref(),
                 l2,
                 market.as_ref(),
@@ -748,6 +745,7 @@ fn run() -> Result<()> {
                 }),
             )
         }
+        #[cfg(feature = "offline-tools")]
         Mode::MarkoutValidate {
             estimate,
             control,
@@ -772,6 +770,7 @@ fn run() -> Result<()> {
                 }),
             )
         }
+        #[cfg(feature = "offline-tools")]
         Mode::PairedBaseline {
             options,
             l2,
@@ -813,9 +812,7 @@ fn run() -> Result<()> {
             }
             let mut inputs = Vec::new();
             let report = with_feed(
-                cli.venue,
                 &options.symbol,
-                options.tick,
                 options.units.as_ref(),
                 l2,
                 market.as_ref(),
@@ -838,6 +835,7 @@ fn run() -> Result<()> {
             )?;
             Ok(())
         }
+        #[cfg(feature = "offline-tools")]
         Mode::CalibrateRelease {
             plan,
             dataset,
@@ -869,154 +867,7 @@ fn run() -> Result<()> {
                 }),
             )
         }
-        Mode::SimGenerate {
-            service,
-            release,
-            gate,
-            options,
-            generator,
-            output,
-            scratch,
-        } => {
-            use exchange_connectors::sim_replay;
-            let service_value: serde_json::Value =
-                serde_json::from_slice(&read_bounded(service, cli.maximum_bytes)?)
-                    .map_err(|e| e.to_string())?;
-            let binding: Binding = serde_json::from_value(service_value["binding"].clone())
-                .map_err(|e| e.to_string())?;
-            if binding.venue != cli.venue || binding.contract.identity.instrument != cli.symbol {
-                return Err("sim-generate CLI/service binding mismatch".into());
-            }
-            let config: mm_core::engine::Config =
-                serde_json::from_value(service_value["core"].clone()).map_err(|e| e.to_string())?;
-            let replay_options: sim_replay::Options =
-                serde_json::from_slice(&read_bounded(options, cli.maximum_bytes)?)
-                    .map_err(|e| e.to_string())?;
-            let generated: mm_sim::recording::Spec =
-                serde_json::from_slice(&read_bounded(generator, cli.maximum_bytes)?)
-                    .map_err(|e| e.to_string())?;
-            let release_bytes = release
-                .as_ref()
-                .map(|path| std::fs::read(path).map_err(|e| e.to_string()))
-                .transpose()?;
-            let release_sha256 = release_bytes
-                .as_deref()
-                .map(exchange_connectors::passive_replay::sha256_hex);
-            let release: Option<exchange_connectors::observation_bridge::ModelRelease> =
-                release_bytes
-                    .as_deref()
-                    .map(|bytes| serde_json::from_slice(bytes).map_err(|e| e.to_string()))
-                    .transpose()?;
-            let gate: Option<mm_core::joint::adverse_selection::GateTable> = gate
-                .as_ref()
-                .map(|path| {
-                    serde_json::from_slice(&read_bounded(path, cli.maximum_bytes)?)
-                        .map_err(|e| e.to_string())
-                })
-                .transpose()?;
-            let started = Instant::now();
-            let report = sim_replay::run_generated(
-                binding,
-                config,
-                release,
-                gate,
-                replay_options,
-                &generated,
-                &cli.symbol,
-                scratch,
-            )?;
-            write_json(
-                &mut create(output)?,
-                &serde_json::json!({
-                    "generator_spec_sha256": exchange_connectors::hash(
-                        &serde_json::to_vec(&generated).map_err(|e| e.to_string())?
-                    ),
-                    "release_sha256": release_sha256,
-                    "elapsed_seconds": started.elapsed().as_secs_f64(),
-                    "report": report,
-                }),
-            )?;
-            Ok(())
-        }
-        Mode::SimReplay {
-            service,
-            release,
-            gate,
-            options,
-            l2,
-            market,
-            output,
-            scratch,
-        } => {
-            use exchange_connectors::{sim_replay, training_export as export};
-            if cli.venue != Venue::Binance {
-                return Err("sim-replay accepts Binance recordings only".into());
-            }
-            let service_value: serde_json::Value =
-                serde_json::from_slice(&read_bounded(service, cli.maximum_bytes)?)
-                    .map_err(|e| e.to_string())?;
-            let binding: Binding = serde_json::from_value(service_value["binding"].clone())
-                .map_err(|e| e.to_string())?;
-            if binding.contract.identity.instrument != cli.symbol {
-                return Err("sim-replay CLI/config symbol mismatch".into());
-            }
-            let config: mm_core::engine::Config =
-                serde_json::from_value(service_value["core"].clone()).map_err(|e| e.to_string())?;
-            let replay_options: sim_replay::Options =
-                serde_json::from_slice(&read_bounded(options, cli.maximum_bytes)?)
-                    .map_err(|e| e.to_string())?;
-            let release_bytes = release
-                .as_ref()
-                .map(|path| std::fs::read(path).map_err(|e| e.to_string()))
-                .transpose()?;
-            let release_sha256 = release_bytes
-                .as_deref()
-                .map(exchange_connectors::passive_replay::sha256_hex);
-            let release: Option<exchange_connectors::observation_bridge::ModelRelease> =
-                release_bytes
-                    .as_deref()
-                    .map(|bytes| serde_json::from_slice(bytes).map_err(|e| e.to_string()))
-                    .transpose()?;
-            let gate: Option<mm_core::joint::adverse_selection::GateTable> = gate
-                .as_ref()
-                .map(|path| {
-                    serde_json::from_slice(&read_bounded(path, cli.maximum_bytes)?)
-                        .map_err(|e| e.to_string())
-                })
-                .transpose()?;
-            let mut public = export::Hashed::new(
-                std::fs::File::open(l2).map_err(|e| format!("{}: {e}", l2.display()))?,
-            );
-            let mut market_input = export::Hashed::new(
-                std::fs::File::open(market).map_err(|e| format!("{}: {e}", market.display()))?,
-            );
-            let started = Instant::now();
-            let report = sim_replay::run(
-                binding,
-                config,
-                release,
-                gate,
-                replay_options,
-                std::io::BufReader::with_capacity(1 << 20, &mut public),
-                std::io::BufReader::with_capacity(1 << 20, &mut market_input),
-                &cli.symbol,
-                scratch,
-            )?;
-            let inputs = vec![
-                public.finish(&l2.display().to_string()),
-                market_input.finish(&market.display().to_string()),
-            ];
-            write_json(
-                &mut create(output)?,
-                &serde_json::json!({
-                    "inputs": inputs,
-                    "release_sha256": release_sha256,
-                    "elapsed_seconds": started.elapsed().as_secs_f64(),
-                    "report": report,
-                }),
-            )?;
-            Ok(())
-        }
+        #[cfg(feature = "offline-tools")]
         Mode::ExportTraining {
             service,
             spec,
@@ -1092,11 +943,10 @@ fn run() -> Result<()> {
             let mut file = create(output)?;
             file.write_all(&bytes).map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
-            let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
             write_json(
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({
-                    "dataset_sha256": mm_core::journal::hex(&digest),
+                    "dataset_sha256": exchange_connectors::hash(&bytes),
                     "bytes": bytes.len(),
                     "sequences": dataset.sequences.len(),
                     "records": dataset.sequences.iter().map(|s| s.received.len()).sum::<usize>(),
@@ -1107,6 +957,7 @@ fn run() -> Result<()> {
                 }),
             )
         }
+        #[cfg(feature = "offline-tools")]
         Mode::EvidenceReport { wal } => {
             let report = exchange_connectors::evidence_report::run(
                 &exchange_connectors::evidence_report::Options {
@@ -1125,6 +976,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(feature = "offline-tools")]
         Mode::WalBench {
             dir,
             records,
@@ -1180,96 +1032,6 @@ fn run() -> Result<()> {
                     report.records_per_s,
                     require_records_per_s.unwrap_or_default()
                 ));
-            }
-            Ok(())
-        }
-        Mode::Replay {
-            input,
-            binding,
-            output,
-            wal,
-            maximum_levels,
-        } => {
-            let b: Binding =
-                serde_json::from_slice(&std::fs::read(binding).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-            b.validate()?;
-            if b.venue != cli.venue
-                || b.environment != cli.environment
-                || b.contract.identity.instrument != cli.symbol
-            {
-                return Err("replay identity mismatch".into());
-            }
-            let mut adapter = MarketAdapter::new(
-                b.venue,
-                b.contract.identity.clone(),
-                b.contract.units().clone(),
-                *maximum_levels,
-            )?;
-            let mut engine = wal
-                .as_ref()
-                .map(|p| mm_core::engine::Engine::resume(p, cli.maximum_bytes))
-                .transpose()?;
-            if let Some(e) = &engine {
-                b.check_state(e.state())?;
-                adapter.seed_sequence(
-                    e.state()
-                        .source_sequences
-                        .get("public_book")
-                        .map_or(0, |v| v.0),
-                    e.state().book.epoch,
-                );
-            }
-            let mut out = create(output)?;
-            let mut reader =
-                std::io::BufReader::new(std::fs::File::open(input).map_err(|e| e.to_string())?);
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                let n = std::io::Read::take(&mut reader, (cli.maximum_bytes as u64) + 1)
-                    .read_until(b'\n', &mut line)
-                    .map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                if n > cli.maximum_bytes {
-                    return Err("archive record exceeds bound".into());
-                }
-                let r: Record = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
-                if r.venue != b.venue || r.environment != b.environment || r.symbol != cli.symbol {
-                    return Err("foreign archive record".into());
-                }
-                if r.kind == "disconnect" {
-                    adapter.disconnect();
-                    if let Some(e) = &mut engine {
-                        e.apply(mm_core::engine::Event::BookInvalid {
-                            reason: "archive_disconnect".into(),
-                        })?;
-                    }
-                    continue;
-                }
-                if r.kind != "public" {
-                    continue;
-                }
-                let raw = if let Some(raw) = r.raw {
-                    if serde_json::from_str::<serde_json::Value>(&raw)
-                        .map_err(|_| "invalid archived raw frame")?
-                        != r.payload
-                    {
-                        return Err("archive payload/raw mismatch".into());
-                    }
-                    raw.into_bytes()
-                } else {
-                    serde_json::to_vec(&r.payload).map_err(|e| e.to_string())?
-                };
-                if let Some(frame) = adapter.decode(&raw, r.receive_ns)? {
-                    if let Some(e) = &mut engine {
-                        e.apply(mm_core::engine::Event::EvidenceFrame(Box::new(
-                            frame.clone(),
-                        )))?;
-                    }
-                    write_json(&mut out, &frame)?;
-                }
             }
             Ok(())
         }

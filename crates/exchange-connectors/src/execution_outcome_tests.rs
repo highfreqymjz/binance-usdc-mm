@@ -637,7 +637,7 @@ fn reduce_refusal_releases_but_acknowledgement_waits_for_executions() {
 #[test]
 fn amend_outcomes_follow_the_documented_edit_status() {
     let edit_order = |b: &Binding, price: &str| {
-        let mut o = binance_order(&b, 1, "NEW", "BUY");
+        let mut o = binance_order(b, 1, "NEW", "BUY");
         o["price"] = json!(price);
         o
     };
@@ -918,6 +918,7 @@ fn a_fatal_stop_waits_for_the_emergency_cancel_to_be_attempted() {
 /// The driver keeps running after a deadman renewal that completed in this
 /// poll unconfirmed (recorded unknown); any other failure stays fatal.
 #[test]
+#[allow(clippy::single_element_loop)]
 fn only_an_unconfirmed_renewal_completed_now_counts_as_lost() {
     use mm_core::service::{Attempt, Kind};
     let dir = tempfile::tempdir().unwrap();

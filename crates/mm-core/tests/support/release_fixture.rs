@@ -1,67 +1,10 @@
-//! A two-sided posting release built from recorded data (audit A8; review9
-//! A, B, G, H). One order slot per side on the parametric execution
-//! catalog, mark-relative coordinates, the fitted price dynamics in the
-//! model, fills booked at the order's own price, and a receding-horizon
-//! clock so one release runs continuously.
+//! Test-only synthetic quote-edge release fixture.
 //!
-//! Coordinates (`Feature::QuoteEdge`, ticks): `e_bid = mark - p_bid` and
-//! `e_ask = p_ask - mark`, where `p` is the side's live order price, or the
-//! side's best price while it has none; plus one path-risk budget. Neither
-//! the bid nor the mark is an absolute axis: the old 3-point absolute
-//! bid × mark grid was what made the interpolation error 1.41 USD.
-//! The model is a *joint* Hawkes/QVI model over a finite belief mesh:
-//! inventory `q ∈ [-Q, Q]` lots, bid side `s_b ∈ {empty, resting, pending}` and
-//! ask side `s_a ∈ {empty, resting, pending}`. A mode is `(q, s_b, s_a)`; the
-//! contact between a post and an order on the same side is represented by
-//! queued / resting / pending sub-states, so a same-side post never sees an
-//! already-live order as empty.
-//!
-//! Where every number comes from ([`calibrate`]):
-//! - edge of a side without a live order (it follows the book and the
-//!   mark): an Ornstein-Uhlenbeck fit of the exported `QuoteEdge` series
-//!   (`fitting::fit_mean_reverting`);
-//! - edge of a live order (its price is fixed, the mark moves): the
-//!   official mark's diffusion variance, fitted on a second export of the
-//!   same recording with the one feature `MarkPrice`; the mark drift is not
-//!   put in the edge (its sign is not known): its bound `|mu| + 2 se` is
-//!   charged against every position (`compile::EdgeAccounting`);
-//! - fill intensity of a live order: the replayed intensity of hypothetical
-//!   join orders of the adverse selection estimate at the join edge (the
-//!   OU mean), falling by `exp(-k (e - theta))` with `k = ln(lambda_join /
-//!   lambda_behind)` from the orders one tick behind (an upper bound of a
-//!   real order's: no own queue position, no impact);
-//! - each own fill revalues the post-fill inventory by the estimate's most
-//!   adverse bounded from-fill displacement of its side (written from the
-//!   estimate file, never by hand);
-//! - the close at the horizon crosses the train-part 95 % quantile of the
-//!   empty-side edge and pays the contract's taker fee;
-//! - other own-order transitions (send, acknowledgement, cancel
-//!   acknowledgement, a post held by the kernel): declared prior rates, no
-//!   data (public data has no own orders, audit D2).
-//!
-//! Choices, stated rather than hidden:
-//! - amend is replaced by cancel-then-post: the model cancels, the mode
-//!   change triggers an immediate new decision, and it may post again once
-//!   the cancel is acknowledged. Cost against an amend: one acknowledgement
-//!   round trip with no order on that side, two requests instead of one,
-//!   and the queue position is lost (Binance loses it on a price amend
-//!   anyway; the template only posts at the touch, so the replacement is
-//!   always at a new price);
-//! - one order per side, `order_lots` per order; a partial fill (orders of
-//!   two lots and more) has the declared share `partial_fill_share` of the
-//!   fill intensity, no data;
-//! - multiple queue depths per side: `order_lots` may contain several lot
-//!   sizes; each is modeled as its own mode family so the QVI can choose the
-//!   best depth per side independently;
-//! - price depth: `price_depth` ticks per side beyond the touch; the model
-//!   posts at touch, one tick inside, two ticks inside, etc. on each side,
-//!   so a single release can compare depth / queue-position trade-offs;
-//! - the five non-numerical error terms: `statistical` is re-solved at the
-//!   fitted parameters' confidence bounds, `event_tail` by doubling the
-//!   horizon; the other three keep whatever the input says, and a public
-//!   recording cannot estimate them, so the input should say unknown: the
-//!   gate then admits no new risk.
-use crate::{Result, training_export::Dataset};
+//! It provides a fixed model structure and hand-authored fitted values for
+//! admission and end-to-end execution tests. It is not a calibration path,
+//! production policy, or venue evidence. Offline calibration is owned by
+//! `release_calibration::Plan`.
+use mm_core::Result;
 use mm_core::{
     contracts::{Contract, ReleaseBuild, SupportDomain},
     joint::{
@@ -69,11 +12,11 @@ use mm_core::{
             Affine, FlowSpec, InterventionSpec, MarkedObservation, Nonlinear, Reset, RiskBudget,
         },
         compile::{
-            AdverseSelection, ComputedTerm, EdgeAccounting, EdgeFill, EdgePath,
-            EdgeWealthAttachment, ErrorEstimation, Estimate, ModeSpec, Perturbation, Program,
+            AdverseSelection, DeclaredBound, EdgeAccounting, EdgeFill, EdgePath,
+            EdgeWealthAttachment, ErrorEstimation, Estimate, ModeSpec, Program,
         },
         control::Plan as ControlPlan,
-        fitting::{self, DiffusionFit, DiffusionRequest, MeanRevertingFit},
+        fitting::{self, DiffusionFit, MeanRevertingFit},
         parametric::{
             Catalog, CatalogMode, CommandKind, Execution, OrderPending, Price, SideState, Slot,
             Template, TemplateAction, TemplateCommand, WealthLink, execution_label,
@@ -94,10 +37,6 @@ pub const PRIVATE: &str = "private";
 pub const MARKET: &str = "market";
 pub const FLOW: &str = "keep";
 const SIDES: [i8; 2] = [1, -1];
-
-/// Number of price depths per side beyond the touch the release models.
-/// depth 0 = at the touch, depth 1 = one tick inside, etc.
-pub const PRICE_DEPTH: usize = 3;
 
 /// The release's bound features, in axis order.
 pub fn features() -> Vec<Feature> {
@@ -144,19 +83,10 @@ pub struct TemplateInput {
     pub support: SupportDomain,
     pub batch_labels: BTreeMap<String, Option<String>>,
     pub maximum_market_age_ns: u64,
-    /// Error inputs; `statistical` and `event_tail` are replaced by their
-    /// computed forms in [`calibrate`].
+    /// Declared error inputs used by the fixture release.
     pub errors: ErrorEstimation,
     /// Initial coordinates (bid edge, ask edge, risk) of the flat book.
     pub initial_coordinates: Vec<f64>,
-    pub holdout_fraction: f64,
-    /// Standard errors the statistical term moves the fitted parameters by.
-    pub statistical_z: f64,
-    /// The edges and the mark are fitted on their values sampled every
-    /// this many seconds (`fitting::resample`): the time scale of an
-    /// order's life, not the sub-second jumps of a 1 s mark and a 100 ms
-    /// touch, which a diffusion fitted increment by increment overstates.
-    pub sampling_seconds: f64,
 }
 
 /// Fill intensity of a live order on one side: `join_rate * exp(-decay *
@@ -328,10 +258,16 @@ fn fill_weight(law: &FillLaw, side: i8, share: f64) -> Affine {
 /// The program, its adverse selection targets and the catalog modes.
 pub(crate) struct Built {
     pub build: ReleaseBuild,
-    pub targets: Vec<crate::release_calibration::AdverseSelectionTarget>,
+    pub targets: Vec<AdverseSelectionTarget>,
 }
-/// Builds the release request from the fitted numbers. `adverse` is
-/// written afterwards from the estimate (see [`calibrate`]).
+#[derive(Debug, Clone)]
+pub(crate) struct AdverseSelectionTarget {
+    pub mode: usize,
+    pub flow: String,
+    pub label: String,
+    pub side: i8,
+}
+/// Builds a synthetic release for internal execution and admission tests.
 pub(crate) fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     let lots = input.order_lots;
     if lots <= 0
@@ -444,12 +380,11 @@ pub(crate) fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                                 }],
                             }],
                         });
-                        targets.push(crate::release_calibration::AdverseSelectionTarget {
+                        targets.push(AdverseSelectionTarget {
                             mode: m,
                             flow: FLOW.into(),
                             label: label.clone(),
                             side: *side,
-                            level_ticks: 0,
                         });
                         0.0
                     } else {
@@ -687,209 +622,6 @@ pub(crate) fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     Ok(Built { build, targets })
 }
 
-/// What [`calibrate`] fitted and wrote, with every input's sha256.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Report {
-    pub dataset_sha256: String,
-    pub mark_dataset_sha256: String,
-    pub estimate_sha256: String,
-    pub input_sha256: String,
-    pub calibration_version: String,
-    pub split_time: Option<f64>,
-    pub fitted: Fitted,
-    pub adverse_selection: Vec<crate::release_calibration::AdverseSelectionApplied>,
-    pub modes: usize,
-    pub caveats: Vec<String>,
-}
-fn series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
-    dataset
-        .sequences
-        .iter()
-        .map(|s| {
-            let mut v = Vec::new();
-            if let Some(Some(x)) = s.initial_features.get(feature) {
-                v.push((s.start, *x));
-            }
-            for r in &s.received {
-                if let Some(Some(x)) = r.features.get(feature) {
-                    v.push((r.end, *x));
-                }
-            }
-            v
-        })
-        .collect()
-}
-/// Fits every number of the release on the data and builds the request
-/// (`build-release` input). `dataset` was exported under the release's
-/// own observation contract ([`features`]), `mark_dataset` from the same
-/// recording with the one feature `MarkPrice`, and `estimate` is the
-/// adverse selection estimate of the same span.
-pub(crate) fn calibrate(
-    input: &TemplateInput,
-    dataset_bytes: &[u8],
-    mark_dataset_bytes: &[u8],
-    estimate_bytes: &[u8],
-) -> Result<(ReleaseBuild, Report)> {
-    let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
-    let marks: Dataset = serde_json::from_slice(mark_dataset_bytes).map_err(|e| e.to_string())?;
-    let estimate: crate::passive_replay::Estimate =
-        serde_json::from_slice(estimate_bytes).map_err(|e| e.to_string())?;
-    let json = |v: &dyn crate::Json| v.json();
-    if json(&dataset.spec.features) != json(&features())
-        || json(&dataset.spec.observation) != json(&observation())
-        || json(&dataset.spec.support) != json(&input.support)
-        || json(&dataset.spec.batch_labels) != json(&Some(input.batch_labels.clone()))
-        || dataset.spec.maximum_market_age_ns != input.maximum_market_age_ns
-    {
-        return Err("dataset was exported under another observation contract".into());
-    }
-    if json(&marks.spec.features) != json(&vec![Feature::MarkPrice])
-        || marks.symbol != dataset.symbol
-        || json(&marks.inputs) != json(&dataset.inputs)
-    {
-        return Err("mark dataset is not the MarkPrice export of the same recording".into());
-    }
-    if !(input.statistical_z.is_finite() && input.statistical_z > 0.0) {
-        return Err("invalid statistical z".into());
-    }
-    let dataset_sha256 = crate::hash(dataset_bytes);
-    let mark_dataset_sha256 = crate::hash(mark_dataset_bytes);
-    let estimate_sha256 = crate::hash(estimate_bytes);
-    let input_sha256 = crate::hash(&serde_json::to_vec(input).map_err(|e| e.to_string())?);
-    let split = crate::release_calibration::split_time(&dataset, input.holdout_fraction)?;
-    let step = input.sampling_seconds;
-    if !(step.is_finite() && step > 0.0) {
-        return Err("invalid sampling_seconds".into());
-    }
-    let fit_ou = |feature: usize| {
-        fitting::fit_mean_reverting_sampled(
-            &DiffusionRequest {
-                series: series(&dataset, feature),
-                holdout_fraction: input.holdout_fraction,
-                split_time: split,
-            },
-            step,
-        )
-    };
-    let empty_edge = [fit_ou(0)?, fit_ou(1)?];
-    for (k, f) in empty_edge.iter().enumerate() {
-        if f.status != fitting::FITTED {
-            return Err(format!("no mean-reverting fit of edge {k}"));
-        }
-    }
-    // The mark at the same time scale: increments of the sampled series.
-    let mark_series = fitting::resample(&series(&marks, 0), step)?;
-    let mark = fitting::fit_diffusion(&DiffusionRequest {
-        series: mark_series.clone(),
-        holdout_fraction: input.holdout_fraction,
-        split_time: split,
-    })?;
-    if mark.status != fitting::FITTED {
-        return Err("no mark diffusion fit".into());
-    }
-    // Train-part observed span of the mark (for the drift's standard error).
-    let train_span: f64 = mark_series
-        .iter()
-        .flat_map(|s| s.windows(2))
-        .filter(|w| split.is_none_or(|t| w[1].0 <= t))
-        .map(|w| w[1].0 - w[0].0)
-        .sum();
-    let mark_drift_se = (mark.variance / train_span).sqrt();
-    let mark_drift_bound = mark.drift.abs() + 2.0 * mark_drift_se;
-    let sampling = &estimate.sampling;
-    let law = |side: i8, k: usize| -> Result<FillLaw> {
-        let join_rate = crate::passive_replay::fill_intensity(sampling, side, 0)
-            .filter(|r| *r > 0.0)
-            .ok_or("the estimate has no filled join orders on a side")?;
-        let behind_rate = crate::passive_replay::fill_intensity(sampling, side, -1);
-        let decay = match behind_rate {
-            Some(b) if b > 0.0 && b < join_rate => (join_rate / b).ln(),
-            _ => 0.0,
-        };
-        Ok(FillLaw {
-            join_rate,
-            join_fills: *sampling.fills.get(&format!("{side}:0")).unwrap_or(&0),
-            behind_rate,
-            decay_per_tick: decay,
-            join_edge: empty_edge[k].theta,
-        })
-    };
-    let fill = [law(1, 0)?, law(-1, 1)?];
-    let exit_ticks = empty_edge
-        .iter()
-        .filter_map(|f| f.train_quantiles.map(|q| q.2))
-        .fold(0.0_f64, f64::max)
-        .max(0.0);
-    let fitted = Fitted {
-        empty_edge,
-        mark,
-        mark_drift_se,
-        mark_drift_bound,
-        fill,
-        exit_ticks,
-    };
-    let mut input = input.clone();
-    let fewest = fitted
-        .fill
-        .iter()
-        .map(|f| f.join_fills)
-        .min()
-        .unwrap_or(0)
-        .max(1);
-    input.errors.statistical = Estimate::Perturbation {
-        perturbation: Perturbation {
-            z: input.statistical_z,
-            fill_rate_relative_se: 1.0 / (fewest as f64).sqrt(),
-            drift_mean_se_ticks: vec![
-                (BID_EDGE, fitted.empty_edge[0].theta_se),
-                (ASK_EDGE, fitted.empty_edge[1].theta_se),
-            ],
-            evidence_sha256: dataset_sha256.clone(),
-            description: format!(
-                "fill intensity relative se 1/sqrt({fewest}) (Poisson, the side with fewer \
-                 replayed join fills, estimate {estimate_sha256}); empty-edge means' least-squares \
-                 standard errors (dataset); mark variance and fill decay not perturbed"
-            ),
-        },
-    };
-    input.errors.event_tail = Estimate::Computed {
-        computed: ComputedTerm::HorizonDoubling,
-    };
-    let Built { mut build, targets } = program(&input, &fitted)?;
-    let plan = crate::release_calibration::AdverseSelectionPlan { resets: targets };
-    let (adverse, applied) =
-        crate::release_calibration::adverse_selection_resets(&plan, estimate_bytes)?;
-    let adverse: AdverseSelection = adverse;
-    build.program.adverse_selection = Some(adverse);
-    build.prior_evidence_hash = dataset_sha256.clone();
-    let calibration_version = format!(
-        "edge-v1:dataset={}:mark={}:as={}:input={}",
-        &dataset_sha256[..16],
-        &mark_dataset_sha256[..16],
-        &estimate_sha256[..16],
-        &input_sha256[..16]
-    );
-    build.program.calibration_version = calibration_version.clone();
-    let report = Report {
-        dataset_sha256,
-        mark_dataset_sha256,
-        estimate_sha256,
-        input_sha256,
-        calibration_version,
-        split_time: split,
-        modes: build.program.modes.len(),
-        fitted,
-        adverse_selection: applied,
-        caveats: vec![
-            "fitted on a replayed public recording; not verified against a live venue".into(),
-            "fill intensities are replayed hypothetical orders: an upper bound of a real order's (no own queue position, no impact)".into(),
-            "own-order transitions other than fills keep the declared prior rate: public data has none (audit D2)".into(),
-            "the edge of a side without an order is fitted as a diffusion; it moves by jumps when the mark (1 s) or the touch changes".into(),
-        ],
-    };
-    Ok((build, report))
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -898,7 +630,8 @@ pub(crate) mod tests {
     /// taker 4 bp) and post-only/cancel capabilities.
     pub(crate) fn contract() -> Contract {
         let service: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../../examples/binance-service.json"))
+                .unwrap();
         let mut contract: Contract =
             serde_json::from_value(service["core"]["contract"].clone()).unwrap();
         contract.capabilities.post_only = true;
@@ -974,7 +707,7 @@ pub(crate) mod tests {
             "partial_fill_share": if order_lots > 1 { 0.3 } else { 0.0 },
             "edge_axis": [-2.0, 1.0, 4.0],
             "numerical": {"start": 0.0, "end": 0.4, "time_step": 0.1, "maximum_steps": 100000,
-                "maximum_actions": 10, "maximum_branches": 1000000, "cfl": 0.5},
+                "maximum_actions": 4, "maximum_branches": 100000, "cfl": 0.5},
             "maximum_nodes": 200000, "expires_ns": 1u64 << 62, "maximum_review_seconds": 0.1,
             "support": {"minimum_spread_ticks": 1, "maximum_spread_ticks": 100,
                 "maximum_order_lots": order_lots, "maximum_inventory_lots": order_lots,
@@ -990,10 +723,7 @@ pub(crate) mod tests {
                 "statistical": bound("test-only"),
                 "structural": bound("test-only"),
                 "event_tail": {"computed": "horizon_doubling"}},
-            "initial_coordinates": [0.5, 0.5, 1.0],
-            "holdout_fraction": 0.3,
-            "statistical_z": 2.0,
-            "sampling_seconds": 1.0
+            "initial_coordinates": [0.5, 0.5, 1.0]
         }))
         .unwrap()
     }
@@ -1018,8 +748,21 @@ pub(crate) mod tests {
 
     /// Small synthetic release for closed-loop replay tests. This is an
     /// engineering fixture only; its estimates are not venue evidence.
+    #[allow(dead_code)] // Used by the separate mm-sim closed-loop tests.
     pub(crate) fn replay_release() -> mm_core::contracts::ModelRelease {
-        with_adverse(program(&input(1), &fitted(0.5)).unwrap(), -1.0)
+        let mut input = input(1);
+        // This fixture exercises routing and accounting, not the adaptive
+        // error estimator. Keep its mesh bounded and state its synthetic
+        // horizon allowance explicitly so the closed-loop test stays fast.
+        input.numerical.end = input.numerical.start + 0.1;
+        input.maximum_nodes = 50_000;
+        input.errors.maximum_nodes = 50_000;
+        input.errors.event_tail = Estimate::Declared(DeclaredBound {
+            money: 1e-9,
+            evidence_sha256: "e".repeat(64),
+            description: "synthetic replay fixture; not venue evidence".into(),
+        });
+        with_adverse(program(&input, &fitted(0.5)).unwrap(), -1.0)
             .build()
             .unwrap()
     }

@@ -85,7 +85,7 @@
   5. 每条 `data` 里有 `"st": 1` 或者没有 `st`。出现其他值要报告。
   6. 快照衔接：第一条被采用的 depthUpdate 满足 `U ≤ lastUpdateId ≤ u`；更早的（`u < lastUpdateId`）被丢弃。之后每条的 `pu` 等于上一条的 `u`。
   7. bookTicker 的 `u` 可以和 depth 的 `u` 不同步。它不参与盘口衔接，也不能让盘口失效。
-- 离线判定：用实网网格的绑定文件回放，`BIN --venue binance --environment live --symbol BTCUSDC replay --input pub.ndjson --binding <实网网格绑定>.json --output facts.ndjson`。`facts.ndjson` 里必须**没有** `BookInvalid`；`BookDelta` 的条数应约等于 depthUpdate 的条数减去被丢弃的几条。
+- 离线判定：用逐事件 Session 诊断入口回放 Capture 记录。按实际网格单位执行：`cat pub.ndjson | cargo run --release --example market_replay -- replay --symbol BTCUSDC --price-decimals <价格小数> --quantity-decimals <数量小数> --tick <tick原子数> --lot <lot原子数> --wal /tmp/replay-check.wal --samples /tmp/replay-check-samples.ndjson --summary /tmp/replay-check-summary.json > /tmp/replay-check-events.ndjson`。逐条检查输出 `result` 与 `book` 状态；不得有非预期拒绝或 `BookInvalid`，深度增量数量应与有效 depthUpdate 一致。该入口逐事件经过生产 Session，不代表含虚拟成交的模拟闭环；完整录制闭环使用 `mm-sim-replay sim-replay`。
 - 同时检查：没有生成 `compliance_halt.json`。
 
 ### P6 心跳与安静期（至少 15 分钟）
@@ -102,7 +102,7 @@
 - 命令：`B capture --seconds 86400 --reconnects 3 --output day.ndjson --state-dir DIR`
 - 背景：文档规定单个连接只有 24 小时有效。程序在 23 小时 30 分主动断开、重连并重新取快照。
 - 判定：
-  - 约 84600 秒处恰好有一条 `disconnect`，原因是 `planned rotation before the venue connection lifetime`。紧接着是 `connection` 加 1 的新快照，以及两条路由的新数据。
+  - 约 84600 秒处恰好有一条 `disconnect`，原因是 `planned Binance connection rotation`。紧接着是 `connection` 加 1 的新快照，以及两条路由的新数据。
   - 在这之前没有服务器主动关闭（`websocket closed`）。如果有，记下发生时刻：可能说明实际有效期比文档短。
 
 ### P8 限速响应头

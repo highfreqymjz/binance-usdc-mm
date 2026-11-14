@@ -35,7 +35,7 @@ pub struct Config {
     #[serde(default = "default_clock_check_interval_ms")]
     pub clock_check_interval_ms: u64,
     /// Test builds only: skip the venue request-load check
-    /// (`request_load::check`) for a test that runs on a scaled clock. The
+    /// (`binance_request_load::check`) for a test that runs on a scaled clock. The
     /// field does not exist outside tests, so a production configuration
     /// naming it is refused (`deny_unknown_fields`).
     #[cfg(test)]
@@ -1621,7 +1621,7 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         &mut self,
         engine: &mut Engine,
         binding: &Binding,
-        pager: &mut crate::history::Pager,
+        pager: &mut crate::binance_history::Pager,
     ) -> Result<Vec<serde_json::Value>> {
         let options = self.options()?;
         let wire = pager.request()?;

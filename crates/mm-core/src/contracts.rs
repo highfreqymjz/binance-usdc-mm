@@ -1,5 +1,6 @@
 //! Versioned product/account inputs. Neither exchange names nor wire enums
 //! select a strategy. Rules must be supplied by the outer venue adapter.
+use crate::rules::LimitRules;
 use crate::{
     Result, Units,
     engine::State,
@@ -12,7 +13,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use crate::rules::LimitRules;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -68,8 +68,8 @@ impl Contract {
             rules.validate()?;
             if rules.symbol != self.limits.symbol
                 || rules.version != self.limits.version
-                || serde_json::to_value(&rules.units).map_err(|e| e.to_string())?
-                    != serde_json::to_value(&self.limits.units).map_err(|e| e.to_string())?
+                || serde_json::to_value(rules.units).map_err(|e| e.to_string())?
+                    != serde_json::to_value(self.limits.units).map_err(|e| e.to_string())?
             {
                 return Err("market rule identity or unit mismatch".into());
             }
@@ -507,8 +507,11 @@ impl SupportDomain {
         {
             return Err("official mark outside released support".into());
         }
+        let inventory_lots = state.ledger.position / lot;
         if state.ledger.position % lot != 0
-            || (state.ledger.position / lot).abs() > self.maximum_inventory_lots
+            || inventory_lots
+                .checked_abs()
+                .is_none_or(|lots| lots > self.maximum_inventory_lots)
         {
             return Err("inventory outside released support".into());
         }
@@ -907,6 +910,7 @@ pub fn delivered(
     if book_invalid || state.book.coverage.is_none() || now_ns < state.clock_ns {
         return Err("canonical market state unavailable".into());
     }
+    support.check(state)?;
     let reference = state
         .reference_price
         .as_ref()
@@ -922,31 +926,6 @@ pub fn delivered(
     }
     let tick = units.tick;
     let lot = units.lot;
-    let bid = *state
-        .book
-        .bids
-        .last_key_value()
-        .ok_or("canonical bid missing")?
-        .0;
-    let ask = *state
-        .book
-        .asks
-        .first_key_value()
-        .ok_or("canonical ask missing")?
-        .0;
-    let spread = ask.checked_sub(bid).ok_or("spread arithmetic overflow")? / tick;
-    if spread < support.minimum_spread_ticks
-        || spread > support.maximum_spread_ticks
-        || reference.price_atoms < support.minimum_reference
-        || reference.price_atoms > support.maximum_reference
-        || mark.price_atoms < support.minimum_official_mark
-        || mark.price_atoms > support.maximum_official_mark
-        || state.ledger.position % lot != 0
-        || state.ledger.position / lot == i64::MIN
-        || (state.ledger.position / lot).abs() > support.maximum_inventory_lots
-    {
-        return Err("canonical observation outside released support".into());
-    }
     let levels = |book: &crate::facts::Levels| -> Result<BTreeMap<i64, i64>> {
         book.iter()
             .map(|(p, q)| {
@@ -983,12 +962,6 @@ pub fn delivered(
         market_source_time: state.book.receive_ns as f64 / 1e9,
     };
     for (id, o) in &state.orders {
-        if o.order.total % lot != 0
-            || o.order.filled % lot != 0
-            || o.order.total / lot > support.maximum_order_lots
-        {
-            return Err("canonical order outside released quantity support".into());
-        }
         let unacknowledged = matches!(o.order.pending, Pending::Place | Pending::UnknownPlace);
         d.remaining.insert(
             *id,

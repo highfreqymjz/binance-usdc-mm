@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use crate::Result;
+use serde::{Deserialize, Serialize};
 
 /// Reproducible SplitMix64 stream. Independent seeds, not adjacent portions of a
 /// selected search stream, are used for held-out evaluation.

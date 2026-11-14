@@ -52,6 +52,7 @@ pub struct Session {
     /// Offline training export only (`training_export`): records the
     /// signature and content of every committed batch. Read-only: it never
     /// changes what is applied or decided.
+    #[cfg(feature = "offline-tools")]
     #[serde(skip)]
     tap: Option<ObservationTap>,
 }
@@ -59,11 +60,13 @@ pub struct Session {
 /// the model would have been handed them (audit A2). The schema is the one
 /// a release would declare; without one the signature is the legacy
 /// fact-type signature.
+#[cfg(feature = "offline-tools")]
 #[derive(Clone, Debug, Default)]
 pub struct ObservationTap {
     pub schema: Option<mm_core::observation::Schema>,
     pub batches: Vec<TappedBatch>,
 }
+#[cfg(feature = "offline-tools")]
 #[derive(Clone, Debug)]
 pub struct TappedBatch {
     pub signature: String,
@@ -109,7 +112,7 @@ impl Session {
         let mut market = MarketAdapter::new(
             binding.venue,
             identity.clone(),
-            binding.contract.units().clone(),
+            *binding.contract.units(),
             engine.state().config.maximum_book_levels,
         )?;
         market.seed_sequence(
@@ -133,6 +136,7 @@ impl Session {
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
             fee_schedule_expired: None,
+            #[cfg(feature = "offline-tools")]
             tap: None,
         })
     }
@@ -261,9 +265,6 @@ impl Session {
             return Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns);
         }
         let result = (|| -> Result<()> {
-            // Admit the committed canonical state against the released support
-            // domain before any observation label is emitted.
-            config.support.check(engine.state())?;
             let received = observation_bridge::delivered(
                 engine.state(),
                 now_ns,
@@ -457,10 +458,12 @@ impl Session {
         facts: &[mm_core::input::Fact],
         kinds: Option<&str>,
     ) -> Result<String> {
-        let schema = match &self.model {
-            Some(m) => m.observation_schema.as_ref(),
-            None => self.tap.as_ref().and_then(|t| t.schema.as_ref()),
-        };
+        let schema = self
+            .model
+            .as_ref()
+            .and_then(|m| m.observation_schema.as_ref());
+        #[cfg(feature = "offline-tools")]
+        let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
         match schema {
             None => {
                 // Without a schema the signature is the fact-type signature,
@@ -482,10 +485,12 @@ impl Session {
     }
     /// Starts (Some) or stops recording committed batches; returns the
     /// previous recorder with what it collected.
+    #[cfg(feature = "offline-tools")]
     pub fn set_observation_tap(&mut self, tap: Option<ObservationTap>) -> Option<ObservationTap> {
         std::mem::replace(&mut self.tap, tap)
     }
     /// Takes the batches recorded since the last call.
+    #[cfg(feature = "offline-tools")]
     pub fn take_tapped(&mut self) -> Vec<TappedBatch> {
         self.tap
             .as_mut()
@@ -517,9 +522,10 @@ impl Session {
         let schema = self
             .model
             .as_ref()
-            .and_then(|m| m.observation_schema.as_ref())
-            .or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
-        let (signature, content) =
+            .and_then(|m| m.observation_schema.as_ref());
+        #[cfg(feature = "offline-tools")]
+        let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
+        let (signature, _content) =
             observation_bridge::batch_with_content(engine.state(), &frame.facts, schema)
                 .map(|(sig, content)| (sig, Some(content)))
                 .unwrap_or_else(|e| (format!("unquantized:{e}"), None));
@@ -529,10 +535,11 @@ impl Session {
             public_transport,
         })?;
         if !repeated {
+            #[cfg(feature = "offline-tools")]
             if let Some(tap) = &mut self.tap {
                 tap.batches.push(TappedBatch {
                     signature: signature.clone(),
-                    content,
+                    content: _content,
                     apply_ns,
                 });
             }

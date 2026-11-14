@@ -3,10 +3,10 @@
 //! Simulates own orders through a price-time book, delayed messages and
 //! exact accounting. Three independent baselines and a calibrated reference
 //! policy share the simulated command path. `recording::generate` serializes
-//! QR-Hawkes or adversarial market paths as Binance frames; the connector's
-//! `sim_replay` sends them through the same production Session, Engine,
-//! admission, simulated execution and canonical private-reply path as captured
-//! recordings. The independent L3 simulator remains for counterfactual
+//! QR-Hawkes or adversarial market paths as Binance frames; `production_replay`
+//! sends them through the same production Session, Engine, admission, virtual
+//! execution and canonical private-reply path as captured recordings. The
+//! independent L3 simulator remains for counterfactual
 //! baselines and market-impact experiments.
 //!
 //! Results describe the declared simulated world. Real-market calibration,
@@ -23,14 +23,21 @@ pub mod evidence;
 pub mod experiment;
 pub mod oracle;
 pub mod process;
+pub mod production_replay;
+pub mod recorded;
 pub mod recording;
 pub mod reference;
-pub mod recorded;
 pub mod runner;
 pub mod scenarios;
 pub mod stats;
 pub mod strategy;
 pub mod venue;
+
+#[cfg(test)]
+mod sim_venue_e2e_tests;
+#[cfg(test)]
+#[path = "../../mm-core/tests/support/release_fixture.rs"]
+pub(crate) mod test_release_fixture;
 
 use mm_core::Result;
 use serde::{Deserialize, Serialize};

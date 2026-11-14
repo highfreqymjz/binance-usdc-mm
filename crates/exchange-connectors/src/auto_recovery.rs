@@ -3,10 +3,10 @@
 //! and private overlap agree. Each cycle reads only from that durable watermark
 //! (minus an overlap) so its cost does not grow with runtime.
 use crate::{
-    Result, Venue, account,
+    Result, binance_account,
+    binance_history::{Kind, Pager},
+    binance_history_facts,
     execution::Binding,
-    history::{Kind, Pager},
-    history_facts,
     reconcile::Coverage,
     rest::{Query, Response},
     session::Session,
@@ -34,19 +34,15 @@ pub fn checkpoint(state: &mm_core::engine::State) -> Option<u64> {
 
 /// First history time this cycle must read. Fails with an explicit retention
 /// gap instead of reading a range the venue no longer serves.
-pub fn history_since(
-    venue: Venue,
-    policy: &Policy,
-    state: &mm_core::engine::State,
-    end_ms: u64,
-) -> Result<u64> {
+pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u64) -> Result<u64> {
     let since = checkpoint(state).map_or(policy.inception_ms, |through| {
         through.saturating_sub(OVERLAP_MS).max(policy.inception_ms)
     });
     if since >= end_ms {
         return Err("recovery boundary does not follow reconciled watermark".into());
     }
-    let floor = crate::history::retention_floor(venue, end_ms).max(policy.retained_since_ms);
+    let floor =
+        crate::binance_history::binance_retention_floor(end_ms).max(policy.retained_since_ms);
     if since < floor {
         return Err(format!(
             "history retention gap: recovery needs history since {since} ms but the venue \
@@ -496,7 +492,7 @@ impl Recovery {
                     return Ok(Progress::Pending);
                 }
 
-                let before = account::decode(
+                let before = binance_account::decode(
                     binding,
                     &self
                         .account_before
@@ -509,7 +505,7 @@ impl Recovery {
                         .ok_or("positions before absent")?
                         .body,
                 )?;
-                let after = account::decode(
+                let after = binance_account::decode(
                     binding,
                     &self
                         .account_after
@@ -531,7 +527,7 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }
-                let mut orders = history_facts::orders(binding, &self.order_rows)?;
+                let mut orders = binance_history_facts::orders(binding, &self.order_rows)?;
                 for found in &self.lookup_orders {
                     if !orders
                         .iter()
@@ -570,9 +566,9 @@ impl Recovery {
                         .as_deref()
                         .is_some_and(|c| binding.order_id(c).is_ok())
                 });
-                let mut fills = history_facts::fills(binding, &self.fill_rows, &clients)?;
+                let mut fills = binance_history_facts::fills(binding, &self.fill_rows, &clients)?;
                 attribute_known_trades(binding, engine.state(), &mut fills)?;
-                let extra = history_facts::cash(binding, &self.cash_rows)?;
+                let extra = binance_history_facts::cash(binding, &self.cash_rows)?;
                 let bound = engine.state().config.maximum_frame_facts;
                 if bound == 0 {
                     return Err("zero recovery fact bound".into());
@@ -730,11 +726,10 @@ impl Recovery {
         match self.stage {
             Stage::Proof => {
                 if self.plan.is_none() {
-                    let since =
-                        history_since(binding.venue, &self.policy, engine.state(), self.end_ms)?;
+                    let since = history_since(&self.policy, engine.state(), self.end_ms)?;
                     let mut plan = VecDeque::new();
                     for kind in [Kind::Orders, Kind::Fills, Kind::Cash] {
-                        for (a, b) in crate::history::windows(binding.venue, since, self.end_ms)? {
+                        for (a, b) in crate::binance_history::binance_windows(since, self.end_ms)? {
                             plan.push_back((kind, a, b));
                         }
                     }
@@ -769,7 +764,7 @@ impl Recovery {
                 }
                 let account = answered(&self.proof, at)?;
                 let symbol = answered(&self.proof, at + 1)?;
-                self.hashes.extend(crate::account::binance_mode(
+                self.hashes.extend(crate::binance_account::binance_mode(
                     binding,
                     &account.body,
                     &symbol.body,
@@ -920,7 +915,7 @@ impl Recovery {
                     self.lookups = Some(lookup_candidates(
                         binding,
                         engine.state(),
-                        &history_facts::orders(binding, &self.order_rows)?,
+                        &binance_history_facts::orders(binding, &self.order_rows)?,
                         &self.active_orders,
                     )?);
                 }
@@ -1010,7 +1005,7 @@ struct Grant<'a> {
     /// End of the account health itself.
     until: u64,
     mark: i64,
-    account: &'a account::Observation,
+    account: &'a binance_account::Observation,
     public_until: u64,
     private_until: u64,
     strategy_until: u64,
@@ -1330,7 +1325,7 @@ impl Refresh {
                 if now >= public_until || now >= private_until {
                     return Ok(RefreshProgress::Pending);
                 }
-                let observed = account::decode(
+                let observed = binance_account::decode(
                     binding,
                     &self.account.as_ref().ok_or("account absent")?.body,
                     &self.positions.as_ref().ok_or("positions absent")?.body,
@@ -1717,7 +1712,7 @@ mod tests {
 
     #[test]
     fn watermark_window_and_gaps() {
-        let (binding, mut state) = fixture("binance");
+        let (_, mut state) = fixture("binance");
         let day = 86_400_000;
         let policy = Policy {
             inception_ms: 1_000 * day,
@@ -1730,19 +1725,19 @@ mod tests {
         };
         let end = 1_010 * day;
         assert_eq!(
-            history_since(binding.venue, &policy, &state, end).unwrap(),
+            history_since(&policy, &state, end).unwrap(),
             policy.inception_ms
         );
         state
             .source_sequences
             .insert(CHECKPOINT_SOURCE.into(), (1_009 * day, crate::hash(b"c")));
         assert_eq!(
-            history_since(binding.venue, &policy, &state, end).unwrap(),
+            history_since(&policy, &state, end).unwrap(),
             1_009 * day - OVERLAP_MS
         );
         // Wall clock at or before the watermark is never silently accepted.
-        assert!(history_since(binding.venue, &policy, &state, 1_009 * day - OVERLAP_MS).is_err());
-        let err = history_since(binding.venue, &policy, &state, 1_200 * day).unwrap_err();
+        assert!(history_since(&policy, &state, 1_009 * day - OVERLAP_MS).is_err());
+        let err = history_since(&policy, &state, 1_200 * day).unwrap_err();
         assert!(err.contains("retention gap"), "{err}");
     }
 }

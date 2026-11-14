@@ -1,8 +1,8 @@
 //! Piecewise proportional hazards with exact, interval- and right-censoring.
 //! A congestion state is shared by all deliveries/commands on a connection path.
 use super::numeric::{Fit, FitOptions, Random, minimize};
-use serde::{Deserialize, Serialize};
 use crate::Result;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Clock {

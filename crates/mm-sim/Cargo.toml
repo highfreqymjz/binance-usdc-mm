@@ -6,12 +6,20 @@ rust-version = "1.94"
 
 [dependencies]
 mm-core = { path = "../mm-core" }
+clap = { version = "4", features = ["derive"] }
+exchange-connectors = { path = "../exchange-connectors", features = ["offline-tools"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
 rand = "0.8"
 rand_chacha = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
 
 [[bin]]
 name = "mm-sim"
 path = "src/main.rs"
+
+[[bin]]
+name = "mm-sim-replay"
+path = "src/bin/replay.rs"

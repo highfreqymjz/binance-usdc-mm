@@ -94,8 +94,8 @@ pub struct Tuning {
     pub silence_timeout: Duration,
     /// Frames read per wake-up before timers and the stop flag are re-checked.
     pub read_batch: usize,
-    /// Planned end of every connection, ahead of the venue's own limit;
-    /// `None` uses the venue default (`venue_connection_lifetime`).
+    /// Planned end of every connection, ahead of Binance USD-M's own limit;
+    /// `None` uses `BINANCE_CONNECTION_LIFETIME`.
     pub connection_lifetime: Option<Duration>,
     /// A connection that was ready (snapshot or private subscription in hand)
     /// for at least this long clears the count of consecutive unstable
@@ -148,10 +148,7 @@ pub const BINANCE_CONNECTION_LIFETIME: Duration = Duration::from_secs(23 * 3600 
 /// (user-data-streams/Connect); keep it alive at half that.
 pub const LISTEN_KEY_RENEWAL: Duration = Duration::from_secs(30 * 60);
 /// Disconnect reason of a planned rotation.
-pub const CONNECTION_LIFETIME: &str = "planned rotation before the venue connection lifetime";
-pub fn venue_connection_lifetime(_venue: Venue) -> Option<Duration> {
-    Some(BINANCE_CONNECTION_LIFETIME)
-}
+pub const BINANCE_CONNECTION_LIFETIME_REASON: &str = "planned Binance connection rotation";
 /// Whether a frame ends its subscription: a rejected subscription, or the
 /// Binance `listenKeyExpired` event, after which "no more user data event
 /// will be updated ... until a new valid listenKey used". The connection is
@@ -309,7 +306,7 @@ pub fn run_with_clock(
     }
     let lifetime = tuning
         .connection_lifetime
-        .or(venue_connection_lifetime(options.venue));
+        .unwrap_or(BINANCE_CONNECTION_LIFETIME);
     let private = options.private;
     if client.venue != options.venue || client.environment != options.environment {
         return Err("stream client does not match the session venue".into());
@@ -508,7 +505,7 @@ pub fn run_with_clock(
             let mut backlog = true;
             while elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
                 let now = time.now();
-                let mut wake = connected + lifetime.unwrap_or(Duration::MAX / 4);
+                let mut wake = connected + lifetime;
                 for link in &links {
                     wake = wake
                         .min(link.last_ping + tuning.ping_interval)
@@ -534,11 +531,9 @@ pub fn run_with_clock(
                 }
                 // The venue ends every connection at its lifetime; end it first,
                 // at a moment of our choosing, and resubscribe from a snapshot.
-                if lifetime
-                    .is_some_and(|life| time.now().saturating_duration_since(connected) >= life)
-                {
+                if time.now().saturating_duration_since(connected) >= lifetime {
                     rotated = true;
-                    return Err(CONNECTION_LIFETIME.into());
+                    return Err(BINANCE_CONNECTION_LIFETIME_REASON.into());
                 }
                 if let Some(key) = &listen_key
                     && time.now().saturating_duration_since(last_renew) > tuning.listen_key_renewal

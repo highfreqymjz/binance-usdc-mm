@@ -53,6 +53,8 @@ jobs:
 
       - name: Build (as the runbook says, not as root)
         run: cargo build --locked --release --workspace
+      - name: Build the isolated offline operator binary
+        run: cargo build --locked --release -p exchange-connectors --features offline-tools --bin exchange-offline
 
       - name: Install
         run: |
@@ -81,9 +83,9 @@ jobs:
       - name: Verify the unit files
         run: |
           systemd --version | head -1
-          sudo systemd-analyze verify --recursive-errors=no "mm-shadow@$INSTANCE.service" mm-census@binance.service 2>&1 | tee /tmp/unit-verify.txt
+          sudo systemd-analyze verify --recursive-errors=no "mm-shadow@$INSTANCE.service" mm-census.service 2>&1 | tee /tmp/unit-verify.txt
           # Any complaint about our own units fails the job.
-          if grep -E "mm-(shadow|census)@" /tmp/unit-verify.txt; then
+          if grep -E "mm-shadow@|mm-census\.service" /tmp/unit-verify.txt; then
             echo "::error::systemd-analyze verify complains about the kit's units"
             exit 1
           fi
@@ -118,21 +120,21 @@ jobs:
 
       - name: Census collector under systemd
         run: |
-          printf 'CENSUS_HOURS=1\nCENSUS_ARGS=--symbols %s\n' "$SYMBOL" | sudo tee /etc/mm/census-binance.env
-          sudo systemctl start mm-census@binance
+          printf 'CENSUS_HOURS=1\nCENSUS_SYMBOLS=%s\n' "$SYMBOL" | sudo tee /etc/mm/census.env
+          sudo systemctl start mm-census
           sleep 75
-          systemctl is-active mm-census@binance
-          sudo systemctl stop mm-census@binance
-          systemctl show mm-census@binance -p Result -p ExecMainStatus | tee /tmp/census-run.txt
+          systemctl is-active mm-census
+          sudo systemctl stop mm-census
+          systemctl show mm-census -p Result -p ExecMainStatus | tee /tmp/census-run.txt
           grep -qx "Result=success" /tmp/census-run.txt
-          sudo journalctl -u mm-census@binance --no-pager > /tmp/census-journal.txt
+          sudo journalctl -u mm-census --no-pager > /tmp/census-journal.txt
           sudo find /var/lib/mm/census -type f | sort | tee /tmp/census-files.txt
           grep -q "state.json" /tmp/census-files.txt
 
       - name: Report and checks
         run: |
           sudo -u mm /opt/mm/bin/mm-report.py "/var/lib/mm/$INSTANCE" \
-            --bin /opt/mm/bin/exchange-connectors --pack --out /tmp/report-shadow
+            --bin /opt/mm/bin/exchange-offline --pack --out /tmp/report-shadow
           sudo chmod -R a+rX /tmp/report-shadow /tmp/report-shadow.tar.gz
           tee -a "$GITHUB_STEP_SUMMARY" < /tmp/report-shadow/summary.md | head -60
           # The bundle must not carry WAL bytes.
@@ -148,7 +150,7 @@ jobs:
       - name: What systemd saw (on failure)
         if: failure()
         run: |
-          for unit in "mm-shadow@$INSTANCE" mm-census@binance; do
+          for unit in "mm-shadow@$INSTANCE" mm-census; do
             systemctl status "$unit" --no-pager -l || true
             sudo journalctl -u "$unit" --no-pager -n 200 || true
           done

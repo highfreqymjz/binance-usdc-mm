@@ -9,7 +9,6 @@ on:
       - "tools/**"
       - "deploy/**"
       - "examples/**"
-      - "archive/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/ci.yml"
@@ -20,7 +19,6 @@ on:
       - "tools/**"
       - "deploy/**"
       - "examples/**"
-      - "archive/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/ci.yml"
@@ -62,10 +60,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --workspace --lib --bins -- -D warnings
+      - name: Clippy offline tools
+        run: cargo clippy --locked --workspace --lib --bins --all-features -- -D warnings
       - name: Install archive dependency
         run: sudo apt-get update && sudo apt-get install -y zstd
       - name: Regression
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --all-features
 
   census:
     name: "tools: offline tests"

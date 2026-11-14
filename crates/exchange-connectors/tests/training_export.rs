@@ -422,6 +422,7 @@ fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers
             feature: 0,
             apply_to: vec![],
         }],
+        mean_reverting: vec![],
         hawkes: None,
         latency: vec![exchange_connectors::release_calibration::LatencyPlan {
             name: "send_ack".into(),

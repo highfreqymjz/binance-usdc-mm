@@ -34,19 +34,6 @@ How the text was obtained (2026-11-11):
   perpetual in exchangeInfo, consecutive aggTrades pages, 418/429/451 responses) are built
   inside the tests from these examples and are labelled there as synthetic.
 
-## l2/ — WebSocket documentation examples (NOT live messages)
-
-Copied on 2026-11-13 (UTC) from the Markdown versions of the official documentation pages
-(`<page>.md`). Each file is the text of one JSON example block; the only change is that
-`// comment` lines inside Coinbase examples were removed. Used by `tests/test_l2.py`.
-
-| file | page |
-|---|---|
-| coinbase/heartbeat, ticker, match | https://docs.cdp.coinbase.com/exchange/websocket-feed/channels |
-| coinbase/subscriptions | https://docs.cdp.coinbase.com/exchange/websocket-feed/overview |
-
-* The Coinbase `match` example documents `side` as the maker side.
-
 ## l2/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson.gz — live Binance USD-M messages, excerpt
 
 Real messages, not documentation examples. Cut from the server recording

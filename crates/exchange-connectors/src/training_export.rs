@@ -122,13 +122,6 @@ pub struct Dataset {
 }
 pub const FORMAT: &str = "mm-training-dataset-v1";
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    {
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
-        mm_core::journal::hex(&digest)
-    }
-}
-
 pub struct Exporter {
     _dir: tempfile_dir::Dir,
     engine: Engine,
@@ -338,7 +331,7 @@ impl Exporter {
         inputs: Vec<Input>,
     ) -> Result<Dataset> {
         self.end("end_of_recording");
-        let spec_sha256 = sha256_hex(&serde_json::to_vec(&self.spec).map_err(|e| e.to_string())?);
+        let spec_sha256 = crate::hash(&serde_json::to_vec(&self.spec).map_err(|e| e.to_string())?);
         Ok(Dataset {
             format: FORMAT.into(),
             source_kind: source_kind.into(),
@@ -549,7 +542,7 @@ pub fn replay_evidence_wal(
         inputs.push(Input {
             path: path.display().to_string(),
             bytes: bytes.len() as u64,
-            sha256: sha256_hex(&bytes),
+            sha256: crate::hash(&bytes),
         });
         let mut reader = mm_core::journal::FileReader::open(&path, maximum_record_bytes, format)?;
         format = Some(reader.format());

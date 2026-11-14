@@ -1,0 +1,120 @@
+# Runtime and offline boundaries
+
+This map describes reachability from the executable entry points. A public
+module by itself does not make code part of the live runtime.
+
+## Live executable (default features)
+
+The live executable target `exchange-connectors` builds without
+`offline-tools`; `mm-sim` is not in its dependency graph. In
+`exchange-connectors/src/main.rs`, the default-feature command arms are
+`Serve`, `Watchdog`, `Control`, `Query`, `Capture`, and compliance, cooldown,
+and operator-halt operations. WAL verification and checkpointing are compiled
+only with `offline-tools`; they are not live CLI commands. The relevant live
+call paths are:
+
+| Entry | Runtime path | Classification |
+| --- | --- | --- |
+| `Serve` | `main::run` → `daemon::load` / `daemon::run` → `service` / `driver` → `Session` → `Engine` | KEEP_LIVE |
+| `Watchdog` | `main::run` → `watchdog` → recovery owner and emergency WALs | KEEP_LIVE |
+| `Control` | `main::run` → `control` → owner-only service socket | KEEP_LIVE |
+| `Query` | `main::run` → REST `Client` / `Query` | KEEP_LIVE |
+| `Capture` | `main::run` → `stream::Record` and bounded network capture | KEEP_LIVE |
+| Service market/private input | adapter registry → Binance adapter → canonical `Session::canonical` → `Engine` | KEEP_LIVE |
+| Production model bytes | `daemon::load` → shared `crate::hash` → `ModelRelease::validate` | KEEP_LIVE |
+| Core release contract | `Session` validation and production admission | KEEP_LIVE |
+
+WAL, reconciliation, private recovery, order FSM, risk gates, and watchdog
+remain on the live path. They are not removed or feature-gated.
+
+## Explicit offline feature
+
+Connector-only research modules and CLI variants compile only with
+`--features offline-tools`. The production replay CLI belongs to `mm-sim`;
+`mm-sim` depends on the connector's offline interfaces, while the connector
+does not depend on or import `mm-sim`.
+
+| Entry/module | Callers and purpose | Classification |
+| --- | --- | --- |
+| `MarkoutEstimate`, `MarkoutValidate`, `PairedBaseline` → `passive_replay` | Hypothetical passive-order fills, costs, and diagnostics on recorded feeds | KEEP_OFFLINE |
+| `CalibrateRelease` → `release_calibration` | Fit the canonical `ReleaseBuild` inputs from exported records | KEEP_OFFLINE |
+| `ExportTraining` → `training_export` / `binance_recording` | Replay through production `Session` and export observed batches | KEEP_OFFLINE |
+| `mm-sim-replay` → `mm-sim::production_replay` → connector `Session` / production `Engine` → `mm-sim::recorded::Venue` | Recorded and generated inputs share the production Core pipeline and virtual execution/account owner | KEEP_OFFLINE |
+| `WalVerify`, `WalCheckpoint`, `EvidenceReport`, `WalBench` | Offline WAL validation/checkpointing, evidence inspection, and storage benchmark | KEEP_OFFLINE |
+| `exchange-offline` binary | `src/bin/offline.rs` delegates to the shared CLI with `offline-tools`; exposes the gated release, WAL, evidence, calibration, export, markout, and replay-analysis commands | KEEP_OFFLINE |
+| `account-economics` binary | `scripts/account_economics.rs`; standalone bounded file-in/file-out accounting, with no connector dependency | KEEP_OFFLINE |
+| `core-model`, `core-kernel` binaries | `mm-core/src/bin`; offline model job dispatch and finite reference solver, not called by `exchange-connectors` | KEEP_OFFLINE |
+| `mm-sim`, `mm-sim-replay` binaries | `mm-sim` simulation and shared production-kernel replay CLIs; `mm-sim` enables connector `offline-tools` | KEEP_OFFLINE |
+| `BinanceFeed` in `passive_replay` | Hypothetical queue and markout analysis over the shared Binance recording reader and production market adapter | KEEP_OFFLINE |
+| `market_replay` example | Capture-format per-event Session/observation diagnostics; public-only live mode is short-duration and read-only | KEEP_OFFLINE_DIAGNOSTIC |
+| `mm-sim::book` and `mm-sim::recorded` | Independent simulated world, matching, latency, and account oracle | KEEP_OFFLINE; intentionally independent |
+| `tools/market-census/l2book.py` | Standalone recording quality/rebuild tool used by `record_l2.py` and `replay_check.py` | KEEP_OFFLINE |
+
+The passive replay book is a research view over canonical session-decoded
+events, expressed in ticks and floating quantities for hypothetical queue and
+markout calculations. It is not the authoritative production book and cannot
+be imported in a default live build. `mm-sim`'s book is the independent
+virtual matching world; it must remain distinct from the production book.
+
+## Shared implementation
+
+| Shared owner | Offline consumers | Live consumers | Classification |
+| --- | --- | --- | --- |
+| `crate::hash` | replay, training export, release reports | daemon release-file identity check | KEEP_LIVE; single SHA-256 entry |
+| `Session` | `mm-sim::production_replay` and training export | service driver and adapters | KEEP_LIVE; offline-only observation tap is feature-gated |
+| `mm-core::Engine` and contracts | `mm-sim` replay, calibration/build validation | live service | KEEP_LIVE; one production decision and accounting owner |
+
+## Independent validation implementations
+
+`tools/market-census/l2book.py` remains a Python recording-quality and book
+rebuild tool used by `record_l2.py` and `replay_check.py`. The Rust passive
+replay no longer has its own raw-record parser: it consumes the shared
+`binance_recording::Reader` and production `MarketAdapter`, then keeps a
+floating-point tick/quantity view only for hypothetical queue and markout
+calculations. This view is not a second canonical book. Golden coverage for
+the shared Binance recording path is in `tests/binance_recording_export.rs`.
+The separate `mm-sim::book` is the independent virtual matching world and
+must remain independent to serve as the execution oracle.
+
+### Replay scope and explicit limits
+
+`production_replay::run_generated` currently calls `recording::generate` to
+produce an exogenous Binance-shaped recording, then passes those bytes through
+the same replay loop used for captured data. That loop executes Core commands
+in `mm-sim::recorded::Venue`, whose fills use the L2 front/back queue bound.
+Generated exogenous events are unchanged by strategy orders. This is the
+declared no-impact counterfactual mode; the report does not call its result
+real PnL or generated-world L3 PnL. Hidden queue position, live fees, and
+structural error remain unknown. The separate L3 simulator remains an
+independent market-impact oracle and does not receive production Core Effects.
+
+## Source-size accounting
+
+At baseline `efcc513`, `exchange-connectors` had a normal dependency on
+`mm-sim`. The current `mm-sim/src` contains 24 Rust files and 12,563 physical
+lines, including tests and the standalone simulator CLI; none are in the
+default connector dependency graph. Six offline-only connector modules add
+6,480 physical lines behind `offline-tools`. Together these remove 19,043
+physical Rust source lines from the default live compile graph, including
+comments and test code; this is a source count, not a count of machine
+instructions or non-test Rust statements. In this worktree snapshot,
+`crates/`, `scripts/`, `tools/`, and `deploy/` contain 227 `.rs`, `.py`, `.sh`,
+and `.toml` files with 118,889 physical lines (113,261 Rust lines); these
+counts include tests and fixtures and exclude build output and Git metadata.
+`cargo tree -p exchange-connectors -e normal --no-default-features` and
+`cargo metadata --no-deps --offline` confirm that the default connector does
+not depend on `mm-sim`; `mm-sim` depends on the connector's explicit offline
+interfaces.
+
+## Statistical reports
+
+The shared definitions do not treat different sampling units as interchangeable.
+`mm-core::joint::adverse_selection::block_standard_error` estimates uncertainty
+across time blocks of event-level fills; passive replay uses that same function
+for its per-cell error and its single circular block bootstrap for temporal
+comparisons. `mm-sim::stats` handles independent simulated path outcomes and
+its skew-aware one-sided bounds. `mm-core::joint::statistics::estimate` is for
+independent replicate values used by fitting/economic evidence, while
+`time_rescaling` is a point-process residual diagnostic. Reports name their
+unit, window, and dependence assumption; they are not interchangeable P&L
+confidence intervals.

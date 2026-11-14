@@ -4,7 +4,6 @@ use super::{
     control::{Delivered, Plan},
     controller::{self, Identity},
     qvi::{self, InformationModel},
-    value_cache,
 };
 use crate::{
     Result,
@@ -372,9 +371,6 @@ pub struct Artifact {
     /// evidence ([`Artifact::propagation_model`]); derived, ephemeral.
     #[serde(skip)]
     pub propagation_cache: std::sync::OnceLock<Model>,
-    /// Ephemeral acceleration state; never part of release identity or WAL semantics.
-    #[serde(skip)]
-    pub value_cache: Option<value_cache::ValueCache>,
 }
 /// Û with the gate bound it was solved for (see `Artifact::gated_value`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,7 +460,6 @@ impl Artifact {
             return Ok(cached.clone());
         }
         let identity = Self {
-            value_cache: None,
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
             ..self.clone()
@@ -690,17 +685,13 @@ impl Artifact {
             return Err("expired continuous policy or clock mismatch".into());
         }
         let information = self.information_state(state, delivered)?;
-        // D2 修复：制品语义身份不得随缓存命中/未命中计数而变化。对缓存置空
-        // 后的不可变快照做指纹，使 lookup/insert 无副作用，冷/热缓存与
-        // 禁用缓存产生完全一致的制品身份和安全结论。
+        // Artifact identity excludes ephemeral identity and propagation
+        // memoization; model semantics remain immutable.
         let (artifact_hash, version) = self.identity()?;
         let model = Versioned {
             model: &self.model,
             version: &version,
         };
-        // Every proposal goes through the decision gate. The value cache is
-        // not consulted: its entries cannot carry the paired advantage the
-        // gate needs, and its exact-time key never hit (audit A6).
         let increases_risk = |id: &str| -> Result<bool> {
             Ok(Self::adds_risk(&self.plan_for(
                 information.mode,
@@ -729,8 +720,8 @@ impl Artifact {
                 return Err("receding-horizon review does not advance the kernel clock".into());
             }
         }
-        // D1 修复：缓存命中/未命中必须走同一最终风控门，命中不得提前绕过
-        // increases_risk、mark/health 同步与 contract_hash 检查。
+        // Rebuild the selected plan and apply the same final admission checks
+        // for every decision.
         let plan = match &decision.choice {
             qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => {
                 self.plan_for(information.mode, id, &information, state)?

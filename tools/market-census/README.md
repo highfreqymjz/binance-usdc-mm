@@ -3,7 +3,7 @@
 在允许连接币安的采集主机运行。REST 普查用于筛选产品，逐事件录制用于盘口重建、模型诊断和历史回放。从本目录执行，显式指定产品、数据源和输出目录。
 
 ```sh
-python3 collect.py --venue binance --symbols BTCUSDC --hours 1 --out ./data/census
+python3 collect.py --symbols BTCUSDC --hours 1 --out ./data/census
 python3 record_l2.py --bn BTCUSDC --duration 1h --out ./data/l2
 python3 l2book.py report ./data/l2
 ```

@@ -36,6 +36,7 @@ class InstallTest(unittest.TestCase):
         self.t = t.name
         self.target = os.path.join(self.t, "target")
         script(os.path.join(self.target, "release", "exchange-connectors"), "#!/bin/sh\necho stand-in\n")
+        script(os.path.join(self.target, "release", "exchange-offline"), "#!/bin/sh\necho stand-in\n")
         self.dirs = {k: os.path.join(self.t, k) for k in ("prefix", "units", "etc", "state")}
 
     def install(self, *extra):
@@ -56,7 +57,7 @@ class InstallTest(unittest.TestCase):
         p = self.install()
         self.assertEqual(p.returncode, 0, p.stderr)
         d = self.dirs
-        for f in ("bin/exchange-connectors", "bin/mm-shadow-run", "bin/mm-shadow-stop", "bin/mm-mkconfig.py",
+        for f in ("bin/exchange-connectors", "bin/exchange-offline", "bin/mm-shadow-run", "bin/mm-shadow-stop", "bin/mm-mkconfig.py",
                   "bin/mm-report.py", "bin/mm-preflight.sh", "share/examples/binance-shadow.json", "share/deploy/README.md", "census/collect.py",
                   "census/venues/binance_usdm.py", "share/VERSION"):
             self.assertTrue(os.path.isfile(os.path.join(d["prefix"], f)), f)
@@ -67,8 +68,11 @@ class InstallTest(unittest.TestCase):
         self.assertIn("EnvironmentFile=%s/%%i.env" % d["etc"], unit)
         self.assertIn("User=%s\n" % user(), unit)
         self.assertNotIn("/opt/mm", unit.replace("file:///opt/mm", ""))
-        with open(os.path.join(d["units"], "mm-census@.service")) as f:
-            self.assertIn("--out %s/census" % d["state"], f.read())
+        with open(os.path.join(d["units"], "mm-census.service")) as f:
+            census_unit = f.read()
+        self.assertIn("collect.py --hours ${CENSUS_HOURS} --out %s/census" % d["state"], census_unit)
+        self.assertNotIn("--venue", census_unit)
+        self.assertNotIn("%i", census_unit)
         self.assertTrue(os.path.isdir(os.path.join(d["state"], "census")))
         # The operator's files and data are never touched by a second install.
         env = os.path.join(d["etc"], "shadow.env.example")
@@ -113,11 +117,13 @@ EOF
         report = {"records_per_s": rate, "commit_latency_ms": {"p50": 1.0, "p99": 2.0, "max": 3.0},
                   "fsyncs": {"evidence": 10, "core": 10}}
         self.bin = os.path.join(self.t, "bin", "exchange-connectors")
-        script(self.bin, "#!/bin/sh\necho '%s'\nexit %d\n" % (json.dumps(report), rc))
+        self.offline_bin = os.path.join(self.t, "bin", "exchange-offline")
+        script(self.bin, "#!/bin/sh\necho live\n")
+        script(self.offline_bin, "#!/bin/sh\necho '%s'\nexit %d\n" % (json.dumps(report), rc))
 
     def preflight(self, *extra):
         env = {"PATH": self.path + os.pathsep + os.environ["PATH"]}
-        return subprocess.run(["bash", PREFLIGHT, "--bin", self.bin, "--state-root", self.state, "--skip-smoke",
+        return subprocess.run(["bash", PREFLIGHT, "--bin", self.bin, "--offline-bin", self.offline_bin, "--state-root", self.state, "--skip-smoke",
                                "--gb-per-instance", "0", "--census-gb", "0", *extra],
                               env=env, capture_output=True, text=True)
 

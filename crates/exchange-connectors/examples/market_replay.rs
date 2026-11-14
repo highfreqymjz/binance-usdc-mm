@@ -33,9 +33,7 @@
 //! `reference`, and `obs`: every field of the `Delivered` observation
 //! (ladders as level counts, the top `--levels` levels and a hash of the
 //! whole ladder) or `obs_error` with the production refusal.
-use exchange_connectors::{
-    Venue, execution::Binding, market::MarketAdapter, session::Session, stream,
-};
+use exchange_connectors::{execution::Binding, market::MarketAdapter, session::Session, stream};
 use mm_core::{
     contracts::{SupportDomain, batch_signature, delivered},
     engine::{Config, Engine},
@@ -45,7 +43,6 @@ use mm_core::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    hash::{Hash, Hasher},
     io::{BufRead, BufWriter, Write},
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -55,7 +52,6 @@ type Result<T> = std::result::Result<T, String>;
 
 struct Args {
     mode: String,
-    venue: Venue,
     symbol: String,
     price_decimals: u8,
     quantity_decimals: u8,
@@ -75,7 +71,7 @@ fn parse() -> Result<Args> {
     let mut it = std::env::args().skip(1);
     let mode = it
         .next()
-        .ok_or("usage: market_replay replay|live --venue ... (see source)")?;
+        .ok_or("usage: market_replay replay|live --symbol ... (see source)")?;
     let mut m = BTreeMap::new();
     while let Some(k) = it.next() {
         let v = it.next().ok_or(format!("missing value for {k}"))?;
@@ -88,10 +84,6 @@ fn parse() -> Result<Args> {
     };
     Ok(Args {
         mode,
-        venue: match get("venue")?.as_str() {
-            "binance" => Venue::Binance,
-            _ => return Err("--venue binance".into()),
-        },
         symbol: get("symbol")?,
         price_decimals: num("price-decimals", 0)? as u8,
         quantity_decimals: num("quantity-decimals", 0)? as u8,
@@ -153,11 +145,12 @@ fn decimal(atoms: i64, scale: u8) -> String {
 }
 
 fn ladder_hash<'a>(levels: impl Iterator<Item = (&'a i64, &'a i64)>) -> String {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for (p, q) in levels {
-        (p, q).hash(&mut h);
+    let mut bytes = Vec::new();
+    for (price, quantity) in levels {
+        bytes.extend_from_slice(&price.to_be_bytes());
+        bytes.extend_from_slice(&quantity.to_be_bytes());
     }
-    format!("{:016x}", h.finish())
+    exchange_connectors::hash(&bytes)
 }
 
 /// Field-by-field change counts of the observation across the run.
@@ -335,7 +328,7 @@ impl Replayer {
         let mut mirror = MarketAdapter::new(
             binding.venue,
             binding.contract.identity.clone(),
-            binding.contract.units().clone(),
+            *binding.contract.units(),
             engine.state().config.maximum_book_levels,
         )?;
         mirror.seed_sequence(
@@ -464,7 +457,7 @@ impl Replayer {
         // O(1): the kernel state's maps are persistent.
         let state = self.engine.state().clone();
         let state = &state;
-        let units = state.config.contract.units().clone();
+        let units = *state.config.contract.units();
         let (book_status, reason) = book_state(&self.engine);
         let valid = book_status == "valid";
         let gap = self.was_valid && book_status == "invalid";
@@ -548,7 +541,7 @@ impl Replayer {
             return Ok(());
         };
         let book = &self.engine.state().book;
-        let units = book.units.clone();
+        let units = book.units;
         let n = self.args.sample_levels;
         let row = |(p, q): (&i64, &i64)| {
             json!([
@@ -591,7 +584,7 @@ impl Replayer {
             })
             .collect();
         let summary = json!({
-            "venue": self.args.venue.name(), "symbol": self.args.symbol, "mode": self.args.mode,
+            "venue": "binance", "symbol": self.args.symbol, "mode": self.args.mode,
             "events": self.events, "counts": self.counts,
             "gaps_on_valid_book": self.invalid_reasons, "labels": self.labels,
             "observations": self.fields.observations, "observation_errors": self.obs_errors,
@@ -679,7 +672,6 @@ fn binance_kind(v: &Value, symbol: &str) -> Option<&'static str> {
 }
 
 fn replay(args: Args) -> Result<()> {
-    let venue = args.venue;
     let symbol = args.symbol.clone();
     let mut r = Replayer::new(args)?;
     let stdin = std::io::stdin();
@@ -717,7 +709,7 @@ fn replay(args: Args) -> Result<()> {
                     awaiting = true;
                     held.clear();
                 }
-                "snapshot" if venue == Venue::Binance && mk["s"] == symbol.as_str() => {
+                "snapshot" if mk["s"] == symbol.as_str() => {
                     if !awaiting && r.was_valid {
                         snapshots_unused += 1;
                         continue;
@@ -765,14 +757,12 @@ fn replay(args: Args) -> Result<()> {
             r.apply(index, l.conn, "public", Some(&raw), recv, None, Some(l.w))?;
             continue;
         };
-        match venue {
-            Venue::Binance => match binance_kind(&v, &symbol) {
-                None => skipped_other += 1,
-                Some(kind) => {
-                    let raw = (kind == "public").then_some(raw.as_slice());
-                    r.apply(index, l.conn, kind, raw, recv, None, Some(l.w))?;
-                }
-            },
+        match binance_kind(&v, &symbol) {
+            None => skipped_other += 1,
+            Some(kind) => {
+                let raw = (kind == "public").then_some(raw.as_slice());
+                r.apply(index, l.conn, kind, raw, recv, None, Some(l.w))?;
+            }
         }
     }
     let extra = json!({"unparsed_lines": unparsed, "other_products_skipped": skipped_other,
@@ -785,9 +775,6 @@ fn replay(args: Args) -> Result<()> {
 /// with `private: false`, which reads no credentials) feeding the same
 /// session calls. Only Binance is allowed from this machine.
 fn live(args: Args) -> Result<()> {
-    if args.venue != Venue::Binance {
-        return Err("live capture is restricted to Binance public data".into());
-    }
     let seconds = args.seconds;
     let symbol = args.symbol.clone();
     let mut r = Replayer::new(args)?;
@@ -802,7 +789,7 @@ fn live(args: Args) -> Result<()> {
     let options = stream::Options {
         broker: None,
         gate: None,
-        venue: Venue::Binance,
+        venue: exchange_connectors::Venue::Binance,
         environment: exchange_connectors::Environment::Live,
         symbol,
         timeout_ms: 10_000,

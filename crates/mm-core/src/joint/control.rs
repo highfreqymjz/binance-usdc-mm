@@ -1,8 +1,8 @@
 //! Shared order intents, delivered observations and physical execution semantics.
 use super::market::{OrderKey, Owner};
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use crate::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {

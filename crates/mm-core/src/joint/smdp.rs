@@ -1,9 +1,9 @@
 //! Observable finite semi-Markov reference. Nodes are information states at
 //! physical times, never simulator truth states. A supplied kernel still needs
 //! separate statistical, causal-support, and compression certification.
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use crate::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Branch {

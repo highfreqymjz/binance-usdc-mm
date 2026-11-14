@@ -3,7 +3,7 @@
 
 usage: check-shadow-report.py SUMMARY_JSON RUN_DIR
 
-SUMMARY_JSON is what deploy/bin/mm-report.py --bin wrote for RUN_DIR after two
+SUMMARY_JSON is what deploy/bin/mm-report.py --bin exchange-offline wrote for RUN_DIR after two
 runs of the public shadow service under systemd: a first run, a clean stop, a
 resume and a second clean stop. Prints what it looked at; exits 1 on the first
 expectation that does not hold. Standard library only; reads two files.

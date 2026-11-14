@@ -1,7 +1,7 @@
 //! Binance USDⓈ-M user-data and account examples from the official
 //! documentation (fixtures/binance/README.md). Offline: no network, no
 //! credentials. Documentation samples only; not verified against the venue.
-use exchange_connectors::{execution::Binding, history_facts, private, reconcile, stream};
+use exchange_connectors::{binance_history_facts, execution::Binding, private, reconcile, stream};
 use serde_json::{Value, json};
 
 macro_rules! fixture {
@@ -126,7 +126,8 @@ fn account_v3(position: &str) -> Value {
 fn account_cash_is_the_settlement_wallet_not_the_isolated_wallet() {
     let b = binding();
     let account = serde_json::to_vec(&account_v3("30")).unwrap();
-    let o = exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).unwrap();
+    let o = exchange_connectors::binance_account::decode(&b, &account, &position_risk("BTCUSDC"))
+        .unwrap();
     assert_eq!(o.position, 30_000);
     // USDC walletBalance 103.12345678 to 4 decimals: 103.1235, one atom off.
     assert_eq!(o.wallet, 1_031_235);
@@ -142,13 +143,13 @@ fn account_cash_is_the_settlement_wallet_not_the_isolated_wallet() {
     let mut isolated: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
     isolated[0]["isolatedWallet"] = json!("1.23456789");
     let isolated = serde_json::to_vec(&isolated).unwrap();
-    let o = exchange_connectors::account::decode(&b, &account, &isolated).unwrap();
+    let o = exchange_connectors::binance_account::decode(&b, &account, &isolated).unwrap();
     assert_eq!(o.position_equity, Some(12_345 + 7_642));
     // An open position without its isolated wallet is refused.
     let mut missing: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
     missing[0].as_object_mut().unwrap().remove("isolatedWallet");
     let missing = serde_json::to_vec(&missing).unwrap();
-    assert!(exchange_connectors::account::decode(&b, &account, &missing).is_err());
+    assert!(exchange_connectors::binance_account::decode(&b, &account, &missing).is_err());
     // No settlement asset, or two rows of it: refused.
     for assets in [
         json!([]),
@@ -158,7 +159,10 @@ fn account_cash_is_the_settlement_wallet_not_the_isolated_wallet() {
         let mut a = account_v3("30");
         a["assets"] = assets;
         let a = serde_json::to_vec(&a).unwrap();
-        assert!(exchange_connectors::account::decode(&b, &a, &position_risk("BTCUSDC")).is_err());
+        assert!(
+            exchange_connectors::binance_account::decode(&b, &a, &position_risk("BTCUSDC"))
+                .is_err()
+        );
     }
 }
 
@@ -171,7 +175,7 @@ fn an_idle_account_with_no_position_rows_is_flat() {
     let mut account = account_v3("0");
     account["positions"] = json!([]);
     let account = serde_json::to_vec(&account).unwrap();
-    let o = exchange_connectors::account::decode(&b, &account, b"[]").unwrap();
+    let o = exchange_connectors::binance_account::decode(&b, &account, b"[]").unwrap();
     assert_eq!(
         (o.position, o.wallet, o.equivalent_cash),
         (0, 1_031_235, 1_031_235)
@@ -181,10 +185,13 @@ fn an_idle_account_with_no_position_rows_is_flat() {
     let mut flat: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
     flat[0]["positionAmt"] = json!("0");
     let flat = serde_json::to_vec(&flat).unwrap();
-    let f = exchange_connectors::account::decode(&b, &account, &flat).unwrap();
+    let f = exchange_connectors::binance_account::decode(&b, &account, &flat).unwrap();
     assert_eq!((f.position, f.equivalent_cash), (0, 1_031_235));
     // A position on another symbol is still refused.
-    assert!(exchange_connectors::account::decode(&b, &account, &position_risk("ETHUSDC")).is_err());
+    assert!(
+        exchange_connectors::binance_account::decode(&b, &account, &position_risk("ETHUSDC"))
+            .is_err()
+    );
 }
 
 #[test]
@@ -196,7 +203,7 @@ fn account_v3_without_mode_fields_is_valued_from_position_risk() {
         .as_array_mut()
         .unwrap()
         .push(json!({"symbol": "ETHUSDC", "positionSide": "BOTH", "positionAmt": "0"}));
-    let observation = exchange_connectors::account::decode(
+    let observation = exchange_connectors::binance_account::decode(
         &b,
         &serde_json::to_vec(&account).unwrap(),
         &position_risk("BTCUSDC"),
@@ -212,7 +219,8 @@ fn account_v3_without_mode_fields_is_valued_from_position_risk() {
         account["positions"] = positions;
         let account = serde_json::to_vec(&account).unwrap();
         assert!(
-            exchange_connectors::account::decode(&b, &account, &position_risk("BTCUSDC")).is_err()
+            exchange_connectors::binance_account::decode(&b, &account, &position_risk("BTCUSDC"))
+                .is_err()
         );
     }
 }
@@ -234,7 +242,7 @@ fn documented_account_and_symbol_config_are_checked_for_supported_modes() {
         v[0]["isAutoAddMargin"] = json!(auto);
         serde_json::to_vec(&v).unwrap()
     };
-    let mode = |a: &[u8], s: &[u8]| exchange_connectors::account::binance_mode(&b, a, s);
+    let mode = |a: &[u8], s: &[u8]| exchange_connectors::binance_account::binance_mode(&b, a, s);
     // As documented: dualSidePosition true (hedge mode) and CROSSED margin.
     assert!(
         mode(
@@ -282,7 +290,7 @@ fn income_row(kind: &str, amount: &str, symbol: &str) -> Value {
 
 fn cash_facts(rows: &[Value]) -> exchange_connectors::Result<Vec<(String, i128, i128)>> {
     use mm_core::input::Fact;
-    Ok(history_facts::cash(&binding(), rows)?
+    Ok(binance_history_facts::cash(&binding(), rows)?
         .into_iter()
         .map(|f| match f {
             Fact::Cash {
@@ -304,7 +312,7 @@ fn the_documented_income_example_moves_no_usdc_wallet() {
 
 #[test]
 fn every_documented_income_type_is_classified() {
-    use history_facts::{BINANCE_INCOME_TYPES, IncomeClass};
+    use binance_history_facts::{BINANCE_INCOME_TYPES, IncomeClass};
     assert_eq!(BINANCE_INCOME_TYPES.len(), 23);
     for (kind, class) in BINANCE_INCOME_TYPES {
         let facts = cash_facts(&[income_row(kind, "-0.37500000", "BTCUSDC")]).unwrap();
@@ -354,7 +362,8 @@ fn transfers_are_capital_and_rebates_are_trading_income() {
         ("FUNDING_FEE", false),
     ] {
         let facts =
-            history_facts::cash(&binding(), &[income_row(kind, "1.00000000", "BTCUSDC")]).unwrap();
+            binance_history_facts::cash(&binding(), &[income_row(kind, "1.00000000", "BTCUSDC")])
+                .unwrap();
         match &facts[..] {
             [Fact::Cash { capital: c, .. }] => assert_eq!(*c, capital, "{kind}"),
             other => panic!("{kind}: {other:?}"),
@@ -390,9 +399,9 @@ fn an_undocumented_income_type_still_stops_recovery() {
 
 #[test]
 fn income_history_is_read_for_every_symbol() {
-    let pager = exchange_connectors::history::Pager::new(
+    let pager = exchange_connectors::binance_history::Pager::new(
         binding(),
-        exchange_connectors::history::Kind::Cash,
+        exchange_connectors::binance_history::Kind::Cash,
         1,
         2,
         3,
@@ -408,7 +417,7 @@ fn income_history_is_read_for_every_symbol() {
 /// close with realized PnL and a maker rebate, a fee finer than the money
 /// unit, a reduce through zero (the entry resets to the flip price), a
 /// funding fee and a first API rebate finer than the money unit, the last
-/// two booked through `history_facts::cash` from income rows.
+/// two booked through `binance_history_facts::cash` from income rows.
 ///
 /// The venue side is our model of the documented fields, not a documented
 /// example: Account-Information-V3 / ACCOUNT_UPDATE say the wallet balance
@@ -447,7 +456,7 @@ fn equivalent_cash_tracks_the_ledger_through_pnl_funding_and_rebates() {
         let mut risk: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
         risk[0]["positionAmt"] = json!(amount);
         risk[0]["entryPrice"] = json!(entry);
-        let o = exchange_connectors::account::decode(
+        let o = exchange_connectors::binance_account::decode(
             &b,
             &serde_json::to_vec(&account).unwrap(),
             &serde_json::to_vec(&risk).unwrap(),
@@ -526,7 +535,7 @@ fn equivalent_cash_tracks_the_ledger_through_pnl_funding_and_rebates() {
     let mut risk: Value = serde_json::from_slice(&position_risk("BTCUSDC")).unwrap();
     risk[0]["positionAmt"] = json!("-0.006");
     risk[0]["entryPrice"] = json!("64000");
-    let o = exchange_connectors::account::decode(
+    let o = exchange_connectors::binance_account::decode(
         &b,
         &serde_json::to_vec(&account).unwrap(),
         &serde_json::to_vec(&risk).unwrap(),

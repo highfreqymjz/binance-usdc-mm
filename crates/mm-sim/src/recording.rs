@@ -43,6 +43,12 @@ pub struct Recording {
     pub public: Vec<u8>,
     pub market: Vec<u8>,
     pub report: Report,
+    /// L3 venue state after warmup, preserved for the generated execution
+    /// adapter. The current production replay still uses `recorded::Venue`.
+    pub initial_venue: Venue,
+    /// Exogenous events in deterministic venue-time order, preserved so a
+    /// generated L3 execution adapter can replay them alongside Core commands.
+    pub market_events: Vec<(SimTime, Exogenous)>,
 }
 
 fn decimal(atoms: i128, scale: u8) -> Result<String> {
@@ -223,7 +229,7 @@ fn mark_frame(
 }
 
 /// Produce a bounded deterministic Binance-format public recording. The
-/// caller passes these bytes to `exchange_connectors::sim_replay::run`, so
+/// caller passes these bytes to `mm_sim::production_replay::run`, so
 /// generated and captured markets share the exact production decode/session
 /// and decision/admission/execution path.
 pub fn generate(spec: &Spec, symbol: &str) -> Result<Recording> {
@@ -256,13 +262,18 @@ pub fn generate(spec: &Spec, symbol: &str) -> Result<Recording> {
         }
     }
     venue.advance(SimTime(spec.warmup_ns))?;
+    let initial_venue = venue.clone();
+    let mut market_events = Vec::new();
+    let mut event_tape_bytes = serde_json::to_vec(&initial_venue)
+        .map_err(|e| e.to_string())?
+        .len() as u64;
 
     let mut public = Vec::new();
     let mut market = Vec::new();
     let mut seq = 100u64;
     write_snapshot(&mut public, symbol, &venue, spec.units, seq)?;
     mark_frame(&mut market, symbol, &venue, spec.units, venue.time.0)?;
-    if public.len() as u64 + market.len() as u64 > spec.maximum_bytes {
+    if public.len() as u64 + market.len() as u64 + event_tape_bytes > spec.maximum_bytes {
         return Err("generated recording exceeded maximum_bytes".into());
     }
     let mut previous_bid = level_map(&venue, crate::book::Side::Bid);
@@ -282,6 +293,18 @@ pub fn generate(spec: &Spec, symbol: &str) -> Result<Recording> {
         if work_events > spec.maximum_events {
             return Err("generated market exceeded maximum_events".into());
         }
+        let tape_event = (applied.time, applied.event.clone());
+        event_tape_bytes = event_tape_bytes
+            .checked_add(
+                serde_json::to_vec(&tape_event)
+                    .map_err(|e| e.to_string())?
+                    .len() as u64,
+            )
+            .ok_or("generated event tape size overflow")?;
+        if public.len() as u64 + market.len() as u64 + event_tape_bytes > spec.maximum_bytes {
+            return Err("generated recording and L3 event tape exceeded maximum_bytes".into());
+        }
+        market_events.push(tape_event);
         let now = applied.time.0;
         let bid = level_map(&venue, crate::book::Side::Bid);
         let ask = level_map(&venue, crate::book::Side::Ask);
@@ -352,13 +375,15 @@ pub fn generate(spec: &Spec, symbol: &str) -> Result<Recording> {
             mark_frame(&mut market, symbol, &venue, spec.units, now)?;
             market_frames += 1;
         }
-        if public.len() as u64 + market.len() as u64 > spec.maximum_bytes {
+        if public.len() as u64 + market.len() as u64 + event_tape_bytes > spec.maximum_bytes {
             return Err("generated recording exceeded maximum_bytes".into());
         }
     }
     Ok(Recording {
         public,
         market,
+        initial_venue,
+        market_events,
         report: Report {
             process: spec.process_name().into(),
             seed: spec.seed,

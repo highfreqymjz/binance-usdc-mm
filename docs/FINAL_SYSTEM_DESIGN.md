@@ -1075,7 +1075,7 @@ WAL/checkpoint带schema与身份，保存来源epoch/游标、账务与成交/�
 |---|---|---|
 | Q0 目标与事实合同 | 状态/单位、奖励、风险、边界、能力/数据字典 | 会计反例、风险/退出语义、来源与缺口明确；未配置风险不推定授权 |
 | Q1 联合过程与观测 | Hawkes、共同 marks/队列、延迟、观测和推断 | 同一核生成/似然/过滤一致；公开数据开始校准；不可识别部分列明 |
-| Q2 控制与数值 | 离线有界 Bellman/继续价值构建、线上有限候选、唯一 Proposal | 枚举/解析反例、冷/热缓存与重放一致、物理终点/误差/期限验证 |
+| Q2 控制与数值 | 离线有界 Bellman/继续价值构建、线上有限候选、唯一 Proposal | 枚举/解析反例、提案身份与 WAL 重放一致、物理终点/误差/期限验证 |
 | Q3 真实执行校准 | 公共＋自有生命周期证据、冻结发布包与受限配置 | 执行闭环验收后授权实验；离线检查时间外价值、尾部和动作支持 |
 | Q4 经济与容量 | 连续账户报告、基准/消融、规模和故障评估 | 费用后净收益及增量有证据，风险合格；未通过不得扩大规模 |
 
@@ -1188,7 +1188,7 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 
 | 问题 | 必须实现的解决办法 | 关闭证据 / owner |
 |---|---|---|
-| D1/D2 缓存与身份 | 首版禁用动作缓存；不可变语义 hash；所有路径统一验证 | 三个反例、冷/热/无缓存和重放等价，F/E |
+| D1/D2 缓存与身份 | 首版不实现动作缓存；不可变语义 hash；每次提案均经过统一决策门和最终准入 | 重复提案身份稳定、最终准入拒绝反例、WAL 重放等价，F/E |
 | D3 调度与阻塞 | 有界事件批次＋期限调度；有界 I/O worker，持久准入后发送 | 持续行情/慢 REST/租约与撤险并发故障测试，C/E |
 | D4 时间失真 | 分离 receive/apply/decision/send；保留实际到达顺序 | 人为积压不改原接收时间，C/D/E |
 | D5 观测桥 | 只读 canonical 状态；完整联合观测；mark 分离；自动接线 | 多档删档、多事件、私有成交、断档及端到端回放，D/F/E |
@@ -1214,7 +1214,7 @@ crate 是代码所有权与依赖边界，不是把同一算法复制到多个�
 | `exchange-connectors` | Binance WebSocket/REST、鉴权、协议解码/编码、交易所规则与能力映射、原始证据和网络传输、账户/订单/费用查询、真实执行 I/O；启动/连接/关闭及 I/O 生命周期调度；将外部证据送入 Core 并将 Core Effects 送往真实端点的接线 | 自己的经济策略、库存/报价决策、订单账本或订单 FSM、队列后验、Core 风险状态机；把 ACK 当作订单终态；自行推断成交或取消成功 |
 | `mm-sim` | 市场事件生成器、独立虚拟 L3 撮合与隐藏竞争者真值、虚拟交易所账户/网络、历史回放调度、虚拟时钟、故障注入、实验编排与评价 | 生产 QVI、生产订单 FSM、生产库存/账务/风险逻辑、简化版生产策略或第二套 Canonical Book；替 Core 接受 Proposal 并直接改 Core 仓位 |
 
-依赖方向为 `mm-core` ← `exchange-connectors` ← `mm-sim`；`mm-sim` 可直接依赖 `mm-core` 的公开合同。Core 不依赖任何 connector 或 simulator。Connector 可以被模拟传输复用，但不反向依赖 `mm-sim`。从 `exchange-connectors/src/sim_replay.rs` 一类位置迁移闭环实验时，将市场/实验调度、反事实撮合和评价迁至 `mm-sim`；通用 Session 接线、事实归一化、核心状态推进仍复用既有唯一实现，禁止复制迁移。
+依赖方向为 `mm-core` ← `exchange-connectors` ← `mm-sim`；`mm-sim` 可直接依赖 `mm-core` 的公开合同。Core 不依赖任何 connector 或 simulator。Connector 可以被模拟传输复用，但不反向依赖 `mm-sim`。闭环实验和 `production_replay` 归 `mm-sim` 所有；它复用 connector 的通用 Session 接线、Binance 录制解码和 Core 状态推进，不复制这些实现。市场/实验调度、反事实撮合和评价由 `mm-sim` 拥有。
 
 ### 17.2 One Core：三个运行模式共享完整反应器
 
@@ -1273,6 +1273,7 @@ Core step 按合同校验并提交事实、更新 Canonical 状态/WAL、推进 
 | core `contracts/risk/orders/ledger/safety/actions` | 精确财富、硬风险、命令/订单FSM和独立应急；经济动作选择仍唯一 |
 | core `journal/request_budget/service/fencing/handoff/recovery` | 持久门、预算状态、独占发送许可、完整恢复和重放；不依赖具体交易所 |
 | `mm-sim` | 独立市场真值、虚拟执行/账户/网络、时钟/故障和实验编排；所有 Core 决策与状态通过 Core 公共合同 |
+| `mm-sim::production_replay` | 历史/生成输入闭环调度；复用 connector reader、Adapter、Session 和 Core；不提供第二控制器 |
 | core `joint::{observed_training, compile, qvi, numeric, evidence, job}`；connector `release_calibration` 与 CLI `calibrate-release` / `build-release` / `verify-release` | 一个离线拟合编排和正式发布链；`core-model job` 负责评分/诊断/参考，不能在实盘反应器做全域求解 |
 | core `joint` 中过程/过滤、控制/继续价值/缓存/证书及engine决策路径 | 固定发布模型的增量信念和有限候选；统一奖励/误差/风控检查 |
 | tests、CI、依赖清单/lockfile、README/示例/状态 | 独立一致性/故障/模拟接口/工程检查 |

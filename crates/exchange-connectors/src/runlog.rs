@@ -253,7 +253,7 @@ impl Reason {
         let r = reason.to_ascii_lowercase();
         let has = |s: &str| r.contains(s);
         // A planned rotation is no failure; its text names the connection.
-        if reason == crate::stream::CONNECTION_LIFETIME {
+        if reason == crate::stream::BINANCE_CONNECTION_LIFETIME_REASON {
             Self::ConnectionRotated
         // Typed egress outcomes first: their text also names the handshake.
         } else if has("compliance halt") {

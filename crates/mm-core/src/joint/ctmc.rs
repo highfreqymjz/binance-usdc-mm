@@ -7,9 +7,9 @@ use super::{
     hawkes::{EventKind, Mark, Memory, Parameters},
     market::{Cancellation, Market, OrderKey},
 };
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use crate::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FrozenEvent {

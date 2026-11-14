@@ -701,8 +701,7 @@ impl State {
         let ledger = Ledger::with_contract(&config.contract, config.initial_cash)?;
         let requests = config.requests.clone();
         let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
-        let book =
-            crate::facts::Book::new(config.contract.units().clone(), config.maximum_book_levels)?;
+        let book = crate::facts::Book::new(*config.contract.units(), config.maximum_book_levels)?;
         Ok(Self {
             official_mark: None,
             reference_price: None,

@@ -3039,7 +3039,11 @@ impl<'a, M: InformationModel> Gated<'a, M> {
             return Err("restricted value of another model or mesh".into());
         }
         Ok(Self {
-            version: model.version()?,
+            // Admissions are evaluated against these released value tables.
+            // Error estimation may rebuild the physical model on a wider
+            // numerical mesh; that must not change the identity expected by
+            // `ValueFunction::value` for the released tables.
+            version: value.model_version.clone(),
             model,
             value,
             restricted,
@@ -3173,7 +3177,7 @@ impl<'a, M: InformationModel> Gated<'a, M> {
 }
 impl<M: InformationModel> InformationModel for Gated<'_, M> {
     fn version(&self) -> Result<String> {
-        self.model.version()
+        Ok(self.version.clone())
     }
     fn viable(&self, time: f64, state: &State, terminal: bool) -> Result<bool> {
         self.model.viable(time, state, terminal)

@@ -106,7 +106,7 @@ pub enum IncomeClass {
 /// spelling as documented, including `DELIVERED_SETTELMENT`), and how it is
 /// booked. The page documents the names only, not what each one is; the
 /// classes follow the names. A row in the settlement asset changes that
-/// asset's `walletBalance`, which `account::decode` compares with the
+/// asset's `walletBalance`, which `binance_account::decode` compares with the
 /// ledger, so every class but `FromTrades` is booked as cash; if a class is
 /// wrong, the amounts disagree and recovery stops for reconciliation. A type
 /// not listed here stops recovery.

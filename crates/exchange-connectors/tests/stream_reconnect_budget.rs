@@ -11,7 +11,7 @@
 use exchange_connectors::{
     Environment, Venue, network,
     rest::Response,
-    stream::{self, CONNECTION_LIFETIME, Clock, Options, Record, Restart, Tuning},
+    stream::{self, BINANCE_CONNECTION_LIFETIME_REASON, Clock, Options, Record, Restart, Tuning},
 };
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
@@ -282,7 +282,7 @@ fn two_hundred_planned_rotations_never_exhaust_the_budget() {
     assert!(
         run.disconnects
             .iter()
-            .all(|(_, reason)| reason == CONNECTION_LIFETIME)
+            .all(|(_, reason)| reason == BINANCE_CONNECTION_LIFETIME_REASON)
     );
     assert_monotonic(&run);
 }

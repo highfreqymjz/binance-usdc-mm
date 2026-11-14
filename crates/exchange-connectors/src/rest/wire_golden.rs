@@ -16,8 +16,8 @@
 //! traffic. Not verified against the real venue.
 use super::*;
 use crate::{
+    binance_history::{Kind as History, Pager},
     execution::{Binding, WireRequest, prepare},
-    history::{Kind as History, Pager},
     service::deadman_request,
 };
 use hmac::{Hmac, Mac};

@@ -211,7 +211,7 @@ impl Book {
         {
             return Err("stale canonical snapshot".into());
         }
-        let mut next = Self::new(self.units.clone(), self.maximum_levels)?;
+        let mut next = Self::new(self.units, self.maximum_levels)?;
         next.epoch = snapshot.epoch;
         next.sequence = snapshot.sequence;
         next.receive_ns = snapshot.receive_ns;
@@ -475,7 +475,7 @@ mod delta_equivalence_tests {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut errors = 0;
         for epoch in 1..=40u64 {
-            let mut a = Book::new(units.clone(), 120).unwrap();
+            let mut a = Book::new(units, 120).unwrap();
             snapshot(&mut a, epoch, &mut rng);
             let mut b = a.clone();
             for _ in 0..400 {

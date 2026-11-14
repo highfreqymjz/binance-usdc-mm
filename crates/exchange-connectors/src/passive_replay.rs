@@ -1,10 +1,9 @@
 //! Offline replay of a `tools/market-census/record_l2.py` recording with
-//! recording with hypothetical passive orders (audits C3 and A7). Never
+//! hypothetical passive orders (audits C3 and A7). Never
 //! connects, authenticates or sends.
 //!
-//! The book rebuild and the queue estimate are a line-by-line port of
-//! `tools/market-census/l2book.py` (`BNReplay`, `QueueEstimate`) with the
-//! same deliberately unfavourable assumptions:
+//! The hypothetical queue estimate follows the deliberately unfavourable
+//! assumptions used by `tools/market-census/l2book.py`:
 //!
 //! - Our order is hypothetical: it is not in the feed and changes nobody's
 //!   behaviour (no queue position of ours, no market impact). Every result
@@ -33,58 +32,7 @@ use crate::Result;
 use mm_core::Units;
 use mm_core::joint::adverse_selection::{Bins, CellKey, Sample};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet, VecDeque};
-
-/// Book trades (block and termination trades do not execute
-/// against the book).
-const BOOK_TRADE_TYPES: [&str; 2] = ["fill", "liquidation"];
-
-#[derive(Debug, Deserialize)]
-struct Line {
-    c: Option<u64>,
-    w: Option<u64>,
-    mk: Option<String>,
-    s: Option<String>,
-    r: Option<Msg>,
-    rs: Option<String>,
-}
-#[derive(Debug, Deserialize)]
-struct Level {
-    price: f64,
-    qty: f64,
-}
-#[derive(Debug, Deserialize)]
-struct TradeRow {
-    product_id: Option<String>,
-    price: f64,
-    qty: f64,
-    side: Option<String>,
-    uid: Option<String>,
-    seq: Option<u64>,
-    time: Option<u64>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-}
-#[derive(Debug, Deserialize)]
-struct Msg {
-    event: Option<String>,
-    feed: Option<String>,
-    product_id: Option<String>,
-    seq: Option<u64>,
-    side: Option<String>,
-    price: Option<f64>,
-    qty: Option<f64>,
-    timestamp: Option<u64>,
-    time: Option<u64>,
-    uid: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    bids: Option<Vec<Level>>,
-    asks: Option<Vec<Level>>,
-    trades: Option<Vec<TradeRow>>,
-    #[serde(rename = "markPrice")]
-    mark_price: Option<f64>,
-}
+use std::collections::{BTreeMap, VecDeque};
 
 /// One replay event of the chosen symbol.
 #[derive(Debug, Clone, PartialEq)]
@@ -155,259 +103,6 @@ impl Book {
     }
 }
 
-/// Rebuilds one symbol's book from Binance recording lines (`BNReplay`).
-pub struct Replay {
-    symbol: String,
-    tick: f64,
-    pub book: Book,
-    pub valid: bool,
-    seq: Option<u64>,
-    uids: HashSet<String>,
-    uid_order: VecDeque<String>,
-    clock: u64,
-    pub stats: BTreeMap<String, u64>,
-}
-impl Replay {
-    pub fn new(symbol: &str, tick: f64) -> Result<Self> {
-        if !(tick > 0.0 && tick.is_finite()) {
-            return Err("invalid tick".into());
-        }
-        Ok(Self {
-            symbol: symbol.into(),
-            tick,
-            book: Book::default(),
-            valid: false,
-            seq: None,
-            uids: HashSet::new(),
-            uid_order: VecDeque::new(),
-            clock: 0,
-            stats: BTreeMap::new(),
-        })
-    }
-    fn ticks(&self, price: f64) -> Result<i64> {
-        let x = price / self.tick;
-        let r = x.round();
-        if (x - r).abs() > 1e-6 {
-            return Err(format!("price {price} is not on the tick {}", self.tick));
-        }
-        Ok(r as i64)
-    }
-    fn count(&mut self, key: &str) {
-        *self.stats.entry(key.into()).or_default() += 1;
-    }
-    fn stamp(&mut self, t: Option<u64>) -> u64 {
-        if let Some(t) = t {
-            self.clock = self.clock.max(t);
-        }
-        self.clock
-    }
-    fn new_uid(&mut self, uid: &Option<String>) -> bool {
-        let Some(u) = uid else {
-            return true;
-        };
-        if !self.uids.insert(u.clone()) {
-            return false;
-        }
-        self.uid_order.push_back(u.clone());
-        if self.uid_order.len() > 500_000
-            && let Some(old) = self.uid_order.pop_front()
-        {
-            self.uids.remove(&old);
-        }
-        true
-    }
-    /// Events of one recording line (several for a trade snapshot).
-    pub fn line(&mut self, text: &str) -> Result<Vec<Stamped>> {
-        if text.trim().is_empty() {
-            return Ok(vec![]);
-        }
-        // Cheap filter: another product's message.
-        if let Some(i) = text.find("\"product_id\":\"") {
-            let rest = &text.as_bytes()[i + 14..];
-            let symbol = self.symbol.as_bytes();
-            let ours = rest.starts_with(symbol) && rest.get(symbol.len()) == Some(&b'"');
-            if !ours && !text.contains("trade_snapshot") {
-                return Ok(vec![]);
-            }
-        }
-        let Ok(line) = serde_json::from_str::<Line>(text) else {
-            self.count("unparsable_line");
-            return Ok(vec![]);
-        };
-        let rx = line.w.unwrap_or(0) / 1_000_000;
-        let _ = line.c;
-        if let Some(marker) = &line.mk {
-            let event = match marker.as_str() {
-                "connect" | "disconnect" | "clock_jump" | "gap" | "crashed" => {
-                    if marker == "disconnect" && text.contains("\"reason\":\"stop\"") {
-                        Some(Event::End)
-                    } else {
-                        Some(Event::Invalid)
-                    }
-                }
-                "resync" if line.s.as_deref() == Some(&self.symbol) => Some(Event::Invalid),
-                "end" => Some(Event::End),
-                _ => None,
-            };
-            return Ok(match event {
-                Some(e) => {
-                    if matches!(e, Event::Invalid | Event::End) {
-                        self.valid = false;
-                        self.seq = None;
-                    }
-                    self.count(&format!("marker_{marker}"));
-                    let t = self.clock;
-                    vec![Stamped { t, rx, event: e }]
-                }
-                None => vec![],
-            });
-        }
-        let msg = match (line.r, line.rs) {
-            (Some(m), _) => m,
-            (None, Some(s)) => match serde_json::from_str::<Msg>(&s) {
-                Ok(m) => m,
-                Err(_) => {
-                    self.count("unparsable_message");
-                    return Ok(vec![]);
-                }
-            },
-            _ => return Ok(vec![]),
-        };
-        if msg.event.is_some() {
-            return Ok(vec![]);
-        }
-        let Some(feed) = msg.feed.as_deref() else {
-            return Ok(vec![]);
-        };
-        let ours = msg.product_id.as_deref() == Some(&self.symbol);
-        match feed {
-            "book" if ours => {
-                self.count("deltas");
-                if !self.valid {
-                    self.count("deltas_skipped");
-                    return Ok(vec![]);
-                }
-                let expected = self.seq.map(|s| s + 1);
-                if msg.seq.is_none() || msg.seq != expected {
-                    self.valid = false;
-                    self.count("gaps");
-                    let t = self.stamp(msg.timestamp);
-                    return Ok(vec![Stamped {
-                        t,
-                        rx,
-                        event: Event::Invalid,
-                    }]);
-                }
-                self.seq = msg.seq;
-                let side = match msg.side.as_deref() {
-                    Some("buy") => 1,
-                    Some("sell") => -1,
-                    _ => return Err("book delta without side".into()),
-                };
-                let price = self.ticks(msg.price.ok_or("book delta without price")?)?;
-                let qty = msg.qty.ok_or("book delta without qty")?;
-                let old = self.book.set(side, price, qty);
-                let t = self.stamp(msg.timestamp);
-                Ok(vec![Stamped {
-                    t,
-                    rx,
-                    event: Event::Delta(side, price, qty, old),
-                }])
-            }
-            "book_snapshot" if ours => {
-                self.count("snapshots");
-                let mut book = Book::default();
-                for (side, levels) in [(1, &msg.bids), (-1, &msg.asks)] {
-                    for l in levels.iter().flatten() {
-                        if l.qty > 0.0 {
-                            let p = self.ticks(l.price)?;
-                            book.set(side, p, l.qty);
-                        }
-                    }
-                }
-                self.book = book;
-                self.valid = true;
-                self.seq = msg.seq;
-                let t = self.stamp(msg.timestamp);
-                Ok(vec![Stamped {
-                    t,
-                    rx,
-                    event: Event::Snapshot,
-                }])
-            }
-            "trade" | "trade_snapshot" => {
-                let snapshot = feed == "trade_snapshot";
-                let mut rows: Vec<TradeRow> = if snapshot {
-                    msg.trades.unwrap_or_default()
-                } else if ours {
-                    vec![TradeRow {
-                        product_id: msg.product_id.clone(),
-                        price: msg.price.ok_or("trade without price")?,
-                        qty: msg.qty.ok_or("trade without qty")?,
-                        side: msg.side.clone(),
-                        uid: msg.uid.clone(),
-                        seq: msg.seq,
-                        time: msg.time,
-                        kind: msg.kind.clone(),
-                    }]
-                } else {
-                    vec![]
-                };
-                if snapshot {
-                    rows.retain(|r| {
-                        r.product_id.as_deref().or(msg.product_id.as_deref()) == Some(&self.symbol)
-                    });
-                    rows.sort_by_key(|r| r.seq.unwrap_or(0));
-                }
-                let mut out = Vec::new();
-                for r in rows {
-                    if !self.new_uid(&r.uid) {
-                        self.count("duplicate_trades");
-                        continue;
-                    }
-                    self.count("trades");
-                    let taker = match r.side.as_deref() {
-                        Some("buy") => 1,
-                        Some("sell") => -1,
-                        _ => continue,
-                    };
-                    let price = self.ticks(r.price)?;
-                    let t = self.stamp(r.time);
-                    out.push(Stamped {
-                        t,
-                        rx,
-                        event: Event::Trade {
-                            price,
-                            qty: r.qty,
-                            taker,
-                            // As l2book.py: an untyped trade counts.
-                            book_trade: r
-                                .kind
-                                .as_deref()
-                                .is_none_or(|k| BOOK_TRADE_TYPES.contains(&k)),
-                            snapshot,
-                        },
-                    });
-                }
-                Ok(out)
-            }
-            "ticker" if ours => {
-                let Some(mark) = msg.mark_price else {
-                    return Ok(vec![]);
-                };
-                // Ticker times do not move the book clock.
-                let t = self.clock;
-                Ok(vec![Stamped {
-                    t,
-                    rx,
-                    event: Event::Mark(mark / self.tick),
-                }])
-            }
-            _ => Ok(vec![]),
-        }
-    }
-}
-
 /// A replayed event stream with the book it maintains: a recording
 pub trait Feed {
     /// Events of the next input unit (a recording line or record); `None`
@@ -426,8 +121,9 @@ pub trait Feed {
 /// (quantities), updated from the decoded facts only; every snapshot
 /// replaces it with the canonical book.
 ///
-/// Event clock: the venue's transaction time `T` of depth updates,
-/// aggregate trades and snapshots, made monotonic (running maximum); mark
+/// Event clock: the venue's transaction time `T` of depth updates and
+/// aggregate trades, made monotonic (running maximum); snapshots retain the
+/// current event clock because REST snapshots have no transaction time; mark
 /// prices take the clock as it stands. Aggregate trades fill and advance
 /// queues by their non-RPI quantity `nq` (RPI orders are not in the
 /// visible book; the conservative choice), the total `q` when absent.
@@ -447,7 +143,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
         let adapter = crate::market::MarketAdapter::new(
             crate::Venue::Binance,
             crate::binance_recording::identity(symbol),
-            units.clone(),
+            units,
             1_000_000,
         )?;
         Ok(Self {
@@ -501,20 +197,6 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
             book.asks.insert(self.ticks(*p), self.quantity(*q));
         }
         self.book = book;
-    }
-    fn stamp(&mut self, raw: &[u8], key: &str) -> u64 {
-        let ms = std::str::from_utf8(raw).ok().and_then(|text| {
-            let at = text.find(key)? + key.len();
-            let rest = &text[at..];
-            let end = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            rest[..end].parse::<u64>().ok()
-        });
-        if let Some(ms) = ms {
-            self.clock = self.clock.max(ms);
-        }
-        self.clock
     }
 }
 impl<P: std::io::BufRead, M: std::io::BufRead> Feed for BinanceFeed<P, M> {
@@ -608,7 +290,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
                     match fact {
                         mm_core::input::Fact::BookSnapshot(_) => {
                             self.count("snapshots");
-                            let t = self.stamp(&raw, "\"T\":");
+                            let t = self.clock;
                             self.mirror();
                             out.push(Stamped {
                                 t,
@@ -618,7 +300,9 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
                         }
                         mm_core::input::Fact::BookDelta(d) => {
                             self.count("deltas");
-                            let t = self.stamp(&raw, "\"T\":");
+                            let depth = crate::protocol::DepthDelta::parse(&raw)?;
+                            let t = self.clock.max(depth.transaction_ms);
+                            self.clock = t;
                             for (side, levels) in [(1i8, &d.bids), (-1i8, &d.asks)] {
                                 for l in levels {
                                     let price = self.ticks(l.price);
@@ -1085,10 +769,7 @@ pub fn sample(
     market: impl std::io::BufRead,
     options: &SamplingOptions,
 ) -> Result<(Vec<Sample>, SamplingReport)> {
-    let units = options
-        .units
-        .clone()
-        .ok_or("units required for Binance feed")?;
+    let units = options.units.ok_or("units required for Binance feed")?;
     let mut feed = BinanceFeed::new(reader, market, &options.symbol, units)?;
     sample_feed(&mut feed, options)
 }
@@ -1362,7 +1043,6 @@ pub fn estimate(
     let units = plan
         .sampling
         .units
-        .clone()
         .ok_or("units required for Binance feed")?;
     let mut feed = BinanceFeed::new(reader, market, &plan.sampling.symbol, units)?;
     estimate_feed(&mut feed, plan)
@@ -1382,7 +1062,7 @@ pub fn estimate_feed(
     let estimate = Estimate {
         format: ESTIMATE_FORMAT.into(),
         inputs: vec![],
-        plan_sha256: sha256_hex(&plan_bytes),
+        plan_sha256: crate::hash(&plan_bytes),
         plan: plan.clone(),
         sampling: report,
         from_placement: a::table(&samples, Measure::FromPlacement, &plan.options)?,
@@ -1408,13 +1088,8 @@ pub fn gate_of(bytes: &[u8]) -> Result<mm_core::joint::adverse_selection::GateTa
     mm_core::joint::adverse_selection::gate_table(
         &estimate.from_placement,
         &estimate.plan.sampling.bins,
-        &sha256_hex(bytes),
+        &crate::hash(bytes),
     )
-}
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    mm_core::journal::hex(&digest)
 }
 
 /// One scenario cell of an estimate checked on a later, disjoint control
@@ -1543,8 +1218,8 @@ pub fn validate(
     let gate_cells = check(&et.gate_cells, &ct.gate_cells);
     let count = |f: &dyn Fn(&ValidatedCell) -> bool| cells.iter().filter(|c| f(c)).count();
     Ok(Validation {
-        estimate_sha256: sha256_hex(estimate_bytes),
-        control_sha256: sha256_hex(control_bytes),
+        estimate_sha256: crate::hash(estimate_bytes),
+        control_sha256: crate::hash(control_bytes),
         queue: ps.queue,
         maker_fee_millibp,
         margin_millibp,
@@ -1559,350 +1234,6 @@ pub fn validate(
     })
 }
 
-/// A release's decisions on a replay (audit A8): the paired baseline runs
-/// the release's own decision rule on its hypothetical orders. At each
-/// decision the information state is the replay's: the catalog mode of the
-/// run's orders and inventory (no order: empty; posted and not yet live:
-/// placed and sent; live: resting with its filled lots; cancel decided:
-/// cancel sent), the two `QuoteEdge` coordinates from the latest official
-/// mark and the order price or touch, and a full risk budget. The decision
-/// is the release's `decide` at its clock's decision time with the stated
-/// error margin; an intervention moves the mode and the release decides
-/// again (as the kernel does on an execution change), up to four times.
-/// A state outside the release (an inventory or edge outside the value
-/// domain) is unsupported: every order is withdrawn, as the service
-/// withdraws resting quotes while its model is unavailable.
-pub struct ReleaseDecider<'a> {
-    pub release: &'a mm_core::contracts::ModelRelease,
-    modes: Vec<mm_core::joint::parametric::CatalogMode>,
-    /// Contract lots of one order.
-    order_lots: i64,
-    /// Least exchange ms between two decisions in the same execution state.
-    pub interval_ms: u64,
-}
-/// What a release run decided.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ReleaseStats {
-    pub decisions: u64,
-    pub unsupported: u64,
-    /// Unsupported decisions by error message.
-    pub unsupported_reasons: BTreeMap<String, u64>,
-    /// Chosen actions (each round of a decision counts).
-    pub chosen: BTreeMap<String, u64>,
-    /// Bound on |Â − A| the run's gate used (None: unknown, no new risk).
-    pub epsilon_a: Option<f64>,
-    /// Decisions in the flat, empty mode; among them how often the best
-    /// action without any margin was a post, and the quantiles (5, 50,
-    /// 95 %) and maximum of the paired advantage of the best action over
-    /// keeping (0 when keeping is best).
-    pub flat_decisions: u64,
-    pub flat_post_best: u64,
-    pub flat_advantage_quantiles: Option<(f64, f64, f64)>,
-    pub largest_flat_advantage: Option<f64>,
-    /// In the flat mode, per side (bid, ask): Q(post) − Q(keep), the value
-    /// of posting at the touch now against keeping, gate aside (money):
-    /// quantiles (5, 50, 95 %) and maximum.
-    pub flat_post_minus_keep_quantiles: [Option<(f64, f64, f64)>; 2],
-    pub largest_flat_post_minus_keep: [Option<f64>; 2],
-    #[serde(skip)]
-    advantages: Vec<f64>,
-    #[serde(skip)]
-    post_minus_keep: [Vec<f64>; 2],
-}
-/// The replay's execution state of a run: inventory and, per side,
-/// (price, cancel decided, live, filled lots).
-type ReplayMode = (i64, [Option<(i64, bool, bool, i64)>; 2]);
-impl<'a> ReleaseDecider<'a> {
-    pub fn new(release: &'a mm_core::contracts::ModelRelease, interval_ms: u64) -> Result<Self> {
-        let catalog = release
-            .artifact
-            .execution
-            .as_ref()
-            .and_then(|e| e.catalog.as_ref())
-            .ok_or("release without an execution catalog")?;
-        let contract = release
-            .program
-            .contract
-            .as_ref()
-            .ok_or("release without a contract")?;
-        let json = |v: &dyn crate::Json| v.json();
-        if release.artifact.clock.is_none()
-            || json(&release.artifact.binding.features)
-                != json(&crate::release_template::features())
-            || catalog.order_lots.len() != 1
-            || interval_ms == 0
-        {
-            return Err("not a two-sided quote-edge release".into());
-        }
-        Ok(Self {
-            release,
-            modes: catalog.modes(contract.units().lot)?,
-            order_lots: catalog.order_lots[0],
-            interval_ms,
-        })
-    }
-    fn mode_of(
-        &self,
-        inventory: i64,
-        sides: &[(i8, mm_core::joint::parametric::SideState)],
-    ) -> Option<usize> {
-        self.modes
-            .iter()
-            .position(|m| m.inventory_lots == inventory && m.sides == sides)
-    }
-    /// The margin of each release strategy.
-    pub fn epsilon(&self, strategy: Strategy) -> Option<f64> {
-        let error = &self.release.artifact.value.error;
-        match strategy {
-            Strategy::ReleaseNoMargin => Some(0.0),
-            Strategy::ReleaseKnownTerms => Some(
-                2.0 * error
-                    .terms()
-                    .iter()
-                    .filter_map(|(_, t)| t.as_ref().map(|t| t.money))
-                    .sum::<f64>(),
-            ),
-            _ => error.total(),
-        }
-    }
-    /// Desired order price per side (bid, ask) after deciding, or why the
-    /// state is unsupported.
-    #[allow(clippy::too_many_arguments)]
-    fn decide(
-        &self,
-        epsilon: Option<f64>,
-        inventory: i64,
-        mut sides: [(i8, mm_core::joint::parametric::SideState); 2],
-        mut wants: [Option<i64>; 2],
-        touch: [i64; 2],
-        mark: f64,
-        stats: &mut ReleaseStats,
-    ) -> std::result::Result<[Option<i64>; 2], String> {
-        use mm_core::joint::{
-            parametric::{OrderPending, SideState},
-            qvi::{Choice, Gate},
-        };
-        let artifact = &self.release.artifact;
-        let (_, version) = artifact.identity().map_err(|e| e.to_string())?;
-        let model = mm_core::joint::qvi_runtime::Versioned {
-            model: &artifact.model,
-            version: &version,
-        };
-        let time = artifact.clock.as_ref().map_or(0.0, |c| c.decision_time);
-        let adds = |id: &str| -> mm_core::Result<bool> { Ok(id.starts_with("post")) };
-        let gate = Gate {
-            baseline: &artifact.baseline_action,
-            value_bound: epsilon,
-            restricted: None,
-            gated: None,
-            increases_risk: &adds,
-        };
-        for round in 0..4 {
-            let mode = self
-                .mode_of(inventory, &sides)
-                .ok_or_else(|| "execution state outside the catalog".to_string())?;
-            let price = |k: usize| wants[k].unwrap_or(touch[k]) as f64;
-            let state = mm_core::joint::qvi::State {
-                mode,
-                coordinates: vec![mark - price(0), price(1) - mark, 1.0],
-            };
-            if round == 0 && inventory == 0 && sides.iter().all(|(_, s)| *s == SideState::Empty) {
-                let open = Gate {
-                    baseline: &artifact.baseline_action,
-                    value_bound: Some(0.0),
-                    restricted: None,
-                    gated: None,
-                    increases_risk: &|_: &str| Ok(false),
-                };
-                if let Ok(d) = artifact.value.decide(
-                    &model,
-                    time,
-                    &state,
-                    artifact.maximum_review_seconds,
-                    &open,
-                ) {
-                    stats.flat_decisions += 1;
-                    let a = d.advantage.unwrap_or(0.0).max(0.0);
-                    if matches!(&d.choice, Choice::Intervene(id) if id.starts_with("post")) {
-                        stats.flat_post_best += 1;
-                    }
-                    stats.advantages.push(a);
-                    stats.largest_flat_advantage =
-                        Some(stats.largest_flat_advantage.map_or(a, |x: f64| x.max(a)));
-                    // Q(post) at the post's destination, against Q(keep).
-                    for k in 0..2 {
-                        let mut posted = sides;
-                        posted[k].1 = SideState::Order {
-                            total_lots: self.order_lots,
-                            filled_lots: 0,
-                            pending: OrderPending::Place(mm_core::engine::CommandStatus::Prepared),
-                        };
-                        let Some(destination) = self.mode_of(inventory, &posted) else {
-                            continue;
-                        };
-                        let at = mm_core::joint::qvi::State {
-                            mode: destination,
-                            coordinates: state.coordinates.clone(),
-                        };
-                        if let Ok(q) =
-                            artifact
-                                .value
-                                .value(time, &at, &artifact.value.model_version)
-                        {
-                            stats.post_minus_keep[k].push(q - d.continuation_value);
-                        }
-                    }
-                }
-            }
-            let decision = artifact
-                .value
-                .decide(&model, time, &state, artifact.maximum_review_seconds, &gate)
-                .map_err(|e| e.to_string())?;
-            let id = match &decision.choice {
-                Choice::Wait(_) => {
-                    *stats
-                        .chosen
-                        .entry(artifact.baseline_action.clone())
-                        .or_default() += 1;
-                    break;
-                }
-                Choice::Intervene(id) => id.clone(),
-                other => return Err(format!("{other:?}")),
-            };
-            *stats.chosen.entry(id.clone()).or_default() += 1;
-            let k = usize::from(!id.ends_with("bid"));
-            if id.starts_with("post") {
-                sides[k].1 = SideState::Order {
-                    total_lots: self.order_lots,
-                    filled_lots: 0,
-                    pending: OrderPending::Place(mm_core::engine::CommandStatus::Prepared),
-                };
-                wants[k] = Some(touch[k]);
-            } else {
-                let SideState::Order {
-                    total_lots,
-                    filled_lots,
-                    ..
-                } = sides[k].1
-                else {
-                    return Err("cancel without an order".into());
-                };
-                sides[k].1 = SideState::Order {
-                    total_lots,
-                    filled_lots,
-                    pending: OrderPending::Cancel(mm_core::engine::CommandStatus::Prepared),
-                };
-                wants[k] = None;
-            }
-        }
-        Ok(wants)
-    }
-}
-impl ReleaseStats {
-    fn finish(&mut self) {
-        for k in 0..2 {
-            let mut v = std::mem::take(&mut self.post_minus_keep[k]);
-            if v.is_empty() {
-                continue;
-            }
-            v.sort_by(f64::total_cmp);
-            let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-            self.flat_post_minus_keep_quantiles[k] = Some((q(0.05), q(0.5), q(0.95)));
-            self.largest_flat_post_minus_keep[k] = v.last().copied();
-        }
-        if self.advantages.is_empty() {
-            return;
-        }
-        let mut v = std::mem::take(&mut self.advantages);
-        v.sort_by(f64::total_cmp);
-        let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-        self.flat_advantage_quantiles = Some((q(0.05), q(0.5), q(0.95)));
-    }
-}
-/// The desired (bid, ask) of a release run at exchange time `t`.
-fn release_wants(
-    decider: &ReleaseDecider<'_>,
-    run: &mut Run,
-    options: &PairedOptions,
-    quoting: bool,
-    touch: [i64; 2],
-    mark: Option<f64>,
-    t: u64,
-) -> [(i8, Option<i64>); 2] {
-    use mm_core::joint::parametric::{OrderPending, SideState};
-    let none = [(1i8, None), (-1i8, None)];
-    let current = [
-        run.orders.bid.as_ref().map(|o| o.price),
-        run.orders.ask.as_ref().map(|o| o.price),
-    ];
-    let keep = [(1i8, current[0]), (-1i8, current[1])];
-    if !quoting {
-        return none;
-    }
-    let qty = options.order_lots * options.lot;
-    let state_of = |o: &Option<Resting>| -> (SideState, Option<(i64, bool, bool, i64)>) {
-        let Some(o) = o else {
-            return (SideState::Empty, None);
-        };
-        let filled = o
-            .queue
-            .as_ref()
-            .map_or(0, |q| ((qty - q.remaining()) / options.lot).round() as i64);
-        let pending = if o.cancel_at.is_some() {
-            OrderPending::Cancel(mm_core::engine::CommandStatus::Attempted)
-        } else if o.queue.is_none() {
-            OrderPending::Place(mm_core::engine::CommandStatus::Attempted)
-        } else {
-            OrderPending::Resting
-        };
-        (
-            SideState::Order {
-                total_lots: decider.order_lots,
-                filled_lots: filled,
-                pending,
-            },
-            Some((o.price, o.cancel_at.is_some(), o.queue.is_some(), filled)),
-        )
-    };
-    let (bid, bid_key) = state_of(&run.orders.bid);
-    let (ask, ask_key) = state_of(&run.orders.ask);
-    let inventory = run.inventory.round() as i64;
-    let key: ReplayMode = (inventory, [bid_key, ask_key]);
-    if t < run.next_decision && run.last_mode == Some(key) {
-        return keep;
-    }
-    run.next_decision = t + decider.interval_ms;
-    run.last_mode = Some(key);
-    let epsilon = decider.epsilon(run.strategy);
-    run.release.epsilon_a = epsilon;
-    run.release.decisions += 1;
-    let Some(mark) = mark else {
-        run.release.unsupported += 1;
-        *run.release
-            .unsupported_reasons
-            .entry("no official mark since the book became valid".into())
-            .or_default() += 1;
-        return none;
-    };
-    match decider.decide(
-        epsilon,
-        inventory,
-        [(1, bid), (-1, ask)],
-        current,
-        touch,
-        mark,
-        &mut run.release,
-    ) {
-        Ok(wants) => [(1i8, wants[0]), (-1i8, wants[1])],
-        Err(reason) => {
-            run.release.unsupported += 1;
-            *run.release.unsupported_reasons.entry(reason).or_default() += 1;
-            none
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Paired baselines on one replay (audit A7).
 
 /// Quoting rule of one replayed strategy. All quote one order of
@@ -1928,22 +1259,6 @@ pub enum Strategy {
     /// per-fill edge (against the order's price) exceeds the maker fee and
     /// the margin. Research only; the kernel has no such gate.
     ScenarioGated,
-    /// The release's own decision rule ([`ReleaseDecider`]) with its gate
-    /// as released (an unknown error term admits no new risk).
-    Release,
-    /// Hypothetical: the release's rule with the margin twice the sum of
-    /// its known error terms only (unknown terms left out).
-    ReleaseKnownTerms,
-    /// Hypothetical: the release's rule with no error margin.
-    ReleaseNoMargin,
-}
-impl Strategy {
-    pub fn is_release(self) -> bool {
-        matches!(
-            self,
-            Strategy::Release | Strategy::ReleaseKnownTerms | Strategy::ReleaseNoMargin
-        )
-    }
 }
 
 /// Offline admission by scenario cell (estimate `from_price` scenario
@@ -1971,7 +1286,7 @@ impl ScenarioTable {
             .filter_map(|c| Some((c.key.clone(), c.worst_lower_bp()?)))
             .collect();
         Ok(Self {
-            estimate_sha256: sha256_hex(bytes),
+            estimate_sha256: crate::hash(bytes),
             bins: estimate.plan.sampling.bins,
             cells,
         })
@@ -2097,9 +1412,6 @@ struct Run {
     marks: Vec<f64>,
     /// Exchange ms spent at each inventory, in orders.
     inventory_ms: BTreeMap<i64, u64>,
-    release: ReleaseStats,
-    next_decision: u64,
-    last_mode: Option<ReplayMode>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerFill {
@@ -2143,9 +1455,6 @@ pub struct StrategyReport {
     pub per_fill: Vec<PerFill>,
     /// Share of the window's exchange time at each inventory (in orders).
     pub inventory_time_share: BTreeMap<i64, f64>,
-    /// Release strategies only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<ReleaseStats>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapInterval {
@@ -2202,9 +1511,6 @@ impl Run {
             gate_refusals: 0,
             marks: vec![],
             inventory_ms: BTreeMap::new(),
-            release: ReleaseStats::default(),
-            next_decision: 0,
-            last_mode: None,
         }
     }
     fn slot(&mut self, side: i8) -> &mut Option<Resting> {
@@ -2310,10 +1616,7 @@ pub fn paired(
     strategies: &[Strategy],
     gate: Option<&mm_core::joint::adverse_selection::GateTable>,
 ) -> Result<PairedReport> {
-    let units = options
-        .units
-        .clone()
-        .ok_or("units required for Binance feed")?;
+    let units = options.units.ok_or("units required for Binance feed")?;
     let mut feed = BinanceFeed::new(reader, market, &options.symbol, units)?;
     paired_feed(&mut feed, options, strategies, gate, None)
 }
@@ -2335,25 +1638,6 @@ pub fn paired_feed(
     gate: Option<&mm_core::joint::adverse_selection::GateTable>,
     scenario: Option<&ScenarioTable>,
 ) -> Result<PairedReport> {
-    paired_feed_with(feed, options, strategies, gate, scenario, None)
-}
-/// [`paired_feed`] with a release for the release strategies.
-pub fn paired_feed_with(
-    feed: &mut (impl Feed + ?Sized),
-    options: &PairedOptions,
-    strategies: &[Strategy],
-    gate: Option<&mm_core::joint::adverse_selection::GateTable>,
-    scenario: Option<&ScenarioTable>,
-    release: Option<&ReleaseDecider<'_>>,
-) -> Result<PairedReport> {
-    if strategies.iter().any(|s| s.is_release()) && release.is_none() {
-        return Err("the release strategies need a release".into());
-    }
-    if let Some(r) = release
-        && (r.order_lots as f64 - options.order_lots).abs() > 1e-9
-    {
-        return Err("the release's order lots differ from the replay's".into());
-    }
     if options.block_ms == 0
         || options.order_lots <= 0.0
         || options.lot <= 0.0
@@ -2400,11 +1684,9 @@ pub fn paired_feed_with(
     let in_window =
         |t: u64| options.from_ms.is_none_or(|f| t >= f) && options.until_ms.is_none_or(|u| t < u);
     let mark = |run: &Run, mid: f64| run.cash + run.inventory * options.lot * mid * options.tick;
-    let mut mark_ticks: Option<f64> = None;
     while let Some(events) = feed.next_events()? {
         for e in events {
-            if let Event::Mark(m) = e.event {
-                mark_ticks = Some(m);
+            if matches!(e.event, Event::Mark(_)) {
                 continue;
             }
             let t = e.t;
@@ -2472,7 +1754,6 @@ pub fn paired_feed_with(
                     last_valid = last_valid.or_else(|| Some(feed.book().clone()));
                 }
                 blind = true;
-                mark_ticks = None;
                 last_change = None;
                 mids.push(t, None);
                 continue;
@@ -2603,17 +1884,13 @@ pub fn paired_feed_with(
                     let after = inventory + f64::from(side) * options.order_lots;
                     after.abs() <= options.maximum_inventory_lots + 1e-9
                 };
-                let release_run = run.strategy.is_release();
                 let mut desired = |side: i8| -> Option<i64> {
                     if !quoting || !room(side) {
                         return None;
                     }
                     let touch = if side > 0 { bid } else { ask };
                     match run.strategy {
-                        Strategy::NoTrade
-                        | Strategy::Release
-                        | Strategy::ReleaseKnownTerms
-                        | Strategy::ReleaseNoMargin => None,
+                        Strategy::NoTrade => None,
                         Strategy::FixedSpread => Some(touch),
                         Strategy::InventorySensitive => {
                             let adding = i64::from(side) * orders_of_inventory > 0;
@@ -2661,12 +1938,7 @@ pub fn paired_feed_with(
                         }
                     }
                 };
-                let wants = if release_run {
-                    let decider = release.ok_or("release strategy without a release")?;
-                    release_wants(decider, run, options, quoting, [bid, ask], mark_ticks, t)
-                } else {
-                    [(1i8, desired(1)), (-1i8, desired(-1))]
-                };
+                let wants = [(1i8, desired(1)), (-1i8, desired(-1))];
                 for (side, want) in wants {
                     let slot = run.slot(side);
                     match (slot.as_mut(), want) {
@@ -2813,11 +2085,6 @@ pub fn paired_feed_with(
                     .iter()
                     .map(|(k, ms)| (*k, *ms as f64 / total_ms.max(1) as f64))
                     .collect(),
-                release: run.strategy.is_release().then(|| {
-                    let mut stats = run.release.clone();
-                    stats.finish();
-                    stats
-                }),
             }
         })
         .collect();
@@ -2966,22 +2233,28 @@ mod tests {
     }
 
     const S: &str = "BTCUSDC";
-    fn legacy_line(msg: serde_json::Value, w_ms: u64) -> String {
-        serde_json::json!({"c": 1, "w": w_ms * 1_000_000, "m": w_ms * 1_000_000, "r": msg})
-            .to_string()
-    }
     /// Construct recorder records from test events using Binance's actual
     /// depth, aggregate-trade, mark-price, and REST snapshot wire schemas.
     fn line(msg: serde_json::Value, w_ms: u64) -> String {
         let feed = msg["feed"].as_str().unwrap();
-        let at = msg["timestamp"].as_u64().or_else(|| msg["time"].as_u64()).unwrap_or(0);
+        let at = msg["timestamp"]
+            .as_u64()
+            .or_else(|| msg["time"].as_u64())
+            .unwrap_or(0);
         let (record, marker): (serde_json::Value, Option<String>) = match feed {
             "book_snapshot" => {
                 let levels = |side: &str| -> Vec<[String; 2]> {
-                    msg[side].as_array().into_iter().flatten().map(|l| [
-                        l["price"].as_f64().unwrap().to_string(),
-                        l["qty"].as_f64().unwrap().to_string(),
-                    ]).collect()
+                    msg[side]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|l| {
+                            [
+                                l["price"].as_f64().unwrap().to_string(),
+                                l["qty"].as_f64().unwrap().to_string(),
+                            ]
+                        })
+                        .collect()
                 };
                 let body = serde_json::json!({"lastUpdateId": msg["seq"], "bids": levels("bids"), "asks": levels("asks")}).to_string();
                 (serde_json::Value::Null, Some(body))
@@ -2989,9 +2262,15 @@ mod tests {
             "book" => {
                 let side = msg["side"].as_str().unwrap();
                 let (b, a) = if side == "buy" {
-                    (vec![[msg["price"].to_string(), msg["qty"].to_string()]], vec![])
+                    (
+                        vec![[msg["price"].to_string(), msg["qty"].to_string()]],
+                        vec![],
+                    )
                 } else {
-                    (vec![], vec![[msg["price"].to_string(), msg["qty"].to_string()]])
+                    (
+                        vec![],
+                        vec![[msg["price"].to_string(), msg["qty"].to_string()]],
+                    )
                 };
                 let seq = msg["seq"].as_u64().unwrap();
                 let body = serde_json::json!({"e":"depthUpdate","E":at,"T":at,"s":S,"U":seq.saturating_sub(1),"u":seq,"pu":seq.saturating_sub(1),"b":b,"a":a});
@@ -3015,7 +2294,12 @@ mod tests {
         if let Some(body) = marker {
             serde_json::json!({"c":1,"w":w_ms*1_000_000,"m":w_ms*1_000_000,"mk":"snapshot","s":S,"sw":w_ms*1_000_000,"sm":w_ms*1_000_000,"body":body}).to_string()
         } else {
-            format!("{{\"c\":1,\"w\":{},\"m\":{},\"r\":{}}}", w_ms*1_000_000, w_ms*1_000_000, record)
+            format!(
+                "{{\"c\":1,\"w\":{},\"m\":{},\"r\":{}}}",
+                w_ms * 1_000_000,
+                w_ms * 1_000_000,
+                record
+            )
         }
     }
     fn snap(seq: u64, bids: &[(f64, f64)], asks: &[(f64, f64)], t: u64) -> serde_json::Value {
@@ -3034,55 +2318,6 @@ mod tests {
     fn trade(seq: u64, side: &str, p: f64, q: f64, t: u64) -> serde_json::Value {
         serde_json::json!({"feed": "trade", "product_id": S, "uid": format!("u{seq}"),
             "side": side, "type": "fill", "seq": seq, "time": t, "qty": q, "price": p})
-    }
-
-    #[test]
-    fn the_replay_rebuilds_the_book_and_invalidates_on_gaps_and_foreign_products() {
-        let mut r = Replay::new(S, 0.5).unwrap();
-        assert!(
-            r.line(&legacy_line(snap(10, &[(100.0, 5.0)], &[(101.0, 4.0)], 1000), 1))
-                .unwrap()[0]
-                .event
-                == Event::Snapshot
-        );
-        assert_eq!(r.book.mid(), Some(201.0));
-        let e = r
-            .line(&legacy_line(delta(11, "buy", 100.5, 2.0, 1001), 2))
-            .unwrap();
-        assert_eq!(e[0].event, Event::Delta(1, 201, 2.0, 0.0));
-        // Another product is ignored.
-        let other = serde_json::json!({"feed": "book", "product_id": "ETHUSDC", "side": "buy",
-            "seq": 99, "price": 1.0, "qty": 1.0, "timestamp": 1});
-        assert!(r.line(&line(other, 3)).unwrap().is_empty());
-        // A duplicate trade uid is dropped.
-        assert_eq!(
-            r.line(&legacy_line(trade(1, "sell", 100.5, 1.0, 1002), 4))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            r.line(&legacy_line(trade(1, "sell", 100.5, 1.0, 1002), 4))
-                .unwrap()
-                .is_empty()
-        );
-        // A sequence gap invalidates the book until the next snapshot.
-        let e = r
-            .line(&legacy_line(delta(13, "sell", 101.0, 0.0, 1003), 5))
-            .unwrap();
-        assert_eq!(e[0].event, Event::Invalid);
-        assert!(!r.valid);
-        assert!(
-            r.line(&legacy_line(delta(14, "sell", 101.0, 0.0, 1004), 6))
-                .unwrap()
-                .is_empty()
-        );
-        // Off-tick prices are refused, not rounded.
-        let mut r = Replay::new(S, 1.0).unwrap();
-        assert!(
-            r.line(&legacy_line(snap(1, &[(100.5, 1.0)], &[(102.0, 1.0)], 1), 1))
-                .is_err()
-        );
     }
 
     fn bins() -> Bins {
@@ -3125,7 +2360,15 @@ mod tests {
     #[test]
     fn a_filled_hypothetical_order_yields_its_markouts() {
         let lines = [
-            line(snap(1, &[(100.0, 2.0), (99.0, 4.0), (98.0, 1.0)], &[(101.0, 2.0), (102.0, 1.0)], 1_000), 1_000),
+            line(
+                snap(
+                    1,
+                    &[(100.0, 2.0), (99.0, 4.0), (98.0, 1.0)],
+                    &[(101.0, 2.0), (102.0, 1.0)],
+                    1_000,
+                ),
+                1_000,
+            ),
             line(delta(2, "buy", 100.0, 2.0, 1_100), 1_100),
             line(trade(1, "sell", 100.0, 3.0, 1_200), 1_200),
             line(delta(3, "buy", 100.0, 0.0, 1_201), 1_201),
@@ -3165,7 +2408,15 @@ mod tests {
     #[test]
     fn a_post_that_crosses_when_it_becomes_live_is_refused() {
         let lines = [
-            line(snap(1, &[(100.0, 2.0), (99.0, 4.0), (98.0, 1.0)], &[(101.0, 2.0), (102.0, 1.0)], 1_000), 1_000),
+            line(
+                snap(
+                    1,
+                    &[(100.0, 2.0), (99.0, 4.0), (98.0, 1.0)],
+                    &[(101.0, 2.0), (102.0, 1.0)],
+                    1_000,
+                ),
+                1_000,
+            ),
             line(delta(2, "sell", 102.0, 2.0, 1_100), 1_100),
             line(delta(3, "sell", 101.0, 0.0, 1_110), 1_110),
             line(delta(4, "buy", 101.0, 1.0, 1_120), 1_120),
@@ -3241,7 +2492,12 @@ mod tests {
     #[test]
     fn strategies_are_paired_on_the_same_replay_with_one_cost_basis() {
         let mut lines = vec![line(
-            snap(1, &[(10_000.0, 2.0), (9_990.0, 5.0), (9_980.0, 5.0)], &[(10_001.0, 2.0), (10_010.0, 5.0)], 1_000),
+            snap(
+                1,
+                &[(10_000.0, 2.0), (9_990.0, 5.0), (9_980.0, 5.0)],
+                &[(10_001.0, 2.0), (10_010.0, 5.0)],
+                1_000,
+            ),
             1_000,
         )];
         // Posts decided at the snapshot go live at the next event.
@@ -3306,9 +2562,9 @@ mod tests {
     #[test]
     fn the_block_bootstrap_brackets_the_mean() {
         let v: Vec<f64> = (0..100).map(|i| (i % 10) as f64).collect();
-        let (lo, hi) = bootstrap_mean_95(&v, 1_000, 7).unwrap();
+        let (lo, hi) = circular_block_bootstrap_95(&v, 1, 1_000, 7).unwrap();
         assert!(lo < 4.5 && 4.5 < hi && hi - lo < 2.0, "{lo} {hi}");
-        assert!(bootstrap_mean_95(&[1.0], 1_000, 7).is_none());
+        assert!(circular_block_bootstrap_95(&[1.0], 1, 1_000, 7).is_none());
     }
 
     // Queue bounds: Front is filled by the first trade at its price; Back
@@ -3381,7 +2637,12 @@ mod tests {
         let fixed = run(
             vec![
                 line(
-                    snap(1, &[(10_000.0, 2.0), (9_999.0, 2.0), (9_998.0, 2.0)], &[(10_001.0, 2.0), (10_002.0, 2.0)], 1_000),
+                    snap(
+                        1,
+                        &[(10_000.0, 2.0), (9_999.0, 2.0), (9_998.0, 2.0)],
+                        &[(10_001.0, 2.0), (10_002.0, 2.0)],
+                        1_000,
+                    ),
                     1_000,
                 ),
                 line(delta(2, "buy", 9_999.0, 2.0, 1_100), 1_100),
@@ -3399,7 +2660,12 @@ mod tests {
         let fixed = run(
             vec![
                 line(
-                    snap(1, &[(10_000.0, 2.0), (9_998.0, 2.0), (9_997.0, 2.0)], &[(10_001.0, 2.0), (10_002.0, 2.0)], 1_000),
+                    snap(
+                        1,
+                        &[(10_000.0, 2.0), (9_998.0, 2.0), (9_997.0, 2.0)],
+                        &[(10_001.0, 2.0), (10_002.0, 2.0)],
+                        1_000,
+                    ),
                     1_000,
                 ),
                 line(delta(2, "buy", 9_998.0, 1.0, 1_010), 1_010),
@@ -3421,7 +2687,12 @@ mod tests {
         let gated = run(
             vec![
                 line(
-                    snap(1, &[(10_000.0, 2.0), (9_998.0, 2.0)], &[(10_001.0, 2.0), (10_002.0, 2.0)], 1_000),
+                    snap(
+                        1,
+                        &[(10_000.0, 2.0), (9_998.0, 2.0)],
+                        &[(10_001.0, 2.0), (10_002.0, 2.0)],
+                        1_000,
+                    ),
                     1_000,
                 ),
                 line(delta(2, "buy", 9_998.0, 1.0, 1_010), 1_010),
@@ -3504,7 +2775,7 @@ mod tests {
                 std::io::Cursor::new(text),
                 std::io::Cursor::new(String::new()),
                 "DOGEUSDC",
-                units.clone(),
+                units,
             )
             .unwrap();
             let (mut deltas, mut invalid) = (0, 0);
@@ -3564,7 +2835,15 @@ mod tests {
     #[test]
     fn the_sampling_window_keeps_the_estimate_off_later_prices() {
         let lines = [
-            line(snap(1, &[(100.0, 2.0), (99.0, 4.0), (98.0, 1.0)], &[(101.0, 2.0), (102.0, 1.0)], 1_000), 1_000),
+            line(
+                snap(
+                    1,
+                    &[(100.0, 2.0), (99.0, 4.0), (98.0, 1.0)],
+                    &[(101.0, 2.0), (102.0, 1.0)],
+                    1_000,
+                ),
+                1_000,
+            ),
             line(delta(2, "buy", 100.0, 2.0, 1_100), 1_100),
             line(trade(1, "sell", 100.0, 3.0, 1_200), 1_200),
             line(delta(3, "buy", 100.0, 0.0, 1_201), 1_201),
@@ -3595,8 +2874,12 @@ mod tests {
         assert!(samples.iter().all(|s| s.time_ns >= 1_500_000_000));
         let mut o = sampling();
         o.bins.since_change_ms = vec![100];
-        let (samples, _) =
-            sample(std::io::Cursor::new(text.clone()), std::io::Cursor::new(text), &o).unwrap();
+        let (samples, _) = sample(
+            std::io::Cursor::new(text.clone()),
+            std::io::Cursor::new(text),
+            &o,
+        )
+        .unwrap();
         // The only fill was decided right after the snapshot: unknown.
         assert_eq!(samples[0].key.since_change_bin, None);
         assert_eq!(samples[0].from_price_bp.len(), 2);

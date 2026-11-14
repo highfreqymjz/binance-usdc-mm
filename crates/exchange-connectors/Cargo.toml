@@ -4,13 +4,23 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 
+[features]
+default = []
+# Offline research, replay and calibration tools stay outside the live
+# binary's default compile graph and must be enabled explicitly.
+offline-tools = []
+
 [[bin]]
 name = "account-economics"
 path = "../../scripts/account_economics.rs"
 
+[[bin]]
+name = "exchange-offline"
+path = "src/bin/offline.rs"
+required-features = ["offline-tools"]
+
 [dependencies]
 mm-core = { path = "../mm-core" }
-mm-sim = { path = "../mm-sim" }
 hmac = "0.12"
 libc = "0.2"
 base64 = "0.22"
@@ -32,3 +42,28 @@ tempfile = "3"
 # Loopback TLS fixtures for egress tests; already in the workspace lock via legacy-regression.
 rcgen = "0.14"
 mm-core = { path = "../mm-core", features = ["fault-injection"] }
+
+[[test]]
+name = "binance_recording_export"
+path = "tests/binance_recording_export.rs"
+required-features = ["offline-tools"]
+
+[[test]]
+name = "evidence_report"
+path = "tests/evidence_report.rs"
+required-features = ["offline-tools"]
+
+[[test]]
+name = "training_export"
+path = "tests/training_export.rs"
+required-features = ["offline-tools"]
+
+[[test]]
+name = "wal_bench"
+path = "tests/wal_bench.rs"
+required-features = ["offline-tools"]
+
+[[test]]
+name = "wal_cli"
+path = "tests/wal_cli.rs"
+required-features = ["offline-tools"]

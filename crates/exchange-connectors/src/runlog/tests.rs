@@ -205,7 +205,7 @@ fn worker_disconnect_and_halt_reasons_map_to_codes() {
         ),
         ("listen-key HTTP 400", Reason::ListenKeyFailed),
         (
-            crate::stream::CONNECTION_LIFETIME,
+            crate::stream::BINANCE_CONNECTION_LIFETIME_REASON,
             Reason::ConnectionRotated,
         ),
         ("something new", Reason::TransportOther),

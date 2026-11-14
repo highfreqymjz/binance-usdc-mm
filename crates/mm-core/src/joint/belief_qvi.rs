@@ -31,6 +31,8 @@ pub enum Nonlinear {
         probability: Box<super::queue_lift::QueueProbability>,
     },
     Hazard {
+        /// Stable calibration target id for this execution-delay edge.
+        id: String,
         hazard: Box<super::latency::Hazard>,
         age_axis: usize,
         features: Vec<Affine>,
@@ -90,6 +92,7 @@ impl Affine {
                 }
                 Nonlinear::Queue { probability } => probability.at(x)?,
                 Nonlinear::Hazard {
+                    id: _,
                     hazard,
                     age_axis,
                     features,

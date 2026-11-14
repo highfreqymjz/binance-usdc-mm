@@ -1,7 +1,7 @@
 //! Strategies under test and the information they are allowed to see.
 //!
 //! A strategy decides only from [`Observed`], the messages delivered to it.
-//! Production releases run through `exchange-connectors::sim_replay`; this
+//! Production releases run through `mm_sim::production_replay`; this
 //! module contains independent baseline/reference strategies for the L3
 //! simulator, not a second production bridge.
 
@@ -358,7 +358,8 @@ mod tests {
             venue_time: SimTime(1),
             bids: vec![(bid, 5)],
             asks: vec![(ask, 5)],
-        }).unwrap();
+        })
+        .unwrap();
         o
     }
 
@@ -385,26 +386,30 @@ mod tests {
             quantity: 1,
             fee_atoms: 0,
             fee_residual: 0,
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(o.position, 1);
         assert_eq!(o.orders[&1].state, OrderState::Live);
         o.apply(&Message::Accepted {
             venue_time: SimTime(1),
             client_id: 1,
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(o.orders[&1].state, OrderState::Live);
         o.apply(&Message::Canceled {
             venue_time: SimTime(3),
             client_id: 1,
             remaining: 1,
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(o.orders[&1].open_lots(), 0);
         // Older snapshots do not replace newer ones.
         o.apply(&Message::Book {
             venue_time: SimTime(0),
             bids: vec![(90, 1)],
             asks: vec![(91, 1)],
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(o.book.as_ref().unwrap().touch(), Some((99, 101)));
     }
 
@@ -454,7 +459,8 @@ mod tests {
             venue_time: SimTime(5),
             bids: vec![(100, 5)],
             asks: vec![(102, 5)],
-        }).unwrap();
+        })
+        .unwrap();
         let r = m.review(&o).unwrap();
         assert!(r.contains(&Intent::Cancel { client_id: 1 }));
         assert!(r.contains(&Intent::Post {

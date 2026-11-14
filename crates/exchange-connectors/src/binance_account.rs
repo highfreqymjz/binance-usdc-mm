@@ -1,7 +1,7 @@
-//! Account snapshots for explicitly supported linear, single-market accounting.
+//! Binance USD-M account snapshots for linear, single-market accounting.
 //! Multi-collateral FX, hedge mode, external positions and inexact conversion
 //! fail closed instead of inheriting another venue's account assumptions.
-use crate::{Result, Venue, decimal, execution::Binding, hash};
+use crate::{Result, decimal, execution::Binding, hash};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,119 +120,117 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
     let positions: Value =
         serde_json::from_slice(positions_raw).map_err(|_| "invalid position JSON")?;
     let c = &binding.contract;
-    let (position, entry, wallet, equity, free_margin, position_equity) = match binding.venue {
-        Venue::Binance => {
-            // `/fapi/v3/account` (Account-Information-V3) has no permission,
-            // position-mode or margin-type fields; those are proven by
-            // `binance_mode` from accountConfig and symbolConfig.
-            for other in account["positions"]
-                .as_array()
-                .ok_or("missing account positions")?
-            {
-                let quantity = decimal(&other["positionAmt"], c.units().quantity_decimals)?;
-                if other["symbol"].as_str() != Some(&c.identity.instrument) {
-                    if quantity != 0 {
-                        return Err("external position in dedicated Binance account".into());
-                    }
-                } else if other["positionSide"] != "BOTH" {
-                    return Err("unsupported hedge position mode".into());
+    let (position, entry, wallet, equity, free_margin, position_equity) = {
+        // `/fapi/v3/account` (Account-Information-V3) has no permission,
+        // position-mode or margin-type fields; those are proven by
+        // `binance_mode` from accountConfig and symbolConfig.
+        for other in account["positions"]
+            .as_array()
+            .ok_or("missing account positions")?
+        {
+            let quantity = decimal(&other["positionAmt"], c.units().quantity_decimals)?;
+            if other["symbol"].as_str() != Some(&c.identity.instrument) {
+                if quantity != 0 {
+                    return Err("external position in dedicated Binance account".into());
                 }
+            } else if other["positionSide"] != "BOTH" {
+                return Err("unsupported hedge position mode".into());
             }
-            // The cash compared with the ledger is the settlement asset's
-            // `walletBalance` in `assets` of `/fapi/v3/account`, not the
-            // position's `isolatedWallet`. From the documentation:
-            // - Account-Information-V3 lists, per quote asset ("For assets
-            //   that are quote assets, USDT/USDC/BTC"), `walletBalance`
-            //   ("wallet balance") beside `crossWalletBalance`; in the
-            //   single-asset example without an isolated position both are
-            //   equal. ACCOUNT_UPDATE carries the same pair (`wb` "Wallet
-            //   Balance", `cw` "Cross Wallet Balance") and, per position,
-            //   `iw` "Isolated Wallet (if isolated position)": the isolated
-            //   wallet is the part of the asset's wallet set aside for one
-            //   isolated position, not the account's cash. It is 0 when flat
-            //   and moves when margin moves between wallets
-            //   (`MARGIN_TRANSFER`), which changes no cash.
-            // - ACCOUNT_UPDATE's `bc` is the "Balance Change except PnL and
-            //   Commission", so the wallet balance does change with realized
-            //   PnL and commission; a FUNDING_FEE "changes ... the user's
-            //   balance" and is pushed as a balance (`B`) update.
-            // So `walletBalance` = cash at start + transfers + realized PnL -
-            // commissions + funding + other income of this asset, and
-            // `walletBalance - position * entryPrice` is the ledger's cash
-            // (fills booked at their prices and fees, every other income row
-            // booked as a cash event by `history_facts::cash`). Rebates
-            // (COMMISSION_REBATE, API_REBATE) are taken to be paid into this
-            // wallet because they appear in this account's income history;
-            // the documentation does not say so. If any of this is wrong the
-            // amounts disagree and recovery stops for reconciliation.
-            // Positions of other symbols are refused above, so no other
-            // symbol's PnL moves this asset's wallet. Not verified against
-            // the live venue.
-            // https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Account-Information-V3
-            // https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Balance-and-Position-Update
-            let mut assets = account["assets"]
-                .as_array()
-                .ok_or("missing account assets")?
-                .iter()
-                .filter(|a| a["asset"].as_str() == Some(&c.identity.settlement_currency));
-            let asset = assets
-                .next()
-                .ok_or("settlement asset missing from account")?;
-            if assets.next().is_some() {
-                return Err("duplicate settlement asset in account".into());
-            }
-            // Position-Information-V3 returns "only symbol that has position
-            // or open orders": no row for the bound symbol is the flat
-            // position (a fresh, idle account answers `[]`). A row for
-            // another symbol is refused like an account position there.
-            // https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Position-Information-V3
-            let rows = positions.as_array().ok_or("missing Binance positions")?;
-            let mut row = None;
-            for p in rows {
-                if p["symbol"].as_str() != Some(&c.identity.instrument) {
-                    if decimal(&p["positionAmt"], c.units().quantity_decimals)? != 0 {
-                        return Err("external position in dedicated Binance account".into());
-                    }
-                    continue;
-                }
-                if row.replace(p).is_some()
-                    || p["positionSide"] != "BOTH"
-                    || p["marginAsset"].as_str() != Some(&c.identity.settlement_currency)
-                {
-                    return Err("unsupported hedge/margin position mode".into());
-                }
-            }
-            let (position, entry) = match row {
-                Some(row) => (
-                    decimal(&row["positionAmt"], c.units().quantity_decimals)?,
-                    row["entryPrice"].clone(),
-                ),
-                None => (0, Value::Null),
-            };
-            // `binance_mode` proves the bound symbol ISOLATED with auto-add
-            // off: the venue liquidates the position when its isolated
-            // wallet plus unrealized PnL falls to maintenance, whatever the
-            // rest of the asset's wallet holds. Position-Information-V3
-            // gives both per position (`isolatedWallet`, `unRealizedProfit`;
-            // ACCOUNT_UPDATE's `iw` "Isolated Wallet (if isolated
-            // position)" and `up` "Unrealized PnL"). Each is rounded down,
-            // so the sum is never overstated; an open position without them
-            // is refused. Not verified against the live venue.
-            let floor = |v: &Value| resource_money(v, c.money_decimals);
-            let position_equity = match row {
-                Some(row) if position != 0 => floor(&row["isolatedWallet"])?
-                    .checked_add(floor(&row["unRealizedProfit"])?)
-                    .ok_or("isolated equity overflow")?,
-                _ => 0,
-            };
-            let wallet = wallet_money(&asset["walletBalance"], c.money_decimals)?;
-            // Equity is the asset's `marginBalance` ("margin balance": the
-            // wallet plus unrealized PnL); free margin its `availableBalance`
-            // ("available balance"), never above equity. Both rounded down.
-            let equity = floor(&asset["marginBalance"])?;
-            let free = floor(&asset["availableBalance"])?.min(equity);
-            (position, entry, wallet, equity, free, Some(position_equity))
         }
+        // The cash compared with the ledger is the settlement asset's
+        // `walletBalance` in `assets` of `/fapi/v3/account`, not the
+        // position's `isolatedWallet`. From the documentation:
+        // - Account-Information-V3 lists, per quote asset ("For assets
+        //   that are quote assets, USDT/USDC/BTC"), `walletBalance`
+        //   ("wallet balance") beside `crossWalletBalance`; in the
+        //   single-asset example without an isolated position both are
+        //   equal. ACCOUNT_UPDATE carries the same pair (`wb` "Wallet
+        //   Balance", `cw` "Cross Wallet Balance") and, per position,
+        //   `iw` "Isolated Wallet (if isolated position)": the isolated
+        //   wallet is the part of the asset's wallet set aside for one
+        //   isolated position, not the account's cash. It is 0 when flat
+        //   and moves when margin moves between wallets
+        //   (`MARGIN_TRANSFER`), which changes no cash.
+        // - ACCOUNT_UPDATE's `bc` is the "Balance Change except PnL and
+        //   Commission", so the wallet balance does change with realized
+        //   PnL and commission; a FUNDING_FEE "changes ... the user's
+        //   balance" and is pushed as a balance (`B`) update.
+        // So `walletBalance` = cash at start + transfers + realized PnL -
+        // commissions + funding + other income of this asset, and
+        // `walletBalance - position * entryPrice` is the ledger's cash
+        // (fills booked at their prices and fees, every other income row
+        // booked as a cash event by `binance_history_facts::cash`). Rebates
+        // (COMMISSION_REBATE, API_REBATE) are taken to be paid into this
+        // wallet because they appear in this account's income history;
+        // the documentation does not say so. If any of this is wrong the
+        // amounts disagree and recovery stops for reconciliation.
+        // Positions of other symbols are refused above, so no other
+        // symbol's PnL moves this asset's wallet. Not verified against
+        // the live venue.
+        // https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Account-Information-V3
+        // https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Balance-and-Position-Update
+        let mut assets = account["assets"]
+            .as_array()
+            .ok_or("missing account assets")?
+            .iter()
+            .filter(|a| a["asset"].as_str() == Some(&c.identity.settlement_currency));
+        let asset = assets
+            .next()
+            .ok_or("settlement asset missing from account")?;
+        if assets.next().is_some() {
+            return Err("duplicate settlement asset in account".into());
+        }
+        // Position-Information-V3 returns "only symbol that has position
+        // or open orders": no row for the bound symbol is the flat
+        // position (a fresh, idle account answers `[]`). A row for
+        // another symbol is refused like an account position there.
+        // https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Position-Information-V3
+        let rows = positions.as_array().ok_or("missing Binance positions")?;
+        let mut row = None;
+        for p in rows {
+            if p["symbol"].as_str() != Some(&c.identity.instrument) {
+                if decimal(&p["positionAmt"], c.units().quantity_decimals)? != 0 {
+                    return Err("external position in dedicated Binance account".into());
+                }
+                continue;
+            }
+            if row.replace(p).is_some()
+                || p["positionSide"] != "BOTH"
+                || p["marginAsset"].as_str() != Some(&c.identity.settlement_currency)
+            {
+                return Err("unsupported hedge/margin position mode".into());
+            }
+        }
+        let (position, entry) = match row {
+            Some(row) => (
+                decimal(&row["positionAmt"], c.units().quantity_decimals)?,
+                row["entryPrice"].clone(),
+            ),
+            None => (0, Value::Null),
+        };
+        // `binance_mode` proves the bound symbol ISOLATED with auto-add
+        // off: the venue liquidates the position when its isolated
+        // wallet plus unrealized PnL falls to maintenance, whatever the
+        // rest of the asset's wallet holds. Position-Information-V3
+        // gives both per position (`isolatedWallet`, `unRealizedProfit`;
+        // ACCOUNT_UPDATE's `iw` "Isolated Wallet (if isolated
+        // position)" and `up` "Unrealized PnL"). Each is rounded down,
+        // so the sum is never overstated; an open position without them
+        // is refused. Not verified against the live venue.
+        let floor = |v: &Value| resource_money(v, c.money_decimals);
+        let position_equity = match row {
+            Some(row) if position != 0 => floor(&row["isolatedWallet"])?
+                .checked_add(floor(&row["unRealizedProfit"])?)
+                .ok_or("isolated equity overflow")?,
+            _ => 0,
+        };
+        let wallet = wallet_money(&asset["walletBalance"], c.money_decimals)?;
+        // Equity is the asset's `marginBalance` ("margin balance": the
+        // wallet plus unrealized PnL); free margin its `availableBalance`
+        // ("available balance"), never above equity. Both rounded down.
+        let equity = floor(&asset["marginBalance"])?;
+        let free = floor(&asset["availableBalance"])?.min(equity);
+        (position, entry, wallet, equity, free, Some(position_equity))
     };
     let ((wallet, wallet_tolerance), equity, free_margin) = (wallet, equity, free_margin);
     if equity < 0 || free_margin < 0 || wallet < 0 {

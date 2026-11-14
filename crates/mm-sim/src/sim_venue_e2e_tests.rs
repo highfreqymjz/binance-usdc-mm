@@ -1,4 +1,4 @@
-//! A synthetic test-only quote-edge release (`release_template::program`)
+//! A synthetic test-only quote-edge release (`test_release_fixture::program`)
 //! driven through a whole order life by
 //! a test-only simulated venue at the kernel boundary: post, acknowledgement,
 //! partial fill, complete fill, a new decision, and a cancel after the mark
@@ -8,12 +8,12 @@
 //! test code that answers each sent command.
 //!
 //! Not production evidence and not verified against any venue: the fitted
-//! numbers are synthetic (`release_template::tests::fitted`), the three
+//! numbers are synthetic (`test_release_fixture::tests::fitted`), the three
 //! error terms public data cannot estimate are declared test-only bounds,
 //! and the adverse selection is set favourable (test-only) so that the
 //! model posts at all. The daemon-level loopback scenario stays blocked
 //! (`driver_e2e_tests`: market frames clear account health).
-use crate::release_template::{self, tests as template};
+use crate::test_release_fixture::{self, tests as template};
 use mm_core::{
     contracts::{ModelRelease, delivered},
     engine::{AccountHealth, Config, Engine, Event, Work},
@@ -49,7 +49,7 @@ fn release() -> ModelRelease {
         "money": 1e-9, "evidence_sha256": "e".repeat(64),
         "description": "test-only: simulated-venue end-to-end"}))
     .unwrap();
-    let built = release_template::program(&input, &fitted).unwrap();
+    let built = test_release_fixture::program(&input, &fitted).unwrap();
     template::with_adverse(built, 5.0).build().unwrap()
 }
 fn config(release: &ModelRelease) -> Config {
@@ -325,7 +325,7 @@ impl Sim {
     }
     fn private(&mut self, fact: Event) {
         self.engine.apply(fact).unwrap();
-        self.evidence(Some(release_template::PRIVATE));
+        self.evidence(Some(test_release_fixture::PRIVATE));
     }
     fn acknowledge(&mut self, command_id: u64, filled: i64, terminal: bool) {
         self.private(Event::Receipt(mm_core::engine::Receipt {
@@ -367,7 +367,7 @@ impl Sim {
                 receive_ns: now,
             }))
             .unwrap();
-        self.evidence(Some(release_template::MARKET));
+        self.evidence(Some(test_release_fixture::MARKET));
     }
 }
 

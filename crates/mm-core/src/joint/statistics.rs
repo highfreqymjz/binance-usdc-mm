@@ -1,6 +1,6 @@
 //! Descriptive statistics for offline fitting and economic evidence.
-use serde::{Deserialize, Serialize};
 use crate::Result;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Estimate {
@@ -55,4 +55,3 @@ pub fn time_rescaling(integrals: &[f64]) -> Result<Calibration> {
         pit_ks: ks,
     })
 }
-

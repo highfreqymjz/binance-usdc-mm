@@ -252,7 +252,7 @@ pub fn history_page(
     engine: &mut Engine,
     binding: &Binding,
     id: u64,
-    pager: &mut crate::history::Pager,
+    pager: &mut crate::binance_history::Pager,
     client: &Client,
     credentials: &Credentials,
     options: DispatchOptions<'_>,

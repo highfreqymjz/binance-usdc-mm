@@ -4,9 +4,9 @@ use super::{
     control::{Action, Command, IntegerAxis, Plan},
     market::OrderKey,
 };
+use crate::{Result, rules::LimitRules};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use crate::{Result, rules::LimitRules};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Slot {

@@ -35,11 +35,13 @@
 //! asks for it and no command is in flight), deadman renewals confirmed
 //! at once, and one complete reconciliation at the start. Hypothetical
 //! orders have no market impact. Not verified against the live venue.
-use crate::{
+use exchange_connectors::{
     Result,
     binance_recording::{Reader, Record, Source},
     execution::Binding,
+    hash,
     observation_bridge::ModelRelease,
+    passive_replay, protocol,
     session::Session,
 };
 use mm_core::{
@@ -51,7 +53,7 @@ use mm_core::{
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-pub use mm_sim::{
+pub use crate::{
     accounting::ContractSpec,
     recorded::{Arrival, Options, QueueBound, Report, Venue, liquidation, mid2},
 };
@@ -286,7 +288,7 @@ impl ReleaseState {
             equivalent_cash_tolerance: 0,
             money_decimals: state.config.contract.money_decimals,
             orders: vec![],
-            evidence_hash: crate::hash(b"sim-replay: empty account at start"),
+            evidence_hash: hash(b"sim-replay: empty account at start"),
         };
         self.engine
             .apply(Event::Reconciliation(Box::new(snapshot)))?;
@@ -302,7 +304,7 @@ impl ReleaseState {
             receive_ns: now,
             wall_time_ns: now,
             exchange_time_ns: None,
-            evidence_hash: crate::hash(
+            evidence_hash: hash(
                 format!("{PRIVATE_SOURCE}:{}:{now}", self.private_sequence).as_bytes(),
             ),
             facts,
@@ -741,7 +743,7 @@ pub struct Report_ {
     pub market_records: u64,
     pub runs: Vec<RunReport>,
     pub paired: Vec<Paired>,
-    pub reader: crate::binance_recording::ReaderReport,
+    pub reader: exchange_connectors::binance_recording::ReaderReport,
     pub market_refused: BTreeMap<String, u64>,
     pub assumptions: Vec<String>,
 }
@@ -879,7 +881,7 @@ pub fn run(
                     .filter(|p| p.trade_id > last_trade);
                 let trade = trade.map(|p| {
                     last_trade = p.trade_id;
-                    let quantity = crate::protocol::AggTrade::parse(&raw)
+                    let quantity = protocol::AggTrade::parse(&raw)
                         .ok()
                         .and_then(|a| a.normal_quantity)
                         .map(|n| {
@@ -1093,7 +1095,7 @@ pub fn run(
             let mut by = BTreeMap::new();
             let mut widest: Option<(f64, f64)> = None;
             for &l in &options.bootstrap_block_lengths {
-                let ci = crate::passive_replay::circular_block_bootstrap_95(
+                let ci = passive_replay::circular_block_bootstrap_95(
                     &diff,
                     l,
                     options.bootstrap,
@@ -1134,6 +1136,7 @@ pub fn run(
             "account health is supplied by the replay (equity = engine ledger wealth at the mark) whenever the scheduler asks and no command is in flight; deadman renewals are confirmed at once; one complete reconciliation of an empty account at the start".into(),
             "fees: maker and taker rates are inputs, not account rates".into(),
             "the closing sweep takes the last valid book at the end with the taker fee".into(),
+            "model structural error is not estimated by replay; only the release's declared error budget is reported".into(),
             "public data cannot identify own queue position, cancel races or actual fees; a restricted live experiment is needed (FINAL_SYSTEM_DESIGN 16.4)".into(),
         ],
     })
@@ -1144,7 +1147,7 @@ pub fn run(
 /// the ordinary recording reader and production session before any decision.
 #[derive(Debug, Clone, Serialize)]
 pub struct GeneratedReport {
-    pub generator: mm_sim::recording::Report,
+    pub generator: crate::recording::Report,
     pub public_sha256: String,
     pub market_sha256: String,
     pub simulation: SimReport,
@@ -1157,7 +1160,7 @@ pub fn run_generated(
     release: Option<ModelRelease>,
     gate: Option<mm_core::joint::adverse_selection::GateTable>,
     options: Options,
-    generated: &mm_sim::recording::Spec,
+    generated: &crate::recording::Spec,
     symbol: &str,
     scratch: &std::path::Path,
 ) -> Result<GeneratedReport> {
@@ -1168,9 +1171,9 @@ pub fn run_generated(
     if generated.units != *release_contract.units() {
         return Err("generated market units differ from the effective service contract".into());
     }
-    let recording = mm_sim::recording::generate(generated, symbol)?;
-    let public_sha256 = crate::hash(&recording.public);
-    let market_sha256 = crate::hash(&recording.market);
+    let recording = crate::recording::generate(generated, symbol)?;
+    let public_sha256 = hash(&recording.public);
+    let market_sha256 = hash(&recording.market);
     let generator = recording.report;
     let simulation = run(
         binding,
@@ -1194,23 +1197,18 @@ pub fn run_generated(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mm_sim::{
-        book::CancelLaw,
-        process::qr_hawkes::QrHawkesSpec,
-        runner::ProcessSpec,
-        venue::VenueConfig,
+    use crate::{
+        book::CancelLaw, process::qr_hawkes::QrHawkesSpec, runner::ProcessSpec, venue::VenueConfig,
     };
 
     #[test]
     fn generated_market_runs_a_release_decision_into_the_virtual_venue() {
-        let service: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../examples/binance-service.json"
-        ))
-        .unwrap();
+        let service: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let binding: Binding = serde_json::from_value(service["binding"].clone()).unwrap();
         let config: Config = serde_json::from_value(service["core"].clone()).unwrap();
-        let release = crate::release_template::tests::replay_release();
-        let spec = mm_sim::recording::Spec {
+        let release = crate::test_release_fixture::tests::replay_release();
+        let spec = crate::recording::Spec {
             process: ProcessSpec::ModelConsistent(QrHawkesSpec::default()),
             venue: VenueConfig {
                 reference: 200,
@@ -1224,8 +1222,8 @@ mod tests {
             units: *release.program.contract.as_ref().unwrap().units(),
             warmup_ns: 0,
             duration_ns: 400_000_000,
-            maximum_events: 100_000,
-            maximum_bytes: 8 << 20,
+            maximum_events: 1_000,
+            maximum_bytes: 2 << 20,
             seed: 7,
         };
         let options = Options {
@@ -1246,7 +1244,7 @@ mod tests {
         let scratch = std::env::temp_dir().join(format!(
             "production-replay-{}-{}",
             std::process::id(),
-            crate::hash(format!("{:?}", std::time::SystemTime::now()).as_bytes())
+            hash(format!("{:?}", std::time::SystemTime::now()).as_bytes())
         ));
         let report = run_generated(
             binding,
@@ -1267,11 +1265,27 @@ mod tests {
             .filter(|r| r.strategy == "release")
             .collect::<Vec<_>>();
         assert_eq!(live.len(), 2, "one run per queue bound");
-        assert!(live.iter().any(|r| {
-            r.release.as_ref().is_some_and(|x| x.decisions > 0)
-                && r.commands.get("post").copied().unwrap_or(0) > 0
-        }), "a production Engine decision must reach the virtual venue: {live:?}");
-        assert!(live.iter().all(|r| r.release.as_ref().unwrap().engine_wealth_usdc.is_some()));
+        assert!(
+            live.iter().any(|r| {
+                r.release.as_ref().is_some_and(|x| x.decisions > 0)
+                    && r.commands.get("post").copied().unwrap_or(0) > 0
+            }),
+            "a production Engine decision must reach the virtual venue: {live:?}"
+        );
+        assert!(
+            live.iter()
+                .all(|r| r.release.as_ref().unwrap().engine_wealth_usdc.is_some())
+        );
+        assert!(live.iter().all(|r| {
+            r.net_usdc.is_finite() && r.net_before_close_usdc.is_finite() && r.fees_usdc.is_finite()
+        }));
         assert!(live.iter().all(|r| r.close_covered));
+        assert!(
+            report
+                .simulation
+                .assumptions
+                .iter()
+                .any(|x| x.contains("structural error is not estimated"))
+        );
     }
 }

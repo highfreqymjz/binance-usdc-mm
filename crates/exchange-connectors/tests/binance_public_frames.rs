@@ -58,7 +58,7 @@ fn adapter() -> MarketAdapter {
     MarketAdapter::new(
         Venue::Binance,
         b.contract.identity.clone(),
-        b.contract.units().clone(),
+        *b.contract.units(),
         100,
     )
     .unwrap()

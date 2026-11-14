@@ -10,7 +10,7 @@ use crate::{
     economics::{
         DECOMPOSED_BOUNDS, PairedResult, StrategyResult, Verdict, decompose, drift_parts, paired,
     },
-    evidence::{EvidenceRecord, sha256_hex},
+    evidence::EvidenceRecord,
     reference::{ReferenceMaker, calibrate, report},
     runner::{AccountSpec, PathOutcome, run_path, stream_seed},
     scenarios::{
@@ -160,7 +160,7 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentOutput> {
         outcomes,
         record: EvidenceRecord {
             scenario_id: config.scenario.id.clone(),
-            config_sha256: sha256_hex(&bytes),
+            config_sha256: exchange_connectors::hash(&bytes),
             seed: config.seed,
             paths: config.paths,
             results,

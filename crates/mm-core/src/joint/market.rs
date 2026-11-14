@@ -5,9 +5,9 @@ use super::{
     hawkes::{EventKind, Mark, MarkContext, Memory, Parameters},
     numeric::{Random, normalize_log},
 };
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use crate::Result;
 
 /// Error of a take that consumes more than the modelled depth. Callers that
 /// carry an explicit out-of-support mass (CTMC overflow state, particle

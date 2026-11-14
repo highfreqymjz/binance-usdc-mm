@@ -407,7 +407,6 @@ dependencies = [
  "libc",
  "mio",
  "mm-core",
- "mm-sim",
  "rcgen",
  "rustls",
  "serde",
@@ -665,12 +664,14 @@ dependencies = [
 name = "mm-sim"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "exchange-connectors",
  "mm-core",
  "rand 0.8.8",
  "rand_chacha",
  "serde",
  "serde_json",
- "sha2",
+ "tempfile",
 ]
 
 [[package]]

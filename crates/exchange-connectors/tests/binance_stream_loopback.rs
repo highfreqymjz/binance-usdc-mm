@@ -6,7 +6,7 @@
 use exchange_connectors::{
     Environment, Venue, network,
     rest::Response,
-    stream::{self, CONNECTION_LIFETIME, Options, Record, Tuning},
+    stream::{self, BINANCE_CONNECTION_LIFETIME_REASON, Options, Record, Tuning},
 };
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
@@ -250,10 +250,13 @@ fn a_session_is_rotated_before_the_venue_lifetime_and_resnapshots() {
         .collect();
     assert_eq!(disconnects.len(), 1);
     assert_eq!(disconnects[0].connection, 0);
-    assert_eq!(disconnects[0].payload["reason"], CONNECTION_LIFETIME);
+    assert_eq!(
+        disconnects[0].payload["reason"],
+        BINANCE_CONNECTION_LIFETIME_REASON
+    );
     let second: Vec<_> = run.records.iter().filter(|r| r.connection == 1).collect();
     assert_eq!(event(second[0]).as_deref(), Some("snapshot"));
     // The venue default rotates Binance only, and before 24 hours.
-    let binance = stream::venue_connection_lifetime(Venue::Binance).unwrap();
+    let binance = stream::BINANCE_CONNECTION_LIFETIME;
     assert!(binance < Duration::from_secs(24 * 3600));
 }

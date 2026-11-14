@@ -1,5 +1,5 @@
 //! A synthetic model release that posts (test builds only): the two-sided
-//! quote-edge release of `release_template` with synthetic fitted numbers
+//! quote-edge release of `test_release_fixture` with synthetic fitted numbers
 //! and a test-only favourable adverse selection. It is not a calibrated
 //! model and no decision it makes means anything about a market: it only
 //! lets the service send a quote through its real admission path. Not
@@ -28,25 +28,31 @@ const MARKET_BATCHES: &[&str] = &[
 const SIDE_EVIDENCE: &[&str] = &["", "health"];
 
 /// A two-sided quote-edge release for the core `config`
-/// (`release_template::program`, synthetic fitted numbers, a test-only
+/// (`test_release_fixture::program`, synthetic fitted numbers, a test-only
 /// favourable adverse selection naming the estimate `"a" * 64`), so the
 /// service quotes through its real admission path. `side` and `price` are
 /// not used: the release posts at the touch of whichever side it decides.
 /// The core's fee gate must name the same estimate. Not a calibrated model;
 /// not verified against the live venue.
 pub(crate) fn posting(config: &Config, _side: i8, _price: i64, lots: i64) -> ModelRelease {
-    use crate::release_template::{self, tests as template};
+    use crate::test_release_fixture::{self, tests as template};
     let mut input = template::input(lots);
     input.contract = config.contract.clone();
     input.batch_labels = MARKET_BATCHES
         .iter()
-        .map(|s| ((*s).to_owned(), Some(release_template::MARKET.to_owned())))
+        .map(|s| {
+            (
+                (*s).to_owned(),
+                Some(test_release_fixture::MARKET.to_owned()),
+            )
+        })
         .chain(SIDE_EVIDENCE.iter().map(|s| ((*s).to_owned(), None)))
-        .chain(
-            ["fill", "receipt", "fill+receipt"]
-                .iter()
-                .map(|s| ((*s).to_owned(), Some(release_template::PRIVATE.to_owned()))),
-        )
+        .chain(["fill", "receipt", "fill+receipt"].iter().map(|s| {
+            (
+                (*s).to_owned(),
+                Some(test_release_fixture::PRIVATE.to_owned()),
+            )
+        }))
         .collect::<BTreeMap<_, _>>();
     let mut fitted = template::fitted(0.5);
     for e in &mut fitted.empty_edge {
@@ -54,7 +60,7 @@ pub(crate) fn posting(config: &Config, _side: i8, _price: i64, lots: i64) -> Mod
     }
     fitted.exit_ticks = 0.0;
     fitted.mark_drift_bound = 0.0;
-    let built = release_template::program(&input, &fitted).unwrap();
+    let built = test_release_fixture::program(&input, &fitted).unwrap();
     let release = template::with_adverse(built, 5.0).build().unwrap();
     release.validate().unwrap();
     release

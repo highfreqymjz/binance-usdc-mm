@@ -1,8 +1,6 @@
-//! The request load a recovery policy puts on each venue rate-limit pool,
-//! from the venues' documented per-endpoint costs, checked before an
-//! execution service starts (`daemon::validate_execution_timing`).
-//!
-//! These are the venues' own limits, independent of the configured local
+//! Binance USD-M request load for a recovery policy, checked before an
+//! execution service starts (`daemon::validate_execution_timing`). These are
+//! the exchange's documented endpoint costs, independent of the configured local
 //! request budget (`core.requests`), which charges every read the same
 //! `query` cost. Binance reports the used weight on every response
 //! (`X-MBX-USED-WEIGHT-1M`, raised into the local budget by
@@ -26,12 +24,12 @@
 //!
 //! Each cycle is counted at its fewest reads: one history page per kind and
 //! no order lookups. Further pages and lookups come on top, inside the
-//! quarter of every pool the check leaves to orders, cancels and
+//! quarter of the pool share the check leaves to orders, cancels and
 //! connections; a cycle that runs out of budget waits and may be abandoned
-//! (the account stays locked). Not verified against the live venues.
-use crate::{Result, Venue, auto_recovery::Policy, execution::Binding};
+//! (the account stays locked). Not verified against the live Binance endpoint.
+use crate::{Result, auto_recovery::Policy, execution::Binding};
 
-/// A venue rate-limit pool.
+/// A Binance USD-M request-weight pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pool {
     pub name: &'static str,
@@ -92,24 +90,22 @@ const BINANCE_FULL: &[Read] = &[
 ];
 const BINANCE_COMMISSION: &[Read] = &[binance("GET /fapi/v1/commissionRate", 20)];
 const BINANCE_DEADMAN: &[Read] = &[binance("POST /fapi/v1/countdownCancelAll", 10)];
-/// The documented reads of `work` on `venue`, at their fewest.
-pub fn reads(venue: Venue, work: Work) -> &'static [Read] {
-    match (venue, work) {
-        (Venue::Binance, Work::Light) => BINANCE_LIGHT,
-        (Venue::Binance, Work::Full) => BINANCE_FULL,
-        (Venue::Binance, Work::Commission) => BINANCE_COMMISSION,
-        (Venue::Binance, Work::Deadman) => BINANCE_DEADMAN,
+/// The documented Binance reads for `work`, at their fewest.
+pub fn reads(work: Work) -> &'static [Read] {
+    match work {
+        Work::Light => BINANCE_LIGHT,
+        Work::Full => BINANCE_FULL,
+        Work::Commission => BINANCE_COMMISSION,
+        Work::Deadman => BINANCE_DEADMAN,
     }
 }
-/// The pools a venue's recovery is charged to.
-pub fn pools(venue: Venue) -> &'static [Pool] {
-    match venue {
-        Venue::Binance => &[BINANCE_REQUEST_WEIGHT],
-    }
+/// The Binance request-weight pool.
+pub fn pools() -> &'static [Pool] {
+    &[BINANCE_REQUEST_WEIGHT]
 }
 /// Cost of one `work` in `pool`.
-pub fn cost(venue: Venue, work: Work, pool: Pool) -> u64 {
-    reads(venue, work)
+pub fn cost(work: Work, pool: Pool) -> u64 {
+    reads(work)
         .iter()
         .filter(|r| r.pool == pool)
         .map(|r| r.cost)
@@ -153,15 +149,14 @@ fn per_window(window_ms: u64, period_ms: u64) -> u64 {
     (window_ms / period_ms.max(1)).saturating_add(1)
 }
 /// The worst load of `policy` and deadman renewals every
-/// `renewal_interval_ms` in each venue pool. Without light refreshes every
+/// `renewal_interval_ms` in the Binance request-weight pool. Without light refreshes every
 /// cycle is a full one (with the commission read, when bound) once per
 /// `refresh_ms`. With them: a light refresh once per `refresh_ms`, a full
 /// cycle once per `full_spacing_ms` and a commission read once per
 /// `commission_refresh_ms`.
 pub fn loads(binding: &Binding, policy: &Policy, renewal_interval_ms: u64) -> Vec<Load> {
-    let venue = binding.venue;
     let commission = crate::auto_recovery::reads_commission(binding);
-    pools(venue)
+    pools()
         .iter()
         .map(|&pool| {
             let window = pool.window_ms;
@@ -169,31 +164,27 @@ pub fn loads(binding: &Binding, policy: &Policy, renewal_interval_ms: u64) -> Ve
             match &policy.light {
                 None => {
                     let cycles = per_window(window, policy.refresh_ms);
-                    parts.push((Work::Full, cycles, cost(venue, Work::Full, pool)));
+                    parts.push((Work::Full, cycles, cost(Work::Full, pool)));
                     if commission {
-                        parts.push((
-                            Work::Commission,
-                            cycles,
-                            cost(venue, Work::Commission, pool),
-                        ));
+                        parts.push((Work::Commission, cycles, cost(Work::Commission, pool)));
                     }
                 }
                 Some(light) => {
                     parts.push((
                         Work::Light,
                         per_window(window, policy.refresh_ms),
-                        cost(venue, Work::Light, pool),
+                        cost(Work::Light, pool),
                     ));
                     parts.push((
                         Work::Full,
                         per_window(window, light.full_spacing_ms),
-                        cost(venue, Work::Full, pool),
+                        cost(Work::Full, pool),
                     ));
                     if commission {
                         parts.push((
                             Work::Commission,
                             per_window(window, light.commission_refresh_ms),
-                            cost(venue, Work::Commission, pool),
+                            cost(Work::Commission, pool),
                         ));
                     }
                 }
@@ -201,7 +192,7 @@ pub fn loads(binding: &Binding, policy: &Policy, renewal_interval_ms: u64) -> Ve
             parts.push((
                 Work::Deadman,
                 per_window(window, renewal_interval_ms),
-                cost(venue, Work::Deadman, pool),
+                cost(Work::Deadman, pool),
             ));
             let total = parts
                 .iter()
@@ -212,12 +203,12 @@ pub fn loads(binding: &Binding, policy: &Policy, renewal_interval_ms: u64) -> Ve
         .collect()
 }
 /// Refuses a recovery policy whose documented load is above three quarters
-/// of any venue pool, naming the numbers.
+/// of the Binance request-weight pool, naming the numbers.
 pub fn check(binding: &Binding, policy: &Policy, renewal_interval_ms: u64) -> Result<()> {
     for load in loads(binding, policy, renewal_interval_ms) {
         if load.total > load.allowed() {
             return Err(format!(
-                "execution.recovery against the venue's documented request costs: {}; \
+                "execution.recovery against Binance's documented request costs: {}; \
                  lengthen recovery.refresh_ms or configure recovery.light with a longer \
                  full_spacing_ms",
                 load.describe()
@@ -259,26 +250,26 @@ mod tests {
     #[test]
     fn cycle_costs_add_up_from_the_documented_endpoint_weights() {
         let w = BINANCE_REQUEST_WEIGHT;
-        assert_eq!(cost(Venue::Binance, Work::Light, w), 12);
-        assert_eq!(cost(Venue::Binance, Work::Full, w), 73);
-        assert_eq!(cost(Venue::Binance, Work::Commission, w), 20);
-        assert_eq!(cost(Venue::Binance, Work::Deadman, w), 10);
+        assert_eq!(cost(Work::Light, w), 12);
+        assert_eq!(cost(Work::Full, w), 73);
+        assert_eq!(cost(Work::Commission, w), 20);
+        assert_eq!(cost(Work::Deadman, w), 10);
         // The reads a cycle sends, as `auto_recovery` counts them.
         let b = binding(true);
         assert_eq!(
-            reads(Venue::Binance, Work::Full).len() as u64,
+            reads(Work::Full).len() as u64,
             crate::auto_recovery::full_queries_without_commission(&b)
         );
         assert_eq!(
-            reads(Venue::Binance, Work::Light).len() as u64,
+            reads(Work::Light).len() as u64,
             crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH
         );
         assert_eq!(
-            reads(Venue::Binance, Work::Light).len() as u64,
+            reads(Work::Light).len() as u64,
             crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH
         );
         assert_eq!(
-            reads(Venue::Binance, Work::Full).len() as u64,
+            reads(Work::Full).len() as u64,
             crate::auto_recovery::full_queries_without_commission(&binding(false))
         );
     }

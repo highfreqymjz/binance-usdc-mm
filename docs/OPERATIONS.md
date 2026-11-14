@@ -17,7 +17,7 @@ BTCUSDC 是命令示例。最终交易对必须根据 Binance 真实录制数据
 
 Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提供，不写入配置、Git 或日志。账户只读与执行需要对应授权，不由公开连接推定。
 
-`execution::Binding` 是唯一执行绑定，负责绑定环境、账户、产品、精确单位、规则和部署身份。已删除重复且存在递归校验问题的 `ProtocolBinding` facade。Session、Driver 与执行仍有 Binance venue 条件分支；它们属于待进一步收敛的实现边界，不得另建平行绑定对象。
+`execution::Binding` 是唯一执行绑定，负责绑定环境、账户、产品、精确单位、规则和部署身份。已删除重复且存在递归校验问题的 `ProtocolBinding` facade。活动部署只注册 Binance USD-M adapter；协议相关的成本、错误与字段映射均由 Binance adapter/协议模块拥有。Session、Driver 处理规范化事实和 Core Effects，不选择经济动作。新交易所应新增独立 adapter 和协议合同，不在 Binance 分支里塞入第二套协议。
 
 查询账户、持仓、活动订单和历史是恢复的不同证据；HTTP ACK 不替代账户终态。发送结果不明保留 UNKNOWN，不自动重发变更。恢复与普通请求共用持久准入和实际请求成本预算。
 
@@ -40,15 +40,16 @@ Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提�
 
 ## 离线工具
 
-- `replay`、`sim-replay`、`sim-generate`、`wal-verify`、`wal-checkpoint`、`evidence-report`：证据回放、生产决策闭环模拟与状态检查。
+- `wal-verify`、`wal-checkpoint`、`evidence-report`、`wal-bench`：证据与状态检查，由 `exchange-offline` 提供。录制到模拟账户的完整闭环由 `mm-sim-replay` 提供；Capture 格式的逐事件 Session 诊断由 `market_replay` 示例提供。
+- `sim-replay`、`sim-generate`：经生产 Session/Engine 的虚拟执行闭环，由 `mm-sim-replay` 提供。
 - `export-training`：经生产 Session/内核导出公开训练数据；不能重建未记录的 apply 时间、私有决策流和 timer tick。
-- `calibrate-release`：唯一拟合编排入口。`--plan` 接受通用拟合 Plan，或 quote-edge TemplateInput；后者还需要同录制的 `--mark-dataset` 与 `--adverse-selection`。不能从事实类别或特征轴凭空生成隐藏过程与执行模型。
+- `calibrate-release`：唯一拟合编排入口，`--plan` 只接受通用 `release_calibration::Plan`，目标可包括 diffusion、mean-reverting/OU、Hawkes、延迟、观测似然与 adverse-selection，输出 `ReleaseBuild` 和拟合报告。
 - `markout-estimate`、`paired-baseline`：离线参考和对照；真实后续公开行情不能证明自有成交。
 - `core-model`、`core-kernel`、`account-economics`、`mm-sim`：无账户网络权限的离线工具。
 
-主程序 `calibrate-release` 是唯一拟合编排入口：通用 Plan 在同一时间切分下拟合扩散、Hawkes、延迟与观测目标；quote-edge TemplateInput 保留 OU edge、MarkPrice 和 markout 专用拟合，但经同一个校准入口、共享切分/哈希/markout 计算，并产出相同 `ReleaseBuild` 发布输入和对应报告。未声明或无数据参数显式保留输入值并列入报告。之后 `build-release` 独占正式编译，读取 `ReleaseBuild` 并调用 `ReleaseBuild::build()` / `Program::compile_release()` 产出 `ModelRelease`；`verify-release` 校验或完整重建该制品。有限 Bayesian/SMDP 解是数学参考，禁止作为生产策略或 release artifact。
+`calibrate-release` 执行通用 Plan 显式列出的 diffusion、mean-reverting/OU、Hawkes、延迟、观测似然及 adverse-selection 拟合；旧 quote-edge OU、MarkPrice diffusion 与 markout 计算由这些通用目标承接，并共享 Dataset 身份、切分与报告；拟合目标无数据时拒绝产出 `ReleaseBuild`。Plan 未声明的参数仍沿用模板输入，不能据此宣称完整校准。旧 quote-edge 构造器只在 `offline-tools + test` 下作为执行管线夹具，不是模型入口。`build-release` 读取 `ReleaseBuild` 并调用 `ReleaseBuild::build()` / `Program::compile_release()` 生成 `ModelRelease`；`verify-release` 校验或重建制品。设计 §16.3 的完整模型、动作条件财富/转移核、误差证据及时间外验证仍未全部闭合，当前源码和数据尚未证明目标生产发布条件。
 
-命令参数见 `crates/exchange-connectors/src/main.rs`。
+连接器离线命令通过单独构建的 `exchange-offline` 执行（`cargo build --locked --release -p exchange-connectors --features offline-tools --bin exchange-offline`）；录制/生成市场的闭环模拟通过 `cargo build --locked --release -p mm-sim --bin mm-sim-replay` 构建。live `exchange-connectors` 不包含研究或模拟命令；参数分别见 `crates/exchange-connectors/src/main.rs` 与 `crates/mm-sim/src/bin/replay.rs`。
 
 ## 部署与凭据
 

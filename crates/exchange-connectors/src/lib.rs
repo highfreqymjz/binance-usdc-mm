@@ -140,12 +140,11 @@ pub mod service;
 
 pub mod reconcile;
 
-pub mod history;
+pub mod binance_history;
 
 pub mod session;
-pub mod sim_replay;
 
-pub mod account;
+pub mod binance_account;
 
 pub mod stream;
 
@@ -158,11 +157,11 @@ pub(crate) mod signals;
 
 pub mod bootstrap;
 
-pub mod history_facts;
+pub mod binance_history_facts;
 
 pub mod auto_recovery;
 
-pub mod request_load;
+pub mod binance_request_load;
 
 pub mod watchdog;
 
@@ -170,18 +169,24 @@ pub mod broker;
 
 pub mod observation_bridge;
 
+#[cfg(feature = "offline-tools")]
 pub mod wal_bench;
 
+#[cfg(feature = "offline-tools")]
 pub mod binance_recording;
+#[cfg(feature = "offline-tools")]
 pub mod evidence_report;
+#[cfg(feature = "offline-tools")]
 pub mod passive_replay;
+#[cfg(feature = "offline-tools")]
 pub mod release_calibration;
-pub mod release_template;
+#[cfg(feature = "offline-tools")]
 pub mod training_export;
 
 #[cfg(test)]
 mod driver_e2e_tests;
-#[cfg(test)]
-mod sim_venue_e2e_tests;
+#[cfg(all(test, feature = "offline-tools"))]
+#[path = "../../mm-core/tests/support/release_fixture.rs"]
+pub(crate) mod test_release_fixture;
 #[cfg(test)]
 mod venue_double;

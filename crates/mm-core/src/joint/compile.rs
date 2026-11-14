@@ -4,7 +4,7 @@ use super::{
     belief_qvi::{self, Affine, FlowSpec, Mode, Model, RiskBudget},
     controller::Identity,
     hawkes::{Mark, Parameters},
-    qvi, qvi_runtime, value_cache,
+    qvi, qvi_runtime,
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -1773,7 +1773,6 @@ impl Program {
                 .ok_or("receding-horizon clock: no slice covers the review bound")?;
             value.slices.drain(..keep);
         }
-        let cache_capacity = value.domain.size().unwrap_or(1).clamp(100, 10_000);
         let mut artifact = qvi_runtime::Artifact {
             execution: self.execution.clone(),
             contract_hash: self
@@ -1796,7 +1795,6 @@ impl Program {
             clock: self.clock.clone(),
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
-            value_cache: Some(value_cache::ValueCache::new(cache_capacity)?),
         };
         // The gate's no-new-risk baseline (T06 defect 2): the same problem
         // with only the actions that add no risk, solved on the released

@@ -4,11 +4,12 @@
 use exchange_connectors::{
     Environment, Result, Venue,
     auto_recovery::{Io, Policy, Progress, Recovery, Refresh, RefreshProgress},
+    binance_history::Pager,
     execution::Binding,
-    history::Pager,
     rest::{Query, Response},
     session::{self, Session},
 };
+use mm_core::Units;
 use mm_core::{
     contracts::{Capabilities, Contract},
     engine::{Config, Engine, Event},
@@ -21,7 +22,6 @@ use mm_core::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use tempfile::TempDir;
-use mm_core::Units;
 
 const T0: u64 = 1_700_000_000_000;
 const HOUR: u64 = 3_600_000;

@@ -89,7 +89,7 @@ the real venue.
   ORDER_TRADE_UPDATE and TRADE_LITE pages; the Order-Update page adds that a
   liquidated user sees `c` as "autoclose-XXX" and an ADL as "adl_autoclose".
 - income.json: https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Get-Income-History
-  The incomeType list used by `history_facts::BINANCE_INCOME_TYPES` is the
+  The incomeType list used by `binance_history_facts::BINANCE_INCOME_TYPES` is the
   `incomeType` parameter row of the same page (23 names, spelling as
   published, including `DELIVERED_SETTELMENT`). The page defines the names
   only, not their meaning.

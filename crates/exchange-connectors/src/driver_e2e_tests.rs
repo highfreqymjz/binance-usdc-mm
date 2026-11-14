@@ -171,7 +171,7 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     v["execution"]["maximum_admission_ms"] = 600.into();
     // Light refreshes every 800 ms, full cycles at most every 8 s: at the
     // documented Binance weights 76 × 12 + 9 × 73 + 1 × 20 + 20 × 10 =
-    // 1789 of the allowed 1800 per minute (`request_load`).
+    // 1789 of the allowed 1800 per minute (`binance_request_load`).
     v["execution"]["recovery"]["light"] = serde_json::json!({
         "full_refresh_ms": 8_000,
         "full_spacing_ms": 8_000,

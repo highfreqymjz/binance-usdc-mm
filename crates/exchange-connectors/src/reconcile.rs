@@ -133,7 +133,7 @@ pub struct Coverage {
     /// Independent account valuation in the contract money unit; not a copy of core cash.
     pub equivalent_cash: i128,
     /// `mm_core::recovery::Snapshot::equivalent_cash_tolerance`, from the
-    /// account adapter (`account::Observation`).
+    /// account adapter (`binance_account::Observation`).
     #[serde(default)]
     pub equivalent_cash_tolerance: i128,
     pub position: i64,

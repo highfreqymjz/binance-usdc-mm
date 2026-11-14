@@ -1,14 +1,13 @@
 # Public market census collector (tools/market-census/collect.py): public
 # REST market data only, no account, no credentials, no orders.
 #
-# Instance name = venue: mm-census@binance.service.
-# Output: /var/lib/mm/census/<venue>/. Optional settings in
-# /etc/mm/census-<venue>.env:
+# Binance-only collector writes to /var/lib/mm/census/binance/.
+# Optional settings in /etc/mm/census.env:
 #   CENSUS_HOURS=120
-#   CENSUS_ARGS=--symbols BTCUSDC     (single selected Binance market)
+#   CENSUS_SYMBOLS=BTCUSDC            (comma-separated; defaults to auto)
 # See deploy/README.md and tools/market-census/README.md.
 [Unit]
-Description=Public market census collector (%i, read-only)
+Description=Public Binance market census collector (read-only)
 Documentation=file:///opt/mm/census/README.md
 Wants=network-online.target
 After=network-online.target
@@ -19,12 +18,12 @@ StartLimitBurst=5
 Type=simple
 User=mm
 Group=mm
-Environment=CENSUS_HOURS=120 CENSUS_ARGS=
-EnvironmentFile=-/etc/mm/census-%i.env
+Environment=CENSUS_HOURS=120 CENSUS_SYMBOLS=auto
+EnvironmentFile=-/etc/mm/census.env
 # SIGTERM (systemctl stop): the collector finishes the current request,
-# saves state.json and exits 0; the same --out resumes.
-# systemd expands ${CENSUS_HOURS} as one word and $CENSUS_ARGS split at spaces.
-ExecStart=/usr/bin/python3 -s /opt/mm/census/collect.py --venue %i --hours ${CENSUS_HOURS} --out /var/lib/mm/census $CENSUS_ARGS
+# saves state.json and exits 0; the same --out resumes. These variables are
+# each passed as one argument; CENSUS_SYMBOLS is a comma-separated list.
+ExecStart=/usr/bin/python3 -s /opt/mm/census/collect.py --symbols ${CENSUS_SYMBOLS} --hours ${CENSUS_HOURS} --out /var/lib/mm/census
 TimeoutStopSec=120
 Restart=on-failure
 RestartSec=60

@@ -65,7 +65,7 @@ fn a_missing_directory_or_empty_run_is_refused() {
 }
 
 fn bench(dir: &std::path::Path, extra: &[&str]) -> (bool, serde_json::Value, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
+    let out = Command::new(env!("CARGO_BIN_EXE_exchange-offline"))
         .args(["--venue", "binance", "--symbol", "BTCUSDC", "wal-bench"])
         .args(["--dir", dir.to_str().unwrap(), "--records", "500"])
         .args(extra)

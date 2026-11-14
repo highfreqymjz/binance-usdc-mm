@@ -2,6 +2,12 @@
 
 部署示例针对币安单个 USDC 永续。公开观测配置和合成应急配置的用途见[运行手册](../docs/OPERATIONS.md)。
 
+## 模型文件的用途边界
+
+`observed-local-model.json` 与 `fit-observed-local.json` 是 Core 模型解析、诊断和训练管线使用的合成工程夹具：标识为 `synthetic-example-only`，不含从市场数据拟合出的参数，不代表可交易策略，也不是标准发布模板。`scripts/smoke.sh` 对它执行的 `compile-diagnostic` 只检查诊断命令链路；这不构成 `ModelRelease` 的生产验收。测试目录中的 `synthetic-release-build.json` 同样只供工程管线测试。
+
+当前尚无满足[最终设计](../docs/FINAL_SYSTEM_DESIGN.md)的完整联合模型发布样例。生产装载仍须使用基于冻结数据校准、完成独立验证并绑定账户/合约身份的正式发布包；在该发布链和证据完成前，不得把上述夹具复制为生产模型或据此开放新增风险。
+
 ## Binance 影子配置（`binance-shadow.json`）
 
 **未经实网验证。** 这份配置从未连过 Binance，只用官方文档示例离线测过。第一次使用前按 `BINANCE_FIRST_CONNECT_CHECKLIST.md` 第一部分逐项核对。
@@ -189,7 +195,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC clear-operator-halt \
   4. 用新二进制离线补写检查点（一次全量重放），再校验：
 
 ```sh
-BIN=target/release/exchange-connectors
+BIN=target/release/exchange-offline
 $BIN --venue binance --environment live --symbol BTCUSDC wal-checkpoint --wal /tmp/binance-shadow/core.wal
 $BIN --venue binance --environment live --symbol BTCUSDC wal-verify --wal /tmp/binance-shadow/core.wal
 ```
@@ -216,7 +222,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC wal-verify --wal /tmp/b
   - `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms < health_ttl_ms`。原因：deadman 续期只有在“现在准入、最晚 `maximum_admission_ms` 后结束”仍早于所有健康截止时间时才发送。账户健康从一次恢复提交起持续 `health_ttl_ms`；它带的传输健康从提交前最后一次心跳算起，安静连接上最多早一个 `ping_interval_ms`；下一次提交最晚在 `refresh_ms` 之后，再加一个在途写入推迟的开始（`maximum_admission_ms`），再加整轮恢复（`maximum_cycle_ms`）。示例：400 + 2000 + 500 + 2 × 1000 = 4900 < 5000。
   - `maximum_cycle_ms` 大于 `ping_interval_ms`：恢复提交前要等账户读完之后私有流的下一个帧（见下文“恢复的覆盖水位线”），安静连接上最多等一个 ping 间隔。
   - 恢复的读取和 deadman 续期合计，在 `command_costs` 计费的每个预算维度里最多占四分之三容量，其余留给下单和撤单。没有 `recovery.light` 时：每 `refresh_ms` 最多一轮完整恢复，每轮至少 `auto_recovery::minimum_queries_per_cycle` 个查询（Binance 12 个，绑定费率表时 13 个）。有 `recovery.light` 时：每 `refresh_ms` 最多一次轻量刷新（4 个查询），每 `full_spacing_ms` 最多一轮完整恢复（Binance 12 个查询），每 `commission_refresh_ms` 最多一次费率读取。超出时恢复会等预算、超过 `maximum_cycle_ms`，这一轮作废重来，账户一直锁着，所以启动前就拒绝。
-  - 同样的负载按交易所文档里每个端点的权重核算，在交易所每个限速池里最多占四分之三（`request_load::check`，报错时列出每一项的次数和权重）。见下一节。
+  - 同样的负载按 Binance USD-M 文档里的端点权重核算，在 request-weight 限速池里最多占四分之三（`binance_request_load::check`，报错时列出每一项的次数和权重）。见下一节。
 - 运行中如果续期仍然赶上健康快到期（例如心跳比 `ping_interval_ms` 晚到），driver 跳过这一轮续期并立即开始一轮恢复来刷新健康（每次健康观测最多一次），runlog 记 `deadman_renewal_lost`（detail 写明“renewal skipped”），不再停机。少续一次是安全方向：交易所的倒计时更早到期，距上次确认超过 `countdown_ms − delivery_budget_ms` 后也不再发新挂单。
 
 否则拒绝启动。
@@ -287,3 +293,7 @@ driver 启动时测一次服务器时钟偏移（`GET /fapi/v1/time`），偏移
 - 恢复：锁存后，本次运行内不会解除，之后测量正常也不解除。重启后 driver 启动时重新测量（不合格就拒绝启动），通过后，该次运行的第一次完整对账清除这个 halt。
 
 私有流过载，或者公开流连续过载导致停机时，先按内核的紧急计划尽力撤单，再停机。撤单走 driver 已有的路径：发送前落盘、请求预算、fencing，总时长不超过一个 `timeout_ms`。没撤完的，交给交易所的 deadman。
+
+## 有限参考求解样例
+
+`finite-belief.json` 和 `observable-smdp.json` 是 `core-model job` 支持的离线参考求解输入，分别对应有限信念 oracle 与可观测 SMDP。输出明确标为 `reference_only`，不能作为生产策略、正式模型制品或资金准入证据。它们保留为独立算法/过滤语义的样例，不进入 live 服务。

@@ -62,12 +62,17 @@ pub fn summarize(values: &[f64]) -> Result<Summary> {
         return Err("summary needs finite samples".into());
     }
     let n = values.len();
-    let mean = values.iter().sum::<f64>() / n as f64;
-    let (sd, se) = if n >= 2 {
-        let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
-        (Some(var.sqrt()), Some((var / n as f64).sqrt()))
+    let (mean, sd, se) = if n >= 2 {
+        // Share the core's i.i.d. sample estimate; this module adds only the
+        // path-specific skew and one-sided bound calculations below.
+        let estimate = mm_core::joint::statistics::estimate(values)?;
+        (
+            estimate.mean,
+            Some(estimate.standard_error * (n as f64).sqrt()),
+            Some(estimate.standard_error),
+        )
     } else {
-        (None, None)
+        (values[0], None, None)
     };
     let skewness = match sd {
         Some(sd) if n >= 3 && sd > 0.0 => {
