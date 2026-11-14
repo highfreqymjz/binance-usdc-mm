@@ -9,7 +9,10 @@
 //! threads): the optimized solver gives the same bits, single-threaded and
 //! multi-threaded. Synthetic example model only; nothing here is evidence
 //! about a market.
-use mm_core::{contracts::ReleaseBuild, joint::qvi::ValueFunction};
+use mm_core::{
+    contracts::ReleaseBuild,
+    joint::qvi::{self, ValueFunction},
+};
 
 /// The example release build, its posterior mesh refined to `cells`
 /// cells and its horizon set to `end` seconds.
@@ -22,7 +25,7 @@ fn example(cells: usize, end: f64) -> ReleaseBuild {
     program["domain"]["axes"] = serde_json::json!([(0..=cells)
         .map(|k| k as f64 / cells as f64)
         .collect::<Vec<_>>()]);
-    program["domain"]["maximum_nodes"] = serde_json::json!(1000);
+    program["domain"]["maximum_nodes"] = serde_json::json!(100_000);
     program["numerical"]["end"] = serde_json::json!(end);
     serde_json::from_value(json).unwrap()
 }
@@ -67,8 +70,9 @@ fn digest(build: ReleaseBuild) -> String {
 }
 
 /// Recorded with the solver before the speed work (integration d550f9a):
-/// (posterior cells, horizon seconds, digest).
-const BEFORE: [(usize, f64, &str); 2] = [
+/// (posterior cells, horizon seconds, digest). The 300-cell mesh is large
+/// enough for the solver to split its nodes across threads.
+const BEFORE: [(usize, f64, &str); 3] = [
     (
         2,
         0.05,
@@ -79,15 +83,26 @@ const BEFORE: [(usize, f64, &str); 2] = [
         0.3,
         "635d4b81a1c0df739a940f046bcfe7e7deea1c089cd2ef2ac588187a24d5d4f0",
     ),
+    (
+        300,
+        0.05,
+        "e4e5d7c71344cc58b5dae8155a76fb08f4c317171b14c771b5584beba3430ca9",
+    ),
 ];
 
 #[test]
-fn the_release_numbers_are_bit_identical_to_the_unoptimized_solver() {
-    for (cells, end, before) in BEFORE {
-        assert_eq!(
-            digest(example(cells, end)),
-            before,
-            "{cells} cells, {end} s"
-        );
+fn the_release_numbers_are_bit_identical_to_the_unoptimized_solver_at_any_thread_count() {
+    // The thread count is process-wide; the other tests of this binary do
+    // not depend on it (results never do, only the speed).
+    for threads in [1, 8, 0] {
+        qvi::set_solver_threads(threads);
+        for (cells, end, before) in BEFORE {
+            assert_eq!(
+                digest(example(cells, end)),
+                before,
+                "{cells} cells, {end} s, {threads} threads (0: default)"
+            );
+        }
     }
+    qvi::set_solver_threads(0);
 }
