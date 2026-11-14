@@ -1887,9 +1887,7 @@ impl<'a> ReleaseDecider<'a> {
             let price = |k: usize| wants[k].unwrap_or(touch[k]) as f64;
             let state = mm_core::joint::qvi::State {
                 mode,
-                // Trade memory at rest: this paired-baseline decider does not
-                // propagate it (the full-system replay does).
-                coordinates: vec![mark - price(0), price(1) - mark, 1.0, 0.0],
+                coordinates: vec![mark - price(0), price(1) - mark, 1.0],
             };
             if round == 0 && inventory == 0 && sides.iter().all(|(_, s)| *s == SideState::Empty) {
                 let open = Gate {
