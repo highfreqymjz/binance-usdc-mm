@@ -151,6 +151,14 @@ pub struct TemplateInput {
     /// order's life, not the sub-second jumps of a 1 s mark and a 100 ms
     /// touch, which a diffusion fitted increment by increment overstates.
     pub sampling_seconds: f64,
+    /// Further post prices, in ticks behind the side's best price (1: one
+    /// tick behind), beside the touch. Empty for a release; the action
+    /// restriction estimate ([`action_restriction`]) solves the same
+    /// model with them to measure what posting only at the touch loses.
+    /// A post behind the touch has the same fill law at its own edge
+    /// (`exp(-k (e - theta))`): the edge coordinate carries the price.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_behind_ticks: Vec<i64>,
 }
 
 /// Fill intensity of a live order on one side: `join_rate * exp(-decay *
@@ -497,7 +505,13 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         for side in SIDES {
             let state = side_state(mode, side);
             let name = if side > 0 { "bid" } else { "ask" };
-            for &lots in sizes {
+            let behind: Vec<i64> = std::iter::once(0)
+                .chain(input.extra_behind_ticks.iter().copied())
+                .collect();
+            for (&lots, &behind) in sizes
+                .iter()
+                .flat_map(|l| behind.iter().map(move |b| (l, b)))
+            {
                 let reach = mode.inventory_lots + i64::from(side) * lots;
                 if state == SideState::Empty && reach.abs() <= input.maximum_inventory_lots {
                     let sides: Vec<(i8, SideState)> = mode
@@ -522,15 +536,22 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                         .collect();
                     let destination =
                         find(mode.inventory_lots, &sides).ok_or("placed mode missing")?;
-                    let id = if sizes.len() == 1 {
+                    let mut id = if sizes.len() == 1 {
                         format!("post_{name}")
                     } else {
                         format!("post_{name}_{lots}")
                     };
+                    let mut reset = identity(destination);
+                    if behind > 0 {
+                        id = format!("{id}_behind{behind}");
+                        // The order's edge is the side's edge plus the
+                        // ticks behind (parametric: shift = -side x offset).
+                        reset.shift[axis_of(side)] = behind as f64;
+                    }
                     interventions.push(InterventionSpec {
                         id: id.clone(),
                         plan: ControlPlan::default(),
-                        reset: identity(destination),
+                        reset,
                         wealth: c(0.0),
                     });
                     templates.push((
@@ -544,7 +565,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                                     side,
                                     price: Price {
                                         axis: axis_of(side),
-                                        offset_ticks: 0,
+                                        offset_ticks: -i64::from(side) * behind,
                                     },
                                     lots,
                                 },
@@ -750,6 +771,76 @@ pub struct Report {
     pub adverse_selection: Vec<crate::release_calibration::AdverseSelectionApplied>,
     pub modes: usize,
     pub caveats: Vec<String>,
+}
+/// Action restriction estimate (FINAL_SYSTEM_DESIGN 7.2-7.4): the same
+/// calibrated model with a richer action set, posts also `behind` ticks
+/// behind the touch ([`TemplateInput::extra_behind_ticks`]), solved on the
+/// release's own grid; the bound is the largest value the expanded set
+/// gains at any node of the released domain at any released slice time
+/// (`gain`; the released set is a subset, so the expanded value is no
+/// lower up to the numerical error, reported as `loss`). Only this one
+/// expansion is measured: a still richer set (other sizes, amends,
+/// several orders per side) may gain more.
+pub fn action_restriction(
+    input: &TemplateInput,
+    dataset_bytes: &[u8],
+    mark_dataset_bytes: &[u8],
+    estimate_bytes: &[u8],
+    behind: &[i64],
+) -> Result<serde_json::Value> {
+    if behind.is_empty() || behind.iter().any(|b| *b <= 0) || !input.extra_behind_ticks.is_empty() {
+        return Err("action restriction: positive extra ticks on a release input".into());
+    }
+    let (base, report) = calibrate(input, dataset_bytes, mark_dataset_bytes, estimate_bytes)?;
+    let mut wide = input.clone();
+    wide.extra_behind_ticks = behind.to_vec();
+    let (expanded, _) = calibrate(&wide, dataset_bytes, mark_dataset_bytes, estimate_bytes)?;
+    let started = std::time::Instant::now();
+    let a = base.program.compile()?.artifact.value;
+    let b = expanded.program.compile()?.artifact.value;
+    let nodes = a.domain.nodes()?;
+    let (mut gain, mut loss, mut compared, mut refused) = (0f64, 0f64, 0usize, 0usize);
+    let mut at = None;
+    for slice in &a.slices {
+        for n in &nodes {
+            match (
+                a.value(slice.time, n, &a.model_version),
+                b.value(slice.time, n, &b.model_version),
+            ) {
+                (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
+                    compared += 1;
+                    if y - x > gain {
+                        gain = y - x;
+                        at = Some((slice.time, n.clone()));
+                    }
+                    loss = loss.max(x - y);
+                }
+                _ => refused += 1,
+            }
+        }
+    }
+    if compared == 0 {
+        return Err("action restriction: no comparable node".into());
+    }
+    Ok(serde_json::json!({
+        "term": "action_restriction",
+        "bound_money": gain,
+        "expansion": format!("posts also {behind:?} tick(s) behind the touch on each side, every order size"),
+        "gain_money": gain,
+        "gain_at": at.map(|(t, s)| serde_json::json!({"time": t, "mode": s.mode, "coordinates": s.coordinates})),
+        "loss_money": loss,
+        "nodes": nodes.len(),
+        "slices": a.slices.len(),
+        "compared": compared,
+        "not_comparable": refused,
+        "solve_seconds": started.elapsed().as_secs_f64(),
+        "calibration_version": report.calibration_version,
+        "dataset_sha256": report.dataset_sha256,
+        "mark_dataset_sha256": report.mark_dataset_sha256,
+        "estimate_sha256": report.estimate_sha256,
+        "input_sha256": report.input_sha256,
+        "caveat": "only this expansion is measured; a richer action set may gain more",
+    }))
 }
 fn sha256_hex(bytes: &[u8]) -> String {
     crate::passive_replay::sha256_hex(bytes)
