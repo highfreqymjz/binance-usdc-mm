@@ -1596,7 +1596,7 @@ pub fn exit(
 /// `connection_ready`; a disconnect record is classified by its reason.
 #[derive(Default)]
 pub struct Connections {
-    epochs: [Option<u32>; 2],
+    epochs: [Option<u32>; 3],
 }
 impl Connections {
     pub fn record(&mut self, log: &RunLog, record: &crate::stream::Record) {
@@ -1604,8 +1604,18 @@ impl Connections {
             return;
         }
         let private = record.kind.starts_with("private");
-        let slot = usize::from(private);
-        if matches!(record.kind.as_str(), "disconnect" | "private_disconnect") {
+        // Slot 2: the read-only reference stream (`reference*` records),
+        // tracked apart so its connection does not alternate with the
+        // public one; it is logged as public (`stream=public`).
+        let slot = if record.kind.starts_with("reference") {
+            2
+        } else {
+            usize::from(private)
+        };
+        if matches!(
+            record.kind.as_str(),
+            "disconnect" | "private_disconnect" | "reference_disconnect"
+        ) {
             let reason = record
                 .payload
                 .get("reason")

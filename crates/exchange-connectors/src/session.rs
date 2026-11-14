@@ -71,8 +71,11 @@ struct DecisionShadow {
 /// this batch (or why it could not), and how long computing it took.
 #[derive(Clone, Debug)]
 pub struct ShadowProposal {
-    /// Kernel clock of the batch it was decided on.
+    /// Service clock at which the batch it was decided on was applied.
     pub now_ns: u64,
+    /// Local receive time of the latest public frame when it was decided
+    /// (receive to proposal = `now_ns - receive_ns + compute_ns`).
+    pub receive_ns: u64,
     /// Wall time of `propose` itself.
     pub compute_ns: u64,
     pub proposal: std::result::Result<mm_core::joint::qvi_runtime::Proposal, String>,
@@ -431,6 +434,7 @@ impl Session {
                 }
                 shadow.proposals.push(ShadowProposal {
                     now_ns,
+                    receive_ns: self.last_public_transport_ns,
                     compute_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     proposal,
                 });

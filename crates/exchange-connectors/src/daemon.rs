@@ -2471,6 +2471,7 @@ pub(crate) fn run_stoppable(
                         let mut event = Log::new(Category::Model, Reason::ShadowProposal)
                             .wal_seq(engine.state().sequence)
                             .value("now_ns", shadow.now_ns)
+                            .value("receive_ns", shadow.receive_ns)
                             .value("compute_ns", shadow.compute_ns)
                             .value("commands", p.plan.commands.len() as u64)
                             .value("mode", p.decision.state.mode as u64)
