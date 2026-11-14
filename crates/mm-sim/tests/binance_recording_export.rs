@@ -4,16 +4,17 @@
 //! consumers through one reader: the training exporter (production session
 //! and kernel) and the passive replay (production decoder). Both see the
 //! same book. Offline only; not verified against a live venue.
-use exchange_connectors::{
-    execution::Binding,
+use exchange_connectors::execution::Binding;
+use mm_core::engine::Config;
+use mm_sim::{
     passive_replay::{BinanceFeed, Feed},
     training_export::{Exporter, Spec, replay_binance},
 };
-use mm_core::engine::Config;
 use serde_json::{Value, json};
 
-const DOGE: &str =
-    include_str!("fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson");
+const DOGE: &str = include_str!(
+    "../../exchange-connectors/tests/fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson"
+);
 
 fn units() -> mm_core::Units {
     mm_core::Units {
@@ -146,12 +147,7 @@ fn the_exporter_and_the_passive_replay_read_one_binance_recording_alike() {
     while let Some(events) = feed.next_events().unwrap() {
         trades += events
             .iter()
-            .filter(|e| {
-                matches!(
-                    e.event,
-                    exchange_connectors::passive_replay::Event::Trade { .. }
-                )
-            })
+            .filter(|e| matches!(e.event, mm_sim::passive_replay::Event::Trade { .. }))
             .count();
     }
     assert!(trades >= 3, "{trades}");

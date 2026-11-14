@@ -1211,8 +1211,8 @@ crate 是代码所有权与依赖边界，不是把同一算法复制到多个�
 | Crate | 必须唯一拥有 | 绝对不得拥有 |
 |---|---|---|
 | `mm-core` | Canonical Book 与唯一事实状态；原子事实提交；订单 FSM；精确账本/财富；WAL、持久准入、fencing 与恢复语义；风险和资源门；Hawkes 增量记忆、联合 Bayesian Filter、QVI/继续价值运行时；唯一 Proposal 及 Core 事件反应器 | Binance API、网络/交易所传输；虚拟市场真值或撮合器；第二套策略/控制器；由 Connector 或 Simulator 管理的平行交易状态 |
-| `exchange-connectors` | Binance WebSocket/REST、鉴权、协议解码/编码、交易所规则与能力映射、原始证据和网络传输、账户/订单/费用查询、真实执行 I/O；启动/连接/关闭及 I/O 生命周期调度；将外部证据送入 Core 并将 Core Effects 送往真实端点的接线 | 自己的经济策略、库存/报价决策、订单账本或订单 FSM、队列后验、Core 风险状态机；把 ACK 当作订单终态；自行推断成交或取消成功 |
-| `mm-sim` | 市场事件生成器、独立虚拟 L3 撮合与隐藏竞争者真值、虚拟交易所账户/网络、历史回放调度、虚拟时钟、故障注入、实验编排与评价 | 生产 QVI、生产订单 FSM、生产库存/账务/风险逻辑、简化版生产策略或第二套 Canonical Book；替 Core 接受 Proposal 并直接改 Core 仓位 |
+| `exchange-connectors` | Binance WebSocket/REST、鉴权、协议解码/编码、交易所规则与能力映射、原始证据和网络传输、账户/订单/费用查询、真实执行 I/O；启动/连接/关闭及 I/O 生命周期调度；将外部证据送入 Core 并将 Core Effects 送往真实端点的接线 | 自己的经济策略、库存/报价决策、订单账本或订单 FSM、队列后验、Core 风险状态机；录制回放的实验调度、反事实撮合、markout/基准策略、拟合/训练导出工作流；把 ACK 当作订单终态；自行推断成交或取消成功 |
+| `mm-sim` | 市场事件生成器、独立虚拟 L3 撮合与隐藏竞争者真值、虚拟交易所账户/网络、历史回放调度、虚拟时钟、故障注入、实验编排与评价；离线录制分析、反事实队列/markout、训练导出与发布校准工作流（复用 `mm-core` 数学与 connector 解码） | 生产 QVI、生产订单 FSM、生产库存/账务/风险逻辑、简化版生产策略或第二套 Canonical Book；替 Core 接受 Proposal 并直接改 Core 仓位 |
 
 依赖方向为 `mm-core` ← `exchange-connectors` ← `mm-sim`；`mm-sim` 可直接依赖 `mm-core` 的公开合同。Core 不依赖任何 connector 或 simulator。Connector 可以被模拟传输复用，但不反向依赖 `mm-sim`。闭环实验和 `production_replay` 归 `mm-sim` 所有；它复用 connector 的通用 Session 接线、Binance 录制解码和 Core 状态推进，不复制这些实现。市场/实验调度、反事实撮合和评价由 `mm-sim` 拥有。
 
@@ -1274,7 +1274,7 @@ Core step 按合同校验并提交事实、更新 Canonical 状态/WAL、推进 
 | core `journal/request_budget/service/fencing/handoff/recovery` | 持久门、预算状态、独占发送许可、完整恢复和重放；不依赖具体交易所 |
 | `mm-sim` | 独立市场真值、虚拟执行/账户/网络、时钟/故障和实验编排；所有 Core 决策与状态通过 Core 公共合同 |
 | `mm-sim::production_replay` | 历史/生成输入闭环调度；复用 connector reader、Adapter、Session 和 Core；不提供第二控制器 |
-| core `joint::{observed_training, compile, qvi, numeric, evidence, job}`；connector `release_calibration` 与 CLI `calibrate-release` / `build-release` / `verify-release` | 一个离线拟合编排和正式发布链；`core-model job` 负责评分/诊断/参考，不能在实盘反应器做全域求解 |
+| core `joint::{observed_training, compile, qvi, numeric, evidence, job}`；`mm-sim` 的录制/训练/校准编排与离线 CLI | 一个离线拟合编排和正式发布链；共享数学与正式制品校验由 Core 提供；`core-model job` 负责评分/诊断/参考，不能在实盘反应器做全域求解；connector 不拥有研究/回放工作流 |
 | core `joint` 中过程/过滤、控制/继续价值/缓存/证书及engine决策路径 | 固定发布模型的增量信念和有限候选；统一奖励/误差/风控检查 |
 | tests、CI、依赖清单/lockfile、README/示例/状态 | 独立一致性/故障/模拟接口/工程检查 |
 | 发布/运维脚本、manifest和离线账户经济工具 | 可安装运行、停止恢复、升级回滚和完整账户统计；按需运行 |

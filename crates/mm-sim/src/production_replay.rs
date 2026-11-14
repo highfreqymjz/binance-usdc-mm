@@ -35,13 +35,14 @@
 //! asks for it and no command is in flight), deadman renewals confirmed
 //! at once, and one complete reconciliation at the start. Hypothetical
 //! orders have no market impact. Not verified against the live venue.
+use crate::passive_replay;
 use exchange_connectors::{
     Result,
     binance_recording::{Reader, Record, Source},
     execution::Binding,
     hash,
     observation_bridge::ModelRelease,
-    passive_replay, protocol,
+    protocol,
     session::Session,
 };
 use mm_core::{
@@ -103,6 +104,12 @@ pub struct ReleaseRun {
     pub model_outages: u64,
     pub recovery: Option<mm_core::contracts::ModelRecovery>,
     pub refused: BTreeMap<String, u64>,
+    pub wal_replay: Option<WalReplayEvidence>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct WalReplayEvidence {
+    pub head_sequence: u64,
+    pub state_digest: String,
 }
 
 struct Tracker {
@@ -209,6 +216,29 @@ struct Run {
 }
 
 const PRIVATE_SOURCE: &str = "private/sim-replay";
+
+/// Commit the simulation WAL and independently reconstruct it from record 1.
+/// A mismatch is a failed replay, not a reportable model result.
+fn verify_wal_replay(engine: &mut Engine, path: &std::path::Path) -> Result<WalReplayEvidence> {
+    engine.commit_pending()?;
+    let live_digest = mm_core::checkpoint::digest(engine.state())?;
+    let report = Engine::verify_offline(path, 1 << 26, true)?;
+    let replay_digest = report
+        .full_replay
+        .as_deref()
+        .ok_or("Core WAL full replay did not produce a state digest")?;
+    if report.gap.is_some()
+        || report.torn_tail.is_some()
+        || !report.consistent
+        || replay_digest != live_digest
+    {
+        return Err("Core WAL deterministic replay differs from the live Engine state".into());
+    }
+    Ok(WalReplayEvidence {
+        head_sequence: report.head_sequence,
+        state_digest: replay_digest.to_owned(),
+    })
+}
 
 fn count(map: &mut BTreeMap<String, u64>, key: &str) {
     *map.entry(key.to_owned()).or_default() += 1;
@@ -1063,8 +1093,10 @@ pub fn run(
         let total: u64 = tracker.time_at.values().sum();
         let release = match &mut run.kind {
             Kind::Release(r) => {
+                let wal_replay = verify_wal_replay(&mut r.engine, &r._dir.0.join("core.wal"))?;
                 let state = r.engine.state();
                 let mut stats = r.stats.clone();
+                stats.wal_replay = Some(wal_replay);
                 stats.engine_wealth_usdc = state.official_mark.as_ref().and_then(|m| {
                     state
                         .ledger
@@ -1829,8 +1861,10 @@ pub fn run_generated(
     let net = execution
         .close(&mut market.venue, close_ns)?
         .ok_or("generated L3 world lacks enough external depth to close position")?;
+    let wal_replay = verify_wal_replay(&mut state.engine, &state._dir.0.join("core.wal"))?;
     let state_snapshot = state.engine.state();
     let mut release_stats = state.stats.clone();
+    release_stats.wal_replay = Some(wal_replay);
     release_stats.engine_wealth_usdc = state_snapshot.official_mark.as_ref().and_then(|mark| {
         state_snapshot
             .ledger
@@ -1957,7 +1991,7 @@ mod tests {
             bootstrap: 100,
             bootstrap_block_lengths: vec![1, 2],
             seed: 7,
-            queues: vec![QueueBound::Front, QueueBound::Back],
+            queues: vec![QueueBound::Front],
             release_recovery: None,
         };
         let scratch = std::env::temp_dir().join(format!(
@@ -1985,30 +2019,27 @@ mod tests {
             .simulation
             .runs
             .iter()
-            .filter(|r| r.strategy == "release")
+            .filter(|r| r.strategy == "production_l3")
             .collect::<Vec<_>>();
-        assert_eq!(live.len(), 2, "one run per queue bound");
+        assert_eq!(live.len(), 1, "one production L3 closed loop");
         assert!(
-            live.iter().any(|r| {
-                r.release.as_ref().is_some_and(|x| x.decisions > 0)
-                    && r.commands.get("post").copied().unwrap_or(0) > 0
-            }),
-            "a production Engine decision must reach the virtual venue: {live:?}"
+            live[0]
+                .release
+                .as_ref()
+                .is_some_and(|x| x.decisions > 0 && x.engine_wealth_usdc.is_some())
+                && live[0].commands.get("post").copied().unwrap_or(0) > 0,
+            "a production Engine decision must reach the L3 virtual venue: {live:?}"
         );
-        assert!(
-            live.iter()
-                .all(|r| r.release.as_ref().unwrap().engine_wealth_usdc.is_some())
-        );
-        assert!(live.iter().all(|r| {
-            r.net_usdc.is_finite() && r.net_before_close_usdc.is_finite() && r.fees_usdc.is_finite()
-        }));
-        assert!(live.iter().all(|r| r.close_covered));
+        assert!(live[0].net_usdc.is_finite());
+        assert!(live[0].net_before_close_usdc.is_finite());
+        assert!(live[0].fees_usdc.is_finite());
+        assert!(live[0].close_covered);
         assert!(
             report
                 .simulation
                 .assumptions
                 .iter()
-                .any(|x| x.contains("structural error is not estimated"))
+                .any(|x| x.contains("L3 queue priority is simulator truth"))
         );
     }
 }

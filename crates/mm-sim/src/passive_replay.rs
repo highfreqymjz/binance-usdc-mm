@@ -28,7 +28,7 @@
 //! made monotonic (the running maximum). Mid prices are the touch mid of a
 //! valid book; a horizon that ends while the book is invalid, or after the
 //! recording, drops its sample (counted).
-use crate::Result;
+use exchange_connectors::Result;
 use mm_core::Units;
 use mm_core::joint::adverse_selection::{Bins, CellKey, Sample};
 use serde::{Deserialize, Serialize};
@@ -115,7 +115,7 @@ pub trait Feed {
 
 /// A Binance USD-M recording (`bn` and `bnm` files, see
 /// [`crate::binance_recording`]) through the production decoder
-/// ([`crate::market::MarketAdapter`]: `lastUpdateId`/`U`/`u`/`pu`
+/// ([`exchange_connectors::market::MarketAdapter`]: `lastUpdateId`/`U`/`u`/`pu`
 /// continuity, canonical `mm_core::facts::Book`). The replay book is a
 /// copy of the canonical one in ticks (prices) and base units
 /// (quantities), updated from the decoded facts only; every snapshot
@@ -128,8 +128,8 @@ pub trait Feed {
 /// queues by their non-RPI quantity `nq` (RPI orders are not in the
 /// visible book; the conservative choice), the total `q` when absent.
 pub struct BinanceFeed<P, M> {
-    reader: crate::binance_recording::Reader<P, M>,
-    adapter: crate::market::MarketAdapter,
+    reader: exchange_connectors::binance_recording::Reader<P, M>,
+    adapter: exchange_connectors::market::MarketAdapter,
     book: Book,
     units: Units,
     clock: u64,
@@ -140,14 +140,14 @@ pub struct BinanceFeed<P, M> {
 impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
     pub fn new(public: P, market: M, symbol: &str, units: Units) -> Result<Self> {
         units.validate()?;
-        let adapter = crate::market::MarketAdapter::new(
-            crate::Venue::Binance,
-            crate::binance_recording::identity(symbol),
+        let adapter = exchange_connectors::market::MarketAdapter::new(
+            exchange_connectors::Venue::Binance,
+            exchange_connectors::binance_recording::identity(symbol),
             units,
             1_000_000,
         )?;
         Ok(Self {
-            reader: crate::binance_recording::Reader::new(public, market, symbol),
+            reader: exchange_connectors::binance_recording::Reader::new(public, market, symbol),
             adapter,
             book: Book::default(),
             units,
@@ -224,7 +224,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Feed for BinanceFeed<P, M> {
 }
 impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
     fn next_raw(&mut self) -> Result<Option<Vec<Stamped>>> {
-        use crate::binance_recording::Record;
+        use exchange_connectors::binance_recording::Record;
         let invalid = self.adapter.book().invalid.is_some();
         let Some(record) = self.reader.next(invalid)? else {
             for (k, v) in &self.reader.report.lines {
@@ -300,7 +300,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
                         }
                         mm_core::input::Fact::BookDelta(d) => {
                             self.count("deltas");
-                            let depth = crate::protocol::DepthDelta::parse(&raw)?;
+                            let depth = exchange_connectors::protocol::DepthDelta::parse(&raw)?;
                             let t = self.clock.max(depth.transaction_ms);
                             self.clock = t;
                             for (side, levels) in [(1i8, &d.bids), (-1i8, &d.asks)] {
@@ -318,7 +318,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
                         }
                         mm_core::input::Fact::PublicTrade(p) => {
                             self.count("trades");
-                            let trade = crate::protocol::AggTrade::parse(&raw)?;
+                            let trade = exchange_connectors::protocol::AggTrade::parse(&raw)?;
                             let t = self.clock.max(trade.transaction_ms);
                             self.clock = t;
                             let total = self.quantity(p.quantity);
@@ -1062,7 +1062,7 @@ pub fn estimate_feed(
     let estimate = Estimate {
         format: ESTIMATE_FORMAT.into(),
         inputs: vec![],
-        plan_sha256: crate::hash(&plan_bytes),
+        plan_sha256: exchange_connectors::hash(&plan_bytes),
         plan: plan.clone(),
         sampling: report,
         from_placement: a::table(&samples, Measure::FromPlacement, &plan.options)?,
@@ -1088,7 +1088,7 @@ pub fn gate_of(bytes: &[u8]) -> Result<mm_core::joint::adverse_selection::GateTa
     mm_core::joint::adverse_selection::gate_table(
         &estimate.from_placement,
         &estimate.plan.sampling.bins,
-        &crate::hash(bytes),
+        &exchange_connectors::hash(bytes),
     )
 }
 
@@ -1218,8 +1218,8 @@ pub fn validate(
     let gate_cells = check(&et.gate_cells, &ct.gate_cells);
     let count = |f: &dyn Fn(&ValidatedCell) -> bool| cells.iter().filter(|c| f(c)).count();
     Ok(Validation {
-        estimate_sha256: crate::hash(estimate_bytes),
-        control_sha256: crate::hash(control_bytes),
+        estimate_sha256: exchange_connectors::hash(estimate_bytes),
+        control_sha256: exchange_connectors::hash(control_bytes),
         queue: ps.queue,
         maker_fee_millibp,
         margin_millibp,
@@ -1286,7 +1286,7 @@ impl ScenarioTable {
             .filter_map(|c| Some((c.key.clone(), c.worst_lower_bp()?)))
             .collect();
         Ok(Self {
-            estimate_sha256: crate::hash(bytes),
+            estimate_sha256: exchange_connectors::hash(bytes),
             bins: estimate.plan.sampling.bins,
             cells,
         })

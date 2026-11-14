@@ -6,7 +6,6 @@ use exchange_connectors::{
     execution::Binding,
     observation_bridge::{ReleaseBuild, SupportDomain},
     session::Session,
-    training_export::{Exporter, Spec, replay_l2},
 };
 use mm_core::{
     engine::{Config, Engine},
@@ -17,6 +16,10 @@ use mm_core::{
         qvi_runtime::{Feature, FeatureObservation, mode_signature},
     },
     observation::Schema,
+};
+use mm_sim::{
+    release_calibration,
+    training_export::{self, Exporter, Spec, replay_l2},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -327,13 +330,8 @@ fn an_evidence_wal_replays_like_its_recording_and_private_runs_are_refused() {
         &dir.path().join("a"),
     )
     .unwrap();
-    let inputs = exchange_connectors::training_export::replay_evidence_wal(
-        &mut exporter,
-        &wal,
-        1 << 20,
-        None,
-    )
-    .unwrap();
+    let inputs =
+        mm_sim::training_export::replay_evidence_wal(&mut exporter, &wal, 1 << 20, None).unwrap();
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].sha256.len(), 64);
     let from_wal = exporter.finish("evidence_wal", "BTCUSDC", inputs).unwrap();
@@ -360,13 +358,9 @@ fn an_evidence_wal_replays_like_its_recording_and_private_runs_are_refused() {
         .unwrap();
     drop(journal);
     let mut exporter = Exporter::new(binding, config, spec(), &dir.path().join("c")).unwrap();
-    let refused = exchange_connectors::training_export::replay_evidence_wal(
-        &mut exporter,
-        &private,
-        1 << 20,
-        None,
-    )
-    .unwrap_err();
+    let refused =
+        mm_sim::training_export::replay_evidence_wal(&mut exporter, &private, 1 << 20, None)
+            .unwrap_err();
     assert!(refused.contains("private"), "{refused}");
 }
 
@@ -406,11 +400,11 @@ fn exported(dir: &std::path::Path) -> Vec<u8> {
 
 #[test]
 fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers() {
-    use exchange_connectors::release_calibration::{ObservedPlan, Plan, calibrate};
     use mm_core::joint::{
         numeric::FitOptions,
         observed_training::{Constraint, RateField, Transition},
     };
+    use mm_sim::release_calibration::{ObservedPlan, Plan, calibrate};
     let dir = tempfile::tempdir().unwrap();
     let bytes = exported(dir.path());
     let (_, config) = service();
@@ -418,13 +412,13 @@ fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers
     let plan = Plan {
         template: template(&engine),
         holdout_fraction: 0.4,
-        diffusion: vec![exchange_connectors::release_calibration::DiffusionTarget {
+        diffusion: vec![mm_sim::release_calibration::DiffusionTarget {
             feature: 0,
             apply_to: vec![],
         }],
         mean_reverting: vec![],
         hawkes: None,
-        latency: vec![exchange_connectors::release_calibration::LatencyPlan {
+        latency: vec![mm_sim::release_calibration::LatencyPlan {
             name: "send_ack".into(),
             prior: mm_core::joint::latency::Hazard {
                 knots: vec![0.0],

@@ -7,8 +7,8 @@ rust-version = "1.94"
 [features]
 default = ["live-orders"]
 live-orders = []
-# Offline research, replay and calibration tools stay outside the live
-# binary's default compile graph and must be enabled explicitly.
+# Offline recording, evidence and WAL interfaces stay outside the live
+# binary's default compile graph and are enabled only for offline consumers.
 offline-tools = []
 
 [[bin]]
@@ -45,18 +45,8 @@ rcgen = "0.14"
 mm-core = { path = "../mm-core", features = ["fault-injection"] }
 
 [[test]]
-name = "binance_recording_export"
-path = "tests/binance_recording_export.rs"
-required-features = ["offline-tools"]
-
-[[test]]
 name = "evidence_report"
 path = "tests/evidence_report.rs"
-required-features = ["offline-tools"]
-
-[[test]]
-name = "training_export"
-path = "tests/training_export.rs"
 required-features = ["offline-tools"]
 
 [[test]]

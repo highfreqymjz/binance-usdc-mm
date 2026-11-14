@@ -23,15 +23,18 @@ pub mod evidence;
 pub mod experiment;
 pub mod l3_execution;
 pub mod oracle;
+pub mod passive_replay;
 pub mod process;
 pub mod production_replay;
 pub mod recorded;
 pub mod recording;
 pub mod reference;
+pub mod release_calibration;
 pub mod runner;
 pub mod scenarios;
 pub mod stats;
 pub mod strategy;
+pub mod training_export;
 pub mod venue;
 
 #[cfg(test)]

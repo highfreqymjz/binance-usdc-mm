@@ -144,7 +144,7 @@ fn discover(wal: &Path) -> Result<(Vec<Segment>, Vec<PathBuf>)> {
 /// Segment files of one evidence WAL in chain order, for an offline reader
 /// that must see every record: a missing segment, or one only present
 /// compressed or renamed, is refused rather than bridged.
-pub(crate) fn segments(wal: &Path) -> Result<Vec<PathBuf>> {
+pub fn segments(wal: &Path) -> Result<Vec<PathBuf>> {
     let (found, not_read) = discover(wal)?;
     if let Some(path) = not_read.first() {
         return Err(format!(

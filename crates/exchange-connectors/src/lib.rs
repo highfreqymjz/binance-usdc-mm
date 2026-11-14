@@ -176,12 +176,6 @@ pub mod wal_bench;
 pub mod binance_recording;
 #[cfg(feature = "offline-tools")]
 pub mod evidence_report;
-#[cfg(feature = "offline-tools")]
-pub mod passive_replay;
-#[cfg(feature = "offline-tools")]
-pub mod release_calibration;
-#[cfg(feature = "offline-tools")]
-pub mod training_export;
 
 #[cfg(test)]
 mod driver_e2e_tests;

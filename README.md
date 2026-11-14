@@ -23,7 +23,7 @@
 
 生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`account-economics` 和 `mm-sim` 是离线工具，不是并行实盘策略入口。
 
-主程序 `calibrate-release` 只接受通用 `release_calibration::Plan`；Plan 可声明 diffusion、mean-reverting/OU、Hawkes、延迟、观测似然及 adverse-selection 拟合目标。原 quote-edge 专用 OU、MarkPrice diffusion 和 markout 的必要统计计算分别由 mean-reverting、diffusion 与 adverse-selection 目标承接，统一使用同一 Dataset、切分、hash、报告和 `ReleaseBuild`。显式要求拟合但数据无法识别的目标会使校准失败；未声明的参数仍沿用模板值，不能视为已校准。旧 quote-edge 构造器仅留在 `offline-tools + test` 的执行管线夹具，不进入普通库或生产 CLI。正式模型发布只走 `build-release`；`verify-release` 校验并可重建制品。设计 §16.3 要求的完整联合模型、动作条件财富/转移核、继续价值误差证据及时间外验证尚未全部接通或由目标数据证明，当前制品不得据此标为生产完成。
+`mm-sim-replay calibrate-release` 只接受通用 `release_calibration::Plan`；Plan 可声明 diffusion、mean-reverting/OU、Hawkes、延迟、观测似然及 adverse-selection 拟合目标。原 quote-edge 专用 OU、MarkPrice diffusion 和 markout 的必要统计计算分别由 mean-reverting、diffusion 与 adverse-selection 目标承接，统一使用同一 Dataset、切分、hash、报告和 `ReleaseBuild`。显式要求拟合但数据无法识别的目标会使校准失败；未声明的参数仍沿用模板值，不能视为已校准。旧 quote-edge 构造器仅留在 `offline-tools + test` 的执行管线夹具，不进入普通库或生产 CLI。正式模型发布仍由 `exchange-offline build-release` 生成、由 `exchange-offline verify-release` 校验并可重建制品。设计 §16.3 要求的完整联合模型、动作条件财富/转移核、继续价值误差证据及时间外验证尚未全部接通或由目标数据证明，当前制品不得据此标为生产完成。
 
 ## 公开只读入口
 
