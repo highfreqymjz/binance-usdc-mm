@@ -3163,15 +3163,14 @@ impl State {
                             .ok_or("price overflow")?;
                     }
                 } else {
-                    if receipt.terminal {
-                        if !matches!(&intent.command.action, Action::Amend { .. })
+                    if receipt.terminal
+                        && (!matches!(&intent.command.action, Action::Amend { .. })
                             || receipt.total != order.order.total
-                            || receipt.filled != order.order.filled
-                        {
-                            return Err(
-                                "rejected terminal receipt does not match the prior order".into()
-                            );
-                        }
+                            || receipt.filled != order.order.filled)
+                    {
+                        return Err(
+                            "rejected terminal receipt does not match the prior order".into()
+                        );
                     }
                     order.order.reject_command()?;
                     if let Some(price) = intent.previous_price {

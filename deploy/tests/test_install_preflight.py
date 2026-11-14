@@ -37,6 +37,7 @@ class InstallTest(unittest.TestCase):
         self.target = os.path.join(self.t, "target")
         script(os.path.join(self.target, "release", "exchange-connectors"), "#!/bin/sh\necho stand-in\n")
         script(os.path.join(self.target, "release", "exchange-offline"), "#!/bin/sh\necho stand-in\n")
+        script(os.path.join(self.target, "release", "account-economics"), "#!/bin/sh\necho stand-in\n")
         self.dirs = {k: os.path.join(self.t, k) for k in ("prefix", "units", "etc", "state")}
 
     def install(self, *extra):

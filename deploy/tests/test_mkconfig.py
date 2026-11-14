@@ -165,7 +165,7 @@ class PublicOnlyTest(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("exists", p.stderr)
         self.assertEqual(read(os.path.join(out, "config.json")), before)
-        p, c, _ = run("binance", "BTCUSDC", BINANCE_DOC, BINANCE_EXAMPLE, extra=["--replace"])
+        p, c, _ = run("binance", "BTCUSDC", instruments, BINANCE_EXAMPLE, extra=["--replace"])
         self.assertEqual(p.returncode, 0, p.stderr)
 
 
