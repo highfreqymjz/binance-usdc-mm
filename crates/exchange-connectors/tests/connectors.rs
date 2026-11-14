@@ -745,11 +745,11 @@ fn complete_batch_signature_retains_multiplicity_without_mark_fallback() {
     let b = binding(Venue::Binance);
     let state = State::new(config(&b)).unwrap();
     assert_eq!(
-        mm_core::observation::batch_signature(&state, &[mark.clone(), reference], None).unwrap(),
+        mm_core::contracts::batch_signature(&[mark.clone(), reference]),
         "mark+reference"
     );
     assert_eq!(
-        mm_core::observation::batch_signature(&state, &[mark.clone(), mark], None).unwrap(),
+        mm_core::contracts::batch_signature(&[mark.clone(), mark]),
         "mark+mark"
     );
 }
