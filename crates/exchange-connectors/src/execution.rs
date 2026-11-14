@@ -355,7 +355,10 @@ pub fn dispatch(
     Ok(outcome)
 }
 
-fn ensure_capabilities(binding: &Binding, supported: &mm_core::contracts::Capabilities) -> Result<()> {
+fn ensure_capabilities(
+    binding: &Binding,
+    supported: &mm_core::contracts::Capabilities,
+) -> Result<()> {
     let required = &binding.contract.capabilities;
     if (required.post_only && !supported.post_only)
         || (required.cancel && !supported.cancel)

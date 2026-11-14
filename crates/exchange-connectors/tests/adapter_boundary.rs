@@ -150,16 +150,20 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     assert!(adapter_capabilities.reduce_only_market);
     let mut wrong_identity = binding.clone();
     wrong_identity.contract.identity.venue = "unregistered".into();
-    assert!(registry
-        .get("binance")
-        .unwrap()
-        .capabilities(&wrong_identity)
-        .is_err());
-    assert!(registry
-        .get("binance")
-        .unwrap()
-        .prepare(&wrong_identity, &state, &command)
-        .is_err());
+    assert!(
+        registry
+            .get("binance")
+            .unwrap()
+            .capabilities(&wrong_identity)
+            .is_err()
+    );
+    assert!(
+        registry
+            .get("binance")
+            .unwrap()
+            .prepare(&wrong_identity, &state, &command)
+            .is_err()
+    );
     state.commands.insert(
         command.id,
         mm_core::engine::Intent {
@@ -197,11 +201,13 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         4096,
     )
     .unwrap();
-    assert!(registry
-        .get("binance")
-        .unwrap()
-        .query_request(&wrong_identity, &client, Query::Book, None)
-        .is_err());
+    assert!(
+        registry
+            .get("binance")
+            .unwrap()
+            .query_request(&wrong_identity, &client, Query::Book, None)
+            .is_err()
+    );
     let (wire, private) = adapter
         .query_request(&binding, &client, Query::Book, None)
         .unwrap();
