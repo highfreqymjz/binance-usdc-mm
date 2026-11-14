@@ -167,7 +167,6 @@ pub mod watchdog;
 
 pub mod broker;
 
-
 #[cfg(feature = "offline-tools")]
 pub mod wal_bench;
 
