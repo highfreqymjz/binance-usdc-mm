@@ -310,7 +310,13 @@ pub fn dispatch(
         .get(&id)
         .ok_or("missing durable command")?
         .command;
-    let wire = prepare(binding, engine.state(), command)?;
+    let registry = crate::registry::default_registry();
+    let adapter = registry
+        .get(binding.venue.name())
+        .ok_or("no execution adapter for bound venue")?;
+    let adapter_capabilities = adapter.capabilities(binding)?;
+    ensure_capabilities(binding, &adapter_capabilities)?;
+    let wire = adapter.prepare(binding, engine.state(), command)?;
     let mut sender = Sender {
         client,
         credentials,
@@ -347,6 +353,19 @@ pub fn dispatch(
         }
     }
     Ok(outcome)
+}
+
+fn ensure_capabilities(binding: &Binding, supported: &mm_core::contracts::Capabilities) -> Result<()> {
+    let required = &binding.contract.capabilities;
+    if (required.post_only && !supported.post_only)
+        || (required.cancel && !supported.cancel)
+        || (required.amend_loses_priority && !supported.amend_loses_priority)
+        || (required.reduce_only_limit && !supported.reduce_only_limit)
+        || (required.reduce_only_market && !supported.reduce_only_market)
+    {
+        return Err("bound contract requests a capability unsupported by its adapter".into());
+    }
+    Ok(())
 }
 /// What a response says about the venue's request limits, booked before
 /// anything else: a rate-limit answer blocks every further request until its

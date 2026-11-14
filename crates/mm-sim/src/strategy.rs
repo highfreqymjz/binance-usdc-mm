@@ -358,7 +358,7 @@ mod tests {
             venue_time: SimTime(1),
             bids: vec![(bid, 5)],
             asks: vec![(ask, 5)],
-        });
+        }).unwrap();
         o
     }
 
@@ -385,26 +385,26 @@ mod tests {
             quantity: 1,
             fee_atoms: 0,
             fee_residual: 0,
-        });
+        }).unwrap();
         assert_eq!(o.position, 1);
         assert_eq!(o.orders[&1].state, OrderState::Live);
         o.apply(&Message::Accepted {
             venue_time: SimTime(1),
             client_id: 1,
-        });
+        }).unwrap();
         assert_eq!(o.orders[&1].state, OrderState::Live);
         o.apply(&Message::Canceled {
             venue_time: SimTime(3),
             client_id: 1,
             remaining: 1,
-        });
+        }).unwrap();
         assert_eq!(o.orders[&1].open_lots(), 0);
         // Older snapshots do not replace newer ones.
         o.apply(&Message::Book {
             venue_time: SimTime(0),
             bids: vec![(90, 1)],
             asks: vec![(91, 1)],
-        });
+        }).unwrap();
         assert_eq!(o.book.as_ref().unwrap().touch(), Some((99, 101)));
     }
 
@@ -454,7 +454,7 @@ mod tests {
             venue_time: SimTime(5),
             bids: vec![(100, 5)],
             asks: vec![(102, 5)],
-        });
+        }).unwrap();
         let r = m.review(&o).unwrap();
         assert!(r.contains(&Intent::Cancel { client_id: 1 }));
         assert!(r.contains(&Intent::Post {

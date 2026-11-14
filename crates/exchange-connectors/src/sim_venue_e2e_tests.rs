@@ -1,5 +1,5 @@
-//! A two-sided quote-edge release (the builder `calibrate-edge-release`
-//! uses, `release_template::program`) driven through a whole order life by
+//! A synthetic test-only quote-edge release (`release_template::program`)
+//! driven through a whole order life by
 //! a test-only simulated venue at the kernel boundary: post, acknowledgement,
 //! partial fill, complete fill, a new decision, and a cancel after the mark
 //! moves through the resting order. The kernel's own calls are used

@@ -1579,9 +1579,11 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         client_id: Option<&str>,
     ) -> Result<crate::rest::Response> {
         let options = self.options()?;
-        let (wire, private) =
-            self.client
-                .query_wire(query, &binding.contract.identity.instrument, client_id)?;
+        let registry = crate::registry::default_registry();
+        let adapter = registry
+            .get(binding.venue.name())
+            .ok_or("no recovery query adapter for bound venue")?;
+        let (wire, private) = adapter.query_request(binding, self.client, query, client_id)?;
         if self
             .reads
             .as_ref()

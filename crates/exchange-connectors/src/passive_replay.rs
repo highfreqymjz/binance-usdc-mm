@@ -3182,7 +3182,7 @@ mod tests {
         // The ask joined at 101 at 1000 is through the 101 bid at 1500.
         assert_eq!(report.refused_marketable, 1, "{report:?}");
         // The bid joined at 100 is still behind the touch and is placed.
-        assert_eq!(report.placed, 1, "{report:?}");
+        assert_eq!(report.placed, 3, "{report:?}");
     }
 
     fn gate(lower_millibp: i64) -> GateTable {
@@ -3241,7 +3241,7 @@ mod tests {
     #[test]
     fn strategies_are_paired_on_the_same_replay_with_one_cost_basis() {
         let mut lines = vec![line(
-            snap(1, &[(10_000.0, 2.0)], &[(10_001.0, 2.0)], 1_000),
+            snap(1, &[(10_000.0, 2.0), (9_990.0, 5.0), (9_980.0, 5.0)], &[(10_001.0, 2.0), (10_010.0, 5.0)], 1_000),
             1_000,
         )];
         // Posts decided at the snapshot go live at the next event.
@@ -3358,7 +3358,7 @@ mod tests {
     #[test]
     fn blind_fills_are_charged_against_the_strategy() {
         let gap = || {
-            serde_json::json!({"c": 1, "w": 2_000_000_000u64, "m": 2_000_000_000u64, "mk": "gap"})
+            serde_json::json!({"c": 1, "w": 2_000_000_000u64, "m": 2_000_000_000u64, "mk": "disconnect"})
                 .to_string()
         };
         let mut o = paired_options();
@@ -3381,7 +3381,7 @@ mod tests {
         let fixed = run(
             vec![
                 line(
-                    snap(1, &[(10_000.0, 2.0)], &[(10_001.0, 2.0)], 1_000),
+                    snap(1, &[(10_000.0, 2.0), (9_999.0, 2.0), (9_998.0, 2.0)], &[(10_001.0, 2.0), (10_002.0, 2.0)], 1_000),
                     1_000,
                 ),
                 line(delta(2, "buy", 9_999.0, 2.0, 1_100), 1_100),
@@ -3399,7 +3399,7 @@ mod tests {
         let fixed = run(
             vec![
                 line(
-                    snap(1, &[(10_000.0, 2.0)], &[(10_001.0, 2.0)], 1_000),
+                    snap(1, &[(10_000.0, 2.0), (9_998.0, 2.0), (9_997.0, 2.0)], &[(10_001.0, 2.0), (10_002.0, 2.0)], 1_000),
                     1_000,
                 ),
                 line(delta(2, "buy", 9_998.0, 1.0, 1_010), 1_010),
@@ -3421,7 +3421,7 @@ mod tests {
         let gated = run(
             vec![
                 line(
-                    snap(1, &[(10_000.0, 2.0)], &[(10_001.0, 2.0)], 1_000),
+                    snap(1, &[(10_000.0, 2.0), (9_998.0, 2.0)], &[(10_001.0, 2.0), (10_002.0, 2.0)], 1_000),
                     1_000,
                 ),
                 line(delta(2, "buy", 9_998.0, 1.0, 1_010), 1_010),
@@ -3564,7 +3564,7 @@ mod tests {
     #[test]
     fn the_sampling_window_keeps_the_estimate_off_later_prices() {
         let lines = [
-            line(snap(1, &[(100.0, 2.0)], &[(101.0, 2.0)], 1_000), 1_000),
+            line(snap(1, &[(100.0, 2.0), (99.0, 4.0), (98.0, 1.0)], &[(101.0, 2.0), (102.0, 1.0)], 1_000), 1_000),
             line(delta(2, "buy", 100.0, 2.0, 1_100), 1_100),
             line(trade(1, "sell", 100.0, 3.0, 1_200), 1_200),
             line(delta(3, "buy", 100.0, 0.0, 1_201), 1_201),

@@ -1190,3 +1190,88 @@ pub fn run_generated(
         simulation,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_sim::{
+        book::CancelLaw,
+        process::qr_hawkes::QrHawkesSpec,
+        runner::ProcessSpec,
+        venue::VenueConfig,
+    };
+
+    #[test]
+    fn generated_market_runs_a_release_decision_into_the_virtual_venue() {
+        let service: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../examples/binance-service.json"
+        ))
+        .unwrap();
+        let binding: Binding = serde_json::from_value(service["binding"].clone()).unwrap();
+        let config: Config = serde_json::from_value(service["core"].clone()).unwrap();
+        let release = crate::release_template::tests::replay_release();
+        let spec = mm_sim::recording::Spec {
+            process: ProcessSpec::ModelConsistent(QrHawkesSpec::default()),
+            venue: VenueConfig {
+                reference: 200,
+                best_bid: 199,
+                best_ask: 201,
+                levels: 4,
+                lots_per_level: 100,
+                window: 20,
+                cancel_law: CancelLaw::Uniform,
+            },
+            units: *release.program.contract.as_ref().unwrap().units(),
+            warmup_ns: 0,
+            duration_ns: 400_000_000,
+            maximum_events: 100_000,
+            maximum_bytes: 8 << 20,
+            seed: 7,
+        };
+        let options = Options {
+            place_latency_ms: 20.0,
+            cancel_latency_ms: 100.0,
+            report_latency_ms: 50.0,
+            maker_fee_millibp: 0,
+            taker_fee_millibp: 4_000,
+            fixed_lots: 1,
+            fixed_maximum_inventory_lots: 1,
+            block_ms: 100,
+            bootstrap: 100,
+            bootstrap_block_lengths: vec![1, 2],
+            seed: 7,
+            queues: vec![QueueBound::Front, QueueBound::Back],
+            release_recovery: None,
+        };
+        let scratch = std::env::temp_dir().join(format!(
+            "production-replay-{}-{}",
+            std::process::id(),
+            crate::hash(format!("{:?}", std::time::SystemTime::now()).as_bytes())
+        ));
+        let report = run_generated(
+            binding,
+            config,
+            Some(release),
+            None,
+            options,
+            &spec,
+            "BTCUSDC",
+            &scratch,
+        )
+        .unwrap();
+        assert!(report.simulation.public_records > 1);
+        let live = report
+            .simulation
+            .runs
+            .iter()
+            .filter(|r| r.strategy == "release")
+            .collect::<Vec<_>>();
+        assert_eq!(live.len(), 2, "one run per queue bound");
+        assert!(live.iter().any(|r| {
+            r.release.as_ref().is_some_and(|x| x.decisions > 0)
+                && r.commands.get("post").copied().unwrap_or(0) > 0
+        }), "a production Engine decision must reach the virtual venue: {live:?}");
+        assert!(live.iter().all(|r| r.release.as_ref().unwrap().engine_wealth_usdc.is_some()));
+        assert!(live.iter().all(|r| r.close_covered));
+    }
+}

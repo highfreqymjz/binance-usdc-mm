@@ -244,26 +244,6 @@ enum Mode {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Offline: fit the two-sided quote-edge release (`release_template`)
-    /// on an export under its own contract (`--dataset`), the MarkPrice
-    /// export of the same recording (`--mark-dataset`) and the adverse
-    /// selection estimate of the same span, and write the `build-release`
-    /// request and a report of every fitted number.
-    CalibrateEdgeRelease {
-        /// `release_template::TemplateInput`.
-        #[arg(long)]
-        input: PathBuf,
-        #[arg(long)]
-        dataset: PathBuf,
-        #[arg(long)]
-        mark_dataset: PathBuf,
-        #[arg(long)]
-        estimate: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        report: PathBuf,
-    },
     /// Offline: paired baselines on one record_l2.py recording (Binance USD-M
     /// no-trade, fixed-spread, inventory-sensitive, the gated rule and the
     /// scenario-gated rule with one cost basis, under each queue model,
@@ -283,9 +263,8 @@ enum Mode {
         /// Estimate (`markout-estimate --output`) for the scenario-gated rule.
         #[arg(long)]
         estimate: Option<PathBuf>,
-        /// A two-sided quote-edge release (`calibrate-edge-release`, then
-        /// `build-release`): adds its own decision rule as released, with
-        /// only its known error terms, and with no margin.
+        /// A ModelRelease produced by the canonical `calibrate-release` and
+        /// `build-release` pipeline.
         #[arg(long)]
         release: Option<PathBuf>,
         /// Least ms between two release decisions in one execution state.
@@ -798,36 +777,6 @@ fn run() -> Result<()> {
                     "estimate_positive": v.estimate_positive,
                     "estimate_and_control_positive": v.estimate_and_control_positive,
                     "estimate_and_control_lower_positive": v.estimate_and_control_lower_positive,
-                }),
-            )
-        }
-        Mode::CalibrateEdgeRelease {
-            input,
-            dataset,
-            mark_dataset,
-            estimate,
-            output,
-            report,
-        } => {
-            use exchange_connectors::release_template;
-            let input: release_template::TemplateInput =
-                serde_json::from_slice(&read_bounded(input, cli.maximum_bytes)?)
-                    .map_err(|e| e.to_string())?;
-            let read = |p: &PathBuf| std::fs::read(p).map_err(|e| e.to_string());
-            let (build, fitted) = release_template::calibrate(
-                &input,
-                &read(dataset)?,
-                &read(mark_dataset)?,
-                &read(estimate)?,
-            )?;
-            write_json(&mut create(output)?, &build)?;
-            write_json(&mut create(report)?, &fitted)?;
-            write_json(
-                &mut std::io::stdout().lock(),
-                &serde_json::json!({
-                    "calibration_version": fitted.calibration_version,
-                    "modes": fitted.modes,
-                    "fitted": fitted.fitted,
                 }),
             )
         }

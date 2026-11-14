@@ -41,6 +41,12 @@ impl ExecutionAdapter for BinanceAdapter {
     }
     fn capabilities(&self, binding: &Binding) -> Result<Capabilities> {
         adapter::validate_binding(self.key(), binding)?;
-        Ok(binding.contract.capabilities.clone())
+        Ok(Capabilities {
+            post_only: true,
+            cancel: true,
+            amend_loses_priority: true,
+            reduce_only_limit: true,
+            reduce_only_market: true,
+        })
     }
 }

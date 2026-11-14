@@ -1019,6 +1019,14 @@ pub(crate) mod tests {
         built.build
     }
 
+    /// Small synthetic release for closed-loop replay tests. This is an
+    /// engineering fixture only; its estimates are not venue evidence.
+    pub(crate) fn replay_release() -> ModelRelease {
+        with_adverse(program(&input(1), &fitted(0.5)).unwrap(), -1.0)
+            .build()
+            .unwrap()
+    }
+
     // The two-sided edge release builds: post and cancel templates on both
     // sides, fills booked at the order's edge, adverse selection on every
     // fill, a nonzero truncation error from the moving edge taper, and the
