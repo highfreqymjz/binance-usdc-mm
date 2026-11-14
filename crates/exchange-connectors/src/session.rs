@@ -977,6 +977,10 @@ impl Session {
             return Err("response without durable write attempt".into());
         }
         let evidence_hash = crate::hash(&response.body);
+        engine.apply(Event::TransportEvidence {
+            command_id,
+            evidence_hash: evidence_hash.clone(),
+        })?;
         let uncertainty =
             crate::execution::settle(engine, &self.binding, command_id, response, &evidence_hash);
         if uncertainty.is_some()
@@ -984,6 +988,12 @@ impl Session {
                 == mm_core::engine::CommandStatus::Attempted
         {
             engine.apply(Event::Timeout { command_id })?;
+        }
+        if uncertainty.is_none() {
+            let signature = self
+                .signature(engine.state(), &[], Some("receipt"))
+                .unwrap_or_else(|error| format!("unquantized:{error}"));
+            self.observe_model(engine, Some(&signature), engine.state().clock_ns)?;
         }
         Ok(uncertainty)
     }
