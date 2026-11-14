@@ -27,8 +27,12 @@
 //! - each own fill revalues the post-fill inventory by the estimate's most
 //!   adverse bounded from-fill displacement of its side (written from the
 //!   estimate file, never by hand);
-//! - the close at the horizon crosses the train-part 95 % quantile of the
-//!   empty-side edge and pays the contract's taker fee;
+//! - the close at the horizon, u(T, q) = X_close(q) − q·m: sweeping the
+//!   recorded book for `|q|` lots costs, per lot from the official mark,
+//!   the 95 % quantile of the estimate replay's sweeps of that size
+//!   (`passive_replay::CloseSweep`, both sides pooled, made nondecreasing
+//!   in |q|), plus the contract's taker fee; a size the recorded depth did
+//!   not always cover is refused;
 //! - other own-order transitions (send, acknowledgement, cancel
 //!   acknowledgement, a post held by the kernel): declared prior rates, no
 //!   data (public data has no own orders, audit D2).
@@ -41,8 +45,13 @@
 //!   and the queue position is lost (Binance loses it on a price amend
 //!   anyway; the template only posts at the touch, so the replacement is
 //!   always at a new price);
-//! - one order per side, `order_lots` per order; a partial fill (orders of
-//!   two lots and more) has the declared share `partial_fill_share` of the
+//! - one order per side, of one of the sizes `order_lots`: every size has
+//!   its own post action, its own fill law (the estimate replay's
+//!   hypothetical orders of that size), and its own close cost; which size
+//!   is posted is the QVI's choice between the post actions, the plan's
+//!   lots come from the chosen action, and a partly filled order continues
+//!   with its remaining lots (its own modes); a partial fill (orders of two
+//!   lots and more) has the declared share `partial_fill_share` of the
 //!   fill intensity, no data;
 //! - the five non-numerical error terms: `statistical` is re-solved at the
 //!   fitted parameters' confidence bounds, `event_tail` by doubling the
@@ -57,7 +66,7 @@ use mm_core::{
             Affine, FlowSpec, InterventionSpec, MarkedObservation, Nonlinear, Reset, RiskBudget,
         },
         compile::{
-            AdverseSelection, ComputedTerm, EdgeAccounting, EdgeFill, EdgePath,
+            AdverseSelection, CloseCost, ComputedTerm, EdgeAccounting, EdgeFill, EdgePath,
             EdgeWealthAttachment, ErrorEstimation, Estimate, ModeSpec, PendingExposure,
             Perturbation, Program,
         },
@@ -105,8 +114,8 @@ pub fn observation() -> Vec<FeatureObservation> {
 #[serde(deny_unknown_fields)]
 pub struct TemplateInput {
     pub contract: Contract,
-    /// Lots of every order.
-    pub order_lots: i64,
+    /// The order sizes a post may choose from, in contract lots, increasing.
+    pub order_lots: Vec<i64>,
     /// Inventory stays within `[-maximum, maximum]` lots.
     pub maximum_inventory_lots: i64,
     /// Rate (per second) of public batches (label `market`).
@@ -142,11 +151,6 @@ pub struct TemplateInput {
     /// order's life, not the sub-second jumps of a 1 s mark and a 100 ms
     /// touch, which a diffusion fitted increment by increment overstates.
     pub sampling_seconds: f64,
-    /// Convex exit cost table from the recorded depth
-    /// (`release_calibration::exit_cost_table`), `[k - 1]` for `k` lots.
-    /// Absent: `k` times the 95% train quantile of the empty edge.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_cost_ticks: Option<Vec<f64>>,
 }
 
 /// Fill intensity of a live order on one side: `join_rate * exp(-decay *
@@ -159,6 +163,25 @@ pub struct FillLaw {
     pub decay_per_tick: f64,
     pub join_edge: f64,
 }
+/// The fill laws of orders of `lots`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SizeFill {
+    pub lots: i64,
+    /// Bid, ask.
+    pub laws: [FillLaw; 2],
+    /// Whether the estimate replayed orders of exactly this size (false: a
+    /// single-size release on an estimate of another size, reported).
+    pub size_matched: bool,
+}
+impl Fitted {
+    fn fill_of(&self, lots: i64) -> Result<&[FillLaw; 2]> {
+        self.fill
+            .iter()
+            .find(|f| f.lots == lots)
+            .map(|f| &f.laws)
+            .ok_or_else(|| format!("no fill law for orders of {lots} lots"))
+    }
+}
 /// Every fitted number the program is built from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fitted {
@@ -167,10 +190,10 @@ pub struct Fitted {
     pub mark: DiffusionFit,
     pub mark_drift_se: f64,
     pub mark_drift_bound: f64,
-    pub fill: [FillLaw; 2],
-    /// `exit_cost_ticks[k - 1]`: cost of closing `k` lots (see
-    /// `compile::EdgeAccounting`).
-    pub exit_cost_ticks: Vec<f64>,
+    /// Fill laws (bid, ask) of each order size.
+    pub fill: Vec<SizeFill>,
+    /// Close cost per lot by inventory size (see `EdgeAccounting`).
+    pub close_ticks: Vec<CloseCost>,
 }
 
 fn c(v: f64) -> Affine {
@@ -212,9 +235,9 @@ struct Step {
     share: f64,
 }
 /// Successors of one side's state in one private batch.
-fn side_successors(state: SideState, lots: i64, partial_share: f64) -> Vec<Step> {
+fn side_successors(state: SideState, partial_share: f64) -> Vec<Step> {
     use CommandKind::{Cancel, Post};
-    use mm_core::engine::CommandStatus::{Attempted, Prepared, Waiting};
+    use mm_core::engine::CommandStatus::{Attempted, Prepared};
     let plain = |next| Step {
         next,
         filled: 0,
@@ -223,11 +246,11 @@ fn side_successors(state: SideState, lots: i64, partial_share: f64) -> Vec<Step>
     let mut out = Vec::new();
     match state {
         SideState::Empty => {}
-        SideState::Orphan(Post, Waiting) => {
+        SideState::Held { total_lots } => {
             // Released by the kernel once health and the quote gates allow
             // it, or abandoned when it expires.
             out.push(plain(SideState::Order {
-                total_lots: lots,
+                total_lots,
                 filled_lots: 0,
                 pending: OrderPending::Place(Prepared),
             }));
@@ -269,7 +292,7 @@ fn side_successors(state: SideState, lots: i64, partial_share: f64) -> Vec<Step>
                 OrderPending::Place(Prepared) => {
                     // The decision's post held back by the kernel (account
                     // health or a quote gate): it waits unprepared.
-                    out.push(plain(SideState::Orphan(Post, Waiting)));
+                    out.push(plain(SideState::Held { total_lots }));
                     out.push(plain(order(filled_lots, OrderPending::Place(Attempted))));
                     // Sent and acknowledged in one batch.
                     out.push(plain(order(filled_lots, OrderPending::Resting)));
@@ -325,9 +348,11 @@ pub struct Built {
 /// Builds the release request from the fitted numbers. `adverse` is
 /// written afterwards from the estimate (see [`calibrate`]).
 pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
-    let lots = input.order_lots;
-    if lots <= 0
-        || input.maximum_inventory_lots < lots
+    let sizes = &input.order_lots;
+    let smallest = *sizes.first().ok_or("no order size")?;
+    if smallest <= 0
+        || sizes.windows(2).any(|w| w[1] <= w[0])
+        || input.maximum_inventory_lots < smallest
         || input.initial_coordinates.len() != DIMENSION
         || !(0.0..1.0).contains(&input.partial_fill_share)
         || input.edge_axis.len() < 3
@@ -336,7 +361,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     }
     let catalog = Catalog {
         sides: SIDES.to_vec(),
-        order_lots: vec![lots],
+        order_lots: sizes.clone(),
         minimum_inventory_lots: -input.maximum_inventory_lots,
         maximum_inventory_lots: input.maximum_inventory_lots,
     };
@@ -352,6 +377,9 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     let mut templates = Vec::new();
     let mut edge_wealth: Vec<EdgeWealthAttachment> = Vec::new();
     let mut targets = Vec::new();
+    // The complete fill of a fresh order of each (side, size): what its
+    // post template links.
+    let mut complete: BTreeMap<(i8, i64), (usize, String)> = BTreeMap::new();
     for (m, mode) in modes.iter().enumerate() {
         let mut drift = vec![c(0.0); DIMENSION];
         let mut variance = vec![c(0.0); DIMENSION];
@@ -383,7 +411,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         ];
         for (k, side) in SIDES.iter().enumerate() {
             let state = side_state(mode, *side);
-            for step in side_successors(state, lots, input.partial_fill_share) {
+            for step in side_successors(state, input.partial_fill_share) {
                 let sides: Vec<(i8, SideState)> = mode
                     .sides
                     .iter()
@@ -393,12 +421,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 let Some(destination) = find(inventory, &sides) else {
                     continue;
                 };
-                let waiting = |x: SideState| {
-                    x == SideState::Orphan(
-                        CommandKind::Post,
-                        mm_core::engine::CommandStatus::Waiting,
-                    )
-                };
+                let waiting = |x: SideState| matches!(x, SideState::Held { .. });
                 // A held post changes with the kernel's own checks, which
                 // can follow any batch or none: every base label.
                 let bases: &[&str] = if waiting(state) || waiting(step.next) {
@@ -420,6 +443,20 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                         continue;
                     }
                     let rate = if step.filled > 0 {
+                        let SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            ..
+                        } = state
+                        else {
+                            return Err("a fill from a side without an order".into());
+                        };
+                        if filled_lots == 0 && step.filled == total_lots && base == &PRIVATE {
+                            complete
+                                .entry((*side, total_lots))
+                                .or_insert((m, label.clone()));
+                        }
+                        let law = &fitted.fill_of(total_lots)?[k];
                         edge_wealth.push(EdgeWealthAttachment {
                             mode: m,
                             flow: FLOW.into(),
@@ -427,7 +464,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                             paths: vec![EdgePath {
                                 source: 0,
                                 destination: 0,
-                                weight: fill_weight(&fitted.fill[k], *side, step.share),
+                                weight: fill_weight(law, *side, step.share),
                                 fills: vec![EdgeFill {
                                     liquidity: Liquidity::Maker,
                                     side: *side,
@@ -460,55 +497,62 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         for side in SIDES {
             let state = side_state(mode, side);
             let name = if side > 0 { "bid" } else { "ask" };
-            let reach = mode.inventory_lots + i64::from(side) * lots;
-            if state == SideState::Empty && reach.abs() <= input.maximum_inventory_lots {
-                let sides: Vec<(i8, SideState)> = mode
-                    .sides
-                    .iter()
-                    .map(|(s, x)| {
-                        if *s == side {
-                            (
-                                *s,
-                                SideState::Order {
-                                    total_lots: lots,
-                                    filled_lots: 0,
-                                    pending: OrderPending::Place(
-                                        mm_core::engine::CommandStatus::Prepared,
-                                    ),
+            for &lots in sizes {
+                let reach = mode.inventory_lots + i64::from(side) * lots;
+                if state == SideState::Empty && reach.abs() <= input.maximum_inventory_lots {
+                    let sides: Vec<(i8, SideState)> = mode
+                        .sides
+                        .iter()
+                        .map(|(s, x)| {
+                            if *s == side {
+                                (
+                                    *s,
+                                    SideState::Order {
+                                        total_lots: lots,
+                                        filled_lots: 0,
+                                        pending: OrderPending::Place(
+                                            mm_core::engine::CommandStatus::Prepared,
+                                        ),
+                                    },
+                                )
+                            } else {
+                                (*s, *x)
+                            }
+                        })
+                        .collect();
+                    let destination =
+                        find(mode.inventory_lots, &sides).ok_or("placed mode missing")?;
+                    let id = if sizes.len() == 1 {
+                        format!("post_{name}")
+                    } else {
+                        format!("post_{name}_{lots}")
+                    };
+                    interventions.push(InterventionSpec {
+                        id: id.clone(),
+                        plan: ControlPlan::default(),
+                        reset: identity(destination),
+                        wealth: c(0.0),
+                    });
+                    templates.push((
+                        m,
+                        destination,
+                        Template {
+                            mode: m,
+                            action_id: id,
+                            commands: vec![TemplateCommand {
+                                action: TemplateAction::Post {
+                                    side,
+                                    price: Price {
+                                        axis: axis_of(side),
+                                        offset_ticks: 0,
+                                    },
+                                    lots,
                                 },
-                            )
-                        } else {
-                            (*s, *x)
-                        }
-                    })
-                    .collect();
-                let destination = find(mode.inventory_lots, &sides).ok_or("placed mode missing")?;
-                let id = format!("post_{name}");
-                interventions.push(InterventionSpec {
-                    id: id.clone(),
-                    plan: ControlPlan::default(),
-                    reset: identity(destination),
-                    wealth: c(0.0),
-                });
-                templates.push((
-                    m,
-                    destination,
-                    Template {
-                        mode: m,
-                        action_id: id,
-                        commands: vec![TemplateCommand {
-                            action: TemplateAction::Post {
-                                side,
-                                price: Price {
-                                    axis: axis_of(side),
-                                    offset_ticks: 0,
-                                },
-                                lots,
-                            },
-                            wealth_links: vec![],
-                        }],
-                    },
-                ));
+                                wealth_links: vec![],
+                            }],
+                        },
+                    ));
+                }
             }
             if let SideState::Order {
                 total_lots,
@@ -583,18 +627,13 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     let mut finished = Vec::new();
     for (_, _, mut template) in templates {
         if let TemplateAction::Post { side, lots, .. } = template.commands[0].action {
-            let link = edge_wealth
-                .iter()
-                .find(|a| {
-                    a.paths[0].fills[0].side == side
-                        && a.paths[0].fills[0].lots == lots
-                        && a.label.starts_with(PRIVATE)
-                })
+            let (mode, label) = complete
+                .get(&(side, lots))
                 .ok_or("post template without a complete fill")?;
             template.commands[0].wealth_links = vec![WealthLink {
-                mode: link.mode,
+                mode: *mode,
                 flow: FLOW.into(),
-                label: link.label.clone(),
+                label: label.clone(),
                 path: 0,
                 fill: 0,
             }];
@@ -653,13 +692,14 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
             minimum_mark_ticks: input.support.minimum_official_mark as f64 / tick,
             maximum_mark_ticks: input.support.maximum_official_mark as f64 / tick,
             drift_bound_ticks_per_second: fitted.mark_drift_bound,
-            exit_cost_ticks: fitted.exit_cost_ticks.clone(),
+            close_ticks: fitted.close_ticks.clone(),
             pending: PendingExposure {
                 // The fill law at the nearest edge of the axis bounds a
                 // live order's intensity.
                 fill_rate_per_second: fitted
                     .fill
                     .iter()
+                    .flat_map(|f| f.laws.iter())
                     .map(|f| {
                         let nearest = input
                             .edge_axis
@@ -713,6 +753,72 @@ pub struct Report {
 }
 fn sha256_hex(bytes: &[u8]) -> String {
     crate::passive_replay::sha256_hex(bytes)
+}
+/// The terminal close table from the estimate replay's book sweeps: for
+/// every reachable inventory of k lots, the 95 % quantile of the sweep
+/// cost per lot, then the total close cost E(k) = k·c(k) raised to its
+/// convex majorant through E(0) = 0, `E(k) = max(k·q95(k), 2E(k−1) −
+/// E(k−2), E(k−1))` (a larger sweep never costs less per lot on one book;
+/// across samples the quantiles can cross and lose convexity); a convex E
+/// with E(0) = 0 has a nondecreasing E(k)/k. Refused where the estimate did
+/// not measure a size. A sweep the recorded depth did not cover is
+/// accepted only when its rest was priced at the edge of a mark support
+/// containing the release's (`close_support_ticks`): the worst price the
+/// release is valid for, more conservative than the last level seen, and
+/// it does not make the release fail on a thin moment; otherwise refused.
+pub(crate) fn close_table(
+    input: &TemplateInput,
+    sampling: &crate::passive_replay::SamplingReport,
+) -> Result<Vec<CloseCost>> {
+    let mut table: Vec<CloseCost> = Vec::new();
+    for lots in 1..=input.maximum_inventory_lots {
+        let quantity = lot_quantity(&input.contract, lots);
+        let sweep = sampling
+            .close_sweep
+            .iter()
+            .find(|c| same_quantity(c.quantity, quantity))
+            .ok_or_else(|| {
+                format!("the estimate has no close sweep of {quantity} (close_quantities)")
+            })?;
+        let tick = input.contract.units().tick as f64;
+        let (low, high) = (
+            input.support.minimum_official_mark as f64 / tick,
+            input.support.maximum_official_mark as f64 / tick,
+        );
+        let edge_priced = sweep
+            .support_ticks
+            .is_some_and(|[l, h]| l <= low && h >= high);
+        if sweep.uncovered > 0 && !edge_priced {
+            return Err(format!(
+                "the recorded depth did not cover {} of {} sweeps of {quantity}, and they were not priced at the mark support edge (close_support_ticks)",
+                sweep.uncovered, sweep.samples
+            ));
+        }
+        let (_, q95, _, _) = sweep
+            .quantiles
+            .ok_or_else(|| format!("no close sweep sample of {quantity}"))?;
+        let k = lots as f64;
+        let total = |c: &CloseCost| c.lots as f64 * c.ticks_per_lot;
+        let (e1, e2) = match table.len() {
+            0 => (0.0, 0.0),
+            1 => (total(&table[0]), 0.0),
+            n => (total(&table[n - 1]), total(&table[n - 2])),
+        };
+        let e = (k * q95).max(2.0 * e1 - e2).max(e1).max(0.0);
+        table.push(CloseCost {
+            lots,
+            ticks_per_lot: e / k,
+        });
+    }
+    Ok(table)
+}
+/// Base quantity of `lots` contract lots.
+fn lot_quantity(contract: &Contract, lots: i64) -> f64 {
+    let units = contract.units();
+    (lots * units.lot) as f64 / 10f64.powi(i32::from(units.quantity_decimals))
+}
+fn same_quantity(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
 }
 fn series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
     dataset
@@ -810,49 +916,71 @@ pub fn calibrate(
     let mark_drift_se = (mark.variance / train_span).sqrt();
     let mark_drift_bound = mark.drift.abs() + 2.0 * mark_drift_se;
     let sampling = &estimate.sampling;
-    let law = |side: i8, k: usize| -> Result<FillLaw> {
-        let join_rate = crate::passive_replay::fill_intensity(sampling, side, 0)
+    let plan = &estimate.plan.sampling;
+    let law = |side: i8, k: usize, extra: Option<f64>| -> Result<FillLaw> {
+        let join_rate = crate::passive_replay::fill_intensity_of(sampling, side, 0, extra)
             .filter(|r| *r > 0.0)
-            .ok_or("the estimate has no filled join orders on a side")?;
-        let behind_rate = crate::passive_replay::fill_intensity(sampling, side, -1);
+            .ok_or("the estimate has no filled join orders of a size on a side")?;
+        let behind_rate = crate::passive_replay::fill_intensity_of(sampling, side, -1, extra);
         let decay = match behind_rate {
             Some(b) if b > 0.0 && b < join_rate => (join_rate / b).ln(),
             _ => 0.0,
         };
+        let key = match extra {
+            None => format!("{side}:0"),
+            Some(lots) => format!("{side}:0@{lots}"),
+        };
         Ok(FillLaw {
             join_rate,
-            join_fills: *sampling.fills.get(&format!("{side}:0")).unwrap_or(&0),
+            join_fills: *sampling.fills.get(&key).unwrap_or(&0),
             behind_rate,
             decay_per_tick: decay,
             join_edge: empty_edge[k].theta,
         })
     };
-    let fill = [law(1, 0)?, law(-1, 1)?];
-    let exit_cost_ticks = match &input.exit_cost_ticks {
-        Some(table) => table.clone(),
-        None => {
-            let exit_ticks = empty_edge
+    // Each template size takes the replayed orders of the same quantity; a
+    // single-size release on an estimate of another size takes the
+    // estimate's own orders and says so (`size_matched`).
+    let mut fill = Vec::new();
+    for &lots in &input.order_lots {
+        let quantity = lot_quantity(&input.contract, lots);
+        let extra = if same_quantity(plan.order_lots * plan.lot, quantity) {
+            Some(None)
+        } else {
+            plan.extra_order_lots
                 .iter()
-                .filter_map(|f| f.train_quantiles.map(|q| q.2))
-                .fold(0.0_f64, f64::max)
-                .max(0.0);
-            (1..=input.maximum_inventory_lots.max(1))
-                .map(|k| k as f64 * exit_ticks)
-                .collect()
-        }
-    };
+                .find(|l| same_quantity(**l * plan.lot, quantity))
+                .map(|l| Some(*l))
+        };
+        let (extra, size_matched) = match extra {
+            Some(extra) => (extra, true),
+            None if input.order_lots.len() == 1 => (None, false),
+            None => {
+                return Err(format!(
+                    "the estimate replayed no orders of {quantity} (extra_order_lots)"
+                ));
+            }
+        };
+        fill.push(SizeFill {
+            lots,
+            laws: [law(1, 0, extra)?, law(-1, 1, extra)?],
+            size_matched,
+        });
+    }
+    let close_ticks = close_table(input, sampling)?;
     let fitted = Fitted {
         empty_edge,
         mark,
         mark_drift_se,
         mark_drift_bound,
         fill,
-        exit_cost_ticks,
+        close_ticks,
     };
     let mut input = input.clone();
     let fewest = fitted
         .fill
         .iter()
+        .flat_map(|f| f.laws.iter())
         .map(|f| f.join_fills)
         .min()
         .unwrap_or(0)
@@ -985,8 +1113,19 @@ pub(crate) mod tests {
             },
             mark_drift_se: 0.01,
             mark_drift_bound: 0.02,
-            fill: [law(0.5), law(0.5)],
-            exit_cost_ticks: (1..=4).map(|k| 1.5 * k as f64).collect(),
+            fill: (1..=4)
+                .map(|lots| SizeFill {
+                    lots,
+                    laws: [law(join_rate), law(join_rate)],
+                    size_matched: true,
+                })
+                .collect(),
+            close_ticks: (1..=4)
+                .map(|lots| CloseCost {
+                    lots,
+                    ticks_per_lot: 1.5,
+                })
+                .collect(),
         }
     }
     /// Test-only template input: tiny grid, short horizon, `order_lots`
@@ -998,7 +1137,7 @@ pub(crate) mod tests {
         let bound = |d: &str| serde_json::json!({"money": 1e-9, "evidence_sha256": "e".repeat(64), "description": d});
         serde_json::from_value(serde_json::json!({
             "contract": contract,
-            "order_lots": order_lots,
+            "order_lots": [order_lots],
             "maximum_inventory_lots": order_lots,
             "market_batch_rate": 2.0, "private_batch_rate": 1.0,
             "own_transition_prior_rate": 2.0,
@@ -1082,5 +1221,87 @@ pub(crate) mod tests {
         assert!(slices.first().unwrap().time >= 0.1 && slices.first().unwrap().time < 0.2);
         // The rebuild from the release's own program gives the same artifact.
         release.verify_rebuild().unwrap();
+    }
+
+    // The terminal is the swept close against the mark: an inventory of k
+    // lots ends at −k · tick_lot · (c(k) + taker · maximum mark), c from
+    // the close table, and the table from the recorded sweeps is the 95 %
+    // quantile made nondecreasing; a size not measured or not covered by
+    // the depth is refused (no linear default).
+    #[test]
+    fn the_terminal_is_the_recorded_sweep_close_table() {
+        use crate::passive_replay::{CloseSweep, SamplingReport};
+        let terminals = |cost: f64| -> Vec<f64> {
+            let mut f = fitted(0.5);
+            for c in &mut f.close_ticks {
+                c.ticks_per_lot = cost;
+            }
+            let mut built = with_adverse(program(&input(2), &f).unwrap(), -1.0);
+            // The close table alone: no fill before the closing cancel's
+            // confirmation (that term is tested in release_calibration).
+            built
+                .program
+                .edge_accounting
+                .as_mut()
+                .unwrap()
+                .pending
+                .fill_rate_per_second = 0.0;
+            let model = built.program.model().unwrap();
+            model
+                .modes
+                .iter()
+                .map(|m| m.terminal[0].intercept)
+                .collect()
+        };
+        let (a, b) = (terminals(1.0), terminals(3.0));
+        let contract = contract();
+        let tick_lot = contract
+            .notional(contract.units().tick, contract.units().lot)
+            .unwrap() as f64
+            / 10f64.powi(i32::from(contract.money_decimals));
+        let mut seen = 0;
+        for (x, y) in a.iter().zip(&b) {
+            // |q| lots of inventory: the cost difference is |q| · tick_lot · 2.
+            let d = x - y;
+            assert!(
+                [0.0, 2.0, 4.0]
+                    .iter()
+                    .any(|k| (d - k * tick_lot).abs() < 1e-9 * tick_lot),
+                "{d}"
+            );
+            seen += usize::from(d.abs() > 1e-12);
+        }
+        assert!(seen > 0);
+        let sweep = |lots: i64, q95: f64, uncovered: u64| CloseSweep {
+            quantity: lot_quantity(&contract, lots),
+            samples: 10,
+            uncovered,
+            quantiles: Some((q95 / 2.0, q95, q95, q95)),
+            ..Default::default()
+        };
+        let mut input = input(1);
+        input.maximum_inventory_lots = 2;
+        let mut sampling = SamplingReport {
+            close_sweep: vec![sweep(1, 2.0, 0), sweep(2, 1.5, 0)],
+            ..Default::default()
+        };
+        let table = close_table(&input, &sampling).unwrap();
+        assert_eq!(
+            table,
+            vec![
+                CloseCost {
+                    lots: 1,
+                    ticks_per_lot: 2.0
+                },
+                CloseCost {
+                    lots: 2,
+                    ticks_per_lot: 2.0
+                }
+            ]
+        );
+        sampling.close_sweep[1].uncovered = 1;
+        assert!(close_table(&input, &sampling).is_err());
+        sampling.close_sweep.pop();
+        assert!(close_table(&input, &sampling).is_err());
     }
 }

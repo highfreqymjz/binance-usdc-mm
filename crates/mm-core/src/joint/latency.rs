@@ -96,6 +96,33 @@ impl Hazard {
         }
         Ok(total)
     }
+    /// Mean and second moment of the delay, exactly: with survival
+    /// `S(t) = exp(-H(t))` and rate `r` on a segment `[a, a + L)`,
+    /// `∫ S = S(a) (1 - e^{-rL}) / r` and
+    /// `∫ t S = S(a) [a (1 - e^{-rL}) / r + (1 - e^{-rL} (1 + rL)) / r²]`;
+    /// `E T = ∫ S`, `E T² = 2 ∫ t S`. The last segment has `L = ∞`.
+    pub fn moments(&self, features: &[f64]) -> Result<(f64, f64)> {
+        let rates = self.rates(features)?;
+        let (mut first, mut second, mut survival) = (0.0, 0.0, 1.0_f64);
+        for (i, r) in rates.iter().enumerate() {
+            let a = self.knots[i];
+            let (tail, decay, product) = match self.knots.get(i + 1) {
+                Some(b) => {
+                    let l = b - a;
+                    let decay = (-r * l).exp();
+                    (1.0 - decay, decay, 1.0 - decay * (1.0 + r * l))
+                }
+                None => (1.0, 0.0, 1.0),
+            };
+            first += survival * tail / r;
+            second += 2.0 * survival * (a * tail / r + product / (r * r));
+            survival *= decay;
+        }
+        if !first.is_finite() || !second.is_finite() || first <= 0.0 {
+            return Err("delay moments overflow".into());
+        }
+        Ok((first, second))
+    }
     pub fn log_likelihood(&self, s: &Sample) -> Result<f64> {
         if !s.entry.is_finite() || s.entry < 0.0 || !s.weight.is_finite() || s.weight < 0.0 {
             return Err("invalid latency sample".into());

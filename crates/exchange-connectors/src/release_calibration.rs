@@ -23,6 +23,7 @@ use crate::{
 use mm_core::{
     contracts::ReleaseBuild,
     joint::{
+        execution_lift::{CancelAllocation, DelayLaw, DelayLaws, LawSource, QueueLaw},
         fitting::{
             self, DiffusionFit, DiffusionRequest, EventWindow, HawkesFit, HawkesRequest,
             LatencyFit, LatencyRequest, ProgramFit, ProgramFitRequest,
@@ -835,258 +836,448 @@ mod timestamp_tests {
     }
 }
 
-/// Inputs of [`exit_cost_table`].
+/// What [`queue_statistics`] counts and fits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExitTableRequest {
-    /// Table rows `|q| = 1..=maximum_lots` (contract lots).
-    pub maximum_lots: i64,
-    /// Taker fee rate (fraction of notional), explicit: the account's rate
-    /// is not in public data.
-    pub taker_fee_rate: f64,
-    /// Conservative quantile of the per-sample cost, e.g. 0.95.
-    pub quantile: f64,
-    /// Official mark support in ticks: lots the visible book cannot take
-    /// are closed at the support edge (sell at the minimum, buy at the
-    /// maximum), never at the mark.
-    pub minimum_mark_ticks: f64,
-    pub maximum_mark_ticks: f64,
-    /// One sample per this many exchange seconds of a valid book.
-    pub sample_seconds: f64,
+pub struct QueueStatisticsOptions {
+    /// Base units of one lot.
+    pub lot_quantity: f64,
+    /// Ahead classes of the queue law, lots, strictly increasing from 0.
+    pub ahead_lots: Vec<f64>,
+    /// Knots (seconds, from 0) of the public one-way delay hazard.
+    pub delay_knots_seconds: Vec<f64>,
+    /// Description of the recording (path, sha256) for the delay prior's
+    /// source.
+    pub recording: String,
 }
-/// Exit cost table of `|q| = 1..=maximum_lots`, tick·lots relative to the
-/// book mid, the worse of closing a long and a short.
+/// Touch statistics of one side over the valid book time of a recording.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExitTable {
-    pub request: ExitTableRequest,
-    pub samples: usize,
-    /// Samples (per row) where the visible depth (within the decoder's
-    /// coverage) could not take the row's lots on at least one side.
-    pub short_depth_samples: Vec<usize>,
-    /// Empirical quantile of the cost excluding / including the taker
-    /// fee, before the convex majorant.
-    pub empirical_slippage_ticks: Vec<f64>,
-    pub empirical_cost_ticks: Vec<f64>,
-    /// Convex nondecreasing majorant of the empirical slippage: what
-    /// `compile::EdgeAccounting::exit_cost_ticks` takes (the contract fee
-    /// is charged there).
-    pub slippage_ticks: Vec<f64>,
-    /// Convex majorant of the cost including the taker fee (reported).
-    pub cost_ticks: Vec<f64>,
+pub struct SideQueueStatistics {
+    pub side: i8,
+    /// Seconds (exchange time) with a valid book and a touch on this side.
+    pub exposure_seconds: f64,
+    /// Lots traded against this side at (or through) its touch.
+    pub traded_lots: f64,
+    /// Trades against this side at or through its touch: each fills an
+    /// order at the front.
+    pub front_fills: u64,
+    /// Decreases of the touch quantity not explained by trades, lots: the
+    /// cancellations (an aggregate: trades and level updates are separate
+    /// streams).
+    pub cancelled_lots: f64,
+    /// Seconds the touch quantity was in each ahead class, rounded up (an
+    /// order joining behind the visible quantity has at least that much
+    /// ahead); the last class also holds every larger quantity.
+    pub class_seconds: Vec<f64>,
+    /// Seconds the touch quantity exceeded the last class.
+    pub beyond_last_class_seconds: f64,
+    pub front_fills_per_second: f64,
+    /// Front bound: the order at the front, every cancellation ahead.
+    pub front: QueueLaw,
+    /// Back bound: behind the whole visible touch quantity, no cancellation
+    /// ever ahead (`passive_replay::QueueModel::Back`).
+    pub back: QueueLaw,
 }
-/// Smallest-step convex nondecreasing majorant through `(0, 0)`:
-/// `f(k) = max(c_k, 2 f(k-1) - f(k-2), f(k-1))`.
-fn convex_majorant(c: &[f64]) -> Vec<f64> {
-    let mut f: Vec<f64> = Vec::with_capacity(c.len());
-    for (k, v) in c.iter().enumerate() {
-        let (a, b) = match k {
-            0 => (0.0, 0.0),
-            1 => (f[0], 0.0),
-            _ => (f[k - 1], f[k - 2]),
-        };
-        f.push(v.max(2.0 * a - b).max(a).max(0.0));
-    }
-    f
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueStatistics {
+    pub sides: Vec<SideQueueStatistics>,
+    /// Prior delay laws: no own-order data (see `caveats`).
+    pub delays: DelayLaws,
+    /// Public receive-minus-exchange-time samples used, and refused
+    /// (negative: clock offset).
+    pub delay_samples: u64,
+    pub negative_delays: u64,
+    pub caveats: Vec<String>,
+    pub feed_stats: BTreeMap<String, u64>,
 }
-fn quantile_of(values: &mut [f64], q: f64) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let i = ((q * values.len() as f64).ceil() as usize).clamp(1, values.len()) - 1;
-    values[i]
-}
-/// Per-sample exit costs `(slippage, cost with fee)` of closing `lots`
-/// lots, tick·lots, on side `side` (1: buy back a short from the asks,
-/// -1: sell a long to the bids), and whether the depth was short.
-fn sweep_cost(
-    book: &mm_core::facts::Book,
-    side: i8,
-    lots: i64,
-    mid_ticks: f64,
-    request: &ExitTableRequest,
-) -> Result<(f64, f64, bool)> {
-    let units = &book.units;
-    let quantity = lots
-        .checked_mul(units.lot)
-        .ok_or("exit quantity overflow")?;
-    let sweep = book.sweep(side, quantity)?;
-    let unit = (units.tick as f64) * (units.lot as f64);
-    let missing = (quantity - sweep.filled) as f64 / units.lot as f64;
-    let edge = if side > 0 {
-        request.maximum_mark_ticks
-    } else {
-        request.minimum_mark_ticks
-    };
-    let cash = sweep.gross_product_atoms as f64 / unit + missing * edge;
-    let slip = if side > 0 {
-        cash - lots as f64 * mid_ticks
-    } else {
-        lots as f64 * mid_ticks - cash
-    };
-    Ok((slip, slip + request.taker_fee_rate * cash, sweep.uncovered))
-}
-/// Exit cost table (design 4.2, `u(T,q,D) = X_close(q,D) - q m`) from a
-/// sequence of canonical books (`mm_core::facts::Book`, as the production
-/// decoder holds them): at each book every row sweeps the opposite side
-/// level by level, pays the taker fee on the swept cash, and the lots the
-/// covered depth cannot take are closed at the support edge. Each row
-/// takes the `quantile` of the worse side, then the convex majorant.
-pub fn exit_cost_table<'a>(
-    books: impl IntoIterator<Item = &'a mm_core::facts::Book>,
-    request: &ExitTableRequest,
-) -> Result<ExitTable> {
-    let r = request;
-    if r.maximum_lots <= 0
-        || r.maximum_lots > 100_000
-        || !(r.taker_fee_rate.is_finite() && r.taker_fee_rate >= 0.0)
-        || !(r.quantile > 0.0 && r.quantile <= 1.0)
-        || !(r.minimum_mark_ticks.is_finite()
-            && r.minimum_mark_ticks > 0.0
-            && r.maximum_mark_ticks >= r.minimum_mark_ticks
-            && r.maximum_mark_ticks.is_finite())
+
+/// Queue priors, fill and cancel intensities at the touch, and a prior of
+/// the own-order delay laws, from a recorded public feed (Binance:
+/// `passive_replay::BinanceFeed`).
+///
+/// - Queue position: an order joining the touch stands behind the visible
+///   quantity. The time-weighted distribution of the touch quantity over
+///   the ahead classes is the Back bound's prior; the Front bound puts it
+///   first. The two bounds are solved separately (decision
+///   identifiability, design 6.4).
+/// - Intensities per second of valid touch time: lots traded against the
+///   side at or through the touch, trades doing so (fills of a front
+///   order), and touch decreases not explained by trades (cancellations).
+/// - Delays: a public recording has no own orders. The prior of the
+///   placement, cancel and notification delays is the recording's own
+///   one-way delay `receive - exchange time` of depth and trade frames,
+///   as a piecewise hazard with the maximum-likelihood rate per segment
+///   (`events / exposure`), with every segment's rate capped at the
+///   smallest one from the segment's start on (a heavier tail than the
+///   data). Each law is `LawSource::ConservativePrior`: the own-order path
+///   (request, matching engine queue, user data stream) is not observed,
+///   so the error terms it touches stay unknown.
+pub fn queue_statistics<F: crate::passive_replay::Feed>(
+    feed: &mut F,
+    options: &QueueStatisticsOptions,
+) -> Result<QueueStatistics> {
+    use crate::passive_replay::Event;
+    let lot = options.lot_quantity;
+    let classes = &options.ahead_lots;
+    let knots = &options.delay_knots_seconds;
+    if !lot.is_finite()
+        || lot <= 0.0
+        || classes.is_empty()
+        || classes[0] != 0.0
+        || classes.windows(2).any(|w| w[1] <= w[0])
+        || knots.first() != Some(&0.0)
+        || knots.windows(2).any(|w| w[1] <= w[0])
     {
-        return Err("invalid exit table request".into());
+        return Err("invalid queue statistics options".into());
     }
-    let rows = r.maximum_lots as usize;
-    let mut slips: Vec<[Vec<f64>; 2]> = vec![[vec![], vec![]]; rows];
-    let mut costs: Vec<[Vec<f64>; 2]> = vec![[vec![], vec![]]; rows];
-    let mut short = vec![0usize; rows];
-    let mut samples = 0;
-    for book in books {
-        if book.invalid.is_some() || book.coverage.is_none() {
-            continue;
+    struct Side {
+        exposure_ms: f64,
+        traded: f64,
+        fills: u64,
+        decreased: f64,
+        class_ms: Vec<f64>,
+        beyond_ms: f64,
+    }
+    let mut sides: Vec<Side> = (0..2)
+        .map(|_| Side {
+            exposure_ms: 0.0,
+            traded: 0.0,
+            fills: 0,
+            decreased: 0.0,
+            class_ms: vec![0.0; classes.len()],
+            beyond_ms: 0.0,
+        })
+        .collect();
+    let slot = |side: i8| usize::from(side < 0);
+    let touch = |book: &crate::passive_replay::Book, side: i8| {
+        if side > 0 {
+            book.best_bid()
+        } else {
+            book.best_ask()
         }
-        let tick = book.units.tick as f64;
-        let bid = book.bids.iter().next_back().map(|(p, _)| *p as f64 / tick);
-        let ask = book.asks.iter().next().map(|(p, _)| *p as f64 / tick);
-        let mid = match (bid, ask) {
-            (Some(b), Some(a)) => (a + b) / 2.0,
-            (Some(x), None) | (None, Some(x)) => x,
-            (None, None) => continue,
-        };
-        samples += 1;
-        for k in 0..rows {
-            let mut thin = false;
-            for (i, side) in [1i8, -1].into_iter().enumerate() {
-                let (s, c, uncovered) = sweep_cost(book, side, k as i64 + 1, mid, r)?;
-                slips[k][i].push(s);
-                costs[k][i].push(c);
-                thin |= uncovered;
-            }
-            short[k] += usize::from(thin);
-        }
-    }
-    if samples == 0 {
-        return Err("no valid book to sample the exit cost".into());
-    }
-    let worst = |rows: &mut Vec<[Vec<f64>; 2]>| -> Vec<f64> {
-        rows.iter_mut()
-            .map(|[a, b]| quantile_of(a, r.quantile).max(quantile_of(b, r.quantile)))
-            .collect()
     };
-    let empirical_slippage_ticks = worst(&mut slips);
-    let empirical_cost_ticks = worst(&mut costs);
-    Ok(ExitTable {
-        request: r.clone(),
-        samples,
-        short_depth_samples: short,
-        slippage_ticks: convex_majorant(&empirical_slippage_ticks),
-        cost_ticks: convex_majorant(&empirical_cost_ticks),
-        empirical_slippage_ticks,
-        empirical_cost_ticks,
-    })
-}
-/// [`exit_cost_table`] over a Binance recording (`bn` / `bnm` files,
-/// decoded as production decodes them by
-/// [`crate::passive_replay::BinanceFeed`]): one canonical book every
-/// `sample_seconds` of exchange time while the book is valid.
-pub fn binance_exit_cost_table<P: std::io::BufRead, M: std::io::BufRead>(
-    public: P,
-    market: M,
-    symbol: &str,
-    units: crate::Units,
-    request: &ExitTableRequest,
-) -> Result<ExitTable> {
-    use crate::passive_replay::Feed;
-    if !(request.sample_seconds.is_finite() && request.sample_seconds > 0.0) {
-        return Err("invalid exit table sampling".into());
-    }
-    let step_ms = (request.sample_seconds * 1000.0).ceil() as u64;
-    let mut feed = crate::passive_replay::BinanceFeed::new(public, market, symbol, units)?;
-    let mut books = Vec::new();
-    let mut next = 0u64;
-    while let Some(events) = feed.next_events()? {
-        let Some(t) = events.iter().map(|e| e.t).max() else {
+    // State as of the end of the previous input unit.
+    type Touches = [Option<(i64, f64)>; 2];
+    let mut previous: Option<(u64, Touches)> = None;
+    let (mut exposure, mut events) = (vec![0.0; knots.len()], vec![0u64; knots.len()]);
+    let (mut delay_samples, mut negative_delays) = (0u64, 0u64);
+    while let Some(unit) = feed.next_events()? {
+        let now = unit.iter().map(|e| e.t).max();
+        for e in &unit {
+            if matches!(e.event, Event::Delta(..) | Event::Trade { .. }) && e.t > 0 {
+                let delay = (e.rx as f64 - e.t as f64 + 0.5) / 1000.0;
+                if delay <= 0.0 {
+                    negative_delays += 1;
+                } else {
+                    delay_samples += 1;
+                    for (k, start) in knots.iter().enumerate() {
+                        let end = knots.get(k + 1).copied().unwrap_or(f64::INFINITY);
+                        if delay > *start {
+                            exposure[k] += delay.min(end) - start;
+                            if delay <= end {
+                                events[k] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((_, touches)) = &previous else {
+                continue;
+            };
+            match &e.event {
+                Event::Trade {
+                    price,
+                    qty,
+                    taker,
+                    book_trade: true,
+                    snapshot: false,
+                } => {
+                    let side = -*taker;
+                    let Some((at, visible)) = touches[slot(side)] else {
+                        continue;
+                    };
+                    let through = if side > 0 { *price < at } else { *price > at };
+                    if *price == at || through {
+                        let s = &mut sides[slot(side)];
+                        s.traded += if through { visible } else { *qty } / lot;
+                        s.fills += 1;
+                    }
+                }
+                Event::Delta(side, price, qty, old)
+                    if touches[slot(*side)].is_some_and(|(at, _)| at == *price) && qty < old =>
+                {
+                    sides[slot(*side)].decreased += (old - qty) / lot;
+                }
+                _ => {}
+            }
+        }
+        let Some(now) = now else {
             continue;
         };
-        if t >= next && feed.valid() {
-            books.push(feed.canonical().clone());
-            next = t + step_ms;
+        if let Some((then, touches)) = &previous {
+            let dt = now.saturating_sub(*then) as f64;
+            for (k, t) in touches.iter().enumerate() {
+                let Some((_, visible)) = t else {
+                    continue;
+                };
+                let s = &mut sides[k];
+                s.exposure_ms += dt;
+                let ahead = visible / lot;
+                match classes.iter().position(|a| *a >= ahead) {
+                    Some(c) => s.class_ms[c] += dt,
+                    None => {
+                        s.class_ms[classes.len() - 1] += dt;
+                        s.beyond_ms += dt;
+                    }
+                }
+            }
         }
+        previous = feed.valid().then(|| {
+            let book = feed.book();
+            (now, [touch(book, 1), touch(book, -1)])
+        });
     }
-    exit_cost_table(&books, request)
+    let mut caveats = vec![
+        "queue: Binance USD-M has no hidden quantity at the touch; RPI orders are outside the visible book and trades are counted by their non-RPI quantity".into(),
+        "cancellations: touch decreases less traded lots, aggregated over the recording (trades and depth updates are separate streams)".into(),
+        "ahead classes are rounded up from the visible quantity; quantities beyond the last class are put in it (optimistic for them)".into(),
+    ];
+    let mut out = Vec::new();
+    for (k, side) in [1i8, -1].into_iter().enumerate() {
+        let s = &sides[k];
+        let seconds = s.exposure_ms / 1000.0;
+        if seconds <= 0.0 {
+            return Err("no valid touch time in the recording".into());
+        }
+        let cancelled = (s.decreased - s.traded).max(0.0);
+        let prior: Vec<f64> = s.class_ms.iter().map(|t| t / s.exposure_ms).collect();
+        let mut front_prior = vec![0.0; classes.len()];
+        front_prior[0] = 1.0;
+        let law = |prior: Vec<f64>, allocation| QueueLaw {
+            ahead_lots: classes.clone(),
+            prior,
+            traded_lots_per_second: s.traded / seconds,
+            cancelled_lots_per_second: cancelled / seconds,
+            allocation,
+        };
+        if s.beyond_ms > 0.0 {
+            caveats.push(format!(
+                "side {side}: touch above the last ahead class {:.1}% of the time",
+                100.0 * s.beyond_ms / s.exposure_ms
+            ));
+        }
+        out.push(SideQueueStatistics {
+            side,
+            exposure_seconds: seconds,
+            traded_lots: s.traded,
+            front_fills: s.fills,
+            cancelled_lots: cancelled,
+            class_seconds: s.class_ms.iter().map(|t| t / 1000.0).collect(),
+            beyond_last_class_seconds: s.beyond_ms / 1000.0,
+            front_fills_per_second: s.fills as f64 / seconds,
+            front: law(front_prior, CancelAllocation::Front),
+            back: law(prior, CancelAllocation::Back),
+        });
+    }
+    // Piecewise MLE rate per segment, then a tail no lighter than the
+    // smallest rate up to it.
+    let rates: Vec<f64> = events
+        .iter()
+        .zip(&exposure)
+        .map(|(n, x)| if *x > 0.0 { *n as f64 / x } else { 0.0 })
+        .collect();
+    let floor = rates
+        .iter()
+        .copied()
+        .filter(|r| *r > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    if !floor.is_finite() {
+        return Err("no public delay samples in the recording".into());
+    }
+    let mut capped = Vec::with_capacity(rates.len());
+    let mut running = f64::INFINITY;
+    for r in rates {
+        let r = if r > 0.0 { r } else { floor };
+        running = running.min(r);
+        capped.push(running);
+    }
+    let hazard = Hazard {
+        knots: knots.clone(),
+        log_rates: capped.iter().map(|r| r.ln()).collect(),
+        coefficients: vec![],
+    };
+    hazard.validate()?;
+    let prior = |path: &str| DelayLaw {
+        hazard: hazard.clone(),
+        features: vec![],
+        source: LawSource::ConservativePrior {
+            description: format!(
+                "{path}: no own-order data; the public one-way delay (receive - exchange time) of {delay_samples} depth/trade frames of {}, segment rates capped non-increasing (heavier tail); assumes the own path is no faster than the public feed, local clock offset not corrected ({negative_delays} negative samples refused)",
+                options.recording
+            ),
+        },
+    };
+    Ok(QueueStatistics {
+        sides: out,
+        delays: DelayLaws {
+            place_effective: prior("send to effective of a post"),
+            cancel_effective: prior("send to effective of a cancel"),
+            notification: prior("effective to received of an own-order notification"),
+        },
+        delay_samples,
+        negative_delays,
+        caveats,
+        feed_stats: feed.stats(),
+    })
 }
 
 #[cfg(test)]
-mod exit_table_tests {
+mod queue_statistics_tests {
     use super::*;
-    use crate::release_template::tests as template;
-    use mm_core::{
-        facts::{Book, Coverage},
-        joint::parametric::SideState,
+    use crate::passive_replay::{Book, Event, Feed, Stamped};
+
+    /// Units of `(events, book after them)`.
+    struct Script {
+        units: std::collections::VecDeque<(Vec<Stamped>, Book)>,
+        book: Book,
+    }
+    impl Feed for Script {
+        fn next_events(&mut self) -> Result<Option<Vec<Stamped>>> {
+            Ok(self.units.pop_front().map(|(e, b)| {
+                self.book = b;
+                e
+            }))
+        }
+        fn book(&self) -> &Book {
+            &self.book
+        }
+        fn valid(&self) -> bool {
+            true
+        }
+        fn stats(&self) -> BTreeMap<String, u64> {
+            BTreeMap::new()
+        }
+    }
+    fn book(bid: f64, ask: f64) -> Book {
+        Book {
+            bids: [(99, bid)].into_iter().collect(),
+            asks: [(101, ask)].into_iter().collect(),
+        }
+    }
+    fn at(t: u64, delay: u64, event: Event) -> Stamped {
+        Stamped {
+            t,
+            rx: t + delay,
+            event,
+        }
+    }
+
+    /// Bid touch 3 lots for 1 s, then a sell trade of 1 lot at the touch
+    /// and a cancellation of 1 lot (the level falls by 2), then 1 lot for
+    /// 1 s. Ask touch 10 lots throughout, never traded.
+    #[test]
+    fn touch_statistics_give_the_front_and_back_queue_bounds() {
+        let units = vec![
+            (vec![at(1_000, 5, Event::Snapshot)], book(3.0, 10.0)),
+            (
+                vec![
+                    at(
+                        2_000,
+                        5,
+                        Event::Trade {
+                            price: 99,
+                            qty: 1.0,
+                            taker: -1,
+                            book_trade: true,
+                            snapshot: false,
+                        },
+                    ),
+                    at(2_000, 40, Event::Delta(1, 99, 1.0, 3.0)),
+                ],
+                book(1.0, 10.0),
+            ),
+            (
+                vec![at(3_000, 5, Event::Delta(-1, 101, 10.0, 10.0))],
+                book(1.0, 10.0),
+            ),
+        ];
+        let mut feed = Script {
+            units: units.into(),
+            book: Book::default(),
+        };
+        let options = QueueStatisticsOptions {
+            lot_quantity: 1.0,
+            ahead_lots: vec![0.0, 2.0, 5.0],
+            delay_knots_seconds: vec![0.0, 0.01],
+            recording: "script".into(),
+        };
+        let stats = queue_statistics(&mut feed, &options).unwrap();
+        let bid = &stats.sides[0];
+        assert_eq!(bid.exposure_seconds, 2.0);
+        assert_eq!(
+            (bid.traded_lots, bid.front_fills, bid.cancelled_lots),
+            (1.0, 1, 1.0)
+        );
+        // 3 lots → class 5 (rounded up) for 1 s, 1 lot → class 2 for 1 s.
+        assert_eq!(bid.class_seconds, vec![0.0, 1.0, 1.0]);
+        assert_eq!(bid.back.prior, vec![0.0, 0.5, 0.5]);
+        assert_eq!(bid.front.prior, vec![1.0, 0.0, 0.0]);
+        assert_eq!(bid.back.allocation, CancelAllocation::Back);
+        assert_eq!(bid.front.allocation, CancelAllocation::Front);
+        assert_eq!(bid.back.traded_lots_per_second, 0.5);
+        assert_eq!(bid.back.cancelled_lots_per_second, 0.5);
+        bid.back.validate().unwrap();
+        bid.front.validate().unwrap();
+        let ask = &stats.sides[1];
+        assert_eq!(ask.class_seconds, vec![0.0, 0.0, 2.0]);
+        assert_eq!(ask.beyond_last_class_seconds, 2.0);
+        assert_eq!(ask.front_fills, 0);
+        // Delays 5 ms (two frames) and 40 ms (one), each + 0.5 ms for the
+        // millisecond resolution: every law is a prior with a tail no
+        // lighter than its first segment.
+        assert_eq!((stats.delay_samples, stats.negative_delays), (3, 0));
+        let h = &stats.delays.notification.hazard;
+        assert!(h.log_rates[1] <= h.log_rates[0]);
+        assert!(matches!(
+            stats.delays.place_effective.source,
+            LawSource::ConservativePrior { .. }
+        ));
+        // Segment 0 (0, 10 ms]: 2 events over 2 * 5.5 + 10 ms; segment 1:
+        // 1 event over 30.5 ms.
+        let r0: f64 = 2.0 / (2.0 * 0.0055 + 0.01);
+        let r1: f64 = 1.0 / 0.0305;
+        assert!((h.log_rates[0] - r0.ln()).abs() < 1e-9);
+        assert!((h.log_rates[1] - r1.ln()).abs() < 1e-9);
+    }
+}
+
+/// The terminal close of the edge release (`compile::EdgeAccounting`,
+/// `release_template::close_table`, `passive_replay::close_sweep`).
+#[cfg(test)]
+mod terminal_tests {
+    use crate::passive_replay::{Book, CloseSweep, SamplingReport, close_sweep};
+    use crate::release_template::{TemplateInput, close_table, program, tests as template};
+    use mm_core::joint::{
+        compile::{CloseCost, MarginCost},
+        parametric::SideState,
     };
 
-    fn units() -> crate::Units {
-        crate::Units {
-            price_decimals: 2,
-            quantity_decimals: 0,
-            tick: 1,
-            lot: 1,
-        }
+    fn table(per_lot: &[f64]) -> Vec<CloseCost> {
+        per_lot
+            .iter()
+            .enumerate()
+            .map(|(i, c)| CloseCost {
+                lots: i as i64 + 1,
+                ticks_per_lot: *c,
+            })
+            .collect()
     }
-    /// Book around 200 ticks: bids 199, 198, ... and asks 201, 202, ...,
-    /// `depth[i]` lots at the i-th level of both sides.
-    fn book(bids: &[i64], asks: &[i64]) -> Book {
-        let mut b = Book::new(units(), 1000).unwrap();
-        b.invalid = None;
-        for (i, q) in bids.iter().enumerate() {
-            b.bids.insert(199 - i as i64, *q);
-        }
-        for (i, q) in asks.iter().enumerate() {
-            b.asks.insert(201 + i as i64, *q);
-        }
-        b.coverage = Some(Coverage {
-            bid_floor: 199 - bids.len().max(1) as i64 + 1,
-            ask_ceiling: 201 + asks.len().max(1) as i64 - 1,
-        });
-        b
-    }
-    fn request(lots: i64, taker: f64) -> ExitTableRequest {
-        ExitTableRequest {
-            maximum_lots: lots,
-            taker_fee_rate: taker,
-            quantile: 0.95,
-            minimum_mark_ticks: 100.0,
-            maximum_mark_ticks: 300.0,
-            sample_seconds: 1.0,
-        }
-    }
-    fn convex(t: &[f64]) -> bool {
-        let mut prev = (0.0, 0.0);
-        t.iter().all(|e| {
-            let step = e - prev.0;
-            let ok = step >= prev.1 - 1e-12 && step >= 0.0;
-            prev = (*e, step);
-            ok
-        })
-    }
-    /// Terminal intercept of the no-order mode of each inventory and of the
-    /// modes with a live order, of a release built with `table`.
-    fn terminals(
-        input: &crate::release_template::TemplateInput,
-        table: &[f64],
-    ) -> Vec<(i64, bool, bool, f64)> {
+    /// (inventory, has a live order that can fill, all sides empty,
+    /// terminal intercept) of every catalog mode.
+    fn terminals(input: &TemplateInput, close: &[CloseCost]) -> Vec<(i64, bool, bool, f64)> {
         let mut fitted = template::fitted(0.5);
-        fitted.exit_cost_ticks = table.to_vec();
-        let built = crate::release_template::program(input, &fitted).unwrap();
+        fitted.close_ticks = close.to_vec();
+        let built = program(input, &fitted).unwrap();
         let program = &built.build.program;
         let model = program.model().unwrap();
         let lot = program.contract.as_ref().unwrap().units().lot;
@@ -1103,10 +1294,9 @@ mod exit_table_tests {
             .iter()
             .zip(&model.modes)
             .map(|(c, m)| {
-                let live = c
-                    .sides
-                    .iter()
-                    .any(|(_, s)| matches!(s, SideState::Order { total_lots, filled_lots, .. } if total_lots > filled_lots));
+                let live = c.sides.iter().any(|(_, s)| {
+                    matches!(s, SideState::Order { total_lots, filled_lots, .. } if total_lots > filled_lots)
+                });
                 let empty = c.sides.iter().all(|(_, s)| *s == SideState::Empty);
                 (c.inventory_lots, live, empty, m.terminal[0].intercept)
             })
@@ -1118,68 +1308,50 @@ mod exit_table_tests {
             .unwrap()
             .3
     }
-    /// Largest inventory whose every added lot still pays for itself when
-    /// bought `edge` ticks through the mark: `u(k-1) - u(k) <= edge·tick_lot`.
-    fn cap(t: &[(i64, bool, bool, f64)], top: i64, edge_money: f64) -> i64 {
-        (1..=top)
-            .take_while(|k| flat(t, *k - 1) - flat(t, *k) <= edge_money)
-            .last()
-            .unwrap_or(0)
-    }
 
-    // Thick → thin depth: the table rises row by row and stays convex; the
-    // release's terminal value of the same inventory falls, and the largest
-    // inventory worth carrying at a fixed edge falls.
+    // Thick → thin depth: the same inventory's terminal value falls, and
+    // the largest inventory whose every added lot still pays for itself at
+    // a fixed edge falls.
     #[test]
     fn thinner_depth_lowers_the_terminal_value_and_the_inventory_cap() {
-        let thick = exit_cost_table(&[book(&[5; 10], &[5; 10])], &request(4, 0.0)).unwrap();
-        let thin = exit_cost_table(&[book(&[1; 10], &[1; 10])], &request(4, 0.0)).unwrap();
-        // Thick: every lot at the touch, 1 tick from the mid.
-        assert_eq!(thick.slippage_ticks, vec![1.0, 2.0, 3.0, 4.0]);
-        // Thin: the k-th lot at level k, k ticks from the mid.
-        assert_eq!(thin.slippage_ticks, vec![1.0, 3.0, 6.0, 10.0]);
-        assert!(convex(&thin.slippage_ticks) && convex(&thick.slippage_ticks));
         let mut input = template::input(1);
         input.maximum_inventory_lots = 4;
         input.support.maximum_inventory_lots = 4;
-        let (a, b) = (
-            terminals(&input, &thick.slippage_ticks),
-            terminals(&input, &thin.slippage_ticks),
-        );
+        // Thick: every lot at the touch (1 tick); thin: the k-th lot at
+        // level k (per lot (1 + ... + k) / k).
+        let thick = terminals(&input, &table(&[1.0, 1.0, 1.0, 1.0]));
+        let thin = terminals(&input, &table(&[1.0, 1.5, 2.0, 2.5]));
         for q in [-4, -2, 2, 3, 4] {
-            assert!(flat(&b, q) < flat(&a, q), "{q}");
+            assert!(flat(&thin, q) < flat(&thick, q), "{q}");
         }
-        assert_eq!(flat(&a, 1), flat(&b, 1));
-        assert_eq!(flat(&a, 0), flat(&b, 0));
-        // The marginal lot of the thick book costs 1 tick plus the fee, of
-        // the thin one k ticks plus the fee.
-        let unit = flat(&a, 0) - flat(&a, 1);
-        let (ca, cb) = (cap(&a, 4, unit * 1.01), cap(&b, 4, unit * 1.01));
-        println!("terminal cap thick {ca} thin {cb}, unit {unit}");
-        assert_eq!(ca, 4);
-        assert!(cb < ca, "{cb}");
+        assert_eq!(flat(&thin, 1), flat(&thick, 1));
+        let unit = flat(&thick, 0) - flat(&thick, 1);
+        let cap = |t: &[(i64, bool, bool, f64)]| {
+            (1..=4)
+                .take_while(|k| flat(t, k - 1) - flat(t, *k) <= unit * 1.01)
+                .last()
+                .unwrap_or(0)
+        };
+        assert_eq!(cap(&thick), 4);
+        assert!(cap(&thin) < cap(&thick), "{}", cap(&thin));
     }
 
-    // Doubling the taker fee changes every terminal with a taker leg (any
+    // Doubling the taker fee lowers every terminal with a taker leg (an
     // inventory to close, or a live order that can fill before the closing
-    // cancel is confirmed) and only those; the table's fee-inclusive cost
-    // moves too.
+    // cancel is confirmed) and leaves the flat empty mode alone; a live
+    // order at zero inventory carries the expected fill.
     #[test]
     fn doubling_the_taker_fee_moves_every_terminal_with_a_taker_leg() {
-        let t = exit_cost_table(&[book(&[1; 10], &[1; 10])], &request(4, 0.0004)).unwrap();
-        let t2 = exit_cost_table(&[book(&[1; 10], &[1; 10])], &request(4, 0.0008)).unwrap();
-        assert_eq!(t.slippage_ticks, t2.slippage_ticks);
-        for (x, y) in t.cost_ticks.iter().zip(&t2.cost_ticks) {
-            assert!(y > x);
-        }
         let input = template::input(2);
         let mut doubled = input.clone();
-        let schedule = doubled.contract.fee_schedule.as_mut().unwrap();
-        schedule.taker_fee_millibp *= 2;
-        let (a, b) = (
-            terminals(&input, &t.slippage_ticks),
-            terminals(&doubled, &t.slippage_ticks),
-        );
+        doubled
+            .contract
+            .fee_schedule
+            .as_mut()
+            .unwrap()
+            .taker_fee_millibp *= 2;
+        let close = table(&[1.0, 1.5, 2.0, 2.5]);
+        let (a, b) = (terminals(&input, &close), terminals(&doubled, &close));
         let mut legs = 0;
         for ((q, live, _, x), (_, _, _, y)) in a.iter().zip(&b) {
             if *q != 0 || *live {
@@ -1190,29 +1362,66 @@ mod exit_table_tests {
             }
         }
         assert!(legs > 0);
-        // A live order at q = 0 adds the expected fill before confirmation.
         assert!(
             a.iter()
-                .any(|(q, live, _, v)| *q == 0 && *live && *v < flat(&a, 0)),
-            "pending exposure missing"
+                .any(|(q, live, _, v)| *q == 0 && *live && *v < flat(&a, 0))
         );
     }
 
-    // No depth on the side to cross: the lots close at the support edge,
-    // not at the mark; the row is counted as short depth.
+    // No visible depth: the close is priced at the support edge, not at
+    // the mark, and the table accepts it only with a support containing
+    // the release's; the total close cost is raised to its convex
+    // majorant.
     #[test]
-    fn empty_depth_closes_at_the_support_edge_not_the_mark() {
-        let gone = exit_cost_table(&[book(&[], &[1; 10])], &request(3, 0.0)).unwrap();
-        // Mid is the remaining best ask (201): a long sells at 100.
-        assert_eq!(gone.empirical_slippage_ticks, vec![101.0, 202.0, 303.0]);
-        assert_eq!(gone.short_depth_samples, vec![1, 1, 1]);
-        // One lot of depth, then the edge.
-        let one = exit_cost_table(&[book(&[1], &[1])], &request(2, 0.0)).unwrap();
-        assert_eq!(one.empirical_slippage_ticks, vec![1.0, 1.0 + 100.0]);
-        assert_eq!(one.short_depth_samples, vec![0, 1]);
-        // A nonconvex empirical row is raised to the convex majorant.
-        assert!(convex(&one.slippage_ticks));
-        assert!(one.slippage_ticks[1] >= 101.0);
+    fn empty_depth_closes_at_the_support_edge_and_the_table_is_convex() {
+        let mut book = Book::default();
+        book.asks.insert(201, 1.0);
+        // A long of 3 with no bids sells at the minimum mark 100.
+        assert_eq!(
+            close_sweep(&book, 1, 3.0, Some([100.0, 300.0])),
+            (Some(100.0), false)
+        );
+        assert_eq!(close_sweep(&book, 1, 3.0, None), (None, false));
+        // A short of 2 takes the one ask, the rest at the maximum.
+        assert_eq!(
+            close_sweep(&book, -1, 2.0, Some([100.0, 300.0])),
+            (Some(250.5), false)
+        );
+
+        let mut input = template::input(1);
+        input.maximum_inventory_lots = 3;
+        let tick = input.contract.units().tick as f64;
+        let support = [
+            input.support.minimum_official_mark as f64 / tick,
+            input.support.maximum_official_mark as f64 / tick,
+        ];
+        let units = input.contract.units();
+        let sweep = |lots: i64, q95: f64, uncovered: u64, support: Option<[f64; 2]>| CloseSweep {
+            quantity: (lots * units.lot) as f64 / 10f64.powi(i32::from(units.quantity_decimals)),
+            samples: 10,
+            uncovered,
+            support_ticks: support,
+            quantiles: Some((q95, q95, q95, q95)),
+            ..Default::default()
+        };
+        let mut sampling = SamplingReport {
+            close_sweep: vec![
+                sweep(1, 1.0, 0, None),
+                sweep(2, 3.0, 0, None),
+                sweep(3, 3.0, 4, Some(support)),
+            ],
+            ..Default::default()
+        };
+        let t = close_table(&input, &sampling).unwrap();
+        // Totals 1, 6, 9 are not convex; the majorant is 1, 6, 11.
+        let totals: Vec<f64> = t.iter().map(|c| c.lots as f64 * c.ticks_per_lot).collect();
+        assert!((totals[2] - 11.0).abs() < 1e-12, "{totals:?}");
+        assert_eq!(&totals[..2], &[1.0, 6.0]);
+        // A narrower support (or none) is refused.
+        sampling.close_sweep[2].support_ticks = Some([support[0] + 1.0, support[1]]);
+        assert!(close_table(&input, &sampling).is_err());
+        sampling.close_sweep[2].support_ticks = None;
+        assert!(close_table(&input, &sampling).is_err());
     }
 
     // Margin brackets: holding inventory costs the capital rate of its
@@ -1220,19 +1429,17 @@ mod exit_table_tests {
     // domain whose maintenance exceeds the collateral is refused.
     #[test]
     fn maintenance_brackets_enter_the_value_and_bound_the_inventory() {
-        use mm_core::{joint::compile::MarginCost, risk::Bracket};
+        use mm_core::risk::Bracket;
         let mut input = template::input(1);
         input.maximum_inventory_lots = 2;
         input.support.maximum_inventory_lots = 2;
-        let mut fitted = template::fitted(0.5);
-        fitted.exit_cost_ticks = vec![1.0, 2.0];
-        let built = crate::release_template::program(&input, &fitted).unwrap();
+        let built = program(&input, &template::fitted(0.5)).unwrap();
         let mut program = built.build.program.clone();
         let contract = program.contract.clone().unwrap();
         let accounting = program.edge_accounting.clone().unwrap();
         let price = accounting.maximum_mark_ticks.ceil() as i64 * contract.units().tick;
         let one = contract.notional(price, contract.units().lot).unwrap();
-        // 1 lot in the first bracket (1%), 2 lots in the second (5%).
+        // 1 lot in the first bracket (1 %), 2 lots in the second (5 %).
         let brackets = vec![
             Bracket {
                 floor: 0,
@@ -1249,10 +1456,6 @@ mod exit_table_tests {
                 cumulative: (one + 1) * 4 / 100,
             },
         ];
-        let base = program.model().unwrap();
-        let rate = |m: &mm_core::joint::belief_qvi::Model, i: usize| {
-            m.modes[i].flows[0].wealth_rate[0].intercept
-        };
         let modes = program
             .execution
             .as_ref()
@@ -1263,6 +1466,10 @@ mod exit_table_tests {
             .modes(contract.units().lot)
             .unwrap();
         let index = |q: i64| modes.iter().position(|c| c.inventory_lots == q).unwrap();
+        let rate = |m: &mm_core::joint::belief_qvi::Model, i: usize| {
+            m.modes[i].flows[0].wealth_rate[0].intercept
+        };
+        let base = program.model().unwrap();
         let mut with = accounting.clone();
         with.margin = Some(MarginCost {
             brackets: brackets.clone(),
@@ -1275,66 +1482,10 @@ mod exit_table_tests {
         let d1 = rate(&base, index(1)) - rate(&charged, index(1));
         let d2 = rate(&base, index(2)) - rate(&charged, index(2));
         assert!(d1 > 0.0 && d2 > 2.0 * d1, "{d1} {d2}");
-        // Collateral covering one lot only: the two-lot domain is refused.
-        let one_lot = mm_core::risk::maintenance(one, &brackets).unwrap();
-        with.margin.as_mut().unwrap().collateral_atoms = one_lot;
+        with.margin.as_mut().unwrap().collateral_atoms =
+            mm_core::risk::maintenance(one, &brackets).unwrap();
         program.edge_accounting = Some(with);
         let refused = program.model().unwrap_err();
         assert!(refused.contains("shrink the inventory domain"), "{refused}");
-    }
-
-    /// The SOLUSDC exit table of a recorded Binance hour. Run with
-    /// `EXIT_BN` / `EXIT_BNM` pointing at the decompressed `bn` / `bnm`
-    /// files (or fifos): `cargo test ... -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn solusdc_exit_table_from_the_recording() {
-        let (Ok(bn), Ok(bnm)) = (std::env::var("EXIT_BN"), std::env::var("EXIT_BNM")) else {
-            panic!("set EXIT_BN and EXIT_BNM");
-        };
-        let open =
-            |p: &str| std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(p).unwrap());
-        let units = crate::Units {
-            price_decimals: 4,
-            quantity_decimals: 2,
-            tick: 100,
-            lot: 1,
-        };
-        let lots: i64 = std::env::var("EXIT_LOTS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(500);
-        let taker: f64 = std::env::var("EXIT_TAKER")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.0004);
-        let table = binance_exit_cost_table(
-            open(&bn),
-            open(&bnm),
-            "SOLUSDC",
-            units,
-            &ExitTableRequest {
-                maximum_lots: lots,
-                taker_fee_rate: taker,
-                quantile: 0.95,
-                minimum_mark_ticks: 5000.0,
-                maximum_mark_ticks: 12000.0,
-                sample_seconds: 1.0,
-            },
-        )
-        .unwrap();
-        println!("samples {}", table.samples);
-        for k in [1usize, 2, 3, 4, 5, 10, 50, 100, 200, 300, 400, 500] {
-            if k <= table.slippage_ticks.len() {
-                println!(
-                    "lots {k}: empirical slip {:.3} cost {:.3} | convex slip {:.3} cost {:.3} | short {}",
-                    table.empirical_slippage_ticks[k - 1],
-                    table.empirical_cost_ticks[k - 1],
-                    table.slippage_ticks[k - 1],
-                    table.cost_ticks[k - 1],
-                    table.short_depth_samples[k - 1]
-                );
-            }
-        }
     }
 }

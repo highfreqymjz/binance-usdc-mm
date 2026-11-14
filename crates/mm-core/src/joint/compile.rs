@@ -125,27 +125,31 @@ pub struct EdgeWealthAttachment {
 /// - Every flow of every mode loses `|q| * drift_bound * tick_lot` per
 ///   second: the official mark drift is not known in sign, so its bound is
 ///   charged against whatever the position is.
-/// - Every terminal value is `u(T,q) = X_close(q) - q m` (design 4.2):
-///   it loses `tick_lot * (E(|q|) + taker rate * maximum_mark_ticks *
-///   |q|)`, with `E(k) = exit_cost_ticks[k - 1]` the conservative cost of
-///   sweeping `k` lots through the opposite book relative to the mark
-///   (tick·lots, taker fee excluded: the contract's fee is charged here
-///   on the mark bound), `E(0) = 0`. The table is convex and
-///   nondecreasing (checked); it is not extrapolated past its end.
+/// - Every terminal value is the close of the position against the mark,
+///   u(T, q) = X_close(q) − q·m = −|q| · tick_lot · (c(|q|) + taker rate ·
+///   maximum_mark_ticks): the position is swept at the horizon at an
+///   average `c(|q|)` ticks per lot from the mark (`close_ticks`, measured
+///   on the recorded depth, a conservative quantile) and pays the
+///   contract's taker fee. c is nondecreasing in |q| (a larger sweep
+///   reaches deeper levels) and the close cost E(k) = k·c(k) is convex in
+///   k (both checked: a nondecreasing c alone does not make k·c(k)
+///   convex); every reachable |q| needs its entry (no interpolation, no
+///   linear default).
 /// - A mode with a live order whose remainder can still fill also loses
-///   `pending.fill_rate_per_second * pending.confirm_seconds * tick_lot *
-///   max(0, E'(|q + side|) - E'(|q|))` per such order, `E'(k) = E(k) +
-///   taker * maximum_mark_ticks * k`: the order can fill before the
-///   cancel that closes the session is confirmed, adding one lot whose
-///   exit is the marginal cost of the table (design 4.2: resolve
-///   residual orders first). The passive edge of that fill is not
-///   credited (conservative).
-/// - With `margin`, every flow of a mode with `q != 0` loses the capital
-///   cost `capital_rate_per_second * maintenance(notional(|q|))` (the
-///   exchange's bracket schedule, `risk::maintenance`, at the upper mark
-///   bound), and a mode whose maintenance exceeds `collateral_atoms` is
-///   refused: the inventory domain (the action set reaching it) must
-///   shrink below that bracket.
+///   `pending.fill_rate_per_second · pending.confirm_seconds · tick_lot ·
+///   max(0, E'(|q + side|) − E'(|q|))` per such order, E'(k) = k·(c(k) +
+///   taker · maximum_mark_ticks): the order can fill before the cancel
+///   that closes the session is confirmed (design 4.2: residual orders are
+///   resolved first), adding one lot at the table's marginal close cost.
+///   The fill's passive edge is not credited (conservative). An order at
+///   the catalog's inventory edge whose fill would leave the catalog is not
+///   reachable (every post template's complete fill stays inside) and adds
+///   nothing.
+/// - With `margin`, every flow of a mode with q ≠ 0 loses the capital cost
+///   `capital_rate_per_second · maintenance(notional(|q|))` (the bracket
+///   schedule, `risk::maintenance`, at the upper mark bound), and a mode
+///   whose maintenance exceeds `collateral_atoms` is refused: the inventory
+///   domain (and the actions reaching it) must shrink below that bracket.
 /// - `[minimum_mark_ticks, maximum_mark_ticks]` must cover the release's
 ///   official mark support (checked at build), so the fee and adverse
 ///   selection bounds hold online.
@@ -155,15 +159,14 @@ pub struct EdgeAccounting {
     pub minimum_mark_ticks: f64,
     pub maximum_mark_ticks: f64,
     pub drift_bound_ticks_per_second: f64,
-    /// `exit_cost_ticks[k - 1]`: total cost (tick·lots, relative to the
-    /// mark, fee excluded) of closing `k` lots. Covers every catalog
-    /// inventory.
-    pub exit_cost_ticks: Vec<f64>,
+    /// Close cost per lot by inventory size, increasing `lots`.
+    pub close_ticks: Vec<CloseCost>,
     pub pending: PendingExposure,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<MarginCost>,
 }
-/// Fills of a live order before the closing cancel is confirmed.
+/// Fills of a live order before the closing cancel is confirmed (see
+/// [`EdgeAccounting`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingExposure {
@@ -173,7 +176,8 @@ pub struct PendingExposure {
     pub confirm_seconds: f64,
 }
 /// Exchange maintenance margin brackets (notional and amounts in money
-/// atoms of the contract) and the capital cost of the margin held.
+/// atoms of the contract) and the capital cost of the margin held (see
+/// [`EdgeAccounting`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarginCost {
@@ -184,33 +188,44 @@ pub struct MarginCost {
     pub collateral_atoms: i128,
 }
 impl EdgeAccounting {
-    /// `E'(k)`: exit cost of `k` lots including the taker fee on the mark
+    /// E'(k): close cost of `lots` including the taker fee on the mark
     /// bound, tick·lots.
-    pub fn exit_with_fee(&self, lots: u64, taker: f64) -> Result<f64> {
-        let slip = match lots {
-            0 => 0.0,
-            k => *self
-                .exit_cost_ticks
-                .get((k - 1) as usize)
-                .ok_or("inventory beyond the exit cost table")?,
-        };
-        Ok(slip + taker * self.maximum_mark_ticks * lots as f64)
+    pub fn close_with_fee(&self, lots: u64, taker: f64) -> Result<f64> {
+        if lots == 0 {
+            return Ok(0.0);
+        }
+        let c = self
+            .close_ticks
+            .iter()
+            .find(|c| c.lots.unsigned_abs() == lots)
+            .ok_or_else(|| format!("no close cost for an inventory of {lots} lots"))?;
+        Ok(lots as f64 * (c.ticks_per_lot + taker * self.maximum_mark_ticks))
     }
     fn validate(&self) -> Result<()> {
         let (low, high) = (self.minimum_mark_ticks, self.maximum_mark_ticks);
-        let mut previous = (0.0, 0.0);
-        for e in &self.exit_cost_ticks {
-            let step = e - previous.0;
-            if !e.is_finite() || step < -1e-9 || step < previous.1 - 1e-9 * (1.0 + e.abs()) {
-                return Err("exit cost table must be finite, nondecreasing and convex".into());
-            }
-            previous = (*e, step);
-        }
         let p = &self.pending;
+        let total = |c: &CloseCost| c.lots as f64 * c.ticks_per_lot;
+        // Convexity of E on consecutive sizes (E(0) = 0 before the first).
+        let mut convex = true;
+        let mut previous: Option<(f64, f64, f64)> = None; // (lots, E, slope)
+        for c in &self.close_ticks {
+            let (x0, e0, s0) = previous.unwrap_or((0.0, 0.0, f64::NEG_INFINITY));
+            let slope = (total(c) - e0) / (c.lots as f64 - x0);
+            convex &= slope >= s0 - 1e-9 * (1.0 + s0.abs());
+            previous = Some((c.lots as f64, total(c), slope));
+        }
         if !(low.is_finite() && high.is_finite() && low > 0.0 && high >= low)
             || !self.drift_bound_ticks_per_second.is_finite()
             || self.drift_bound_ticks_per_second < 0.0
-            || self.exit_cost_ticks.is_empty()
+            || self
+                .close_ticks
+                .iter()
+                .any(|c| c.lots <= 0 || !c.ticks_per_lot.is_finite() || c.ticks_per_lot < 0.0)
+            || self
+                .close_ticks
+                .windows(2)
+                .any(|w| w[1].lots <= w[0].lots || w[1].ticks_per_lot < w[0].ticks_per_lot)
+            || !convex
             || !(p.fill_rate_per_second.is_finite() && p.fill_rate_per_second >= 0.0)
             || !(p.confirm_seconds.is_finite() && p.confirm_seconds >= 0.0)
         {
@@ -226,6 +241,14 @@ impl EdgeAccounting {
         }
         Ok(())
     }
+}
+/// `ticks_per_lot` of sweeping `lots` from the mark (see
+/// [`EdgeAccounting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseCost {
+    pub lots: i64,
+    pub ticks_per_lot: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1289,11 +1312,11 @@ impl Program {
                     let price = (high.ceil() as i64)
                         .checked_mul(units.tick)
                         .ok_or("margin price overflow")?;
-                    let lots = inventory
+                    let quantity = inventory
                         .checked_abs()
                         .and_then(|l| l.checked_mul(units.lot))
                         .ok_or("margin quantity overflow")?;
-                    let notional = contract.notional(price, lots)?;
+                    let notional = contract.notional(price, quantity)?;
                     let maintenance = crate::risk::maintenance(notional, &margin.brackets)?;
                     if maintenance > margin.collateral_atoms {
                         return Err(format!(
@@ -1317,11 +1340,9 @@ impl Program {
         Ok(())
     }
     /// Terminal loss of a catalog mode in tick·lots (see
-    /// [`EdgeAccounting`]): the exit of its inventory and the expected
-    /// marginal exit of fills of its live orders before the closing cancel
-    /// is confirmed. A live order at the edge of the catalog inventory
-    /// `reach` whose fill would leave it is not reachable (every post
-    /// template's complete fill stays inside the catalog) and adds nothing.
+    /// [`EdgeAccounting`]): the close of its inventory and the expected
+    /// marginal close of fills of its live orders before the closing
+    /// cancel is confirmed. `reach` is the catalog inventory range.
     pub fn terminal_cost(
         accounting: &EdgeAccounting,
         mode: &super::parametric::CatalogMode,
@@ -1329,7 +1350,7 @@ impl Program {
         taker: f64,
     ) -> Result<f64> {
         let q = mode.inventory_lots;
-        let base = accounting.exit_with_fee(q.unsigned_abs(), taker)?;
+        let base = accounting.close_with_fee(q.unsigned_abs(), taker)?;
         let mut cost = base;
         for (side, state) in &mode.sides {
             if let super::parametric::SideState::Order {
@@ -1338,19 +1359,20 @@ impl Program {
                 ..
             } = state
             {
-                if total_lots > filled_lots {
-                    let next = q
-                        .checked_add(i64::from(*side))
-                        .ok_or("inventory overflow")?;
-                    if next < reach.0 || next > reach.1 {
-                        continue;
-                    }
-                    let marginal =
-                        (accounting.exit_with_fee(next.unsigned_abs(), taker)? - base).max(0.0);
-                    cost += accounting.pending.fill_rate_per_second
-                        * accounting.pending.confirm_seconds
-                        * marginal;
+                if total_lots <= filled_lots {
+                    continue;
                 }
+                let next = q
+                    .checked_add(i64::from(*side))
+                    .ok_or("inventory overflow")?;
+                if next < reach.0 || next > reach.1 {
+                    continue;
+                }
+                let marginal =
+                    (accounting.close_with_fee(next.unsigned_abs(), taker)? - base).max(0.0);
+                cost += accounting.pending.fill_rate_per_second
+                    * accounting.pending.confirm_seconds
+                    * marginal;
             }
         }
         Ok(cost)

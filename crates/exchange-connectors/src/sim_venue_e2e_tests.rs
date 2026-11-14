@@ -37,10 +37,12 @@ fn release() -> ModelRelease {
     for e in &mut fitted.empty_edge {
         e.theta = 1.5;
     }
-    for f in &mut fitted.fill {
+    for f in fitted.fill.iter_mut().flat_map(|f| f.laws.iter_mut()) {
         f.join_edge = 1.5;
     }
-    fitted.exit_cost_ticks.iter_mut().for_each(|e| *e = 0.0);
+    for c in &mut fitted.close_ticks {
+        c.ticks_per_lot = 0.0;
+    }
     fitted.mark_drift_bound = 0.0;
     let mut input = template::input(LOTS);
     // Test-only: the 0.4 s horizon's doubling error is of the order of the
@@ -49,7 +51,12 @@ fn release() -> ModelRelease {
         "money": 1e-9, "evidence_sha256": "e".repeat(64),
         "description": "test-only: simulated-venue end-to-end"}))
     .unwrap();
-    let built = release_template::program(&input, &fitted).unwrap();
+    let mut built = release_template::program(&input, &fitted).unwrap();
+    // Test-only, like the zero close cost: no fill before the closing
+    // cancel's confirmation, so that posting is worth more than waiting.
+    if let Some(a) = built.build.program.edge_accounting.as_mut() {
+        a.pending.fill_rate_per_second = 0.0;
+    }
     template::with_adverse(built, 5.0).build().unwrap()
 }
 fn config(release: &ModelRelease) -> Config {

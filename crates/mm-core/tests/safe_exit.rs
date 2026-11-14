@@ -2344,8 +2344,13 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 12;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v12.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 13;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v13.ckpt");
+/// The checkpoint pinned for version 12 (before a held post carried its
+/// size in the execution signature), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V12: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v12.ckpt");
 /// The checkpoint pinned for version 11 (before the gated value was solved
 /// with eroded admissions), kept to show it is refused as another
 /// structure.
@@ -2479,6 +2484,7 @@ fn a_version_3_to_7_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     refused_as_incompatible(STATE_FIXTURE_V9, 9);
     refused_as_incompatible(STATE_FIXTURE_V10, 10);
     refused_as_incompatible(STATE_FIXTURE_V11, 11);
+    refused_as_incompatible(STATE_FIXTURE_V12, 12);
 }
 fn refused_as_incompatible(path: &str, version: u32) {
     let bytes = std::fs::read(path).unwrap();
