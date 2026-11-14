@@ -497,7 +497,7 @@ impl Session {
             .map(|t| std::mem::take(&mut t.batches))
             .unwrap_or_default()
     }
-    /// All registered adapters, including synthetic sources, use this boundary.
+    /// Production and fixture adapters use this shared boundary.
     pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
         self.apply_frame(engine, frame, apply_ns, false)
     }

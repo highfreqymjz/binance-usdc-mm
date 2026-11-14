@@ -1,6 +1,5 @@
-//! Venue adapters. Binance implements [`crate::adapter::ExecutionAdapter`]
-//! for their respective venues; the synthetic adapter is a deterministic third
-//! adapter used for conformance and fault-injection tests.
+//! Production venue adapters. Binance implements
+//! [`crate::adapter::ExecutionAdapter`]; deterministic fixture adapters live
+//! under the integration tests and are not part of the runtime crate.
 
 pub mod binance;
-pub mod synthetic;

@@ -2,12 +2,12 @@
 //! No account credentials and no exchange network access.
 use exchange_connectors::{
     Environment, Venue,
-    adapters::synthetic::{SyntheticAdapter, SyntheticConfig},
     execution::Binding,
     registry::{AdapterRegistry, default_registry},
     rest::{Client, Query},
     stream::{Options, Record, Restart, Tuning},
 };
+mod support;
 use mm_core::{
     engine::{Config, State},
     joint::control::{Action, Command},
@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
+use support::synthetic_adapter::{SyntheticAdapter, SyntheticConfig};
 fn options() -> Options {
     Options {
         broker: None,
@@ -60,7 +61,7 @@ fn binding() -> (Binding, State) {
 fn fixture_adapter_uses_the_registry_worker_entry_without_network_fallback() {
     let mut registry = default_registry();
     registry.register(
-        "synthetic".into(),
+        "synthetic-fixture".into(),
         Box::new(SyntheticAdapter::new(SyntheticConfig {
             records: vec![record()],
             failure: None,
@@ -68,7 +69,7 @@ fn fixture_adapter_uses_the_registry_worker_entry_without_network_fallback() {
     );
     let mut received = vec![];
     registry
-        .run_stream("synthetic", options(), &mut |r| {
+        .run_stream("synthetic-fixture", options(), &mut |r| {
             received.push(r);
             Ok(())
         })
@@ -88,7 +89,7 @@ fn fixture_adapter_uses_the_registry_worker_entry_without_network_fallback() {
 fn fixture_backpressure_fault_and_identity_are_not_silently_dropped() {
     let mut registry = AdapterRegistry::new();
     registry.register(
-        "synthetic".into(),
+        "synthetic-fixture".into(),
         Box::new(SyntheticAdapter::new(SyntheticConfig {
             records: vec![record()],
             failure: Some("source exhausted".into()),
@@ -96,13 +97,15 @@ fn fixture_backpressure_fault_and_identity_are_not_silently_dropped() {
     );
     assert_eq!(
         registry
-            .run_stream("synthetic", options(), &mut |_| Err("queue full".into()))
+            .run_stream("synthetic-fixture", options(), &mut |_| Err(
+                "queue full".into()
+            ))
             .unwrap_err(),
         "queue full"
     );
     assert_eq!(
         registry
-            .run_stream("synthetic", options(), &mut |_| Ok(()))
+            .run_stream("synthetic-fixture", options(), &mut |_| Ok(()))
             .unwrap_err(),
         "source exhausted"
     );
@@ -110,7 +113,7 @@ fn fixture_backpressure_fault_and_identity_are_not_silently_dropped() {
     wrong.environment = Environment::Live;
     assert!(
         registry
-            .run_stream("synthetic", wrong, &mut |_| panic!("foreign facts"))
+            .run_stream("synthetic-fixture", wrong, &mut |_| panic!("foreign facts"))
             .is_err()
     );
 }
@@ -256,7 +259,6 @@ fn active_snapshot_retains_partial_fill_and_rejects_unknown_scope() {
 
 #[test]
 fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
-    use exchange_connectors::adapters::synthetic::{SyntheticAdapter, SyntheticConfig};
     use exchange_connectors::registry::AdapterRegistry;
     use exchange_connectors::rest::Query;
     use mm_core::joint::control::{Action, Command};
@@ -264,7 +266,7 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
 
     let mut registry = AdapterRegistry::new();
     registry.register(
-        "synthetic".into(),
+        "synthetic-fixture".into(),
         Box::new(SyntheticAdapter::new(SyntheticConfig {
             records: vec![],
             failure: None,
@@ -274,7 +276,7 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
     let (mut binding, mut state) = binding();
     binding.contract.capabilities.post_only = true;
     state.config.contract = binding.contract.clone();
-    let adapter = registry.get("synthetic").unwrap();
+    let adapter = registry.get("synthetic-fixture").unwrap();
 
     // prepare (order write) must always be rejected by the fixture adapter.
     let command = Command {
@@ -321,7 +323,6 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
 
 #[test]
 fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
-    use exchange_connectors::adapters::synthetic::{SyntheticAdapter, SyntheticConfig};
     use exchange_connectors::registry::AdapterRegistry;
     use exchange_connectors::stream::{Options, Record, Restart, Tuning};
     use std::sync::{Arc, atomic::AtomicBool};
@@ -340,7 +341,7 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
 
     let mut registry = AdapterRegistry::new();
     registry.register(
-        "synthetic".into(),
+        "synthetic-fixture".into(),
         Box::new(SyntheticAdapter::new(SyntheticConfig {
             records: vec![record.clone()],
             failure: Some("simulated source fault".into()),
@@ -365,7 +366,7 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
         tuning: Tuning::default(),
     };
     let err = registry
-        .run_stream("synthetic", options, &mut |_| Ok(()))
+        .run_stream("synthetic-fixture", options, &mut |_| Ok(()))
         .unwrap_err();
     assert_eq!(err, "simulated source fault");
 }

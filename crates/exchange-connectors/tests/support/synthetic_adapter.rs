@@ -1,10 +1,7 @@
-//! Deterministic fixture stream through the same registry/worker callback as live
-//! adapters. It has no credentials, sockets, fabricated ACKs or trading authority.
-use crate::{
-    Result,
-    adapter::ExecutionAdapter,
-    execution::Binding,
-    execution::WireRequest,
+//! Deterministic fixture stream for adapter-boundary conformance tests only.
+use exchange_connectors::{
+    ExecutionAdapter, Result,
+    execution::{Binding, WireRequest},
     rest::{Client, Query},
     stream::{Options, Record},
 };
@@ -16,19 +13,23 @@ pub struct SyntheticConfig {
     pub records: Vec<Record>,
     pub failure: Option<String>,
 }
+
 #[derive(Debug, Clone, Default)]
 pub struct SyntheticAdapter {
     pub config: SyntheticConfig,
 }
+
 impl SyntheticAdapter {
     pub fn new(config: SyntheticConfig) -> Self {
         Self { config }
     }
 }
+
 impl ExecutionAdapter for SyntheticAdapter {
     fn key(&self) -> &str {
-        "synthetic"
+        "synthetic-fixture"
     }
+
     fn run_stream(
         &self,
         options: Options,
@@ -38,11 +39,10 @@ impl ExecutionAdapter for SyntheticAdapter {
             if options.stop.load(Ordering::Relaxed)
                 || options
                     .duration
-                    .is_some_and(|d| options.origin.elapsed() >= d)
+                    .is_some_and(|duration| options.origin.elapsed() >= duration)
             {
                 return Ok(());
             }
-            // Fixture identity must agree with the consuming market context.
             if record.venue != options.venue
                 || record.environment != options.environment
                 || record.symbol != options.symbol
@@ -56,24 +56,22 @@ impl ExecutionAdapter for SyntheticAdapter {
             None => Ok(()),
         }
     }
-    fn prepare(
-        &self,
-        _binding: &Binding,
-        _state: &State,
-        _command: &Command,
-    ) -> Result<WireRequest> {
+
+    fn prepare(&self, _: &Binding, _: &State, _: &Command) -> Result<WireRequest> {
         Err("fixture stream has no venue mutation capability".into())
     }
+
     fn query_request(
         &self,
-        _binding: &Binding,
-        _client: &Client,
-        _query: Query,
-        _client_id: Option<&str>,
+        _: &Binding,
+        _: &Client,
+        _: Query,
+        _: Option<&str>,
     ) -> Result<(WireRequest, bool)> {
         Err("fixture stream has no network query capability".into())
     }
-    fn capabilities(&self, _binding: &Binding) -> Result<Capabilities> {
+
+    fn capabilities(&self, _: &Binding) -> Result<Capabilities> {
         Ok(Capabilities {
             post_only: false,
             cancel: false,
