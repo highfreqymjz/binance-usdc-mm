@@ -19,6 +19,7 @@ struct OwnOrder {
     price_ticks: i64,
     total: i64,
     filled: i64,
+    reduce_only: bool,
 }
 #[derive(Debug, Clone, Copy)]
 struct TerminalOrder {
@@ -354,6 +355,27 @@ impl L3Execution {
             if fill.aggressor_owner != Owner::External {
                 return Err("external L3 event has a non-external aggressor".into());
             }
+            if self
+                .orders
+                .get(&fill.maker_id)
+                .is_some_and(|order| order.reduce_only)
+            {
+                let position = self.position();
+                if position % self.units.lot != 0 {
+                    return Err("reduce-only account position is not lot aligned".into());
+                }
+                let position_lots = position / self.units.lot;
+                let can_reduce = (position > 0 && fill.maker_side == Side::Ask)
+                    || (position < 0 && fill.maker_side == Side::Bid);
+                let remaining_position_lots = position_lots
+                    .checked_abs()
+                    .ok_or("reduce-only position magnitude overflow")?;
+                if !can_reduce || fill.quantity > remaining_position_lots {
+                    return Err(
+                        "venue reduce-only fill exceeds the remaining account position".into(),
+                    );
+                }
+            }
             self.book_fill(
                 fill.time.0,
                 fill.maker_id,
@@ -423,6 +445,7 @@ impl L3Execution {
                                 price_ticks,
                                 total: lots,
                                 filled: 0,
+                                reduce_only: false,
                             },
                         );
                         self.receipt(at, command_id, true, total, 0, false)?;
@@ -511,7 +534,10 @@ impl L3Execution {
                 )? {
                     Submission::Rejected(Reject::PostOnlyWouldCross) => {
                         self.orders.remove(&order_id);
-                        let filled = old.filled * self.units.lot;
+                        let filled = old
+                            .filled
+                            .checked_mul(self.units.lot)
+                            .ok_or("amended order fill quantity overflow")?;
                         self.completed.insert(order_id, (total, filled));
                         self.response(
                             at,
@@ -532,6 +558,7 @@ impl L3Execution {
                                 price_ticks,
                                 total: lots,
                                 filled: old.filled,
+                                reduce_only: old.reduce_only,
                             },
                         );
                         self.receipt(
@@ -539,7 +566,9 @@ impl L3Execution {
                             command_id,
                             true,
                             total,
-                            old.filled * self.units.lot,
+                            old.filled
+                                .checked_mul(self.units.lot)
+                                .ok_or("amended order fill quantity overflow")?,
                             false,
                         )?;
                     }
@@ -564,7 +593,10 @@ impl L3Execution {
         total: i64,
         limit: Option<i64>,
     ) -> Result<Vec<Fill>> {
-        if total % self.units.lot != 0 || limit.is_some_and(|p| p % self.units.tick != 0) {
+        if total <= 0
+            || total % self.units.lot != 0
+            || limit.is_some_and(|p| p <= 0 || p % self.units.tick != 0)
+        {
             return Err("L3 reduce does not align to contract units".into());
         }
         let side = Side::from_sign(side)?;
@@ -641,6 +673,7 @@ impl L3Execution {
                     price_ticks: price.unwrap_or(0),
                     total: lots,
                     filled,
+                    reduce_only: true,
                 },
             );
         } else {
@@ -653,7 +686,11 @@ impl L3Execution {
                     price_ticks: price.unwrap_or(0),
                     total: total / self.units.lot,
                     filled,
-                    status: if filled == lots { "FILLED" } else { "EXPIRED" },
+                    status: if lots > 0 && filled == lots {
+                        "FILLED"
+                    } else {
+                        "EXPIRED"
+                    },
                 },
             );
             self.mark_order_terminal(command_id);
@@ -663,7 +700,11 @@ impl L3Execution {
     }
 
     fn decode(&self, side: i8, price: i64, quantity: i64) -> Result<(Side, i64, i64)> {
-        if price % self.units.tick != 0 || quantity % self.units.lot != 0 {
+        if price <= 0
+            || quantity <= 0
+            || price % self.units.tick != 0
+            || quantity % self.units.lot != 0
+        {
             return Err("L3 command does not align to contract units".into());
         }
         Ok((
@@ -707,6 +748,7 @@ impl L3Execution {
                 price_ticks: price,
                 total: lots,
                 filled: 0,
+                reduce_only: false,
             });
             if order.side != side {
                 return Err("L3 fill side differs from order".into());
