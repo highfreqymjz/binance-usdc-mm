@@ -35,7 +35,7 @@ impl Binding {
             return Err("incomplete adapter binding".into());
         }
         let symbol = &self.contract.identity.instrument;
-        if !symbol.ends_with("USDC") {
+        if !symbol.ends_with("USDC") || self.contract.identity.settlement_currency != "USDC" {
             return Err("unsupported linear perpetual product".into());
         }
         Ok(())
