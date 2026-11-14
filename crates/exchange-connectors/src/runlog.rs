@@ -112,6 +112,8 @@ pub enum Category {
     Runlog,
     /// Core checkpoints, archiving and archive retention.
     Wal,
+    /// The decision shadow's proposals (never sent).
+    Model,
 }
 
 /// Stable reason codes. Renaming a variant breaks log consumers; add instead.
@@ -240,6 +242,9 @@ pub enum Reason {
     FeeScheduleExpired,
     // Added with the deadman renewal interval.
     DeadmanRenewalLost,
+    // Added with the public, read-only decision shadow (`decision_shadow`).
+    ShadowProposal,
+    ShadowProposalFailed,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -462,6 +467,8 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::FeeScheduleExpired, "fee_schedule_expired"),
     (Reason::DeadmanRenewalLost, "deadman_renewal_lost"),
     (Reason::OperatorHaltCleared, "operator_halt_cleared"),
+    (Reason::ShadowProposal, "shadow_proposal"),
+    (Reason::ShadowProposalFailed, "shadow_proposal_failed"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

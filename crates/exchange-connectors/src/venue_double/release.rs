@@ -34,7 +34,30 @@ const SIDE_EVIDENCE: &[&str] = &["", "health"];
 /// not used: the release posts at the touch of whichever side it decides.
 /// The core's fee gate must name the same estimate. Not a calibrated model;
 /// not verified against the live venue.
+///
+/// The build solves the release and every error re-solve (minutes in a
+/// release build, far longer in a debug one), so it is built once per
+/// (contract, lots) in a test process and cloned: every end-to-end run of the
+/// same contract gets the same release.
 pub(crate) fn posting(config: &Config, _side: i8, _price: i64, lots: i64) -> ModelRelease {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cache = Mutex<BTreeMap<String, Arc<OnceLock<ModelRelease>>>>;
+    static BUILT: OnceLock<Cache> = OnceLock::new();
+    let key = format!(
+        "{}/{lots}",
+        serde_json::to_string(&config.contract).expect("contract serializes")
+    );
+    let slot = BUILT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_default()
+        .clone();
+    slot.get_or_init(|| build_posting(config, lots)).clone()
+}
+
+fn build_posting(config: &Config, lots: i64) -> ModelRelease {
     use crate::release_template::{self, tests as template};
     let mut input = template::input(lots);
     input.contract = config.contract.clone();

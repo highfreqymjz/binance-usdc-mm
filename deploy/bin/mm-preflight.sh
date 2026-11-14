@@ -3,7 +3,7 @@
 # line each; exit 1 if any check fails.
 #
 # usage: mm-preflight.sh [--bin BIN] [--repo DIR] [--state-root /var/lib/mm]
-#          [--instances 1] [--gb-per-instance 70] [--census-gb 2]
+#          [--instances 1] [--gb-per-instance 70] [--config FILE]... [--census-gb 2]
 #          [--bench-records 100000] [--require-records-per-s 6400] [--skip-smoke]
 #          [--user mm] [--prefix /opt/mm]
 #
@@ -15,8 +15,15 @@
 #   time       chronyc tracking (leap status normal, |offset| <= 0.1 s) or, without
 #              chrony, timedatectl NTPSynchronized=yes
 #   disk       free space under --state-root >= instances x gb-per-instance + census-gb
-#              (70 GB: one historical public instance at the example's in-place budgets and
-#              archive caps, see deploy/README.md)
+#              (70 GB: one instance at the examples' in-place budgets and 32 GiB
+#              archive caps, see deploy/README.md). With --config (once per
+#              instance config.json) the per-instance need is that config's own
+#              caps instead: maximum_core_wal_bytes + maximum_evidence_wal_bytes
+#              + 2 x archive_retention.maximum_bytes + runlog.maximum_total_bytes,
+#              rounded up to whole GiB; --instances/--gb-per-instance are then
+#              ignored. --census-gb is the census's local retention (days kept on
+#              the server x daily volume). Nothing is skipped: a cap missing
+#              from a config fails the check.
 #   fds        hard open-file limit >= 4096 and fs.file-max >= 65536 (the unit sets
 #              LimitNOFILE=65536)
 #   python3    >= 3.9 (census, mm-mkconfig, mm-report, the wrappers)
@@ -24,7 +31,7 @@
 #              as the cargo build leaves it)
 #   wal-bench  BIN wal-bench on --state-root, the disk the WALs will use; it must
 #              reach --require-records-per-s (default 6400: twice the 3 200/s bursts
-#              historically observed on a different venue; remeasure for Binance) and it removes its files afterwards
+#              seen on live PF_XBTUSD) and it removes its files afterwards
 set -uo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -33,6 +40,7 @@ state_root=/var/lib/mm
 instances=1
 gb_per_instance=70
 census_gb=2
+configs=()
 bench_records=100000
 require_rate=6400
 skip_smoke=0
@@ -46,6 +54,7 @@ while (($#)); do
     --instances) instances=$2; shift ;;
     --gb-per-instance) gb_per_instance=$2; shift ;;
     --census-gb) census_gb=$2; shift ;;
+    --config) configs+=("$2"); shift ;;
     --bench-records) bench_records=$2; shift ;;
     --require-records-per-s) require_rate=$2; shift ;;
     --skip-smoke) skip_smoke=1 ;;
@@ -94,16 +103,42 @@ else
 fi
 
 # disk
-need_gb=$((instances * gb_per_instance + census_gb))
+if ((${#configs[@]})); then
+  # Each config's own steady-state ceiling (deploy/README.md section 11).
+  if per=$(python3 -I - "${configs[@]}" <<'PY'
+import json, sys
+total = 0
+for path in sys.argv[1:]:
+    c = json.load(open(path))
+    need = (int(c["maximum_core_wal_bytes"]) + int(c["maximum_evidence_wal_bytes"])
+            + 2 * int(c["archive_retention"]["maximum_bytes"])
+            + int(c["runlog"]["maximum_total_bytes"]))
+    total += -(-need // (1 << 30))
+print(total)
+PY
+  ); then
+    instances_gb=$per
+    basis="${#configs[@]} config(s): $per"
+  else
+    instances_gb=
+    fail disk "cannot read the WAL, archive and runlog caps of ${configs[*]}"
+  fi
+else
+  instances_gb=$((instances * gb_per_instance))
+  basis="$instances x $gb_per_instance"
+fi
+need_gb=$(( ${instances_gb:-0} + census_gb ))
 probe=$state_root
 while [[ ! -d $probe && $probe != / ]]; do probe=$(dirname "$probe"); done
 free_kb=$(df -Pk "$probe" 2>/dev/null | awk 'NR == 2 { print $4 }')
-if [[ -n $free_kb ]]; then
+if [[ -z $instances_gb ]]; then
+  :
+elif [[ -n $free_kb ]]; then
   free_gb=$((free_kb / 1024 / 1024))
   if ((free_gb >= need_gb)); then
-    pass disk "$free_gb GiB free under $probe, need $need_gb GiB ($instances x $gb_per_instance + $census_gb)"
+    pass disk "$free_gb GiB free under $probe, need $need_gb GiB ($basis + census $census_gb)"
   else
-    fail disk "$free_gb GiB free under $probe, need $need_gb GiB ($instances x $gb_per_instance + $census_gb)"
+    fail disk "$free_gb GiB free under $probe, need $need_gb GiB ($basis + census $census_gb)"
   fi
 else
   fail disk "cannot read free space of $probe"
@@ -158,7 +193,7 @@ bench_bin=$bin
 if [[ -x $prefix/bin/exchange-connectors ]]; then
   bench_bin=$prefix/bin/exchange-connectors
 fi
-bench=("$bench_bin" --venue binance --symbol BTCUSDC wal-bench --dir "$state_root"
+bench=("$bench_bin" --venue kraken --symbol PF_XBTUSD wal-bench --dir "$state_root"
   --records "$bench_records" --require-records-per-s "$require_rate")
 if [[ ! -x $bench_bin ]]; then
   fail wal-bench "$bench_bin not found"

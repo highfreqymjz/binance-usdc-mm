@@ -2,7 +2,12 @@
 
 这里只交付 Binance 公开行情 shadow/census，不交付私有账户、模型报价或实盘 watchdog。
 
-`mm-shadow-run` 要求 `private=false`，没有 execution/control_socket/model_release，交易能力关闭。合成示例必须根据 Binance 实际 exchangeInfo 生成规则；不能直接启用账户或交易。
+`mm-shadow-run` 只接受两种公开只读配置，都要求 `private=false`、没有 execution/control_socket，交易能力关闭：
+
+- **录制影子**（默认）：没有 `model_release`/`model_release_file`，只收行情、写 WAL，不算决策。
+- **模型决策影子**（`"decision_shadow": true`）：装一个模型发布包（`model_release_file`，放在实例目录里，按 sha256 校验），收同样的公开行情，按发布包的复核时间算出提议，写进 runlog 的 `shadow_proposal`（选择、价值、相对不新增风险基线的优势、复核时间、计算耗时）。提议在发布包拷贝上计算，内核不准备任何命令；配置校验拒绝 `decision_shadow` 与私有流、execution、control_socket 同时出现。影子始终从空仓无挂单的状态决策，不模拟提议之后的成交。端到端证据：`driver_e2e_tests::e2e_decision_shadow_proposes_and_never_writes_unverified_live`（本地替身、合成发布包，未经实网验证）。
+
+合成示例必须根据 Binance 实际 exchangeInfo 生成规则；不能直接启用账户或交易。
 
 ## 安装
 
@@ -38,7 +43,7 @@ sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC \
 
 ## 运维工具
 
-- `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查。
+- `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查。磁盘项按 `--config FILE`（每个实例的 `config.json` 各给一次）计算每实例需求：`maximum_core_wal_bytes` + `maximum_evidence_wal_bytes` + 2 × `archive_retention.maximum_bytes` + `runlog.maximum_total_bytes`，向上取整到 GiB，缺任一上限即失败；不给 `--config` 时按实例数 × `--gb-per-instance`（默认 70 GiB）。另加 `--census-gb`（普查本地保留）。东京服务器（58 GB 盘，约 51 GB 空闲）按每实例约 21 GiB、普查保留一天约 17 GiB 规划；Binance WAL 每帧字节数尚未实测，该数字是估计。
 - `mm-shadow-stop`：写停止标记并等待公开服务结束；不证明真实账户已撤单或清仓。
 - `mm-report.py`：整理运行状态与证据报告；不把合成或公开成交当账户收益。
 - `mm-census@binance`：公开 REST 采集；模型研究工具按需离线运行。

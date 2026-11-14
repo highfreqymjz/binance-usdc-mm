@@ -226,6 +226,12 @@ pub(crate) fn quoting_config(dir: &Path, price: i64) -> ConfigFile {
         contract.capabilities.amend_loses_priority = true;
     }
     config.execution.as_mut().unwrap().emergency_only = false;
+    // The release is one core WAL record when it is installed: with its
+    // no-new-risk value its JSON is about 6.8 MB for one lot, more for two,
+    // above the example's 4 MiB record bound (refused as "record capacity
+    // exceeded"). Test configuration only; a deployed model config needs
+    // the same room.
+    config.maximum_record_bytes = 64 << 20;
     // The release's test-only adverse selection estimate, admitted at zero
     // displacement on both sides (invented).
     config.core.fee_gate.adverse_selection = Some(mm_core::joint::adverse_selection::GateTable {
@@ -1009,10 +1015,9 @@ fn e2e_fault_deadman_receipt_after_the_delivery_budget_is_lost_not_armed_unverif
 /// deadline (FINAL_SYSTEM_DESIGN 15.6.1), the mark-dependent checks being
 /// made at the latest mark. With ticker, trade and mark frames every 50 ms
 /// a renewal goes out once per interval, recovery completes within its
-/// time bound and the run stops cleanly. (The name is kept from when it
-/// was an ignored known-defect test.) Loopback, unverified live.
+/// time bound and the run stops cleanly. Loopback, unverified live.
 #[test]
-fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
+fn e2e_dense_market_frames_do_not_starve_deadman_renewals_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
     venue.state.lock().unwrap().ticker_every_ms = 50;
@@ -3231,3 +3236,54 @@ fn e2e_group_commit_writes_find_their_evidence_and_attempt_on_disk_unverified_li
 mod bench;
 #[path = "driver_e2e_kill_tests.rs"]
 mod kill;
+
+/// The public, read-only decision shadow (`ConfigFile::decision_shadow`):
+/// the synthetic release installed, public market data only, no private
+/// stream, no execution and no control socket. The released policy's
+/// proposals reach the run log, the kernel prepares no command, and the
+/// double receives no signed request and no write at all. A shadow config
+/// that names execution or the private stream is refused. Loopback,
+/// synthetic release; not verified against the live venue.
+#[test]
+fn e2e_decision_shadow_proposes_and_never_writes_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = quoting_config(dir.path(), BID_TICKS);
+    config.decision_shadow = true;
+    assert!(config.validate().is_err(), "shadow with execution accepted");
+    config.execution = None;
+    assert!(
+        config.validate().is_err(),
+        "shadow with the private stream accepted"
+    );
+    config.private = false;
+    config.validate().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("shadow_proposal", 3);
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let log = finished.venue.log();
+    let writes: Vec<_> = log
+        .iter()
+        .filter(|l| l.method != "GET" || l.verified.is_some())
+        .map(|l| format!("{} {}", l.method, l.path))
+        .collect();
+    assert!(writes.is_empty(), "{writes:?}");
+    let lines = runlog_lines(finished.dir.path());
+    let proposals: Vec<_> = lines
+        .iter()
+        .filter(|l| l["reason"] == "shadow_proposal")
+        .collect();
+    assert!(proposals.len() >= 3, "{}", finished.diagnostics);
+    // Reviews advance: each proposal at or after the previous one's review.
+    for pair in proposals.windows(2) {
+        let (a, b) = (&pair[0]["values"], &pair[1]["values"]);
+        assert!(b["now_ns"].as_i64() >= a["now_ns"].as_i64());
+    }
+    let engine = finished.engine();
+    assert!(
+        engine.state().commands.is_empty(),
+        "the kernel prepared a command"
+    );
+    assert!(engine.state().orders.is_empty());
+}

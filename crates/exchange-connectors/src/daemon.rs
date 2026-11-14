@@ -77,6 +77,14 @@ pub struct ConfigFile {
     pub evidence_wal_retained_segments: Option<usize>,
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
+    /// Public, read-only decision shadow: with a model release and public
+    /// market data only (no private stream, no execution, no control
+    /// socket, so no credentials are read and no write can be sent), the
+    /// released policy's proposal at each of its reviews is computed on a
+    /// copy of the artifact and written to the run log (`shadow_proposal`).
+    /// The kernel never prepares a command from it. Default off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision_shadow: bool,
     #[serde(default)]
     pub execution: Option<crate::driver::Config>,
     /// Discardable diagnostics log; never read back, never part of recovery.
@@ -961,6 +969,18 @@ impl ConfigFile {
                 }
             }
         }
+        if self.decision_shadow {
+            if self.private || self.execution.is_some() || self.control_socket.is_some() {
+                return Err(
+                    "decision_shadow is public and read-only: no private stream, no execution \
+                     and no control socket"
+                        .into(),
+                );
+            }
+            if self.model_release.is_none() && self.model_release_file.is_none() {
+                return Err("decision_shadow requires a model release".into());
+            }
+        }
         // A service that can hold orders must be able to leave; refuse to
         // start rather than discover the missing capability in an emergency.
         if let Some(execution) = &self.execution {
@@ -1389,6 +1409,9 @@ pub(crate) fn run_stoppable(
     let mut session = Session::new(config.binding.clone(), &engine, SupportDomain::default())?;
     if let Some(release) = config.model_release.clone() {
         session.configure_model(&mut engine, release)?;
+        if config.decision_shadow {
+            session.enable_decision_shadow(&engine)?;
+        }
     }
     let origin = Instant::now();
     let base_ns = engine
@@ -2328,6 +2351,33 @@ pub(crate) fn run_stoppable(
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
             {
                 session.tick_model(&mut engine, now)?;
+            }
+            for shadow in session.take_shadow_proposals() {
+                use crate::runlog::{Category, Event as Log, Reason};
+                runlog.emit(match &shadow.proposal {
+                    Ok(p) => {
+                        let money = |v: f64| (v * 1e6).round() as i128;
+                        let mut event = Log::new(Category::Model, Reason::ShadowProposal)
+                            .wal_seq(engine.state().sequence)
+                            .value("now_ns", shadow.now_ns)
+                            .value("compute_ns", shadow.compute_ns)
+                            .value("commands", p.plan.commands.len() as u64)
+                            .value("mode", p.decision.state.mode as u64)
+                            .value("value_micro", money(p.decision.value))
+                            .value(
+                                "next_review_ns",
+                                (p.decision.next_review * 1e9).round() as i128,
+                            )
+                            .detail(&format!("{:?}", p.decision.choice));
+                        if let Some(a) = p.decision.advantage {
+                            event = event.value("advantage_micro", money(a));
+                        }
+                        event
+                    }
+                    Err(reason) => Log::new(Category::Model, Reason::ShadowProposalFailed)
+                        .value("now_ns", shadow.now_ns)
+                        .detail(reason),
+                });
             }
             // Safety, leases, deadman, recovery and timeouts are served every
             // loop iteration under bounded ingress; they do not wait for a quiet

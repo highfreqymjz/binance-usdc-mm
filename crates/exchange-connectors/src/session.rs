@@ -54,6 +54,28 @@ pub struct Session {
     /// changes what is applied or decided.
     #[serde(skip)]
     tap: Option<ObservationTap>,
+    /// Public, read-only decision shadow (`ConfigFile::decision_shadow`):
+    /// the released policy's proposal at each review, computed on a copy of
+    /// the released artifact and only reported (`take_shadow_proposals`).
+    /// Nothing is prepared in the kernel and nothing can be sent.
+    #[serde(skip)]
+    shadow: Option<std::sync::Arc<std::sync::Mutex<DecisionShadow>>>,
+}
+struct DecisionShadow {
+    artifact: mm_core::joint::qvi_runtime::Artifact,
+    /// Review time (posterior seconds) of the last proposal.
+    next_review: Option<f64>,
+    proposals: Vec<ShadowProposal>,
+}
+/// One decision of the shadow: the proposal the released policy makes at
+/// this batch (or why it could not), and how long computing it took.
+#[derive(Clone, Debug)]
+pub struct ShadowProposal {
+    /// Kernel clock of the batch it was decided on.
+    pub now_ns: u64,
+    /// Wall time of `propose` itself.
+    pub compute_ns: u64,
+    pub proposal: std::result::Result<mm_core::joint::qvi_runtime::Proposal, String>,
 }
 /// Signature and content of each batch the session committed, in order, as
 /// the model would have been handed them (audit A2). The schema is the one
@@ -134,6 +156,7 @@ impl Session {
             clear_clock_halt_on_reconcile: false,
             fee_schedule_expired: None,
             tap: None,
+            shadow: None,
         })
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
@@ -225,6 +248,65 @@ impl Session {
             })?;
         }
         Ok(())
+    }
+    /// Turns on the decision shadow for the release `configure_model`
+    /// installed. Public and read-only: proposals are computed on a copy of
+    /// the artifact, never applied to the kernel and never sent.
+    pub fn enable_decision_shadow(&mut self, engine: &Engine) -> Result<()> {
+        let artifact = engine
+            .state()
+            .continuous
+            .clone()
+            .ok_or("decision shadow needs an installed model release")?;
+        self.shadow = Some(std::sync::Arc::new(std::sync::Mutex::new(DecisionShadow {
+            artifact,
+            next_review: None,
+            proposals: Vec::new(),
+        })));
+        Ok(())
+    }
+    /// The state the shadow decides on: the committed one, with (when no
+    /// account was read, as in a public shadow) an assumed flat account
+    /// holding `core.initial_cash`, valued at the official mark and valid
+    /// at `now_ns` only. Used for nothing but the shadow's proposal.
+    fn assumed_flat_account(
+        state: &mm_core::engine::State,
+        now_ns: u64,
+    ) -> Result<mm_core::engine::State> {
+        let mut assumed = state.clone();
+        if assumed.health.is_none() {
+            let mark = assumed
+                .official_mark
+                .as_ref()
+                .ok_or("official mark evidence missing")?
+                .price_atoms;
+            let cash = assumed.config.initial_cash;
+            let until = now_ns.checked_add(1).ok_or("clock overflow")?;
+            assumed.health = Some(mm_core::engine::AccountHealth {
+                observed_ns: now_ns,
+                valid_until_ns: until,
+                mark_price: mark,
+                equity: cash,
+                free_margin: cash,
+                position_equity: None,
+                reconciled_position: 0,
+                facts_version: 0,
+                public_valid_until_ns: until,
+                private_valid_until_ns: until,
+                strategy_valid_until_ns: until,
+                transport_valid_until_ns: until,
+                book_epoch: assumed.book.epoch,
+                book_sequence: assumed.book.sequence,
+            });
+        }
+        Ok(assumed)
+    }
+    /// The shadow's proposals since the last call, in order.
+    pub fn take_shadow_proposals(&mut self) -> Vec<ShadowProposal> {
+        self.shadow
+            .as_ref()
+            .map(|s| std::mem::take(&mut s.lock().unwrap_or_else(|e| e.into_inner()).proposals))
+            .unwrap_or_default()
     }
     pub fn tick_model(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         self.refresh_health(engine, now_ns)?;
@@ -327,6 +409,30 @@ impl Session {
                     now_ns: Some(now_ns),
                     log_likelihood: None,
                 })?;
+            }
+            // The shadow decides at its own reviews (the released
+            // `next_review`), as the scheduler would from flat with no
+            // orders; a failure is reported, never a model fault.
+            let mut shadow = self
+                .shadow
+                .as_ref()
+                .filter(|_| Self::warm(engine, config, now_ns))
+                .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some(shadow) = shadow.as_deref_mut()
+                && shadow.next_review.is_none_or(|t| received.time >= t)
+            {
+                let started = std::time::Instant::now();
+                let proposal = Self::assumed_flat_account(engine.state(), now_ns)
+                    .and_then(|assumed| shadow.artifact.propose(&assumed, &received, now_ns))
+                    .map_err(|e| e.to_string());
+                if let Ok(p) = &proposal {
+                    shadow.next_review = Some(p.decision.next_review);
+                }
+                shadow.proposals.push(ShadowProposal {
+                    now_ns,
+                    compute_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    proposal,
+                });
             }
             let id = engine
                 .state()
