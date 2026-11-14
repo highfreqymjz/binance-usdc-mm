@@ -320,6 +320,34 @@ enum Mode {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Offline closed loop (FINAL_SYSTEM_DESIGN 14.9-14.10, 16.4): a
+    /// Binance recording (`--l2` bn, `--market` bnm, decompressed) through
+    /// the production session and kernel holding `--release`, its commands
+    /// executed by a simulated venue on the rebuilt book (latencies, queue
+    /// front/back bounds, fees from `--options`, `sim_replay::Options`),
+    /// fills and receipts back through the session; one wealth account for
+    /// the release, no-trade and fixed-spread baselines, with paired block
+    /// bootstrap intervals. Never connects or authenticates.
+    SimReplay {
+        #[arg(long)]
+        service: PathBuf,
+        #[arg(long)]
+        release: Option<PathBuf>,
+        /// Admission table naming the release's adverse-selection estimate.
+        #[arg(long)]
+        gate: Option<PathBuf>,
+        #[arg(long)]
+        options: PathBuf,
+        #[arg(long)]
+        l2: PathBuf,
+        #[arg(long)]
+        market: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Scratch directory (must not exist) for the replay kernels' journals.
+        #[arg(long)]
+        scratch: PathBuf,
+    },
     /// Offline: replay a public recording (an evidence WAL, or one
     /// record_l2.py source file as decompressed ndjson, `-` for stdin)
     /// through the session and write observed training sequences with each
@@ -992,6 +1020,81 @@ fn run() -> Result<()> {
                     "no_data": fitted.no_data,
                 }),
             )
+        }
+        Mode::SimReplay {
+            service,
+            release,
+            gate,
+            options,
+            l2,
+            market,
+            output,
+            scratch,
+        } => {
+            use exchange_connectors::{sim_replay, training_export as export};
+            if cli.venue != Venue::Binance {
+                return Err("sim-replay reads Binance recordings".into());
+            }
+            let service: serde_json::Value =
+                serde_json::from_slice(&read_bounded(service, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let binding: Binding =
+                serde_json::from_value(service["binding"].clone()).map_err(|e| e.to_string())?;
+            if binding.contract.identity.instrument != cli.symbol {
+                return Err("sim-replay CLI/config symbol mismatch".into());
+            }
+            let core: mm_core::engine::Config =
+                serde_json::from_value(service["core"].clone()).map_err(|e| e.to_string())?;
+            let options: sim_replay::Options =
+                serde_json::from_slice(&read_bounded(options, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let release_bytes = release
+                .as_ref()
+                .map(|p| std::fs::read(p).map_err(|e| e.to_string()))
+                .transpose()?;
+            let release_sha256 = release_bytes
+                .as_deref()
+                .map(exchange_connectors::passive_replay::sha256_hex);
+            let release: Option<exchange_connectors::observation_bridge::ModelRelease> =
+                release_bytes
+                    .as_deref()
+                    .map(|b| serde_json::from_slice(b).map_err(|e| e.to_string()))
+                    .transpose()?;
+            let gate: Option<mm_core::joint::adverse_selection::GateTable> = gate
+                .as_ref()
+                .map(|g| {
+                    serde_json::from_slice(&read_bounded(g, cli.maximum_bytes)?)
+                        .map_err(|e| e.to_string())
+                })
+                .transpose()?;
+            let mut public = export::Hashed::new(
+                std::fs::File::open(l2).map_err(|e| format!("{}: {e}", l2.display()))?,
+            );
+            let mut market_in = export::Hashed::new(
+                std::fs::File::open(market).map_err(|e| format!("{}: {e}", market.display()))?,
+            );
+            let started = Instant::now();
+            let report = sim_replay::run(
+                binding,
+                core,
+                release,
+                gate,
+                options,
+                std::io::BufReader::with_capacity(1 << 20, &mut public),
+                std::io::BufReader::with_capacity(1 << 20, &mut market_in),
+                &cli.symbol,
+                scratch,
+            )?;
+            let inputs = vec![
+                public.finish(&l2.display().to_string()),
+                market_in.finish(&market.display().to_string()),
+            ];
+            write_json(
+                &mut create(output)?,
+                &serde_json::json!({"inputs": inputs, "release_sha256": release_sha256,
+                    "seconds": started.elapsed().as_secs_f64(), "report": report}),
+            )?;
+            Ok(())
         }
         Mode::ExportTraining {
             service,
