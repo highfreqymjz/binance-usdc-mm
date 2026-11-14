@@ -562,7 +562,7 @@ pub fn build(program: Program) -> mm_core::Result<ModelRelease> {
         initial_flow: "keep".into(),
         maximum_market_age_ns: 10_000_000_000,
         recovery: None,
-        observation_schema: None,
+        observation_schema: serde_json::from_str(r#"{"version":"test-event-kind"}"#).unwrap(),
         errors: test_only_errors(),
     }
     .build()
