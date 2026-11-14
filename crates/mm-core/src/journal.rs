@@ -1492,6 +1492,10 @@ impl Journal {
     pub fn set_barrier(&mut self, barrier: Barrier) {
         self.barrier = Some(barrier);
     }
+    /// Age of the oldest record accepted but not yet durable.
+    pub fn pending_age(&self) -> Option<Duration> {
+        self.pending_since.map(|t| t.elapsed())
+    }
     /// Records accepted but not yet durable.
     pub fn pending_records(&self) -> usize {
         self.pending_records

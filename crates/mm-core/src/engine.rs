@@ -4424,6 +4424,10 @@ impl Engine {
     pub fn pending_records(&self) -> usize {
         self.journal.pending_records()
     }
+    /// Age of the oldest core record not yet durable (`Journal::pending_age`).
+    pub fn pending_age(&self) -> Option<std::time::Duration> {
+        self.journal.pending_age()
+    }
     /// Batch fsyncs of the core journal since it was opened (`Journal::fsyncs`).
     pub fn journal_fsyncs(&self) -> u64 {
         self.journal.fsyncs()

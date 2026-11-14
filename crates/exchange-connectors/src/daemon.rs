@@ -2359,12 +2359,24 @@ pub(crate) fn run_stoppable(
                 }
             }
             // The batch is durable before the model, the driver, the control
-            // socket or the next turn can act on it.
+            // socket or the next turn can act on it. A turn that drained
+            // nothing has no batch: what earlier turns derived waits for the
+            // next batch, a durable record or DERIVED_COMMIT_BOUND (an idle
+            // turn's commit was an fsync of model ticks only, several per
+            // batch on the Tokyo server).
             latency.record_batch(drained);
-            let committing = Instant::now();
-            commit(&journal, &mut engine)?;
-            latency.record_since(Stage::WalCommit, committing);
-            engine.hold_group_age(false);
+            if drained > 0 || checkpoint_cut {
+                let committing = Instant::now();
+                commit(&journal, &mut engine)?;
+                latency.record_since(Stage::WalCommit, committing);
+            }
+            // The evidence journal's age bound is back for what arrives
+            // outside a batch; the core's stays held: what the service
+            // derives between batches (model ticks, derived health) has no
+            // external effect, and becomes durable with the next batch's
+            // commit, any durable record (every send's attempt first), or at
+            // DERIVED_COMMIT_BOUND below, not with an fsync of its own every
+            // maximum_age_ms of idle time.
             journal.with(|j| {
                 j.hold_age(false);
                 Ok(())
@@ -2478,6 +2490,12 @@ pub(crate) fn run_stoppable(
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
             {
                 session.tick_model(&mut engine, now)?;
+            }
+            if engine
+                .pending_age()
+                .is_some_and(|age| age >= DERIVED_COMMIT_BOUND)
+            {
+                commit(&journal, &mut engine)?;
             }
             for shadow in session.take_shadow_proposals() {
                 use crate::runlog::{Category, Event as Log, Reason};
@@ -2992,6 +3010,10 @@ pub fn state_dir(config: &ConfigFile) -> PathBuf {
         _ => PathBuf::from("."),
     }
 }
+/// Longest a core record the service derived between ingress batches (a
+/// model tick, derived health) waits for its fsync when no batch, durable
+/// record or group bound commits it first.
+const DERIVED_COMMIT_BOUND: Duration = Duration::from_secs(1);
 /// A record of the traded instrument's public connection (not private, not
 /// the read-only reference stream).
 fn is_public_record(kind: &str) -> bool {
