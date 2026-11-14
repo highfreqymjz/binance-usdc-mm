@@ -266,11 +266,19 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
 }
 
 impl ReleaseState {
-    fn record_virtual_submission(&mut self, command: &mm_core::joint::control::Command, now: u64) {
-        self.stats.virtual_submissions = self.stats.virtual_submissions.saturating_add(1);
+    fn record_virtual_submission(
+        &mut self,
+        command: &mm_core::joint::control::Command,
+        now: u64,
+    ) -> Result<()> {
+        self.stats.virtual_submissions = self
+            .stats
+            .virtual_submissions
+            .checked_add(1)
+            .ok_or("virtual submission counter overflow")?;
         if self.stats.submission_trace.len() >= MAX_SUBMISSION_TRACE {
             self.stats.submission_trace_truncated = true;
-            return;
+            return Ok(());
         }
         let submitted_action = serde_json::to_value(&command.action).ok();
         let proposal = self.engine.state().last_continuous.as_ref();
@@ -294,6 +302,7 @@ impl ReleaseState {
             decision_advantage: proposal.and_then(|p| p.decision.advantage),
             decision_error_bound: proposal.and_then(|p| p.decision.epsilon_a),
         });
+        Ok(())
     }
 
     fn new(
@@ -587,7 +596,7 @@ fn service<V: CommandSink>(
                 };
                 count(commands, kind);
                 venue.submit_arrival(now, arrival)?;
-                r.record_virtual_submission(&trace_command, now);
+                r.record_virtual_submission(&trace_command, now)?;
                 clock.tick();
             }
             Work::RefreshHealth => {
