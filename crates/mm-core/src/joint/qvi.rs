@@ -1802,7 +1802,19 @@ pub fn solve(
                         if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
                             return Err("invalid intervention outcome".into());
                         }
-                        let stencil = domain.weights(&destination)?;
+                        // An outcome outside the value support (a post behind
+                        // the touch from the top of the edge axis) leaves the
+                        // intervention unavailable there, as an outcome on an
+                        // unsupported node does.
+                        let stencil = match domain.weights(&destination) {
+                            Ok(stencil) => stencil,
+                            Err(e) if e.to_string() == "continuous state outside value support" => {
+                                mass += probability;
+                                supported_outcomes = false;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
                             return Err(
                                 "instantaneous control cycle or missing resource-state augmentation"

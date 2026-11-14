@@ -948,7 +948,8 @@ fn run() -> Result<()> {
                         evidence_sha256: exchange_connectors::passive_replay::sha256_hex(&bytes),
                         description: format!(
                             "{}: {}",
-                            path.file_name().map_or(String::new(), |n| n.to_string_lossy().into()),
+                            path.file_name()
+                                .map_or(String::new(), |n| n.to_string_lossy().into()),
                             evidence["expansion"]
                                 .as_str()
                                 .or(evidence["description"].as_str())

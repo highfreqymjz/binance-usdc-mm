@@ -791,14 +791,39 @@ pub fn action_restriction(
     if behind.is_empty() || behind.iter().any(|b| *b <= 0) || !input.extra_behind_ticks.is_empty() {
         return Err("action restriction: positive extra ticks on a release input".into());
     }
-    let (base, report) = calibrate(input, dataset_bytes, mark_dataset_bytes, estimate_bytes)?;
-    let mut wide = input.clone();
+    // A post behind the touch moves the edge up by the ticks behind: the
+    // edge axis is extended upward by its last spacing until it holds the
+    // released top plus the largest offset, and both action sets are
+    // solved on that axis (so the comparison does not mix in a moved
+    // truncation); the values are compared at the released nodes.
+    let (_, report) = calibrate(input, dataset_bytes, mark_dataset_bytes, estimate_bytes)?;
+    let mut axis = input.edge_axis.clone();
+    let top = *axis.last().ok_or("empty edge axis")?;
+    let spacing = top - axis[axis.len() - 2];
+    let reach = top + *behind.iter().max().unwrap_or(&0) as f64;
+    while *axis.last().unwrap() < reach {
+        let next = axis.last().unwrap() + spacing;
+        axis.push(next);
+    }
+    let mut restricted = input.clone();
+    restricted.edge_axis = axis.clone();
+    let mut wide = restricted.clone();
     wide.extra_behind_ticks = behind.to_vec();
+    let (base, _) = calibrate(
+        &restricted,
+        dataset_bytes,
+        mark_dataset_bytes,
+        estimate_bytes,
+    )?;
     let (expanded, _) = calibrate(&wide, dataset_bytes, mark_dataset_bytes, estimate_bytes)?;
     let started = std::time::Instant::now();
     let a = base.program.compile()?.artifact.value;
     let b = expanded.program.compile()?.artifact.value;
-    let nodes = a.domain.nodes()?;
+    let released = {
+        let (release, _) = calibrate(input, dataset_bytes, mark_dataset_bytes, estimate_bytes)?;
+        release.program.compile()?.artifact.value.domain
+    };
+    let nodes = released.nodes()?;
     let (mut gain, mut loss, mut compared, mut refused) = (0f64, 0f64, 0usize, 0usize);
     let mut at = None;
     for slice in &a.slices {
@@ -830,6 +855,7 @@ pub fn action_restriction(
         "gain_at": at.map(|(t, s)| serde_json::json!({"time": t, "mode": s.mode, "coordinates": s.coordinates})),
         "loss_money": loss,
         "nodes": nodes.len(),
+        "solve_edge_axis": axis,
         "slices": a.slices.len(),
         "compared": compared,
         "not_comparable": refused,
