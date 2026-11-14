@@ -3,7 +3,9 @@
 ## 结论先行
 
 - 这里只部署两样东西，都**只读公开行情**：
-  1. **影子服务**（`mm-shadow@<实例>.service`）：`exchange-connectors serve`，配置必须是 `private=false`，没有 `execution`、`control_socket`、`model_release`，所有下单能力为 false。它不读凭据，不可能发单。
+  1. **影子服务**（`mm-shadow@<实例>.service`）：`exchange-connectors serve`，`private=false`，没有 `execution`、`control_socket`。它不读凭据，不可能发单。分两种，`mm-shadow-run` 按配置区分：
+     - **录制影子**（默认）：没有 `model_release`/`model_release_file`，所有下单能力为 false，没有 `fee_schedule`。只收行情、写 WAL，不算决策。`mm-mkconfig.py` 生成的就是这种。
+     - **模型决策影子**（`"decision_shadow": true`）：装一个模型发布包（`model_release_file`，放在实例目录里，按 sha256 校验），收同样的公开行情，按发布包自己的复核时间算出策略的提议（Proposal），写进 runlog（`shadow_proposal`：选择、价值、相对不新增风险基线的优势、复核时间、计算耗时）。提议只在一份发布包拷贝上计算，内核里不准备任何命令；服务的配置校验拒绝 `decision_shadow` 与私有流、`execution`、`control_socket` 同时出现。合约（`binding.contract` 和 `core.contract`）必须是发布包构建时的那个（含手续费表和能力位，否则装包时报 `release contract identity mismatch`），这些能力位在没有 `execution` 时不会让任何东西发出去。发布包作为一条 core WAL 记录写入，`maximum_record_bytes` 要大于它（合成测试包约 6.8 MB，测试里设 16 MiB）。端到端证据：`driver_e2e_tests::e2e_decision_shadow_proposes_and_never_writes_unverified_live`（本地替身，合成发布包：产生提议，替身没收到任何签名请求或写请求）。**从“提议”到“成交”不在影子里模拟**：影子始终从空仓无挂单的状态决策。
   2. **普查采集**（`mm-census@<交易所>.service`）：`tools/market-census/collect.py`，只调公开 REST。
 - **任何需要账户的部署都不在本文范围内**，也没有对应的单元文件或脚本。包装脚本 `mm-shadow-run` 发现配置不是公开只读就拒绝启动（退出码 78，不自动重启）。
 - 最短路径（一台干净的 x86_64 或 aarch64 Linux，systemd，root 权限）：

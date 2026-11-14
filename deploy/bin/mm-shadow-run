@@ -7,6 +7,10 @@
 #               optional TAIL_POLICY (strict | repair-torn, used only with --resume)
 #   MM_BIN (default /opt/mm/bin/exchange-connectors), MM_STATE_ROOT (default /var/lib/mm)
 #
+# Two read-only kinds: the recording shadow (no model, every order capability
+# false) and the model decision shadow ("decision_shadow": true with a model
+# release; the service itself refuses it with a private stream, execution or a
+# control socket, and reads no credentials).
 # Refuses (exit 78, not restarted) a config that is not public read-only, whose
 # identity differs from the environment, or whose WAL/stop paths are outside the
 # run directory. Exit 3 (not restarted): compliance_halt.json is present, i.e. the
@@ -44,16 +48,33 @@ c = json.load(open(path))
 problems = []
 if c.get("private") is not False:
     problems.append("private is not false")
-for key in ("execution", "control_socket", "model_release"):
+for key in ("execution", "control_socket"):
     if c.get(key) is not None:
         problems.append(key + " is set")
-for name in ("binding", "core"):
-    contract = c[name]["contract"]
-    caps = contract.get("capabilities") or {}
-    if not caps or any(v is not False for v in caps.values()):
-        problems.append(name + ".contract.capabilities are not all false")
-    if contract.get("fee_schedule") is not None:
-        problems.append(name + ".contract.fee_schedule is set")
+decision = c.get("decision_shadow", False)
+if decision is True:
+    # Model decision shadow: a release (inline or by file in the run
+    # directory) against the account contract it was built for; the service
+    # refuses it with any private stream, execution or control socket.
+    release = c.get("model_release_file")
+    if c.get("model_release") is None and release is None:
+        problems.append("decision_shadow without a model release")
+    if release is not None and os.path.dirname(os.path.abspath(release["path"])) != os.path.abspath(run):
+        problems.append("model_release_file is not in " + run)
+elif decision is not False:
+    problems.append("decision_shadow is not a boolean")
+else:
+    # Recording shadow: no model, every order capability false.
+    for key in ("model_release", "model_release_file"):
+        if c.get(key) is not None:
+            problems.append(key + " is set")
+    for name in ("binding", "core"):
+        contract = c[name]["contract"]
+        caps = contract.get("capabilities") or {}
+        if not caps or any(v is not False for v in caps.values()):
+            problems.append(name + ".contract.capabilities are not all false")
+        if contract.get("fee_schedule") is not None:
+            problems.append(name + ".contract.fee_schedule is set")
 b = c["binding"]
 if (b["venue"], b["environment"], b["contract"]["identity"]["instrument"]) != (venue, environment, symbol):
     problems.append("config is %s/%s/%s, environment says %s/%s/%s" % (
