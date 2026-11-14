@@ -2868,6 +2868,59 @@ impl ValueFunction {
     /// Q̂_Ŵ of the choice). `advantage` is Q̂_V − Ŵ. The candidate set is the one the
     /// offline solve used: a scheduled batch longer than `maximum_step` is an
     /// error here (the build refuses such a release), not silently dropped.
+    /// The decision after the session's residual ledger exceeded its budget
+    /// D (design 7.5, ruling B): no new risk, and the safe exit, the
+    /// no-new-risk intervention of the largest close-out value
+    /// Σ p·(reward + terminal(t, destination)) (no interpolated
+    /// continuation, so no further greedy residual); without one, the best
+    /// no-new-risk candidate of `decide` with no bound. Then
+    ///   J ≥ W − (B_W + B_U) − D − (W − exit value at the latch),
+    /// the last term the exit shortfall.
+    pub fn decide_exit(
+        &self,
+        model: &impl InformationModel,
+        time: f64,
+        state: &State,
+        maximum_step: f64,
+        gate: &Gate<'_>,
+    ) -> Result<Decision> {
+        let closed = Gate {
+            baseline: gate.baseline,
+            value_bound: None,
+            restricted: None,
+            gated: None,
+            increases_risk: gate.increases_risk,
+        };
+        let mut decision = self.decide(model, time, state, maximum_step, &closed)?;
+        if matches!(decision.choice, Choice::Boundary | Choice::Terminal) {
+            return Ok(decision);
+        }
+        let mut exit: Option<(String, f64)> = None;
+        for action in model.interventions(time, state)? {
+            if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
+                continue;
+            }
+            let mut worth = 0.0;
+            let mut closes = true;
+            for (probability, destination, reward) in &action.outcomes {
+                match model.terminal(time, destination) {
+                    Ok(close) if close.is_finite() => worth += probability * (reward + close),
+                    _ => closes = false,
+                }
+            }
+            if closes && exit.as_ref().is_none_or(|(_, v)| worth > *v) {
+                exit = Some((action.id, worth));
+            }
+        }
+        if let Some((id, worth)) = exit {
+            decision.choice = Choice::Intervene(id);
+            decision.value = finite(worth)?;
+            decision.advantage = None;
+            decision.epsilon_a = None;
+            decision.residual = None;
+        }
+        Ok(decision)
+    }
     pub fn decide(
         &self,
         model: &impl InformationModel,

@@ -102,7 +102,9 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `binding.mode_signatures` no longer match the authoritative state).
 ///   The edge accounting's terminal close is a per-size table
 ///   (`compile::CloseCost`) instead of one `exit_ticks`.
-pub const STATE_VERSION: u32 = 13;
+/// - 14: `State::continuous_residual`, the session's residual ledger, which
+///   an applied `ContinuousDecision` adds its decision's residual to.
+pub const STATE_VERSION: u32 = 14;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -642,6 +644,12 @@ pub struct State {
     /// no decision reads it).
     #[serde(default)]
     pub continuous_likelihood: Option<LikelihoodRecord>,
+    /// The session's residual ledger Σ ρ_k (ruling B): the positive part of
+    /// the greedy residual of every applied continuous decision, against the
+    /// release's budget D (`qvi_runtime::Artifact::residual_budget`); beyond
+    /// it the release takes no new risk for the rest of the session.
+    #[serde(default)]
+    pub continuous_residual: f64,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -736,6 +744,7 @@ impl State {
             continuous_time: None,
             continuous_batch_time: None,
             continuous_likelihood: None,
+            continuous_residual: 0.0,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -2764,6 +2773,12 @@ impl State {
                     .collect();
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(delivered.time);
+                if let Some(rho) = proposal.decision.residual {
+                    if !rho.is_finite() {
+                        return Err("nonfinite decision residual".into());
+                    }
+                    self.continuous_residual += rho.max(0.0);
+                }
                 self.last_continuous = Some((**proposal).clone());
             }
             Event::DeadmanRequested { now_ns } => {
