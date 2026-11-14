@@ -2,7 +2,7 @@
 
 ## Scope and verdict
 
-Audited repository: `highfreqymjz/binance-usdc-mm`. GitHub reports the integration branch is based on `main@0ede86467ae41c4219d54bcdc9da7f4728048360`. Source cleanup follow-up is `67ed11d`; this audit write-up will be committed separately. The integration branch is the existing cleanup PR #99; PR #100 is the documentation-only Real-Data-First boundary. This audit does not represent a live server run.
+Audited repository: `highfreqymjz/binance-usdc-mm`. GitHub reports the integration branch is based on `main@0ede86467ae41c4219d54bcdc9da7f4728048360`. The integration branch is the existing cleanup PR #99. Source cleanup is `67ed11d`; the first audit snapshot is `6305d21`. PR #100 is the documentation-only Real-Data-First boundary. This audit does not represent a live server run.
 
 **Priority 1: FAIL / incomplete.** There is one authoritative production state and order-decision owner (`mm-core::Engine`), but no complete, evidenced QR-Hawkes + queue/execution-belief + QVI release is connected to the deployed Shadow. The current `mm-shadow-run` rejects `model_release`; `examples/binance-shadow.json` consequently performs public observation/recording only. Do not call it a Decision Shadow. Production order execution requires private evidence, a fixed release, and the execution gateway; those conditions are intentionally absent from the public Shadow.
 
@@ -44,7 +44,7 @@ If required model fields or evidence are absent, do not substitute a one-state f
 | Full `production_replay`, recorded virtual execution and old recording/runner scaffolding → production Session/Engine observation export plus independent numerical Oracle | Retain Binance recording exporter and deterministic Core/WAL replay coverage. Full private order-lifecycle replay remains absent. | `13ff7dc`, `fd7644d` |
 | Public-market assumed queue position/own fills/markout estimator plus adverse-selection calibration from those inferred fills → no assumed own-fill estimator and no such calibration CLI path | Keep actual fill statistical primitives only where supplied evidence exists; the old estimator-specific tests were removed. Current tests do not establish own-fill economics. | `fd7644d`, `b51915d` |
 | Unused public `execution_lift` prototype, not referenced by any other source → module removed | No external contract test depended on it; it had only self-tests and no Release/Session caller. | `67ed11d` |
-| `connectors` test invoking deleted `exchange-connectors replay` and missing `examples/binance-connection.ndjson` → remove stale test | Current targeted `model_lifecycle`, `model_reactor`, `session_ingest`, `engine_tail`, `journal_resume` and Core lifecycle/WAL targets cover active paths instead; results are listed below. | `67ed11d` |
+| `connectors` test invoking deleted `exchange-connectors replay` and missing `examples/binance-connection.ndjson` → remove stale test | Active `model_reactor`, `session_ingest`, `engine_tail`, `journal_resume`, Core lifecycle/WAL and safe-exit targets remain; results are listed below. | `67ed11d` |
 
 Historical Kraken test artifacts are not a supported venue path. Current connector boundary test only checks that unsupported `kraken`/other venue identities fail deserialization before filesystem side effects; test-only `venue_double` exercises Binance protocol contracts. Keep the tiny invalid-identity assertion as a negative security test, not as Kraken support.
 
@@ -54,9 +54,11 @@ Historical Kraken test artifacts are not a supported venue path. Current connect
 |---|---|
 | `cargo test -p exchange-connectors --test model_liveness --test model_reactor --test engine_tail --test session_ingest --test journal_resume --test connectors` | PASS: 52 passed across 6 integration targets. Includes unknown placement/cancel admission, private-gap recovery, model-outage cancel, support-bound refusal, deterministic input replay, WAL tail and resume checks. The obsolete connector `replay` CLI test was removed in `67ed11d`. |
 | `cargo test -p mm-core --test decision_runtime_regression --test replay_acceptance --test safe_exit --test scheduled_clock` | PASS: 84 passed, 1 ignored across 4 targets. Includes deterministic next-work/WAL replay, Hawkes memory determinism, receive-time preservation, cancel/fill state, loss/fee gates, UNKNOWN and safe exit. |
-| Earlier Core batch: `decision_runtime_regression`, `execution_lifecycle`, `release_errors` | PASS observed: 2 + 3 + 7 tests. The subsequent `release_errors_computed` target ran one test then the batch was interrupted during `numerical_error_terms_are_recomputable_and_follow_the_step`; do not count this as a passing suite. |
-| Loopback service E2E `e2e_fault_cancel_of_a_filled_order_2011_converges_unverified_live` | Sandbox run could not bind localhost (`PermissionDenied`). Escalated local run started; final result pending at document write. This is not a venue test. |
-| `cargo fmt --all`; earlier all-target/all-feature `cargo check`, bins check, metadata and diff check | PASS before this audit follow-up. Must rerun compile/check after `67ed11d` and audit docs. |
+| `cargo test -p mm-core --test execution_lifecycle` | PASS: 3 tests, including post/ACK, partial then complete fills, cancel and WAL-preserved decision state. The synthetic Release fixture is a code-path test, not a production model. |
+| `cargo test -p mm-core --test release_errors` | PASS: 7 tests for release error provenance, unknown error refusal and rebuild integrity. |
+| Initial combined Core batch | `decision_runtime_regression` 2/2, `execution_lifecycle` 3/3, and `release_errors` 7/7 passed. `release_errors_computed` ran one test, then the batch was interrupted during `numerical_error_terms_are_recomputable_and_follow_the_step`; this target is incomplete, not PASS. |
+| Loopback service E2E `e2e_fault_cancel_of_a_filled_order_2011_converges_unverified_live` | Sandbox run could not bind localhost (`PermissionDenied`). Escalated local run did not complete within about two minutes and was interrupted without a test result; mark NOT RUN/INCOMPLETE. This is not a venue test. |
+| `cargo fmt --all -- --check`; `cargo check --workspace --all-targets --all-features`; `cargo check --workspace --bins`; `cargo metadata --no-deps --offline --format-version 1`; `git diff --check` | PASS after `67ed11d` and audit-source changes; no test bodies are run by these checks. |
 
 No live server, real Binance account, API key, order or deployment runtime was used.
 
