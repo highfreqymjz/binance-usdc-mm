@@ -4454,6 +4454,52 @@ impl Engine {
     pub fn resume(path: &Path, max_record: usize) -> Result<Self> {
         Self::resume_with_policy(path, max_record, TailPolicy::Strict).map(|(engine, _)| engine)
     }
+    /// Reconstruct the last verified state without taking a writer lock or
+    /// changing the journal, checkpoints, or temporary files. Startup callers
+    /// use this to check persisted identity before recovery is allowed to
+    /// repair a tail or append the restart event.
+    pub fn inspect_state(path: &Path, max_record: usize) -> Result<State> {
+        let mut last_refusal = None;
+        for (_, candidate) in crate::checkpoint::list(path)? {
+            let checkpoint = match crate::checkpoint::load_checked(&candidate) {
+                Ok(checkpoint) => checkpoint,
+                Err(reason) => {
+                    last_refusal = Some(reason.to_string());
+                    continue;
+                }
+            };
+            let mut reader = Journal::reader(path, max_record)?;
+            let mut replay = Replay::from(reader.format(), checkpoint)?;
+            let attempt: Result<()> = reader.try_for_each(|record| {
+                let record = record?;
+                replay.visit(&record)?;
+                Ok(())
+            });
+            if let Err(reason) = attempt {
+                last_refusal = Some(reason.to_string());
+                continue;
+            }
+            match replay.finish(reader.head()) {
+                Ok((state, _)) => return Ok(state),
+                Err(reason) => last_refusal = Some(reason),
+            }
+        }
+
+        let mut reader = Journal::reader(path, max_record)?;
+        let mut replay = Replay::scratch(reader.format());
+        let replayed: Result<()> = reader.try_for_each(|record| {
+            let record = record?;
+            replay.visit(&record)?;
+            Ok(())
+        });
+        replayed?;
+        replay
+            .finish(reader.head())
+            .map(|(state, _)| state)
+            .map_err(|reason| {
+                last_refusal.map_or(reason.clone(), |prior| format!("{prior}; {reason}"))
+            })
+    }
     /// As `resume`; under `TailPolicy::RepairTorn` an incomplete final record
     /// is quarantined and dropped before replay, and reported to the caller.
     pub fn resume_with_policy(

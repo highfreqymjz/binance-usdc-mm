@@ -1281,6 +1281,13 @@ pub(crate) fn run_stoppable(
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
+    // A resumed WAL's deployment binding is part of its persisted identity.
+    // Inspect it read-only before recovery can repair a torn tail, quarantine
+    // checkpoint files, append Restart, create evidence WALs, or arm egress.
+    if resume {
+        let state = Engine::inspect_state(&config.core_wal, config.maximum_record_bytes)?;
+        config.binding.check_state(&state)?;
+    }
     // Before WALs are created and before any worker can resolve or connect.
     crate::network::arm(&state_dir(&config))?;
     if config.stop_file.exists() {

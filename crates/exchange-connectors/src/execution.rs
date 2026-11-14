@@ -45,7 +45,21 @@ impl Binding {
         if fingerprint(&self.contract)? != fingerprint(&state.config.contract)? {
             return Err("adapter/core contract mismatch".into());
         }
+        if let Some(persisted) = &state.adapter_binding
+            && self.adapter_fingerprint()? != *persisted
+        {
+            return Err("adapter/core deployment binding mismatch".into());
+        }
         Ok(())
+    }
+    fn adapter_fingerprint(&self) -> Result<String> {
+        fingerprint(&(
+            self.venue,
+            self.environment,
+            &self.deployment,
+            &self.contract.identity.account,
+            &self.contract.identity.instrument,
+        ))
     }
     /// Stable through amendments, unique across environment/account/deployment.
     pub fn client_id(&self, order_id: u64) -> Result<String> {
@@ -64,13 +78,7 @@ impl Binding {
     }
     pub fn bind_engine(&self, engine: &mut Engine) -> Result<()> {
         self.check_state(engine.state())?;
-        let fingerprint = fingerprint(&(
-            self.venue,
-            self.environment,
-            &self.deployment,
-            &self.contract.identity.account,
-            &self.contract.identity.instrument,
-        ))?;
+        let fingerprint = self.adapter_fingerprint()?;
         if engine.state().adapter_binding.as_ref() != Some(&fingerprint) {
             engine.apply(Event::BindAdapter { fingerprint })?;
         }
