@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 64392)
-Total output lines: 5942
+Warning: truncated output (original token count: 64431)
+Total output lines: 5946
 
 //! Single-writer evidence service with bounded stream workers and durable raw input.
 //! Runs observation/recovery ingress; it never synthesizes model or account permits.
@@ -1300,6 +1300,11 @@ pub(crate) fn run_stoppable(
             "Decision Shadow requires private=false and no execution or control socket".into(),
         );
     }
+    if decision_shadow && config.model_release.is_none() {
+        return Err(
+            "Decision Shadow requires a complete calibrated ModelRelease; use serve for public recording".into(),
+        );
+    }
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
     // checkpoint files, append Restart, create evidence WALs, or arm egress.
@@ -1470,12 +1475,7 @@ pub(crate) fn run_stoppable(
         for path in &origin.quarantined {
             runlog.emit(
                 Log::new(Category::Wal, Reason::CheckpointQuarantined)
-                    .detail(&path.file_name().unwrap_or_default().to_string_lossy()),
-            );
-        }
-        log_removed_temporaries(&runlog, &origin.removed_temporaries);
-        let mut event = Log::new(Category::Wal, Reason::ResumeCheckpoint)
-            .wal_seq(engine.state(…34392 tokens truncated…tract"]["fee_schedule"] = schedule.clone();
+                    .detail(&path.file_name().unwrap_or_default().to_string_loss…34431 tokens truncated…tract"]["fee_schedule"] = schedule.clone();
             });
             let mut registry = crate::registry::AdapterRegistry::new();
             registry.register("binance".into(), Box::new(Scripted(script)));
