@@ -98,14 +98,13 @@ pub(crate) fn split_range<T: Send>(
     drop(extra);
     results.into_iter().collect()
 }
+/// One independent piece of work for [`run_tasks`].
+pub(crate) type Task<'a, T> = Box<dyn FnOnce() -> Result<T> + Send + 'a>;
 /// Run independent `tasks` concurrently: each task after the first on its
 /// own thread while the budget has room (the thread's slot is returned when
 /// its task ends), the others in order on the calling thread; results in
 /// task order.
-#[allow(dead_code)]
-pub(crate) fn run_tasks<'a, T: Send>(
-    tasks: Vec<Box<dyn FnOnce() -> Result<T> + Send + 'a>>,
-) -> Vec<Result<T>> {
+pub(crate) fn run_tasks<T: Send>(tasks: Vec<Task<'_, T>>) -> Vec<Result<T>> {
     let count = tasks.len();
     let mut tasks: Vec<_> = tasks.into_iter().map(Some).collect();
     std::thread::scope(|scope| {
