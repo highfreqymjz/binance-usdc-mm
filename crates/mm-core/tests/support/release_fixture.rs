@@ -617,7 +617,7 @@ pub(crate) fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         maximum_market_age_ns: input.maximum_market_age_ns,
         recovery: None,
         errors: input.errors.clone(),
-        observation_schema: None,
+        observation_schema: serde_json::from_str(r#"{"version":"test-event-kind"}"#).unwrap(),
     };
     Ok(Built { build, targets })
 }
