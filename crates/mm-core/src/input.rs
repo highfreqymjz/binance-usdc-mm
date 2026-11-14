@@ -91,6 +91,18 @@ impl Frame {
         {
             return Err("frame delivery clock mismatch".into());
         }
+        if self.facts.iter().any(|fact| match fact {
+            Fact::OfficialMark(value) | Fact::ReferencePrice(value) => {
+                value.receive_ns != self.receive_ns
+            }
+            Fact::PublicTrade(value) => value.receive_ns != self.receive_ns,
+            Fact::Ticker(value) => value.receive_ns != self.receive_ns,
+            Fact::BookSnapshot(value) => value.receive_ns != self.receive_ns,
+            Fact::BookDelta(value) => value.receive_ns != self.receive_ns,
+            _ => false,
+        }) {
+            return Err("market fact receive timestamp differs from frame".into());
+        }
         Ok(())
     }
 }

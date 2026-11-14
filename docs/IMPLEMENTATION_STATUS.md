@@ -47,6 +47,7 @@
 - 真实异步订单 worker 创建失败时，`spawn` 错误证明 socket 闭包未启动；Connector 现在先向 Core WAL 写入明确 `not-sent` 拒绝，再报告基础设施故障，不再把确定未发送的命令伪装成 `UNKNOWN`。
 - 异步订单发送与撤销共用单个原子状态，`permitted → started` 和 `permitted → revoked` 只有一个胜者；revalidation 仅在确实赢得撤销转换时报告 `not-sent`，避免消费 permit 后、设置旧 `started` 标志前的竞态误报。仅做全功能和无默认功能 bins 编译及 diff 检查；未运行测试，发送/事实并发故障验收仍开放。
 - 恢复已有 Core WAL 前通过 `Engine::inspect_state` 只读验证持久化合同和 adapter 部署身份，然后才进入可能修复尾部、清理 checkpoint 临时文件或追加 Restart 的恢复路径；它复用 Core `Replay` 和 checkpoint verifier。仅编译和源码顺序检查，不代表并发多进程恢复验收；测试未运行。
+- `Frame::validate` 现在要求规范化市场事实（mark/reference、trade、ticker、snapshot、delta）的本地接收时间与承载帧一致，避免事实内部时间晚于帧却在 `EvidenceApplied` 末尾把 Core 逻辑时钟回拨。该规则不约束交易所时间或账户交易事实；仅静态检查、bin 编译与 diff 检查，未运行测试。
 - `production_replay::service` 的 32 项即时 work 上限耗尽现在作为失败返回，不再把可能的调度循环/未完成周期报告为成功。编译、格式和 diff 检查通过，未运行测试。
 - 录制 L2 回放的平仓结算现在由 `recorded::liquidation` 在可见深度完整覆盖时返回现金；深度不足返回 `None`，不再按最后可见价外推；仓位绝对值和现金累加均使用 checked arithmetic，非法 tick/lot 与超域 taker fee 显式失败。生产回放在未解析时保留 mark-to-market 报告、将净结算和 close-adjusted 配对统计留空；只有两侧均完整平仓才发布配对结算统计。代码量快照见 `RUNTIME_BOUNDARIES.md`。仅做格式、主机编译与差异检查，未运行测试。
 - 同一 service 中 Core work 规划、持久命令准入、账户健康刷新和 deadman 请求失败现在传播为 replay 失败，不再只记拒绝计数后返回成功；这些属于内部调度/安全合同错误，不能与市场中的正常风险拒绝混为一谈。格式、bin 编译和 diff 检查通过，未运行测试。
