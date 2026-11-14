@@ -102,9 +102,8 @@ fn setup(schema: Option<Schema>) -> (tempfile::TempDir, Engine, Session, ModelRe
         maximum_market_age_ns: 100_000_000,
         recovery: None,
         errors: serde_json::from_value(test_only_errors()).unwrap(),
-        observation_schema: schema.unwrap_or_else(|| {
-            serde_json::from_str(r#"{"version":"test-event-kind"}"#).unwrap()
-        }),
+        observation_schema: schema
+            .unwrap_or_else(|| serde_json::from_str(r#"{"version":"test-event-kind"}"#).unwrap()),
     }
     .build()
     .unwrap();
