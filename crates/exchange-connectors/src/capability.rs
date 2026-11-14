@@ -20,7 +20,7 @@ pub struct CapabilityManifest {
     pub path: String,
     /// Environment this manifest applies to.
     pub environment: Environment,
-    /// Signature scheme (e.g. `HMAC-SHA512`, `HMAC-SHA256`).
+    /// Binance signature scheme (`HMAC-SHA256`).
     pub signature: String,
     /// Unit scale information (e.g. `price_decimals=1,quantity_decimals=3`).
     pub units: String,
@@ -407,7 +407,12 @@ mod tests {
 
     #[test]
     fn manifest_lookup_missing() {
-        let m = CapabilityManifest::lookup(&BINANCE_MANIFESTS, "GET", "/nonexistent", Environment::Live);
+        let m = CapabilityManifest::lookup(
+            &BINANCE_MANIFESTS,
+            "GET",
+            "/nonexistent",
+            Environment::Live,
+        );
         assert!(m.is_none());
     }
 

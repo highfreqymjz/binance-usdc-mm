@@ -858,7 +858,7 @@ fn assert_one_cancel_of_the_quote(engine: &Engine) {
 
 // Review finding: `observe_model` returned before `cancel_resting` whenever
 // the book was unhealthy or the reference/mark absent, so a model outage that
-// met a stale book (the PF_XBTUSD backlog) left the quote resting unmanaged.
+// met a stale book backlog left the quote resting unmanaged.
 #[test]
 fn model_outage_with_a_stale_book_still_withdraws_the_quote() {
     let dir = tempfile::tempdir().unwrap();

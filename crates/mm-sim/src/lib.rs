@@ -2,10 +2,12 @@
 //!
 //! Simulates own orders through a price-time book, delayed messages and
 //! exact accounting. Three independent baselines and a calibrated reference
-//! policy share the simulated command path. `Strategy::Production` is
-//! declared so the production decision path can be exercised offline against
-//! independent G1/G2/G3 market generators once calibrated release wiring is
-//! added; it currently returns no intents and does not trade.
+//! policy share the simulated command path. `recording::generate` serializes
+//! QR-Hawkes or adversarial market paths as Binance frames; the connector's
+//! `sim_replay` sends them through the same production Session, Engine,
+//! admission, simulated execution and canonical private-reply path as captured
+//! recordings. The independent L3 simulator remains for counterfactual
+//! baselines and market-impact experiments.
 //!
 //! Results describe the declared simulated world. Real-market calibration,
 //! real order execution and economic acceptance require separate evidence.
@@ -21,15 +23,17 @@ pub mod evidence;
 pub mod experiment;
 pub mod oracle;
 pub mod process;
+pub mod recording;
 pub mod reference;
+pub mod recorded;
 pub mod runner;
 pub mod scenarios;
 pub mod stats;
 pub mod strategy;
 pub mod venue;
 
-use serde::{Deserialize, Serialize};
 use mm_core::Result;
+use serde::{Deserialize, Serialize};
 
 /// Reproducible, simulation-local clock in nanoseconds.
 #[derive(

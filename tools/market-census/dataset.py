@@ -2,19 +2,15 @@
 
 Two readers produce the same ``Dataset``:
   * ``load_unified(dir)``  -- files written by collect.py (format in venues/common.py)
-  * ``load_legacy_kraken(dir)`` -- READ-ONLY reader for the 2026-11-11 Kraken census
-    (~/Projects/kraken-census/data: tickers-*.ndjson.gz, trades-*.ndjson.gz). It never
-    writes to that directory.
-
-Book times are exchange timestamps (Kraken serverTime / Binance premiumIndex.time) so they
-share a clock with trade timestamps. ``until`` (epoch s) drops records whose local receive
-time is later, which freezes a dataset that is still being written.
+Book and trade times use the normalized exchange-time fields in the unified recorder format.
+``until`` (epoch s) drops records whose local receive time is later, freezing a dataset that
+is still being written.
 """
 import collections
 import glob
 import os
 
-from venues.common import iter_ndjson_gz, iso_to_epoch
+from venues.common import iter_ndjson_gz
 
 
 class Book(object):
@@ -44,7 +40,6 @@ class Dataset(object):
         self.trades = {}          # sym -> sorted list of (t, p, q, side, key)
         self.ids = {}             # sym -> sorted unique contiguous-id list (may be empty)
         self.gap_records = collections.defaultdict(list)
-        self.legacy_flags = collections.Counter()
         self.dupes = collections.Counter()
         self.unordered_book_rows = 0
         self.sources = []
@@ -134,49 +129,4 @@ def load_unified(path, until=None, symbols=None):
             if until and r.get("lt", 0) > until:
                 continue
             ds.gap_records[r["s"]].append(r)
-    return ds
-
-
-def load_legacy_kraken(path, until=None, symbols=None, ref_symbols=("PF_XBTUSD",)):
-    """Read-only reader for the old kraken-census format.
-
-    tickers line: {"t": local, "srv": ISO serverTime, "r": [[symbol, bid, ask, bidSize, askSize,
-      last, lastTime, lastSize, markPrice, indexPrice, volumeQuote, fundingRate, suspended, postOnly]]}
-    trades line:  {"t": local, "s": symbol, "gap": bool, "tr": [[ISO time, price, size, side, type]]}
-    Old trades carry no exchange id, so id continuity cannot be checked; the old collector's
-    ``gap`` flag (a poll in which all 100 returned trades were new) is reported instead.
-    Only ``fill`` trades are kept and exact duplicate tuples are dropped (as the study did).
-    """
-    ds = Dataset("kraken-legacy")
-    ds.sources.append(path)
-    raw = collections.defaultdict(list)
-    for f in sorted(glob.glob(os.path.join(path, "trades-*.ndjson.gz"))):
-        for d in iter_ndjson_gz(f):
-            if until and d["t"] > until:
-                continue
-            s = d["s"]
-            if symbols and s not in symbols:
-                continue
-            if d.get("gap"):
-                ds.legacy_flags[s] += 1
-                ds.gap_records[s].append({"s": s, "lt": d["t"], "missing": None,
-                                          "why": "legacy: all 100 trades of a poll were new"})
-            for t, p, q, side, typ in d["tr"]:
-                if typ == "fill" and p and q:
-                    raw[s].append((iso_to_epoch(t), p, q, side, None, None, None))
-    _finish_trades(ds, raw)
-    need = set(ds.trades) | set(ref_symbols or ())
-    for f in sorted(glob.glob(os.path.join(path, "tickers-*.ndjson.gz"))):
-        for d in iter_ndjson_gz(f):
-            if until and d["t"] > until:
-                continue
-            srv = iso_to_epoch(d["srv"]) if d.get("srv") else d["t"]
-            for r in d["r"]:
-                if r[0] not in need:
-                    continue
-                if not _valid(r[1], r[2]) or r[12]:
-                    continue
-                bk = ds.books.setdefault(r[0], Book())
-                if not bk.add(srv, r[1], r[2], r[3], r[4], r[8], r[9], r[11]) and srv < bk.T[-1]:
-                    ds.unordered_book_rows += 1
     return ds

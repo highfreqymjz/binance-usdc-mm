@@ -99,10 +99,9 @@ pub const BINANCE_RECORDED_EVENTS: &[&str] = &[
 pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     binding.validate()?;
     let root: Value = serde_json::from_slice(raw).map_err(|_| "invalid private JSON")?;
-    let v = root.get("data").unwrap_or(&root);
     let mut fills = Vec::new();
     let mut orders = Vec::new();
-    let mut removed = Vec::new();
+    let removed = Vec::new();
     let h = hash(raw);
     let u = binding.contract.units();
     let v = root.get("data").unwrap_or(&root);

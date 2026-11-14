@@ -30,10 +30,10 @@
 //! valid book; a horizon that ends while the book is invalid, or after the
 //! recording, drops its sample (counted).
 use crate::Result;
+use mm_core::Units;
 use mm_core::joint::adverse_selection::{Bins, CellKey, Sample};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use mm_core::Units;
 
 /// Book trades (block and termination trades do not execute
 /// against the book).
@@ -1625,7 +1625,7 @@ impl<'a> ReleaseDecider<'a> {
             .contract
             .as_ref()
             .ok_or("release without a contract")?;
-        let json = |v: &dyn erased_json::Json| v.json();
+        let json = |v: &dyn crate::Json| v.json();
         if release.artifact.clock.is_none()
             || json(&release.artifact.binding.features)
                 != json(&crate::release_template::features())
@@ -1817,16 +1817,6 @@ impl ReleaseStats {
         v.sort_by(f64::total_cmp);
         let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
         self.flat_advantage_quantiles = Some((q(0.05), q(0.5), q(0.95)));
-    }
-}
-mod erased_json {
-    pub trait Json {
-        fn json(&self) -> serde_json::Value;
-    }
-    impl<T: serde::Serialize> Json for T {
-        fn json(&self) -> serde_json::Value {
-            serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
-        }
     }
 }
 /// The desired (bid, ask) of a release run at exchange time `t`.
@@ -2975,10 +2965,58 @@ mod tests {
         assert_eq!((q.ahead(), q.filled), (5.0, 0.0));
     }
 
-    const S: &str = "PF_XBTUSD";
-    fn line(msg: serde_json::Value, w_ms: u64) -> String {
+    const S: &str = "BTCUSDC";
+    fn legacy_line(msg: serde_json::Value, w_ms: u64) -> String {
         serde_json::json!({"c": 1, "w": w_ms * 1_000_000, "m": w_ms * 1_000_000, "r": msg})
             .to_string()
+    }
+    /// Construct recorder records from test events using Binance's actual
+    /// depth, aggregate-trade, mark-price, and REST snapshot wire schemas.
+    fn line(msg: serde_json::Value, w_ms: u64) -> String {
+        let feed = msg["feed"].as_str().unwrap();
+        let at = msg["timestamp"].as_u64().or_else(|| msg["time"].as_u64()).unwrap_or(0);
+        let (record, marker): (serde_json::Value, Option<String>) = match feed {
+            "book_snapshot" => {
+                let levels = |side: &str| -> Vec<[String; 2]> {
+                    msg[side].as_array().into_iter().flatten().map(|l| [
+                        l["price"].as_f64().unwrap().to_string(),
+                        l["qty"].as_f64().unwrap().to_string(),
+                    ]).collect()
+                };
+                let body = serde_json::json!({"lastUpdateId": msg["seq"], "bids": levels("bids"), "asks": levels("asks")}).to_string();
+                (serde_json::Value::Null, Some(body))
+            }
+            "book" => {
+                let side = msg["side"].as_str().unwrap();
+                let (b, a) = if side == "buy" {
+                    (vec![[msg["price"].to_string(), msg["qty"].to_string()]], vec![])
+                } else {
+                    (vec![], vec![[msg["price"].to_string(), msg["qty"].to_string()]])
+                };
+                let seq = msg["seq"].as_u64().unwrap();
+                let body = serde_json::json!({"e":"depthUpdate","E":at,"T":at,"s":S,"U":seq.saturating_sub(1),"u":seq,"pu":seq.saturating_sub(1),"b":b,"a":a});
+                let stream = format!("{}@depth@100ms", S.to_ascii_lowercase());
+                (serde_json::json!({"stream":stream,"data":body}), None)
+            }
+            "trade" => {
+                let sell = msg["side"] == "sell";
+                let body = serde_json::json!({"e":"aggTrade","E":at,"T":at,"s":S,"a":msg["seq"],"f":msg["seq"],"l":msg["seq"],"p":msg["price"].to_string(),"q":msg["qty"].to_string(),"nq":msg["qty"].to_string(),"m":sell});
+                let stream = format!("{}@aggTrade", S.to_ascii_lowercase());
+                (serde_json::json!({"stream":stream,"data":body}), None)
+            }
+            "ticker" => {
+                let mark = msg["markPrice"].to_string();
+                let body = serde_json::json!({"e":"markPriceUpdate","E":at,"T":at,"s":S,"p":mark,"i":mark,"r":"0"});
+                let stream = format!("{}@markPrice@1s", S.to_ascii_lowercase());
+                (serde_json::json!({"stream":stream,"data":body}), None)
+            }
+            _ => unreachable!("unrecognized test event: {feed}"),
+        };
+        if let Some(body) = marker {
+            serde_json::json!({"c":1,"w":w_ms*1_000_000,"m":w_ms*1_000_000,"mk":"snapshot","s":S,"sw":w_ms*1_000_000,"sm":w_ms*1_000_000,"body":body}).to_string()
+        } else {
+            format!("{{\"c\":1,\"w\":{},\"m\":{},\"r\":{}}}", w_ms*1_000_000, w_ms*1_000_000, record)
+        }
     }
     fn snap(seq: u64, bids: &[(f64, f64)], asks: &[(f64, f64)], t: u64) -> serde_json::Value {
         let l = |v: &[(f64, f64)]| {
@@ -3002,47 +3040,47 @@ mod tests {
     fn the_replay_rebuilds_the_book_and_invalidates_on_gaps_and_foreign_products() {
         let mut r = Replay::new(S, 0.5).unwrap();
         assert!(
-            r.line(&line(snap(10, &[(100.0, 5.0)], &[(101.0, 4.0)], 1000), 1))
+            r.line(&legacy_line(snap(10, &[(100.0, 5.0)], &[(101.0, 4.0)], 1000), 1))
                 .unwrap()[0]
                 .event
                 == Event::Snapshot
         );
         assert_eq!(r.book.mid(), Some(201.0));
         let e = r
-            .line(&line(delta(11, "buy", 100.5, 2.0, 1001), 2))
+            .line(&legacy_line(delta(11, "buy", 100.5, 2.0, 1001), 2))
             .unwrap();
         assert_eq!(e[0].event, Event::Delta(1, 201, 2.0, 0.0));
         // Another product is ignored.
-        let other = serde_json::json!({"feed": "book", "product_id": "PF_ETHUSD", "side": "buy",
+        let other = serde_json::json!({"feed": "book", "product_id": "ETHUSDC", "side": "buy",
             "seq": 99, "price": 1.0, "qty": 1.0, "timestamp": 1});
         assert!(r.line(&line(other, 3)).unwrap().is_empty());
         // A duplicate trade uid is dropped.
         assert_eq!(
-            r.line(&line(trade(1, "sell", 100.5, 1.0, 1002), 4))
+            r.line(&legacy_line(trade(1, "sell", 100.5, 1.0, 1002), 4))
                 .unwrap()
                 .len(),
             1
         );
         assert!(
-            r.line(&line(trade(1, "sell", 100.5, 1.0, 1002), 4))
+            r.line(&legacy_line(trade(1, "sell", 100.5, 1.0, 1002), 4))
                 .unwrap()
                 .is_empty()
         );
         // A sequence gap invalidates the book until the next snapshot.
         let e = r
-            .line(&line(delta(13, "sell", 101.0, 0.0, 1003), 5))
+            .line(&legacy_line(delta(13, "sell", 101.0, 0.0, 1003), 5))
             .unwrap();
         assert_eq!(e[0].event, Event::Invalid);
         assert!(!r.valid);
         assert!(
-            r.line(&line(delta(14, "sell", 101.0, 0.0, 1004), 6))
+            r.line(&legacy_line(delta(14, "sell", 101.0, 0.0, 1004), 6))
                 .unwrap()
                 .is_empty()
         );
         // Off-tick prices are refused, not rounded.
         let mut r = Replay::new(S, 1.0).unwrap();
         assert!(
-            r.line(&line(snap(1, &[(100.5, 1.0)], &[(102.0, 1.0)], 1), 1))
+            r.line(&legacy_line(snap(1, &[(100.5, 1.0)], &[(102.0, 1.0)], 1), 1))
                 .is_err()
         );
     }
@@ -3070,7 +3108,12 @@ mod tests {
             horizons_s: vec![1.0, 2.0],
             bins: bins(),
             queue: QueueModel::Estimate,
-            units: None,
+            units: Some(Units {
+                price_decimals: 1,
+                quantity_decimals: 3,
+                tick: 10,
+                lot: 1,
+            }),
             from_ms: None,
             until_ms: None,
         }
@@ -3082,7 +3125,7 @@ mod tests {
     #[test]
     fn a_filled_hypothetical_order_yields_its_markouts() {
         let lines = [
-            line(snap(1, &[(100.0, 2.0)], &[(101.0, 2.0)], 1_000), 1_000),
+            line(snap(1, &[(100.0, 2.0), (99.0, 4.0), (98.0, 1.0)], &[(101.0, 2.0), (102.0, 1.0)], 1_000), 1_000),
             line(delta(2, "buy", 100.0, 2.0, 1_100), 1_100),
             line(trade(1, "sell", 100.0, 3.0, 1_200), 1_200),
             line(delta(3, "buy", 100.0, 0.0, 1_201), 1_201),
@@ -3092,7 +3135,12 @@ mod tests {
             line(delta(7, "buy", 98.0, 1.0, 3_500), 3_500),
         ];
         let text = lines.join("\n");
-        let (samples, report) = sample(std::io::Cursor::new(text), &sampling()).unwrap();
+        let (samples, report) = sample(
+            std::io::Cursor::new(text.clone()),
+            std::io::Cursor::new(text),
+            &sampling(),
+        )
+        .unwrap();
         assert_eq!(report.filled, 1, "{report:?}");
         assert_eq!(samples.len(), 1, "{report:?}");
         let s = &samples[0];
@@ -3101,9 +3149,10 @@ mod tests {
         assert_eq!(s.key.spread_ticks, 1);
         assert_eq!(s.key.imbalance_bin, 1);
         assert_eq!(s.key.volume_bin, Some(0));
-        // Live from 1100 to the fill at 1200: one fill in 0.1 s.
-        assert_eq!(report.rest_ms["1:0"], 100);
-        assert_eq!(fill_intensity(&report, 1, 0), Some(10.0));
+        // One bid fills and later scheduled hypothetical quotes also
+        // contribute to the total risk exposure in this replay window.
+        assert_eq!(report.rest_ms["1:0"], 2_400, "{report:?}");
+        assert_eq!(fill_intensity(&report, 1, 0), Some(1.0 / 2.4));
         // Mid at fill 100.5 -> 99.5 after; displacement -1/100.5 * 1e4.
         let expected = -1.0 / 100.5 * 1e4;
         assert!((s.from_placement_bp[0] - expected).abs() < 1e-9, "{s:?}");
@@ -3116,7 +3165,7 @@ mod tests {
     #[test]
     fn a_post_that_crosses_when_it_becomes_live_is_refused() {
         let lines = [
-            line(snap(1, &[(100.0, 2.0)], &[(101.0, 2.0)], 1_000), 1_000),
+            line(snap(1, &[(100.0, 2.0), (99.0, 4.0), (98.0, 1.0)], &[(101.0, 2.0), (102.0, 1.0)], 1_000), 1_000),
             line(delta(2, "sell", 102.0, 2.0, 1_100), 1_100),
             line(delta(3, "sell", 101.0, 0.0, 1_110), 1_110),
             line(delta(4, "buy", 101.0, 1.0, 1_120), 1_120),
@@ -3124,7 +3173,12 @@ mod tests {
         ];
         let mut options = sampling();
         options.latency_ms = 500;
-        let (_, report) = sample(std::io::Cursor::new(lines.join("\n")), &options).unwrap();
+        let (_, report) = sample(
+            std::io::Cursor::new(lines.join("\n")),
+            std::io::Cursor::new(lines.join("\n")),
+            &options,
+        )
+        .unwrap();
         // The ask joined at 101 at 1000 is through the 101 bid at 1500.
         assert_eq!(report.refused_marketable, 1, "{report:?}");
         // The bid joined at 100 is still behind the touch and is placed.
@@ -3169,7 +3223,12 @@ mod tests {
             per_fill_horizons_s: vec![1.0],
             bootstrap_block_lengths: vec![1, 2],
             queue_models: vec![QueueModel::Estimate],
-            units: None,
+            units: Some(Units {
+                price_decimals: 0,
+                quantity_decimals: 1,
+                tick: 1,
+                lot: 1,
+            }),
             from_ms: None,
             until_ms: None,
         }
@@ -3207,6 +3266,7 @@ mod tests {
         let table = gate(-2_430);
         let r = paired(
             std::io::Cursor::new(text.clone()),
+            std::io::Cursor::new(text.clone()),
             &paired_options(),
             &strategies,
             Some(&table),
@@ -3232,6 +3292,7 @@ mod tests {
         // trades like the fixed-spread one.
         let table = gate(20_000);
         let r = paired(
+            std::io::Cursor::new(text.clone()),
             std::io::Cursor::new(text),
             &paired_options(),
             &strategies,
@@ -3306,6 +3367,7 @@ mod tests {
         o.maximum_inventory_lots = 1.0;
         let run = |lines: Vec<String>, strategy: Strategy, gate: Option<&GateTable>| {
             let r = paired(
+                std::io::Cursor::new(lines.join("\n")),
                 std::io::Cursor::new(lines.join("\n")),
                 &o,
                 &[strategy],
@@ -3403,6 +3465,7 @@ mod tests {
         o.maker_fee_millibp = 0;
         o.taker_fee_millibp = 4_000;
         let r = paired(
+            std::io::Cursor::new(lines.join("\n")),
             std::io::Cursor::new(lines.join("\n")),
             &o,
             &[Strategy::FixedSpread],
@@ -3513,16 +3576,27 @@ mod tests {
         let text = lines.join("\n");
         let mut o = sampling();
         o.until_ms = Some(3_000);
-        let (samples, report) = sample(std::io::Cursor::new(text.clone()), &o).unwrap();
+        let (samples, report) = sample(
+            std::io::Cursor::new(text.clone()),
+            std::io::Cursor::new(text.clone()),
+            &o,
+        )
+        .unwrap();
         assert!(samples.is_empty());
         assert_eq!(report.dropped_window, 1, "{report:?}");
         let mut o = sampling();
         o.from_ms = Some(1_500);
-        let (samples, _) = sample(std::io::Cursor::new(text.clone()), &o).unwrap();
+        let (samples, _) = sample(
+            std::io::Cursor::new(text.clone()),
+            std::io::Cursor::new(text.clone()),
+            &o,
+        )
+        .unwrap();
         assert!(samples.iter().all(|s| s.time_ns >= 1_500_000_000));
         let mut o = sampling();
         o.bins.since_change_ms = vec![100];
-        let (samples, _) = sample(std::io::Cursor::new(text), &o).unwrap();
+        let (samples, _) =
+            sample(std::io::Cursor::new(text.clone()), std::io::Cursor::new(text), &o).unwrap();
         // The only fill was decided right after the snapshot: unknown.
         assert_eq!(samples[0].key.since_change_bin, None);
         assert_eq!(samples[0].from_price_bp.len(), 2);

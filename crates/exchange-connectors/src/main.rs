@@ -86,13 +86,6 @@ enum Mode {
         #[arg(long)]
         input: Option<PathBuf>,
     },
-    /// Run a bounded offline job using the shared model implementation.
-    Model {
-        #[arg(long)]
-        input: PathBuf,
-        #[arg(long)]
-        output: Option<PathBuf>,
-    },
     /// Run the single-writer public/private evidence service until stop-file.
     Serve {
         #[arg(long)]
@@ -301,6 +294,48 @@ enum Mode {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Offline closed loop through the production Session and Engine: replay
+    /// a Binance recording, execute every admitted command in a simulated
+    /// venue, and return private fills and receipts through the canonical
+    /// session path. Never connects or authenticates.
+    SimReplay {
+        #[arg(long)]
+        service: PathBuf,
+        #[arg(long)]
+        release: Option<PathBuf>,
+        #[arg(long)]
+        gate: Option<PathBuf>,
+        #[arg(long)]
+        options: PathBuf,
+        #[arg(long)]
+        l2: PathBuf,
+        #[arg(long)]
+        market: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Scratch directory (must not exist) for replay kernel journals.
+        #[arg(long)]
+        scratch: PathBuf,
+    },
+    /// Offline: generate a calibrated high-frequency public market and send
+    /// its Binance-format frames through exactly the SimReplay production path.
+    SimGenerate {
+        #[arg(long)]
+        service: PathBuf,
+        #[arg(long)]
+        release: Option<PathBuf>,
+        #[arg(long)]
+        gate: Option<PathBuf>,
+        #[arg(long)]
+        options: PathBuf,
+        #[arg(long)]
+        generator: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Scratch directory (must not exist) for replay kernel journals.
+        #[arg(long)]
+        scratch: PathBuf,
+    },
     /// Offline: replay a public recording (an evidence WAL, or one
     /// record_l2.py source file as decompressed ndjson, `-` for stdin)
     /// through the session and write observed training sequences with each
@@ -341,13 +376,13 @@ enum Mode {
         #[arg(long, default_value_t = 100_000)]
         records: u64,
         /// Evidence payload filler bytes (265: frames of about 443 bytes, the
-        /// mean of live PF_XBTUSD evidence).
+        /// mean of recorded Binance evidence).
         #[arg(long, default_value_t = 265)]
         record_bytes: usize,
         #[arg(long, default_value_t = 3)]
         core_records_per_record: u32,
         /// Core payload filler bytes (0: frames of about 185 bytes; live
-        /// PF_XBTUSD core frames average 177).
+        /// Binance core frames average 177).
         #[arg(long, default_value_t = 0)]
         core_record_bytes: usize,
         /// Take wal_group_commit, the segment size and maximum_record_bytes
@@ -394,9 +429,9 @@ fn now_ms() -> Result<u64> {
 /// the venue's replay feed; the inputs read are appended to `inputs`.
 #[allow(clippy::too_many_arguments)]
 fn with_feed<T>(
-    venue: Venue,
+    _venue: Venue,
     symbol: &str,
-    tick: f64,
+    _tick: f64,
     units: Option<&exchange_connectors::Units>,
     l2: &PathBuf,
     market: Option<&PathBuf>,
@@ -551,26 +586,6 @@ fn run() -> Result<()> {
             };
             let reply = exchange_connectors::control::request(socket, &request, cli.maximum_bytes)?;
             write_json(&mut std::io::stdout().lock(), &reply)
-        }
-        Mode::Model { input, output } => {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            std::fs::File::open(input)
-                .map_err(|e| e.to_string())?
-                .take(cli.maximum_bytes as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
-            if bytes.len() > cli.maximum_bytes {
-                return Err("model input exceeds byte bound".into());
-            }
-            let job: mm_core::joint::job::Job =
-                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            let result = job.run()?;
-            if let Some(path) = output {
-                write_json(&mut create(path)?, &result)
-            } else {
-                write_json(&mut std::io::stdout().lock(), &result)
-            }
         }
         Mode::Serve {
             config,
@@ -936,6 +951,154 @@ fn run() -> Result<()> {
                 }),
             )
         }
+        Mode::SimGenerate {
+            service,
+            release,
+            gate,
+            options,
+            generator,
+            output,
+            scratch,
+        } => {
+            use exchange_connectors::sim_replay;
+            let service_value: serde_json::Value =
+                serde_json::from_slice(&read_bounded(service, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let binding: Binding = serde_json::from_value(service_value["binding"].clone())
+                .map_err(|e| e.to_string())?;
+            if binding.venue != cli.venue || binding.contract.identity.instrument != cli.symbol {
+                return Err("sim-generate CLI/service binding mismatch".into());
+            }
+            let config: mm_core::engine::Config =
+                serde_json::from_value(service_value["core"].clone()).map_err(|e| e.to_string())?;
+            let replay_options: sim_replay::Options =
+                serde_json::from_slice(&read_bounded(options, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let generated: mm_sim::recording::Spec =
+                serde_json::from_slice(&read_bounded(generator, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let release_bytes = release
+                .as_ref()
+                .map(|path| std::fs::read(path).map_err(|e| e.to_string()))
+                .transpose()?;
+            let release_sha256 = release_bytes
+                .as_deref()
+                .map(exchange_connectors::passive_replay::sha256_hex);
+            let release: Option<exchange_connectors::observation_bridge::ModelRelease> =
+                release_bytes
+                    .as_deref()
+                    .map(|bytes| serde_json::from_slice(bytes).map_err(|e| e.to_string()))
+                    .transpose()?;
+            let gate: Option<mm_core::joint::adverse_selection::GateTable> = gate
+                .as_ref()
+                .map(|path| {
+                    serde_json::from_slice(&read_bounded(path, cli.maximum_bytes)?)
+                        .map_err(|e| e.to_string())
+                })
+                .transpose()?;
+            let started = Instant::now();
+            let report = sim_replay::run_generated(
+                binding,
+                config,
+                release,
+                gate,
+                replay_options,
+                &generated,
+                &cli.symbol,
+                scratch,
+            )?;
+            write_json(
+                &mut create(output)?,
+                &serde_json::json!({
+                    "generator_spec_sha256": exchange_connectors::hash(
+                        &serde_json::to_vec(&generated).map_err(|e| e.to_string())?
+                    ),
+                    "release_sha256": release_sha256,
+                    "elapsed_seconds": started.elapsed().as_secs_f64(),
+                    "report": report,
+                }),
+            )?;
+            Ok(())
+        }
+        Mode::SimReplay {
+            service,
+            release,
+            gate,
+            options,
+            l2,
+            market,
+            output,
+            scratch,
+        } => {
+            use exchange_connectors::{sim_replay, training_export as export};
+            if cli.venue != Venue::Binance {
+                return Err("sim-replay accepts Binance recordings only".into());
+            }
+            let service_value: serde_json::Value =
+                serde_json::from_slice(&read_bounded(service, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let binding: Binding = serde_json::from_value(service_value["binding"].clone())
+                .map_err(|e| e.to_string())?;
+            if binding.contract.identity.instrument != cli.symbol {
+                return Err("sim-replay CLI/config symbol mismatch".into());
+            }
+            let config: mm_core::engine::Config =
+                serde_json::from_value(service_value["core"].clone()).map_err(|e| e.to_string())?;
+            let replay_options: sim_replay::Options =
+                serde_json::from_slice(&read_bounded(options, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let release_bytes = release
+                .as_ref()
+                .map(|path| std::fs::read(path).map_err(|e| e.to_string()))
+                .transpose()?;
+            let release_sha256 = release_bytes
+                .as_deref()
+                .map(exchange_connectors::passive_replay::sha256_hex);
+            let release: Option<exchange_connectors::observation_bridge::ModelRelease> =
+                release_bytes
+                    .as_deref()
+                    .map(|bytes| serde_json::from_slice(bytes).map_err(|e| e.to_string()))
+                    .transpose()?;
+            let gate: Option<mm_core::joint::adverse_selection::GateTable> = gate
+                .as_ref()
+                .map(|path| {
+                    serde_json::from_slice(&read_bounded(path, cli.maximum_bytes)?)
+                        .map_err(|e| e.to_string())
+                })
+                .transpose()?;
+            let mut public = export::Hashed::new(
+                std::fs::File::open(l2).map_err(|e| format!("{}: {e}", l2.display()))?,
+            );
+            let mut market_input = export::Hashed::new(
+                std::fs::File::open(market).map_err(|e| format!("{}: {e}", market.display()))?,
+            );
+            let started = Instant::now();
+            let report = sim_replay::run(
+                binding,
+                config,
+                release,
+                gate,
+                replay_options,
+                std::io::BufReader::with_capacity(1 << 20, &mut public),
+                std::io::BufReader::with_capacity(1 << 20, &mut market_input),
+                &cli.symbol,
+                scratch,
+            )?;
+            let inputs = vec![
+                public.finish(&l2.display().to_string()),
+                market_input.finish(&market.display().to_string()),
+            ];
+            write_json(
+                &mut create(output)?,
+                &serde_json::json!({
+                    "inputs": inputs,
+                    "release_sha256": release_sha256,
+                    "elapsed_seconds": started.elapsed().as_secs_f64(),
+                    "report": report,
+                }),
+            )?;
+            Ok(())
+        }
         Mode::ExportTraining {
             service,
             spec,
@@ -985,8 +1148,7 @@ fn run() -> Result<()> {
                     .as_ref()
                     .ok_or("a Binance recording needs --market (the bnm file)")?;
                 let mut market_hashed = export::Hashed::new(
-                    std::fs::File::open(other)
-                        .map_err(|e| format!("{}: {e}", other.display()))?,
+                    std::fs::File::open(other).map_err(|e| format!("{}: {e}", other.display()))?,
                 );
                 let report = export::replay_binance(
                     &mut exporter,

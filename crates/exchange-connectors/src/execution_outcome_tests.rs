@@ -421,9 +421,6 @@ fn binance_order(b: &Binding, id: u64, state: &str, side: &str) -> Value {
         "symbol":"BTCUSDC","timeInForce":"GTX","type":"LIMIT","origType":"LIMIT","updateTime":1566818724722u64})
 }
 
-
-
-
 #[test]
 fn binance_new_order_response_confirms_and_gtx_reject_releases() {
     let (_dir, mut engine, b) = attempted(Venue::Binance, post);
@@ -537,7 +534,7 @@ fn a_retry_after_is_never_shortened() {
 #[test]
 fn the_first_success_after_a_cooldown_resets_the_doubling() {
     let (_dir, mut engine, b) = attempted(Venue::Binance, post);
-    let limited = || http(200, json!({"result":"error","error":"apiLimitExceeded"})).unwrap();
+    let limited = || http(200, json!({"code":-1003,"msg":"Too many requests"})).unwrap();
     poll(&mut engine, &b, Ok(limited()), true);
     let first = engine.state().requests.budget.blocked_until_ms;
     assert_eq!(first, TIME.upper_ms + 65_000);
@@ -549,7 +546,7 @@ fn the_first_success_after_a_cooldown_resets_the_doubling() {
     let second = engine.state().requests.budget.blocked_until_ms;
     assert_eq!(second, first + 130_000);
     assert_eq!(engine.state().requests.budget.throttle_streak, 2);
-    let ok = http(200, json!({"result":"success"})).unwrap();
+    let ok = http(200, json!({})).unwrap();
     record_usage(&mut engine, &ok, at(second - 1)).unwrap();
     assert_eq!(engine.state().requests.budget.throttle_streak, 2);
     record_usage(&mut engine, &ok, at(second)).unwrap();
@@ -580,30 +577,17 @@ fn write_that_never_reached_the_socket_is_released() {
 #[test]
 fn cancel_confirms_only_on_a_cancelled_order_and_never_infers_absence() {
     let (_dir, mut engine, b) = attempted(Venue::Binance, cancel);
-    let mut order = Order::new(1, 1).unwrap();
-    order.pending = Pending::None;
-    let body = json!({"result":"success","cancelStatus":{"status":"cancelled",
-        "order_id":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0","receivedTime":"2020-07-22T13:26:20.806Z",
-        "orderEvents":[{"type":"CANCEL","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0","order":order}]},
-        "serverTime":"2020-07-22T13:26:20.806Z"});
-    let outcome = poll(&mut engine, &b, http(200, body), true);
+    let outcome = poll(
+        &mut engine,
+        &b,
+        http(200, binance_order(&b, 1, "CANCELED", "BUY")),
+        true,
+    );
     assert_eq!(outcome.uncertainty, None);
     assert_eq!(status(&engine), CommandStatus::Confirmed);
     assert!(engine.state().orders[&1].order.terminal);
 
     for (venue, code, body) in [
-        (
-            Venue::Binance,
-            200,
-            json!({"result":"success","cancelStatus":{"status":"notFound",
-            "receivedTime":"2020-07-22T13:26:20.806Z"},"serverTime":"2020-07-22T13:26:20.806Z"}),
-        ),
-        (
-            Venue::Binance,
-            200,
-            json!({"result":"success","cancelStatus":{"status":"filled",
-            "receivedTime":"2020-07-22T13:26:20.806Z"},"serverTime":"2020-07-22T13:26:20.806Z"}),
-        ),
         (
             Venue::Binance,
             400,
@@ -631,8 +615,8 @@ fn cancel_confirms_only_on_a_cancelled_order_and_never_infers_absence() {
 #[test]
 fn reduce_refusal_releases_but_acknowledgement_waits_for_executions() {
     let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
-    let body = binance_order(&b, POST, "NEW", "SELL");
-    let outcome = poll(&mut engine, &b, http(200, body), true);
+    let body = json!({"code": -2022, "msg": "ReduceOnly Order is rejected."});
+    let outcome = poll(&mut engine, &b, http(400, body), true);
     assert_eq!(outcome.uncertainty, None);
     assert_eq!(status(&engine), CommandStatus::Rejected);
     assert!(engine.state().orders[&POST].order.terminal);
@@ -652,24 +636,15 @@ fn reduce_refusal_releases_but_acknowledgement_waits_for_executions() {
 
 #[test]
 fn amend_outcomes_follow_the_documented_edit_status() {
-    let edit_order = |b: &Binding, price: f64| {
-        let mut o = binance_order(&b, POST, "NEW", "BUY");
-        o["cliOrdId"] = json!(b.client_id(1).unwrap());
-        o["limitPrice"] = json!(price);
+    let edit_order = |b: &Binding, price: &str| {
+        let mut o = binance_order(&b, 1, "NEW", "BUY");
+        o["price"] = json!(price);
         o
-    };
-    let edit = |state: &str, events: Value| {
-        json!({"result":"success","editStatus":{"status":state,"orderId":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-            "receivedTime":"2019-09-05T16:33:50.734Z","orderEvents":events},
-            "serverTime":"2019-09-05T16:33:50.734Z"})
     };
 
     // Accepted: the new price and generation are booked, no recovery.
     let (_dir, mut engine, b) = attempted(Venue::Binance, amend);
-    let body = edit(
-        "edited",
-        json!([{"type":"EDIT","old":edit_order(&b, 49.5),"new":edit_order(&b, 50.0),"reducedQuantity":null}]),
-    );
+    let body = edit_order(&b, "50.0");
     let outcome = poll(&mut engine, &b, http(200, body), true);
     assert_eq!(outcome.uncertainty, None);
     assert_eq!(status(&engine), CommandStatus::Confirmed);
@@ -684,8 +659,8 @@ fn amend_outcomes_follow_the_documented_edit_status() {
     for (venue, code, body) in [
         (
             Venue::Binance,
-            200,
-            edit("editAlreadyHeld", json!([])),
+            400,
+            json!({"code":-5027,"msg":"No need to modify."}),
         ),
         (
             Venue::Binance,
@@ -713,13 +688,20 @@ fn amend_outcomes_follow_the_documented_edit_status() {
 
     // Documented to cancel or shrink the order: never "unchanged".
     for (venue, code, body) in [
-        (Venue::Binance, 200, edit("postWouldExecute", json!([]))),
-        (Venue::Binance, 200, edit("iocWouldNotExecute", json!([]))),
-        (Venue::Binance, 200, edit("orderForEditNotFound", json!([]))),
         (
             Venue::Binance,
             400,
-            json!({"code":-5022,"msg":"Due to the order could not be executed as maker, the Post Only order will be rejected."}),
+            json!({"code":-5022,"msg":"Post-only order would execute."}),
+        ),
+        (
+            Venue::Binance,
+            400,
+            json!({"code":-2013,"msg":"Order does not exist."}),
+        ),
+        (
+            Venue::Binance,
+            400,
+            json!({"code":-5028,"msg":"Unknown result."}),
         ),
     ] {
         let (_dir, mut engine, b) = attempted(venue, amend);
@@ -853,52 +835,30 @@ fn only_observation_records_are_deferred() {
     }));
 }
 
-// Integration finding: `wouldNotReducePosition` is a plain refusal,
-// released at once, and the safe exit planned the same reduce next round.
+// Binance reduce-only refusal codes are plain refusals, released at once.
 // The venue says its inventory is not ours: the position is unconfirmed and
 // must be reconciled before another reduce.
 #[test]
 fn reduce_refused_as_not_reducing_unconfirms_the_position() {
-    let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
-    engine
-        .apply(mm_core::engine::Event::Trip {
-            reason: "mark_loss_limit".into(),
-        })
-        .unwrap();
-    let body = json!({"result":"success","sendStatus":{"order_id":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-        "status":"wouldNotReducePosition","receivedTime":"2019-09-05T16:33:50.734Z","orderEvents":[{"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-        "reason":"WOULD_NOT_REDUCE_POSITION","order":binance_order(&b, POST, "NEW", "SELL")}]},
-        "serverTime":"2019-09-05T16:33:50.734Z"});
-    let outcome = poll(&mut engine, &b, http(200, body), true);
-    assert_eq!(outcome.uncertainty, None);
-    assert_eq!(status(&engine), CommandStatus::Rejected);
-    assert_eq!(engine.state().reduce_refusals, 1);
-    assert!(!engine.state().position_confirmed);
-    assert!(needs_recovery(&engine));
-
-    // Binance: -2022 ReduceOnly rejected says the same.
-    let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
-    let outcome = poll(
-        &mut engine,
-        &b,
-        http(
-            400,
-            json!({"code":-2022,"msg":"ReduceOnly Order is rejected."}),
-        ),
-        true,
-    );
-    assert_eq!(outcome.uncertainty, None);
-    assert_eq!(status(&engine), CommandStatus::Rejected);
-    assert_eq!(engine.state().reduce_refusals, 1);
-
-    // An IOC that found nothing at the touch is not about the position.
-    let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
-    let body = json!({"result":"success","sendStatus":{"order_id":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-        "status":"iocWouldNotExecute","receivedTime":"2019-09-05T16:33:50.734Z","orderEvents":[{"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-        "reason":"IOC_WOULD_NOT_EXECUTE","order":binance_order(&b, POST, "NEW", "SELL")}]},
-        "serverTime":"2019-09-05T16:33:50.734Z"});
-    poll(&mut engine, &b, http(200, body), true);
-    assert_eq!(engine.state().reduce_refusals, 0);
+    for code in [-2022, -2024, -4118] {
+        let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
+        engine
+            .apply(mm_core::engine::Event::Trip {
+                reason: "mark_loss_limit".into(),
+            })
+            .unwrap();
+        let outcome = poll(
+            &mut engine,
+            &b,
+            http(400, json!({"code":code,"msg":"reduce-only refused"})),
+            true,
+        );
+        assert_eq!(outcome.uncertainty, None, "{code}");
+        assert_eq!(status(&engine), CommandStatus::Rejected, "{code}");
+        assert_eq!(engine.state().reduce_refusals, 1, "{code}");
+        assert!(!engine.state().position_confirmed, "{code}");
+        assert!(needs_recovery(&engine), "{code}");
+    }
 }
 
 /// What the fatal-stop exit (`daemon::exit_work_pending`) waits for, on

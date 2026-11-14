@@ -1,3 +1,0 @@
-secret_bytes futures_ws_secret_key_32chars!!
-challenge test-challenge-uuid-12345
-signed regmolAVxA8iApSVkZg8qAiZkJIwbeZIh57ia5GrHp9OSNka1n8Uy2QZVl9TY5da7ASKmc7prffHRjRMUxvIUg==

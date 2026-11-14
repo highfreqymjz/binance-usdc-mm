@@ -11,8 +11,8 @@ use crate::{
     stats::{Conclusion, Summary, lower_bound, paired_lower_bound, summarize},
     venue::Diagnostics,
 };
-use serde::{Deserialize, Serialize};
 use mm_core::Result;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyResult {

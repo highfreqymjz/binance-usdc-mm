@@ -175,7 +175,7 @@ fn compliance_signal_is_persisted_sticky_and_cleared_only_by_hash() {
         .observe(
             "rest",
             "fapi.binance.com",
-            "/derivatives/api/v3/sendorder?orderType=post&signature=SECRET",
+            "/fapi/v1/order?symbol=BTCUSDC&signature=SECRET",
             451,
         )
         .unwrap_err();
@@ -199,7 +199,7 @@ fn compliance_signal_is_persisted_sticky_and_cleared_only_by_hash() {
             451,
             "rest",
             "fapi.binance.com",
-            "/derivatives/api/v3/sendorder",
+            "/fapi/v1/order",
             std::process::id(),
         )
     );

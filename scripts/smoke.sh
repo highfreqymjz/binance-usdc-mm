@@ -13,7 +13,7 @@ if "$BIN" --venue binance --symbol BTCUSDC replay \
   --output "$SMOKE_DIR/binance.ndjson" 2>/dev/null; then
   echo 'smoke: existing output was overwritten' >&2; exit 1
 fi
-"$BIN" --venue binance --symbol BTCUSDC model --input examples/fit-observed-local.json --output "$SMOKE_DIR/model.json"
+"$(dirname "$BIN")/core-model" compile-diagnostic examples/observed-local-model.json "$SMOKE_DIR/model-diagnostic.json" 1000000
 "$BIN" --venue binance --symbol BTCUSDC serve --help >/dev/null
 "$BIN" --venue binance --symbol BTCUSDC wal-verify --help >/dev/null
 "$BIN" --venue binance --symbol BTCUSDC wal-checkpoint --help >/dev/null

@@ -1,0 +1,1192 @@
+//! Closed-loop replay of the whole production decision path on a Binance
+//! USD-M recording (FINAL_SYSTEM_DESIGN 14, items 9 and 10; 16.4): the
+//! recording's public messages, verbatim and in the recorder's receive
+//! order and time, go through the production [`Session`] into the
+//! production [`Engine`]; the engine holds a model release and decides
+//! (`Session` → `observe_model` → `decide_continuous`); the commands it
+//! prepares are taken with `take_command` and executed by a simulated venue
+//! against the book the production decoder rebuilt from the recording;
+//! fills and receipts come back as canonical private frames through the
+//! same session entry ([`Session::canonical`]) every adapter uses.
+//!
+//! The simulated venue:
+//! - a post, cancel, amend or reduce reaches it `place_latency_ms` /
+//!   `cancel_latency_ms` after it was taken; its reports reach the engine
+//!   `report_latency_ms` later. A resting order can fill until its cancel
+//!   has reached the venue.
+//! - a post that would cross on arrival is rejected (post-only).
+//! - queue: an own order joins behind the level's visible quantity at its
+//!   arrival (`back`) or ahead of it (`front`); only trades at its price
+//!   eat into the quantity ahead (cancels never advance it), and a trade
+//!   through its price, or the opposite touch crossing it, fills it whole.
+//!   The two bounds bracket the unknown own queue position. Trade size is
+//!   the aggregate trade's non-RPI quantity (`nq`) when given.
+//! - maker fills pay `maker_fee_millibp`; reduce orders sweep the book
+//!   and pay `taker_fee_millibp`.
+//!
+//! Wealth is kept by the venue, identically for every strategy (cash plus
+//! position at the book mid), and at the end the position is closed by
+//! sweeping the last valid book with the taker fee. The release's own
+//! engine ledger is reported next to it as a cross-check.
+//!
+//! What the replay supplies that a live service would read from the
+//! account (each stated as an assumption in the report): account health
+//! (equity at the ledger's own wealth, refreshed whenever the scheduler
+//! asks for it and no command is in flight), deadman renewals confirmed
+//! at once, and one complete reconciliation at the start. Hypothetical
+//! orders have no market impact. Not verified against the live venue.
+use crate::{
+    Result,
+    binance_recording::{Reader, Record, Source},
+    execution::Binding,
+    observation_bridge::ModelRelease,
+    session::Session,
+};
+use mm_core::{
+    engine::{AccountHealth, CommandStatus, Config, Engine, Event, Work},
+    input::{Fact, Frame},
+    joint::control::Action,
+    request_budget::{CounterSnapshot, TimeRange},
+};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+pub use mm_sim::{
+    accounting::ContractSpec,
+    recorded::{Arrival, Options, QueueBound, Report, Venue, liquidation, mid2},
+};
+
+/// Bookkeeping common to every strategy run.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RunReport {
+    pub strategy: String,
+    pub queue: QueueBound,
+    /// Net wealth change after fees and the closing sweep, USDC.
+    pub net_usdc: f64,
+    pub net_before_close_usdc: f64,
+    pub close_usdc: f64,
+    pub close_covered: bool,
+    pub fees_usdc: f64,
+    pub maker_fills: u64,
+    pub taker_fills: u64,
+    pub volume_lots: f64,
+    pub rejected_posts: u64,
+    pub final_position_lots: f64,
+    /// Share of receive time at each inventory (lots).
+    pub inventory_time_share: BTreeMap<String, f64>,
+    /// (seconds since start, position lots) at each change.
+    pub inventory_path: Vec<(f64, f64)>,
+    /// Marked wealth at the end of each hour (USDC), before the close.
+    pub hourly_wealth_usdc: Vec<f64>,
+    /// Wealth change of each accounting block (USDC); the close is in the last.
+    #[serde(skip)]
+    pub blocks: Vec<f64>,
+    pub commands: BTreeMap<String, u64>,
+    pub release: Option<ReleaseRun>,
+}
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReleaseRun {
+    pub decisions: u64,
+    pub choices: BTreeMap<String, u64>,
+    /// The engine ledger's trading wealth change at the last mark (USDC),
+    /// before the close: the cross-check of the venue's account.
+    pub engine_wealth_usdc: Option<f64>,
+    pub engine_position_lots: f64,
+    pub halts: Vec<String>,
+    pub model_fault: Option<String>,
+    pub work: BTreeMap<String, u64>,
+    /// Seconds from the start of the replay to the model fault, if any.
+    pub fault_after_s: Option<f64>,
+    pub model_outages: u64,
+    pub recovery: Option<mm_core::contracts::ModelRecovery>,
+    pub refused: BTreeMap<String, u64>,
+}
+
+struct Tracker {
+    start: u64,
+    block_ns: u64,
+    block_end: u64,
+    last_wealth: i128,
+    blocks: Vec<f64>,
+    hour_end: u64,
+    hourly: Vec<f64>,
+    last_t: u64,
+    last_pos: i64,
+    time_at: BTreeMap<i64, u64>,
+    path: Vec<(f64, f64)>,
+}
+impl Tracker {
+    fn new(start: u64, block_ns: u64) -> Self {
+        Self {
+            start,
+            block_ns,
+            block_end: start + block_ns,
+            last_wealth: 0,
+            blocks: vec![],
+            hour_end: start + 3_600_000_000_000,
+            hourly: vec![],
+            last_t: start,
+            last_pos: 0,
+            time_at: BTreeMap::new(),
+            path: vec![(0.0, 0.0)],
+        }
+    }
+    fn observe(
+        &mut self,
+        t: u64,
+        venue: &Venue,
+        mid2: Option<i64>,
+        lot: i64,
+        usdc: f64,
+    ) -> Result<()> {
+        if venue.position() != self.last_pos {
+            *self.time_at.entry(self.last_pos).or_default() += t - self.last_t;
+            self.last_t = t;
+            self.last_pos = venue.position();
+            self.path.push((
+                (t - self.start) as f64 * 1e-9,
+                venue.position() as f64 / lot as f64,
+            ));
+        }
+        while t >= self.block_end {
+            if let Some(w) = venue.wealth(mid2)? {
+                self.blocks.push((w - self.last_wealth) as f64 / usdc);
+                self.last_wealth = w;
+            } else {
+                self.blocks.push(0.0);
+            }
+            self.block_end += self.block_ns;
+        }
+        while t >= self.hour_end {
+            self.hourly
+                .push(venue.wealth(mid2)?.map_or(f64::NAN, |w| w as f64 / usdc));
+            self.hour_end += 3_600_000_000_000;
+        }
+        Ok(())
+    }
+}
+
+/// One fixed-spread baseline's own view (from delivered reports).
+#[derive(Default)]
+struct Fixed {
+    position: i64,
+    /// side index 0 bid, 1 ask: (order id, price, live at venue as far as known, cancel sent)
+    side: [Option<(u64, i64, bool)>; 2],
+    next_id: u64,
+}
+
+enum Kind {
+    Release(Box<ReleaseState>),
+    Fixed(Fixed),
+}
+struct ReleaseState {
+    engine: Engine,
+    session: Session,
+    _dir: tempdir::Dir,
+    private_sequence: u64,
+    facts_version: u64,
+    stats: ReleaseRun,
+    private_transport_ns: u64,
+}
+mod tempdir {
+    pub struct Dir(pub std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+struct Run {
+    name: String,
+    venue: Venue,
+    kind: Kind,
+    tracker: Option<Tracker>,
+    commands: BTreeMap<String, u64>,
+}
+
+const PRIVATE_SOURCE: &str = "private/sim-replay";
+
+fn count(map: &mut BTreeMap<String, u64>, key: &str) {
+    *map.entry(key.to_owned()).or_default() += 1;
+}
+
+impl ReleaseState {
+    fn new(
+        binding: Binding,
+        config: Config,
+        release: ModelRelease,
+        dir: &std::path::Path,
+    ) -> Result<Self> {
+        std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let guard = tempdir::Dir(dir.to_path_buf());
+        let mut engine = Engine::create(&dir.join("core.wal"), config, 1 << 26)?;
+        engine.set_journal_maximum_bytes(u64::MAX / 4)?;
+        engine.set_group_commit(Some(mm_core::journal::GroupCommit {
+            maximum_records: 65536,
+            maximum_bytes: 64 << 20,
+            maximum_age: std::time::Duration::from_secs(3600),
+        }))?;
+        let mut session = Session::new(binding, &engine, Default::default())?;
+        session.configure_model(&mut engine, release)?;
+        Ok(Self {
+            engine,
+            session,
+            _dir: guard,
+            private_sequence: 0,
+            facts_version: 0,
+            stats: ReleaseRun::default(),
+            private_transport_ns: 0,
+        })
+    }
+    fn accounting(now: u64) -> TimeRange {
+        let ms = now / 1_000_000;
+        TimeRange {
+            lower_ms: ms,
+            upper_ms: ms,
+        }
+    }
+    /// The private source, request counters and one complete
+    /// reconciliation (an empty account), before the first decision.
+    fn bootstrap(&mut self, now: u64) -> Result<()> {
+        self.private_frame(now, vec![])?;
+        let dims: Vec<(String, u64)> = self
+            .engine
+            .state()
+            .config
+            .requests
+            .budget
+            .limits
+            .iter()
+            .map(|(k, l)| (k.clone(), l.window_ms))
+            .collect();
+        let ms = now / 1_000_000;
+        self.engine.apply(Event::RequestCounters {
+            time: Self::accounting(now),
+            counters: dims
+                .into_iter()
+                .map(|(d, w)| CounterSnapshot {
+                    dimension: d,
+                    window_start_ms: ms - ms % w.max(1),
+                    used: 0,
+                })
+                .collect(),
+        })?;
+        let state = self.engine.state();
+        let snapshot = mm_core::recovery::Snapshot {
+            identity: state.config.contract.identity.clone(),
+            started_ns: now,
+            completed_ns: now,
+            private_watermarks: BTreeMap::from([(PRIVATE_SOURCE.into(), self.private_sequence)]),
+            complete_orders: true,
+            complete_fills: true,
+            complete_cash: true,
+            position: 0,
+            equivalent_cash: state.ledger.cash_product_atoms,
+            equivalent_cash_tolerance: 0,
+            money_decimals: state.config.contract.money_decimals,
+            orders: vec![],
+            evidence_hash: crate::hash(b"sim-replay: empty account at start"),
+        };
+        self.engine
+            .apply(Event::Reconciliation(Box::new(snapshot)))?;
+        Ok(())
+    }
+    fn private_frame(&mut self, now: u64, facts: Vec<Fact>) -> Result<u64> {
+        self.private_sequence += 1;
+        let frame = Frame {
+            run_id: self.session.binding.deployment.clone(),
+            identity: self.session.binding.contract.identity.clone(),
+            source: PRIVATE_SOURCE.into(),
+            sequence: self.private_sequence,
+            receive_ns: now,
+            wall_time_ns: now,
+            exchange_time_ns: None,
+            evidence_hash: crate::hash(
+                format!("{PRIVATE_SOURCE}:{}:{now}", self.private_sequence).as_bytes(),
+            ),
+            facts,
+            delivered: None,
+            continuous: None,
+        };
+        let seq = self.session.canonical(&mut self.engine, frame, now)?;
+        self.session
+            .transport_at(&mut self.engine, true, now, now)?;
+        Ok(seq)
+    }
+    fn health(&mut self, now: u64) -> Result<()> {
+        let state = self.engine.state();
+        let ttl = state.config.safety_policy.health_ttl_ms * 1_000_000;
+        let mark = state
+            .official_mark
+            .as_ref()
+            .ok_or("no mark for account health")?
+            .price_atoms;
+        let wealth = state
+            .ledger
+            .trading_wealth(mark, state.config.contract.money_decimals)?;
+        let equity = wealth.max(0);
+        self.facts_version += 1;
+        let until = now + ttl;
+        let health = AccountHealth {
+            observed_ns: now,
+            valid_until_ns: until,
+            mark_price: mark,
+            equity,
+            free_margin: equity,
+            position_equity: None,
+            reconciled_position: state.ledger.position,
+            facts_version: self.facts_version,
+            public_valid_until_ns: until,
+            private_valid_until_ns: until,
+            strategy_valid_until_ns: until,
+            transport_valid_until_ns: until,
+            book_epoch: state.book.epoch,
+            book_sequence: state.book.sequence,
+        };
+        self.engine.apply(Event::Health(health))?;
+        Ok(())
+    }
+    fn next_id(&self) -> u64 {
+        self.engine
+            .state()
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            + 1
+    }
+    fn note_decision(&mut self) {
+        if let Some(last) = &self.engine.state().last_continuous {
+            let key = format!("{:?}", last.decision.choice);
+            let key = key.split('(').next().unwrap_or("").to_owned()
+                + match &last.decision.choice {
+                    mm_core::joint::qvi::Choice::Intervene(id) => {
+                        if id.starts_with("post") {
+                            ":post"
+                        } else if id.starts_with("cancel") {
+                            ":cancel"
+                        } else {
+                            ":other"
+                        }
+                    }
+                    _ => "",
+                };
+            count(&mut self.stats.choices, &key);
+        }
+    }
+}
+
+/// Run every scheduled task the engine has at `now` that the replay can
+/// serve; submitted commands go to `venue`.
+fn service(
+    r: &mut ReleaseState,
+    venue: &mut Venue,
+    clock: &mut Clock,
+    commands: &mut BTreeMap<String, u64>,
+) -> Result<()> {
+    let mut last_decide = false;
+    for _ in 0..32 {
+        let now = clock.now;
+        if r.engine.state().recovery.is_none() {
+            if r.engine.state().book.invalid.is_none() && r.engine.state().official_mark.is_some() {
+                r.bootstrap(now)?;
+            } else {
+                return Ok(());
+            }
+        }
+        let id = r.next_id();
+        let safety = r
+            .engine
+            .state()
+            .commands
+            .keys()
+            .copied()
+            .find(|c| r.engine.state().safety_sendable(*c, now));
+        let work = match safety {
+            Some(command_id) => Work::Submit { command_id },
+            None => match r.engine.next_work(now, id) {
+                Ok(w) => w,
+                Err(e) => {
+                    count(&mut r.stats.refused, &format!("next_work: {e}"));
+                    return Ok(());
+                }
+            },
+        };
+        let name = format!("{work:?}");
+        count(
+            &mut r.stats.work,
+            name.split([' ', '{', '(']).next().unwrap_or(""),
+        );
+        match work {
+            Work::Submit { command_id } => {
+                let command =
+                    match r
+                        .engine
+                        .take_command(command_id, now, ReleaseState::accounting(now))
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            count(&mut r.stats.refused, &format!("take_command: {e}"));
+                            return Ok(());
+                        }
+                    };
+                let lot = r.engine.state().config.contract.units().lot;
+                let tick = r.engine.state().config.contract.units().tick;
+                let scale_price = |price: i64| -> Result<i64> {
+                    price
+                        .checked_mul(tick)
+                        .ok_or_else(|| "simulated command price overflow".into())
+                };
+                let scale_quantity = |lots: i64| -> Result<i64> {
+                    lots.checked_mul(lot)
+                        .ok_or_else(|| "simulated command quantity overflow".into())
+                };
+                let arrival = match command.action {
+                    Action::Post {
+                        key,
+                        side,
+                        price,
+                        lots,
+                    } => Arrival::Post {
+                        command_id,
+                        order_id: key.id,
+                        side,
+                        price: scale_price(price)?,
+                        total: scale_quantity(lots)?,
+                    },
+                    Action::Cancel { key } => Arrival::Cancel {
+                        command_id,
+                        order_id: key.id,
+                    },
+                    Action::Amend {
+                        key,
+                        price,
+                        total_lots,
+                        ..
+                    } => Arrival::Amend {
+                        command_id,
+                        order_id: key.id,
+                        price: scale_price(price)?,
+                        total: scale_quantity(total_lots)?,
+                    },
+                    Action::Reduce { side, lots, limit } => Arrival::Reduce {
+                        command_id,
+                        side,
+                        total: scale_quantity(lots)?,
+                        limit: limit.map(scale_price).transpose()?,
+                    },
+                };
+                let kind = match &arrival {
+                    Arrival::Post { .. } => "post",
+                    Arrival::Cancel { .. } => "cancel",
+                    Arrival::Amend { .. } => "amend",
+                    Arrival::Reduce { .. } => "reduce",
+                };
+                count(commands, kind);
+                venue.submit(now, arrival)?;
+                clock.tick();
+            }
+            Work::RefreshHealth => {
+                if r.engine
+                    .state()
+                    .commands
+                    .values()
+                    .any(|c| matches!(c.status, CommandStatus::Attempted | CommandStatus::Unknown))
+                {
+                    return Ok(());
+                }
+                if let Err(e) = r.health(now) {
+                    count(&mut r.stats.refused, &format!("health: {e}"));
+                    return Ok(());
+                }
+                clock.tick();
+            }
+            Work::RenewDeadman => {
+                if let Err(e) = r.engine.apply(Event::DeadmanRequested { now_ns: now }) {
+                    count(&mut r.stats.refused, &format!("deadman: {e}"));
+                    return Ok(());
+                }
+                let generation = r
+                    .engine
+                    .state()
+                    .safety
+                    .renewal
+                    .as_ref()
+                    .map_or(0, |x| x.generation);
+                let countdown_ms = r.engine.state().config.safety_policy.countdown_ms;
+                r.engine.apply(Event::DeadmanConfirmed {
+                    now_ns: now,
+                    generation,
+                    countdown_ms,
+                })?;
+                clock.tick();
+            }
+            Work::ExpireUnsent { at_ns } => {
+                r.engine.apply(Event::ExpireUnsent { now_ns: at_ns })?;
+            }
+            Work::Withdraw { command_id } => {
+                r.engine.apply(Event::WithdrawUnsent {
+                    command_id,
+                    now_ns: now,
+                })?;
+            }
+            Work::Emergency { ref plan, ref exit } if !plan.commands.is_empty() => {
+                r.engine.apply(Event::SafeExit {
+                    exit: exit.clone(),
+                    plan: plan.clone(),
+                    now_ns: now,
+                    expires_ns: now + 3_000_000_000,
+                })?;
+            }
+            Work::FinishSession => {
+                r.engine.apply(Event::CompleteSession)?;
+            }
+            Work::DecideContinuous { .. } => {
+                if last_decide {
+                    return Ok(());
+                }
+                last_decide = true;
+                let before = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
+                r.session.tick_model(&mut r.engine, now)?;
+                clock.tick();
+                let after = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
+                if before != after {
+                    r.stats.decisions += 1;
+                    r.note_decision();
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+/// The replay's strictly increasing clock (receive nanoseconds).
+struct Clock {
+    now: u64,
+}
+impl Clock {
+    fn at(&mut self, t: u64) -> u64 {
+        self.now = t.max(self.now + 1_000);
+        self.now
+    }
+    fn tick(&mut self) {
+        self.now += 1_000;
+    }
+}
+
+/// Deliver the release's due reports through the session's canonical entry.
+fn deliver_release(
+    r: &mut ReleaseState,
+    venue: &mut Venue,
+    clock: &mut Clock,
+    until: u64,
+    commands: &mut BTreeMap<String, u64>,
+) -> Result<()> {
+    loop {
+        let Some(t) = venue.next_event() else { break };
+        if t > until {
+            break;
+        }
+        clock.at(t);
+        let book = r.engine.state().book.clone();
+        venue.arrive(t, &book)?;
+        for (_, report) in venue.due(t) {
+            let now = clock.at(t);
+            let symbol = r.engine.state().config.contract.identity.instrument.clone();
+            let fact = match report {
+                Report::Fill {
+                    order_id,
+                    trade_id,
+                    side,
+                    quantity,
+                    price,
+                    fee,
+                    fee_residual,
+                } => Fact::Fill {
+                    order_id,
+                    trade: mm_core::ledger::Trade {
+                        symbol,
+                        id: trade_id,
+                        side: i64::from(side),
+                        quantity,
+                        price,
+                        fee: Some(fee),
+                        fee_residual,
+                    },
+                },
+                Report::Receipt(receipt) => Fact::Receipt(receipt),
+            };
+            r.private_frame(now, vec![fact])?;
+            clock.tick();
+            let decided = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
+            service(r, venue, clock, commands)?;
+            let _ = decided;
+        }
+    }
+    Ok(())
+}
+
+fn deliver_fixed(
+    f: &mut Fixed,
+    venue: &mut Venue,
+    book: &mm_core::facts::Book,
+    until: u64,
+) -> Result<()> {
+    loop {
+        let Some(t) = venue.next_event() else { break };
+        if t > until {
+            break;
+        }
+        venue.arrive(t, book)?;
+        for (_, report) in venue.due(t) {
+            match report {
+                Report::Fill { side, quantity, .. } => f.position += i64::from(side) * quantity,
+                Report::Receipt(receipt) => {
+                    if receipt.terminal || !receipt.accepted {
+                        for s in &mut f.side {
+                            if s.is_some_and(|(id, _, _)| id == receipt.command_id) {
+                                *s = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The fixed-spread rule: one order per side at the touch while the
+/// inventory has room; an order no longer at the touch is cancelled.
+/// Commands carry the order id as their id.
+fn fixed_rule(
+    f: &mut Fixed,
+    venue: &mut Venue,
+    book: &mm_core::facts::Book,
+    now: u64,
+    lots: i64,
+    max_inventory: i64,
+    commands: &mut BTreeMap<String, u64>,
+) -> Result<()> {
+    if book.invalid.is_some() {
+        return Ok(());
+    }
+    let (Some((&bid, _)), Some((&ask, _))) =
+        (book.bids.last_key_value(), book.asks.first_key_value())
+    else {
+        return Ok(());
+    };
+    // Fills not yet reported cannot be known; the venue's resting set is not read.
+    for (i, side) in [(0usize, 1i8), (1, -1)] {
+        let touch = if side > 0 { bid } else { ask };
+        match f.side[i] {
+            None => {
+                let after = f.position + i64::from(side) * lots;
+                if after.abs() <= max_inventory {
+                    f.next_id += 1;
+                    let id = f.next_id;
+                    venue.submit(
+                        now,
+                        Arrival::Post {
+                            command_id: id,
+                            order_id: id,
+                            side,
+                            price: touch,
+                            total: lots,
+                        },
+                    )?;
+                    count(commands, "post");
+                    f.side[i] = Some((id, touch, false));
+                }
+            }
+            Some((id, price, false)) if price != touch => {
+                venue.submit(
+                    now,
+                    Arrival::Cancel {
+                        command_id: id,
+                        order_id: id,
+                    },
+                )?;
+                count(commands, "cancel");
+                f.side[i] = Some((id, price, true));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Paired {
+    pub a: String,
+    pub b: String,
+    pub queue: QueueBound,
+    pub blocks: usize,
+    pub per_hour_usdc: f64,
+    /// Widest 95 % circular block bootstrap interval of the per-hour
+    /// difference over the block lengths.
+    pub per_hour_95: Option<(f64, f64)>,
+    pub by_block_length: BTreeMap<usize, Option<(f64, f64)>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report_ {
+    pub options: Options,
+    pub release_artifact_hash: Option<String>,
+    pub seconds_replayed: f64,
+    pub public_records: u64,
+    pub market_records: u64,
+    pub runs: Vec<RunReport>,
+    pub paired: Vec<Paired>,
+    pub reader: crate::binance_recording::ReaderReport,
+    pub market_refused: BTreeMap<String, u64>,
+    pub assumptions: Vec<String>,
+}
+pub type SimReport = Report_;
+
+/// The whole replay: the release (if given) and the fixed-spread baseline
+/// under each queue bound, the no-trade baseline, on one pass over the
+/// recording.
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    binding: Binding,
+    mut config: Config,
+    release: Option<ModelRelease>,
+    gate: Option<mm_core::joint::adverse_selection::GateTable>,
+    options: Options,
+    public: impl std::io::BufRead,
+    market: impl std::io::BufRead,
+    symbol: &str,
+    scratch: &std::path::Path,
+) -> Result<SimReport> {
+    options.validate()?;
+    let mut binding = binding;
+    if let Some(r) = &release {
+        config.contract = r
+            .program
+            .contract
+            .clone()
+            .ok_or("release program without a contract")?;
+        binding.contract = config.contract.clone();
+    }
+    if let Some(g) = gate {
+        config.fee_gate.adverse_selection = Some(g);
+    }
+    let contract = ContractSpec::from_contract(&config.contract)?;
+    let units = config.contract.units().clone();
+    let lot = units.lot;
+    let usdc = 10f64.powi(i32::from(config.contract.money_decimals));
+    std::fs::create_dir(scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+    let _scratch = tempdir::Dir(scratch.to_path_buf());
+    // The market session: the production book every baseline reads.
+    let mut market_engine = Engine::create(&scratch.join("market.wal"), config.clone(), 1 << 26)?;
+    market_engine.set_journal_maximum_bytes(u64::MAX / 4)?;
+    market_engine.set_group_commit(Some(mm_core::journal::GroupCommit {
+        maximum_records: 65536,
+        maximum_bytes: 64 << 20,
+        maximum_age: std::time::Duration::from_secs(3600),
+    }))?;
+    let mut market_session = Session::new(binding.clone(), &market_engine, Default::default())?;
+    let mut runs: Vec<Run> = vec![];
+    for (i, &queue) in options.queues.iter().enumerate() {
+        if let Some(r) = &release {
+            let variants = std::iter::once(("release", None)).chain(
+                options
+                    .release_recovery
+                    .clone()
+                    .map(|c| ("release_with_recovery", Some(c))),
+            );
+            for (j, (name, recovery)) in variants.enumerate() {
+                let mut r = r.clone();
+                if recovery.is_some() {
+                    r.recovery = recovery.clone();
+                }
+                let mut state = ReleaseState::new(
+                    binding.clone(),
+                    config.clone(),
+                    r,
+                    &scratch.join(format!("release-{i}-{j}")),
+                )?;
+                state.stats.recovery = recovery;
+                runs.push(Run {
+                    name: name.into(),
+                    venue: Venue::new(queue, contract.clone(), &options)?,
+                    kind: Kind::Release(Box::new(state)),
+                    tracker: None,
+                    commands: BTreeMap::new(),
+                });
+            }
+        }
+        runs.push(Run {
+            name: "fixed_spread".into(),
+            venue: Venue::new(queue, contract.clone(), &options)?,
+            kind: Kind::Fixed(Fixed::default()),
+            tracker: None,
+            commands: BTreeMap::new(),
+        });
+    }
+    let fixed_lots = options
+        .fixed_lots
+        .checked_mul(lot)
+        .ok_or("fixed-spread quantity overflow")?;
+    let fixed_max = options
+        .fixed_maximum_inventory_lots
+        .checked_mul(lot)
+        .ok_or("fixed-spread inventory overflow")?;
+    let mut reader = Reader::new(public, market, symbol);
+    let mut clocks: Vec<Clock> = runs.iter().map(|_| Clock { now: 0 }).collect();
+    let mut market_refused = BTreeMap::new();
+    let mut last_valid_book: Option<mm_core::facts::Book> = None;
+    let mut last_trade = 0u64;
+    let mut start = None;
+    let mut last_t = 0u64;
+    let mut public_records = 0u64;
+    let mut market_records = 0u64;
+    loop {
+        let invalid = market_engine.state().book.invalid.is_some();
+        let Some(record) = reader.next(invalid)? else {
+            break;
+        };
+        match record {
+            Record::Public {
+                source,
+                raw,
+                receive_ns,
+            } => {
+                match source {
+                    Source::Public => public_records += 1,
+                    Source::Market => market_records += 1,
+                }
+                let t = receive_ns;
+                last_t = t;
+                let start_t = *start.get_or_insert(t);
+                // The production book for the baselines.
+                if let Err(e) = market_session.public_at(&mut market_engine, &raw, t, t) {
+                    count(&mut market_refused, &e);
+                }
+                let book = market_engine.state().book.clone();
+                if book.invalid.is_none() && book.coverage.is_some() {
+                    last_valid_book = Some(book.clone());
+                }
+                // A new public trade (one aggregate trade per frame).
+                let trade = market_engine
+                    .state()
+                    .last_public_trade
+                    .clone()
+                    .filter(|p| p.trade_id > last_trade);
+                let trade = trade.map(|p| {
+                    last_trade = p.trade_id;
+                    let quantity = crate::protocol::AggTrade::parse(&raw)
+                        .ok()
+                        .and_then(|a| a.normal_quantity)
+                        .map(|n| {
+                            let d = i32::from(units.quantity_decimals) - i32::from(n.scale);
+                            if d >= 0 {
+                                n.atoms * 10i128.pow(d as u32)
+                            } else {
+                                n.atoms / 10i128.pow((-d) as u32)
+                            }
+                        })
+                        .and_then(|q| i64::try_from(q).ok())
+                        .unwrap_or(p.quantity);
+                    (if p.side > 0 { 1i8 } else { -1 }, p.price, quantity)
+                });
+                for (run, clock) in runs.iter_mut().zip(clocks.iter_mut()) {
+                    let tracker = run
+                        .tracker
+                        .get_or_insert_with(|| Tracker::new(start_t, options.block_ms * 1_000_000));
+                    match &mut run.kind {
+                        Kind::Release(r) => {
+                            deliver_release(
+                                r,
+                                &mut run.venue,
+                                clock,
+                                t.saturating_sub(1),
+                                &mut run.commands,
+                            )?;
+                            let now = clock.at(t);
+                            // The private connection's keepalive (the
+                            // service's user-data stream stays open).
+                            if now >= r.private_transport_ns + 1_000_000_000 {
+                                r.session.transport_at(&mut r.engine, true, now, now)?;
+                                r.private_transport_ns = now;
+                            }
+                            service(r, &mut run.venue, clock, &mut run.commands)?;
+                            let now = clock.at(now);
+                            let before =
+                                r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
+                            if let Err(e) = r.session.public_at(&mut r.engine, &raw, now, now) {
+                                count(&mut r.stats.refused, &format!("public: {e}"));
+                            }
+                            let after = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
+                            if before != after {
+                                r.stats.decisions += 1;
+                                r.note_decision();
+                            }
+                            if r.stats.fault_after_s.is_none()
+                                && r.engine.state().model_fault.is_some()
+                            {
+                                r.stats.fault_after_s = Some((now - start_t) as f64 * 1e-9);
+                            }
+                            let own_book = r.engine.state().book.clone();
+                            if let Some((taker, price, q)) = trade {
+                                run.venue.trade(now, taker, price, q)?;
+                            }
+                            run.venue.cross(now, &own_book)?;
+                            clock.tick();
+                            service(r, &mut run.venue, clock, &mut run.commands)?;
+                            tracker.observe(t, &run.venue, mid2(&own_book), lot, usdc)?;
+                        }
+                        Kind::Fixed(f) => {
+                            deliver_fixed(f, &mut run.venue, &book, t.saturating_sub(1))?;
+                            if let Some((taker, price, q)) = trade {
+                                run.venue.trade(t, taker, price, q)?;
+                            }
+                            run.venue.cross(t, &book)?;
+                            fixed_rule(
+                                f,
+                                &mut run.venue,
+                                &book,
+                                t,
+                                fixed_lots,
+                                fixed_max,
+                                &mut run.commands,
+                            )?;
+                            tracker.observe(t, &run.venue, mid2(&book), lot, usdc)?;
+                        }
+                    }
+                }
+            }
+            Record::Disconnect { .. } => {
+                market_session.disconnect(&mut market_engine, false)?;
+                for run in &mut runs {
+                    if let Kind::Release(r) = &mut run.kind {
+                        r.session.disconnect(&mut r.engine, false)?;
+                    }
+                }
+            }
+            Record::MarketGap { receive_ns, reason } => {
+                count(&mut market_refused, &format!("market_gap_{reason}"));
+                for (run, clock) in runs.iter_mut().zip(clocks.iter_mut()) {
+                    if let Kind::Release(r) = &mut run.kind
+                        && r.engine.state().continuous_state.is_some()
+                    {
+                        let now = clock.at(receive_ns);
+                        r.engine.apply(Event::ModelUnavailable {
+                            reason: format!("recorded_market_gap:{reason}"),
+                            now_ns: now,
+                        })?;
+                    }
+                }
+            }
+        }
+    }
+    let start = start.ok_or("empty recording")?;
+    let close_book = last_valid_book.ok_or("no valid book in the recording")?;
+    let mut reports = vec![];
+    for run in &mut runs {
+        // Reports still in flight reach the venue's account already; the
+        // position is the venue's.
+        let tracker = run
+            .tracker
+            .get_or_insert_with(|| Tracker::new(start, options.block_ms * 1_000_000));
+        let m2 = mid2(&close_book);
+        tracker.observe(last_t, &run.venue, m2, lot, usdc)?;
+        *tracker.time_at.entry(tracker.last_pos).or_default() += last_t - tracker.last_t;
+        let before = run.venue.wealth(m2)?.unwrap_or(0);
+        let (close, covered) = liquidation(
+            &close_book,
+            &contract,
+            run.venue.position(),
+            options.taker_fee_millibp,
+        )?;
+        let marked_close = close
+            + contract.notional_atoms(
+                i128::from(m2.unwrap_or(0)),
+                i128::from(run.venue.position()),
+            )? / -2;
+        let net = run.venue.cash()? + close;
+        let mut blocks = tracker.blocks.clone();
+        let tail = (before - tracker.last_wealth) as f64 / usdc + marked_close as f64 / usdc;
+        if let Some(b) = blocks.last_mut() {
+            *b += tail;
+        } else {
+            blocks.push(tail);
+        }
+        let total: u64 = tracker.time_at.values().sum();
+        let release = match &mut run.kind {
+            Kind::Release(r) => {
+                let state = r.engine.state();
+                let mut stats = r.stats.clone();
+                stats.engine_wealth_usdc = state.official_mark.as_ref().and_then(|m| {
+                    state
+                        .ledger
+                        .trading_wealth(m.price_atoms, state.config.contract.money_decimals)
+                        .ok()
+                        .map(|w| (w - state.config.initial_cash) as f64 / usdc)
+                });
+                stats.engine_position_lots = state.ledger.position as f64 / lot as f64;
+                stats.halts = state.halted.iter().cloned().collect();
+                stats.model_fault = state.model_fault.clone();
+                stats.model_outages = state.model_outages;
+                Some(stats)
+            }
+            Kind::Fixed(_) => None,
+        };
+        reports.push(RunReport {
+            strategy: run.name.clone(),
+            queue: run.venue.queue,
+            net_usdc: net as f64 / usdc,
+            net_before_close_usdc: before as f64 / usdc,
+            close_usdc: marked_close as f64 / usdc,
+            close_covered: covered,
+            fees_usdc: run.venue.fees_fine()? as f64 / 1e18,
+            maker_fills: run.venue.maker_fills,
+            taker_fills: run.venue.taker_fills,
+            volume_lots: run.venue.volume as f64 / lot as f64,
+            rejected_posts: run.venue.rejected_posts,
+            final_position_lots: run.venue.position() as f64 / lot as f64,
+            inventory_time_share: tracker
+                .time_at
+                .iter()
+                .map(|(k, v)| ((k / lot).to_string(), *v as f64 / total.max(1) as f64))
+                .collect(),
+            inventory_path: tracker.path.clone(),
+            hourly_wealth_usdc: tracker.hourly.clone(),
+            blocks,
+            commands: run.commands.clone(),
+            release,
+        });
+    }
+    // No trade: zero in every block, by construction.
+    let nblocks = reports.iter().map(|r| r.blocks.len()).max().unwrap_or(0);
+    for &queue in &options.queues {
+        reports.push(RunReport {
+            strategy: "no_trade".into(),
+            queue,
+            blocks: vec![0.0; nblocks],
+            close_covered: true,
+            ..Default::default()
+        });
+    }
+    let blocks_per_hour = 3_600_000.0 / options.block_ms as f64;
+    let mut paired = vec![];
+    for &queue in &options.queues {
+        let find = |s: &str| reports.iter().find(|r| r.strategy == s && r.queue == queue);
+        let pairs = [
+            ("release", "no_trade"),
+            ("release", "fixed_spread"),
+            ("release_with_recovery", "no_trade"),
+            ("release_with_recovery", "fixed_spread"),
+            ("fixed_spread", "no_trade"),
+        ];
+        for (a, b) in pairs {
+            let (Some(ra), Some(rb)) = (find(a), find(b)) else {
+                continue;
+            };
+            let n = ra.blocks.len().min(rb.blocks.len());
+            let diff: Vec<f64> = (0..n).map(|i| ra.blocks[i] - rb.blocks[i]).collect();
+            let mean = diff.iter().sum::<f64>() / n.max(1) as f64;
+            let mut by = BTreeMap::new();
+            let mut widest: Option<(f64, f64)> = None;
+            for &l in &options.bootstrap_block_lengths {
+                let ci = crate::passive_replay::circular_block_bootstrap_95(
+                    &diff,
+                    l,
+                    options.bootstrap,
+                    options.seed,
+                )
+                .map(|(lo, hi)| (lo * blocks_per_hour, hi * blocks_per_hour));
+                if let Some((lo, hi)) = ci {
+                    widest = Some(match widest {
+                        Some((a, b)) if b - a >= hi - lo => (a, b),
+                        _ => (lo, hi),
+                    });
+                }
+                by.insert(l, ci);
+            }
+            paired.push(Paired {
+                a: a.into(),
+                b: b.into(),
+                queue,
+                blocks: n,
+                per_hour_usdc: mean * blocks_per_hour,
+                per_hour_95: widest,
+                by_block_length: by,
+            });
+        }
+    }
+    Ok(Report_ {
+        options,
+        release_artifact_hash: release.as_ref().map(|r| r.artifact_hash.clone()),
+        seconds_replayed: (last_t - start) as f64 * 1e-9,
+        public_records,
+        market_records,
+        runs: reports,
+        paired,
+        reader: reader.report.clone(),
+        market_refused,
+        assumptions: vec![
+            "hypothetical own orders: no market impact; queue position bracketed by front/back".into(),
+            "account health is supplied by the replay (equity = engine ledger wealth at the mark) whenever the scheduler asks and no command is in flight; deadman renewals are confirmed at once; one complete reconciliation of an empty account at the start".into(),
+            "fees: maker and taker rates are inputs, not account rates".into(),
+            "the closing sweep takes the last valid book at the end with the taker fee".into(),
+            "public data cannot identify own queue position, cancel races or actual fees; a restricted live experiment is needed (FINAL_SYSTEM_DESIGN 16.4)".into(),
+        ],
+    })
+}
+
+/// The same production replay fed by a deterministic high-frequency market
+/// generated from the simulation process. The generated Binance frames cross
+/// the ordinary recording reader and production session before any decision.
+#[derive(Debug, Clone, Serialize)]
+pub struct GeneratedReport {
+    pub generator: mm_sim::recording::Report,
+    pub public_sha256: String,
+    pub market_sha256: String,
+    pub simulation: SimReport,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_generated(
+    binding: Binding,
+    config: Config,
+    release: Option<ModelRelease>,
+    gate: Option<mm_core::joint::adverse_selection::GateTable>,
+    options: Options,
+    generated: &mm_sim::recording::Spec,
+    symbol: &str,
+    scratch: &std::path::Path,
+) -> Result<GeneratedReport> {
+    let release_contract = release
+        .as_ref()
+        .and_then(|r| r.program.contract.as_ref())
+        .unwrap_or(&config.contract);
+    if generated.units != *release_contract.units() {
+        return Err("generated market units differ from the effective service contract".into());
+    }
+    let recording = mm_sim::recording::generate(generated, symbol)?;
+    let public_sha256 = crate::hash(&recording.public);
+    let market_sha256 = crate::hash(&recording.market);
+    let generator = recording.report;
+    let simulation = run(
+        binding,
+        config,
+        release,
+        gate,
+        options,
+        std::io::Cursor::new(recording.public),
+        std::io::Cursor::new(recording.market),
+        symbol,
+        scratch,
+    )?;
+    Ok(GeneratedReport {
+        generator,
+        public_sha256,
+        market_sha256,
+        simulation,
+    })
+}

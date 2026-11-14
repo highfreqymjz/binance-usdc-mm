@@ -1,10 +1,11 @@
-//! Compile calibrated neutral model programs without loading a venue adapter.
+//! Run offline model diagnostic jobs without loading a venue adapter.
 use std::io::{Read, Write};
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() != 5 {
         return Err(
-            "usage: core-model <compile|job> <input.json> <new-output.json> <maximum-bytes>".into(),
+            "usage: core-model <compile-diagnostic|job> <input.json> <new-output.json> <maximum-bytes>"
+                .into(),
         );
     }
     let limit: u64 = args[4].parse().map_err(|_| "invalid input byte limit")?;
@@ -21,10 +22,14 @@ fn run() -> Result<(), String> {
         return Err("model program exceeds byte budget".into());
     }
     let compiled = match args[1].as_str() {
-        "compile" => {
+        "compile-diagnostic" => {
             let program: mm_core::joint::compile::Program =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            serde_json::to_value(program.compile()?).map_err(|e| e.to_string())?
+            serde_json::json!({
+                "purpose": "diagnostic_only",
+                "publishable": false,
+                "compiled": program.compile().map_err(|e| e.to_string())?,
+            })
         }
         "job" => {
             let job: mm_core::joint::job::Job =

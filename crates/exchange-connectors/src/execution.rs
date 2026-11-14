@@ -124,10 +124,7 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
             if !caps.cancel {
                 return Err("cancel capability missing".into());
             }
-            p.insert(
-                "origClientOrderId".into(),
-                binding.client_id(key.id)?,
-            );
+            p.insert("origClientOrderId".into(), binding.client_id(key.id)?);
             p.insert(
                 "symbol".into(),
                 binding.contract.identity.instrument.clone(),
@@ -143,10 +140,7 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
             if !caps.post_only {
                 return Err("post-only capability missing".into());
             }
-            p.insert(
-                "newClientOrderId".into(),
-                binding.client_id(key.id)?,
-            );
+            p.insert("newClientOrderId".into(), binding.client_id(key.id)?);
             p.insert("type".into(), "LIMIT".into());
             p.insert("timeInForce".into(), "GTX".into());
             order_fields(&mut p, binding, *side, qty(*lots)?, Some(price(*limit)?));
@@ -162,10 +156,7 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
                 return Err("amend capability missing".into());
             }
             let order = state.orders.get(&key.id).ok_or("missing amend order")?;
-            p.insert(
-                "origClientOrderId".into(),
-                binding.client_id(key.id)?,
-            );
+            p.insert("origClientOrderId".into(), binding.client_id(key.id)?);
             order_fields(
                 &mut p,
                 binding,
@@ -181,10 +172,7 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
             {
                 return Err("reduce capability missing".into());
             }
-            p.insert(
-                "newClientOrderId".into(),
-                binding.client_id(command.id)?,
-            );
+            p.insert("newClientOrderId".into(), binding.client_id(command.id)?);
             p.insert("reduceOnly".into(), "true".into());
             p.insert(
                 "type".into(),
@@ -220,11 +208,14 @@ fn order_fields(
     qty: String,
     price: Option<String>,
 ) {
-    p.insert("side".into(), match side {
-        1 => "BUY",
-        _ => "SELL",
-    }
-    .into());
+    p.insert(
+        "side".into(),
+        match side {
+            1 => "BUY",
+            _ => "SELL",
+        }
+        .into(),
+    );
     p.insert("symbol".into(), b.contract.identity.instrument.clone());
     p.insert("quantity".into(), qty);
     if let Some(price) = price {

@@ -28,9 +28,6 @@ fn money_text(v: &Value) -> Result<String> {
         _ => Err("missing account money field".into()),
     }
 }
-fn money(v: &Value, scale: u8) -> Result<i128> {
-    mm_core::wide_atoms(&money_text(v)?, scale)
-}
 /// A wallet amount in money atoms, rounded to the nearest atom when the
 /// venue reports more decimals (neither venue documents a precision for
 /// these fields), and the atoms of tolerance that adds: 1 when rounded.

@@ -1,7 +1,7 @@
 //! USDⓈ-M wire contracts. No account mutations or networking.
+pub use mm_core::{Result, Units, atoms, wide_atoms};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-pub use mm_core::{Result, Units, atoms, wide_atoms};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DepthSnapshot {
     #[serde(rename = "lastUpdateId")]

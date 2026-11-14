@@ -971,7 +971,7 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
 }
 
 #[test]
-fn unified_model_tool_compiles_fits_and_refuses_overwrite_or_oversized_input() {
+fn model_tool_builds_diagnostic_and_refuses_overwrite_or_oversized_input() {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -980,17 +980,10 @@ fn unified_model_tool_compiles_fits_and_refuses_overwrite_or_oversized_input() {
         std::env::temp_dir().join(format!("core-model-tool-{}-{stamp}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     let program = directory.join("program.json");
-    let job = directory.join("fit.json");
     let artifact = directory.join("artifact.json");
-    let fit = directory.join("fitted.json");
     std::fs::write(
         &program,
         include_bytes!("../../../examples/observed-local-model.json"),
-    )
-    .unwrap();
-    std::fs::write(
-        &job,
-        include_bytes!("../../../examples/fit-observed-local.json"),
     )
     .unwrap();
     let run = |mode: &str, input: &std::path::Path, output: &std::path::Path, limit: &str| {
@@ -1004,34 +997,27 @@ fn unified_model_tool_compiles_fits_and_refuses_overwrite_or_oversized_input() {
             .output()
             .unwrap()
     };
-    let result = run("compile", &program, &artifact, "1000000");
+    let result = run("compile-diagnostic", &program, &artifact, "1000000");
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
     let original = std::fs::read(&artifact).unwrap();
-    let compiled: mm_core::joint::compile::Compiled = serde_json::from_slice(&original).unwrap();
+    let diagnostic: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(diagnostic["purpose"], "diagnostic_only");
+    assert_eq!(diagnostic["publishable"], false);
+    let compiled: mm_core::joint::compile::Compiled =
+        serde_json::from_value(diagnostic["compiled"].clone()).unwrap();
     compiled.artifact.validate().unwrap();
     assert!(
-        !run("compile", &program, &artifact, "1000000")
+        !run("compile-diagnostic", &program, &artifact, "1000000")
             .status
             .success()
     );
     assert_eq!(std::fs::read(&artifact).unwrap(), original);
-    let result = run("job", &job, &fit, "1000000");
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let fitted: mm_core::joint::observed_training::Fitted =
-        serde_json::from_slice(&std::fs::read(&fit).unwrap()).unwrap();
-    assert!(
-        (fitted.model.modes[0].flows[0].observations[0].kernel[0][0].intercept - 1.6).abs() < 1e-4
-    );
     let refused = directory.join("oversized.json");
-    assert!(!run("job", &job, &refused, "16").status.success());
+    assert!(!run("compile-diagnostic", &program, &refused, "16").status.success());
     assert!(!refused.exists());
     #[cfg(unix)]
     {

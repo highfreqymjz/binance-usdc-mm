@@ -38,12 +38,6 @@ pub fn deadman_request(binding: &Binding, countdown_ms: u64) -> Result<WireReque
         parameters,
     })
 }
-fn iso_ns(v: &serde_json::Value) -> Result<i128> {
-    let s = v.as_str().ok_or("missing server time")?;
-    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-        .map(|t| t.unix_timestamp_nanos())
-        .map_err(|_| "invalid server time".into())
-}
 pub fn validate_deadman_response(
     binding: &Binding,
     countdown_ms: u64,
@@ -785,7 +779,7 @@ mod async_tests {
                     .unwrap()
                     .len();
                 let _ = sender.send(Ok(Response {
-                            complete: rows == durable_before + 1,
+                    complete: rows == durable_before + 1,
                     status: 200,
                     body: vec![],
                     retry_after_seconds: None,

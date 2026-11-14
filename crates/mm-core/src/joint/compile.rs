@@ -423,6 +423,7 @@ pub struct ErrorEstimation {
     pub structural: Estimate,
     pub event_tail: Estimate,
 }
+
 /// Largest |base − other| over `points` at every slice time of `base`:
 /// [`qvi::largest_value_change`] without the same-model requirement, for a
 /// comparison model that differs from the base only where the comparison

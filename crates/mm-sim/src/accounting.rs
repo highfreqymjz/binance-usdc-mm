@@ -16,12 +16,12 @@
 //! window, for the upper bound on the drawdown only).
 
 use crate::book::{Book, Side};
+use mm_core::{RESIDUAL_DECIMALS, Result, Units};
 use mm_core::{
     contracts::FEE_RATE_DENOMINATOR,
     ledger::{Ledger, Trade},
 };
 use serde::{Deserialize, Serialize};
-use mm_core::{RESIDUAL_DECIMALS, Result, Units};
 
 /// How simulated ticks and lots map to the contract's decimal units.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +33,15 @@ pub struct ContractSpec {
     pub tick_atoms: i64,
     pub lot_atoms: i64,
     pub money_decimals: u8,
+    /// Linear contract multiplier applied to price × quantity.
+    #[serde(default = "one")]
+    pub multiplier_numerator: i128,
+    #[serde(default = "one")]
+    pub multiplier_denominator: i128,
+}
+
+fn one() -> i128 {
+    1
 }
 
 impl ContractSpec {
@@ -46,9 +55,26 @@ impl ContractSpec {
             tick_atoms: 1,
             lot_atoms: 1,
             money_decimals: 6,
+            multiplier_numerator: 1,
+            multiplier_denominator: 1,
         }
     }
-    fn units(&self) -> Units {
+    pub fn from_contract(contract: &mm_core::contracts::Contract) -> Result<Self> {
+        let units = contract.units();
+        let out = Self {
+            symbol: contract.identity.instrument.clone(),
+            price_decimals: units.price_decimals,
+            quantity_decimals: units.quantity_decimals,
+            tick_atoms: units.tick,
+            lot_atoms: units.lot,
+            money_decimals: contract.money_decimals,
+            multiplier_numerator: contract.multiplier_numerator,
+            multiplier_denominator: contract.multiplier_denominator,
+        };
+        out.multiplier()?;
+        Ok(out)
+    }
+    pub fn units(&self) -> Units {
         Units {
             price_decimals: self.price_decimals,
             quantity_decimals: self.quantity_decimals,
@@ -58,19 +84,62 @@ impl ContractSpec {
     }
     /// Money atoms per (price atom x quantity atom).
     pub fn multiplier(&self) -> Result<i128> {
-        let scale = self.price_decimals + self.quantity_decimals;
-        if self.money_decimals < scale || self.money_decimals > 11 {
-            return Err("money scale must cover the notional and stay <= 11 decimals".into());
+        if self.money_decimals > RESIDUAL_DECIMALS {
+            return Err("money scale is finer than the supported residual unit".into());
         }
-        Ok(10i128.pow(u32::from(self.money_decimals - scale)))
+        if self.multiplier_numerator <= 0 || self.multiplier_denominator <= 0 {
+            return Err("contract multiplier must be positive".into());
+        }
+        let exponent = i32::from(self.money_decimals)
+            - i32::from(self.price_decimals)
+            - i32::from(self.quantity_decimals);
+        let (decimal_numerator, decimal_denominator) = if exponent >= 0 {
+            (
+                10i128
+                    .checked_pow(exponent as u32)
+                    .ok_or("contract multiplier scale overflow")?,
+                1,
+            )
+        } else {
+            (
+                1,
+                10i128
+                    .checked_pow((-exponent) as u32)
+                    .ok_or("contract multiplier scale overflow")?,
+            )
+        };
+        let scaled_numerator = decimal_numerator
+            .checked_mul(self.multiplier_numerator)
+            .ok_or("contract multiplier overflow")?;
+        let scaled_denominator = decimal_denominator
+            .checked_mul(self.multiplier_denominator)
+            .ok_or("contract multiplier overflow")?;
+        if scaled_numerator % scaled_denominator != 0 {
+            return Err("money scale cannot exactly represent contract notional".into());
+        }
+        let multiplier = scaled_numerator / scaled_denominator;
+        if multiplier <= 0 {
+            return Err("contract notional multiplier must be positive".into());
+        }
+        Ok(multiplier)
     }
     /// Notional in money atoms of `lots` at `price` ticks.
     pub fn notional(&self, price: i64, lots: i64) -> Result<i128> {
-        i128::from(price)
+        let price_atoms = i128::from(price)
             .checked_mul(i128::from(self.tick_atoms))
-            .and_then(|x| x.checked_mul(i128::from(lots)))
-            .and_then(|x| x.checked_mul(i128::from(self.lot_atoms)))
-            .and_then(|x| x.checked_mul(self.multiplier().ok()?))
+            .ok_or("notional overflow")?;
+        let quantity_atoms = i128::from(lots)
+            .checked_mul(i128::from(self.lot_atoms))
+            .ok_or("notional overflow")?;
+        self.notional_atoms(price_atoms, quantity_atoms)
+    }
+
+    /// Notional in money atoms from the contract's raw price and quantity atoms.
+    pub fn notional_atoms(&self, price_atoms: i128, quantity_atoms: i128) -> Result<i128> {
+        let multiplier = self.multiplier()?;
+        price_atoms
+            .checked_mul(quantity_atoms)
+            .and_then(|x| x.checked_mul(multiplier))
             .ok_or_else(|| "notional overflow".into())
     }
 }
@@ -372,6 +441,17 @@ impl Account {
     /// balance; summing individually rounded bookings can drift by many atoms.
     pub fn economic_cash(&self) -> Result<i128> {
         self.ledger.risk_cash(self.contract.money_decimals)
+    }
+
+    /// Exact fees in 10^-18 settlement-currency units, including residuals.
+    pub fn fees_fine(&self) -> Result<i128> {
+        let scale = RESIDUAL_DECIMALS
+            .checked_sub(self.contract.money_decimals)
+            .ok_or("money unit finer than the residual unit")?;
+        self.fees_atoms
+            .checked_mul(10i128.pow(u32::from(scale)))
+            .and_then(|atoms| atoms.checked_add(self.ledger.fee_residual()))
+            .ok_or_else(|| "exact fee total overflow".into())
     }
 
     /// Book a fill; returns (trade id, fee atoms, fee residual).

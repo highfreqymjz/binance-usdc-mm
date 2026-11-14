@@ -1506,7 +1506,7 @@ mod merge_tests {
         Order {
             client_id: Some(client.into()),
             exchange_order_id: exchange.into(),
-            symbol: "PF_XBTUSD".into(),
+            symbol: "BTCUSDC".into(),
             price: Some(495),
             side: 1,
             total: 1,
@@ -1670,10 +1670,9 @@ mod tests {
         );
         let (binance2, mut kstate) = fixture("binance");
         kstate.orders.insert(3, managed(false, Pending::None));
-        assert!(
-            lookup_candidates(&binance2, &kstate, &[], &[])
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            lookup_candidates(&binance2, &kstate, &[], &[]).unwrap(),
+            vec![binance2.client_id(3).unwrap()]
         );
     }
 

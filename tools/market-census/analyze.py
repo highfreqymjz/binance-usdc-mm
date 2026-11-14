@@ -2,9 +2,7 @@
 """Passive-fill (maker) edge from public trades + book snapshots. Screening, not a backtest.
 
   python3 analyze.py --data data/binance --out report.md
-  python3 analyze.py --legacy-kraken ~/Projects/kraken-census/data --until 1794412800 --out r.md
-
-Measurement (the corrected method of the 2026-11-11 Kraken study):
+Measurement:
   * touch fills: one event per TAKER ORDER (fills sharing timestamp+side, or one taker-order
     id, are merged); the resting maker at the touch is filled at the sweep's best price.
     Optimistic: assumes we were first in the queue at that price.
@@ -464,9 +462,9 @@ def gap_report(ds):
                 missing += b - a - 1
         gr = ds.gap_records.get(s, [])
         rows[s] = {"n_ids": len(ids), "holes": holes, "missing": missing,
-                   "collector_gaps": len([g for g in gr if not g.get("why", "").startswith("legacy")]),
+                   "collector_gaps": len(gr),
                    "backfilled": sum(g.get("backfilled") or 0 for g in gr),
-                   "legacy_flags": ds.legacy_flags.get(s, 0), "dupes": ds.dupes.get(s, 0),
+                   "dupes": ds.dupes.get(s, 0),
                    "trades": len(ds.trades.get(s, []))}
     return rows
 
@@ -594,14 +592,14 @@ def ts(t):
 
 
 def gap_table(G):
-    L = ["| 合约 | 成交 | 带 id | id 缺口数 | 缺失 id | 采集器缺口记录 | 回补成交（无 id） | 旧格式漏抓标记 | 去重 |",
-         "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
-    for s, g in sorted(G.items(), key=lambda kv: (-(kv[1]["missing"] + kv[1]["legacy_flags"]), kv[0])):
+    L = ["| 合约 | 成交 | 带 id | id 缺口数 | 缺失 id | 采集器缺口记录 | 回补成交（无 id） | 去重 |",
+         "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for s, g in sorted(G.items(), key=lambda kv: (-kv[1]["missing"], kv[0])):
         if g["trades"] == 0 and not g["collector_gaps"]:
             continue
-        L.append("| %s | %d | %d | %d | %d | %d | %d | %d | %d |" % (
+        L.append("| %s | %d | %d | %d | %d | %d | %d | %d |" % (
             s, g["trades"], g["n_ids"], g["holes"], g["missing"], g["collector_gaps"], g["backfilled"],
-            g["legacy_flags"], g["dupes"]))
+            g["dupes"]))
     return L
 
 
@@ -622,7 +620,6 @@ def report(R, title=None):
     span_h = (R["t1"] - R["t0"]) / 3600
     G = R["gaps"]
     tot_missing = sum(g["missing"] for g in G.values())
-    tot_flags = sum(g["legacy_flags"] for g in G.values())
     tot_cg = sum(g["collector_gaps"] for g in G.values())
     tot_ids = sum(g["n_ids"] for g in G.values())
     P("生成时间 %s；数据 %s → %s（%.1f 小时，%d 个 5 分钟块，%d 个合约，%d 笔成交，%d 个 taker 订单）。" % (
@@ -643,9 +640,7 @@ def report(R, title=None):
             tot_missing, sum(1 for g in G.values() if g["missing"]),
             ("采集器已从其他接口回补 %d 笔（无 id，已计入统计），回补数与缺失数相等时可视为已补齐。" % tot_bf) if tot_bf
             else "缺口内的成交没有进入统计。"))
-    if tot_flags:
-        warn.append("旧格式数据没有成交 id，无法做 id 连续性检查；旧采集器标记了 %d 次“一次请求 100 笔全是新成交”（说明漏抓）。" % tot_flags)
-    if tot_ids == 0 and not tot_flags:
+    if tot_ids == 0:
         warn.append("数据里没有交易所成交 id，无法检测漏抓。")
     for w in warn:
         P("- **%s**" % w)
@@ -742,7 +737,7 @@ def report(R, title=None):
     P("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in R["per_symbol"]:
         g = R["gaps"].get(r["s"], {})
-        miss = g.get("missing", 0) if g.get("n_ids") else ("标记 %d" % g.get("legacy_flags", 0) if g.get("legacy_flags") else "—")
+        miss = g.get("missing", 0) if g.get("n_ids") else "—"
         P("| %s | %d | %d | %.2f | %s | %s | %d | %s | %s |" % (r["s"], r["orders"], r["trades"], r["spread"], pm(r["gross"]),
                                                           pm(r["alt"]) if r["alt"] else "—", r["through"][0], pm(r["through"]), miss))
     P("")
@@ -783,7 +778,6 @@ def summary_json(R):
     if R.get("diag"):
         out["diag"] = R["diag"]
     out["missing_ids"] = sum(g["missing"] for g in R["gaps"].values())
-    out["legacy_flags"] = sum(g["legacy_flags"] for g in R["gaps"].values())
     return out
 
 
@@ -791,7 +785,6 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--data", help="collect.py output directory (<out>/<venue>)")
-    src.add_argument("--legacy-kraken", help="old kraken-census data/ directory (read-only)")
     ap.add_argument("--out", default="report.md")
     ap.add_argument("--json", help="also write summary numbers as JSON here")
     ap.add_argument("--fee-bp", type=float, default=2.0, help="maker fee in bp (negative = rebate)")
@@ -810,10 +803,7 @@ def main(argv=None):
     syms = set(a.symbols.split(",")) if a.symbols else None
     hz = tuple(int(x) for x in a.horizons.split(","))
     t = time.time()
-    if a.legacy_kraken:
-        ds = dsmod.load_legacy_kraken(a.legacy_kraken, a.until, syms)
-    else:
-        ds = dsmod.load_unified(a.data, a.until, syms | {a.ref} if (syms and a.ref) else syms)
+    ds = dsmod.load_unified(a.data, a.until, syms | {a.ref} if (syms and a.ref) else syms)
     print("loaded %d book symbols, %d trade symbols in %.1fs" % (len(ds.books), len(ds.trades), time.time() - t), file=sys.stderr)
     R, ev, fl = analyze(ds, fee=a.fee_bp, fees=tuple(float(x) for x in a.fees.split(",")), horizons=hz,
                         split=a.split, block=a.block, lat=a.lat, min_n=a.min_n, ref=a.ref, rules=not a.no_rules)

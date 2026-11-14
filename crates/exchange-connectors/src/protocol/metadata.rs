@@ -1,6 +1,6 @@
 //! Compile unit grids from exchange filters, never from display precision.
-use crate::{Result, Units, atoms, wide_atoms};
 use crate::protocol::rules::{LimitRules, PriceBand};
+use crate::{Result, Units, atoms, wide_atoms};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[derive(Clone, Debug, Serialize, Deserialize)]

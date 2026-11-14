@@ -9,9 +9,9 @@ use crate::{
     SimTime,
     book::{Book, CancelLaw, Fill, Owner, Side, Submission},
 };
+use mm_core::Result;
 use mm_core::joint::numeric::Random;
 use serde::{Deserialize, Serialize};
-use mm_core::Result;
 
 /// Ids at or above this value are external; own orders use smaller ids.
 pub const EXTERNAL_ID_BASE: u64 = 1 << 48;

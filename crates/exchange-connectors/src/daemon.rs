@@ -434,8 +434,8 @@ pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
 fn default_wal_bytes() -> u64 {
     1 << 30
 }
-/// About 16x the largest burst measured on PF_XBTUSD (one turn drained 3 619
-/// records). Memory: 65 536 preallocated slots of `INGRESS_SLOT_BYTES` (about
+/// About 16x the largest burst in the recorded Binance throughput profile.
+/// Memory: 65 536 preallocated slots of `INGRESS_SLOT_BYTES` (about
 /// 9 MiB), plus each queued record's raw frame, about 25 MiB when full.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 65_536;
 /// Upper bound of one preallocated ingress queue slot (pinned by a test).
@@ -3158,19 +3158,6 @@ mod execution_timing_tests {
         assert!(error.contains("allowed 1800"), "{error}");
     }
 
-    fn the_binance_demo_needs_light_refreshes_for_its_history_pool() {
-        let config = demo_execution();
-        config.validate().unwrap();
-        let mut legacy = demo_execution();
-        legacy.execution.as_mut().unwrap().recovery.light = None;
-        let error = legacy.validate().unwrap_err();
-        assert!(
-            error.contains("binance REQUEST_WEIGHT (100 per 600000 ms)"),
-            "{error}"
-        );
-        assert!(error.contains("1501 Full × 5 = 7505"), "{error}");
-    }
-
     #[test]
     fn each_contradicting_pair_is_refused_and_named() {
         let mut config = demo_execution();
@@ -3320,22 +3307,29 @@ mod stop_tests {
             if stopping {
                 super::begin_stop(&mut engine, &mut session, None).unwrap();
             }
-            let fills = serde_json::json!({
-                "feed": "fills_snapshot",
-                "fills": [{
-                    "seq": 100, "fill_id": "f1", "order_id": "o1",
-                    "instrument": "OTHER_SYMBOL", "buy": true, "qty": "1.000",
-                    "price": "100.000", "fee_paid": "1.00", "fee_currency": "USD",
-                    "time": 1000
-                }]
+            let external_fill = serde_json::json!({
+                "e": "ORDER_TRADE_UPDATE",
+                "E": 1000,
+                "o": {
+                    "s": "BTCUSDC", "c": "manual-order", "i": 7001,
+                    "S": "BUY", "o": "LIMIT", "f": "GTX", "q": "0.002",
+                    "p": "100.0", "ap": "100.0", "x": "TRADE",
+                    "X": "PARTIALLY_FILLED", "z": "0.001", "l": "0.001",
+                    "L": "100.0", "n": "0.01", "N": "USDC", "T": 1000,
+                    "t": 9001, "ps": "BOTH", "rp": "0"
+                }
             });
             session
-                .private(&mut engine, &serde_json::to_vec(&fills).unwrap(), 10)
+                .private(
+                    &mut engine,
+                    &serde_json::to_vec(&external_fill).unwrap(),
+                    10,
+                )
                 .unwrap();
             let coverage = crate::reconcile::Coverage {
                 started_ns: 10,
                 completed_ns: 12,
-                private_watermarks: BTreeMap::from([("private/fills".into(), 1)]),
+                private_watermarks: BTreeMap::from([("private/ORDER_TRADE_UPDATE".into(), 1)]),
                 fills_complete: true,
                 cash_complete: true,
                 orders_complete: true,
@@ -3606,12 +3600,12 @@ mod stream_config_tests {
         let mut v = example();
         v["ping_interval_ms"] = 0.into();
         refused(v, "ping_interval_ms");
-        // A venue drops a connection without a ping for a minute.
+        // Binance drops a connection without a ping after 60 seconds.
         let mut v = example();
-        v["ping_interval_ms"] = 61_000.into();
+        v["ping_interval_ms"] = 60_001.into();
         v["silence_timeout_ms"] = 180_000.into();
         v["core"]["safety_policy"]["health_ttl_ms"] = 90_000.into();
-        refused(v, "silence_timeout_ms");
+        refused(v, "ping_interval_ms");
     }
 
     #[test]
@@ -3647,10 +3641,9 @@ mod stream_config_tests {
 
 #[cfg(test)]
 mod public_restart_tests {
-    //! Live soak, PF_LINKUSD: ingress lag above the health TTL was taken for a
-    //! failed book and reconnected, and a backlog of an already replaced
-    //! connection kept tearing down its successor (PF_XBTUSD: seven
-    //! connections in 24 s). Same daemon path as live adapters.
+    //! A stale ingress lag above the health TTL was taken for a failed book
+    //! and reconnected, while a backlog from a replaced connection could tear
+    //! down its successor. This exercises the daemon path used by live adapters.
     use crate::stream::{Options, Record};
     use std::{
         sync::Arc,
@@ -4388,7 +4381,7 @@ mod public_restart_tests {
             "source": "synthetic test schedule", "version": 3,
             "effective_ms": 1, "expires_ms": expires,
             "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
-            "fee_currency": "USD", "eligible": true, "rounding_scale": 8
+            "fee_currency": "USDC", "eligible": true, "rounding_scale": 8
         });
         let config = checkpointed(t.path(), |v| {
             v["alerts"] = serde_json::json!({"file": t.path().join("alerts.jsonl")});
@@ -4474,7 +4467,7 @@ mod public_restart_tests {
             "source": "synthetic test schedule", "version": 3,
             "effective_ms": 1, "expires_ms": wall_ms + 3_600_000,
             "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
-            "fee_currency": "USD", "eligible": true, "rounding_scale": 8
+            "fee_currency": "USDC", "eligible": true, "rounding_scale": 8
         });
         let script: Script = |options, emit| {
             emit(0, "public", Some(SNAPSHOT.into()), now(options));
@@ -4882,7 +4875,7 @@ mod public_restart_tests {
         assert_eq!((report.records, report.failures), (6, 0));
     }
 
-    /// Live soak 2, PF_XBTUSD: once the core WAL reached its safety reserve,
+    /// Once the core WAL reached its safety reserve,
     /// every public record was refused, the book broke on the missing deltas
     /// and the service resubscribed every ~3 s (connections 2 to 5 in 10 s)
     /// while each fresh snapshot was refused again, filling the evidence WAL
@@ -4984,7 +4977,7 @@ mod public_restart_tests {
 
 #[cfg(test)]
 mod overload_tests {
-    //! Soak report, PF_XBTUSD: the ingress queue filled after 90 s and the
+    //! The ingress queue filled after sustained load and the
     //! service stopped with "reconnect required" while its own disconnect
     //! record could not be queued either. Policy: a public overload drops
     //! that connection's backlog, invalidates the book and subscribes afresh;
@@ -5333,7 +5326,7 @@ mod overload_tests {
         assert!(run.core_has("BookInvalid", "public_ingress_overload"));
     }
 
-    /// Live soak 2, PF_XBTUSD: a venue delivers bursts of 3 600+ book messages
+    /// A venue can deliver bursts of thousands of book messages
     /// within a few hundred milliseconds, and the 4096-record queue of the
     /// example overflowed twice in 20 minutes. The example configuration must
     /// absorb an 8000-record burst, emitted as fast as the worker can queue

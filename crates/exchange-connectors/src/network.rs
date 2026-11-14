@@ -4,6 +4,7 @@
 //! 451/403 from a venue is a sticky compliance halt persisted in the state
 //! directory until an operator archives it.
 use mio::{Interest, Poll, Token, net::TcpStream};
+use mm_core::Result;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +14,6 @@ use std::{
     sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
-use mm_core::Result;
 use tungstenite::{WebSocket, protocol::WebSocketConfig};
 pub enum Socket {
     Startup {
@@ -222,13 +222,7 @@ pub fn public_get(host: &str, path: &str, timeout: Duration, max_body: usize) ->
     if timeout.is_zero()
         || max_body == 0
         || !path.starts_with('/')
-        || !matches!(
-            host,
-            "fapi.binance.com"
-                | "demo-fapi.binance.com"
-                | "fapi.binance.com"
-                | "demo-fapi.binance.com"
-        )
+        || !matches!(host, "fapi.binance.com" | "demo-fapi.binance.com")
     {
         return Err("invalid public REST destination/options".into());
     }

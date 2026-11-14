@@ -155,9 +155,7 @@ impl Pager {
         let v: Value =
             serde_json::from_slice(&response.body).map_err(|_| "invalid history JSON")?;
         let mut next = self.clone();
-        let rows = v
-            .as_array()
-        .ok_or("missing history records")?;
+        let rows = v.as_array().ok_or("missing history records")?;
         if rows.len() > 1000 {
             return Err("history page exceeds requested count".into());
         }
@@ -280,7 +278,9 @@ mod tests {
         );
         assert_eq!(
             windows(Venue::Binance, 10, 10 + 5 * w).unwrap(),
-            vec![(10, 10 + 5 * w)]
+            (0..5)
+                .map(|i| (10 + i * w, 10 + (i + 1) * w))
+                .collect::<Vec<_>>()
         );
         assert!(windows(Venue::Binance, 10, 10).is_err());
         assert_eq!(retention_floor(Venue::Binance, 5), 0);

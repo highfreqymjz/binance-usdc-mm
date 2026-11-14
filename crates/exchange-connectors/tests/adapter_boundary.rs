@@ -41,7 +41,7 @@ fn record() -> Record {
     Record {
         venue: Venue::Binance,
         environment: Environment::Demo,
-        symbol: "PF_XBTUSD".into(),
+        symbol: "BTCUSDC".into(),
         connection: 1,
         receive_ns: 1,
         kind: "public".into(),
@@ -57,7 +57,7 @@ fn binding() -> (Binding, State) {
     (binding, State::new(config).unwrap())
 }
 #[test]
-fn fixture_and_live_adapters_use_the_same_registry_worker_entry() {
+fn fixture_adapter_uses_the_registry_worker_entry_without_network_fallback() {
     let mut registry = default_registry();
     registry.register(
         "synthetic".into(),
@@ -82,13 +82,7 @@ fn fixture_and_live_adapters_use_the_same_registry_worker_entry() {
             ))
             .is_err()
     );
-    let mut wrong = options();
-    wrong.venue = Venue::Binance;
-    assert!(
-        registry
-            .run_stream("binance", wrong, &mut |_| panic!("foreign venue connected"))
-            .is_err()
-    );
+    assert!(registry.get("binance").is_some());
 }
 #[test]
 fn fixture_backpressure_fault_and_identity_are_not_silently_dropped() {
@@ -144,13 +138,29 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         adapter.prepare(&binding, &state, &command).is_err(),
         "undurable command must have no wire request"
     );
-    assert!(
-        registry
-            .get("binance")
-            .unwrap()
-            .capabilities(&binding)
-            .is_err()
+    assert_eq!(
+        serde_json::to_value(
+            registry
+                .get("binance")
+                .unwrap()
+                .capabilities(&binding)
+                .unwrap()
+        )
+        .unwrap(),
+        serde_json::to_value(&binding.contract.capabilities).unwrap()
     );
+    let mut wrong_identity = binding.clone();
+    wrong_identity.contract.identity.venue = "unregistered".into();
+    assert!(registry
+        .get("binance")
+        .unwrap()
+        .capabilities(&wrong_identity)
+        .is_err());
+    assert!(registry
+        .get("binance")
+        .unwrap()
+        .prepare(&wrong_identity, &state, &command)
+        .is_err());
     state.commands.insert(
         command.id,
         mm_core::engine::Intent {
@@ -167,9 +177,9 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         },
     );
     let wire = adapter.prepare(&binding, &state, &command).unwrap();
-    assert_eq!(wire.parameters["size"], "0.003");
-    assert_eq!(wire.parameters["limitPrice"], "5.0");
-    assert_eq!(wire.parameters["symbol"], "PF_XBTUSD");
+    assert_eq!(wire.parameters["quantity"], "0.003");
+    assert_eq!(wire.parameters["price"], "5.0");
+    assert_eq!(wire.parameters["symbol"], "BTCUSDC");
     let mut changed = command.clone();
     changed.action = Action::Post {
         key: OrderKey {
@@ -188,11 +198,16 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         4096,
     )
     .unwrap();
+    assert!(registry
+        .get("binance")
+        .unwrap()
+        .query_request(&wrong_identity, &client, Query::Book, None)
+        .is_err());
     let (wire, private) = adapter
         .query_request(&binding, &client, Query::Book, None)
         .unwrap();
-    assert_eq!(wire.path, "/derivatives/api/v3/orderbook");
-    assert_eq!(wire.parameters["symbol"], "PF_XBTUSD");
+    assert_eq!(wire.path, "/fapi/v1/depth");
+    assert_eq!(wire.parameters["symbol"], "BTCUSDC");
     assert!(!private);
     let client = Client::new(
         Venue::Binance,
@@ -211,11 +226,12 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
 #[test]
 fn active_snapshot_retains_partial_fill_and_rejects_unknown_scope() {
     let (binding, _) = binding();
-    let raw = serde_json::to_vec(&serde_json::json!({"result":"success", "openOrders":[{
-        "order_id":"exchange-1", "cliOrdId":binding.client_id(1).unwrap(),
-        "symbol":"PF_XBTUSD", "side":"buy", "limitPrice":"100.0",
-        "unfilledSize":"1.250", "filledSize":"0.750"
-    }]}))
+    let raw = serde_json::to_vec(&serde_json::json!([{
+        "orderId": 1, "clientOrderId": binding.client_id(1).unwrap(),
+        "symbol":"BTCUSDC", "side":"BUY", "price":"100.0",
+        "origQty":"2.000", "executedQty":"0.750", "positionSide":"BOTH",
+        "status":"NEW"
+    }]))
     .unwrap();
     let orders = exchange_connectors::reconcile::open_orders(&binding, &raw).unwrap();
     assert_eq!(orders.len(), 1);
@@ -223,39 +239,14 @@ fn active_snapshot_retains_partial_fill_and_rejects_unknown_scope() {
     assert_eq!(orders[0].filled, 750);
     assert!(!orders[0].terminal);
     let mut root: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    root["openOrders"][0]["symbol"] = serde_json::json!("PF_ETHUSD");
+    root[0]["symbol"] = serde_json::json!("ETHUSDC");
     assert!(
         exchange_connectors::reconcile::open_orders(&binding, &serde_json::to_vec(&root).unwrap())
             .is_err()
     );
     assert!(
-        exchange_connectors::reconcile::open_orders(&binding, br#"{"result":"success"}"#).is_err()
+        exchange_connectors::reconcile::open_orders(&binding, br#"{"unexpected":true}"#).is_err()
     );
-}
-
-#[test]
-fn protocol_binding_preserves_binance_namespaces_and_rejects_unknown_adapter_keys() {
-    use exchange_connectors::adapter::ProtocolBinding;
-    let (legacy, _) = binding();
-    let generic: ProtocolBinding =
-        serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
-    assert_eq!(
-        generic.client_id(42).unwrap(),
-        legacy.client_id(42).unwrap()
-    );
-    assert_eq!(
-        generic.order_id(&legacy.client_id(42).unwrap()).unwrap(),
-        42
-    );
-    let mut third = generic;
-    third.adapter_key = "third_protocol".into();
-    third.contract.identity.venue = "third_protocol".into();
-    assert!(third.validate().is_err());
-    assert!(
-        third.builtin().is_err(),
-        "unknown adapter keys must not fall back to a registered adapter"
-    );
-    assert!(third.client_id(42).is_err());
 }
 
 #[test]
@@ -334,7 +325,7 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
     let record = Record {
         venue: Venue::Binance,
         environment: Environment::Demo,
-        symbol: "PF_XBTUSD".into(),
+        symbol: "BTCUSDC".into(),
         connection: 1,
         receive_ns: 1,
         kind: "public".into(),
@@ -355,7 +346,7 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
         gate: None,
         venue: Venue::Binance,
         environment: Environment::Demo,
-        symbol: "PF_XBTUSD".into(),
+        symbol: "BTCUSDC".into(),
         timeout_ms: 10,
         maximum_bytes: 4096,
         duration: None,

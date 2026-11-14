@@ -276,7 +276,7 @@ fn present(v: &Value) -> bool {
     !v.is_null() && v.as_str() != Some("")
 }
 
-fn classify(venue: Venue, v: &Value) -> Message {
+fn classify(_venue: Venue, v: &Value) -> Message {
     let mut m = Message {
         kind: "unknown".into(),
         categories: Vec::new(),

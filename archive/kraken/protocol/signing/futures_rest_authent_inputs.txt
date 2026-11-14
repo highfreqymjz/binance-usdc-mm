@@ -1,5 +1,0 @@
-postData symbol=fi_xbtusd_180615
-Nonce 1415957147987
-endpointPath /api/v3/orderbook
-before greeting=hello world
-after greeting=hello%20world

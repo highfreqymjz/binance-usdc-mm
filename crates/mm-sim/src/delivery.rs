@@ -15,9 +15,9 @@
 //! All randomness comes from the path's own seeded stream.
 
 use crate::{SimTime, book::Side};
+use mm_core::Result;
 use mm_core::joint::numeric::Random;
 use serde::{Deserialize, Serialize};
-use mm_core::Result;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RejectReason {

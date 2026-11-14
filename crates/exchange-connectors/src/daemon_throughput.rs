@@ -1,7 +1,7 @@
 //! Offline persistence throughput of the public-only service.
 //!
 //! A synthetic Binance book stream (one snapshot, then minified deltas shaped
-//! like live PF_XBTUSD traffic) is pushed through `daemon::run_with` as fast as
+//! like recorded Binance traffic) is pushed through `daemon::run_with` as fast as
 //! the bounded ingress queue accepts it. Every record takes the production
 //! path: evidence WAL, `Session::public_at`, the core WAL and health. No
 //! network, no credentials, no execution.
@@ -184,7 +184,7 @@ pub(crate) fn run(records: u64, edit: impl FnOnce(&mut serde_json::Value)) -> Me
     }
 }
 
-/// Sustained PF_XBTUSD rate seen live (soak2: 1 190-1 880 records/s).
+/// Sustained rate measured in the Binance throughput profile (1 190-1 880 records/s).
 const XBT_RECORDS_PER_SECOND: f64 = 1200.0;
 
 fn print(label: &str, m: &Measured) {

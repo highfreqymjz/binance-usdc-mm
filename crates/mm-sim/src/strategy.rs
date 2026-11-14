@@ -1,18 +1,14 @@
 //! Strategies under test and the information they are allowed to see.
 //!
-//! A strategy decides only from [`Observed`]: the messages the network has
-//!
-//! Strategies consume only delivered observations. The production wrapper
-//! requires a calibrated release and a faithful mapping into the core's
-//! committed facts, ledger, and command lifecycle; it must surface any missing
-//! release or unsupported command as an error rather than silently abstaining.
+//! A strategy decides only from [`Observed`], the messages delivered to it.
+//! Production releases run through `exchange-connectors::sim_replay`; this
+//! module contains independent baseline/reference strategies for the L3
+//! simulator, not a second production bridge.
 
 use crate::{SimTime, book::Side, delivery::Message};
 use mm_core::Result;
-use mm_core::joint::control::{Action, Delivered};
-use mm_core::joint::market::OrderKey;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderState {
@@ -170,7 +166,10 @@ impl Observed {
                 let sign = i64::from(side.sign());
                 self.position = self
                     .position
-                    .checked_add(sign.checked_mul(*quantity).ok_or("simulated position overflow")?)
+                    .checked_add(
+                        sign.checked_mul(*quantity)
+                            .ok_or("simulated position overflow")?,
+                    )
                     .ok_or("simulated position overflow")?;
                 self.delivered_fill_lots = self
                     .delivered_fill_lots
@@ -248,127 +247,6 @@ impl Strategy for NoTrade {
     }
     fn review(&mut self, _: &Observed) -> Result<Vec<Intent>> {
         Ok(Vec::new())
-    }
-}
-
-/// Production decision entry: runs the frozen release through
-/// `Engine::decide_continuous`. This wrapper propagates all decision errors;
-/// it never converts a failed decision into a no-trade result.
-pub struct Production {
-    pub engine: mm_core::engine::Engine,
-}
-
-impl std::fmt::Debug for Production {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Production").finish_non_exhaustive()
-    }
-}
-
-impl Production {
-    pub fn new(engine: mm_core::engine::Engine) -> Self {
-        Self { engine }
-    }
-}
-
-impl Strategy for Production {
-    fn name(&self) -> &'static str {
-        "production"
-    }
-    fn review(&mut self, observed: &Observed) -> Result<Vec<Intent>> {
-        let money_decimals = self.engine.state().config.contract.money_decimals;
-        let delivered = build_delivered(observed, money_decimals)?;
-        let now_ns = observed.now.nanos();
-        let proposal = self.engine.decide_continuous(delivered, now_ns)?;
-        proposal
-            .plan
-            .commands
-            .iter()
-            .map(|c| action_to_intent(&c.action))
-            .collect()
-    }
-}
-
-/// Translates a delivered observation into the kernel's `Delivered` view.
-fn build_delivered(observed: &Observed, money_decimals: u8) -> Result<Delivered> {
-    let mut bids = BTreeMap::new();
-    let mut asks = BTreeMap::new();
-    if let Some(book) = &observed.book {
-        for (price, qty) in &book.bids {
-            bids.insert(*price, *qty);
-        }
-        for (price, qty) in &book.asks {
-            asks.insert(*price, *qty);
-        }
-    }
-
-    let mut remaining = BTreeMap::new();
-    let mut acknowledged = BTreeSet::new();
-    let mut cumulative_fills = BTreeMap::new();
-    let mut order_generations = BTreeMap::new();
-    let mut terminal_orders = BTreeSet::new();
-
-    for (id, order) in &observed.orders {
-        remaining.insert(*id, order.lots - order.filled);
-        cumulative_fills.insert(*id, order.filled);
-        order_generations.insert(*id, 0);
-        match order.state {
-            OrderState::Live => {
-                acknowledged.insert(*id);
-            }
-            OrderState::Done => {
-                terminal_orders.insert(OrderKey {
-                    id: *id,
-                    generation: 0,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    let reference = observed
-        .reference
-        .or(observed.mark)
-        .ok_or("simulated decision lacks delivered mark/reference evidence")?
-        as f64;
-    let cash = observed.cash_atoms as f64 / 10_f64.powi(i32::from(money_decimals));
-    if !cash.is_finite() {
-        return Err("simulated delivered cash projection is not finite".into());
-    }
-
-    Ok(Delivered {
-        time: observed.now.seconds(),
-        bids,
-        asks,
-        reference,
-        inventory: observed.position,
-        cash,
-        remaining,
-        acknowledged,
-        cumulative_fills,
-        order_generations,
-        terminal_orders,
-        market_source_time: observed.now.seconds(),
-    })
-}
-
-/// Translates a kernel action into a simulator intent. Amend and reduce are
-/// not directly expressible as simulator intents; they produce none.
-fn action_to_intent(action: &Action) -> Result<Intent> {
-    match action {
-        Action::Post {
-            side, price, lots, ..
-        } => Ok(Intent::Post {
-            side: if *side > 0 { Side::Bid } else { Side::Ask },
-            price: *price,
-            lots: *lots,
-        }),
-        Action::Cancel { key } => Ok(Intent::Cancel { client_id: key.id }),
-        Action::Amend { .. } => {
-            Err("simulator does not yet implement production amend commands".into())
-        }
-        Action::Reduce { .. } => {
-            Err("simulator does not yet implement production reduce commands".into())
-        }
     }
 }
 

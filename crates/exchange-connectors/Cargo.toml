@@ -10,6 +10,7 @@ path = "../../scripts/account_economics.rs"
 
 [dependencies]
 mm-core = { path = "../mm-core" }
+mm-sim = { path = "../mm-sim" }
 hmac = "0.12"
 libc = "0.2"
 base64 = "0.22"

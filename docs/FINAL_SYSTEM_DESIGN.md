@@ -1224,7 +1224,7 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 | core `input/facts/engine/status` | 原子事实/游标/状态提交及可检查状态 |
 | core `contracts/risk/orders/ledger/safety/actions` | 精确财富、硬风险、命令/订单FSM和独立应急；经济动作选择仍唯一 |
 | core `journal/request_budget/service/fencing/handoff/recovery` | 持久门、预算、独占发送、完整恢复和重放；不依赖具体交易所 |
-| core `joint::{observed_training, compile, qvi, numeric, evidence, job}` 与模型CLI | 离线拟合/编译/参考/诊断，不能在实盘反应器做全域求解 |
+| core `joint::{observed_training, compile, qvi, numeric, evidence, job}`；connector `release_calibration` 与 CLI `calibrate-release` / `build-release` / `verify-release` | 一个离线拟合编排和正式发布链；`core-model job` 负责评分/诊断/参考，不能在实盘反应器做全域求解 |
 | core `joint` 中过程/过滤、控制/继续价值/缓存/证书及engine决策路径 | 固定发布模型的增量信念和有限候选；统一奖励/误差/风控检查 |
 | tests、CI、依赖清单/lockfile、README/示例/状态 | 独立一致性/故障/模拟接口/工程检查 |
 | 发布/运维脚本、manifest和离线账户经济工具 | 可安装运行、停止恢复、升级回滚和完整账户统计；按需运行 |

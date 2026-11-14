@@ -181,7 +181,6 @@ struct Venue0 {
 
 fn ok(body: Value) -> Response {
     Response {
-        continuation_token: None,
         complete: true,
         status: 200,
         body: serde_json::to_vec(&body).unwrap(),

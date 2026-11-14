@@ -108,11 +108,6 @@ for f in "$repo"/tools/market-census/venues/{__init__,base,common,binance_usdm}.
   put 0644 "$f" "$prefix/census/venues/$(basename "$f")"
 done
 
-# Retire files distributed by earlier installer versions on in-place upgrades.
-for old in census/venues/kraken_futures.py share/examples/kraken-shadow.json; do
-  if [[ -f "$prefix/$old" ]]; then run rm -f -- "$prefix/$old"; fi
-done
-
 mkdir_if_missing 0755 "$unit_dir"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

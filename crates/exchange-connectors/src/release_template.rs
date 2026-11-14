@@ -737,7 +737,7 @@ pub fn calibrate(
     let marks: Dataset = serde_json::from_slice(mark_dataset_bytes).map_err(|e| e.to_string())?;
     let estimate: crate::passive_replay::Estimate =
         serde_json::from_slice(estimate_bytes).map_err(|e| e.to_string())?;
-    let json = |v: &dyn erased::Json| v.json();
+    let json = |v: &dyn crate::Json| v.json();
     if json(&dataset.spec.features) != json(&features())
         || json(&dataset.spec.observation) != json(&observation())
         || json(&dataset.spec.support) != json(&input.support)
@@ -891,16 +891,6 @@ pub fn calibrate(
         ],
     };
     Ok((build, report))
-}
-mod erased {
-    pub trait Json {
-        fn json(&self) -> serde_json::Value;
-    }
-    impl<T: serde::Serialize> Json for T {
-        fn json(&self) -> serde_json::Value {
-            serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
-        }
-    }
 }
 
 #[cfg(test)]

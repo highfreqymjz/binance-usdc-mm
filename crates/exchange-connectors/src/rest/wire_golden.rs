@@ -45,9 +45,7 @@ pub(super) struct Case {
     pub method: &'static str,
     pub path: &'static str,
     pub parameters: BTreeMap<String, String>,
-    /// Expected encoded query before authentication: for Binance without
-    /// `timestamp`/`recvWindow`/`signature`, exactly as sent.
-    pub encoded: String,
+    /// Whether this request uses authenticated credentials.
     pub private: bool,
 }
 
@@ -304,12 +302,10 @@ pub(super) fn cases(venue: Venue) -> Vec<Case> {
         limit: None,
     };
     let (since, last) = (SINCE.to_string(), (BEFORE - 1).to_string());
-    let before = BEFORE.to_string();
     let case = |name, wire: WireRequest, private, method, path, p: &[(&str, &str)]| {
         let parameters = params(p);
         Case {
             name,
-            encoded: crate::auth::form(&parameters),
             wire,
             method,
             path,
@@ -499,7 +495,6 @@ pub(super) fn cases(venue: Venue) -> Vec<Case> {
                 &[],
             ),
         ],
-
     }
 }
 
@@ -548,7 +543,6 @@ fn every_action_sends_exactly_the_documented_request() {
                         "{what}"
                     );
                 }
-
             }
         }
     }

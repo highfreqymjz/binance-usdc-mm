@@ -397,10 +397,8 @@ pub fn run_with_clock(
             let routes = if private {
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
-                let result = client.binance_listen_key(
-                    credentials.as_ref().ok_or("missing credentials")?,
-                    None,
-                );
+                let result = client
+                    .binance_listen_key(credentials.as_ref().ok_or("missing credentials")?, None);
                 let status = result
                     .as_ref()
                     .err()
@@ -502,7 +500,7 @@ pub fn run_with_clock(
                     clock()?,
                 )?;
             }
-            let mut subscriptions: BTreeSet<String> = BTreeSet::new();
+            let mut _subscriptions: BTreeSet<String> = BTreeSet::new();
             let mut book_ready = private;
             let mut last_renew = time.now();
             // The handshake may already have buffered frames that no readiness

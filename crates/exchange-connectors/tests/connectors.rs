@@ -288,7 +288,7 @@ fn foreign_contract_is_rejected() {
 fn cli_replay_preserves_raw_hashes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let t = tempfile::tempdir().unwrap();
-    for (venue, symbol) in [("binance", "PF_XBTUSD"), ("binance", "BTCUSDC")] {
+    for (venue, symbol) in [("binance", "BTCUSDC")] {
         let examples = "examples";
         let out = t.path().join(format!("{venue}.ndjson"));
         let run = || {
@@ -341,7 +341,6 @@ fn response(v: serde_json::Value) -> rest::Response {
         body: serde_json::to_vec(&v).unwrap(),
         retry_after_seconds: None,
         counters: Default::default(),
-        continuation_token: None,
     }
 }
 /// The documented `cancelallordersafter` success example (fixture README):
@@ -403,22 +402,6 @@ fn service_attempts_are_durable_and_unknown_debits_survive() {
     );
 }
 #[test]
-fn history_rejects_repeated_continuation_tokens() {
-    let mut p =
-        history::Pager::new(binding(Venue::Binance), history::Kind::Fills, 1, 100, 3).unwrap();
-    let r = response(
-        json!({"accountUid":"account","elements":[{"uid":"one","timestamp":2}],"continuationToken":"next"}),
-    );
-    p.accept(&r).unwrap();
-    assert!(!p.complete);
-    assert_eq!(
-        p.request().unwrap().parameters["continuation_token"],
-        "next"
-    );
-    assert!(p.accept(&r).is_err());
-    assert_eq!(p.pages, 1);
-}
-#[test]
 fn session_private_gap_latches_recovery() {
     let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
@@ -437,8 +420,7 @@ fn order_not_found_never_confirms_rejection() {
         reconcile::order_status(&b, br#"{"code":-2013,"msg":"Order does not exist"}"#).is_err()
     );
     let b = binding(Venue::Binance);
-    let orders = reconcile::order_status(&b, br#"{"result":"success","orders":[]}"#).unwrap();
-    assert!(orders.is_empty());
+    assert!(reconcile::order_status(&b, br#"[]"#).is_err());
 }
 #[test]
 fn service_stop_and_resume_keep_account_locked_without_network() {
@@ -726,17 +708,6 @@ fn independent_process_fencing_clock_has_shared_origin() {
     assert!(y.lower_ns - x.lower_ns < 1_000_000_000);
     assert_ne!(a.now_ns().unwrap(), b.now_ns().unwrap());
 }
-#[test]
-fn exact_account_entry_valuation_cancels_scales_before_multiplication() {
-    let mut b = binding(Venue::Binance);
-    b.contract.limits.units.quantity_decimals = 8;
-    b.contract.money_decimals = 16;
-    let a=serde_json::to_vec(&json!({"result":"success","accounts":{"flex":{"type":"multiCollateralMarginAccount","currencies":{"USD":{"quantity":200000}},"balanceValue":200000,"marginEquity":200000,"availableMargin":200000}}})).unwrap();
-    let p=serde_json::to_vec(&json!({"result":"success","openPositions":[{"symbol":"PF_XBTUSD","side":"long","size":1,"price":100000,"pnlCurrency":"USD"}]})).unwrap();
-    let r = account::decode(&b, &a, &p).unwrap();
-    assert_eq!(r.equivalent_cash, 100000i128 * 10i128.pow(16));
-}
-
 // =====================================================================
 // Q3/Q4: Continuous service integration & fault-acceptance regression tests
 // All synthetic/offline: no real credentials, no real orders, no network.

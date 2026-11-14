@@ -193,35 +193,5 @@ class Procedures(unittest.TestCase):
         self.assertEqual(len(RS["passed"]), 0)
 
 
-class LegacyReader(unittest.TestCase):
-    def test_legacy_format(self):
-        tmp = tempfile.mkdtemp(prefix="census-legacy-")
-        try:
-            write_gz(os.path.join(tmp, "tickers-20261111-05.ndjson.gz"), [
-                {"t": 100.0, "srv": "1970-01-01T00:01:40.500Z", "r": [
-                    ["PF_A", 1.0, 1.1, 5, 6, 1.05, "x", 1, 1.05, 1.04, 1e6, 1e-5, False, False],
-                    ["PF_A", None, 1.1, 5, 6, 1.05, "x", 1, 1.05, 1.04, 1e6, 1e-5, False, False],
-                    ["PF_B", 2.0, 2.2, 5, 6, 2.1, "x", 1, 2.1, 2.1, 1e6, 1e-5, True, False]]},
-                {"t": 200.0, "srv": "1970-01-01T00:03:20Z", "r": [
-                    ["PF_A", 1.0, 1.2, 5, 6, 1.05, "x", 1, 1.05, 1.04, 1e6, 1e-5, False, False]]}])
-            write_gz(os.path.join(tmp, "trades-20261111-05.ndjson.gz"), [
-                {"t": 150.0, "s": "PF_A", "gap": True, "tr": [
-                    ["1970-01-01T00:02:00.25Z", 1.05, 3, "buy", "fill"],
-                    ["1970-01-01T00:02:00.25Z", 1.05, 3, "buy", "fill"],
-                    ["1970-01-01T00:02:01Z", 1.05, 3, "sell", "liquidation"]]}])
-            before = sorted(os.listdir(tmp))
-            ds = dsm.load_legacy_kraken(tmp)
-            self.assertEqual(sorted(os.listdir(tmp)), before, "legacy reader must not write")
-            self.assertEqual(ds.books["PF_A"].T, [100.5, 200.0])   # serverTime clock; bad row dropped
-            self.assertNotIn("PF_B", ds.books)                      # suspended / no trades
-            self.assertEqual(len(ds.trades["PF_A"]), 1)             # exact dupe + liquidation dropped
-            self.assertEqual(ds.trades["PF_A"][0][:4], (120.25, 1.05, 3, "buy"))
-            self.assertEqual(ds.legacy_flags["PF_A"], 1)
-            ds2 = dsm.load_legacy_kraken(tmp, until=120.0)
-            self.assertEqual(ds2.trades, {})
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-
 if __name__ == "__main__":
     unittest.main()

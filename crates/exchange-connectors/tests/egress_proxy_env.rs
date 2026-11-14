@@ -54,7 +54,7 @@ fn any_proxy_variable_refuses_before_dns_or_connect() {
         // Refused locally: no DNS for the venue and nothing reaches the proxy.
         let refusal = network::public_get(
             "demo-fapi.binance.com",
-            "/derivatives/api/v3/instruments",
+            "/fapi/v1/exchangeInfo",
             Duration::from_millis(500),
             4096,
         )

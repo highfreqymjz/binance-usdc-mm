@@ -42,10 +42,9 @@ impl Response {
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&self.body) else {
             return false;
         };
-        v["error"] == "apiLimitExceeded"
-            || v["code"]
-                .as_i64()
-                .is_some_and(|code| BINANCE_RATE_LIMIT_CODES.contains(&code))
+        v["code"]
+            .as_i64()
+            .is_some_and(|code| BINANCE_RATE_LIMIT_CODES.contains(&code))
     }
     /// What a rate-limited response asks for: its `Retry-After` in ms, and
     /// whether it is an IP ban (HTTP 418). The cooldown itself is the
@@ -428,7 +427,7 @@ impl Client {
     /// account can settle it.
     pub(crate) fn signed_parts(
         &self,
-        path: &str,
+        _path: &str,
         params: &BTreeMap<String, String>,
         credentials: Option<&Credentials>,
         timestamp_ms: u64,
@@ -674,7 +673,7 @@ mod egress_tests {
             let edge = edge(Venue::Binance, status, "");
             let error = edge
                 .client
-                .query(Query::Instruments, "PF_XBTUSD", None, 0, None)
+                .query(Query::Instruments, "BTCUSDC", None, 0, None)
                 .unwrap_err();
             assert!(
                 error.starts_with(&format!(
@@ -766,7 +765,7 @@ mod egress_tests {
             for expected in 1..=2 {
                 let response = edge
                     .client
-                    .query(Query::Instruments, "PF_XBTUSD", None, 0, None)
+                    .query(Query::Instruments, "BTCUSDC", None, 0, None)
                     .unwrap();
                 assert_eq!(response.status, status);
                 assert_eq!(response.retry_after_seconds, retry);

@@ -17,7 +17,7 @@ BTCUSDC 是命令示例。最终交易对必须根据 Binance 真实录制数据
 
 Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提供，不写入配置、Git 或日志。账户只读与执行需要对应授权，不由公开连接推定。
 
-`execution::Binding` 绑定环境、账户、产品、精确单位、规则和部署身份；ProtocolBinding 的完整生产迁移尚未结束。Session、Driver 与执行仍有内置 Venue 分支，币安协议隔离仍待贯穿这些入口。
+`execution::Binding` 是唯一执行绑定，负责绑定环境、账户、产品、精确单位、规则和部署身份。已删除重复且存在递归校验问题的 `ProtocolBinding` facade。Session、Driver 与执行仍有 Binance venue 条件分支；它们属于待进一步收敛的实现边界，不得另建平行绑定对象。
 
 查询账户、持仓、活动订单和历史是恢复的不同证据；HTTP ACK 不替代账户终态。发送结果不明保留 UNKNOWN，不自动重发变更。恢复与普通请求共用持久准入和实际请求成本预算。
 
@@ -40,11 +40,13 @@ Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提�
 
 ## 离线工具
 
-- `replay`、`wal-verify`、`wal-checkpoint`、`evidence-report`：证据回放与状态检查。
+- `replay`、`sim-replay`、`sim-generate`、`wal-verify`、`wal-checkpoint`、`evidence-report`：证据回放、生产决策闭环模拟与状态检查。
 - `export-training`：经生产 Session/内核导出公开训练数据；不能重建未记录的 apply 时间、私有决策流和 timer tick。
 - `calibrate-release`：通过冻结 Plan/Program 和数据拟合、构建发布输入；不能从事实类别或特征轴凭空生成隐藏过程与执行模型。
 - `markout-estimate`、`paired-baseline`：离线参考和对照；真实后续公开行情不能证明自有成交。
 - `core-model`、`core-kernel`、`account-economics`、`mm-sim`：无账户网络权限的离线工具。
+
+主程序 `calibrate-release` 是唯一拟合编排入口：同一个数据集时间切分和冻结 `Plan` 驱动扩散、Hawkes、延迟及观测模型拟合，产出唯一 `ReleaseBuild` 请求与绑定数据/计划/报告 hash 的拟合报告。之后 `build-release` 独占正式编译，读取 `ReleaseBuild` 并调用 `ReleaseBuild::build()` / `Program::compile_release()` 产出 `ModelRelease`；`verify-release` 校验或完整重建该制品。`core-model job` 仅处理评分、验证、经济诊断和参考求解，`compile-diagnostic` 与 `Program::compile()` 只供非发布诊断。有限 Bayesian/SMDP 解是数学参考，禁止作为生产策略或 release artifact。主程序不提供第二个通用 `model` Job 分派。
 
 命令参数见 `crates/exchange-connectors/src/main.rs`。
 

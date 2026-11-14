@@ -134,8 +134,10 @@ fn wall_ns() -> u64 {
 pub(crate) fn config(dir: &Path) -> ConfigFile {
     let mut v: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
-    let demo: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/binance-demo-execution.json")).unwrap();
+    let demo: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../examples/binance-demo-execution.json"
+    ))
+    .unwrap();
     for contract in ["/binding/contract", "/core/contract"] {
         let contract = v.pointer_mut(contract).unwrap();
         let capabilities = &mut contract["capabilities"];

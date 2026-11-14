@@ -77,11 +77,7 @@ const BINANCE_THROTTLED: i64 = -1008;
 /// Refusals of a reduce-only order that say it would not reduce the venue's
 /// position: the venue's inventory is not the ledger's. Binance -2022 ReduceOnly rejected, -2024 position
 /// not sufficient, -4118 reduce-only margin check failed.
-const NOT_REDUCING: &[&str] = &[
-    "binance:-2022",
-    "binance:-2024",
-    "binance:-4118",
-];
+const NOT_REDUCING: &[&str] = &["binance:-2022", "binance:-2024", "binance:-4118"];
 /// Whether a `Verdict::NotExecuted` rule disputes the position.
 pub fn disputes_position(rule: &str) -> bool {
     NOT_REDUCING.contains(&rule)
@@ -141,8 +137,8 @@ mod tests {
     //! Bodies are the official examples (send/edit/cancel order pages, the
     //! Binance error-code and order pages) with our instrument, client id,
     //! price and quantity substituted.
-    use crate::Venue;
     use super::*;
+    use crate::Venue;
     use crate::execution::outcome_tests::{POST, binding};
     use serde_json::json;
 
@@ -157,7 +153,7 @@ mod tests {
         let b = binding(venue);
         for (name, op, status, body, want) in cases {
             let response = Response {
-                    complete: true,
+                complete: true,
                 status: *status,
                 body: serde_json::to_vec(body).unwrap(),
                 retry_after_seconds: None,

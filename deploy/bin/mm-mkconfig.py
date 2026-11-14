@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
 """Write a public-only shadow config.json from the venue's own contract rules.
 
-usage: mm-mkconfig.py --venue {kraken,binance} --symbol SYMBOL --instruments FILE
+usage: mm-mkconfig.py --venue binance --symbol SYMBOL --instruments FILE
                       --example examples/<venue>-shadow.json --out DIR [--replace]
 
-FILE is what `exchange-connectors --venue V --environment live --symbol S query
-instruments` printed (the {"status","payload",...} envelope) or the bare REST body:
-Kraken /derivatives/api/v3/instruments, Binance /fapi/v1/exchangeInfo.
+FILE is what `exchange-connectors --venue binance --environment live --symbol S query
+instruments` printed (the {"status","payload",...} envelope) or the bare Binance
+/fapi/v1/exchangeInfo response.
 
 Units (price_decimals, quantity_decimals, tick, lot) and limits are derived
-exactly from the venue's rules, the same way the service checks them
-(crates/exchange-connectors/src/instrument.rs, crates/binance-protocol/src/metadata.rs):
-  Kraken   tickSize -> price grid; contractValueTradePrecision -> quantity
-           decimals (lot 1); maxPositionSize -> max_quantity; contractSize -> multiplier.
-  Both     money_decimals is raised to price + quantity decimals when the example's
+exactly from Binance rules, the same way the service checks them
+(crates/exchange-connectors/src/instrument.rs, crates/exchange-connectors/src/adapter.rs):
+  money_decimals is raised to price + quantity decimals when the example's
            is smaller (the service refuses a scale that cannot represent price x
            quantity exactly); initial_cash is rescaled to the same amount.
   Binance  PRICE_FILTER / LOT_SIZE / MIN_NOTIONAL (MARKET_LOT_SIZE stepSize must
            equal LOT_SIZE's); PERCENT_PRICE -> price_band (removed when the symbol
-           lists none; Kraken contracts never carry one); rateLimits -> capacities
+           lists none); rateLimits -> capacities
            of the x-mbx-* budget dimensions.
 Refused: the contract is absent, listed twice, not trading, or a value is not an
 exact decimal on the grid. Refused as well, before and after: anything that is not a
@@ -32,7 +30,6 @@ import hashlib
 import json
 import os
 import sys
-from fractions import Fraction
 
 D = decimal.Decimal
 I64 = 2 ** 63 - 1
@@ -115,44 +112,6 @@ def one(items, symbol, key):
     if len(found) > 1:
         raise Refused("%s is listed more than once" % symbol)
     return found[0]
-
-
-def kraken(body, symbol):
-    i = one(body.get("instruments") or [], symbol, "symbol")
-    # Mirror of execution::Binding::validate: only PF_ perpetuals (dated FF_
-    # futures are listed as flexible_futures too).
-    if not symbol.startswith("PF_") or i.get("lastTradingTime") is not None:
-        raise Refused("%s is not a Kraken PF_ linear perpetual" % symbol)
-    if (i.get("tradeable") is not True or i.get("type") != "flexible_futures"
-            or i.get("isExpired") is True or i.get("suspended") is True):
-        raise Refused("%s is not trading as a Kraken linear perpetual (tradeable=%s type=%s suspended=%s isExpired=%s)"
-                      % (symbol, i.get("tradeable"), i.get("type"), i.get("suspended"), i.get("isExpired")))
-    tick, pd = decimals_of(i.get("tickSize"), "tickSize")
-    if tick <= 0:
-        raise Refused("tickSize must be positive")
-    precision = i.get("contractValueTradePrecision")
-    if isinstance(precision, bool) or not isinstance(precision, int) or not 0 <= precision <= 18:
-        raise Refused("contractValueTradePrecision %r is not a whole number of decimals in 0..18" % (precision,))
-    qd = precision
-    max_q = i.get("maxPositionSize")
-    max_q_d, _ = decimals_of(max_q, "maxPositionSize")
-    scaled = max_q_d.scaleb(qd)
-    if scaled != scaled.to_integral_value():
-        raise Refused("maxPositionSize %s is not a whole number of %d-decimal lots" % (max_q, qd))
-    size, _ = decimals_of(i.get("contractSize"), "contractSize")
-    if size <= 0:
-        raise Refused("contractSize must be positive")
-    multiplier = Fraction(size)
-    rules = {
-        "symbol": symbol,
-        "units": {"price_decimals": pd, "quantity_decimals": qd, "tick": atoms(tick, pd, "tickSize"), "lot": 1},
-        "min_price": atoms(tick, pd, "tickSize"),
-        "max_price": 0,
-        "min_quantity": 1,
-        "max_quantity": atoms(max_q_d, qd, "maxPositionSize"),
-        "min_notional_product_atoms": 0,
-    }
-    return rules, (multiplier.numerator, multiplier.denominator), None, None
 
 
 def binance(body, symbol):
@@ -249,7 +208,7 @@ def public_only(c, where):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--venue", required=True, choices=["kraken", "binance"])
+    ap.add_argument("--venue", required=True, choices=["binance"])
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--instruments", required=True)
     ap.add_argument("--example", required=True)
@@ -264,7 +223,7 @@ def main(argv=None):
         public_only(example, a.example)
         if example.get("binding", {}).get("venue") != a.venue:
             raise Refused("the example is for venue %s, not %s" % (example.get("binding", {}).get("venue"), a.venue))
-        rules, (num, den), capacities, band = (kraken if a.venue == "kraken" else binance)(body, a.symbol)
+        rules, (num, den), capacities, band = binance(body, a.symbol)
         check_rules(rules)
         out = os.path.abspath(a.out)
         target = os.path.join(out, "config.json")

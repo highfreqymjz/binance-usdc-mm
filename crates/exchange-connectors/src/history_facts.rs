@@ -159,10 +159,8 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
             IncomeClass::FromTrades => continue,
             IncomeClass::ContractCash | IncomeClass::WalletCash | IncomeClass::Capital => {}
         }
-        let (delta, residual) = mm_core::rounded_atoms(
-            &text(&row["income"])? ,
-            binding.contract.money_decimals,
-        )?;
+        let (delta, residual) =
+            mm_core::rounded_atoms(&text(&row["income"])?, binding.contract.money_decimals)?;
         let id = format!("income:{kind}:{}", text(&row["tranId"])?);
         out.push(Fact::Cash {
             id: format!("{}:{id}", binding.contract.identity.venue),

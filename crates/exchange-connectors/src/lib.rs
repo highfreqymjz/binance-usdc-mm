@@ -19,13 +19,24 @@ pub mod private;
 pub mod registry;
 pub mod rest;
 pub mod runlog;
-pub use adapter::{ExecutionAdapter, ProtocolBinding};
+pub use adapter::ExecutionAdapter;
 pub mod protocol;
+pub use mm_core::rules::{LimitRules, PriceBand};
+pub use mm_core::{Result, Units, atoms, wide_atoms};
 pub use registry::{AdapterRegistry, default_registry};
+
+/// Shared erased-serde Json trait, used to compare serde_json values across
+/// modules without tying them to a concrete type.
+pub trait Json {
+    fn json(&self) -> serde_json::Value;
+}
+impl<T: serde::Serialize> Json for T {
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-pub use mm_core::{Result, Units, atoms, wide_atoms};
-pub use mm_core::rules::{LimitRules, PriceBand};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Venue {
@@ -132,6 +143,7 @@ pub mod reconcile;
 pub mod history;
 
 pub mod session;
+pub mod sim_replay;
 
 pub mod account;
 

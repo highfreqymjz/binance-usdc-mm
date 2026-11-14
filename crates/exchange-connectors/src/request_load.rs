@@ -232,7 +232,7 @@ mod tests {
     use super::*;
     use crate::auto_recovery::LightPolicy;
 
-    fn binding(venue: &str, fees: bool) -> Binding {
+    fn binding(fees: bool) -> Binding {
         let raw = include_str!("../../../examples/binance-service.json");
         let v: serde_json::Value = serde_json::from_str(raw).unwrap();
         let mut binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(cost(Venue::Binance, Work::Commission, w), 20);
         assert_eq!(cost(Venue::Binance, Work::Deadman, w), 10);
         // The reads a cycle sends, as `auto_recovery` counts them.
-        let b = binding("binance", true);
+        let b = binding(true);
         assert_eq!(
             reads(Venue::Binance, Work::Full).len() as u64,
             crate::auto_recovery::full_queries_without_commission(&b)
@@ -279,15 +279,15 @@ mod tests {
         );
         assert_eq!(
             reads(Venue::Binance, Work::Full).len() as u64,
-            crate::auto_recovery::full_queries_without_commission(&binding("binance", false))
+            crate::auto_recovery::full_queries_without_commission(&binding(false))
         );
     }
 
     /// The previous configuration (a full cycle every 400 ms, every 1000 ms)
-    /// does not fit either venue; the numbers are named.
+    /// does not fit Binance's shared request-weight pool; the numbers are named.
     #[test]
     fn full_cycles_every_refresh_are_refused_with_the_numbers() {
-        let b = binding("binance", true);
+        let b = binding(true);
         // 151 × (73 + 20) + 20 × 10 = 14243 against 1800.
         let error = check(&b, &policy(400, None), 3_100).unwrap_err();
         assert!(
@@ -299,25 +299,19 @@ mod tests {
         assert!(error.contains("= 14243, allowed 1800"), "{error}");
         let error = check(&b, &policy(1_000, None), 3_100).unwrap_err();
         assert!(error.contains("61 Full × 73"), "{error}");
-        // Binance: the derivatives pool fits, the history pool does not.
-        let k = binding("binance", false);
-        let loads = loads(&k, &policy(400, None), 3_100);
-        assert_eq!(loads[0].total, 26 * 10 + 4 * 25);
-        assert!(loads[0].total <= loads[0].allowed());
-        assert_eq!(loads[1].total, 1_501 * 5);
-        let error = check(&k, &policy(400, None), 3_100).unwrap_err();
-        assert!(
-            error.contains("binance REQUEST_WEIGHT (100 per 600000 ms)"),
-            "{error}"
-        );
-        assert!(error.contains("allowed 75"), "{error}");
+        let no_commission = binding(false);
+        let loads = loads(&no_commission, &policy(400, None), 3_100);
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].total, 151 * 73 + 20 * 10);
+        let error = check(&no_commission, &policy(400, None), 3_100).unwrap_err();
+        assert!(error.contains("= 11223, allowed 1800"), "{error}");
     }
 
     /// Light refreshes between spaced full cycles fit, at the margins the
     /// examples use; one step closer and they are refused.
     #[test]
     fn light_refreshes_with_spaced_full_cycles_fit_and_the_margin_is_tight() {
-        let b = binding("binance", true);
+        let b = binding(true);
         let light = |spacing: u64| {
             Some(LightPolicy {
                 full_refresh_ms: 30_000,
@@ -333,10 +327,12 @@ mod tests {
         // 13 full cycles a minute: 1901.
         let error = check(&b, &policy(1_000, light(5_000)), 3_100).unwrap_err();
         assert!(error.contains("13 Full × 73"), "{error}");
-        let k = binding("binance", false);
-        // History: 600000 / 45000 + 1 = 14 full cycles × 5 = 70 of 75.
-        assert!(check(&k, &policy(400, light(45_000)), 3_100).is_ok());
-        let error = check(&k, &policy(400, light(40_000)), 3_100).unwrap_err();
-        assert!(error.contains("16 Full × 5 = 80"), "{error}");
+        let no_commission = binding(false);
+        assert_eq!(
+            loads(&no_commission, &policy(400, light(45_000)), 3_100).len(),
+            1
+        );
+        let error = check(&no_commission, &policy(400, light(40_000)), 3_100).unwrap_err();
+        assert!(error.contains("REQUEST_WEIGHT"), "{error}");
     }
 }

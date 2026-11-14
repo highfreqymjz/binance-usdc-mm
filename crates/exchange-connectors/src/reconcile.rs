@@ -203,14 +203,15 @@ pub fn snapshot(
 }
 
 /// Current active-order snapshot, distinct from retained order history.
-/// `unfilledSize` is remaining, so total = remaining + filledSize. Never
-/// interpret an empty history page as proof of no currently active orders.
+/// Binance `GET /fapi/v1/openOrders` returns the active rows with `origQty`,
+/// `executedQty`, and `status`. Never interpret an empty history page as proof
+/// of no currently active orders.
 pub fn open_orders(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
     binding.validate()?;
     let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid open orders JSON")?;
     let mut result = Vec::new();
     let evidence_hash = hash(bytes);
-    let units = binding.contract.units();
+    let _units = binding.contract.units();
     for row in root.as_array().ok_or("missing active order array")? {
         let mut orders = order_status(
             binding,

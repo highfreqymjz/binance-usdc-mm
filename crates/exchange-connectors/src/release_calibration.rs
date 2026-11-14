@@ -204,7 +204,7 @@ impl From<&ProgramFit> for ProgramFitSummary {
 fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
     let t = &plan.template;
     let s = &dataset.spec;
-    let same = |a: &dyn erased::Json, b: &dyn erased::Json| a.json() == b.json();
+    let same = |a: &dyn crate::Json, b: &dyn crate::Json| a.json() == b.json();
     if !same(&t.program.binding.features, &s.features)
         || !same(&t.program.binding.observation, &s.observation)
         || !same(&t.observation_schema, &s.schema)
@@ -219,16 +219,6 @@ fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
         );
     }
     Ok(())
-}
-mod erased {
-    pub trait Json {
-        fn json(&self) -> serde_json::Value;
-    }
-    impl<T: serde::Serialize> Json for T {
-        fn json(&self) -> serde_json::Value {
-            serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
-        }
-    }
 }
 
 /// Timestamp precision of the dataset's record times: the coarsest decade

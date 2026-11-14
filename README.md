@@ -23,6 +23,8 @@
 
 生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`account-economics` 和 `mm-sim` 是离线工具，不是并行实盘策略入口。
 
+主程序 `calibrate-release` 是唯一拟合编排入口：它读取同一数据集与 `Plan`，执行声明的扩散、Hawkes、延迟和观测模型校准，输出 `ReleaseBuild` 及对应拟合报告。正式模型发布只走 `build-release`，输入为该 `ReleaseBuild`，输出为带完整身份、支持域和误差来源的 `ModelRelease`；`verify-release` 校验并可完整重建。`core-model job` 只处理评分、验证、经济诊断和明确标记的参考求解；`compile-diagnostic` 仅供非发布诊断。`Program::compile()` 不能作为生产制品来源。
+
 ## 公开只读入口
 
 ```sh

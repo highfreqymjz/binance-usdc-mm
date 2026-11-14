@@ -14,9 +14,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 TOOL = os.path.join(ROOT, "deploy", "bin", "mm-mkconfig.py")
-KRAKEN = os.path.join(ROOT, "archive", "kraken", "deploy", "kraken-instruments.json")
 BINANCE_DOC = os.path.join(ROOT, "crates", "exchange-connectors", "tests", "fixtures", "binance", "exchangeInfo.json")
-KRAKEN_EXAMPLE = os.path.join(ROOT, "archive", "kraken", "examples", "kraken-shadow.json")
 BINANCE_EXAMPLE = os.path.join(ROOT, "examples", "binance-shadow.json")
 
 
@@ -59,115 +57,6 @@ class Run:
         if p.returncode == 0:
             config = read_json(os.path.join(out, "config.json"))
         return p, config, out
-
-
-class KrakenTest(unittest.TestCase):
-    def test_units_and_limits_come_from_the_instruments_response(self):
-        run = Run(self)
-        # The hand-written values of the 2026-11-11 live shadow runs, now derived.
-        for symbol, units, max_q, min_price in [
-            ("PF_XBTUSD", dict(price_decimals=0, quantity_decimals=4, tick=1, lot=1), 12_000_000, 1),
-            ("PF_LINKUSD", dict(price_decimals=3, quantity_decimals=1, tick=1, lot=1), 11_000_000, 1),
-            ("PF_ZECUSD", dict(price_decimals=2, quantity_decimals=2, tick=1, lot=1), 1_800_000, 1),
-        ]:
-            p, c, out = run("kraken", symbol, KRAKEN, KRAKEN_EXAMPLE, out=symbol)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            for contract in (c["binding"]["contract"], c["core"]["contract"]):
-                self.assertEqual(contract["identity"]["instrument"], symbol)
-                limits = contract["limits"]
-                self.assertEqual(limits["symbol"], symbol)
-                self.assertEqual(limits["units"], units)
-                self.assertEqual(limits["max_quantity"], max_q)
-                self.assertEqual(limits["min_price"], min_price)
-                self.assertEqual(limits["min_quantity"], 1)
-                self.assertEqual(contract["multiplier_numerator"], 1)
-                self.assertEqual(contract["multiplier_denominator"], 1)
-            self.assertEqual(c["core_wal"], os.path.join(out, "core.wal"))
-            self.assertEqual(c["evidence_wal"], os.path.join(out, "evidence.wal"))
-            self.assertEqual(c["stop_file"], os.path.join(out, "stop"))
-            self.assertEqual(c["runlog"]["directory"], os.path.join(out, "runlog"))
-            self.assertEqual(c["alerts"]["file"], os.path.join(out, "alerts.jsonl"))
-            self.assertFalse(c["private"])
-            self.assertIn("sha256", c["core"]["mandate"]["provenance"])
-
-    def test_the_money_scale_covers_price_times_quantity_decimals(self):
-        # The service refuses a contract whose money scale cannot represent
-        # price x quantity exactly (money_decimals < price + quantity
-        # decimals). More than half of the live Kraken perpetuals have a
-        # finer grid than the example's 4 money decimals (for example tick
-        # 0.00001 with whole contracts), so the scale is raised to fit, and
-        # initial_cash is rescaled so the cash amount stays the same.
-        example = read_json(KRAKEN_EXAMPLE)
-        cash = example["core"]["initial_cash"]
-        base = example["core"]["contract"]["money_decimals"]
-        for tick, precision, money in [(1, 4, base), (0.5, 4, 5), (0.00001, 0, 5), (0.0001, 4, 8), (1, 1, base)]:
-            run = Run(self)
-            body = read_json(KRAKEN)
-            i = next(i for i in body["instruments"] if i["symbol"] == "PF_XBTUSD")
-            i.update(tickSize=tick, contractValueTradePrecision=precision, maxPositionSize=1000)
-            p, c, _ = run("kraken", "PF_XBTUSD", run.write("i.json", body), KRAKEN_EXAMPLE)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            for contract in (c["binding"]["contract"], c["core"]["contract"]):
-                self.assertEqual(contract["money_decimals"], money, (tick, precision))
-            self.assertEqual(c["core"]["initial_cash"], cash * 10 ** (money - base), (tick, precision))
-        run = Run(self)
-        body = read_json(KRAKEN)
-        i = next(i for i in body["instruments"] if i["symbol"] == "PF_XBTUSD")
-        i.update(tickSize=1e-11, contractValueTradePrecision=8, maxPositionSize=1)
-        p, _, _ = run("kraken", "PF_XBTUSD", run.write("i.json", body), KRAKEN_EXAMPLE)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("money", p.stderr)
-
-    def test_the_query_cli_envelope_is_accepted(self):
-        run = Run(self)
-        body = read_json(KRAKEN)
-        env = run.write("q.json", {"venue": "kraken", "environment": "live", "status": 200,
-                                   "counters": {}, "payload": body})
-        p, c, _ = run("kraken", "PF_XBTUSD", env, KRAKEN_EXAMPLE)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        for bad in ({"status": 503}, {"venue": "binance"}, {"environment": "demo"}):
-            e = run.write("bad.json", dict({"venue": "kraken", "environment": "live", "status": 200,
-                                            "counters": {}, "payload": body}, **bad))
-            p, _, _ = run("kraken", "PF_XBTUSD", e, KRAKEN_EXAMPLE, out="bad%s" % list(bad)[0])
-            self.assertNotEqual(p.returncode, 0, bad)
-
-    def refused(self, mutate, needle):
-        run = Run(self)
-        body = read_json(KRAKEN)
-        mutate(next(i for i in body["instruments"] if i["symbol"] == "PF_XBTUSD"), body)
-        p, _, out = run("kraken", "PF_XBTUSD", run.write("i.json", body), KRAKEN_EXAMPLE)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn(needle, p.stderr)
-        self.assertFalse(os.path.exists(os.path.join(out, "config.json")))
-
-    def test_absent_or_inactive_contracts_are_refused(self):
-        self.refused(lambda i, b: i.update(symbol="PF_OTHER"), "not listed")
-        self.refused(lambda i, b: b["instruments"].append(dict(i)), "more than once")
-        self.refused(lambda i, b: i.update(tradeable=False), "not trading")
-        self.refused(lambda i, b: i.update(suspended=True), "not trading")
-        self.refused(lambda i, b: i.update(isExpired=True), "not trading")
-        self.refused(lambda i, b: i.update(type="futures_inverse"), "not trading")
-
-    def test_fixed_date_flexible_futures_are_refused(self):
-        # Kraken lists dated futures (FF_*) with type flexible_futures as well;
-        # the service binds only PF_ perpetuals and would refuse to start.
-        run = Run(self)
-        body = read_json(KRAKEN)
-        i = dict(next(i for i in body["instruments"] if i["symbol"] == "PF_XBTUSD"))
-        i.update(symbol="FF_XBTUSD_261127", lastTradingTime="2026-11-27T08:00:00Z")
-        body["instruments"].append(i)
-        p, _, out = run("kraken", "FF_XBTUSD_261127", run.write("i.json", body), KRAKEN_EXAMPLE)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("perpetual", p.stderr)
-        self.assertFalse(os.path.exists(os.path.join(out, "config.json")))
-
-    def test_values_that_are_not_exact_on_the_grid_are_refused(self):
-        self.refused(lambda i, b: i.update(maxPositionSize=1200.00001), "not a whole number")
-        self.refused(lambda i, b: i.update(contractValueTradePrecision=-1), "TradePrecision")
-        self.refused(lambda i, b: i.update(contractValueTradePrecision=1.5), "TradePrecision")
-        self.refused(lambda i, b: i.update(tickSize=1e-20), "decimals")
-        self.refused(lambda i, b: i.update(tickSize=0), "positive")
-        self.refused(lambda i, b: i.update(tickSize=True), "number")
 
 
 class BinanceTest(unittest.TestCase):
@@ -248,9 +137,9 @@ class BinanceTest(unittest.TestCase):
 class PublicOnlyTest(unittest.TestCase):
     def refused(self, mutate):
         run = Run(self)
-        example = read_json(KRAKEN_EXAMPLE)
+        example = read_json(BINANCE_EXAMPLE)
         mutate(example)
-        p, _, out = run("kraken", "PF_XBTUSD", KRAKEN, run.write("e.json", example))
+        p, _, out = run("binance", "BTCUSDC", BINANCE_DOC, run.write("e.json", example))
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("public", p.stderr)
         self.assertFalse(os.path.exists(os.path.join(out, "config.json")))
@@ -264,22 +153,16 @@ class PublicOnlyTest(unittest.TestCase):
         self.refused(lambda e: e["core"]["contract"]["capabilities"].update(cancel=True))
         self.refused(lambda e: e["binding"]["contract"].update(fee_schedule={"anything": 1}))
 
-    def test_the_example_must_be_for_the_venue_asked_for(self):
-        run = Run(self)
-        p, _, _ = run("kraken", "PF_XBTUSD", KRAKEN, BINANCE_EXAMPLE)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("venue", p.stderr)
-
     def test_an_existing_config_is_not_overwritten(self):
         run = Run(self)
-        p, _, out = run("kraken", "PF_XBTUSD", KRAKEN, KRAKEN_EXAMPLE)
+        p, _, out = run("binance", "BTCUSDC", BINANCE_DOC, BINANCE_EXAMPLE)
         self.assertEqual(p.returncode, 0, p.stderr)
         before = read(os.path.join(out, "config.json"))
-        p, _, _ = run("kraken", "PF_LINKUSD", KRAKEN, KRAKEN_EXAMPLE)
+        p, _, _ = run("binance", "BTCUSDC", BINANCE_DOC, BINANCE_EXAMPLE)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("exists", p.stderr)
         self.assertEqual(read(os.path.join(out, "config.json")), before)
-        p, c, _ = run("kraken", "PF_XBTUSD", KRAKEN, KRAKEN_EXAMPLE, extra=["--replace"])
+        p, c, _ = run("binance", "BTCUSDC", BINANCE_DOC, BINANCE_EXAMPLE, extra=["--replace"])
         self.assertEqual(p.returncode, 0, p.stderr)
 
 

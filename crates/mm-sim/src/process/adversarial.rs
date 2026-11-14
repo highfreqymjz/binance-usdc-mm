@@ -18,9 +18,9 @@ use crate::{
     book::Side,
     venue::{Applied, Exogenous, Venue},
 };
+use mm_core::Result;
 use mm_core::joint::numeric::Random;
 use serde::{Deserialize, Serialize};
-use mm_core::Result;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdversarialSpec {

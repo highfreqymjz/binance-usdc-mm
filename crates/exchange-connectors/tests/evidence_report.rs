@@ -385,7 +385,7 @@ fn the_cli_is_read_only_and_refuses_a_foreign_wal_or_a_broken_chain() {
         })
         .collect();
     assert_eq!(before, after);
-    let (ok, _, err) = cli(&wal, "binance", "PF_ETHUSD");
+    let (ok, _, err) = cli(&wal, "binance", "ETHUSDC");
     assert!(!ok);
     assert!(err.contains("identity"), "{err}");
     let victim = archived(t.path())[0].clone();

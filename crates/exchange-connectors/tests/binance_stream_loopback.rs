@@ -164,7 +164,6 @@ fn run(tuning: Tuning, reconnects: u32, done: impl Fn(&[Record]) -> bool) -> (Ru
             assert_eq!(symbol, SYMBOL);
             snapshots.fetch_add(1, Ordering::SeqCst);
             Ok(Response {
-                continuation_token: None,
                 complete: true,
                 status: 200,
                 body: json!({"lastUpdateId": 158, "E": 1, "T": 1,

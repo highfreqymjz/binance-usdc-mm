@@ -41,8 +41,8 @@
 //! paths, not certainty), no conclusion is drawn. Several bounds read together need a family-wise
 //! level (see `experiment::per_test_alpha`).
 
-use serde::{Deserialize, Serialize};
 use mm_core::Result;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {

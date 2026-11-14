@@ -18,8 +18,8 @@ use crate::{
     },
     strategy::{Maker, NoTrade, Strategy},
 };
-use serde::{Deserialize, Serialize};
 use mm_core::Result;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExperimentConfig {

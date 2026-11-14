@@ -407,6 +407,7 @@ dependencies = [
  "libc",
  "mio",
  "mm-core",
+ "mm-sim",
  "rcgen",
  "rustls",
  "serde",

@@ -7,13 +7,12 @@ Unified on-disk format (one JSON object per line, gzip, one file per UTC hour of
 receive time) under ``<out>/<venue>/``:
 
   book-YYYYMMDD-HH.ndjson.gz    {"s","t","lt","b","a","bq","aq","m","i","f"}
-      s symbol, t exchange timestamp of the snapshot (epoch s; Kraken serverTime, Binance
-      premiumIndex.time), lt local receive time (epoch s), optional bt Binance bookTicker.time,
+      s symbol, t exchange timestamp of the snapshot (epoch s; Binance premiumIndex.time),
+      lt local receive time (epoch s), optional bt Binance bookTicker.time,
       b/a best bid/ask, bq/aq sizes at best (venue units), m mark, i index,
       f funding rate (fraction per funding period; None if unknown)
   trades-YYYYMMDD-HH.ndjson.gz  {"s","t","lt","p","q","side","id", optional "uid","to","k","src","fi","li"}
-      side = TAKER side ("buy"/"sell"); id = exchange trade id that is contiguous per
-      symbol (Kraken sequence_id, Binance aggTrade id) or None when the source has none;
+      side = TAKER side ("buy"/"sell"); id = Binance aggTrade id or None when unavailable;
       uid exchange uuid, to taker-order id, k trade kind if not a normal fill,
       src source endpoint tag, fi/li first/last raw trade id (Binance aggTrades).
   gaps-YYYYMMDD-HH.ndjson.gz    {"s","lt","from_id","to_id","missing","t0","t1","why", optional "backfilled"}

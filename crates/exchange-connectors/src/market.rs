@@ -1,12 +1,12 @@
 //! Venue sequence validation precedes canonical facts. A reconnect requires a new snapshot.
 use crate::{Result, Venue, decimal, hash};
+use mm_core::Units;
 use mm_core::{
     facts::{Book, Coverage, Delta, Level, PublicTrade, Snapshot, Ticker},
     input::{Fact, Frame},
     joint::controller::Identity,
 };
 use serde_json::Value;
-use mm_core::Units;
 /// Why a public frame was refused. Only `Book` invalidates the order book;
 /// `Frame` is a malformed non-book message that is reported and dropped.
 enum Reject {
@@ -209,81 +209,81 @@ impl MarketAdapter {
         }
         // Depth update delta carries e=depthUpdate and U/u.
         if v.get("e").and_then(|v| v.as_str()) == Some("depthUpdate") {
-                let d = crate::protocol::DepthDelta::parse(raw)?;
-                if d.s != self.identity.instrument {
-                    return Err("foreign Binance product".into());
+            let d = crate::protocol::DepthDelta::parse(raw)?;
+            if d.s != self.identity.instrument {
+                return Err("foreign Binance product".into());
+            }
+            if self.book.invalid.is_some() {
+                return Err("Binance snapshot required".into());
+            }
+            if d.u < self.book.sequence || (!self.first_binance && d.u == self.book.sequence) {
+                return Ok(vec![]);
+            }
+            if self.first_binance {
+                if d.first > self.book.sequence || d.u < self.book.sequence {
+                    return Err("Binance snapshot bridge missing".into());
                 }
-                if self.book.invalid.is_some() {
-                    return Err("Binance snapshot required".into());
-                }
-                if d.u < self.book.sequence || (!self.first_binance && d.u == self.book.sequence) {
+                self.first_binance = false;
+                if d.u == self.book.sequence {
                     return Ok(vec![]);
                 }
-                if self.first_binance {
-                    if d.first > self.book.sequence || d.u < self.book.sequence {
-                        return Err("Binance snapshot bridge missing".into());
-                    }
-                    self.first_binance = false;
-                    if d.u == self.book.sequence {
-                        return Ok(vec![]);
-                    }
-                } else if d.pu != self.book.sequence {
-                    return Err("Binance depth parent gap".into());
-                }
-                let delta = Delta {
-                    epoch: self.book.epoch,
-                    parent_sequence: self.book.sequence,
-                    sequence: d.u,
-                    receive_ns,
-                    bids: self.levels(&v["b"], false)?,
-                    asks: self.levels(&v["a"], false)?,
-                };
-                self.book.delta(&delta)?;
-                return Ok(vec![Fact::BookDelta(delta)]);
+            } else if d.pu != self.book.sequence {
+                return Err("Binance depth parent gap".into());
             }
-            // Everything below is a non-book stream: a malformed frame is
-            // reported without invalidating the book. A foreign symbol still
-            // invalidates it, because the connection itself is then suspect.
-            // Aggregated trade: e=aggTrade. Not latent order counts; one observed print.
-            let event = v.get("e").and_then(|v| v.as_str());
-            if event == Some("aggTrade") {
-                let trade = frame(crate::protocol::AggTrade::parse(raw))?;
-                if trade.symbol != self.identity.instrument {
-                    return Err("foreign Binance aggregate trade".into());
-                }
-                let t = PublicTrade {
-                    trade_id: trade.id,
-                    side: if trade.buyer_is_maker { -1 } else { 1 },
-                    price: frame(trade.price_atoms(self.book.units.price_decimals))?,
-                    quantity: frame(trade.quantity_atoms(self.book.units.quantity_decimals))?,
-                    receive_ns,
-                };
-                return Ok(vec![Fact::PublicTrade(t)]);
-            }
-            // Mark price update: e=markPriceUpdate. T is next funding time, not a trade clock.
-            if event == Some("markPriceUpdate") {
-                let mark = frame(crate::protocol::Mark::parse(raw))?;
-                if mark.symbol != self.identity.instrument {
-                    return Err("foreign Binance mark price".into());
-                }
-                return frame(self.reference(&v["p"], &v["i"], receive_ns));
-            }
-            // Book ticker: u, s, b, B, a, A. Best bid/ask touch.
-            let is_book_ticker = v.get("u").is_some_and(|v| v.is_u64())
-                && v.get("s").is_some_and(|v| v.as_str().is_some());
-            if is_book_ticker {
-                if v["s"].as_str() != Some(&self.identity.instrument) {
-                    return Err("foreign Binance book ticker".into());
-                }
-                let ticker = Ticker {
-                    bid: frame(decimal(&v["b"], self.book.units.price_decimals))?,
-                    bid_quantity: frame(decimal(&v["B"], self.book.units.quantity_decimals))?,
-                    ask: frame(decimal(&v["a"], self.book.units.price_decimals))?,
-                    ask_quantity: frame(decimal(&v["A"], self.book.units.quantity_decimals))?,
-                    receive_ns,
-                };
-                return Ok(vec![Fact::Ticker(ticker)]);
-            }
-            Err(Reject::Frame("unsupported Binance public event".into()))
+            let delta = Delta {
+                epoch: self.book.epoch,
+                parent_sequence: self.book.sequence,
+                sequence: d.u,
+                receive_ns,
+                bids: self.levels(&v["b"], false)?,
+                asks: self.levels(&v["a"], false)?,
+            };
+            self.book.delta(&delta)?;
+            return Ok(vec![Fact::BookDelta(delta)]);
         }
+        // Everything below is a non-book stream: a malformed frame is
+        // reported without invalidating the book. A foreign symbol still
+        // invalidates it, because the connection itself is then suspect.
+        // Aggregated trade: e=aggTrade. Not latent order counts; one observed print.
+        let event = v.get("e").and_then(|v| v.as_str());
+        if event == Some("aggTrade") {
+            let trade = frame(crate::protocol::AggTrade::parse(raw))?;
+            if trade.symbol != self.identity.instrument {
+                return Err("foreign Binance aggregate trade".into());
+            }
+            let t = PublicTrade {
+                trade_id: trade.id,
+                side: if trade.buyer_is_maker { -1 } else { 1 },
+                price: frame(trade.price_atoms(self.book.units.price_decimals))?,
+                quantity: frame(trade.quantity_atoms(self.book.units.quantity_decimals))?,
+                receive_ns,
+            };
+            return Ok(vec![Fact::PublicTrade(t)]);
+        }
+        // Mark price update: e=markPriceUpdate. T is next funding time, not a trade clock.
+        if event == Some("markPriceUpdate") {
+            let mark = frame(crate::protocol::Mark::parse(raw))?;
+            if mark.symbol != self.identity.instrument {
+                return Err("foreign Binance mark price".into());
+            }
+            return frame(self.reference(&v["p"], &v["i"], receive_ns));
+        }
+        // Book ticker: u, s, b, B, a, A. Best bid/ask touch.
+        let is_book_ticker = v.get("u").is_some_and(|v| v.is_u64())
+            && v.get("s").is_some_and(|v| v.as_str().is_some());
+        if is_book_ticker {
+            if v["s"].as_str() != Some(&self.identity.instrument) {
+                return Err("foreign Binance book ticker".into());
+            }
+            let ticker = Ticker {
+                bid: frame(decimal(&v["b"], self.book.units.price_decimals))?,
+                bid_quantity: frame(decimal(&v["B"], self.book.units.quantity_decimals))?,
+                ask: frame(decimal(&v["a"], self.book.units.price_decimals))?,
+                ask_quantity: frame(decimal(&v["A"], self.book.units.quantity_decimals))?,
+                receive_ns,
+            };
+            return Ok(vec![Fact::Ticker(ticker)]);
+        }
+        Err(Reject::Frame("unsupported Binance public event".into()))
     }
+}

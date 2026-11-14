@@ -24,10 +24,10 @@
 //!   prevention: own makers are skipped).
 
 use crate::SimTime;
+use mm_core::Result;
 use mm_core::joint::numeric::Random;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use mm_core::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Side {

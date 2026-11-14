@@ -203,7 +203,6 @@ fn drive(reconnects: u32, script: impl Fn(u32) -> Option<Step> + Sync) -> Run {
         },
         |_, _| {
             Ok(Response {
-                continuation_token: None,
                 complete: true,
                 status: 200,
                 body: json!({"lastUpdateId": 158, "E": 1, "T": 1,

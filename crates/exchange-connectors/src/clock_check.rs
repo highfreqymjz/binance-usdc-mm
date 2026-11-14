@@ -217,7 +217,7 @@ mod tests {
     fn server_time(server_ms: u64, status: u16) -> Measured {
         Measured {
             response: Response {
-                    complete: true,
+                complete: true,
                 status,
                 body: format!(r#"{{"serverTime": {server_ms}}}"#).into_bytes(),
                 retry_after_seconds: None,

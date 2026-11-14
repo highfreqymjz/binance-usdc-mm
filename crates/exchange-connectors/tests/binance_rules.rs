@@ -272,7 +272,6 @@ fn documented_countdown_reply_confirms_only_the_requested_countdown() {
     // countdownTime 0 cancels the timer: never sent as a renewal.
     assert!(deadman_request(&b, 0).is_err());
     let reply = |raw: &str, status: u16| exchange_connectors::rest::Response {
-        continuation_token: None,
         complete: true,
         status,
         body: raw.as_bytes().to_vec(),

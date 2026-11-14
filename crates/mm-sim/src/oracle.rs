@@ -29,8 +29,8 @@
 //! position, and reports each baseline's regret in the calibrated model
 //! next to the simulated paired comparison.
 
-use serde::{Deserialize, Serialize};
 use mm_core::Result;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotingModel {

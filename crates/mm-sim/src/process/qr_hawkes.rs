@@ -46,6 +46,7 @@ use crate::{
     book::{Owner as BookOwner, Side},
     venue::{Applied, Exogenous, Venue},
 };
+use mm_core::Result;
 use mm_core::joint::{
     Budget,
     hawkes::{Channel, EventKind, Mark, MarkBin, MarkLaw, Memory, Parameters},
@@ -54,7 +55,6 @@ use mm_core::joint::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use mm_core::Result;
 
 /// Index of each feature in `mm_core::joint::market::Market::features`.
 pub mod feature {

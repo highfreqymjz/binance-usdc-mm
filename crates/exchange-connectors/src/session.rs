@@ -664,29 +664,29 @@ impl Session {
             })?;
         }
         let halt = match v["e"].as_str() {
-                // "When the user's position risk ratio is too high": no new
-                // risk, and an alert, until an operator clears it after a
-                // complete reconciliation. Not cleared automatically.
-                Some("MARGIN_CALL") => Some(MARGIN_CALL_HALT),
-                // A leverage or multi-assets change: the modes recovery
-                // proved (one-way, single-asset, isolated) are no longer
-                // proven until a recovery reads them again after it.
-                Some("ACCOUNT_CONFIG_UPDATE") => Some(ACCOUNT_MODE_HALT),
-                // Normally ends the connection before it reaches here.
-                Some("listenKeyExpired") => Some("private_connection_lost"),
-                // Algo (conditional), strategy and grid orders: this system
-                // places none. A NEW algo order waits in the Algo Service,
-                // outside the open-order reads recovery compares, so a
-                // reconciliation cannot prove it gone: no new risk until an
-                // operator clears this after checking the account. Its
-                // executions, if any, also arrive as ORDER_TRADE_UPDATE.
-                Some(
-                    "ALGO_UPDATE"
-                    | "STRATEGY_UPDATE"
-                    | "GRID_UPDATE"
-                    | "CONDITIONAL_ORDER_TRIGGER_REJECT",
-                ) => Some(EXTERNAL_ALGO_HALT),
-                _ => None,
+            // "When the user's position risk ratio is too high": no new
+            // risk, and an alert, until an operator clears it after a
+            // complete reconciliation. Not cleared automatically.
+            Some("MARGIN_CALL") => Some(MARGIN_CALL_HALT),
+            // A leverage or multi-assets change: the modes recovery
+            // proved (one-way, single-asset, isolated) are no longer
+            // proven until a recovery reads them again after it.
+            Some("ACCOUNT_CONFIG_UPDATE") => Some(ACCOUNT_MODE_HALT),
+            // Normally ends the connection before it reaches here.
+            Some("listenKeyExpired") => Some("private_connection_lost"),
+            // Algo (conditional), strategy and grid orders: this system
+            // places none. A NEW algo order waits in the Algo Service,
+            // outside the open-order reads recovery compares, so a
+            // reconciliation cannot prove it gone: no new risk until an
+            // operator clears this after checking the account. Its
+            // executions, if any, also arrive as ORDER_TRADE_UPDATE.
+            Some(
+                "ALGO_UPDATE"
+                | "STRATEGY_UPDATE"
+                | "GRID_UPDATE"
+                | "CONDITIONAL_ORDER_TRIGGER_REJECT",
+            ) => Some(EXTERNAL_ALGO_HALT),
+            _ => None,
         };
         if let Some(reason) = halt {
             seq = engine.apply(Event::Trip {
@@ -1062,7 +1062,6 @@ mod health_replay_tests {
     //! still logs `HealthSystem` whenever its own derivation differs. Live
     //! and replayed states must equal those of the per-frame log.
     use super::*;
-    use crate::Venue;
     use crate::daemon::ConfigFile;
 
     const SNAPSHOT: &str =
