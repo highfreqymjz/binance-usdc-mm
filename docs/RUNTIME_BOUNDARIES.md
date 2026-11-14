@@ -121,6 +121,14 @@ counts include tests and fixtures and exclude build output and Git metadata.
 not depend on `mm-sim`; `mm-sim` depends on the connector's explicit offline
 interfaces.
 
+Order transport is additionally feature-gated. `exchange-connectors` enables
+`live-orders` by default for production builds. The `mm-sim` dependency sets
+`default-features = false`, so its connector instance does not compile the
+synchronous sender or asynchronous socket handoff; the shared dispatch
+contracts return an explicit disabled error in that build. The simulation
+dependency graph check is `cargo tree -p mm-sim -e features --no-default-features`;
+it should list `offline-tools` without `live-orders`.
+
 ## Statistical reports
 
 The shared definitions do not treat different sampling units as interchangeable.

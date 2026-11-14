@@ -5,7 +5,8 @@ edition = "2024"
 rust-version = "1.94"
 
 [features]
-default = []
+default = ["live-orders"]
+live-orders = []
 # Offline research, replay and calibration tools stay outside the live
 # binary's default compile graph and must be enabled explicitly.
 offline-tools = []

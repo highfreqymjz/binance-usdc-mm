@@ -71,21 +71,21 @@ if ((build)); then
   if [[ $EUID -eq 0 ]] && ((!dry)); then
     echo "mm-install: not building as root. Build as your user first:" >&2
     echo "  cargo build --locked --release -p exchange-connectors" >&2
-    echo "  cargo build --locked --release -p exchange-connectors --features offline-tools --bin exchange-offline" >&2
+    echo "  cargo build --locked --release -p exchange-connectors --no-default-features --features offline-tools --bin exchange-offline" >&2
     echo "then: sudo $0 --no-build" >&2
     exit 1
   fi
   run env CARGO_TARGET_DIR="$target" cargo build --locked --release -p exchange-connectors \
     --manifest-path "$repo/Cargo.toml"
   run env CARGO_TARGET_DIR="$target" cargo build --locked --release -p exchange-connectors \
-    --features offline-tools --bin exchange-offline --manifest-path "$repo/Cargo.toml"
+    --no-default-features --features offline-tools --bin exchange-offline --manifest-path "$repo/Cargo.toml"
 fi
 if ((!dry)) && [[ ! -x $bin ]]; then
   echo "mm-install: $bin is missing; build it first (or pass --target-dir)" >&2
   exit 1
 fi
 if ((!dry)) && [[ ! -x $offline_bin ]]; then
-  echo "mm-install: $offline_bin is missing; build it with --features offline-tools --bin exchange-offline" >&2
+  echo "mm-install: $offline_bin is missing; build it with --no-default-features --features offline-tools --bin exchange-offline" >&2
   exit 1
 fi
 if ! id -u "$user" >/dev/null 2>&1; then

@@ -54,7 +54,7 @@ jobs:
       - name: Build (as the runbook says, not as root)
         run: cargo build --locked --release --workspace
       - name: Build the isolated offline operator binary
-        run: cargo build --locked --release -p exchange-connectors --features offline-tools --bin exchange-offline
+        run: cargo build --locked --release -p exchange-connectors --no-default-features --features offline-tools --bin exchange-offline
 
       - name: Install
         run: |

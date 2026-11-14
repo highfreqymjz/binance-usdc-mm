@@ -222,6 +222,7 @@ fn order_fields(
         p.insert("price".into(), price);
     }
 }
+#[cfg(feature = "live-orders")]
 struct Sender<'a> {
     client: &'a Client,
     credentials: &'a Credentials,
@@ -230,6 +231,7 @@ struct Sender<'a> {
     timestamp_ms: u64,
     response: Option<Response>,
 }
+#[cfg(feature = "live-orders")]
 impl handoff::Sender for Sender<'_> {
     fn send_once(&mut self, command: &Command) -> Result<handoff::Response> {
         if fingerprint(command)? != self.command_hash {
@@ -263,6 +265,7 @@ pub struct DispatchOptions<'a> {
     pub term: u64,
     pub timestamp_ms: u64,
 }
+#[cfg(feature = "live-orders")]
 pub fn dispatch(
     engine: &mut Engine,
     binding: &Binding,
@@ -355,6 +358,23 @@ pub fn dispatch(
     Ok(outcome)
 }
 
+/// Offline connector builds preserve the dispatch contract for shared
+/// scheduler code but cannot submit a signed write.
+#[cfg(not(feature = "live-orders"))]
+pub fn dispatch(
+    engine: &mut Engine,
+    binding: &Binding,
+    id: u64,
+    client: &Client,
+    credentials: &Credentials,
+    options: DispatchOptions<'_>,
+    clock: &mut impl MonotonicClock,
+) -> Result<handoff::Outcome> {
+    let _ = (engine, binding, id, client, credentials, options, clock);
+    Err("live order transport is disabled in this build".into())
+}
+
+#[cfg(feature = "live-orders")]
 fn ensure_capabilities(
     binding: &Binding,
     supported: &mm_core::contracts::Capabilities,
@@ -512,6 +532,7 @@ pub(crate) fn write_deadline(state: &mm_core::engine::State, id: u64) -> Result<
 
 /// Whether a write admitted at `now_ns` completes, within
 /// `maximum_admission_ns` and its request timeout, before `deadline`.
+#[cfg(feature = "live-orders")]
 pub(crate) fn write_fits(
     deadline: u64,
     now_ns: u64,
@@ -541,6 +562,47 @@ pub struct AsyncDispatch {
 impl AsyncDispatch {
     #[allow(clippy::too_many_arguments)]
     pub fn start<C: MonotonicClock + Clone + Send + 'static>(
+        engine: &mut Engine,
+        binding: &Binding,
+        id: u64,
+        client: &Client,
+        credentials: &Credentials,
+        options: DispatchOptions<'_>,
+        clock: &mut C,
+        authority_path: std::path::PathBuf,
+    ) -> Result<Self> {
+        #[cfg(feature = "live-orders")]
+        {
+            Self::start_live(
+                engine,
+                binding,
+                id,
+                client,
+                credentials,
+                options,
+                clock,
+                authority_path,
+            )
+        }
+        #[cfg(not(feature = "live-orders"))]
+        {
+            let _ = (
+                engine,
+                binding,
+                id,
+                client,
+                credentials,
+                options,
+                clock,
+                authority_path,
+            );
+            Err("live order transport is disabled in this build".into())
+        }
+    }
+
+    #[cfg(feature = "live-orders")]
+    #[allow(clippy::too_many_arguments)]
+    fn start_live<C: MonotonicClock + Clone + Send + 'static>(
         engine: &mut Engine,
         binding: &Binding,
         id: u64,
@@ -652,6 +714,7 @@ impl AsyncDispatch {
             timeout_ns,
         })
     }
+
     /// The write has not been handed to its socket and has not been
     /// revoked: a check may still stop it.
     pub fn unsent(&self) -> bool {
@@ -768,6 +831,7 @@ impl Drop for AsyncDispatch {
     }
 }
 
+#[cfg(feature = "live-orders")]
 fn send_if_permitted<T>(
     permit: &std::sync::atomic::AtomicBool,
     started: &std::sync::atomic::AtomicBool,

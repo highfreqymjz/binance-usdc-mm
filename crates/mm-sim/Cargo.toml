@@ -7,7 +7,7 @@ rust-version = "1.94"
 [dependencies]
 mm-core = { path = "../mm-core" }
 clap = { version = "4", features = ["derive"] }
-exchange-connectors = { path = "../exchange-connectors", features = ["offline-tools"] }
+exchange-connectors = { path = "../exchange-connectors", default-features = false, features = ["offline-tools"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.8"
