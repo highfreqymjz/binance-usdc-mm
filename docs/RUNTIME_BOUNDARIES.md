@@ -110,12 +110,16 @@ metadata. They describe physical source size, not executable code size.
 not depend on `mm-sim`; `mm-sim` depends on the connector's explicit offline
 interfaces.
 
-Order transport is additionally feature-gated. `exchange-connectors` enables
-`live-orders` by default for production builds. The `mm-sim` dependency sets
-`default-features = false`, so its connector instance does not compile the
-synchronous sender or asynchronous socket handoff; the shared dispatch
-contracts return an explicit disabled error in that build. The recorded event
-processing graph check is `cargo tree -p mm-sim --features offline-replay -e features`.
+Order transport is additionally feature-gated and disabled by default.
+`exchange-connectors` needs an explicit `--no-default-features --features
+live-orders` build to compile the signed REST sender and asynchronous socket
+handoff. The default binary's dispatch contract returns an explicit disabled
+error, so public Recorder/Decision Shadow builds cannot transmit orders even if
+someone supplies an execution configuration. The public deployment installer
+builds without `live-orders`; `mm-install.sh --with-live-orders` is the explicit
+opt-in build switch. The `mm-sim` dependency also sets `default-features =
+false`. The recorded event processing graph check is `cargo tree -p mm-sim
+--features offline-replay -e features`.
 
 Offline model fitting, observed-training scoring, finite reference solvers,
 and research jobs use `mm-core/offline-model-tools`. The live connector depends

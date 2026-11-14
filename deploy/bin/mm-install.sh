@@ -5,14 +5,15 @@
 #          [--unit-dir /etc/systemd/system] [--config-dir /etc/mm] [--state-root /var/lib/mm]
 #          [--user mm] [--target-dir DIR]
 #
-# 1. build the default live binary and the explicitly feature-gated offline operator
-#    binary (skipped with --no-build; never as root);
+# 1. build the public/read-only connector binary and the explicitly
+#    feature-gated offline operator binary (skipped with --no-build; never as root);
 # 2. installs the live binary, offline operator binary, wrappers and tools, examples, census
 #    collector and the two systemd units (paths rewritten to the options above);
 # 3. creates the state and config directories when missing.
 # It never runs systemctl enable/start/restart, never deletes anything, never
 # overwrites a file in the config or state directories; it prints the next steps.
-# --dry-run prints every command instead of running it.
+# --with-live-orders explicitly opts into a connector binary that contains
+# signed order transport. --dry-run prints every command instead of running it.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -23,12 +24,14 @@ state_root=/var/lib/mm
 user=mm
 dry=0
 build=1
+with_live_orders=0
 target=${CARGO_TARGET_DIR:-$repo/target}
 
 while (($#)); do
   case $1 in
     --dry-run) dry=1 ;;
     --no-build) build=0 ;;
+    --with-live-orders) with_live_orders=1 ;;
     --prefix) prefix=$2; shift ;;
     --unit-dir) unit_dir=$2; shift ;;
     --config-dir) config_dir=$2; shift ;;
@@ -71,14 +74,20 @@ economics_bin=$target/release/account-economics
 if ((build)); then
   if [[ $EUID -eq 0 ]] && ((!dry)); then
     echo "mm-install: not building as root. Build as your user first:" >&2
-    echo "  cargo build --locked --release -p exchange-connectors" >&2
+    if ((with_live_orders)); then
+      echo "  cargo build --locked --release -p exchange-connectors --no-default-features --features live-orders" >&2
+    else
+      echo "  cargo build --locked --release -p exchange-connectors --no-default-features" >&2
+    fi
     echo "  cargo build --locked --release -p exchange-connectors --no-default-features --features offline-tools --bin exchange-offline" >&2
     echo "  cargo build --locked --release -p mm-sim --bin account-economics" >&2
     echo "then: sudo $0 --no-build" >&2
     exit 1
   fi
+  live_feature_args=()
+  if ((with_live_orders)); then live_feature_args+=(--features live-orders); fi
   run env CARGO_TARGET_DIR="$target" cargo build --locked --release -p exchange-connectors \
-    --manifest-path "$repo/Cargo.toml"
+    --no-default-features ${live_feature_args[@]+"${live_feature_args[@]}"} --manifest-path "$repo/Cargo.toml"
   run env CARGO_TARGET_DIR="$target" cargo build --locked --release -p exchange-connectors \
     --no-default-features --features offline-tools --bin exchange-offline --manifest-path "$repo/Cargo.toml"
   run env CARGO_TARGET_DIR="$target" cargo build --locked --release -p mm-sim \

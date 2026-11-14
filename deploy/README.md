@@ -9,7 +9,7 @@
 需要 Linux、systemd、Rust（MSRV 1.94）、C 工具链、Python 3.9+ 和 chrony。普通用户构建，独立服务用户运行；安装脚本不会启动服务，也不覆盖已有账户配置或数据。
 
 ```sh
-cargo build --locked --release -p exchange-connectors
+cargo build --locked --release -p exchange-connectors --no-default-features
 cargo build --locked --release -p exchange-connectors --no-default-features --features offline-tools --bin exchange-offline
 cargo build --locked --release -p mm-sim --bin account-economics
 sudo useradd --system --home-dir /var/lib/mm --shell /usr/sbin/nologin mm
@@ -17,7 +17,7 @@ sudo deploy/bin/mm-install.sh --no-build
 sudo systemctl daemon-reload
 ```
 
-安装器提供 `--dry-run`、`--prefix`、`--unit-dir`、`--config-dir`、`--state-root`、`--user`、`--target-dir`。安装 live `exchange-connectors` 与离线运维 `exchange-offline` 二进制、包装脚本、Binance 示例、公开数据工具与 systemd 模板，并记录提交与二进制 hash。
+安装器默认只构建和安装不含签名下单传输的 `exchange-connectors`，并提供 `--dry-run`、`--prefix`、`--unit-dir`、`--config-dir`、`--state-root`、`--user`、`--target-dir`。`--with-live-orders` 是显式 opt-in，会构建含签名订单传输的二进制；它不能用于 Recorder/Decision Shadow 实例。安装器还安装离线运维 `exchange-offline`、包装脚本、Binance 示例、公开数据工具与 systemd 模板，并记录提交与二进制 hash。
 
 ## 首次 Binance 公开连接
 
@@ -52,7 +52,7 @@ Decision Shadow 仅将真实公开事件送入 `mm-core`，记录 no-send QVI Pr
 
 ## 运维工具
 
-`exchange-connectors` 是 live 服务和只读查询入口。证据报告、WAL 检查/基准及发布制品校验由独立 `exchange-offline` 提供；该二进制以 `--no-default-features` 构建，不包含订单发送入口。录制观察导出与离线校准由 `mm-sim-replay` 提供，按需构建运行，不由部署包安装；它不包含假设撮合或完整订单生命周期 Replay，也不是在线 QVI Decision Shadow。只读账户经济评价工具 `account-economics` 归 `mm-sim` 包构建，由安装器作为离线运维工具安装。手动运行连接器离线命令时使用 `--venue binance --symbol <symbol>` 前缀。systemd 服务始终指向 live 二进制。
+默认 `exchange-connectors` 是无签名下单传输的公开 Recorder/Decision Shadow 与只读查询入口。只有显式使用 `--features live-orders` 构建才包含真实发送路径。证据报告、WAL 检查/基准及发布制品校验由独立 `exchange-offline` 提供；录制观察导出与离线校准由 `mm-sim-replay` 提供，按需构建运行，不由部署包安装；它不包含假设撮合或完整订单生命周期 Replay，也不是在线 QVI Decision Shadow。只读账户经济评价工具 `account-economics` 归 `mm-sim` 包构建，由安装器作为离线运维工具安装。手动运行连接器离线命令时使用 `--venue binance --symbol <symbol>` 前缀。
 
 - `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查。
 - `mm-shadow-stop`：写停止标记并等待公开服务结束；不证明真实账户已撤单或清仓。

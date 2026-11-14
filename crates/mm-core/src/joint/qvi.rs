@@ -1421,6 +1421,31 @@ fn truncation_mask(model: &impl InformationModel, domain: &Domain) -> Result<Vec
     }
     Ok(mask)
 }
+
+#[cfg(any(feature = "offline-model-tools", test))]
+fn validate_fixed_times(times: &[f64], options: &Options) -> Result<Vec<f64>> {
+    if times.iter().any(|time| !time.is_finite()) {
+        return Err("fixed solve times must be finite".into());
+    }
+    let mut sorted = times.to_vec();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("fixed solve times must not contain duplicates".into());
+    }
+    if sorted.is_empty() || sorted[0] > options.end {
+        return Err("fixed solve times must not exceed options.end".into());
+    }
+    if sorted.last().is_some_and(|time| *time < options.start) {
+        return Err("fixed solve times must not precede options.start".into());
+    }
+    if sorted
+        .iter()
+        .any(|&time| time < options.start || time > options.end)
+    {
+        return Err("fixed solve times must lie within [start, end]".into());
+    }
+    Ok(sorted)
+}
 /// Solve max{u_t + sup_a(L^a u + r^a), M u - u}=0 backward
 /// on a bounded mesh, with physical-time CFL subdivision and same-time impulse
 /// closure in strictly increasing resource rank. No artificial discount.
@@ -1468,21 +1493,7 @@ pub fn solve(
     };
 
     let mut times: Vec<f64> = match fixed_times {
-        Some(times) => {
-            let mut t: Vec<f64> = times.to_vec();
-            t.sort_by(|a, b| b.partial_cmp(a).unwrap());
-            if t.is_empty() || t[0] > options.end {
-                return Err("fixed solve times must not exceed options.end".into());
-            }
-            if t.last().is_none() || t.last().unwrap() < &options.start {
-                return Err("fixed solve times must not precede options.start".into());
-            }
-            // All fixed times must lie within [start, end].
-            if t.iter().any(|&tt| tt < options.start || tt > options.end) {
-                return Err("fixed solve times must lie within [start, end]".into());
-            }
-            t
-        }
+        Some(times) => validate_fixed_times(times, options)?,
         None => {
             let mut t = vec![options.end];
             let mut time = options.end;
@@ -3419,6 +3430,30 @@ fn unsupported_operator(error: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixed_time_options() -> Options {
+        Options {
+            start: 0.0,
+            end: 2.0,
+            time_step: 0.1,
+            maximum_steps: 100,
+            maximum_actions: 8,
+            maximum_branches: 8,
+            cfl: 0.5,
+        }
+    }
+
+    #[test]
+    fn fixed_times_reject_non_finite_and_duplicate_values_without_panicking() {
+        let options = fixed_time_options();
+        for times in [&[f64::NAN][..], &[f64::INFINITY][..], &[1.0, 1.0][..]] {
+            assert!(validate_fixed_times(times, &options).is_err());
+        }
+        assert_eq!(
+            validate_fixed_times(&[0.0, 2.0, 1.0], &options).unwrap(),
+            vec![2.0, 1.0, 0.0]
+        );
+    }
 
     fn simplex_domain(cells: usize, prefix: usize) -> Domain {
         Domain {

@@ -722,7 +722,7 @@ struct IncidentRequest {
     summary: Summary,
 }
 enum Message {
-    Entry(Entry),
+    Entry(Box<Entry>),
     Incident(Box<IncidentRequest>),
     Close,
 }
@@ -794,7 +794,7 @@ impl RunLog {
             hash: event.hash,
             diagnostic: event.diagnostic,
         };
-        if tx.try_send(Message::Entry(entry)).is_err() {
+        if tx.try_send(Message::Entry(Box::new(entry))).is_err() {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }

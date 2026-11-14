@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.94"
 
 [features]
-default = ["live-orders"]
+default = []
 live-orders = []
 # Offline recording, evidence and WAL interfaces stay outside the live
 # binary's default compile graph and are enabled only for offline consumers.

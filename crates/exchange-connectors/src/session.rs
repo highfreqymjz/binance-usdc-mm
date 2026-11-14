@@ -275,12 +275,12 @@ impl Session {
         if artifact.gated_value.is_none() {
             return Err("refusing incomplete release: no gated value; risk-increasing actions cannot be admitted".into());
         }
-        if let Some(gated) = &artifact.gated_value {
-            if !gated.admission_bound.is_finite() || gated.admission_bound < 0.0 {
-                return Err(
-                    "refusing incomplete release: gated value has no finite admission bound".into(),
-                );
-            }
+        if let Some(gated) = &artifact.gated_value
+            && (!gated.admission_bound.is_finite() || gated.admission_bound < 0.0)
+        {
+            return Err(
+                "refusing incomplete release: gated value has no finite admission bound".into(),
+            );
         }
 
         Ok(())
@@ -624,21 +624,25 @@ impl Session {
         // The outage is not a halt, so the latched emergency plan is empty
         // here; ask the kernel for the cancels directly. Orders with pending
         // commands are skipped (and excluded above) until reconciled.
-        let Ok(commands) = state.resting_cancels(id) else {
-            return Ok(());
-        };
+        let commands = state
+            .resting_cancels(id)
+            .map_err(|reason| format!("failed to construct fail-closed cancel plan: {reason}"))?;
         if commands.is_empty() {
             return Ok(());
         }
         let expires_ns = now_ns
             .checked_add(cancel_ttl_ns)
             .ok_or("cancel deadline overflow")?;
-        // A refused cancel leaves core state unchanged and is retried next turn.
-        let _ = engine.apply(Event::Prepare {
-            plan: mm_core::joint::control::Plan { commands },
-            now_ns,
-            expires_ns,
-        });
+        // Surface any refusal. The caller must distinguish no cancel work
+        // from a failed protective transition; the service can then trip and
+        // hand off to its independent recovery/watchdog path.
+        engine
+            .apply(Event::Prepare {
+                plan: mm_core::joint::control::Plan { commands },
+                now_ns,
+                expires_ns,
+            })
+            .map_err(|reason| format!("failed to prepare fail-closed cancel plan: {reason}"))?;
         Ok(())
     }
     /// Released signature of a batch of `facts` arriving on `before`
