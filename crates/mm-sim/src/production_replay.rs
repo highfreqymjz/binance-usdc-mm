@@ -156,20 +156,27 @@ struct Tracker {
     path: Vec<(f64, f64)>,
 }
 impl Tracker {
-    fn new(start: u64, block_ns: u64) -> Self {
-        Self {
+    fn new(start: u64, block_ns: u64) -> Result<Self> {
+        if block_ns == 0 {
+            return Err("replay tracker block duration must be positive".into());
+        }
+        Ok(Self {
             start,
             block_ns,
-            block_end: start + block_ns,
+            block_end: start
+                .checked_add(block_ns)
+                .ok_or("replay tracker block deadline overflow")?,
             last_wealth: 0,
             blocks: vec![],
-            hour_end: start + 3_600_000_000_000,
+            hour_end: start
+                .checked_add(3_600_000_000_000)
+                .ok_or("replay tracker hour deadline overflow")?,
             hourly: vec![],
             last_t: start,
             last_pos: 0,
             time_at: BTreeMap::new(),
             path: vec![(0.0, 0.0)],
-        }
+        })
     }
     fn observe(
         &mut self,
@@ -179,8 +186,17 @@ impl Tracker {
         lot: i64,
         usdc: f64,
     ) -> Result<()> {
+        if t < self.last_t {
+            return Err("replay tracker time moved backwards".into());
+        }
         if venue.position() != self.last_pos {
-            *self.time_at.entry(self.last_pos).or_default() += t - self.last_t;
+            let elapsed = t
+                .checked_sub(self.last_t)
+                .ok_or("replay tracker elapsed time underflow")?;
+            let time_at = self.time_at.entry(self.last_pos).or_default();
+            *time_at = time_at
+                .checked_add(elapsed)
+                .ok_or("replay inventory time overflow")?;
             self.last_t = t;
             self.last_pos = venue.position();
             self.path.push((
@@ -195,12 +211,18 @@ impl Tracker {
             } else {
                 self.blocks.push(0.0);
             }
-            self.block_end += self.block_ns;
+            self.block_end = self
+                .block_end
+                .checked_add(self.block_ns)
+                .ok_or("replay tracker block deadline overflow")?;
         }
         while t >= self.hour_end {
             self.hourly
                 .push(venue.wealth(mid2)?.map_or(f64::NAN, |w| w as f64 / usdc));
-            self.hour_end += 3_600_000_000_000;
+            self.hour_end = self
+                .hour_end
+                .checked_add(3_600_000_000_000)
+                .ok_or("replay tracker hour deadline overflow")?;
         }
         Ok(())
     }
@@ -1215,9 +1237,16 @@ pub fn run(
                     (if p.side > 0 { 1i8 } else { -1 }, p.price, quantity)
                 });
                 for (run, clock) in runs.iter_mut().zip(clocks.iter_mut()) {
-                    let tracker = run
-                        .tracker
-                        .get_or_insert_with(|| Tracker::new(start_t, options.block_ms * 1_000_000));
+                    if run.tracker.is_none() {
+                        run.tracker = Some(Tracker::new(
+                            start_t,
+                            options
+                                .block_ms
+                                .checked_mul(1_000_000)
+                                .ok_or("replay tracker block duration overflow")?,
+                        )?);
+                    }
+                    let tracker = run.tracker.as_mut().ok_or("replay tracker missing")?;
                     match &mut run.kind {
                         Kind::Release(r) => {
                             deliver_release(
@@ -1310,12 +1339,25 @@ pub fn run(
     for run in &mut runs {
         // Reports still in flight reach the venue's account already; the
         // position is the venue's.
-        let tracker = run
-            .tracker
-            .get_or_insert_with(|| Tracker::new(start, options.block_ms * 1_000_000));
+        if run.tracker.is_none() {
+            run.tracker = Some(Tracker::new(
+                start,
+                options
+                    .block_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("replay tracker block duration overflow")?,
+            )?);
+        }
+        let tracker = run.tracker.as_mut().ok_or("replay tracker missing")?;
         let m2 = mid2(&close_book);
         tracker.observe(last_t, &run.venue, m2, lot, usdc)?;
-        *tracker.time_at.entry(tracker.last_pos).or_default() += last_t - tracker.last_t;
+        let final_elapsed = last_t
+            .checked_sub(tracker.last_t)
+            .ok_or("replay tracker final elapsed time underflow")?;
+        let final_time = tracker.time_at.entry(tracker.last_pos).or_default();
+        *final_time = final_time
+            .checked_add(final_elapsed)
+            .ok_or("replay final inventory time overflow")?;
         let before = run.venue.wealth(m2)?.unwrap_or(0);
         let close = liquidation(
             &close_book,
