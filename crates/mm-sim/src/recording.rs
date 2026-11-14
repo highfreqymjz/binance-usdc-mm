@@ -349,26 +349,31 @@ impl GeneratedMarket {
         &self.report
     }
 
-    /// Advance the exogenous process strictly before `end`. Market events
-    /// before the deadline are applied to the same venue book that carries
-    /// simulated own orders; a `None` result advances the process clock to
-    /// the deadline and leaves it there for command/report handling.
-    pub fn step_until(&mut self, end: u64) -> Result<Option<GeneratedEvent>> {
-        let end = end.min(self.end_ns()?);
-        if end < self.venue.time.0 {
-            return Err("generated market cannot step backwards".into());
+    /// Emit a public depth delta when an own command changes the visible L3
+    /// book. This uses the same sequence and canonical Binance depth schema
+    /// as exogenous market events.
+    pub fn capture_own_book_change(&mut self, now: u64) -> Result<Option<Vec<u8>>> {
+        if now < self.venue.time.0 {
+            return Err("generated venue cannot advance backwards".into());
         }
-        let Some(applied) = self.process.step(&mut self.venue, SimTime(end))? else {
+        self.venue.advance(SimTime(now))?;
+        let bid = level_map(&self.venue, crate::book::Side::Bid);
+        let ask = level_map(&self.venue, crate::book::Side::Ask);
+        if bid == self.previous_bid && ask == self.previous_ask {
             return Ok(None);
-        };
-        self.work_events = self
-            .work_events
-            .checked_add(1)
-            .ok_or("generated event count overflow")?;
-        if self.work_events > self.maximum_events {
-            return Err("generated market exceeded maximum_events".into());
         }
-        let now = applied.time.0;
+        let frame = self.encode_depth_frame(now)?;
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(frame.len() as u64)
+            .ok_or("generated recording byte count overflow")?;
+        if self.total_bytes > self.maximum_bytes {
+            return Err("generated recording exceeded maximum_bytes".into());
+        }
+        Ok(Some(frame))
+    }
+
+    fn encode_depth_frame(&mut self, now: u64) -> Result<Vec<u8>> {
         let bid = level_map(&self.venue, crate::book::Side::Bid);
         let ask = level_map(&self.venue, crate::book::Side::Ask);
         let changes =
@@ -417,6 +422,33 @@ impl GeneratedMarket {
         )?;
         self.previous_bid = bid;
         self.previous_ask = ask;
+        self.report.final_sequence = self.seq;
+        self.report.final_bid_levels = self.previous_bid.len();
+        self.report.final_ask_levels = self.previous_ask.len();
+        Ok(public)
+    }
+
+    /// Advance the exogenous process strictly before `end`. Market events
+    /// before the deadline are applied to the same venue book that carries
+    /// simulated own orders; a `None` result advances the process clock to
+    /// the deadline and leaves it there for command/report handling.
+    pub fn step_until(&mut self, end: u64) -> Result<Option<GeneratedEvent>> {
+        let end = end.min(self.end_ns()?);
+        if end < self.venue.time.0 {
+            return Err("generated market cannot step backwards".into());
+        }
+        let Some(applied) = self.process.step(&mut self.venue, SimTime(end))? else {
+            return Ok(None);
+        };
+        self.work_events = self
+            .work_events
+            .checked_add(1)
+            .ok_or("generated event count overflow")?;
+        if self.work_events > self.maximum_events {
+            return Err("generated market exceeded maximum_events".into());
+        }
+        let now = applied.time.0;
+        let public = self.encode_depth_frame(now)?;
 
         let mut market = Vec::new();
         if !applied.fills.is_empty() {
