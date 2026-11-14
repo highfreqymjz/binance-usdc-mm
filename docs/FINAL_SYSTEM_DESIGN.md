@@ -31,20 +31,20 @@
 | 第 11–14 节收益、频率、压力数字 | 明确输入的算术情景 | 敏感性和盈亏平衡，非预测、目标或置信区间 |
 | 真实净收益、Sharpe、最大回撤、容量、收益胜率 | 尚无合格连续账户证据 | 未识别，不承诺盈利或年化回报 |
 
-交易进程按固定参数增量更新行情、队列信念、库存与风险资源。第 2 节规定交易、诊断和模拟的接口，模型构建及参数发布按第 7、16 节执行。
+交易进程按冻结参数增量更新行情、队列信念、库存与风险资源。**当前开发默认使用服务器真实行情驱动的无发送 Core Observation Shadow**；完整模型发布后持续评价候选动作，未发布合格模型时明确 ModelUnavailable。历史 Replay 与最小执行故障测试按需运行，不构成在线交易的前置依赖；模型构建及发布按第 7、16 节执行。
 
 ### 1.1 生产程序的最小职责与明确边界
 
 | 实盘保留 | 开发、测试和离线工具负责 |
 |---|---|
 | 行情重建、私有成交、账户/订单真实状态 | 模型拟合、结构选择、消融及历史重放 |
-| Hawkes 记忆、局部队列/执行后验增量更新 | 完整联合模拟、参考 QVI、参数/数值误差评估 |
+| Hawkes 记忆、局部队列/执行后验增量更新 | 按需最小执行故障实验、有限信念 Oracle、参考 QVI 和参数/数值误差评估 |
 | 同一价值体系下有限候选动作比较 | Fast Path 与参考解对照、容量和延迟压测 |
 | 轻量支持域/版本/期限检查和硬风控 | Prequential 评分、统计显著性、漂移研究、盈利验收 |
 | 下撤改单、必要查询、deadman、恢复和账务 | 自动实验设计、模型比较、策略报告和可视化 |
 | 有界日志、必要运行计数和故障通知 | 新参数/动作域/资本权限的发布审批与版本构建 |
 
-目标部署为一个做市主进程；内部使用必要的有界网络/I/O 工作线程，不按模型拆微服务。真实资金无人值守时必须具备经过演练、仅承担 fencing、撤单/减仓的轻量独立 watchdog；它不是研究服务，不具有报价/扩仓权限。其余工具按需执行，关闭后实盘仍能独立工作。模型更新和扩大动作/资金域走离线验收后的显式发布，不由在线统计结果自动决定。
+目标部署为一个做市主进程；内部使用必要的有界网络/I/O 工作线程，不按模型拆微服务。当前服务器默认启用**无真实下单权限**的公开数据 Recorder/完整 Core Shadow（两者的已交付状态必须区分）；不能依赖账户零余额、REST 故障或仅靠 `private=false` 保证无发送。真实资金无人值守时必须具备经过演练、仅承担 fencing、撤单/减仓的轻量独立 watchdog；它不是研究服务，不具有报价/扩仓权限。其余 Replay、合成测试、离线校准和研究工具按需执行，关闭后实盘仍能独立工作。模型更新和扩大动作/资金域走离线验收后的显式发布，不由在线统计结果自动决定。
 
 ### 1.2 阅读顺序与文档权威
 
@@ -67,7 +67,7 @@
 
 启动按15.7完成身份、日志、预算、连接及账户恢复；进入运行后依次执行：接收并保留原始时间 → 原子提交canonical事实 → D映射完整观测 → F更新记忆/联合后验（包含无消息推进）→ 按7.5评价有限联合候选 → C按当前事实进行风控与持久准入 → B发送命令 → 回报经同一事实入口更新订单/账本。保护期限可打断普通计算；不得等待行情空闲。停止、故障与会话终点按4.2和15.3/15.7处理，保留未解决状态。
 
-事实只有一个写者；模型不直接改账或发单；adapter不选择经济动作；生产没有训练/研究求解/统计晋级作业。具体接口及拒绝语义见17.5。
+事实只有一个写者；模型不直接改账或发单；adapter 不选择经济动作；生产没有训练/研究求解/统计晋级作业。Observation Shadow 在同一 Core 上计算，但只将未发送候选记为诊断，不伪造 Sent/Pending/Fill；Paper 则使用独立虚拟账户和私有回报。具体接口及拒绝语义见 §2.3 和 §17.5。
 
 ### 1.4 部署范围
 
@@ -98,27 +98,24 @@
 
 ```mermaid
 flowchart TD
-  BN[Binance public / private / REST] <--> AD[Binance adapter]
-  AD --> OBS[Canonical observations and clocks]
-  OBS --> ENGINE[Production engine: ledger / posterior / decision]
-  ENGINE --> GATE[Risk / WAL / budget / fencing]
-  GATE -->|live admitted commands| AD
-  WD[Independent protective watchdog] --> GATE
-  REC[Recorded raw messages and gaps] -->|replay via adapter decoder| OBS
-  GEN[Calibrated high-frequency order flow] --> SIM[Independent matching / latency / virtual account]
-  REC -->|historical market path| SIM
-  GATE -->|simulation commands only| SIM
-  SIM -->|visible market and private replies| OBS
-  OBS --> DIAG[Read-only model diagnostics]
-  ENGINE -->|versioned predictions and actions| DIAG
-  SIM -. scoring truth only .-> DIAG
-  FIT[Offline fit and reference solver] --> REL[Frozen release]
-  REL --> ENGINE
+  BN[Binance public / private / REST] <--> AD[Binance adapter and transport]
+  AD --> FACT[Canonical input with source / epoch / clocks]
+  REC[Recorded raw facts and timers] -->|same decoder and Core ingress| FACT
+  FAULT[Small fault scripts / optional virtual venue] -->|test-only adapter transport| FACT
+  FACT --> CORE[One mm-core: Facts / Book / Hawkes / Belief / QVI]
+  CORE --> GATE[One mm-core: Risk / Budget / WAL / Orders FSM]
+  GATE -->|live: admitted request| AD
+  GATE -->|shadow: diagnostic only, hard no-send| TRACE[Bounded decision and model trace]
+  GATE -->|paper/fault only: simulated command| VENU[Minimal virtual venue and account]
+  VENU -->|private replies through decoder| FACT
+  CORE -->|frozen predictions| DIAG[Read-only offline / live diagnostic]
+  TRACE --> DIAG
+  REL[Offline fitting / Oracle / release build] -->|frozen validated model| CORE
 ```
 
 ### 2.2 实时交易与模型诊断
 
-交易路径按 §1.3 更新状态和下单。诊断可以只读跟随实时事件，也可以消费实录或模拟事件。三者共享按因果顺序交付的观测批次、模型制品和生产决策入口。每批包含市场身份、来源类型、可用时钟、序列或缺口、规则版本和证据引用；执行回报、账户事实及定时推进按实际可见性进入。实时诊断通过持久事件流异步读取，报告消费进度与缺口，不能占用交易线程、发送命令或改动发布模型。
+交易路径按 §1.3 更新状态和下单。**日常默认诊断使用真实行情的 Core Observation Shadow**；诊断也可以只读消费冻结的录制事件或小型故障事件。它们共用同一按因果顺序交付的观测批次、模型制品、Core 事件反应器和生产候选决策入口。每批包含市场身份、来源类型、可用时钟、序列或缺口、规则版本和证据引用；执行回报、账户事实及定时推进按实际可见性进入。实时诊断通过持久事件流异步读取，报告消费进度与缺口，不能占用交易线程、发送命令或改动发布模型。
 
 诊断在结果揭晓前固定预测与候选动作，按事件窗口比较随后可见的结果。报告分别定位数据覆盖/时钟、Hawkes 强度及残差、队列/成交后验校准、动作价值及数值误差、执行时延与财富归因。每项附制品版本、样本范围、预测、观测和可回放的事件引用。缺少私有成交、真实 apply 时间或账单的样本只能支持相应的部分检查。隐藏队列仅在模拟结束后供评估器对照。统计口径见 §6–10。
 
