@@ -205,7 +205,9 @@ fn the_model_decides_through_post_ack_fills_repost_and_cancel() {
     let dir = tempfile::tempdir().unwrap();
     let (mut engine, mut session) = setup(dir.path());
     let release = support::build(support::program(&support::config())).unwrap();
-    session.configure_model(&mut engine, release).unwrap();
+    session
+        .configure_model_for_test(&mut engine, release)
+        .unwrap();
     session
         .public_at(
             &mut engine,

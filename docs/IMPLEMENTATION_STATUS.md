@@ -4,7 +4,7 @@
 
 ## 源码能力与缺口
 
-> 2026-11-14 清理更新：默认 workspace/deploy 以真实公开行情只读 Shadow 为运行入口。旧固定策略 runner、合成市场生成、虚拟 L2/L3 撮合 Venue、配对策略模拟收益及基于公开行情推断自有成交的队列/markout 估计已删除；保留录制训练导出、模型校准与必要数值 Oracle。完整订单生命周期 Event Replay 尚未实现。未运行测试。
+> 2026-11-14 清理更新：默认部署服务保持真实公开行情只读 Recorder；另有独立 no-send Decision Shadow 命令和服务入口，但只有通过完整 Release 准入的模型才能运行。当前尚无被接受的完整联合 Release，因此 Decision Shadow 还不能作为已交付默认运行模式。旧固定策略 runner、合成市场生成、虚拟 L2/L3 撮合 Venue、配对策略模拟收益及基于公开行情推断自有成交的队列/markout 估计已删除；保留录制训练导出、模型校准与必要数值 Oracle。完整订单生命周期 Event Replay 尚未实现。
 
 | 范围 | 源码中可确认的能力 | 尚未满足的完成条件 |
 |---|---|---|
@@ -12,10 +12,10 @@
 | 单一账本与执行 | Engine、订单状态、账务、WAL、预算、fencing、恢复状态和风险门 | 需逐条核对 §15 的 admission、重启和故障语义与真实调用路径；目标账户及主机上的恢复/停机证据未提供 |
 | 市场输入与规范化 | Binance 录制读取、协议解码、canonical Book、精确单位、序列/快照处理；旧非 Binance 录制/回放分支及归档样本耦合测试已删除 | 录制数据上的真实连续性、时钟和主机容量证据尚未提交 |
 | 模型与离线求解 | CLI `mm-sim-replay calibrate-release` 只接受通用 `mm_sim::release_calibration::Plan`，可声明 diffusion、mean-reverting/OU、Hawkes、延迟和观测似然目标；不再用公开行情推断的假设队列成交校准 adverse selection；显式拟合目标无数据时拒绝产出 `ReleaseBuild`；`build-release` 生成 `ModelRelease`，`verify-release` 校验/重建；旧 quote-edge CLI/专用拟合器已移除；Core 执行目录能枚举重复同侧 ranked slots、多个订单总量及 Post/Cancel 状态（含 Cancel Waiting、Prepared、Attempted 和订单完成后仍未决的命令），并按联动未完成数量检查同侧库存边界；release 校验还要求执行 catalog 的全订单手数和库存范围落在声明的 support 内 | `release_calibration::Plan` 仍要求调用方提供完整 `ReleaseBuild` 模板，尚无标准完整联合模型构造/校准发布链；Catalog 暂不支持 Amend/Reduce 模板，管理动作未覆盖完整有限执行状态；测试夹具是单数量合成 release，只用于工程管线测试；运行时多价位/多数量/多层模板未由标准发布器生成；完整 QR-Hawkes/非平凡联合后验/动作条件财富转移/队列延迟联合核、继续价值证书、时间外验证及目标数据证据仍未闭合，不能把现有模型标为最终完整模型 |
-| 模型诊断 | 独立 `shadow` CLI 拒绝 private/execution/control socket，并要求有效 ModelRelease；Session 将真实公开事件递交相同 `mm-core` 后验，通过 `observe_continuous` 计算不落订单状态的 QVI Proposal；有界 RunLog 记录候选、价值/误差、发布 hash 和 `send_authorized=false`。`model_release_file` 以 SHA-256/字节界加载。服务器脚本仍以 `serve` 提供公开 Recorder，不加载模型 | 标准完整联合模型构造/校准发布链仍缺；实时服务端未运行验收，候选日志的完整性/时延/支持域尚无目标主机证据；真实 feed 的因果误差证据尚缺 |
+| 模型诊断 | 独立 `shadow` CLI 拒绝 private/execution/control socket，并要求有效 ModelRelease；Session 将真实公开事件递交相同 `mm-core` 后验，通过 `observe_continuous` 计算不落订单状态的 QVI Proposal；有界 RunLog 记录候选、价值/误差、发布 hash 和 `send_authorized=false`。`model_release_file` 以 SHA-256/字节界加载。部署新增独立 Decision Shadow starter；默认 Recorder 仍不加载模型 | 标准完整联合模型构造/校准发布链仍缺；实时服务端未运行验收，候选日志的完整性/时延/支持域尚无目标主机证据；真实 feed 的因果误差证据尚缺 |
 | Replay 与模拟 | 保留 `offline-replay export-training` 与证据 WAL 输入；模拟生成、虚拟 L2/L3 执行、策略 runner、配对模拟收益及假设队列估计已删除；仅留独立账务/统计数值 Oracle | 完整 Replay 还缺统一订单生命周期日志、接收时钟/缺口、私有回报、账户初态与制品绑定；因此当前工具不能重现撤单/成交竞态或宣称原运行复现。Shadow 没有真实队列、成交、撤单回报或库存反馈 |
 | 经济与容量 | `account-economics` 只聚合真实账户窗口数据；当前没有真实自有成交的条件 markout 证据 | 实际账户费率、funding/退出、连续封口、样本外收益/尾损和目标主机容量证据缺失 |
-| 部署与运维 | 公开只读 shadow/census、服务配置、WAL/恢复和保护组件 | Binance maker 主服务、watchdog、制品/配置发布、升级回滚与目标 Linux 主机验收未形成完整交付 |
+| 部署与运维 | 公开只读 Recorder/census、单独的 `mm-decision-shadow@` no-send 实例入口、服务配置、WAL/恢复和保护组件；Decision Shadow 包装器要求实例目录内的 hash-bound `model_release_file`，并在启动器及服务进程两侧拒绝私有流、执行与控制 socket | 标准完整联合模型 release 仍缺，因此 Decision Shadow 暂不能启动合格模型；Binance maker 主服务、watchdog、制品/配置发布、升级回滚与目标 Linux 主机验收未形成完整交付 |
 | 文档与样例 | 最终设计、运行手册、状态页、连接清单及示例配置 | 服务配置、CI 与部署仍未完成目标 Linux 主机上的端到端验收 |
 
 ## 先前验证记录（历史快照；不代表当前源码）

@@ -119,7 +119,9 @@ fn trade(quantity: &str) -> Vec<u8> {
 /// Posterior probability of hidden state 0 after one trade of `quantity`.
 fn posterior_after(schema: Option<Schema>, quantity: &str) -> f64 {
     let (_dir, mut engine, mut session, release) = setup(schema);
-    session.configure_model(&mut engine, release).unwrap();
+    session
+        .configure_model_for_test(&mut engine, release)
+        .unwrap();
     session
         .public_at(
             &mut engine,
@@ -172,7 +174,9 @@ fn batches_of_the_same_types_but_different_volume_move_the_posterior_differently
 #[test]
 fn an_unlisted_quantized_signature_is_refused_not_relabelled() {
     let (_dir, mut engine, mut session, release) = setup(Some(schema()));
-    session.configure_model(&mut engine, release).unwrap();
+    session
+        .configure_model_for_test(&mut engine, release)
+        .unwrap();
     session
         .public_at(
             &mut engine,

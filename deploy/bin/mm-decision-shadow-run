@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Start the public-data, no-send Core Decision Shadow.
+# The config must contain a hash-bound model_release_file inside the instance
+# directory. Private feeds, execution and control sockets are refused here and
+# again by the service process.
+set -euo pipefail
+
+instance=${1:?usage: mm-decision-shadow-run INSTANCE}
+case $instance in
+  '' | */* | .*) echo "mm-decision-shadow-run: invalid instance name '$instance'" >&2; exit 64 ;;
+esac
+: "${VENUE:?VENUE is not set (EnvironmentFile /etc/mm/$instance.env)}"
+: "${SYMBOL:?SYMBOL is not set (EnvironmentFile /etc/mm/$instance.env)}"
+ENVIRONMENT=${ENVIRONMENT:-live}
+root=${MM_STATE_ROOT:-/var/lib/mm}
+bin=${MM_BIN:-/opt/mm/bin/exchange-connectors}
+dir=$root/$instance
+config=$dir/config.json
+
+if [[ ! -f $config ]]; then
+  echo "mm-decision-shadow-run: $config is missing" >&2
+  exit 78
+fi
+if [[ -e $dir/compliance_halt.json ]]; then
+  echo "mm-decision-shadow-run: compliance halt is present; not starting" >&2
+  exit 3
+fi
+
+paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" <<'PY'
+import hashlib, json, os, re, sys
+path, run, venue, symbol, environment = sys.argv[1:]
+c = json.load(open(path))
+problems = []
+if c.get("private") is not False:
+    problems.append("private is not false")
+if c.get("execution") is not None:
+    problems.append("execution is set")
+if c.get("control_socket") is not None:
+    problems.append("control_socket is set")
+if c.get("model_release") is not None:
+    problems.append("inline model_release is forbidden; use model_release_file")
+release = c.get("model_release_file")
+if not isinstance(release, dict):
+    problems.append("model_release_file is missing")
+else:
+    digest = release.get("sha256")
+    maximum = release.get("maximum_bytes")
+    target = release.get("path")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        problems.append("model_release_file.sha256 must be 64 lowercase hex digits")
+    if not isinstance(maximum, int) or maximum <= 0 or maximum > 256 * 1024 * 1024:
+        problems.append("model_release_file.maximum_bytes is outside the supported bound")
+    if not isinstance(target, str) or not os.path.isabs(target):
+        problems.append("model_release_file.path must be absolute")
+    elif os.path.commonpath((os.path.realpath(run), os.path.realpath(target))) != os.path.realpath(run):
+        problems.append("model release file must be inside the instance directory")
+    elif not os.path.isfile(target):
+        problems.append("model release file is missing or not a regular file")
+    elif isinstance(maximum, int) and maximum > 0 and os.path.isfile(target):
+        size = os.path.getsize(target)
+        if size > maximum:
+            problems.append("model release file exceeds maximum_bytes")
+        elif isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+            hasher = hashlib.sha256()
+            with open(target, "rb") as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+            if hasher.hexdigest() != digest:
+                problems.append("model release file SHA-256 does not match")
+for name in ("binding", "core"):
+    contract = c[name]["contract"]
+    caps = contract.get("capabilities") or {}
+    if not caps or any(v is not False for v in caps.values()):
+        problems.append(name + ".contract.capabilities are not all false")
+    if contract.get("fee_schedule") is not None:
+        problems.append(name + ".contract.fee_schedule is set")
+b = c["binding"]
+if (b["venue"], b["environment"], b["contract"]["identity"]["instrument"]) != (venue, environment, symbol):
+    problems.append("config identity does not match the service environment")
+for key in ("core_wal", "evidence_wal", "stop_file"):
+    if os.path.dirname(os.path.abspath(c[key])) != os.path.abspath(run):
+        problems.append(key + " is not in " + run)
+if problems:
+    sys.exit("not a public no-send Decision Shadow config: " + "; ".join(problems))
+print(c["core_wal"])
+print(c["stop_file"])
+PY
+) || { echo "mm-decision-shadow-run: refusing $config" >&2; exit 78; }
+core=$(sed -n 1p <<<"$paths")
+stop=$(sed -n 2p <<<"$paths")
+
+if [[ -e $stop ]]; then
+  rm -f -- "$stop"
+fi
+args=()
+if [[ -e $core ]]; then
+  args+=(--resume)
+  if [[ -n ${TAIL_POLICY:-} ]]; then args+=(--tail-policy "$TAIL_POLICY"); fi
+fi
+
+report=$dir/report.json
+set +e
+"$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
+  shadow --config "$config" ${args[@]+"${args[@]}"} >"$report.new"
+rc=$?
+set -e
+if [[ -s $report.new ]]; then
+  cat "$report.new"
+  cat "$report.new" >>"$dir/reports.ndjson"
+  mv -f -- "$report.new" "$report"
+else
+  rm -f -- "$report.new"
+fi
+if [[ -e $dir/compliance_halt.json ]]; then
+  echo "mm-decision-shadow-run: venue compliance halt is present; exit 3" >&2
+  exit 3
+fi
+exit "$rc"
