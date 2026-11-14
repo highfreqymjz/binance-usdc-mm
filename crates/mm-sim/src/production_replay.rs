@@ -1746,8 +1746,9 @@ pub fn run(
 }
 
 /// The same production replay fed by a deterministic high-frequency market
-/// generated from the simulation process. The generated Binance frames cross
-/// the ordinary recording reader and production session before any decision.
+/// generated from the simulation process. Recorded and generated public wire
+/// payloads enter `Session::public_at`; generated L3 execution evidence returns
+/// through the session's private decoder before it reaches Core.
 #[derive(Debug, Clone, Serialize)]
 pub struct GeneratedReport {
     pub generator: crate::recording::Report,
