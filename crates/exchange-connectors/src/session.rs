@@ -651,10 +651,7 @@ impl Session {
         facts: &[mm_core::input::Fact],
         kinds: Option<&str>,
     ) -> Result<String> {
-        let schema = self
-            .model
-            .as_ref()
-            .map(|m| &m.observation_schema);
+        let schema = self.model.as_ref().map(|m| &m.observation_schema);
         #[cfg(feature = "offline-tools")]
         let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
         match schema {
@@ -718,10 +715,7 @@ impl Session {
         // names are part of the event kind because account/order user-stream
         // events can carry no canonical market or fill facts; they must not
         // collapse to the same empty signature.
-        let schema = self
-            .model
-            .as_ref()
-            .map(|m| &m.observation_schema);
+        let schema = self.model.as_ref().map(|m| &m.observation_schema);
         #[cfg(feature = "offline-tools")]
         let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
         let (signature, _content) = observation::content(engine.state(), &frame.facts)
