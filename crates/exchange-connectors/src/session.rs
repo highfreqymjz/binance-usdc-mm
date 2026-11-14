@@ -149,11 +149,13 @@ impl Session {
         release
             .support
             .validate_release(&release.artifact, Some(&engine.state().config.contract))?;
-        if let Some(active) = &engine.state().continuous {
-            if mm_core::joint::controller::fingerprint(active)? != release.artifact_hash {
-                return Err("resume release differs from WAL model".into());
-            }
-        } else {
+        if let Some(active) = &engine.state().continuous
+            && mm_core::joint::controller::fingerprint(active)? != release.artifact_hash
+        {
+            return Err("resume release differs from WAL model".into());
+        }
+        self.binding.bind_engine(engine)?;
+        if engine.state().continuous.is_none() {
             engine.install_continuous(release.artifact, release.risk_resources)?;
         }
         self.model = Some(ModelIngress {
@@ -175,6 +177,7 @@ impl Session {
     /// Derive health only from committed facts and proven transport state.
     /// This method never manufactures account reconciliation or posterior state.
     pub fn refresh_health(&self, engine: &mut Engine, now_ns: u64) -> Result<()> {
+        self.binding.bind_engine(engine)?;
         use mm_core::health::{FeedHealth, SystemHealth};
         let state = engine.state();
         let ttl = state
@@ -500,6 +503,10 @@ impl Session {
     }
     /// Production and fixture adapters use this shared boundary.
     pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
+        // Canonical frames share the same persistent deployment identity as
+        // decoded public/private input. Do not let this public entry point
+        // apply evidence before the adapter binding has been checked and WALed.
+        self.binding.bind_engine(engine)?;
         self.apply_frame(engine, frame, apply_ns, false)
     }
     fn apply_frame(
@@ -620,6 +627,7 @@ impl Session {
         receive_ns: u64,
         apply_ns: u64,
     ) -> Result<u64> {
+        self.binding.check_state(engine.state())?;
         let result = self.private_inner(engine, raw, receive_ns, apply_ns);
         if result.is_err() {
             engine.apply(Event::Trip {
@@ -715,11 +723,12 @@ impl Session {
         Ok(seq)
     }
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
+        self.binding.bind_engine(engine)?;
         if private {
-            self.last_private_transport_ns = 0;
             engine.apply(Event::Trip {
                 reason: "private_connection_lost".into(),
             })?;
+            self.last_private_transport_ns = 0;
         } else {
             self.disconnect_public(engine, "public_connection_lost")?;
         }
@@ -728,11 +737,12 @@ impl Session {
     /// The public connection's evidence ends here: the book is invalid until
     /// a fresh snapshot, for `reason`.
     pub fn disconnect_public(&mut self, engine: &mut Engine, reason: &str) -> Result<()> {
-        self.last_public_transport_ns = 0;
-        self.market.disconnect();
+        self.binding.bind_engine(engine)?;
         engine.apply(Event::BookInvalid {
             reason: reason.into(),
         })?;
+        self.last_public_transport_ns = 0;
+        self.market.disconnect();
         Ok(())
     }
     pub fn transport_deadlines(&self, ttl_ns: u64) -> Option<(u64, u64)> {
@@ -754,6 +764,7 @@ impl Session {
         now_ns: u64,
         apply_ns: u64,
     ) -> Result<u64> {
+        self.binding.bind_engine(engine)?;
         let source = if private {
             "private/transport"
         } else {
@@ -798,6 +809,7 @@ impl Session {
         extra: Vec<mm_core::input::Fact>,
         now_ns: u64,
     ) -> Result<u64> {
+        self.binding.bind_engine(engine)?;
         let mut registry = self.fills.clone();
         let (mut facts, external) = registry.facts(&self.binding, engine.state(), evidence)?;
         facts.extend(extra);
@@ -852,6 +864,7 @@ impl Session {
         reason: &str,
         now_ns: u64,
     ) -> Result<bool> {
+        self.binding.bind_engine(engine)?;
         if self.fee_schedule_expired.is_some() {
             return Ok(false);
         }
@@ -913,6 +926,7 @@ impl Session {
         orders: &[crate::private::Order],
     ) -> Result<mm_core::recovery::Report> {
         let snapshot = crate::reconcile::snapshot(&self.binding, engine.state(), coverage, orders)?;
+        self.binding.bind_engine(engine)?;
         engine.apply(Event::Reconciliation(Box::new(snapshot)))?;
         let report = engine
             .state()
@@ -942,6 +956,7 @@ impl Session {
         query_started_ns: u64,
         receive_ns: u64,
     ) -> Result<()> {
+        self.binding.check_state(engine.state())?;
         // Reject impossible response timing before applying the receipt. The
         // query start proves freshness relative to the attempted command;
         // receipt arrival must also be causal and monotone relative to Core.
@@ -967,6 +982,7 @@ impl Session {
         let signature = self
             .signature(engine.state(), &[], Some("receipt"))
             .unwrap_or_else(|e| format!("unquantized:{e}"));
+        self.binding.bind_engine(engine)?;
         engine.apply(Event::Receipt(
             receipt.ok_or("status does not prove command; UNKNOWN retained")?,
         ))?;
@@ -985,7 +1001,7 @@ impl Session {
         command_id: u64,
         response: &crate::rest::Response,
     ) -> Result<Option<String>> {
-        self.binding.check_state(engine.state())?;
+        self.binding.bind_engine(engine)?;
         let intent = engine
             .state()
             .commands
@@ -1234,7 +1250,7 @@ mod health_replay_tests {
 
     const SNAPSHOT: &str =
         r#"{"lastUpdateId":1000,"bids":[["50000.0","1.000"]],"asks":[["50010.0","1.000"]]}"#;
-    const TRADE: &str = r#"{"e":"aggTrade","s":"BTCUSDC","a":1,"p":"50000.0","q":"0.001","T":1612269825817,"m":false}"#;
+    const TRADE: &str = r#"{"e":"aggTrade","s":"BTCUSDC","a":1,"p":"50000.0","q":"0.001","f":1,"l":1,"T":1612269825817,"E":1612269825817,"m":false}"#;
     const TICKER: &str = r#"{"e":"markPriceUpdate","s":"BTCUSDC","p":"50005.0","i":"50005.0","r":"0.00010000","T":1612269825817,"E":1612269825817}"#;
     const MS: u64 = 1_000_000;
 
