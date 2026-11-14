@@ -275,6 +275,33 @@ pub fn dispatch(
     options: DispatchOptions<'_>,
     clock: &mut impl MonotonicClock,
 ) -> Result<handoff::Outcome> {
+    dispatch_with_observer(
+        engine,
+        binding,
+        id,
+        client,
+        credentials,
+        options,
+        clock,
+        |_| {},
+    )
+}
+
+/// Dispatch while allowing the canonical Session to capture observation
+/// content after a response is durable but before it changes order state.
+/// This keeps model labels tied to pre-batch facts without moving policy into
+/// the transport layer.
+#[cfg(feature = "live-orders")]
+pub(crate) fn dispatch_with_observer(
+    engine: &mut Engine,
+    binding: &Binding,
+    id: u64,
+    client: &Client,
+    credentials: &Credentials,
+    options: DispatchOptions<'_>,
+    clock: &mut impl MonotonicClock,
+    mut before_receipt: impl FnMut(&Engine),
+) -> Result<handoff::Outcome> {
     binding.check_state(engine.state())?;
     if client.venue != binding.venue || client.environment != binding.environment {
         return Err("transport environment mismatch".into());
@@ -349,6 +376,7 @@ pub fn dispatch(
         if let Some(evidence) = &outcome.response
             && awaiting_response(engine, id)
         {
+            before_receipt(engine);
             outcome.uncertainty = settle(engine, binding, id, &response, &evidence.evidence_hash);
             if outcome.uncertainty.is_some() {
                 engine.apply(Event::Timeout { command_id: id })?;
@@ -372,6 +400,21 @@ pub fn dispatch(
 ) -> Result<handoff::Outcome> {
     let _ = (engine, binding, id, client, credentials, options, clock);
     Err("live order transport is disabled in this build".into())
+}
+
+#[cfg(not(feature = "live-orders"))]
+pub(crate) fn dispatch_with_observer(
+    engine: &mut Engine,
+    binding: &Binding,
+    id: u64,
+    client: &Client,
+    credentials: &Credentials,
+    options: DispatchOptions<'_>,
+    clock: &mut impl MonotonicClock,
+    before_receipt: impl FnMut(&Engine),
+) -> Result<handoff::Outcome> {
+    let _ = before_receipt;
+    dispatch(engine, binding, id, client, credentials, options, clock)
 }
 
 #[cfg(feature = "live-orders")]

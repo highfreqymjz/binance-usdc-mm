@@ -959,12 +959,12 @@ impl Session {
                 receipt = Some(r);
             }
         }
-        engine.apply(Event::Receipt(
-            receipt.ok_or("status does not prove command; UNKNOWN retained")?,
-        ))?;
         let signature = self
             .signature(engine.state(), &[], Some("receipt"))
             .unwrap_or_else(|e| format!("unquantized:{e}"));
+        engine.apply(Event::Receipt(
+            receipt.ok_or("status does not prove command; UNKNOWN retained")?,
+        ))?;
         // The query boundary was checked against current state in
         // `reconcile::receipt`; model time is the report's arrival, not when
         // the request began. The prior Core clock may precede this response.
@@ -997,6 +997,9 @@ impl Session {
             command_id,
             evidence_hash: evidence_hash.clone(),
         })?;
+        let signature = self
+            .signature(engine.state(), &[], Some("receipt"))
+            .unwrap_or_else(|error| format!("unquantized:{error}"));
         let uncertainty =
             crate::execution::settle(engine, &self.binding, command_id, response, &evidence_hash);
         if uncertainty.is_some()
@@ -1006,9 +1009,6 @@ impl Session {
             engine.apply(Event::Timeout { command_id })?;
         }
         if uncertainty.is_none() {
-            let signature = self
-                .signature(engine.state(), &[], Some("receipt"))
-                .unwrap_or_else(|error| format!("unquantized:{error}"));
             self.observe_model(engine, Some(&signature), engine.state().clock_ns)?;
         }
         Ok(uncertainty)
@@ -1047,7 +1047,8 @@ impl Session {
         };
         match work {
             Work::Submit { command_id } => {
-                let outcome = crate::execution::dispatch(
+                let mut receipt_signature = None;
+                let outcome = crate::execution::dispatch_with_observer(
                     engine,
                     &self.binding,
                     command_id,
@@ -1055,11 +1056,14 @@ impl Session {
                     credentials,
                     options,
                     clock,
+                    |before_receipt| {
+                        receipt_signature = Some(
+                            self.signature(before_receipt.state(), &[], Some("receipt"))
+                                .unwrap_or_else(|error| format!("unquantized:{error}")),
+                        );
+                    },
                 )?;
-                let signature = self
-                    .signature(engine.state(), &[], Some("receipt"))
-                    .unwrap_or_else(|e| format!("unquantized:{e}"));
-                self.observe_model(engine, Some(&signature), clock.now_ns()?)?;
+                self.observe_model(engine, receipt_signature.as_deref(), clock.now_ns()?)?;
                 Ok(Step::Sent(outcome))
             }
             Work::RenewDeadman => {

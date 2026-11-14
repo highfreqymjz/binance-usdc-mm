@@ -49,6 +49,7 @@
 - 录制 L2 回放的平仓结算现在由 `recorded::liquidation` 在可见深度完整覆盖时返回现金；深度不足返回 `None`，不再按最后可见价外推；仓位绝对值和现金累加均使用 checked arithmetic，非法 tick/lot 与超域 taker fee 显式失败。生产回放在未解析时保留 mark-to-market 报告、将净结算和 close-adjusted 配对统计留空；只有两侧均完整平仓才发布配对结算统计。代码量快照见 `RUNTIME_BOUNDARIES.md`。仅做格式、主机编译与差异检查，未运行测试。
 - 同一 service 中 Core work 规划、持久命令准入、账户健康刷新和 deadman 请求失败现在传播为 replay 失败，不再只记拒绝计数后返回成功；这些属于内部调度/安全合同错误，不能与市场中的正常风险拒绝混为一谈。格式、bin 编译和 diff 检查通过，未运行测试。
 - 观测桥的 own-queue 内容不再把 `Pending::Place` 的未发送委托或 Amend 的保守价格包络当成交易所活跃队列。已发送/未知的下单、撤单、改单会显式签成 `qb=unknown`/`qa=unknown`，与“无自有队列”分开；等待/准备中的挂单不计作现有队列，等待/准备中的改单使用已确认旧价。训练导出与在线会话共用该签名函数，因此未知状态不会伪造精确队列标签，且未发布的签名会按现有机制 fail closed。仅格式、workspace all-features bins 编译及 diff 检查通过；未运行测试。
+- 私有订单回报的观测内容现在在 Core 应用 receipt 前捕获，因而使用回报到达前的订单/队列状态；查询确认、直接响应与 `Session::step` 共享该顺序。无 HTTP 响应不再伪装为 `receipt` 批次，而以无消息观测推进后验。全功能与禁用 live-order transport 的 bin 编译、格式及 diff 检查通过；未运行测试。
 - 录制 L2 深度不足以完全平仓时，回放不再用最后可见价给缺失深度外推终值：`net_usdc` 与 `close_usdc` 输出未解决（JSON `null`），mark-to-market 结果仍保留；配对报告分开保留 marked 对比，仅双方终值都完整解析时才输出 resolved 净收益/置信区间。生成 L3 回放本就因无法平仓而失败。格式、bin 编译和 diff 检查通过；未运行测试。
 - 静态检查不代表模型校准、联合转移误差、隐藏队列、真实账户闭环或目标主机部署已验收。
 
