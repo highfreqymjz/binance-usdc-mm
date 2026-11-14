@@ -299,9 +299,29 @@ fn each_batch_log_likelihood_is_written_to_the_journal() {
     for (got, want) in series.iter().zip(&expected) {
         assert!((got - want).abs() < 1e-6, "{got} {want}");
     }
-    // Replay recomputes the same record.
+    // The records name the canonical book instead of copying it (design
+    // 15.4): the depth is rebuilt from the replayed state.
+    let reader =
+        mm_core::journal::FileReader::open(&core.dir.path().join("wal"), 1 << 24, None).unwrap();
+    let evidence: Vec<serde_json::Value> = reader
+        .map(|r| r.unwrap().payload)
+        .filter_map(|p| p.get("ContinuousEvidence").cloned())
+        .collect();
+    assert_eq!(evidence.len(), 3);
+    for e in &evidence {
+        assert_eq!(e["received"]["book_from_state"], true, "{e}");
+        assert!(e["received"].get("bids").is_none() && e["received"].get("asks").is_none());
+    }
+    // Replay from record 1 rebuilds the same whole state (an offline
+    // checkpoint is the replayed state; a resume then adds its own restart
+    // steps), and the same likelihood record.
+    let live = serde_json::to_value(core.engine.state()).unwrap();
     drop(core.engine);
-    let resumed = Engine::resume(&core.dir.path().join("wal"), 1 << 24).unwrap();
+    let wal = core.dir.path().join("wal");
+    let written = Engine::write_checkpoint_offline_report(&wal, 1 << 24, None).unwrap();
+    let replayed = mm_core::checkpoint::load(&written.path).unwrap().state;
+    assert_eq!(serde_json::to_value(&replayed).unwrap(), live);
+    let resumed = Engine::resume(&wal, 1 << 24).unwrap();
     assert_eq!(resumed.state().continuous_likelihood, Some(record));
 }
 

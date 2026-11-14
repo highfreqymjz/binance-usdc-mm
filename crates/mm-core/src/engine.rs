@@ -3685,8 +3685,58 @@ pub struct ChainReport {
 /// already says: the identity (always the configured one, or the event is
 /// refused), absent options, and receive times equal to the frame's.
 /// `unwire` restores each from the same state, so replay sees the event.
+/// The observation a model event carries (`ContinuousEvidence.received`,
+/// `ObservedPrior.received`, `ContinuousDecision.delivered`), in its JSON.
+fn delivered_mut(payload: &mut serde_json::Value) -> Option<&mut Object> {
+    let object = payload.as_object_mut()?;
+    if object.len() != 1 {
+        return None;
+    }
+    let (tag, body) = object.iter_mut().next()?;
+    let key = match tag.as_str() {
+        "ContinuousEvidence" | "ObservedPrior" => "received",
+        "ContinuousDecision" => "delivered",
+        _ => return None,
+    };
+    body.get_mut(key)?.as_object_mut()
+}
+/// The canonical book as a model observation carries it: every level, in
+/// ticks and lots (`contracts::delivered`).
+fn delivered_book(state: &State) -> Result<(serde_json::Value, serde_json::Value)> {
+    let units = state.config.contract.units();
+    let side = |levels: &crate::facts::Levels| -> Result<serde_json::Value> {
+        let map: BTreeMap<i64, i64> = levels
+            .iter()
+            .map(|(p, q)| {
+                if p % units.tick != 0 || q % units.lot != 0 {
+                    return Err("nonintegral canonical model units".to_string());
+                }
+                Ok((p / units.tick, q / units.lot))
+            })
+            .collect::<Result<_>>()?;
+        serde_json::to_value(map).map_err(|e| e.to_string())
+    };
+    Ok((side(&state.book.bids)?, side(&state.book.asks)?))
+}
+/// Marker of a model observation whose depth is the canonical book of the
+/// state it was applied to (journal V2): the levels are left out and
+/// rebuilt from that state on replay (design 15.4: what the facts already
+/// determine is not written again).
+const CANONICAL_BOOK: &str = "book_from_state";
 fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_json::Value> {
     let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
+    if format == Format::V2
+        && let Some(state) = state
+        && let Some(delivered) = delivered_mut(&mut payload)
+        && let Ok((bids, asks)) = delivered_book(state)
+        && delivered.get("bids") == Some(&bids)
+        && delivered.get("asks") == Some(&asks)
+    {
+        delivered.remove("bids");
+        delivered.remove("asks");
+        delivered.insert(CANONICAL_BOOK.into(), true.into());
+        return Ok(payload);
+    }
     let configured = match (state, event) {
         (Some(state), Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) => {
             frame.identity == state.config.contract.identity
@@ -3723,6 +3773,24 @@ fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_js
 }
 /// Inverse of `wire`, given the state the event was applied to.
 fn unwire(state: Option<&State>, format: Format, payload: &serde_json::Value) -> Result<Event> {
+    if format == Format::V2
+        && payload
+            .as_object()
+            .and_then(|o| o.values().next())
+            .and_then(|body| body.get("received").or_else(|| body.get("delivered")))
+            .is_some_and(|d| d.get(CANONICAL_BOOK).is_some())
+    {
+        let mut payload = payload.clone();
+        let state = state.ok_or("core journal missing initialization")?;
+        let (bids, asks) = delivered_book(state)?;
+        let delivered = delivered_mut(&mut payload).ok_or("model observation missing")?;
+        if delivered.remove(CANONICAL_BOOK) != Some(true.into()) {
+            return Err("invalid canonical book marker".into());
+        }
+        delivered.insert("bids".into(), bids);
+        delivered.insert("asks".into(), asks);
+        return serde_json::from_value(payload).map_err(|e| e.to_string());
+    }
     if format == Format::V2 && frame_ref(payload).is_some() {
         let mut payload = payload.clone();
         let frame = frame_mut(&mut payload).ok_or("evidence frame missing")?;
@@ -5225,6 +5293,98 @@ mod wire_tests {
     }
     fn same(a: &Event, b: &Event) -> bool {
         serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
+    }
+
+    /// A model observation's depth is the canonical book of the state it is
+    /// applied to: the V2 record leaves the levels out (`book_from_state`)
+    /// and replay rebuilds them from that state. With 1 000 levels a side
+    /// (a Binance depth book) the evidence record falls from about 26 KB to
+    /// a few hundred bytes. A depth that is not the canonical book is kept.
+    #[test]
+    fn v2_model_observations_leave_out_the_canonical_book() {
+        let mut state = state();
+        let units = state.config.contract.units().clone();
+        for i in 1..=1_000i64 {
+            state
+                .book
+                .bids
+                .insert((100_000 - i) * units.tick, (i % 7 + 1) * units.lot);
+            state
+                .book
+                .asks
+                .insert((100_000 + i) * units.tick, (i % 5 + 1) * units.lot);
+        }
+        let side = |levels: &facts::Levels| -> BTreeMap<i64, i64> {
+            levels
+                .iter()
+                .map(|(p, q)| (p / units.tick, q / units.lot))
+                .collect()
+        };
+        let received = Delivered {
+            time: 1.0,
+            bids: side(&state.book.bids),
+            asks: side(&state.book.asks),
+            reference: 100.0,
+            inventory: 0,
+            cash: 0.0,
+            remaining: BTreeMap::new(),
+            acknowledged: BTreeSet::new(),
+            cumulative_fills: BTreeMap::new(),
+            order_generations: BTreeMap::new(),
+            terminal_orders: BTreeSet::new(),
+            market_source_time: 1.0,
+        };
+        let event = Event::ContinuousEvidence {
+            flow_id: "keep".into(),
+            label: Some("market".into()),
+            received: received.clone(),
+            options: crate::joint::belief_qvi::Propagation {
+                maximum_step: 0.01,
+                maximum_steps: 100,
+                tolerance: 1e-6,
+            },
+            now_ns: Some(1_000_000_000),
+            log_likelihood: Some(-0.5),
+        };
+        let full = serde_json::to_vec(&event).unwrap().len();
+        let compact = wire(Some(&state), Format::V2, &event).unwrap();
+        let bytes = serde_json::to_vec(&compact).unwrap().len();
+        assert!(full > 20_000 && bytes < 1_000, "{full} -> {bytes}");
+        assert!(compact.to_string().contains(CANONICAL_BOOK));
+        let back = unwire(Some(&state), Format::V2, &compact).unwrap();
+        assert!(same(&back, &event));
+        // A decision's observation too.
+        let decision = serde_json::json!({"ContinuousDecision": {"proposal": null,
+            "delivered": serde_json::to_value(&received).unwrap()}});
+        let mut payload = decision.clone();
+        let (bids, asks) = delivered_book(&state).unwrap();
+        let d = delivered_mut(&mut payload).unwrap();
+        assert_eq!(d.get("bids"), Some(&bids));
+        assert_eq!(d.get("asks"), Some(&asks));
+        // A depth other than the canonical book is written in full.
+        let mut partial = received;
+        partial.bids.pop_first();
+        let event = Event::ContinuousEvidence {
+            flow_id: "keep".into(),
+            label: None,
+            received: partial,
+            options: crate::joint::belief_qvi::Propagation {
+                maximum_step: 0.01,
+                maximum_steps: 100,
+                tolerance: 1e-6,
+            },
+            now_ns: Some(1_000_000_000),
+            log_likelihood: None,
+        };
+        let kept = wire(Some(&state), Format::V2, &event).unwrap();
+        assert!(!kept.to_string().contains(CANONICAL_BOOK));
+        assert!(same(
+            &unwire(Some(&state), Format::V2, &kept).unwrap(),
+            &event
+        ));
+        // V1 journals keep the full form.
+        let v1 = wire(Some(&state), Format::V1, &event).unwrap();
+        assert_eq!(v1, serde_json::to_value(&event).unwrap());
     }
 
     #[test]
