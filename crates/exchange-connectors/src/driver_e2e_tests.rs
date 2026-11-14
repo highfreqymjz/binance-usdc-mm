@@ -3706,3 +3706,253 @@ fn e2e_a_stale_depth_snapshot_is_taken_again_not_resubscribed_unverified_live() 
     assert!(finished.venue.count("GET", "/fapi/v1/depth") >= 3);
     assert_eq!(finished.venue.state.lock().unwrap().stale_snapshots, 0);
 }
+
+/// The restricted experiment (`mm_core::experiment`) in place of a release:
+/// `quoting_config` without its release, one order of `lots` per side.
+fn experiment_config(dir: &Path, lots: i64, close_timeout_ms: u64) -> ConfigFile {
+    let mut config = quoting_config(dir, BID_TICKS);
+    config.model_release = None;
+    config.core.experiment = Some(mm_core::experiment::Experiment {
+        order_lots: lots,
+        maximum_position_lots: lots,
+        close_timeout_ms,
+        maximum_session_ms: 3_600_000,
+        maximum_commands_per_minute: 120,
+        intent_ttl_ms: 2_000,
+    });
+    config.validate().unwrap();
+    config
+}
+fn lot_atoms(config: &ConfigFile) -> i64 {
+    config.core.contract.units().lot
+}
+/// Placements of `side` (`BUY`/`SELL`) the venue logged.
+fn placements(venue: &Binance, side: &str) -> Vec<Logged> {
+    venue
+        .log()
+        .into_iter()
+        .filter(|l| {
+            l.method == "POST" && l.path == "/fapi/v1/order" && l.parameters["side"] == side
+        })
+        .collect()
+}
+fn runlog_of(dir: &Path, reason: &str) -> Vec<serde_json::Value> {
+    lines_of(dir, reason)
+}
+/// Checks common to every experiment session: every write was durable
+/// first, the double verified every signature, no driver failure, and the
+/// run log holds each order's life (prepared, attempted, confirmed).
+fn experiment_invariants(finished: &Finished) {
+    assert!(finished.venue.verified_all_signed());
+    assert!(finished.assert_durable_before_send() > 0);
+    assert_no(finished, &["halt_driver_failure"]);
+    let commands = runlog_of(finished.dir.path(), "experiment_command");
+    for stage in [
+        "post new->prepared",
+        "post prepared->attempted",
+        "post attempted->confirmed",
+    ] {
+        assert!(
+            commands
+                .iter()
+                .any(|l| l["detail"].as_str().is_some_and(|d| d.contains(stage))),
+            "no {stage}\n{}",
+            finished.diagnostics
+        );
+    }
+}
+
+/// Experiment session on the Binance double: a post-only bid and ask at the
+/// touch; the bid fills in part (the rule cancels both and closes the one
+/// filled lot at the best ask), the close fills, the account is flat again
+/// and the rule posts both sides again; then a clean stop. The run log has
+/// every order's life, both fills with price and fee, their markouts and
+/// the round trip's realized PnL. Loopback, not verified against the live
+/// venue.
+#[test]
+fn e2e_experiment_session_partial_fill_close_and_stop_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = experiment_config(dir.path(), 2, 600_000);
+    let lot = lot_atoms(&config);
+    let venue = posting_venue();
+    venue.quiet_bursts(200);
+    let mut run = Run::start(venue, dir, config);
+    run.wait("a bid and an ask", |v| {
+        !placements(v, "BUY").is_empty() && !placements(v, "SELL").is_empty()
+    });
+    let bid = placements(&run.venue, "BUY").remove(0);
+    let ask = placements(&run.venue, "SELL").remove(0);
+    assert_eq!(bid.parameters["timeInForce"], "GTX");
+    assert_eq!(ask.parameters["timeInForce"], "GTX");
+    {
+        // At the touch: the venue's own book.
+        let s = run.venue.state.lock().unwrap();
+        let ours: Vec<_> = s
+            .orders
+            .values()
+            .filter(|o| o.client_id.starts_with("mm"))
+            .collect();
+        assert!(
+            ours.iter().any(|o| o.side == 1 && o.price == s.bid),
+            "{ours:?}"
+        );
+        assert!(
+            ours.iter().any(|o| o.side == -1 && o.price == s.ask),
+            "{ours:?}"
+        );
+    }
+    run.wait_with("both orders acknowledged", |run| {
+        runlog_of(run.dir.path(), "experiment_command")
+            .iter()
+            .filter(|l| {
+                l["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("attempted->confirmed"))
+            })
+            .count()
+            >= 2
+    });
+    // A partial fill of the bid: one of its two lots.
+    assert!(run.venue.fill_resting(1, lot).is_some());
+    run.wait("both orders cancelled", |v| {
+        v.count("DELETE", "/fapi/v1/order") >= 2
+    });
+    run.wait_with("the one-lot close resting at the best ask", |run| {
+        run.venue
+            .state
+            .lock()
+            .unwrap()
+            .orders
+            .values()
+            .any(|o| o.client_id.starts_with("mm") && o.side == -1 && o.quantity == lot && o.open())
+    });
+    assert!(run.venue.fill_resting(-1, lot).is_some());
+    run.wait_runlog("experiment_round_trip", 1);
+    run.wait("both sides quoted again", |v| {
+        placements(v, "BUY").len() >= 2 && placements(v, "SELL").len() >= 3
+    });
+    run.wait_runlog("experiment_markout", 2);
+    let finished = run.finish();
+    experiment_invariants(&finished);
+    let fills = runlog_of(finished.dir.path(), "experiment_fill");
+    assert_eq!(fills.len(), 2, "{}", finished.diagnostics);
+    for fill in &fills {
+        assert!(fill["values"]["price"].as_i64().unwrap() > 0);
+        assert!(fill["values"]["fee"].as_i64().unwrap() >= 0);
+    }
+    let trip = &runlog_of(finished.dir.path(), "experiment_round_trip")[0];
+    // Bought at the bid, sold at the ask, maker fees paid: positive here.
+    assert!(trip["values"]["pnl"].as_i64().unwrap() > 0, "{trip}");
+    assert_eq!(trip["values"]["trades"], 2);
+    let engine = finished.engine();
+    assert_eq!(engine.state().ledger.position, 0);
+    assert!(engine.state().orders.values().all(|o| o.order.terminal));
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+}
+
+/// Experiment, close timeout: the bid fills, the close at the best ask does
+/// not; after `close_timeout_ms` the rule cancels the close and leaves by
+/// a reduce-only IOC at the touch (a taker fill). Then it quotes again.
+/// Loopback, not verified against the live venue.
+#[test]
+fn e2e_experiment_close_timeout_takes_out_the_inventory_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = experiment_config(dir.path(), 1, 2_000);
+    let lot = lot_atoms(&config);
+    let venue = posting_venue();
+    venue.quiet_bursts(200);
+    let mut run = Run::start(venue, dir, config);
+    run.wait("a bid and an ask", |v| {
+        !placements(v, "BUY").is_empty() && !placements(v, "SELL").is_empty()
+    });
+    run.wait_with("both orders acknowledged", |run| {
+        runlog_of(run.dir.path(), "experiment_command")
+            .iter()
+            .filter(|l| {
+                l["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("attempted->confirmed"))
+            })
+            .count()
+            >= 2
+    });
+    assert!(run.venue.fill_resting(1, lot).is_some());
+    run.wait("a reduce-only IOC sell", |v| {
+        placements(v, "SELL")
+            .iter()
+            .any(|l| l.parameters.get("reduceOnly").is_some_and(|r| r == "true"))
+    });
+    run.wait_runlog("experiment_round_trip", 1);
+    let finished = run.finish();
+    experiment_invariants(&finished);
+    let reduce = placements(&finished.venue, "SELL")
+        .into_iter()
+        .find(|l| l.parameters.get("reduceOnly").is_some_and(|r| r == "true"))
+        .unwrap();
+    assert_eq!(reduce.parameters["timeInForce"], "IOC");
+    assert!(
+        runlog_of(finished.dir.path(), "experiment_command")
+            .iter()
+            .any(|l| l["detail"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("reduce"))),
+        "{}",
+        finished.diagnostics
+    );
+    let venue_trades = finished.venue.state.lock().unwrap().trades.clone();
+    assert!(venue_trades.iter().any(|t| !t.maker), "no taker fill");
+    assert_eq!(finished.engine().state().ledger.position, 0);
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+}
+
+/// Experiment, loss limit: the bid fills and the mark falls far below it;
+/// the mandate's loss limit (`mark_loss_limit`, reduce tier) cancels the
+/// close, flattens by the kernel's safe exit and no new order follows.
+/// Loopback, not verified against the live venue.
+#[test]
+fn e2e_experiment_loss_limit_cancels_flattens_and_stops_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = experiment_config(dir.path(), 1, 600_000);
+    config.core.mandate.maximum_loss_product_atoms = 1_000;
+    config.validate().unwrap();
+    let lot = lot_atoms(&config);
+    let venue = posting_venue();
+    venue.quiet_bursts(200);
+    let mut run = Run::start(venue, dir, config);
+    run.wait("a bid and an ask", |v| {
+        !placements(v, "BUY").is_empty() && !placements(v, "SELL").is_empty()
+    });
+    run.wait_with("both orders acknowledged", |run| {
+        runlog_of(run.dir.path(), "experiment_command")
+            .iter()
+            .filter(|l| {
+                l["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("attempted->confirmed"))
+            })
+            .count()
+            >= 2
+    });
+    assert!(run.venue.fill_resting(1, lot).is_some());
+    {
+        let mut s = run.venue.state.lock().unwrap();
+        s.mark = s.bid - 400;
+    }
+    run.wait_runlog("halt_mark_loss_limit", 1);
+    run.wait("flat at the venue", |v| {
+        v.state.lock().unwrap().position == 0
+    });
+    let placed = run.venue.count("POST", "/fapi/v1/order");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        run.venue.count("POST", "/fapi/v1/order"),
+        placed,
+        "new order after the limit"
+    );
+    let finished = run.finish();
+    experiment_invariants(&finished);
+    let engine = finished.engine();
+    assert!(engine.state().halted.contains("mark_loss_limit"));
+    assert_eq!(engine.state().ledger.position, 0);
+    assert!(engine.state().orders.values().all(|o| o.order.terminal));
+}

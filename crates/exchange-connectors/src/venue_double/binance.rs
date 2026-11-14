@@ -104,7 +104,7 @@ pub(crate) struct Order {
     pub update_time: u64,
 }
 impl Order {
-    fn open(&self) -> bool {
+    pub(crate) fn open(&self) -> bool {
         matches!(self.status, "NEW" | "PARTIALLY_FILLED")
     }
 }
@@ -456,6 +456,19 @@ impl Binance {
         s.orders.insert(id, order.clone());
         let event = s.order_event(&order, "NEW", None);
         s.push(event);
+    }
+    /// Executes `quantity` atoms (at most the rest) of our resting order on
+    /// `side` as maker, its TRADE pushed: a fill the test decides on.
+    /// Returns the order's id, None without such an order.
+    pub fn fill_resting(&self, side: i8, quantity: i64) -> Option<u64> {
+        let mut s = self.state.lock().unwrap();
+        let (id, rest) = s
+            .orders
+            .values()
+            .find(|o| o.client_id.starts_with("mm") && o.side == side && o.open())
+            .map(|o| (o.id, o.quantity - o.executed))?;
+        s.execute(id, quantity.min(rest), true, true);
+        Some(id)
     }
     /// Kills the client now: `snapshot` copies its files as they are on
     /// disk at this instant, then the double is partitioned from it.

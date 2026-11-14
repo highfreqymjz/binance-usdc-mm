@@ -3,6 +3,7 @@ pub use trading_types::{Result, Units, rules::PriceBand};
 pub mod checkpoint;
 pub mod contracts;
 pub mod engine;
+pub mod experiment;
 pub mod health;
 pub mod joint;
 pub mod journal;

@@ -541,6 +541,16 @@ pub fn validate_execution_freshness(
     execution: &crate::driver::Config,
     maximum_market_age_ns: Option<u64>,
 ) -> Result<()> {
+    validate_execution_freshness_for(execution, maximum_market_age_ns, false)
+}
+/// `validate_execution_freshness`; `experiment`: the kernel's restricted
+/// experiment quotes instead of a release (its book and health freshness
+/// are the kernel's own gates), so no release market age is required.
+pub fn validate_execution_freshness_for(
+    execution: &crate::driver::Config,
+    maximum_market_age_ns: Option<u64>,
+    experiment: bool,
+) -> Result<()> {
     let delivery = execution.recovery.health_ttl_ms;
     if delivery > MAXIMUM_EXECUTION_DELIVERY_MS {
         return Err(format!(
@@ -550,7 +560,7 @@ pub fn validate_execution_freshness(
         ));
     }
     match maximum_market_age_ns {
-        None if !execution.emergency_only => {
+        None if !execution.emergency_only && !experiment => {
             Err("execution that may quote requires model_release.maximum_market_age_ns".into())
         }
         Some(age) if age == 0 || age > MAXIMUM_EXECUTION_MARKET_AGE_NS => Err(format!(
@@ -1011,6 +1021,28 @@ impl ConfigFile {
                     .into(),
             );
         }
+        // The restricted experiment (`mm_core::experiment`) quotes by the
+        // kernel's fixed rule instead of a model release: exactly one of
+        // the two, and only in a service that executes (not a watchdog).
+        if self.core.experiment.is_some() {
+            if self.model_release.is_some()
+                || self.model_release_file.is_some()
+                || self.decision_shadow
+            {
+                return Err(
+                    "core.experiment and model_release / model_release_file are exclusive: an \
+                     experiment quotes by its own rule and installs no release"
+                        .into(),
+                );
+            }
+            if !self.private || self.execution.as_ref().is_none_or(|e| e.emergency_only) {
+                return Err(
+                    "core.experiment requires private evidence and an execution that is not \
+                     emergency_only"
+                        .into(),
+                );
+            }
+        }
         if self.decision_shadow {
             if self.private || self.execution.is_some() || self.control_socket.is_some() {
                 return Err(
@@ -1031,11 +1063,12 @@ impl ConfigFile {
             if !self.private {
                 return Err("execution requires private evidence".into());
             }
-            validate_execution_freshness(
+            validate_execution_freshness_for(
                 execution,
                 self.model_release
                     .as_ref()
                     .map(|release| release.maximum_market_age_ns),
+                self.core.experiment.is_some(),
             )?;
             execution.recovery.validate()?;
             validate_execution_timing(self, execution)?;
@@ -1468,12 +1501,16 @@ pub(crate) fn run_stoppable(
         .clock_ns
         .checked_add(1)
         .ok_or("clock overflow")?;
-    if config
-        .execution
-        .as_ref()
-        .is_some_and(|e| !config.private || (!e.emergency_only && config.model_release.is_none()))
-    {
-        return Err("execution requires private evidence and a fixed model release".into());
+    if config.execution.as_ref().is_some_and(|e| {
+        !config.private
+            || (!e.emergency_only
+                && config.model_release.is_none()
+                && config.core.experiment.is_none())
+    }) {
+        return Err(
+            "execution requires private evidence and a fixed model release or a core.experiment"
+                .into(),
+        );
     }
     let (runlog, runlog_guard) = crate::runlog::open(
         config.runlog.as_ref(),
@@ -1580,6 +1617,11 @@ pub(crate) fn run_stoppable(
     // right after it.
     let startup_stop = || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst));
     let mut startup_interrupted = startup_stop();
+    let mut experiment_log = config
+        .core
+        .experiment
+        .is_some()
+        .then(crate::experiment_log::ExperimentLog::default);
     let mut driver = config
         .execution
         .clone()
@@ -2560,6 +2602,9 @@ pub(crate) fn run_stoppable(
             }
             if let Some(Ok(step)) = &tick {
                 crate::runlog::note_step(&runlog, step, engine.state());
+            }
+            if let Some(log) = &mut experiment_log {
+                log.observe(&runlog, engine.state(), now);
             }
             if let Some(Err(reason)) = tick {
                 runlog.emit(

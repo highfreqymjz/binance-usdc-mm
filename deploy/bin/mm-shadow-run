@@ -46,11 +46,32 @@ import json, os, sys
 path, run, venue, symbol, environment, kind = sys.argv[1:]
 c = json.load(open(path))
 problems = []
-for key in ("execution", "control_socket"):
-    if c.get(key) is not None:
-        problems.append(key + " is set")
+if c.get("control_socket") is not None:
+    problems.append("control_socket is set")
+if kind != "experiment" and c.get("execution") is not None:
+    problems.append("execution is set")
 decision = c.get("decision_shadow", False)
-if kind == "readonly":
+if kind == "experiment":
+    # Restricted real experiment (mm-experiment@.service, design 16.4 step
+    # 6): the kernel's experiment rule on a real account with a trading key.
+    # The service itself refuses core.experiment with a model release, the
+    # decision shadow, no private stream or an emergency-only execution.
+    execution = c.get("execution") or {}
+    if c.get("private") is not True or c.get("read_only", False) is not False:
+        problems.append("the experiment needs private true and read_only false")
+    if not c.get("core", {}).get("experiment"):
+        problems.append("core.experiment is missing")
+    if not execution or execution.get("emergency_only", False) is not False:
+        problems.append("the experiment needs an execution that is not emergency_only")
+    if decision is not False:
+        problems.append("decision_shadow is set")
+    for key in ("model_release", "model_release_file"):
+        if c.get(key) is not None:
+            problems.append(key + " is set")
+    authority = execution.get("authority")
+    if authority is None or os.path.dirname(os.path.abspath(authority)) != os.path.abspath(run):
+        problems.append("execution.authority is not in " + run)
+elif kind == "readonly":
     # Private read-only (mm-readonly@.service, which alone carries the API
     # key): the private stream of a real account, no order capability; the
     # service itself refuses read_only with execution, a control socket or
@@ -97,7 +118,7 @@ for key in ("core_wal", "evidence_wal", "stop_file"):
     if os.path.dirname(os.path.abspath(c[key])) != os.path.abspath(run):
         problems.append(key + " is not in " + run)
 if problems:
-    sys.exit("not a public read-only shadow config for this instance: " + "; ".join(problems))
+    sys.exit("not a %s config for this instance: %s" % (kind, "; ".join(problems)))
 print(c["core_wal"])
 print(c["stop_file"])
 PY

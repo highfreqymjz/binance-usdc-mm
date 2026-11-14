@@ -254,6 +254,28 @@ def public_only(c, where):
         raise Refused("%s is not a public read-only shadow config: %s" % (where, "; ".join(problems)))
 
 
+def experiment_only(c, where):
+    # The restricted experiment (examples/binance-experiment.json): the
+    # kernel's core.experiment rule with a real execution; the service
+    # refuses it with a model release, the decision shadow, no private stream
+    # or an emergency-only execution.
+    problems = []
+    execution = c.get("execution") or {}
+    if c.get("private") is not True or c.get("read_only"):
+        problems.append("private is not true or read_only is set")
+    if not execution or execution.get("emergency_only", False) is not False:
+        problems.append("execution is missing or emergency_only")
+    for key in ("control_socket", "model_release", "model_release_file"):
+        if c.get(key) is not None:
+            problems.append("%s is set" % key)
+    if c.get("decision_shadow"):
+        problems.append("decision_shadow is set")
+    if not (c.get("core") or {}).get("experiment"):
+        problems.append("core.experiment is missing")
+    if problems:
+        raise Refused("%s is not a restricted experiment config: %s" % (where, "; ".join(problems)))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--venue", required=True, choices=["kraken", "binance"])
@@ -268,7 +290,9 @@ def main(argv=None):
         body = unwrap(body, a.venue)
         with open(a.example) as f:
             example = json.load(f)
-        public_only(example, a.example)
+        experiment = bool((example.get("core") or {}).get("experiment"))
+        check = experiment_only if experiment else public_only
+        check(example, a.example)
         if example.get("binding", {}).get("venue") != a.venue:
             raise Refused("the example is for venue %s, not %s" % (example.get("binding", {}).get("venue"), a.venue))
         rules, (num, den), capacities, band = (kraken if a.venue == "kraken" else binance)(body, a.symbol)
@@ -301,7 +325,10 @@ def main(argv=None):
                 contract.pop("price_band", None)
             else:
                 contract["price_band"] = dict(band)
-        c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
+            if contract.get("fee_schedule") is not None:
+                contract["fee_schedule"]["instrument"] = a.symbol
+        c["core"]["mandate"]["provenance"] = "%s; limits from %s %s sha256 %s" % (
+            "restricted-experiment" if experiment else "public-shadow-observation-only",
             a.venue, os.path.basename(a.instruments), digest)
         notes = []
         if capacities is not None:
@@ -318,7 +345,9 @@ def main(argv=None):
             c["runlog"]["directory"] = os.path.join(out, "runlog")
         if c.get("alerts") is not None:
             c["alerts"]["file"] = os.path.join(out, "alerts.jsonl")
-        public_only(c, "the generated config")
+        if experiment:
+            c["execution"]["authority"] = os.path.join(out, "authority")
+        check(c, "the generated config")
         os.makedirs(out, mode=0o750, exist_ok=True)
         tmp = target + ".tmp"
         with open(tmp, "w") as f:

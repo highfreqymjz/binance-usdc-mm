@@ -1354,6 +1354,24 @@ impl Driver {
                 engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: at_ns })?;
                 Ok(crate::session::Step::Progress)
             }
+            // The restricted experiment's rule (`mm_core::experiment`): the
+            // kernel derives the plan and re-derives it when it is applied;
+            // its commands then wait for `Submit` like any other. Never in
+            // a watchdog or a stopping service, nor while new risk is held.
+            mm_core::engine::Work::DecideExperiment { .. }
+                if self.config.emergency_only || !allow_new_risk =>
+            {
+                Ok(crate::session::Step::NeedsEvidence(
+                    mm_core::engine::Work::WaitUntil { at_ns: now },
+                ))
+            }
+            mm_core::engine::Work::DecideExperiment { .. } => {
+                if let Some(plan) = engine.state().experiment_plan(now)? {
+                    engine
+                        .apply(mm_core::engine::Event::ExperimentDecision { plan, now_ns: now })?;
+                }
+                Ok(crate::session::Step::Progress)
+            }
             // A prepared quote the fee gate no longer admits is withdrawn,
             // never sent.
             mm_core::engine::Work::Withdraw { command_id } => {

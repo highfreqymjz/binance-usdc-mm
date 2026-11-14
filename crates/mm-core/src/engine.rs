@@ -109,7 +109,9 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   session's residual ledger, which an applied `ContinuousDecision` adds
 ///   its decision's residual to.
 /// - 15: both version-14 changes together.
-pub const STATE_VERSION: u32 = 15;
+/// - 16: `State::experiment`, the restricted experiment's session start,
+///   inventory age and rate window (`crate::experiment`).
+pub const STATE_VERSION: u32 = 16;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -149,6 +151,11 @@ pub struct Config {
     /// Venue price band check on quote admission (`Contract::price_band`).
     #[serde(default)]
     pub price_band_gate: PriceBandGate,
+    /// Restricted real experiment (`crate::experiment`): the kernel's fixed
+    /// quoting rule instead of a model release. A kernel with it refuses
+    /// any release install. None (default): no experiment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<crate::experiment::Experiment>,
 }
 /// With a contract price band (Binance `PERCENT_PRICE`), a post or amend is
 /// admitted, and sent, only while its price lies inside the band around the
@@ -461,6 +468,12 @@ pub enum Event {
         id: String,
         loss: i128,
     },
+    /// The experiment rule's plan (`State::experiment_plan`), re-derived
+    /// from the committed state and refused when it differs.
+    ExperimentDecision {
+        plan: Plan,
+        now_ns: u64,
+    },
     Health(AccountHealth),
     HealthSystem {
         health: crate::health::SystemHealth,
@@ -683,6 +696,10 @@ pub struct State {
     /// it the release takes no new risk for the rest of the session.
     #[serde(default)]
     pub continuous_residual: f64,
+    /// The experiment rule's session start, inventory age and rate window
+    /// (`crate::experiment`); default without an experiment.
+    #[serde(default)]
+    pub experiment: crate::experiment::ExperimentState,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -737,6 +754,9 @@ impl State {
         config.contract.validate()?;
         config.mandate.validate()?;
         config.price_band_gate.validate()?;
+        if let Some(experiment) = &config.experiment {
+            experiment.validate()?;
+        }
         if let Some(table) = &config.fee_gate.adverse_selection {
             table.validate()?;
         }
@@ -779,6 +799,7 @@ impl State {
             continuous_batch_time: None,
             continuous_likelihood: None,
             continuous_residual: 0.0,
+            experiment: Default::default(),
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -818,7 +839,7 @@ impl State {
         }
         Ok(health)
     }
-    fn healthy(&self, now: u64) -> Result<&AccountHealth> {
+    pub(crate) fn healthy(&self, now: u64) -> Result<&AccountHealth> {
         if !self.halted.is_empty() {
             return Err("core risk halt active".into());
         }
@@ -1377,6 +1398,20 @@ impl State {
             }
             return Err("reducing quote worth less than exiting at the touch".into());
         }
+        if self.config.experiment.is_some() {
+            // The experiment measures the adverse selection the table would
+            // need, under its own loss limit: its opening quotes are admitted
+            // on the half spread alone, which must still cover the maker fee
+            // and the margin (2·side·(mid − p) > 2·fee·p, in fee-rate units).
+            let value = twice_edge
+                .checked_mul(crate::contracts::FEE_RATE_DENOMINATOR)
+                .and_then(|v| v.checked_sub(2 * i128::from(fee) * price))
+                .ok_or("fee gate overflow")?;
+            if value > 0 {
+                return Ok(());
+            }
+            return Err("experiment quote's half spread does not cover the maker fee".into());
+        }
         let quantity = |level: Option<(&i64, &i64)>| level.map_or(0, |(_, q)| i128::from(*q));
         crate::joint::adverse_selection::admit_passive_quote(
             schedule.maker_fee_millibp,
@@ -1668,6 +1703,9 @@ impl State {
         }
     }
     fn session_expired(&self, now: u64) -> Result<bool> {
+        if self.config.experiment.is_some() {
+            return Ok(self.experiment_end_ns().is_some_and(|end| now >= end));
+        }
         let Some(artifact) = &self.continuous else {
             return Ok(false);
         };
@@ -1699,7 +1737,7 @@ impl State {
     }
     /// The one reduce-only order the verified capabilities allow right now,
     /// with its quantity in atoms, or the reason none can be sent.
-    fn exit_reduce(&self, now: u64) -> std::result::Result<(Action, i64), &'static str> {
+    pub(crate) fn exit_reduce(&self, now: u64) -> std::result::Result<(Action, i64), &'static str> {
         if !self.position_confirmed {
             return Err("position_unconfirmed");
         }
@@ -2709,6 +2747,11 @@ impl State {
                 self.model_unavailable = None;
                 self.halted.remove("model_observation_unsupported");
             }
+            Event::InstallContinuous { .. } | Event::InstallRelease { .. }
+                if self.config.experiment.is_some() =>
+            {
+                return Err("an experiment kernel installs no model release".into());
+            }
             Event::InstallContinuous {
                 artifact,
                 risk_resources,
@@ -2914,6 +2957,31 @@ impl State {
                 self.clock(*now_ns)?;
                 self.safety.tick(*now_ns / 1_000_000)?;
                 self.safety.confirm_renewal(*generation, *countdown_ms)?;
+            }
+            Event::ExperimentDecision { plan, now_ns } => {
+                let experiment = self
+                    .config
+                    .experiment
+                    .clone()
+                    .ok_or("no experiment configured")?;
+                let derived = self
+                    .experiment_plan(*now_ns)?
+                    .ok_or("the experiment rule has no plan now")?;
+                if crate::joint::identity::fingerprint(&derived)?
+                    != crate::joint::identity::fingerprint(plan)?
+                {
+                    return Err("experiment plan differs from the kernel derivation".into());
+                }
+                let expires_ns = now_ns
+                    .checked_add(
+                        experiment
+                            .intent_ttl_ms
+                            .checked_mul(1_000_000)
+                            .ok_or("experiment ttl overflow")?,
+                    )
+                    .ok_or("experiment deadline overflow")?;
+                self.prepare(plan, *now_ns, expires_ns)?;
+                self.note_experiment_plan(plan, *now_ns);
             }
             Event::ChargeExperiment { id, loss } => {
                 self.safety.charge_experiment(id, *loss)?;
@@ -3398,6 +3466,7 @@ impl State {
                 }
             }
             Event::Fill { order_id, trade } => {
+                let before = self.ledger.position;
                 let order = self.orders.get_mut(order_id).ok_or("orphan execution")?;
                 if trade.side != order.order.side {
                     return Err("execution side mismatch".into());
@@ -3407,6 +3476,7 @@ impl State {
                 if self.ledger.trade(trade.clone())? != position_delta {
                     return Err("ledger and order fill identity disagree".into());
                 }
+                self.note_experiment_fill(before);
                 self.health = None;
                 self.safety.health = None;
             }
@@ -4603,6 +4673,7 @@ impl Engine {
                 }
             }
             Event::ContinuousDecision { .. }
+            | Event::ExperimentDecision { .. }
             | Event::InstallContinuous { .. }
             | Event::InstallRelease { .. }
             | Event::ReplaceObservedModel { .. }
@@ -4950,6 +5021,10 @@ pub enum Work {
     DecideContinuous {
         at_ns: u64,
     },
+    /// `Event::ExperimentDecision` with `State::experiment_plan` now.
+    DecideExperiment {
+        at_ns: u64,
+    },
     Submit {
         command_id: u64,
     },
@@ -5079,6 +5154,18 @@ impl Engine {
         safety.tick(now_ns / 1_000_000)?;
         if safety.renewal_due() || !safety.armed() {
             return renewal_work(&safety);
+        }
+        if self.state.config.experiment.is_some() {
+            if self.state.experiment_plan(now_ns)?.is_some() {
+                return Ok(Work::DecideExperiment { at_ns: now_ns });
+            }
+            let at_ns = self
+                .state
+                .experiment_wake_ns(now_ns)
+                .map_or(health.valid_until_ns, |wake| {
+                    wake.min(health.valid_until_ns)
+                });
+            return Ok(Work::WaitUntil { at_ns });
         }
         if let Some(artifact) = &self.state.continuous {
             // A decision holds until its review, unless the execution mode it

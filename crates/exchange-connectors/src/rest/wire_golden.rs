@@ -177,6 +177,7 @@ fn config(b: &Binding) -> Config {
         },
         fee_gate: Default::default(),
         price_band_gate: Default::default(),
+        experiment: None,
     }
 }
 

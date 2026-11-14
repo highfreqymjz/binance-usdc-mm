@@ -159,6 +159,13 @@ impl Ledger {
         ledger.notional_multiplier = contract.notional_multiplier()?;
         Ok(ledger)
     }
+    /// Recorded trades, by trade id.
+    pub fn trades(&self) -> impl Iterator<Item = &Trade> {
+        self.trades.values()
+    }
+    pub fn trade_count(&self) -> usize {
+        self.trades.len()
+    }
     /// Lite first, full later: position is updated once and the fee is filled in once.
     pub fn trade(&mut self, t: Trade) -> Result<i64> {
         if t.symbol != self.symbol || ![-1, 1].contains(&t.side) || t.quantity <= 0 || t.price <= 0

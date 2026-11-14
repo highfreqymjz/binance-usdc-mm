@@ -140,6 +140,7 @@ fn config(b: &Binding) -> Config {
             ..Default::default()
         },
         price_band_gate: Default::default(),
+        experiment: None,
     }
 }
 
@@ -148,7 +149,10 @@ fn reconciled(b: &Binding, dir: &std::path::Path) -> State {
     reconciled_engine(b, dir).state().clone()
 }
 fn reconciled_engine(b: &Binding, dir: &std::path::Path) -> Engine {
-    let mut engine = Engine::create(&dir.join("base.wal"), config(b), 1 << 20).unwrap();
+    reconciled_engine_with(b, dir, config(b))
+}
+fn reconciled_engine_with(b: &Binding, dir: &std::path::Path, config: Config) -> Engine {
+    let mut engine = Engine::create(&dir.join("base.wal"), config, 1 << 20).unwrap();
     engine
         .apply(Event::BookSnapshot(mm_core::facts::Snapshot {
             epoch: 1,
@@ -1435,4 +1439,117 @@ fn a_stop_withdraws_a_prepared_quote_unsent() {
         .apply(Event::ExpireUnsent { now_ns: expires })
         .unwrap();
     unsent_and_released(&engine);
+}
+
+/// The restricted experiment's rule (`mm_core::experiment`) on a reconciled
+/// flat account with bid 495 and ask 505 (ticks of 5): one post-only order
+/// per side at the touch; nothing more while they are unresolved; a plan
+/// that differs from the kernel's derivation is refused; a release install
+/// is refused; the rate window and the session end stop new decisions, and
+/// the session end exits by the kernel's own `session_expired` plan.
+#[test]
+fn the_experiment_rule_posts_at_the_touch_and_stops_at_its_limits() {
+    use mm_core::engine::Work;
+    let b = binding(Venue::Binance);
+    let experiment = mm_core::experiment::Experiment {
+        order_lots: 2,
+        maximum_position_lots: 2,
+        close_timeout_ms: 300,
+        maximum_session_ms: 500,
+        maximum_commands_per_minute: 3,
+        intent_ttl_ms: 100,
+    };
+    let make = || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(&b);
+        config.experiment = Some(experiment.clone());
+        let engine = reconciled_engine_with(&b, dir.path(), config);
+        (dir, engine)
+    };
+    let (_dir, mut engine) = make();
+    let plan = engine.state().experiment_plan(1).unwrap().unwrap();
+    let posts: Vec<_> = plan
+        .commands
+        .iter()
+        .map(|c| match &c.action {
+            Action::Post {
+                side, price, lots, ..
+            } => (*side, *price, *lots),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(posts, vec![(1, 99, 2), (-1, 101, 2)]);
+    assert!(matches!(
+        engine.next_work(1, 1).unwrap(),
+        Work::DecideExperiment { .. }
+    ));
+    // Not the kernel's plan: refused, nothing prepared.
+    let mut forged = plan.clone();
+    if let Action::Post { price, .. } = &mut forged.commands[0].action {
+        *price = 98;
+    }
+    assert!(
+        engine
+            .apply(Event::ExperimentDecision {
+                plan: forged,
+                now_ns: 1,
+            })
+            .is_err()
+    );
+    assert!(engine.state().commands.is_empty());
+    engine
+        .apply(Event::ExperimentDecision {
+            plan: plan.clone(),
+            now_ns: 1,
+        })
+        .unwrap();
+    assert_eq!(engine.state().commands.len(), 2);
+    assert_eq!(engine.state().experiment.started_ns, Some(1));
+    // Prepared commands: no new decision; the kernel submits them.
+    assert!(engine.state().experiment_plan(2).unwrap().is_none());
+    assert!(matches!(
+        engine.next_work(2, 3).unwrap(),
+        Work::Submit { .. }
+    ));
+    // Unsent, they lapse; the rate window (3 a minute) then holds back the
+    // next plan of two posts (4 in the window).
+    engine
+        .apply(Event::ExpireUnsent {
+            now_ns: 200_000_000,
+        })
+        .unwrap();
+    assert!(
+        engine
+            .state()
+            .experiment_plan(200_000_002)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        engine.next_work(200_000_002, 3).unwrap(),
+        Work::WaitUntil { .. }
+    ));
+    // The session ends 500 ms after the first decision: no new risk, and
+    // a flat, settled account finishes its session.
+    assert!(
+        engine
+            .state()
+            .experiment_plan(501_000_000)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        engine.next_work(501_000_000, 3).unwrap(),
+        Work::FinishSession | Work::Emergency { .. }
+    ));
+
+    // A release install is refused by an experiment kernel.
+    let (_dir, mut engine) = make();
+    let refused = engine
+        .apply(Event::InstallRelease {
+            artifact_sha256: "0".repeat(64),
+            risk_resources: vec![],
+        })
+        .unwrap_err();
+    assert!(refused.contains("experiment"), "{refused}");
 }

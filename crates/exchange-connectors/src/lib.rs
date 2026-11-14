@@ -146,6 +146,7 @@ pub mod session;
 
 pub mod account;
 pub mod account_check;
+pub mod experiment_log;
 
 pub mod stream;
 

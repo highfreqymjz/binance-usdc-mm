@@ -248,6 +248,12 @@ pub enum Reason {
     // Added with the startup account check (`account_check`).
     AccountCheckItem,
     AccountCheckSummary,
+    // Added with the restricted experiment (`experiment_log`).
+    ExperimentCommand,
+    ExperimentOrder,
+    ExperimentFill,
+    ExperimentMarkout,
+    ExperimentRoundTrip,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -474,6 +480,11 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ShadowProposalFailed, "shadow_proposal_failed"),
     (Reason::AccountCheckItem, "account_check_item"),
     (Reason::AccountCheckSummary, "account_check_summary"),
+    (Reason::ExperimentCommand, "experiment_command"),
+    (Reason::ExperimentOrder, "experiment_order"),
+    (Reason::ExperimentFill, "experiment_fill"),
+    (Reason::ExperimentMarkout, "experiment_markout"),
+    (Reason::ExperimentRoundTrip, "experiment_round_trip"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;

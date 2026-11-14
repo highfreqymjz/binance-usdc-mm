@@ -742,4 +742,58 @@ mod tests {
             assert!(refused.validate().is_err());
         }
     }
+
+    // The restricted experiment example validates; core.experiment is
+    // exclusive with a model release and needs a quoting execution; the
+    // experiment's key must carry futures trading (`evaluate` with
+    // `futures_trading`: an execution deployment).
+    #[test]
+    fn the_experiment_example_validates_and_is_exclusive_with_a_release() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/binance-experiment.json");
+        let config = crate::daemon::load(&path, 1 << 22).unwrap();
+        assert!(config.core.experiment.is_some() && config.private);
+        assert!(config.execution.as_ref().is_some_and(|e| !e.emergency_only));
+        config.validate().unwrap();
+        let mut v = serde_json::to_value(&config).unwrap();
+        v["decision_shadow"] = true.into();
+        let refused: crate::daemon::ConfigFile = serde_json::from_value(v).unwrap();
+        assert!(refused.validate().is_err());
+        let mut v = serde_json::to_value(&config).unwrap();
+        v["execution"]["emergency_only"] = true.into();
+        let refused: crate::daemon::ConfigFile = serde_json::from_value(v).unwrap();
+        assert!(refused.validate().unwrap_err().contains("core.experiment"));
+        let mut v = serde_json::to_value(&config).unwrap();
+        v["model_release_file"] =
+            serde_json::json!({"path": "/var/lib/mm/x/release.json", "sha256": "0".repeat(64)});
+        let refused: crate::daemon::ConfigFile = serde_json::from_value(v).unwrap();
+        assert!(refused.validate().unwrap_err().contains("exclusive"));
+        // An execution deployment's key needs futures trading.
+        let read_only_key = restrictions(&[]);
+        let trading_key = restrictions(&[("enableFutures", true.into())]);
+        let bind = binding();
+        let (info, fee, acct, sym) = (
+            exchange_info("PERPETUAL", "USDC"),
+            commission("0"),
+            account_config(false, false),
+            symbol_config("ISOLATED", Value::Bool(false)),
+        );
+        let with = |key: &[u8]| {
+            evaluate(
+                &bind,
+                &Inputs {
+                    api_restrictions: Ok(key),
+                    ..ok_inputs(&info, &fee, &acct, &sym)
+                },
+                config.execution.is_some(),
+                None,
+            )
+            .unwrap()
+        };
+        assert!(with(&trading_key).eligible_for_new_risk);
+        assert_eq!(
+            status(&with(&read_only_key), "api_key_no_withdrawal"),
+            Status::Fail
+        );
+    }
 }

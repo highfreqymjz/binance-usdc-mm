@@ -146,6 +146,12 @@ fn reason_and_category_codes_are_stable() {
         // The startup account check (appended).
         "account_check_item",
         "account_check_summary",
+        // The restricted experiment (appended).
+        "experiment_command",
+        "experiment_order",
+        "experiment_fill",
+        "experiment_markout",
+        "experiment_round_trip",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);

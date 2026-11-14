@@ -1,0 +1,72 @@
+# RESTRICTED REAL EXPERIMENT (design 16.4 step 6): the kernel's experiment
+# rule (core.experiment) places and cancels real post-only orders and
+# reduce-only closes on a Binance USDⓈ-M account, within the config's loss
+# limit, session length and request rate. mm-shadow-run with
+# MM_KIND=experiment refuses a config without core.experiment, with a model
+# release, a control socket, no private stream or an emergency-only
+# execution. The API key (Enable Reading + Enable Futures, no withdrawals,
+# no transfers, IP-restricted) is BINANCE_API_KEY / BINANCE_API_SECRET in
+# /etc/mm/%i.env, root:root 0600, written by the account owner; systemd
+# reads it before dropping to User=mm. Started and stopped by the account
+# owner only. Not restarted automatically: after any failure the owner
+# reviews the run log and the account before starting again. See
+# deploy/README.md, "受限真实实验".
+#
+# Instance name = run directory under /var/lib/mm, e.g.
+#   mm-experiment@binance-SOLUSDC-experiment.service
+#     -> /var/lib/mm/binance-SOLUSDC-experiment/config.json
+[Unit]
+Description=Restricted real experiment %i (real orders, bounded)
+Documentation=file:///opt/mm/share/deploy/README.md
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+# At most 5 starts in 30 minutes, then the unit stays failed until
+# `systemctl reset-failed`.
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mm
+Group=mm
+EnvironmentFile=/etc/mm/%i.env
+Environment=MM_BIN=/opt/mm/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90 MM_KIND=experiment
+ExecStart=/opt/mm/bin/mm-shadow-run %i
+# Clean stop: write the stop file and wait for the service to exit by itself.
+ExecStop=/opt/mm/bin/mm-shadow-stop %i
+TimeoutStopSec=120
+KillMode=control-group
+# Never restarted automatically (real orders): the owner reviews first.
+Restart=no
+# 3: the venue refused service (compliance_halt.json). 75: a stream stopped
+# on a venue throttle it does not wait out (HTTP 418, or Retry-After past one
+# hour); a restart would connect again before the limit lifts. 78: config refused.
+RestartPreventExitStatus=3 75 78
+LimitNOFILE=65536
+UMask=0027
+
+# Hardening. Writable: this run directory only.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mm/%i
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# IPv4/IPv6 for the venue; AF_UNIX for the local resolver; AF_NETLINK for
+# glibc address lookup.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK

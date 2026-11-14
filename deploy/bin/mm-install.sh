@@ -94,7 +94,7 @@ put 0755 "$bin" "$prefix/bin/exchange-connectors"
 for f in mm-shadow-run mm-shadow-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
   put 0755 "$repo/deploy/bin/$f" "$prefix/bin/$f"
 done
-for f in binance-shadow.json binance-private-readonly.json BINANCE_FIRST_CONNECT_CHECKLIST.md README.md; do
+for f in binance-shadow.json binance-private-readonly.json binance-experiment.json BINANCE_FIRST_CONNECT_CHECKLIST.md README.md; do
   put 0644 "$repo/examples/$f" "$prefix/share/examples/$f"
 done
 put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"
@@ -116,7 +116,7 @@ done
 mkdir_if_missing 0755 "$unit_dir"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for unit in mm-shadow@.service mm-readonly@.service mm-census@.service; do
+for unit in mm-shadow@.service mm-readonly@.service mm-experiment@.service mm-census@.service; do
   sed -e "s#/opt/mm#$prefix#g" -e "s#/var/lib/mm#$state_root#g" -e "s#/etc/mm#$config_dir#g" \
     -e "s#^User=mm\$#User=$user#" -e "s#^Group=mm\$#Group=$user#" \
     "$repo/deploy/systemd/$unit" >"$tmp/$unit"
