@@ -92,10 +92,12 @@ closed loop: `GeneratedMarket` advances the same L3 book used by
 production `Session` and `Engine`; Core commands arrive at that L3 book. L3
 fills are encoded as Binance `ORDER_TRADE_UPDATE` frames, decoded through
 `Session::private_at`, and followed by account recovery from independent L3
-position, cash, and open-order state. Accepted post/cancel/reduce reports use
-the production order-status parser and `Session::confirm_order`. Amendment
-ACKs and venue refusals still use canonical `Receipt` facts and remain an
-adapter-parity gap. The L3 path reports its declared fee, latency, and
+position, cash, and open-order state. Accepted post/cancel/amend/reduce reports
+use the production order-status parser and `Session::confirm_order`. Known
+post-only and no-op amendment rejections pass through the same Binance outcome
+classifier as live writes. Outcomes that classifier marks uncertain time out
+into the Core UNKNOWN state and retain their risk reservation. The L3 path
+reports its declared fee, latency, and
 generated-process assumptions. It does not establish live Binance queue
 position, fees, structural error, or real PnL; its recovery snapshot is
 simulator evidence, not live account evidence.

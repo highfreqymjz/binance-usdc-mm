@@ -424,7 +424,7 @@ fn awaiting_response(engine: &Engine, id: u64) -> bool {
 /// A stated refusal releases the command in this step; a stated acceptance
 /// confirms it. Returns the reason when neither is proven: the caller must
 /// then mark the command unknown, which keeps its risk and forbids resending.
-fn settle(
+pub(crate) fn settle(
     engine: &mut Engine,
     binding: &Binding,
     id: u64,

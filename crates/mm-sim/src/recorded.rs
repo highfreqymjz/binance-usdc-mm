@@ -133,6 +133,11 @@ pub enum Report {
         terminal: bool,
     },
     Receipt(Receipt),
+    Response {
+        command_id: u64,
+        status: u16,
+        body: Vec<u8>,
+    },
 }
 
 /// The simulated venue and its wealth account.

@@ -268,7 +268,13 @@ impl L3Execution {
                     Submission::Rejected(Reject::PostOnlyWouldCross) => {
                         self.rejected_posts += 1;
                         self.completed.insert(order_id, (total, 0));
-                        self.receipt(at, command_id, false, total, 0, true)?;
+                        self.response(
+                            at,
+                            command_id,
+                            400,
+                            -5022,
+                            "GTX post-only order would have matched",
+                        )?;
                     }
                     Submission::Accepted { fills, rested } => {
                         if !fills.is_empty() || rested != lots {
@@ -309,7 +315,7 @@ impl L3Execution {
                 } else if let Some(&(total, filled)) = self.completed.get(&order_id) {
                     self.receipt(at, command_id, true, total, filled, true)?;
                 } else {
-                    self.receipt(at, command_id, false, 0, 0, true)?;
+                    self.response(at, command_id, 400, -2011, "Unknown order sent")?;
                 }
                 Ok(vec![])
             }
@@ -320,8 +326,7 @@ impl L3Execution {
                 total,
             } => {
                 let Some(old) = self.orders.get(&order_id).copied() else {
-                    let (total, filled) = self.completed.get(&order_id).copied().unwrap_or((0, 0));
-                    self.receipt(at, command_id, false, total, filled, true)?;
+                    self.response(at, command_id, 400, -2013, "Order does not exist")?;
                     return Ok(vec![]);
                 };
                 let (side, price_ticks, lots) = self.decode(old.side.sign(), price, total)?;
@@ -329,14 +334,22 @@ impl L3Execution {
                     .checked_sub(old.filled)
                     .ok_or("amend quantity underflow")?;
                 if remaining <= 0 {
-                    self.receipt(
+                    self.response(
                         at,
                         command_id,
-                        false,
-                        total,
-                        old.filled * self.units.lot,
-                        false,
+                        400,
+                        -5022,
+                        "Amended quantity is not above executed quantity",
                     )?;
+                    return Ok(vec![]);
+                }
+                if lots == old.total
+                    && world
+                        .book
+                        .order(order_id)
+                        .is_some_and(|current| current.price == price_ticks)
+                {
+                    self.response(at, command_id, 400, -5027, "No need to modify the order")?;
                     return Ok(vec![]);
                 }
                 world.book.cancel(order_id);
@@ -353,7 +366,13 @@ impl L3Execution {
                         self.orders.remove(&order_id);
                         let filled = old.filled * self.units.lot;
                         self.completed.insert(order_id, (total, filled));
-                        self.receipt(at, command_id, false, total, filled, true)?;
+                        self.response(
+                            at,
+                            command_id,
+                            400,
+                            -5022,
+                            "GTX amendment would have matched",
+                        )?;
                     }
                     Submission::Accepted { fills, rested } => {
                         if !fills.is_empty() || rested != remaining {
@@ -583,6 +602,25 @@ impl L3Execution {
                 terminal,
                 evidence: format!("l3-sim:{command_id}:{at}"),
             }),
+        )
+    }
+
+    fn response(
+        &mut self,
+        at: u64,
+        command_id: u64,
+        status: u16,
+        code: i64,
+        message: &str,
+    ) -> Result<()> {
+        self.schedule_report(
+            at,
+            Report::Response {
+                command_id,
+                status,
+                body: serde_json::to_vec(&serde_json::json!({"code": code, "msg": message}))
+                    .map_err(|error| error.to_string())?,
+            },
         )
     }
 

@@ -614,7 +614,7 @@ fn deliver_release(
         for (_, report) in venue.due(t) {
             let now = clock.at(t);
             let symbol = r.engine.state().config.contract.identity.instrument.clone();
-            let fact = report_fact(symbol, report);
+            let fact = report_fact(symbol, report)?;
             r.private_frame(now, vec![fact])?;
             clock.tick();
             let decided = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
@@ -649,6 +649,9 @@ fn deliver_fixed(
                             }
                         }
                     }
+                }
+                Report::Response { .. } => {
+                    return Err("recorded L2 venue emitted a raw exchange response".into());
                 }
             }
         }
@@ -1289,8 +1292,25 @@ fn deliver_l3_reports(
                     state.private_frame(now, vec![Fact::Receipt(receipt)])?;
                 }
             }
+            Report::Response {
+                command_id,
+                status,
+                body,
+            } => {
+                let response = exchange_connectors::rest::Response {
+                    complete: true,
+                    status,
+                    body,
+                    retry_after_seconds: None,
+                    counters: Default::default(),
+                };
+                let _uncertainty =
+                    state
+                        .session
+                        .order_response(&mut state.engine, command_id, &response)?;
+            }
             report @ Report::Fill { .. } => {
-                state.private_frame(now, vec![report_fact(symbol.clone(), report)])?;
+                state.private_frame(now, vec![report_fact(symbol.clone(), report)?])?;
             }
         }
         clock.tick();
@@ -1329,7 +1349,19 @@ fn confirmable_l3_receipt(
                 order.price,
             )
         }
-        Action::Amend { .. } => return Ok(false),
+        Action::Amend { key, price, .. } => {
+            let order = state
+                .engine
+                .state()
+                .orders
+                .get(&key.id)
+                .ok_or("L3 amend receipt has no managed order")?;
+            (
+                key.id,
+                i8::try_from(order.order.side).map_err(|_| "managed order side overflow")?,
+                *price,
+            )
+        }
         Action::Reduce { side, limit, .. } => {
             let order = state
                 .engine
@@ -1464,8 +1496,8 @@ fn l3_private_fill(binding: &Binding, report: &Report, receive_ns: u64) -> Resul
     serde_json::to_string(&payload).map_err(|error| error.to_string())
 }
 
-fn report_fact(symbol: String, report: Report) -> Fact {
-    match report {
+fn report_fact(symbol: String, report: Report) -> Result<Fact> {
+    Ok(match report {
         Report::Fill {
             order_id,
             trade_id,
@@ -1508,7 +1540,10 @@ fn report_fact(symbol: String, report: Report) -> Fact {
             },
         },
         Report::Receipt(receipt) => Fact::Receipt(receipt),
-    }
+        Report::Response { .. } => {
+            return Err("raw exchange response is not a canonical fact".into());
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
