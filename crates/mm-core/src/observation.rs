@@ -159,7 +159,14 @@ pub fn content(before: &State, facts: &[Fact]) -> Result<Content> {
         }
     }
     let imbalance = match (best_bid, best_ask) {
-        (Some((_, b)), Some((_, a))) if a + b > 0 => Some((b - a) as f64 / (b + a) as f64),
+        (Some((_, b)), Some((_, a))) if b >= 0 && a >= 0 && (b > 0 || a > 0) => {
+            // Normalize before adding/subtracting: individually valid i64
+            // level quantities can have a sum or difference outside i64.
+            let scale = b.max(a) as f64;
+            let bid = b as f64 / scale;
+            let ask = a as f64 / scale;
+            Some((bid - ask) / (bid + ask))
+        }
         _ => None,
     };
     let mut queue: [Option<Queue>; 2] = [None, None];
