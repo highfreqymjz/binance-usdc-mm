@@ -406,7 +406,13 @@ impl ReleaseState {
     }
     /// The private source, request counters and one complete
     /// reconciliation (an empty account), before the first decision.
-    fn bootstrap(&mut self, now: u64) -> Result<()> {
+    fn bootstrap(
+        &mut self,
+        now: u64,
+        position: i64,
+        equivalent_cash: i128,
+        evidence_hash: String,
+    ) -> Result<()> {
         // An empty account snapshot is recovery evidence, not an observation
         // batch. Mark the private transport alive without creating a model
         // label; the first actual private fact will advance its own source.
@@ -454,12 +460,12 @@ impl ReleaseState {
             complete_orders: true,
             complete_fills: true,
             complete_cash: true,
-            position: 0,
-            equivalent_cash: state.ledger.cash_product_atoms,
+            position,
+            equivalent_cash,
             equivalent_cash_tolerance: 0,
             money_decimals: state.config.contract.money_decimals,
             orders: vec![],
-            evidence_hash: hash(b"sim-replay: empty account at start"),
+            evidence_hash,
         };
         self.engine
             .apply(Event::Reconciliation(Box::new(snapshot)))?;
@@ -490,7 +496,7 @@ impl ReleaseState {
             .transport_at(&mut self.engine, true, now, now)?;
         Ok(seq)
     }
-    fn health(&mut self, now: u64) -> Result<()> {
+    fn health<V: CommandSink>(&mut self, now: u64, venue: &V) -> Result<()> {
         let state = self.engine.state();
         let ttl = state
             .config
@@ -503,10 +509,7 @@ impl ReleaseState {
             .as_ref()
             .ok_or("no mark for account health")?
             .price_atoms;
-        let wealth = state
-            .ledger
-            .trading_wealth(mark, state.config.contract.money_decimals)?;
-        let equity = wealth.max(0);
+        let (equity, reconciled_position) = venue.health_account(&self.engine)?;
         self.facts_version = self
             .facts_version
             .checked_add(1)
@@ -521,7 +524,7 @@ impl ReleaseState {
             equity,
             free_margin: equity,
             position_equity: None,
-            reconciled_position: state.ledger.position,
+            reconciled_position,
             facts_version: self.facts_version,
             public_valid_until_ns: until,
             private_valid_until_ns: until,
@@ -583,6 +586,36 @@ impl ReleaseState {
 trait CommandSink {
     fn submit_arrival(&mut self, now: u64, arrival: Arrival) -> Result<()>;
     fn reconcile_pending(&mut self, state: &mut ReleaseState, clock: &mut Clock) -> Result<()>;
+
+    /// Account values used by the replay's initial recovery snapshot. The L2
+    /// counterfactual venue has no account history, so it keeps the explicitly
+    /// assumed Core starting balance; generated L3 overrides this with its
+    /// independently initialized virtual account.
+    fn bootstrap_account(&self, engine: &Engine) -> Result<(i64, i128, String)> {
+        Ok((
+            0,
+            engine.state().ledger.cash_product_atoms,
+            hash(b"sim-replay: assumed empty L2 counterfactual account"),
+        ))
+    }
+
+    /// Refreshed account health. The recorded L2 experiment has no independent
+    /// private account source; generated L3 must supply virtual venue truth.
+    fn health_account(&self, engine: &Engine) -> Result<(i128, i64)> {
+        let state = engine.state();
+        let mark = state
+            .official_mark
+            .as_ref()
+            .ok_or("simulated account health has no official mark")?
+            .price_atoms;
+        Ok((
+            state
+                .ledger
+                .trading_wealth(mark, state.config.contract.money_decimals)?
+                .max(0),
+            state.ledger.position,
+        ))
+    }
 }
 
 impl CommandSink for Venue {
@@ -714,6 +747,31 @@ impl CommandSink for crate::l3_execution::L3Execution {
         }
         Ok(())
     }
+
+    fn bootstrap_account(&self, _engine: &Engine) -> Result<(i64, i128, String)> {
+        let position = self.position();
+        let cash = self.cash()?;
+        let evidence_hash = hash(
+            serde_json::to_vec(&(position, cash))
+                .map_err(|error| error.to_string())?
+                .as_slice(),
+        );
+        Ok((position, cash, evidence_hash))
+    }
+
+    fn health_account(&self, engine: &Engine) -> Result<(i128, i64)> {
+        let state = engine.state();
+        let mark = state
+            .official_mark
+            .as_ref()
+            .ok_or("L3 account health has no Core official mark")?
+            .price_atoms;
+        let tick = state.config.contract.units().tick;
+        if tick <= 0 || mark <= 0 || mark % tick != 0 {
+            return Err("L3 account health mark is not tick aligned".into());
+        }
+        Ok((self.wealth(mark / tick)?, self.position()))
+    }
 }
 
 fn service<V: CommandSink>(
@@ -733,7 +791,9 @@ fn service<V: CommandSink>(
                 // a distinct monotonic instant before entering Session.
                 clock.tick()?;
                 now = clock.now;
-                r.bootstrap(now)?;
+                let (position, equivalent_cash, evidence_hash) =
+                    venue.bootstrap_account(&r.engine)?;
+                r.bootstrap(now, position, equivalent_cash, evidence_hash)?;
             } else {
                 return Ok(());
             }
@@ -831,7 +891,7 @@ fn service<V: CommandSink>(
                 {
                     return Ok(());
                 }
-                r.health(now)
+                r.health(now, venue)
                     .map_err(|error| format!("simulated account health refresh failed: {error}"))?;
                 clock.tick()?;
             }
