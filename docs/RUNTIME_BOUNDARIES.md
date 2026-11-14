@@ -97,24 +97,14 @@ acceptance remain open work.
 
 ## Source-size accounting
 
-The source inventory at the next cleanup commit is recorded here after the
-code changes are committed. Counts use physical lines (including comments,
-blank lines, tests, and fixtures) in Rust, Python, Shell, and TOML files;
-Markdown, JSON/YAML, lockfiles, generated build output, and Git metadata are
-excluded.
+At committed source state `b51915d`, across `crates/`, `scripts/`, `tools/`,
+and `deploy/`, the source tree contains 205 `.rs`, `.py`, `.sh`, and `.toml`
+files with 104,146 physical lines (98,500 Rust lines). Within this count,
+`crates/mm-sim` has 13 Rust files and 5,103 lines; its `src/` has 9 files and
+4,276 lines. Counts include committed tests and fixtures, comments, and blank
+lines; they exclude Markdown, JSON/YAML, lockfiles, build output, and Git
+metadata. They describe physical source size, not executable code size.
 
-At baseline `efcc513`, `exchange-connectors` had a normal dependency on
-`mm-sim`. At the 2026-11-14 working-tree snapshot, `mm-sim/src` contains the
-offline event-export, training, calibration, and numerical-oracle modules; none
-are in the default connector dependency graph. The three connector modules
-behind `offline-tools` contain 1,918 physical Rust lines. These are separate
-directory counts, not a claim that they account for every source line excluded
-from the live build: feature-gated parts of shared files are not counted here.
-They include comments and test code, and are not machine-instruction counts.
-At committed source state `fe47789`, across `crates/`, `scripts/`, `tools/`, and `deploy/`,
-the source tree contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 122,584
-physical lines (116,939 Rust lines); these counts include committed tests and
-fixtures, and exclude build output, Git metadata, and uncommitted worktree edits.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does
 not depend on `mm-sim`; `mm-sim` depends on the connector's explicit offline
