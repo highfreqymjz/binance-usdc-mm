@@ -6,7 +6,7 @@
 
 目标生产路径：币安 adapter 将原生消息转换为 canonical 事实 → 观测与联合后验 → 固定继续价值下的有限动作比较 → Proposal → 风控、WAL、预算和 fencing → 执行 → 账户账务。
 
-已存在共享内核、币安协议实现、观测反应器、发布工具、恢复和保护路径。默认运行方向是 Binance 真实公开行情上的只读 Shadow；它运行可用的生产状态路径但不提交订单，不能证明真实成交或盈利。当前尚未完成完整生产决策链、完整订单生命周期 Replay、全部工程、Binance 实网和经济验收；具体缺口只维护在 [实施状态](docs/IMPLEMENTATION_STATUS.md)。live `exchange-connectors`、feature-gated `exchange-offline` 和 opt-in `mm-sim-replay` 的边界见[运行边界图](docs/RUNTIME_BOUNDARIES.md)。不将合成示例或模拟 PnL 视为真实市场或盈利证据。
+已存在共享内核、币安协议实现、观测反应器、发布工具、恢复和保护路径。默认部署的是 Binance 真实公开行情只读 Recorder Shadow；`mm-shadow-run` 不加载 `model_release`，所以它不运行完整 QVI Decision Shadow，也不会提交订单。Recorder 不能证明真实成交或盈利。当前尚未完成完整生产决策链、完整订单生命周期 Replay、全部工程、Binance 实网和经济验收；具体缺口只维护在 [实施状态](docs/IMPLEMENTATION_STATUS.md)。live `exchange-connectors`、feature-gated `exchange-offline` 和 opt-in `mm-sim-replay` 的边界见[运行边界图](docs/RUNTIME_BOUNDARIES.md)。不将合成示例或模拟 PnL 视为真实市场或盈利证据。
 
 模型诊断只读消费实时行情或真实录制事件，比较预测与随后可见的结果。录制事件经 Binance decoder、Session 和 Engine 复核当时可见状态；仅公开录制无法重建私有订单生命周期或账户事实。
 
