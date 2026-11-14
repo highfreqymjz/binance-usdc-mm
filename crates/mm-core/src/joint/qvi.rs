@@ -667,6 +667,59 @@ impl Domain {
         }
         Ok(stencil)
     }
+    /// [`Domain::stencil`] without allocating, on a rectangular mesh (no
+    /// posterior axes, at most [`CORNER_AXES`] axes): the same (node,
+    /// weight) pairs in the same order with the same products. `None` where
+    /// it does not apply (use `stencil`).
+    fn corners(&self, state: &State) -> Option<Result<Corners>> {
+        if self.simplex_prefix > 0 || self.axes.len() > CORNER_AXES {
+            return None;
+        }
+        if state.mode >= self.modes || state.coordinates.len() != self.axes.len() {
+            return Some(Err("continuous state dimension mismatch".into()));
+        }
+        let mut corners = Corners {
+            axes: self.axes.len(),
+            options: [[(0, 0.0); 2]; CORNER_AXES],
+            counts: [0; CORNER_AXES],
+            choice: [0; CORNER_AXES],
+            base: state.mode,
+            done: false,
+        };
+        let mut stride = self.modes;
+        let mut count = 1usize;
+        for (d, (axis, x)) in self.axes.iter().zip(&state.coordinates).enumerate() {
+            if !x.is_finite() || *x < axis[0] || *x > axis[axis.len() - 1] {
+                return Some(Err("continuous state outside value support".into()));
+            }
+            let upper = axis.partition_point(|v| v < x);
+            let (lo, hi, w) = if upper < axis.len() && axis[upper] == *x {
+                (upper, upper, 0.0)
+            } else {
+                let Some(lo) = upper.checked_sub(1) else {
+                    return Some(Err("invalid interpolation cell".into()));
+                };
+                (lo, upper, (*x - axis[lo]) / (axis[upper] - axis[lo]))
+            };
+            let mut k = 0;
+            if w < 1.0 {
+                corners.options[d][k] = (lo * stride, 1.0 - w);
+                k += 1;
+            }
+            if w > 0.0 {
+                corners.options[d][k] = (hi * stride, w);
+                k += 1;
+            }
+            corners.counts[d] = k;
+            count *= k;
+            if count > self.maximum_nodes {
+                return Some(Err("interpolation stencil capacity exceeded".into()));
+            }
+            stride *= axis.len();
+        }
+        corners.done = count == 0;
+        Some(Ok(corners))
+    }
     /// Dependent rounding on the barycentric lattice: each vertex stays in
     /// the simplex, masses are nonnegative, and expected coordinates equal the
     /// requested posterior. No rectangular cell reaches an impossible belief.
@@ -940,6 +993,52 @@ fn exponential_weights(x: f64) -> (f64, f64, f64) {
         (-(-x).exp_m1() - x * decay) / (x * x)
     };
     (decay, e, p)
+}
+/// Axes [`Domain::corners`] handles without allocating.
+const CORNER_AXES: usize = 12;
+/// The (node, weight) pairs of a rectangular stencil in `Domain::stencil`'s
+/// order (first axis most significant), each weight the left-to-right
+/// product of its axes' factors, as `stencil` forms it.
+#[derive(Clone)]
+struct Corners {
+    axes: usize,
+    /// Per axis, its one or two (index offset, factor) choices.
+    options: [[(usize, f64); 2]; CORNER_AXES],
+    counts: [usize; CORNER_AXES],
+    /// The current choice per axis (an odometer, last axis fastest).
+    choice: [usize; CORNER_AXES],
+    base: usize,
+    done: bool,
+}
+impl Iterator for Corners {
+    type Item = (usize, f64);
+    fn next(&mut self) -> Option<(usize, f64)> {
+        if self.done {
+            return None;
+        }
+        let mut index = self.base;
+        let mut mass = 1.0;
+        for d in 0..self.axes {
+            let (offset, factor) = self.options[d][self.choice[d]];
+            index += offset;
+            mass *= factor;
+        }
+        // Advance the odometer.
+        let mut d = self.axes;
+        loop {
+            if d == 0 {
+                self.done = true;
+                break;
+            }
+            d -= 1;
+            self.choice[d] += 1;
+            if self.choice[d] < self.counts[d] {
+                break;
+            }
+            self.choice[d] = 0;
+        }
+        Some((index, mass))
+    }
 }
 /// Σ values[i]·w over a stencil, in stencil order (what
 /// [`Domain::interpolate`] computes once the stencil is known).
@@ -2253,6 +2352,16 @@ impl ValueFunction {
             if slice.supported.len() != n {
                 return Err("viability mask dimension mismatch".into());
             }
+            if let Some(corners) = self.domain.corners(state) {
+                let corners = corners?;
+                if !corners.clone().all(|(i, _)| slice.supported[i]) {
+                    return Err("state outside risk-feasible value support".into());
+                }
+                if slice.value.len() != n {
+                    return Err("value mesh dimension mismatch".into());
+                }
+                return finite(corners.map(|(i, w)| slice.value[i] * w).sum());
+            }
             let stencil = self.domain.stencil(state)?;
             if !stencil_supported(&stencil, &slice.supported) {
                 return Err("state outside risk-feasible value support".into());
@@ -2270,6 +2379,22 @@ impl ValueFunction {
                 if pair.iter().any(|s| s.supported.len() != n) {
                     return Err("viability mask dimension mismatch".into());
                 }
+                let w = (time - pair[1].time) / (pair[0].time - pair[1].time);
+                if let Some(corners) = self.domain.corners(state) {
+                    let corners = corners?;
+                    if !corners
+                        .clone()
+                        .all(|(i, _)| pair[0].supported[i] && pair[1].supported[i])
+                    {
+                        return Err("time interpolation crosses infeasible value support".into());
+                    }
+                    if pair.iter().any(|s| s.value.len() != n) {
+                        return Err("value mesh dimension mismatch".into());
+                    }
+                    let at =
+                        |values: &[f64]| finite(corners.clone().map(|(i, w)| values[i] * w).sum());
+                    return finite(w * at(&pair[0].value)? + (1.0 - w) * at(&pair[1].value)?);
+                }
                 let stencil = self.domain.stencil(state)?;
                 if !stencil_supported(&stencil, &pair[0].supported)
                     || !stencil_supported(&stencil, &pair[1].supported)
@@ -2279,7 +2404,6 @@ impl ValueFunction {
                 if pair.iter().any(|s| s.value.len() != n) {
                     return Err("value mesh dimension mismatch".into());
                 }
-                let w = (time - pair[1].time) / (pair[0].time - pair[1].time);
                 return finite(
                     w * weighted(&stencil, &pair[0].value)?
                         + (1.0 - w) * weighted(&stencil, &pair[1].value)?,
