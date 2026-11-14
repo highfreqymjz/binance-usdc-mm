@@ -17,7 +17,7 @@ BTCUSDC 是命令示例。最终交易对必须根据 Binance 真实录制数据
 
 Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提供，不写入配置、Git 或日志。账户只读与执行需要对应授权，不由公开连接推定。
 
-`execution::Binding` 是唯一执行绑定，负责绑定环境、账户、产品、精确单位、规则和部署身份。已删除重复且存在递归校验问题的 `ProtocolBinding` facade。活动部署只注册 Binance USD-M adapter；协议相关的成本、错误与字段映射均由 Binance adapter/协议模块拥有。Session、Driver 处理规范化事实和 Core Effects，不选择经济动作。新交易所应新增独立 adapter 和协议合同，不在 Binance 分支里塞入第二套协议。
+`execution::Binding` 是唯一执行绑定，负责绑定环境、账户、产品、精确单位、规则和部署身份。活动部署只注册 Binance USD-M adapter；协议相关的成本、错误与字段映射均由 Binance adapter/协议模块拥有。Session、Driver 处理规范化事实和 Core Effects，不选择经济动作。
 
 查询账户、持仓、活动订单和历史是恢复的不同证据；HTTP ACK 不替代账户终态。发送结果不明保留 UNKNOWN，不自动重发变更。恢复与普通请求共用持久准入和实际请求成本预算。
 

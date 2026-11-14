@@ -6,7 +6,7 @@
 
 | 范围 | 源码中可确认的能力 | 尚未满足的完成条件 |
 |---|---|---|
-| Binance adapter | Binance public/private wire 解析、REST/WS、registry、能力合同、规范化事实和单写者执行门；生产配置统一使用 `execution::Binding`，不存在平行 `ProtocolBinding` facade | Session、Driver、MarketAdapter 不含单值 Venue 的协议分支；保留的绑定/客户端一致性检查用于拒绝身份错配。目标账户及主机上的恢复/停机证据未提供 |
+| Binance adapter | Binance public/private wire 解析、REST/WS、registry、能力合同、规范化事实和单写者执行门；生产配置统一使用 `execution::Binding` | Session、Driver、MarketAdapter 不含单值 Venue 的协议分支；保留的绑定/客户端一致性检查用于拒绝身份错配。目标账户及主机上的恢复/停机证据未提供 |
 | 单一账本与执行 | Engine、订单状态、账务、WAL、预算、fencing、恢复状态和风险门 | 需逐条核对 §15 的 admission、重启和故障语义与真实调用路径；目标账户及主机上的恢复/停机证据未提供 |
 | 市场输入与规范化 | Binance 录制读取、协议解码、canonical Book、精确单位、序列/快照处理；旧非 Binance 录制/回放分支及归档样本耦合测试已删除 | 录制数据上的真实连续性、时钟和主机容量证据尚未提交 |
 | 模型与离线求解 | CLI `mm-sim-replay calibrate-release` 只接受通用 `mm_sim::release_calibration::Plan`，可声明 diffusion、mean-reverting/OU、Hawkes、延迟、观测似然及 adverse-selection 目标；显式拟合目标无数据时拒绝产出 `ReleaseBuild`；`build-release` 生成 `ModelRelease`，`verify-release` 校验/重建；旧 quote-edge CLI/专用拟合器已移除；Core 执行目录能枚举重复同侧 ranked slots、多个订单总量及 Post/Cancel 状态（含 Cancel Waiting、Prepared、Attempted 和订单完成后仍未决的命令），并按联动未完成数量检查同侧库存边界 | `release_calibration::Plan` 仍要求调用方提供完整 `ReleaseBuild` 模板，尚无标准完整联合模型构造/校准发布链；Catalog 暂不支持 Amend/Reduce 模板，管理动作未覆盖完整有限执行状态；测试夹具是单数量合成 release，只用于工程管线测试；运行时多价位/多数量/多层模板未由标准发布器生成；完整 QR-Hawkes/非平凡联合后验/动作条件财富转移/队列延迟联合核、继续价值证书、时间外验证及目标数据证据仍未闭合，不能把现有模型标为最终完整模型 |
@@ -14,11 +14,11 @@
 | 模拟 | `mm-sim-replay` 中的录制回放和生成 L3 回放都经生产 Adapter→Session→Engine→持久 `take_command` 准入。报告顶层 `provenance` 将录制公开行情标为 `recorded_public_counterfactual`，生成路径标为 `generated_synthetic_market`。Release 报告计数所有成功提交给虚拟 venue 的命令，并有界记录最多 256 条动作轨迹，包含命令 ID、提交时间、Proposal 关联、选择、价值/优势/误差界及 Core 序号；超限显式标记截断。每个 Release 回放提交 Core WAL 后从首条记录全量重放，并要求重建 digest 与运行中 Engine 状态一致；报告包含 WAL head sequence 和 state digest，不一致时拒绝出结果。录制回放使用 L2 队列界；生成回放使用与 `GeneratedMarket` 共用的 L3 真值簿。L3 成交以 Binance `ORDER_TRADE_UPDATE` 输入 `Session::private_at`，恢复会从虚拟 venue 的成交历史补齐未交付私有成交，再以独立 L3 现金、持仓和活动订单快照核对；接受的 Post/Cancel/Amend/Reduce 通过生产订单状态解码和 `Session::confirm_order` 确认。可配置的确定性丢回报故障会使已接受命令进入超时→UNKNOWN→订单状态查询→成交补齐→账户对账；无法证明的命令或对账差异仍显式失败并保留风险。状态查询不能证明未改变价格/数量的 Amend 是否已执行，因此该故障情形保持 UNKNOWN 并失败关闭，不能由虚拟 venue 的内部命令记录替代生产可见证据。已知的 Post-only 与无变化 Amend 拒绝通过 live outcome classifier | 当前录制格式只有 public/market 帧，不能提供原账户初态和私有报告，所以不支持原运行复现；缺少真实私有证据时只可作为反事实假设。生成帧是外生市场路径，不受策略订单反向改变；录制回放队列位置以 front/back 界表示，不能替代完整的局部联合 Bayesian 队列后验。故障注入目前覆盖接受命令的回报丢失和精确成交历史补齐，不覆盖损坏/缺页的 venue 成交历史、私有流任意丢帧及每一种 Binance REST 错误体；这些情况必须 fail closed。账户健康、计数器、初始空账户 reconcile 及 L3 账户恢复是模拟假设，不能当实盘证据；生成参数校准和真实样本外证据仍缺失 |
 | 经济与容量 | 离线财富/费用计算、配对回放和 markout 工具 | 实际账户费率、funding/退出、连续封口、样本外收益/尾损和目标主机容量证据缺失 |
 | 部署与运维 | 公开只读 shadow/census、服务配置、WAL/恢复和保护组件 | Binance maker 主服务、watchdog、制品/配置发布、升级回滚与目标 Linux 主机验收未形成完整交付 |
-| 文档与样例 | 最终设计、运行手册、状态页、连接清单及示例配置 | 服务配置、CI 与部署仍未完成目标 Linux 主机上的端到端验收；无调用 Coinbase 文档样本、旧直接 Engine 回放 CLI 和固定本机目录的 2026-11-13 一次性研究脚本已清理 |
+| 文档与样例 | 最终设计、运行手册、状态页、连接清单及示例配置 | 服务配置、CI 与部署仍未完成目标 Linux 主机上的端到端验收 |
 
 ## 先前验证记录与本次静态清理（2026-11-14）
 
-- 删除了 `mm-sim` 中返回空意图的伪 `Production` 策略、重复且递归校验的 `ProtocolBinding` facade、依赖已删除归档样本的旧测试，以及非 Binance 行情回放分支。账户、历史、历史事实及请求成本模块改为明确的 Binance 所有者名称；旧直接 Engine 回放入口移除，由 `mm-sim-replay` 承接全闭环。
+- 生产执行使用单一 Binance adapter 和 `execution::Binding`；市场输入、私有回报、决策及虚拟执行均通过统一 Session/Core 流水线。历史回放和生成市场的完整闭环由 `mm-sim-replay` 提供。
 - 录制与生成输入均进入 `mm-sim::production_replay`，共用 Core 决策和持久命令准入。生成输入在 L3 真值簿执行；L3 Fill 通过 Binance 私有事件 decoder。可选故障注入将已接受命令的回报丢失模拟为超时，先从独立 L3 成交历史补齐 Core 缺失成交，再查询订单状态并执行账户对账；任何证据不完整或不匹配均显式失败，不把余额差异当作成交事实。接受的 Post/Cancel/Amend/Reduce 使用 `confirm_order` 与订单状态 parser。模拟错误响应的逐端点 Binance 兼容性仍需审核。connector 不依赖 mm-sim；`mm-sim` 依赖 connector 的离线 Session/协议接口。
 - 离线实验所有权已按最终职责迁移：`passive_replay`、`release_calibration`、`training_export`、账户经济评价及 markout/paired/calibration/export 命令归 `mm-sim` / `mm-sim-replay`；Connector 保留 Binance `binance_recording` 解码、Session/Adapter、WAL/证据及发布制品接口。`account-economics` 作为 `mm-sim` 的独立离线二进制构建，部署工具不再由 `exchange-connectors` 包承载该目标。两个覆盖训练导出与录制分析的集成测试源码随所有者迁入 `mm-sim/tests`，本轮未执行测试。
 - `mm-core/offline-model-tools` 将 observed-training、参数拟合、有限状态参考求解、全局 QVI 求解、ReleaseBuild 编译/重建及研究 job 放在离线构建特性下。生产 `exchange-connectors` 依赖 Core 时关闭 Core 默认特性，仅由离线 `offline-tools` 显式启用；`mm-sim` 启用离线数学/编译能力并关闭 live order transport。静态 `cargo tree` 与分目标 `cargo check` 已核对这两个依赖图；未运行测试。
