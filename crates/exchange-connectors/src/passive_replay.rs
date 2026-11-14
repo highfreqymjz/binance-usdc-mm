@@ -1024,6 +1024,36 @@ pub struct SamplingOptions {
     /// `reference_bin` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_signal: Option<ReferenceSignal>,
+    /// Inventories (base units) whose close by sweeping the recorded book
+    /// is measured at every sampling decision with a known official mark
+    /// ([`CloseSweep`]): the terminal close table of a release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close_quantities: Vec<f64>,
+    /// Further order sizes (lots) whose hypothetical orders are replayed
+    /// beside the `order_lots` ones, for their fill intensity only
+    /// ([`fill_intensity_of`]); their fills give no markout sample.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_order_lots: Vec<f64>,
+}
+
+/// The cost of closing `quantity` at once by sweeping the
+/// visible book, per lot, in ticks against the official mark: selling a
+/// long into the bids costs `mark − average fill price`, buying back a
+/// short `average fill price − mark`. Both sides are pooled (the release
+/// does not know which side its inventory will be on). A sweep the visible
+/// depth does not cover is counted in `uncovered` and valued at the worst
+/// level reached for the rest (an underestimate, so such a table is
+/// refused by the release template).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CloseSweep {
+    /// Inventory closed, base units.
+    pub quantity: f64,
+    pub samples: u64,
+    pub uncovered: u64,
+    /// 50 %, 95 %, 99 % quantiles and the largest cost, ticks per lot.
+    pub quantiles: Option<(f64, f64, f64, f64)>,
+    #[serde(skip)]
+    pub(crate) values: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1053,11 +1083,15 @@ pub struct SamplingReport {
     pub first_t_ms: Option<u64>,
     pub last_t_ms: Option<u64>,
     pub replay: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close_sweep: Vec<CloseSweep>,
 }
 
 struct Pending {
     /// Decision time: the order activates at decision + latency.
     decided: u64,
+    /// `None`: an order of `order_lots`; `Some(lots)`: of an extra size.
+    extra: Option<f64>,
     side: i8,
     /// Fixed at the decision.
     price: i64,
@@ -1065,6 +1099,7 @@ struct Pending {
     mid0: f64,
 }
 struct Live {
+    extra: Option<f64>,
     queue: Queue,
     key: CellKey,
     mid0: f64,
@@ -1116,17 +1151,32 @@ fn cell(
     ))
 }
 
-fn rested(report: &mut SamplingReport, key: &CellKey, ms: u64, filled: bool) {
-    let k = format!("{}:{}", key.side, key.level_ticks);
+fn rested(report: &mut SamplingReport, key: &CellKey, extra: Option<f64>, ms: u64, filled: bool) {
+    let k = size_key(key.side, key.level_ticks, extra);
     *report.rest_ms.entry(k.clone()).or_default() += ms;
     if filled {
         *report.fills.entry(k).or_default() += 1;
     }
 }
+fn size_key(side: i8, level: i64, extra: Option<f64>) -> String {
+    match extra {
+        None => format!("{side}:{level}"),
+        Some(lots) => format!("{side}:{level}@{lots}"),
+    }
+}
 /// Replayed fill intensity per second of hypothetical orders of `side` at
 /// `level` (fills over rested seconds); `None` without rest time.
 pub fn fill_intensity(report: &SamplingReport, side: i8, level: i64) -> Option<f64> {
-    let k = format!("{side}:{level}");
+    fill_intensity_of(report, side, level, None)
+}
+/// [`fill_intensity`] of the orders of an extra size (`Some(lots)`).
+pub fn fill_intensity_of(
+    report: &SamplingReport,
+    side: i8,
+    level: i64,
+    extra: Option<f64>,
+) -> Option<f64> {
+    let k = size_key(side, level, extra);
     let ms = *report.rest_ms.get(&k)?;
     (ms > 0).then(|| *report.fills.get(&k).unwrap_or(&0) as f64 / (ms as f64 / 1_000.0))
 }
@@ -1175,6 +1225,15 @@ pub fn sample_feed(
     let mut last_change: Option<u64> = None;
     let mut last_mid: Option<f64> = None;
     let mut track = ReferenceTrack::default();
+    let mut mark_ticks: Option<f64> = None;
+    report.close_sweep = options
+        .close_quantities
+        .iter()
+        .map(|q| CloseSweep {
+            quantity: *q,
+            ..Default::default()
+        })
+        .collect();
     let qty = options.order_lots * options.lot;
     let resolve = |markouts: &mut VecDeque<Markout>,
                    mids: &Mids,
@@ -1225,7 +1284,8 @@ pub fn sample_feed(
                 track.push(e.rx, mid, local_mid.map(|m| m * options.tick));
                 continue;
             }
-            if matches!(e.event, Event::Mark(_)) {
+            if let Event::Mark(m) = e.event {
+                mark_ticks = Some(m);
                 continue;
             }
             // Markers before the first stamped message carry no time.
@@ -1238,13 +1298,20 @@ pub fn sample_feed(
                 // The level is unknown: every live estimate stops.
                 report.invalidated += (live.len() + pending.len()) as u64;
                 for l in &live {
-                    rested(&mut report, &l.key, e.t - l.queue.t0.min(e.t), false);
+                    rested(
+                        &mut report,
+                        &l.key,
+                        l.extra,
+                        e.t - l.queue.t0.min(e.t),
+                        false,
+                    );
                 }
                 live.clear();
                 pending.clear();
                 mids.push(e.t, None);
                 last_change = None;
                 last_mid = None;
+                mark_ticks = None;
                 // Markouts whose horizon has not been reached are lost.
                 resolve(&mut markouts, &mids, e.t, &mut samples, &mut report, true);
                 continue;
@@ -1258,8 +1325,17 @@ pub fn sample_feed(
                 let f = l.queue.feed(&e);
                 if f > 0.0 && l.queue.done() {
                     let l = live.swap_remove(k);
+                    rested(
+                        &mut report,
+                        &l.key,
+                        l.extra,
+                        e.t - l.queue.t0.min(e.t),
+                        true,
+                    );
+                    if l.extra.is_some() {
+                        continue;
+                    }
                     report.filled += 1;
-                    rested(&mut report, &l.key, e.t - l.queue.t0.min(e.t), true);
                     let volume = match &e.event {
                         Event::Trade { qty, .. } => qty / options.lot,
                         _ => 0.0,
@@ -1285,8 +1361,14 @@ pub fn sample_feed(
                 }
                 if e.t > l.queue.t0 + options.maximum_rest_ms {
                     let l = live.swap_remove(k);
-                    rested(&mut report, &l.key, e.t - l.queue.t0.min(e.t), false);
-                    report.abandoned += 1;
+                    rested(
+                        &mut report,
+                        &l.key,
+                        l.extra,
+                        e.t - l.queue.t0.min(e.t),
+                        false,
+                    );
+                    report.abandoned += u64::from(l.extra.is_none());
                     continue;
                 }
                 k += 1;
@@ -1316,20 +1398,23 @@ pub fn sample_feed(
                 let bid = book.best_bid().map_or(i64::MIN, |b| b.0);
                 let ask = book.best_ask().map_or(i64::MAX, |a| a.0);
                 if (p.side > 0 && price >= ask) || (p.side < 0 && price <= bid) {
-                    report.refused_marketable += 1;
+                    report.refused_marketable += u64::from(p.extra.is_none());
                     continue;
                 }
-                report.placed += 1;
                 let level = book.quantity(p.side, price);
-                let lk = format!("{}:{}", p.key.side, p.key.level_ticks);
-                *report.level_quantity_sum.entry(lk.clone()).or_default() += level;
-                *report.level_quantity_count.entry(lk).or_default() += 1;
+                if p.extra.is_none() {
+                    report.placed += 1;
+                    let lk = format!("{}:{}", p.key.side, p.key.level_ticks);
+                    *report.level_quantity_sum.entry(lk.clone()).or_default() += level;
+                    *report.level_quantity_count.entry(lk).or_default() += 1;
+                }
                 live.push(Live {
+                    extra: p.extra,
                     queue: Queue::with_model(
                         options.queue,
                         p.side,
                         price,
-                        qty,
+                        p.extra.map_or(qty, |lots| lots * options.lot),
                         e.t,
                         level,
                         options.match_ms,
@@ -1349,18 +1434,36 @@ pub fn sample_feed(
                 let reference = options
                     .reference_signal
                     .and_then(|s| track.signal(s, e.rx, Some(mid0 * options.tick)));
+                if let Some(mark) = mark_ticks {
+                    for close in &mut report.close_sweep {
+                        for side in [1i8, -1] {
+                            // `side` is the inventory's sign: a long sells.
+                            if let Some((price, covered)) = sweep(feed.book(), side, close.quantity)
+                            {
+                                close.samples += 1;
+                                close.uncovered += u64::from(!covered);
+                                close.values.push(f64::from(side) * (mark - price));
+                            }
+                        }
+                    }
+                }
                 for side in [1i8, -1] {
                     for &level in &options.levels {
                         if let Some((key, price)) =
                             cell(feed.book(), side, level, &options.bins, since, reference)
                         {
-                            pending.push(Pending {
-                                decided: e.t,
-                                side,
-                                price,
-                                key,
-                                mid0,
-                            });
+                            for extra in std::iter::once(None)
+                                .chain(options.extra_order_lots.iter().map(|l| Some(*l)))
+                            {
+                                pending.push(Pending {
+                                    decided: e.t,
+                                    extra,
+                                    side,
+                                    price,
+                                    key: key.clone(),
+                                    mid0,
+                                });
+                            }
                         }
                     }
                 }
@@ -1371,9 +1474,23 @@ pub fn sample_feed(
     resolve(&mut markouts, &mids, now, &mut samples, &mut report, true);
     report.abandoned += (live.len() + pending.len()) as u64;
     for l in &live {
-        rested(&mut report, &l.key, now - l.queue.t0.min(now), false);
+        rested(
+            &mut report,
+            &l.key,
+            l.extra,
+            now - l.queue.t0.min(now),
+            false,
+        );
     }
     report.replay = feed.stats();
+    for close in &mut report.close_sweep {
+        close.values.sort_by(f64::total_cmp);
+        let v = &close.values;
+        if !v.is_empty() {
+            let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+            close.quantiles = Some((q(0.5), q(0.95), q(0.99), v[v.len() - 1]));
+        }
+    }
     Ok((samples, report))
 }
 
@@ -3402,6 +3519,8 @@ mod tests {
             from_ms: None,
             until_ms: None,
             reference_signal: None,
+            close_quantities: vec![],
+            extra_order_lots: vec![],
         }
     }
 

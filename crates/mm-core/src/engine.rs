@@ -94,7 +94,15 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   the centre of every cell around a node (`qvi::Gated`), so a Û solved
 ///   before counts on admissions the online margin test refuses inside a
 ///   cell.
-pub const STATE_VERSION: u32 = 12;
+/// - 13: a post the kernel holds (`CommandStatus::Waiting`) is the catalog
+///   side state `parametric::SideState::Held { total_lots }` and carries its
+///   lots in the execution signature, so that a release with several order
+///   sizes knows the size of the order it releases; every catalog mode
+///   signature differs from version 12's (a version 12 artifact's
+///   `binding.mode_signatures` no longer match the authoritative state).
+///   The edge accounting's terminal close is a per-size table
+///   (`compile::CloseCost`) instead of one `exit_ticks`.
+pub const STATE_VERSION: u32 = 13;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):

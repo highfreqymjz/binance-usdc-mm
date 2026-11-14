@@ -202,6 +202,13 @@ pub enum OrderPending {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideState {
     Empty,
+    /// A post of `total_lots` the kernel holds unprepared
+    /// (`CommandStatus::Waiting`: account health stale, or a quote gate
+    /// refusing it): no order exists yet. Its size is part of the mode, so
+    /// that with several order sizes the release knows what it releases.
+    Held {
+        total_lots: i64,
+    },
     /// No active order, and an unresolved command whose order already
     /// completed (filled before its receipt).
     Orphan(CommandKind, CommandStatus),
@@ -219,6 +226,7 @@ impl SideState {
                 pending: OrderPending::Resting,
                 ..
             } => None,
+            SideState::Held { .. } => Some((CommandKind::Post, CommandStatus::Waiting)),
             SideState::Orphan(kind, status) => Some((*kind, *status)),
             SideState::Order {
                 pending: OrderPending::Place(status),
@@ -234,7 +242,7 @@ impl SideState {
         let status = |s: &CommandStatus| format!("{s:?}").to_lowercase();
         match self {
             SideState::Empty => "empty".into(),
-            SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => "post-waiting".into(),
+            SideState::Held { total_lots } => format!("post-waiting-{total_lots}"),
             SideState::Orphan(kind, s) => format!("done+{}-{}", kind.name(), status(s)),
             SideState::Order {
                 total_lots,
@@ -276,13 +284,17 @@ type SlotKey = (i64, usize, i64, i64, crate::orders::Pending, bool);
 /// ([`Execution::signature`]) and the catalog. Every unresolved command
 /// carries the side it acts on (a post's side, the side of the order a
 /// cancel or amend names; 0 when that order is unknown), so that the same
-/// command on the bid and on the ask are two modes.
+/// command on the bid and on the ask are two modes. A post the kernel holds
+/// (`Waiting`, no order yet) also carries its lots: the order it becomes is
+/// of that size.
 fn encode(
     inventory: Option<i64>,
     slots: &[SlotKey],
-    mut pending: Vec<(&'static str, i8, CommandStatus)>,
+    mut pending: Vec<(&'static str, i8, CommandStatus, Option<i64>)>,
 ) -> Result<String> {
-    pending.sort_by_key(|(category, side, status)| format!("{category}{side}{status:?}"));
+    pending.sort_by_key(|(category, side, status, lots)| {
+        format!("{category}{side}{status:?}{lots:?}")
+    });
     super::controller::fingerprint(&(inventory, slots, pending))
 }
 impl Catalog {
@@ -290,15 +302,12 @@ impl Catalog {
         use CommandStatus::{Attempted, Prepared};
         let mut states = vec![
             SideState::Empty,
-            // A post the kernel holds unprepared (`CommandStatus::Waiting`:
-            // account health stale, or a quote gate refusing it): no order
-            // exists yet.
-            SideState::Orphan(CommandKind::Post, CommandStatus::Waiting),
             SideState::Orphan(CommandKind::Post, Attempted),
             SideState::Orphan(CommandKind::Cancel, Prepared),
             SideState::Orphan(CommandKind::Cancel, Attempted),
         ];
         for &total_lots in &self.order_lots {
+            states.push(SideState::Held { total_lots });
             states.push(SideState::Order {
                 total_lots,
                 filled_lots: 0,
@@ -357,7 +366,11 @@ impl Catalog {
         ordered.sort_by_key(|(side, _)| *side);
         for (side, state) in &ordered {
             if let Some((kind, status)) = state.command() {
-                pending.push((kind.name(), *side, status));
+                let held = match state {
+                    SideState::Held { total_lots } => Some(*total_lots),
+                    _ => None,
+                };
+                pending.push((kind.name(), *side, status, held));
             }
             if let SideState::Order {
                 total_lots,
@@ -826,13 +839,17 @@ impl Execution {
                     .get(&id)
                     .map_or(0, |o| i8::try_from(o.order.side).unwrap_or(0))
             };
-            let (category, side) = match &c.command.action {
-                Action::Post { side, .. } => ("post", *side),
-                Action::Cancel { key } => ("cancel", side_of(key.id)),
-                Action::Amend { key, .. } => ("amend", side_of(key.id)),
-                Action::Reduce { side, .. } => ("reduce", *side),
+            let (category, side, held) = match &c.command.action {
+                Action::Post { side, lots, .. } => (
+                    "post",
+                    *side,
+                    (c.status == CommandStatus::Waiting).then_some(*lots),
+                ),
+                Action::Cancel { key } => ("cancel", side_of(key.id), None),
+                Action::Amend { key, .. } => ("amend", side_of(key.id), None),
+                Action::Reduce { side, .. } => ("reduce", *side, None),
             };
-            pending.push((category, side, c.status));
+            pending.push((category, side, c.status, held));
         }
         encode(inventory, &slots, pending)
     }
@@ -1132,9 +1149,15 @@ mod tests {
         let mut w = state();
         w.commands
             .insert(1, intent(post(-1), CommandStatus::Waiting));
-        assert_eq!(lookup(&w).1, "inv0|bid:empty|ask:post-waiting");
+        assert_eq!(lookup(&w).1, "inv0|bid:empty|ask:post-waiting-2");
         w.commands.get_mut(&1).unwrap().command.action = post(1);
-        assert_eq!(lookup(&w).1, "inv0|bid:post-waiting|ask:empty");
+        assert_eq!(lookup(&w).1, "inv0|bid:post-waiting-2|ask:empty");
+        // Its size is part of the mode: a held post of a size the catalog
+        // does not post is outside it.
+        if let Action::Post { lots, .. } = &mut w.commands.get_mut(&1).unwrap().command.action {
+            *lots = 3;
+        }
+        assert!(execution.catalog_mode(&w, &features()).is_err());
         // Outside the catalog: an unknown command, or a second bid.
         s.commands
             .insert(6, intent(post(1), CommandStatus::Unknown));
