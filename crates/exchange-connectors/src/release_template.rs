@@ -167,6 +167,25 @@ pub struct TemplateInput {
     /// batches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hawkes: Option<HawkesInput>,
+    /// The release's rewarm contract (design 15.3 / 15.7), part of the
+    /// release and its hash: after a restart, or when the information state
+    /// leaves the value support, the kernel cancels, rewarms the belief for
+    /// `warmup_ns` of evidence and only then decides again; the
+    /// `maximum_rewarms + 1`-th outage of a WAL latches the model fault.
+    pub recovery: mm_core::contracts::ModelRecovery,
+    /// Derive `edge_axis` from the data in [`calibrate`]: `points` nodes
+    /// evenly spaced between the lower and upper `(1 − coverage) / 2`
+    /// quantiles of both empty-side edges sampled every `sampling_seconds`
+    /// (training part). Edges beyond the axis are the truncation the
+    /// `state_truncation` term (exit bound) charges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_coverage: Option<EdgeCoverage>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeCoverage {
+    pub coverage: f64,
+    pub points: usize,
 }
 /// How [`calibrate`] fits the trade memory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -827,7 +846,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         batch_labels: input.batch_labels.clone(),
         initial_flow: FLOW.into(),
         maximum_market_age_ns: input.maximum_market_age_ns,
-        recovery: None,
+        recovery: Some(input.recovery.clone()),
         errors: input.errors.clone(),
         observation_schema: None,
     };
@@ -1035,6 +1054,42 @@ fn fit_trade_hawkes(
         fit,
     })
 }
+/// The edge axis covering `coverage` of the training-part empty-side
+/// edges (see [`TemplateInput::edge_coverage`]).
+fn edge_axis(
+    edge: &EdgeCoverage,
+    dataset: &Dataset,
+    split: Option<f64>,
+    step: f64,
+) -> Result<Vec<f64>> {
+    if !(edge.coverage > 0.0 && edge.coverage < 1.0) || !(3..=9).contains(&edge.points) {
+        return Err("edge_coverage: coverage in (0, 1), 3 to 9 points".into());
+    }
+    let mut values: Vec<f64> = Vec::new();
+    for feature in [BID_EDGE, ASK_EDGE] {
+        for s in fitting::resample(&series(dataset, feature), step)? {
+            values.extend(
+                s.iter()
+                    .filter(|(t, _)| split.is_none_or(|u| *t <= u))
+                    .map(|(_, x)| *x),
+            );
+        }
+    }
+    if values.len() < 100 {
+        return Err("too few edge samples for the edge axis".into());
+    }
+    values.sort_by(f64::total_cmp);
+    let q = |p: f64| values[((values.len() - 1) as f64 * p).round() as usize];
+    let tail = (1.0 - edge.coverage) / 2.0;
+    let (low, high) = (q(tail).floor(), q(1.0 - tail).ceil());
+    if high <= low {
+        return Err("degenerate edge range".into());
+    }
+    let n = edge.points - 1;
+    Ok((0..=n)
+        .map(|k| low + (high - low) * k as f64 / n as f64)
+        .collect())
+}
 fn series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
     dataset
         .sequences
@@ -1207,6 +1262,9 @@ pub fn calibrate(
         hawkes,
     };
     let mut input = input.clone();
+    if let Some(edge) = &input.edge_coverage {
+        input.edge_axis = edge_axis(edge, &dataset, split, step)?;
+    }
     let fewest = fitted
         .fill
         .iter()
@@ -1394,7 +1452,8 @@ pub(crate) mod tests {
             "initial_coordinates": [0.5, 0.5, 1.0, 0.0],
             "holdout_fraction": 0.3,
             "statistical_z": 2.0,
-            "sampling_seconds": 1.0
+            "sampling_seconds": 1.0,
+            "recovery": {"warmup_ns": 1_000_000_000u64, "maximum_rewarms": 10, "cancel_ttl_ns": 2_000_000_000u64}
         }))
         .unwrap()
     }
