@@ -11,8 +11,9 @@
 //!
 //! The offsets file lists one arrival offset (ns from the first frame) per
 //! line, lines starting with `#` ignored; it is extracted from a recorded
-//! Kraken Futures book feed (`kraken-census/l2`) by a script outside the
-//! repository. Each offset becomes one Binance depth frame of the double at
+//! Binance USD-M feed (`kraken-census/l2/server-bn`: the receive times of
+//! one symbol's `depth@100ms` and `bookTicker` frames) by a script outside
+//! the repository. Each offset becomes one Binance depth frame of the double at
 //! that time after the start of the replay (open loop: the service's pace
 //! never delays the next frame). Only the arrival times are recorded; the
 //! frames' content is the double's fixed book. Without the variable the
@@ -21,8 +22,10 @@
 //! Printed (one JSON line): latency distributions (P50, P99, P99.9, max)
 //! of frame arrival to its application in the core WAL, frame arrival to
 //! the model's decision record, the decision (or deadman request) to the
-//! write's attempt record, and the attempt to the write's arrival at the
-//! double (ms resolution, through the run log's paired clocks); WAL batch
+//! write's attempt record, the attempt to the write's arrival at the
+//! double (ms resolution, through the run log's paired clocks), and for
+//! each order the frame its decision was taken on to its attempt and to its
+//! arrival at the double; WAL batch
 //! fsyncs per drained ingress batch; the largest batch (a lower bound of
 //! the queue depth); the deadline exceedances and overloads recorded; and
 //! the records received and shed (an overloaded public backlog is dropped
@@ -141,6 +144,11 @@ fn bench_replay_recorded_arrivals_unverified_live() {
     let mut attempts: Vec<(String, u64)> = vec![];
     let mut last_receive: Option<u64> = None;
     let mut last_trigger: Option<u64> = None;
+    // The receive time of the frame the latest decision was taken on, and
+    // for each order attempt that frame's receive time (frame to send).
+    let mut decided_on: Option<u64> = None;
+    let mut order_frames: Vec<Option<u64>> = vec![];
+    let mut frame_to_attempt = vec![];
     for row in &rows {
         let p = &row.payload;
         if let Some(e) = p.get("EvidenceApplied") {
@@ -162,12 +170,18 @@ fn bench_replay_recorded_arrivals_unverified_live() {
             {
                 decided.push(at.saturating_sub(receive));
             }
+            decided_on = last_receive;
             last_trigger = Some(at);
         } else if let Some(a) = p.get("Attempt") {
             let at = a["now_ns"].as_u64().unwrap();
             if let Some(t) = last_trigger {
                 admitted.push(at.saturating_sub(t));
             }
+            let frame = decided_on.filter(|r| i128::from(*r) >= replay_from_ns);
+            if let Some(receive) = frame {
+                frame_to_attempt.push(at.saturating_sub(receive));
+            }
+            order_frames.push(frame);
             attempts.push(("order".into(), at));
         } else if let Some(a) = p.get("DeadmanRequested") {
             last_trigger = a["now_ns"].as_u64();
@@ -186,6 +200,12 @@ fn bench_replay_recorded_arrivals_unverified_live() {
             .map(|l| u64::try_from(i128::from(l.at_ms) * 1_000_000 - wall_to_mono).unwrap_or(0))
             .collect()
     };
+    // Frame arrival to the order's arrival at the double (ms resolution).
+    let frame_to_venue: Vec<u64> = order_frames
+        .iter()
+        .zip(arrivals("/fapi/v1/order"))
+        .filter_map(|(frame, arrival)| Some(arrival.saturating_sub((*frame)?)))
+        .collect();
     let mut left = vec![];
     for (kind, path) in [
         ("order", "/fapi/v1/order"),
@@ -234,6 +254,8 @@ fn bench_replay_recorded_arrivals_unverified_live() {
         "frame_to_applied": quantiles(applied),
         "frame_to_decision": quantiles(decided),
         "decision_or_renewal_to_attempt": quantiles(admitted),
+        "frame_to_order_attempt": quantiles(frame_to_attempt),
+        "frame_to_order_venue_receipt_ms_resolution": quantiles(frame_to_venue),
         "attempt_to_venue_receipt_ms_resolution": quantiles(left),
         "batches": sum("batches"),
         "batch_records": sum("records"),
