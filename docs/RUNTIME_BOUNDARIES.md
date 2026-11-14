@@ -117,17 +117,16 @@ recovery snapshot is simulator evidence, not live account evidence.
 
 At baseline `efcc513`, `exchange-connectors` had a normal dependency on
 `mm-sim`. At this snapshot, `mm-sim/src` contains 29 Rust files and
-20,316 physical lines, including tests and its standalone offline CLI targets; none
+20,320 physical lines, including tests and its standalone offline CLI targets; none
 are in the default connector dependency graph. The three connector modules
 behind `offline-tools` contain 1,918 physical Rust lines. These are separate
 directory counts, not a claim that they account for every source line excluded
 from the live build: feature-gated parts of shared files are not counted here.
 They include comments and test code, and are not machine-instruction counts.
-At local `main` `1899c6c` plus the uncommitted `production_replay.rs` watermark
-change, across `crates/`, `scripts/`, `tools/`, and `deploy/`, the worktree
-contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,144 physical lines
-(115,500 Rust lines); these counts include tests and fixtures, and exclude build
-output and Git metadata. The count includes the one uncommitted replay file.
+At local `main` `66c3f55`, across `crates/`, `scripts/`, `tools/`, and `deploy/`,
+the source tree contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,148
+physical lines (115,504 Rust lines); these counts include tests and fixtures,
+and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does
 not depend on `mm-sim`; `mm-sim` depends on the connector's explicit offline
