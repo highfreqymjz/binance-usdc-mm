@@ -1068,10 +1068,13 @@ struct Row {
     rate: f64,
     reward: f64,
     destinations: Vec<(f64, State)>,
-    /// The interpolation stencil of each destination, in the same order
-    /// (`Domain::weights`; an error is kept, not raised, where the row
-    /// itself does not validate the destination).
-    stencils: Vec<Result<Vec<(usize, f64)>>>,
+    /// The interpolation stencil of each destination, in the same order,
+    /// as a span (start, length) of `weights` (`Domain::weights`; an error
+    /// is kept, not raised, where the row itself does not validate the
+    /// destination). One buffer per row instead of one vector per
+    /// destination.
+    spans: Vec<Result<(usize, usize)>>,
+    weights: Vec<(usize, f64)>,
     /// Moves out of the mesh through a truncated end (rate, destination):
     /// valued with the model's exit value, never interpolated.
     exits: Vec<(f64, State)>,
@@ -1091,14 +1094,21 @@ fn row(
 ) -> Result<Row> {
     let cut = |d: usize| truncated.get(d).copied().unwrap_or(false);
     // `validated`: the caller has checked the mesh with `Domain::size`.
-    let stencil = |state: &State| {
-        if validated {
-            domain.stencil(state)
-        } else {
-            domain.weights(state)
+    // The stencil of a destination appended to `weights`, its span returned
+    // (rectangular meshes without allocating, `Domain::corners`).
+    let mut weights: Vec<(usize, f64)> = Vec::new();
+    let mut spans: Vec<Result<(usize, usize)>> = Vec::new();
+    let stencil = |state: &State, weights: &mut Vec<(usize, f64)>| -> Result<(usize, usize)> {
+        if !validated {
+            domain.size()?;
         }
+        let start = weights.len();
+        match domain.corners(state) {
+            Some(corners) => weights.extend(corners?),
+            None => weights.extend(domain.stencil(state)?),
+        }
+        Ok((start, weights.len() - start))
     };
-    let mut stencils = Vec::new();
     if flow.id.is_empty()
         || flow.drift.len() != domain.axes.len()
         || flow.variance.len() != domain.axes.len()
@@ -1285,7 +1295,7 @@ fn row(
         if domain.exits(&destination, truncated)? {
             exits.push((transport_rate, destination));
         } else {
-            stencils.push(Ok(stencil(&destination)?));
+            spans.push(Ok(stencil(&destination, &mut weights)?));
             destinations.push((transport_rate, destination));
         }
         rate += transport_rate;
@@ -1352,7 +1362,7 @@ fn row(
                 if domain.exits(&destination, truncated)? {
                     exits.push((intensity, destination));
                 } else {
-                    stencils.push(stencil(&destination));
+                    spans.push(stencil(&destination, &mut weights));
                     destinations.push((intensity, destination));
                 }
                 rate += intensity;
@@ -1371,7 +1381,7 @@ fn row(
         if domain.exits(&jump.destination, truncated)? {
             exits.push((jump.intensity, jump.destination));
         } else {
-            stencils.push(Ok(stencil(&jump.destination)?));
+            spans.push(Ok(stencil(&jump.destination, &mut weights)?));
             destinations.push((jump.intensity, jump.destination));
         }
     }
@@ -1383,7 +1393,8 @@ fn row(
         rate: finite(rate)?,
         reward: finite(reward)?,
         destinations,
-        stencils,
+        spans,
+        weights,
         exits,
     })
 }
@@ -2030,6 +2041,12 @@ impl Mesh<'_> {
                     };
                     maximum = maximum.max(row.rate);
                     largest_exit = largest_exit.max(row.exits.iter().map(|(r, _)| r).sum());
+                    // The Bellman step reads the destinations' stencils
+                    // only: their coordinates are freed here.
+                    let mut row = row;
+                    for (_, destination) in &mut row.destinations {
+                        destination.coordinates = Vec::new();
+                    }
                     rows.push(row);
                 }
                 let batches = model.batches(at, state)?;
@@ -2184,18 +2201,21 @@ impl Mesh<'_> {
                 };
                 for row in rows {
                     if !previous_slice.supported[i]
-                        || row.stencils.iter().any(|stencil| {
-                            stencil
-                                .as_ref()
-                                .is_ok_and(|w| !stencil_supported(w, &previous_slice.supported))
+                        || row.spans.iter().any(|span| {
+                            span.as_ref().is_ok_and(|&(a, l)| {
+                                !stencil_supported(
+                                    &row.weights[a..a + l],
+                                    &previous_slice.supported,
+                                )
+                            })
                         })
                     {
                         continue;
                     }
                     let mut value = (1.0 - dt * row.rate) * previous[i] + dt * row.reward;
-                    for ((rate, _), stencil) in row.destinations.iter().zip(&row.stencils) {
-                        let stencil = stencil.as_ref().map_err(Clone::clone)?;
-                        value += dt * rate * weighted(stencil, previous)?;
+                    for ((rate, _), span) in row.destinations.iter().zip(&row.spans) {
+                        let &(a, l) = span.as_ref().map_err(Clone::clone)?;
+                        value += dt * rate * weighted(&row.weights[a..a + l], previous)?;
                     }
                     // Exits through a truncated end carry the model's exit
                     // value at the step's earlier end (the coefficient time).
@@ -2236,7 +2256,7 @@ impl Mesh<'_> {
         // threads (most of the cost; a release's ranks are often one per
         // mode, too small to split). The closure then runs in rank order on
         // them, with the same arithmetic in the same order.
-        type Outcomes = Vec<(f64, f64, Vec<(usize, f64)>)>;
+        type Outcomes = Vec<(f64, f64, Option<Vec<(usize, f64)>>)>;
         let impulses = split_range(n, PARALLEL_NODES, &|range| {
             let mut found: Vec<Vec<(String, Outcomes)>> = Vec::with_capacity(range.len());
             for i in range {
@@ -2263,7 +2283,16 @@ impl Mesh<'_> {
                         if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
                             return Err("invalid intervention outcome".into());
                         }
-                        outcomes.push((probability, reward, domain.stencil(&destination)?));
+                        // An outcome outside the value support (a post
+                        // behind the touch from the top of the edge axis)
+                        // makes its intervention no action at this node, as
+                        // an unsupported flow is not in the step-size rule.
+                        let stencil = match domain.stencil(&destination) {
+                            Ok(stencil) => Some(stencil),
+                            Err(e) if *e == *"continuous state outside value support" => None,
+                            Err(e) => return Err(e),
+                        };
+                        outcomes.push((probability, reward, stencil));
                     }
                     node.push((intervention.id, outcomes));
                 }
@@ -2283,6 +2312,11 @@ impl Mesh<'_> {
                 let mut value = 0.0;
                 let mut supported_outcomes = true;
                 for (probability, reward, stencil) in outcomes {
+                    let Some(stencil) = stencil else {
+                        mass += probability;
+                        supported_outcomes = false;
+                        continue;
+                    };
                     if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
                         return Err(
                             "instantaneous control cycle or missing resource-state augmentation"
@@ -2868,6 +2902,59 @@ impl ValueFunction {
     /// Q̂_Ŵ of the choice). `advantage` is Q̂_V − Ŵ. The candidate set is the one the
     /// offline solve used: a scheduled batch longer than `maximum_step` is an
     /// error here (the build refuses such a release), not silently dropped.
+    /// The decision after the session's residual ledger exceeded its budget
+    /// D (design 7.5, ruling B): no new risk, and the safe exit, the
+    /// no-new-risk intervention of the largest close-out value
+    /// Σ p·(reward + terminal(t, destination)) (no interpolated
+    /// continuation, so no further greedy residual); without one, the best
+    /// no-new-risk candidate of `decide` with no bound. Then
+    ///   J ≥ W − (B_W + B_U) − D − (W − exit value at the latch),
+    /// the last term the exit shortfall.
+    pub fn decide_exit(
+        &self,
+        model: &impl InformationModel,
+        time: f64,
+        state: &State,
+        maximum_step: f64,
+        gate: &Gate<'_>,
+    ) -> Result<Decision> {
+        let closed = Gate {
+            baseline: gate.baseline,
+            value_bound: None,
+            restricted: None,
+            gated: None,
+            increases_risk: gate.increases_risk,
+        };
+        let mut decision = self.decide(model, time, state, maximum_step, &closed)?;
+        if matches!(decision.choice, Choice::Boundary | Choice::Terminal) {
+            return Ok(decision);
+        }
+        let mut exit: Option<(String, f64)> = None;
+        for action in model.interventions(time, state)? {
+            if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
+                continue;
+            }
+            let mut worth = 0.0;
+            let mut closes = true;
+            for (probability, destination, reward) in &action.outcomes {
+                match model.terminal(time, destination) {
+                    Ok(close) if close.is_finite() => worth += probability * (reward + close),
+                    _ => closes = false,
+                }
+            }
+            if closes && exit.as_ref().is_none_or(|(_, v)| worth > *v) {
+                exit = Some((action.id, worth));
+            }
+        }
+        if let Some((id, worth)) = exit {
+            decision.choice = Choice::Intervene(id);
+            decision.value = finite(worth)?;
+            decision.advantage = None;
+            decision.epsilon_a = None;
+            decision.residual = None;
+        }
+        Ok(decision)
+    }
     pub fn decide(
         &self,
         model: &impl InformationModel,

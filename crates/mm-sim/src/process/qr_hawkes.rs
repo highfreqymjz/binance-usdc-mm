@@ -610,7 +610,7 @@ pub(crate) mod tests {
     fn time_rescaled_interarrivals_are_unit_exponential() {
         let (g, _, events) = run(&QrHawkesSpec::default(), 3, 120);
         assert!(events.len() > 2_000, "{} events", events.len());
-        let cal = mm_core::joint::training::time_rescaling(&g.compensators).unwrap();
+        let cal = mm_core::joint::fitting::time_rescaling(&g.compensators).unwrap();
         assert!(
             (cal.mean - 1.0).abs() < 4.0 * cal.standard_error + 0.01,
             "{cal:?}"

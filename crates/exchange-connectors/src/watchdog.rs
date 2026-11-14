@@ -140,7 +140,7 @@ fn run_until(
     // binding proof. It cannot overwrite or truncate the primary raw journal.
     let mut evidence =
         mm_core::journal::Journal::create(&config.evidence_wal, config.maximum_record_bytes)?;
-    evidence.append(&serde_json::json!({"Initialize":{"binding_hash":mm_core::joint::controller::fingerprint(&config.binding)?}}))?;
+    evidence.append(&serde_json::json!({"Initialize":{"binding_hash":mm_core::joint::identity::fingerprint(&config.binding)?}}))?;
     drop(evidence);
     let remaining = duration.map(|d| d.saturating_sub(started.elapsed()));
     let report = crate::daemon::run_claimed(config, true, remaining, Some(term))?;

@@ -2,22 +2,11 @@
 //! model; conversion to exchange atoms is explicit at the boundary. Model output
 //! is not execution authorization. All resource truncations are reported or fail.
 pub mod adverse_selection;
-pub mod artifact;
-pub mod connected;
 pub mod control;
-pub mod ctmc;
-pub mod decision;
-pub mod evidence;
 pub mod hawkes;
-pub mod inference;
 pub mod latency;
 pub mod market;
-pub mod mpc;
 pub mod numeric;
-pub mod observable;
-pub mod outcome;
-pub mod smdp;
-pub mod training;
 
 use serde::{Deserialize, Serialize};
 use trading_types::Result;
@@ -44,7 +33,7 @@ impl Budget {
     }
 }
 
-pub mod controller;
+pub mod identity;
 
 pub mod qvi;
 
@@ -52,19 +41,11 @@ pub mod belief_qvi;
 
 pub mod qvi_runtime;
 
-pub mod value_cache;
-
 pub mod wealth;
-
-pub mod queue_lift;
 
 pub mod execution_lift;
 
 pub mod compile;
-
-pub mod certificate;
-
-pub mod anytime;
 
 pub mod observed_training;
 

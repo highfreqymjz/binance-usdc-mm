@@ -1042,6 +1042,10 @@ pub struct SamplingOptions {
     /// ([`fill_intensity_of`]); their fills give no markout sample.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_order_lots: Vec<f64>,
+    /// Order sizes (lots, `order_lots` or one of `extra_order_lots`) whose
+    /// join orders also measure a passive exit ([`ExitProbe`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_probe_lots: Vec<f64>,
 }
 
 /// The cost of closing `quantity` at once by sweeping the
@@ -1066,6 +1070,62 @@ pub struct CloseSweep {
     pub quantiles: Option<(f64, f64, f64, f64)>,
     #[serde(skip)]
     pub(crate) values: Vec<f64>,
+}
+
+/// A passive exit of an inventory of `lots` (sampling lots): the join order
+/// of the closing side (an ask closes a long, `i = −side`) is posted at the
+/// touch; filled, its value per lot against the official mark at the
+/// decision is `i · (price − mark0)` ticks; not filled within
+/// `maximum_rest_ms`, the inventory is swept then and the value is
+/// `i · (sweep price − mark0)` (the taker fee on this share is charged by
+/// the release, `CloseCost::taker_share`). Both sides pooled; orders lost
+/// to an unknown book are not counted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExitProbe {
+    pub lots: f64,
+    pub samples: u64,
+    pub filled: u64,
+    /// Mean value per lot (ticks; positive: better than the mark) and its
+    /// standard error over 300 s blocks.
+    pub mean_value_ticks: Option<f64>,
+    pub value_se_ticks: Option<f64>,
+    /// Mean time to the fill or the timeout, ms.
+    pub mean_wait_ms: Option<f64>,
+    #[serde(skip)]
+    values: Vec<f64>,
+    #[serde(skip)]
+    blocks: Vec<u64>,
+    #[serde(skip)]
+    waits: Vec<u64>,
+}
+impl ExitProbe {
+    fn finish(&mut self) {
+        let n = self.values.len();
+        if n > 0 {
+            self.mean_value_ticks = Some(self.values.iter().sum::<f64>() / n as f64);
+            self.value_se_ticks =
+                mm_core::joint::adverse_selection::block_standard_error(&self.values, &self.blocks);
+            self.mean_wait_ms = Some(self.waits.iter().sum::<u64>() as f64 / n as f64);
+        }
+    }
+}
+/// Records the exit of the level-0 order `l` of `lots` at `now`, at
+/// `price` (its own price when `filled`, else the sweep price), when that
+/// size is probed.
+fn probe(report: &mut SamplingReport, l: &Live, lots: f64, now: u64, price: f64, filled: bool) {
+    if l.key.level_ticks != 0 {
+        return;
+    }
+    let Some(mark0) = l.mark0 else { return };
+    let Some(p) = report.exit_probe.iter_mut().find(|p| p.lots == lots) else {
+        return;
+    };
+    let i = -l.queue.side;
+    p.samples += 1;
+    p.filled += u64::from(filled);
+    p.waits.push(now.saturating_sub(l.queue.t0));
+    p.values.push(f64::from(i) * (price - mark0));
+    p.blocks.push(now / 300_000);
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1097,11 +1157,20 @@ pub struct SamplingReport {
     pub replay: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub close_sweep: Vec<CloseSweep>,
+    /// Passive exits measured on the hypothetical join orders of the sizes
+    /// in `SamplingOptions::exit_probe_lots` ([`ExitProbe`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_probe: Vec<ExitProbe>,
+    /// The plan's `lot` (base units per lot), for reading `exit_probe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot: Option<f64>,
 }
 
 struct Pending {
     /// Decision time: the order activates at decision + latency.
     decided: u64,
+    /// Official mark (ticks) at the decision.
+    mark0: Option<f64>,
     /// `None`: an order of `order_lots`; `Some(lots)`: of an extra size.
     extra: Option<f64>,
     side: i8,
@@ -1111,6 +1180,7 @@ struct Pending {
     mid0: f64,
 }
 struct Live {
+    mark0: Option<f64>,
     extra: Option<f64>,
     queue: Queue,
     key: CellKey,
@@ -1238,6 +1308,15 @@ pub fn sample_feed(
     let mut last_mid: Option<f64> = None;
     let mut track = ReferenceTrack::default();
     let mut mark_ticks: Option<f64> = None;
+    report.lot = Some(options.lot);
+    report.exit_probe = options
+        .exit_probe_lots
+        .iter()
+        .map(|l| ExitProbe {
+            lots: *l,
+            ..Default::default()
+        })
+        .collect();
     report.close_sweep = options
         .close_quantities
         .iter()
@@ -1338,6 +1417,8 @@ pub fn sample_feed(
                 let f = l.queue.feed(&e);
                 if f > 0.0 && l.queue.done() {
                     let l = live.swap_remove(k);
+                    let lots = l.extra.unwrap_or(options.order_lots);
+                    probe(&mut report, &l, lots, e.t, l.queue.price as f64, true);
                     rested(
                         &mut report,
                         &l.key,
@@ -1374,6 +1455,12 @@ pub fn sample_feed(
                 }
                 if e.t > l.queue.t0 + options.maximum_rest_ms {
                     let l = live.swap_remove(k);
+                    // Timed out: the exit falls back to sweeping the book.
+                    let lots = l.extra.unwrap_or(options.order_lots);
+                    if let Some((price, _)) = sweep(feed.book(), -l.queue.side, lots * options.lot)
+                    {
+                        probe(&mut report, &l, lots, e.t, price, false);
+                    }
                     rested(
                         &mut report,
                         &l.key,
@@ -1422,6 +1509,7 @@ pub fn sample_feed(
                     *report.level_quantity_count.entry(lk).or_default() += 1;
                 }
                 live.push(Live {
+                    mark0: p.mark0,
                     extra: p.extra,
                     queue: Queue::with_model(
                         options.queue,
@@ -1471,6 +1559,7 @@ pub fn sample_feed(
                             {
                                 pending.push(Pending {
                                     decided: e.t,
+                                    mark0: mark_ticks,
                                     extra,
                                     side,
                                     price,
@@ -1497,6 +1586,9 @@ pub fn sample_feed(
         );
     }
     report.replay = feed.stats();
+    for p in &mut report.exit_probe {
+        p.finish();
+    }
     for close in &mut report.close_sweep {
         close.values.sort_by(f64::total_cmp);
         let v = &close.values;
@@ -3567,6 +3659,7 @@ mod tests {
             close_quantities: vec![],
             close_support_ticks: None,
             extra_order_lots: vec![],
+            exit_probe_lots: vec![],
         }
     }
 

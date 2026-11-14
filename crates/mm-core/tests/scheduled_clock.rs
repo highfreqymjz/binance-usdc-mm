@@ -6,7 +6,7 @@ use mm_core::{
         belief_qvi::{Propagation, ScheduledLaw},
         compile::Program,
         control::Delivered,
-        controller::fingerprint,
+        identity::fingerprint,
         qvi::State,
         qvi_runtime::mode_signature,
     },

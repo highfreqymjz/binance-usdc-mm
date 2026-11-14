@@ -59,7 +59,7 @@ fn the_release_path_gives_every_error_term_a_value_and_a_source() {
     let mut changed = (*release.artifact).clone();
     changed.value.error.statistical.as_mut().unwrap().money += 1.0;
     assert_ne!(
-        mm_core::joint::controller::fingerprint(&changed).unwrap(),
+        mm_core::joint::identity::fingerprint(&changed).unwrap(),
         release.artifact_hash
     );
 }
@@ -127,7 +127,7 @@ fn a_computed_term_rewritten_as_declared_is_refused() {
             "time_discretization" => error.time_discretization = declared,
             _ => error.state_truncation = declared,
         }
-        forged.artifact_hash = mm_core::joint::controller::fingerprint(&forged.artifact).unwrap();
+        forged.artifact_hash = mm_core::joint::identity::fingerprint(&forged.artifact).unwrap();
         let refused = forged.validate().unwrap_err();
         assert!(
             refused.contains("numerical error terms"),
@@ -156,7 +156,7 @@ fn a_forged_measured_change_fails_the_rebuild() {
         *observed_change = 0.0;
     }
     term.money = 0.0;
-    forged.artifact_hash = mm_core::joint::controller::fingerprint(&forged.artifact).unwrap();
+    forged.artifact_hash = mm_core::joint::identity::fingerprint(&forged.artifact).unwrap();
     forged.validate().unwrap();
     let refused = forged.verify_rebuild().unwrap_err();
     assert!(refused.contains("rebuild"), "{refused}");
@@ -169,7 +169,7 @@ fn a_forged_measured_change_fails_the_rebuild() {
         .as_mut()
         .unwrap()
         .money *= 0.5;
-    declared.artifact_hash = mm_core::joint::controller::fingerprint(&declared.artifact).unwrap();
+    declared.artifact_hash = mm_core::joint::identity::fingerprint(&declared.artifact).unwrap();
     assert!(declared.validate().unwrap_err().contains("structural"));
 }
 

@@ -178,6 +178,25 @@ fn gated(maker: i64, position: i64) -> State {
     s.book.bids = [(1_000_000i64, 10i64)].into_iter().collect();
     s.book.asks = [(1_000_005i64, 10i64)].into_iter().collect();
     s.ledger.position = position;
+    // Opening quotes need an adverse-selection cell (e467b2c, merged with
+    // this P10 test): a test-only neutral one (zero displacement) for a
+    // sell joining the ask on a one-tick spread, so that the round-trip
+    // gate below is the fee arithmetic alone, as when the test was written.
+    use crate::joint::adverse_selection::{GateBins, GateCell, GateTable};
+    s.config.fee_gate.adverse_selection = Some(GateTable {
+        estimate_sha256: "a".repeat(64),
+        bins: GateBins {
+            imbalance_permille: vec![],
+            spread_cap: 1,
+        },
+        cells: vec![GateCell {
+            side: -1,
+            level_ticks: 0,
+            spread_ticks: 1,
+            imbalance_bin: 0,
+            lower_millibp: 0,
+        }],
+    });
     s
 }
 fn post(side: i8, price: i64, lots: i64) -> Action {

@@ -344,3 +344,40 @@ fn an_advantage_exactly_at_the_bound_keeps() {
     let below = artifact(100.0, Some(errors(advantage / 2.0 * (1.0 - 1e-9), 0.0)));
     assert!(matches!(&decide(&below).choice, Choice::Intervene(id) if id == "post"));
 }
+
+/// Design 6.4: a state whose interpolation stencil touches a node the
+/// queue-position bounds disagree on keeps the baseline; the same post is
+/// taken where every stencil node is identified.
+#[test]
+fn an_unidentified_state_keeps_the_baseline() {
+    let mut artifact = artifact(100.0, Some(errors(1e-6, 1e-6)));
+    let posts = |id: &str| Ok(id == "post");
+    let state = State {
+        mode: 0,
+        coordinates: vec![0.5],
+    };
+    let decide = |artifact: &Artifact| {
+        let gate = artifact.decision_gate(&posts, &state).unwrap();
+        artifact
+            .value
+            .decide(&artifact.model, 0., &state, 0.01, &gate)
+            .unwrap()
+    };
+    assert!(matches!(&decide(&artifact).choice, Choice::Intervene(id) if id == "post"));
+    let mut stencil: Vec<usize> = artifact
+        .value
+        .domain
+        .weights(&state)
+        .unwrap()
+        .into_iter()
+        .map(|(node, _)| node)
+        .collect();
+    stencil.sort_unstable();
+    artifact.unidentified = vec![stencil[0]];
+    let decision = decide(&artifact);
+    assert!(
+        matches!(&decision.choice, Choice::Wait(id) if id == "keep"),
+        "{decision:?}"
+    );
+    assert_eq!(decision.epsilon_a, None);
+}

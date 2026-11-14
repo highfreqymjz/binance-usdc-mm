@@ -16,7 +16,7 @@ use mm_core::joint::numeric::Random;
 use mm_core::{
     engine::{Config, Engine},
     input::{Fact, Frame},
-    joint::controller::Identity,
+    joint::identity::Identity,
 };
 use tempfile::TempDir;
 

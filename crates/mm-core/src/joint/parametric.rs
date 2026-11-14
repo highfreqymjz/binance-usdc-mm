@@ -295,7 +295,7 @@ fn encode(
     pending.sort_by_key(|(category, side, status, lots)| {
         format!("{category}{side}{status:?}{lots:?}")
     });
-    super::controller::fingerprint(&(inventory, slots, pending))
+    super::identity::fingerprint(&(inventory, slots, pending))
 }
 impl Catalog {
     fn side_states(&self) -> Vec<SideState> {

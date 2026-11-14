@@ -3,7 +3,7 @@ use crate::{Result, Venue, decimal, hash};
 use mm_core::{
     facts::{Book, Coverage, Delta, Level, PublicTrade, Snapshot, Ticker},
     input::{Fact, Frame},
-    joint::controller::Identity,
+    joint::identity::Identity,
 };
 use serde_json::Value;
 use trading_types::Units;

@@ -166,7 +166,7 @@ impl Session {
     pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
         release.validate()?;
         if release.artifact.contract_hash.as_ref()
-            != Some(&mm_core::joint::controller::fingerprint(
+            != Some(&mm_core::joint::identity::fingerprint(
                 &engine.state().config.contract,
             )?)
         {
@@ -176,7 +176,7 @@ impl Session {
             .support
             .validate_release(&release.artifact, Some(&engine.state().config.contract))?;
         if let Some(active) = &engine.state().continuous {
-            if mm_core::joint::controller::fingerprint(active)? != release.artifact_hash {
+            if mm_core::joint::identity::fingerprint(active)? != release.artifact_hash {
                 return Err("resume release differs from WAL model".into());
             }
         } else {

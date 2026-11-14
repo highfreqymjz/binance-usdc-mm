@@ -4,7 +4,7 @@ use crate::{
     Result,
     engine::{AccountHealth, Receipt},
     facts,
-    joint::{belief_qvi::Propagation, control::Delivered, controller::Identity},
+    joint::{belief_qvi::Propagation, control::Delivered, identity::Identity},
     ledger::Trade,
     request_budget,
 };

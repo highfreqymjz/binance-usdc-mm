@@ -2,9 +2,8 @@
 use super::{
     belief_qvi::Model,
     control::{Delivered, Plan},
-    controller::{self, Identity},
+    identity::{self, Identity},
     qvi::{self, InformationModel},
-    value_cache,
 };
 use crate::{
     Result,
@@ -361,6 +360,21 @@ pub struct Artifact {
     /// time axis is the kernel clock in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<Clock>,
+    /// D, the session's budget for the greedy residuals of its reviews, in
+    /// money (ruling B): the engine adds every applied decision's residual
+    /// ρ_k = T(t_k, x_k) − Q̂_T(t_k, x_k, a_k) (`qvi::Decision::residual`,
+    /// positive part) and once Σ ρ_k exceeds D the session takes no new risk
+    /// and leaves by the safe exit (`qvi::ValueFunction::decide_exit`), so
+    /// J ≥ W − (B_W + B_U) − D − exit shortfall. Set by the release build as
+    /// the largest residual it measured times the declared review count;
+    /// `None` (unknown) admits no new risk. Part of the release identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_budget: Option<f64>,
+    /// Mesh nodes whose decision is not identified (see
+    /// `compile::Identification`), increasing. A decision whose
+    /// interpolation stencil touches one adds no new risk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unidentified: Vec<usize>,
     /// The artifact's identity hash and its model's version, computed once
     /// (an installed artifact is never mutated): every decision used to
     /// serialize and hash the whole artifact and model again, which for a
@@ -368,7 +382,7 @@ pub struct Artifact {
     /// Ephemeral; never part of release identity or WAL semantics.
     #[serde(skip)]
     pub identity_cache: std::sync::OnceLock<(String, String)>,
-    /// `controller::fingerprint(&self.model)`, computed once: a model of
+    /// `identity::fingerprint(&self.model)`, computed once: a model of
     /// megabytes was serialized and hashed again on every prior and rewarm
     /// attempt. Ephemeral; never part of release identity or WAL semantics.
     #[serde(skip)]
@@ -377,9 +391,6 @@ pub struct Artifact {
     /// evidence ([`Artifact::propagation_model`]); derived, ephemeral.
     #[serde(skip)]
     pub propagation_cache: std::sync::OnceLock<Model>,
-    /// Ephemeral acceleration state; never part of release identity or WAL semantics.
-    #[serde(skip)]
-    pub value_cache: Option<value_cache::ValueCache>,
 }
 /// Û with the gate bound it was solved for (see `Artifact::gated_value`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,7 +438,7 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
         })
         .map(|(id, c)| (*id, c.status))
         .collect();
-    controller::fingerprint(&(state.ledger.position, orders, commands))
+    identity::fingerprint(&(state.ledger.position, orders, commands))
 }
 /// A model whose version is known: every operator is the model's, the
 /// version is the one computed once at the first decision.
@@ -460,16 +471,25 @@ impl qvi::InformationModel for Versioned<'_> {
     fn intervention_rank(&self, state: &qvi::State) -> Result<u64> {
         self.model.intervention_rank(state)
     }
+    fn required_times(&self) -> Result<Vec<f64>> {
+        self.model.required_times()
+    }
+    fn truncated_axes(&self) -> Result<Vec<bool>> {
+        self.model.truncated_axes()
+    }
+    fn exit_value(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
+        self.model.exit_value(time, state)
+    }
 }
 impl Artifact {
     /// The artifact's identity hash (without the ephemeral caches) and its
     /// model's version, computed once.
-    /// The fingerprint of the model (`controller::fingerprint`), cached.
+    /// The fingerprint of the model (`identity::fingerprint`), cached.
     pub fn model_hash(&self) -> Result<String> {
         if let Some(cached) = self.model_hash_cache.get() {
             return Ok(cached.clone());
         }
-        let computed = controller::fingerprint(&self.model)?;
+        let computed = identity::fingerprint(&self.model)?;
         Ok(self.model_hash_cache.get_or_init(|| computed).clone())
     }
     pub fn identity(&self) -> Result<(String, String)> {
@@ -477,14 +497,13 @@ impl Artifact {
             return Ok(cached.clone());
         }
         let identity = Self {
-            value_cache: None,
             identity_cache: std::sync::OnceLock::new(),
             model_hash_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
             ..self.clone()
         };
         let computed = (
-            controller::fingerprint(&identity)?,
+            identity::fingerprint(&identity)?,
             qvi::InformationModel::version(&self.model)?,
         );
         Ok(self.identity_cache.get_or_init(|| computed).clone())
@@ -727,13 +746,37 @@ impl Artifact {
             .clock
             .as_ref()
             .map_or(delivered.time, |c| c.decision_time);
-        let mut decision = self.value.decide(
-            &model,
-            value_time,
-            &information,
-            self.maximum_review_seconds,
-            &self.gate(&increases_risk),
-        )?;
+        // The session residual ledger (ruling B): beyond D, no new risk and
+        // the safe exit; with D unknown, no new risk.
+        let gate = self.decision_gate(&increases_risk, &information)?;
+        let mut decision = match self.residual_budget {
+            Some(budget) if state.continuous_residual > budget => self.value.decide_exit(
+                &model,
+                value_time,
+                &information,
+                self.maximum_review_seconds,
+                &gate,
+            )?,
+            Some(_) => self.value.decide(
+                &model,
+                value_time,
+                &information,
+                self.maximum_review_seconds,
+                &gate,
+            )?,
+            None => self.value.decide(
+                &model,
+                value_time,
+                &information,
+                self.maximum_review_seconds,
+                &qvi::Gate {
+                    value_bound: None,
+                    restricted: None,
+                    gated: None,
+                    ..gate
+                },
+            )?,
+        };
         if self.clock.is_some() {
             // Back onto the kernel clock: the review is the same span after
             // the decision.
@@ -759,7 +802,7 @@ impl Artifact {
             && (self.model.risk_budgets.is_empty()
                 || self.has_unknown_value_error()
                 || self.contract_hash.as_ref()
-                    != Some(&controller::fingerprint(&state.config.contract)?))
+                    != Some(&identity::fingerprint(&state.config.contract)?))
         {
             return Err(
                 "new risk requires identified value errors and delegated path-risk state".into(),
@@ -813,9 +856,117 @@ impl Artifact {
             None => self.model.plan(mode, id),
         }
     }
+    /// The largest greedy residual ρ = T − Q̂_T(chosen) the release's gate
+    /// leaves at its decision times (the clock's decision time, or up to
+    /// eight slice times), over every mesh node and every rectangular cell
+    /// centre (where interpolation over-states T most), with the offline
+    /// risk rule. `None` where no sample has a known gate bound. What the
+    /// release build multiplies by the review count into D.
+    pub fn largest_residual(&self) -> Result<Option<f64>> {
+        // The model's own version (not `identity`, which would cache the
+        // artifact identity before the build sets D).
+        let version = qvi::InformationModel::version(&self.model)?;
+        let model = Versioned {
+            model: &self.model,
+            version: &version,
+        };
+        let domain = &self.value.domain;
+        let times: Vec<f64> = match &self.clock {
+            Some(clock) => vec![clock.decision_time],
+            None => {
+                let times: Vec<f64> = self.value.slices[1..].iter().map(|s| s.time).collect();
+                let samples = 8.min(times.len());
+                (0..samples)
+                    .map(|j| {
+                        if samples == 1 {
+                            times[times.len() - 1]
+                        } else {
+                            times[j * (times.len() - 1) / (samples - 1)]
+                        }
+                    })
+                    .collect()
+            }
+        };
+        let mut points = domain.nodes()?;
+        if domain.simplex_prefix == 0 {
+            // Cell centres: every node not on an axis' upper end, moved half
+            // a cell up along every axis.
+            for node in domain.nodes()? {
+                let mut centre = node.clone();
+                let mut inside = true;
+                for (d, axis) in domain.axes.iter().enumerate() {
+                    let x = node.coordinates[d];
+                    match axis.iter().position(|v| *v == x) {
+                        Some(k) if k + 1 < axis.len() => {
+                            centre.coordinates[d] = x + (axis[k + 1] - x) / 2.0
+                        }
+                        _ => inside = false,
+                    }
+                }
+                if inside {
+                    points.push(centre);
+                }
+            }
+        }
+        let pairs = times.len() * points.len();
+        let parts = qvi::split_range(pairs, 128, &|range| {
+            let mut largest: Option<f64> = None;
+            for k in range {
+                let (time, state) = (times[k / points.len()], &points[k % points.len()]);
+                let risk = |id: &str| self.adds_risk_offline(state.mode, id);
+                let gate = self.decision_gate(&risk, state)?;
+                let decision =
+                    match self
+                        .value
+                        .decide(&model, time, state, self.maximum_review_seconds, &gate)
+                    {
+                        Ok(decision) => decision,
+                        Err(error)
+                            if error.contains("value support")
+                                || error.contains("terminal state")
+                                || error.contains("no admissible") =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                if let Some(rho) = decision.residual {
+                    largest = Some(largest.map_or(rho, |l: f64| l.max(rho)));
+                }
+            }
+            Ok(largest)
+        })?;
+        Ok(parts
+            .into_iter()
+            .flatten()
+            .reduce(f64::max)
+            .map(|r| r.max(0.0)))
+    }
     /// The release's decision gate (what `propose` decides with): the
     /// baseline action, the value budget total and the restricted value
     /// with its budget total.
+    /// [`Artifact::gate`] at `information`: where an interpolation stencil
+    /// node of the state is unidentified (design 6.4: the queue-position
+    /// bounds disagree on the best action), the value bound is unknown, so
+    /// no new risk is admitted and the baseline is kept.
+    pub fn decision_gate<'a>(
+        &'a self,
+        increases_risk: &'a dyn Fn(&str) -> Result<bool>,
+        information: &qvi::State,
+    ) -> Result<qvi::Gate<'a>> {
+        let mut gate = self.gate(increases_risk);
+        if !self.unidentified.is_empty()
+            && self
+                .value
+                .domain
+                .weights(information)?
+                .iter()
+                .any(|(node, _)| self.unidentified.binary_search(node).is_ok())
+        {
+            gate.value_bound = None;
+        }
+        Ok(gate)
+    }
     pub fn gate<'a>(&'a self, increases_risk: &'a dyn Fn(&str) -> Result<bool>) -> qvi::Gate<'a> {
         let value_bound = self.value.error.total();
         let restricted = self
@@ -946,11 +1097,17 @@ impl Artifact {
     }
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        if self
+            .residual_budget
+            .is_some_and(|d| !d.is_finite() || d < 0.0)
+        {
+            return Err("invalid session residual budget".into());
+        }
         if self.model.execution_hash
             != self
                 .execution
                 .as_ref()
-                .map(controller::fingerprint)
+                .map(identity::fingerprint)
                 .transpose()?
         {
             return Err("execution template and continuation kernel identities differ".into());
@@ -961,6 +1118,14 @@ impl Artifact {
             .is_some_and(|h| h.len() != 64 || !h.bytes().all(|v| v.is_ascii_hexdigit()))
         {
             return Err("invalid artifact money-contract identity".into());
+        }
+        if self.unidentified.windows(2).any(|w| w[1] <= w[0])
+            || self
+                .unidentified
+                .last()
+                .is_some_and(|n| *n >= self.value.domain.size().unwrap_or(0))
+        {
+            return Err("unidentified nodes not increasing or outside the mesh".into());
         }
         // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
         self.value.error.validate()?;

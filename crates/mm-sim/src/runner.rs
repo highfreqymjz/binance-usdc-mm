@@ -1479,9 +1479,15 @@ pub(crate) mod tests {
             .into_iter()
             .find(|s| s.id == "rally")
             .unwrap();
+        // A long held through the rally: bought by joining the bid and
+        // re-joining it as it moves up (a bid left below a rising touch is
+        // rarely filled; with the bid posted once, the four seeds filled 5
+        // lots on one path before the QR-Hawkes law of the integration and
+        // none after).
         let mut held = 0i128;
         for seed in 0..4 {
-            let o = run_path(&rally.path, &a, &mut HoldLong, seed, seed + 9).unwrap();
+            let o = run_path(&rally.path, &a, &mut ChaseLong, seed, seed + 9).unwrap();
+            assert!(o.filled_lots > 0, "seed {seed}: the long was never bought");
             assert_eq!(o.decomposition.twice_net(), 2 * o.wealth.net);
             held += o.decomposition.directional_half_atoms;
         }
@@ -1528,6 +1534,47 @@ pub(crate) mod tests {
     }
 
     /// Joins the best bid until long `BASELINE_MAX_LOTS` and holds.
+    /// Buys up to the baseline maximum by joining the bid, cancelling a bid
+    /// the touch has moved away from and joining again; then holds.
+    struct ChaseLong;
+    impl Strategy for ChaseLong {
+        fn name(&self) -> &'static str {
+            "chase long"
+        }
+        fn review(&mut self, o: &Observed) -> Vec<Intent> {
+            let Some((bid, _)) = o.book.as_ref().and_then(|b| b.touch()) else {
+                return Vec::new();
+            };
+            let mut intents: Vec<Intent> = o
+                .orders
+                .iter()
+                .filter(|(_, x)| {
+                    x.side == Side::Bid && x.state == OrderState::Live && x.price != bid
+                })
+                .map(|(id, _)| Intent::Cancel { client_id: *id })
+                .collect();
+            let resting: i64 = o
+                .orders
+                .values()
+                .filter(|x| x.side == Side::Bid && x.price == bid)
+                .map(|x| x.open_lots())
+                .sum();
+            let moving: i64 = o
+                .orders
+                .values()
+                .filter(|x| x.side == Side::Bid && x.price != bid)
+                .map(|x| x.open_lots())
+                .sum();
+            if o.position + resting + moving < crate::scenarios::BASELINE_MAX_LOTS && resting == 0 {
+                intents.push(Intent::Post {
+                    side: Side::Bid,
+                    price: bid,
+                    lots: 1,
+                });
+            }
+            intents
+        }
+    }
     struct HoldLong;
     impl Strategy for HoldLong {
         fn name(&self) -> &'static str {

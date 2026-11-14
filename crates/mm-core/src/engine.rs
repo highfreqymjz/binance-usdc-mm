@@ -102,10 +102,14 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `binding.mode_signatures` no longer match the authoritative state).
 ///   The edge accounting's terminal close is a per-size table
 ///   (`compile::CloseCost`) instead of one `exit_ticks`.
-///   Version 14: an installed release artifact is checkpointed as its hash
-///   (`qvi_runtime::by_hash`), its body loaded from the release file;
-///   installs are logged as `Event::InstallRelease` (identity only).
-pub const STATE_VERSION: u32 = 14;
+/// - 14 (two lines, merged at 15): an installed release artifact is
+///   checkpointed as its hash (`qvi_runtime::by_hash`), its body loaded from
+///   the release file, and installs are logged as `Event::InstallRelease`
+///   (identity only); separately, `State::continuous_residual`, the
+///   session's residual ledger, which an applied `ContinuousDecision` adds
+///   its decision's residual to.
+/// - 15: both version-14 changes together.
+pub const STATE_VERSION: u32 = 15;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -669,6 +673,12 @@ pub struct State {
     /// no decision reads it).
     #[serde(default)]
     pub continuous_likelihood: Option<LikelihoodRecord>,
+    /// The session's residual ledger Σ ρ_k (ruling B): the positive part of
+    /// the greedy residual of every applied continuous decision, against the
+    /// release's budget D (`qvi_runtime::Artifact::residual_budget`); beyond
+    /// it the release takes no new risk for the rest of the session.
+    #[serde(default)]
+    pub continuous_residual: f64,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -764,6 +774,7 @@ impl State {
             continuous_time: None,
             continuous_batch_time: None,
             continuous_likelihood: None,
+            continuous_residual: 0.0,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -2580,7 +2591,7 @@ impl State {
                 let previous = self.continuous.as_ref().ok_or("observed model missing")?;
                 if self.continuous_state.is_none()
                     || self.continuous_time != Some(received.time)
-                    || previous_artifact_hash != &crate::joint::controller::fingerprint(previous)?
+                    || previous_artifact_hash != &crate::joint::identity::fingerprint(previous)?
                     || evidence_hash.len() != 64
                     || !evidence_hash.bytes().all(|v| v.is_ascii_hexdigit())
                     || !artifact
@@ -2593,10 +2604,10 @@ impl State {
                     || artifact.model.observation_version != previous.model.observation_version
                     || artifact.model.dimension != previous.model.dimension
                     || artifact.model.hidden_states != previous.model.hidden_states
-                    || crate::joint::controller::fingerprint(&artifact.binding.features)?
-                        != crate::joint::controller::fingerprint(&previous.binding.features)?
-                    || crate::joint::controller::fingerprint(&artifact.model.risk_budgets)?
-                        != crate::joint::controller::fingerprint(&previous.model.risk_budgets)?
+                    || crate::joint::identity::fingerprint(&artifact.binding.features)?
+                        != crate::joint::identity::fingerprint(&previous.binding.features)?
+                    || crate::joint::identity::fingerprint(&artifact.model.risk_budgets)?
+                        != crate::joint::identity::fingerprint(&previous.model.risk_budgets)?
                     || artifact.value.slices.first().map(|s| s.time)
                         != previous.value.slices.first().map(|s| s.time)
                     || *now_ns >= artifact.expires_ns
@@ -2834,8 +2845,8 @@ impl State {
                     .as_deref()
                     .ok_or("continuous value artifact missing")?;
                 let expected = artifact.propose(&state_snapshot, delivered, proposal.now_ns)?;
-                if crate::joint::controller::fingerprint(&expected)?
-                    != crate::joint::controller::fingerprint(proposal.as_ref())?
+                if crate::joint::identity::fingerprint(&expected)?
+                    != crate::joint::identity::fingerprint(proposal.as_ref())?
                 {
                     return Err("continuous plan/value certificate mismatch".into());
                 }
@@ -2876,6 +2887,12 @@ impl State {
                     .collect();
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(delivered.time);
+                if let Some(rho) = proposal.decision.residual {
+                    if !rho.is_finite() {
+                        return Err("nonfinite decision residual".into());
+                    }
+                    self.continuous_residual += rho.max(0.0);
+                }
                 self.last_continuous = Some((**proposal).clone());
             }
             Event::DeadmanRequested { now_ns } => {
@@ -2985,8 +3002,8 @@ impl State {
                     .exit_plan(*now_ns, first)?
                     .ok_or("no emergency is latched")?;
                 if expected != *exit
-                    || crate::joint::controller::fingerprint(&derived)?
-                        != crate::joint::controller::fingerprint(plan)?
+                    || crate::joint::identity::fingerprint(&derived)?
+                        != crate::joint::identity::fingerprint(plan)?
                 {
                     return Err("safe-exit plan differs from the kernel derivation".into());
                 }

@@ -7,7 +7,7 @@ use exchange_connectors::{
 use mm_core::{
     engine::{AccountHealth, Config, Engine, Event},
     joint::{
-        compile::Program, controller::fingerprint, qvi::State as InformationState,
+        compile::Program, identity::fingerprint, qvi::State as InformationState,
         qvi_runtime::mode_signature,
     },
 };

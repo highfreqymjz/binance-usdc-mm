@@ -13,7 +13,7 @@ use mm_core::{
     handoff::{self, MonotonicClock},
     joint::{
         control::{Action, Command},
-        controller::fingerprint,
+        identity::fingerprint,
     },
     request_budget::TimeRange,
 };

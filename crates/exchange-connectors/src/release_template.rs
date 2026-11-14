@@ -139,7 +139,10 @@ pub struct TemplateInput {
     pub batch_labels: BTreeMap<String, Option<String>>,
     pub maximum_market_age_ns: u64,
     /// Error inputs; `statistical` and `event_tail` are replaced by their
-    /// computed forms in [`calibrate`].
+    /// computed forms in [`calibrate`]. `residual_reviews`, the reviews a
+    /// session may make, sets the residual budget D (the largest measured
+    /// residual times it); absent, D is unknown and the release adds no
+    /// risk.
     pub errors: ErrorEstimation,
     /// Initial coordinates (bid edge, ask edge, risk) of the flat book.
     pub initial_coordinates: Vec<f64>,
@@ -151,6 +154,39 @@ pub struct TemplateInput {
     /// order's life, not the sub-second jumps of a 1 s mark and a 100 ms
     /// touch, which a diffusion fitted increment by increment overstates.
     pub sampling_seconds: f64,
+    /// The release's rewarm contract (design 15.3 / 15.7), part of the
+    /// release and its hash: after a restart, or when the information state
+    /// leaves the value support, the kernel cancels, rewarms the belief for
+    /// `warmup_ns` of evidence and only then decides again; the
+    /// `maximum_rewarms + 1`-th outage of a WAL latches the model fault.
+    pub recovery: mm_core::contracts::ModelRecovery,
+    /// Derive `edge_axis` from the data in [`calibrate`]: `points` nodes
+    /// evenly spaced between the lower and upper `(1 − coverage) / 2`
+    /// quantiles of both empty-side edges sampled every `sampling_seconds`
+    /// (training part). Edges beyond the axis are the truncation the
+    /// `state_truncation` term (exit bound) charges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_coverage: Option<EdgeCoverage>,
+    /// Read the fills' adverse selection at this markout horizon (one of
+    /// the estimate's; the model's holding scale) as the sample-weighted
+    /// mean of the gate cells' lower bounds, instead of the most adverse
+    /// cell over every horizon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adverse_selection_horizon_s: Option<f64>,
+    /// Further post prices, in ticks behind the side's best price (1: one
+    /// tick behind), beside the touch. Empty for a release; the action
+    /// restriction estimate ([`action_restriction`]) solves the same
+    /// model with them to measure what posting only at the touch loses.
+    /// A post behind the touch has the same fill law at its own edge
+    /// (`exp(-k (e - theta))`): the edge coordinate carries the price.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_behind_ticks: Vec<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeCoverage {
+    pub coverage: f64,
+    pub points: usize,
 }
 
 /// Fill intensity of a live order on one side: `join_rate * exp(-decay *
@@ -497,7 +533,13 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         for side in SIDES {
             let state = side_state(mode, side);
             let name = if side > 0 { "bid" } else { "ask" };
-            for &lots in sizes {
+            let behind: Vec<i64> = std::iter::once(0)
+                .chain(input.extra_behind_ticks.iter().copied())
+                .collect();
+            for (&lots, &behind) in sizes
+                .iter()
+                .flat_map(|l| behind.iter().map(move |b| (l, b)))
+            {
                 let reach = mode.inventory_lots + i64::from(side) * lots;
                 if state == SideState::Empty && reach.abs() <= input.maximum_inventory_lots {
                     let sides: Vec<(i8, SideState)> = mode
@@ -522,15 +564,22 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                         .collect();
                     let destination =
                         find(mode.inventory_lots, &sides).ok_or("placed mode missing")?;
-                    let id = if sizes.len() == 1 {
+                    let mut id = if sizes.len() == 1 {
                         format!("post_{name}")
                     } else {
                         format!("post_{name}_{lots}")
                     };
+                    let mut reset = identity(destination);
+                    if behind > 0 {
+                        id = format!("{id}_behind{behind}");
+                        // The order's edge is the side's edge plus the
+                        // ticks behind (parametric: shift = -side x offset).
+                        reset.shift[axis_of(side)] = behind as f64;
+                    }
                     interventions.push(InterventionSpec {
                         id: id.clone(),
                         plan: ControlPlan::default(),
-                        reset: identity(destination),
+                        reset,
                         wealth: c(0.0),
                     });
                     templates.push((
@@ -544,7 +593,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                                     side,
                                     price: Price {
                                         axis: axis_of(side),
-                                        offset_ticks: 0,
+                                        offset_ticks: -i64::from(side) * behind,
                                     },
                                     lots,
                                 },
@@ -730,7 +779,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         batch_labels: input.batch_labels.clone(),
         initial_flow: FLOW.into(),
         maximum_market_age_ns: input.maximum_market_age_ns,
-        recovery: None,
+        recovery: Some(input.recovery.clone()),
         errors: input.errors.clone(),
         observation_schema: None,
     };
@@ -750,6 +799,102 @@ pub struct Report {
     pub adverse_selection: Vec<crate::release_calibration::AdverseSelectionApplied>,
     pub modes: usize,
     pub caveats: Vec<String>,
+}
+/// Action restriction estimate (FINAL_SYSTEM_DESIGN 7.2-7.4): the same
+/// calibrated model with a richer action set, posts also `behind` ticks
+/// behind the touch ([`TemplateInput::extra_behind_ticks`]), solved on the
+/// release's own grid; the bound is the largest value the expanded set
+/// gains at any node of the released domain at any released slice time
+/// (`gain`; the released set is a subset, so the expanded value is no
+/// lower up to the numerical error, reported as `loss`). Only this one
+/// expansion is measured: a still richer set (other sizes, amends,
+/// several orders per side) may gain more.
+pub fn action_restriction(
+    input: &TemplateInput,
+    dataset_bytes: &[u8],
+    mark_dataset_bytes: &[u8],
+    estimate_bytes: &[u8],
+    behind: &[i64],
+) -> Result<serde_json::Value> {
+    if behind.is_empty() || behind.iter().any(|b| *b <= 0) || !input.extra_behind_ticks.is_empty() {
+        return Err("action restriction: positive extra ticks on a release input".into());
+    }
+    // A post behind the touch moves the edge up by the ticks behind: the
+    // edge axis is extended upward by its last spacing until it holds the
+    // released top plus the largest offset, and both action sets are
+    // solved on that axis (so the comparison does not mix in a moved
+    // truncation); the values are compared at the released nodes.
+    let (_, report) = calibrate(input, dataset_bytes, mark_dataset_bytes, estimate_bytes)?;
+    let mut axis = input.edge_axis.clone();
+    let top = *axis.last().ok_or("empty edge axis")?;
+    let spacing = top - axis[axis.len() - 2];
+    let reach = top + *behind.iter().max().unwrap_or(&0) as f64;
+    while *axis.last().unwrap() < reach {
+        let next = axis.last().unwrap() + spacing;
+        axis.push(next);
+    }
+    let mut restricted = input.clone();
+    restricted.edge_axis = axis.clone();
+    let mut wide = restricted.clone();
+    wide.extra_behind_ticks = behind.to_vec();
+    let (base, _) = calibrate(
+        &restricted,
+        dataset_bytes,
+        mark_dataset_bytes,
+        estimate_bytes,
+    )?;
+    let (expanded, _) = calibrate(&wide, dataset_bytes, mark_dataset_bytes, estimate_bytes)?;
+    let started = std::time::Instant::now();
+    let a = base.program.compile()?.artifact.value;
+    let b = expanded.program.compile()?.artifact.value;
+    let released = {
+        let (release, _) = calibrate(input, dataset_bytes, mark_dataset_bytes, estimate_bytes)?;
+        release.program.compile()?.artifact.value.domain
+    };
+    let nodes = released.nodes()?;
+    let (mut gain, mut loss, mut compared, mut refused) = (0f64, 0f64, 0usize, 0usize);
+    let mut at = None;
+    for slice in &a.slices {
+        for n in &nodes {
+            match (
+                a.value(slice.time, n, &a.model_version),
+                b.value(slice.time, n, &b.model_version),
+            ) {
+                (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
+                    compared += 1;
+                    if y - x > gain {
+                        gain = y - x;
+                        at = Some((slice.time, n.clone()));
+                    }
+                    loss = loss.max(x - y);
+                }
+                _ => refused += 1,
+            }
+        }
+    }
+    if compared == 0 {
+        return Err("action restriction: no comparable node".into());
+    }
+    Ok(serde_json::json!({
+        "term": "action_restriction",
+        "bound_money": gain,
+        "expansion": format!("posts also {behind:?} tick(s) behind the touch on each side, every order size"),
+        "gain_money": gain,
+        "gain_at": at.map(|(t, s)| serde_json::json!({"time": t, "mode": s.mode, "coordinates": s.coordinates})),
+        "loss_money": loss,
+        "nodes": nodes.len(),
+        "solve_edge_axis": axis,
+        "slices": a.slices.len(),
+        "compared": compared,
+        "not_comparable": refused,
+        "solve_seconds": started.elapsed().as_secs_f64(),
+        "calibration_version": report.calibration_version,
+        "dataset_sha256": report.dataset_sha256,
+        "mark_dataset_sha256": report.mark_dataset_sha256,
+        "estimate_sha256": report.estimate_sha256,
+        "input_sha256": report.input_sha256,
+        "caveat": "only this expansion is measured; a richer action set may gain more",
+    }))
 }
 fn sha256_hex(bytes: &[u8]) -> String {
     crate::passive_replay::sha256_hex(bytes)
@@ -773,6 +918,38 @@ pub(crate) fn close_table(
     let mut table: Vec<CloseCost> = Vec::new();
     for lots in 1..=input.maximum_inventory_lots {
         let quantity = lot_quantity(&input.contract, lots);
+        // The exit rule of the model (design 4.2, 7.1): a passive exit at
+        // the touch, swept after the rest limit, where the estimate probed
+        // it; its cost per lot is the conservative bound −(mean − z·se) of
+        // its value against the mark (floored at 0), the taker fee on the
+        // timed-out share only.
+        let plan_lot = sampling_lot(sampling);
+        if let Some(p) = sampling
+            .exit_probe
+            .iter()
+            .find(|p| plan_lot.is_some_and(|l| same_quantity(p.lots * l, quantity)))
+        {
+            let (Some(mean), Some(se)) = (p.mean_value_ticks, p.value_se_ticks) else {
+                return Err(format!(
+                    "the passive exit probe of {quantity} has no samples"
+                ));
+            };
+            let k = lots as f64;
+            let total = |c: &CloseCost| c.lots as f64 * c.ticks_per_lot;
+            let (e1, e2) = match table.len() {
+                0 => (0.0, 0.0),
+                1 => (total(&table[0]), 0.0),
+                n => (total(&table[n - 1]), total(&table[n - 2])),
+            };
+            let cost = (-(mean - EXIT_Z * se)).max(0.0);
+            let e = (k * cost).max(2.0 * e1 - e2).max(e1).max(0.0);
+            table.push(CloseCost {
+                lots,
+                ticks_per_lot: e / k,
+                taker_share: 1.0 - p.filled as f64 / p.samples.max(1) as f64,
+            });
+            continue;
+        }
         let sweep = sampling
             .close_sweep
             .iter()
@@ -808,9 +985,18 @@ pub(crate) fn close_table(
         table.push(CloseCost {
             lots,
             ticks_per_lot: e / k,
+            taker_share: 1.0,
         });
     }
     Ok(table)
+}
+/// z of the passive exit's conservative bound (one-sided 95 %).
+const EXIT_Z: f64 = 1.645;
+/// The estimate's lot (base units per sampling lot), from its sweeps'
+/// and probes' plan: `close_sweep` quantities are base units, probes are
+/// in sampling lots; the ratio is the plan's `lot`.
+fn sampling_lot(sampling: &crate::passive_replay::SamplingReport) -> Option<f64> {
+    sampling.lot
 }
 /// Base quantity of `lots` contract lots.
 fn lot_quantity(contract: &Contract, lots: i64) -> f64 {
@@ -819,6 +1005,95 @@ fn lot_quantity(contract: &Contract, lots: i64) -> f64 {
 }
 fn same_quantity(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
+}
+/// The queue-position bound (coordinator ruling: Front/Back solves; design
+/// 6.4 identifiability): `front` and `back` are releases of the same grid
+/// calibrated on the Front and the Back queue estimates. Over every slice
+/// both release and every node supported in both, the largest
+/// |V_front − V_back| is the `belief_compression` bound of the queue
+/// position (the execution hidden states are not in the model yet; their
+/// factorization error is not in this bound). Nodes of the decision slice
+/// (the last) whose released policies differ are unidentified.
+pub fn compare_queue_bounds(
+    front: &mm_core::contracts::ModelRelease,
+    back: &mm_core::contracts::ModelRelease,
+) -> Result<serde_json::Value> {
+    let (f, b) = (&front.artifact.value, &back.artifact.value);
+    if f.domain.axes != b.domain.axes
+        || f.domain.modes != b.domain.modes
+        || f.slices.len() != b.slices.len()
+        || f.slices
+            .iter()
+            .zip(&b.slices)
+            .any(|(x, y)| x.time != y.time)
+    {
+        return Err("the two releases are not of the same grid".into());
+    }
+    let (mut bound, mut at, mut compared) = (0.0_f64, None, 0usize);
+    for (x, y) in f.slices.iter().zip(&b.slices) {
+        for i in 0..x.value.len() {
+            if x.supported[i] && y.supported[i] {
+                let d = (x.value[i] - y.value[i]).abs();
+                compared += 1;
+                if d > bound {
+                    bound = d;
+                    at = Some((x.time, i));
+                }
+            }
+        }
+    }
+    let (x, y) = (
+        f.slices.last().ok_or("empty value")?,
+        b.slices.last().ok_or("empty value")?,
+    );
+    let unidentified: Vec<usize> = (0..x.policy.len())
+        .filter(|i| x.supported[*i] && y.supported[*i] && x.policy[*i] != y.policy[*i])
+        .collect();
+    Ok(serde_json::json!({
+        "term": "belief_compression",
+        "bound_money": bound,
+        "compared": compared,
+        "largest_at": at.map(|(t, i)| serde_json::json!({"time": t, "node": i})),
+        "unidentified_nodes": unidentified,
+        "decision_nodes": x.policy.len(),
+        "description": "queue position: largest |V_front - V_back| over the released slices of two releases of one grid calibrated on the Front and Back queue estimates; nodes whose decision-slice policies differ are unidentified (no new risk online). The execution hidden states are not in the model yet: their factorization error is not in this bound."
+    }))
+}
+/// The edge axis covering `coverage` of the training-part empty-side
+/// edges (see [`TemplateInput::edge_coverage`]).
+fn edge_axis(
+    edge: &EdgeCoverage,
+    dataset: &Dataset,
+    split: Option<f64>,
+    step: f64,
+) -> Result<Vec<f64>> {
+    if !(edge.coverage > 0.0 && edge.coverage < 1.0) || !(3..=9).contains(&edge.points) {
+        return Err("edge_coverage: coverage in (0, 1), 3 to 9 points".into());
+    }
+    let mut values: Vec<f64> = Vec::new();
+    for feature in [BID_EDGE, ASK_EDGE] {
+        for s in fitting::resample(&series(dataset, feature), step)? {
+            values.extend(
+                s.iter()
+                    .filter(|(t, _)| split.is_none_or(|u| *t <= u))
+                    .map(|(_, x)| *x),
+            );
+        }
+    }
+    if values.len() < 100 {
+        return Err("too few edge samples for the edge axis".into());
+    }
+    values.sort_by(f64::total_cmp);
+    let q = |p: f64| values[((values.len() - 1) as f64 * p).round() as usize];
+    let tail = (1.0 - edge.coverage) / 2.0;
+    let (low, high) = (q(tail).floor(), q(1.0 - tail).ceil());
+    if high <= low {
+        return Err("degenerate edge range".into());
+    }
+    let n = edge.points - 1;
+    Ok((0..=n)
+        .map(|k| low + (high - low) * k as f64 / n as f64)
+        .collect())
 }
 fn series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
     dataset
@@ -977,6 +1252,9 @@ pub fn calibrate(
         close_ticks,
     };
     let mut input = input.clone();
+    if let Some(edge) = &input.edge_coverage {
+        input.edge_axis = edge_axis(edge, &dataset, split, step)?;
+    }
     let fewest = fitted
         .fill
         .iter()
@@ -1005,7 +1283,10 @@ pub fn calibrate(
         computed: ComputedTerm::HorizonDoubling,
     };
     let Built { mut build, targets } = program(&input, &fitted)?;
-    let plan = crate::release_calibration::AdverseSelectionPlan { resets: targets };
+    let plan = crate::release_calibration::AdverseSelectionPlan {
+        resets: targets,
+        horizon_s: input.adverse_selection_horizon_s,
+    };
     let (adverse, applied) =
         crate::release_calibration::adverse_selection_resets(&plan, estimate_bytes)?;
     let adverse: AdverseSelection = adverse;
@@ -1124,6 +1405,7 @@ pub(crate) mod tests {
                 .map(|lots| CloseCost {
                     lots,
                     ticks_per_lot: 1.5,
+                    taker_share: 1.0,
                 })
                 .collect(),
         }
@@ -1159,11 +1441,14 @@ pub(crate) mod tests {
                 "belief_compression": bound("test-only"),
                 "statistical": bound("test-only"),
                 "structural": bound("test-only"),
-                "event_tail": {"computed": "horizon_doubling"}},
+                "event_tail": {"computed": "horizon_doubling"},
+                // Test-only: a session of 1000 reviews (100 s at 0.1 s).
+                "residual_reviews": 1000},
             "initial_coordinates": [0.5, 0.5, 1.0],
             "holdout_fraction": 0.3,
             "statistical_z": 2.0,
-            "sampling_seconds": 1.0
+            "sampling_seconds": 1.0,
+            "recovery": {"warmup_ns": 1_000_000_000u64, "maximum_rewarms": 10, "cancel_ttl_ns": 2_000_000_000u64}
         }))
         .unwrap()
     }
@@ -1291,11 +1576,13 @@ pub(crate) mod tests {
             vec![
                 CloseCost {
                     lots: 1,
-                    ticks_per_lot: 2.0
+                    ticks_per_lot: 2.0,
+                    taker_share: 1.0
                 },
                 CloseCost {
                     lots: 2,
-                    ticks_per_lot: 2.0
+                    ticks_per_lot: 2.0,
+                    taker_share: 1.0
                 }
             ]
         );
