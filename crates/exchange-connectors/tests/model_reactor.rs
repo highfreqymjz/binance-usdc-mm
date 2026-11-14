@@ -1,7 +1,7 @@
 //! End-to-end synthetic released model ingestion; no sockets or credentials.
 use exchange_connectors::{
     execution::Binding,
-    observation_bridge::{ModelRelease, ReleaseBuild, SupportDomain},
+    mm_core::contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     session::Session,
 };
 use mm_core::{
