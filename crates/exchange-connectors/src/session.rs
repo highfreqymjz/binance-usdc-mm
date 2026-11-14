@@ -103,8 +103,7 @@ struct ModelIngress {
     maximum_market_age_ns: u64,
     #[serde(default)]
     recovery: Option<ModelRecovery>,
-    #[serde(default)]
-    observation_schema: Option<mm_core::observation::Schema>,
+    observation_schema: mm_core::observation::Schema,
 }
 
 impl Session {
@@ -643,8 +642,8 @@ impl Session {
     }
     /// Released signature of a batch of `facts` arriving on `before`
     /// (`kinds` overrides the fact-type part, for a receipt the session
-    /// derives itself). The legacy fact-type signature without a model or
-    /// observation schema.
+    /// derives itself). Without a model, public evidence is tagged by event kind for discovery;
+    /// this is not a fallback allowed in a released trading model.
     fn signature(
         &self,
         before: &mm_core::engine::State,
@@ -654,7 +653,7 @@ impl Session {
         let schema = self
             .model
             .as_ref()
-            .and_then(|m| m.observation_schema.as_ref());
+            .map(|m| &m.observation_schema);
         #[cfg(feature = "offline-tools")]
         let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
         match schema {
@@ -721,7 +720,7 @@ impl Session {
         let schema = self
             .model
             .as_ref()
-            .and_then(|m| m.observation_schema.as_ref());
+            .map(|m| &m.observation_schema);
         #[cfg(feature = "offline-tools")]
         let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
         let (signature, _content) = observation_bridge::content(engine.state(), &frame.facts)
