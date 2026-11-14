@@ -42,10 +42,10 @@ sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC \
 
 Decision Shadow 需要经过真实数据校准、`build-release` / `verify-release` 校验并审查的完整联合 `ModelRelease`。仓库当前没有可作为生产模型的标准完整 release；在此发布链完成前，下面的服务会因缺少/不合格模型拒绝启动。不得使用合成 fixture、模拟或回测输出替代这项前置条件。
 
-准备单独的实例目录和配置：以公开 Recorder 配置为基础，修改 WAL/stop 路径到独立目录，并在 `model_release_file` 中填写该目录内 release 的绝对路径、文件 SHA-256 和字节上限；删除 `model_release`、`execution`、`control_socket`，保持 `private=false` 与所有交易能力关闭。先对 release 执行 `exchange-offline verify-release`，再启动独立 unit：
+准备独立实例，例如 `/var/lib/mm/binance-BTCUSDC-decision`，并为其单独创建 `/etc/mm/binance-BTCUSDC-decision.env`。以公开 Recorder 配置为基础生成该实例的 config，确认 WAL/stop 路径全部指向此新目录，并在 `model_release_file` 中填写该目录内 release 的绝对路径、文件 SHA-256 和字节上限；删除 `model_release`、`execution`、`control_socket`，保持 `private=false` 与所有交易能力关闭。先对 release 执行 `exchange-offline verify-release`，再启动独立 unit：
 
 ```sh
-sudo systemctl enable --now mm-decision-shadow@binance-BTCUSDC
+sudo systemctl enable --now mm-decision-shadow@binance-BTCUSDC-decision
 ```
 
 Decision Shadow 仅将真实公开事件送入 `mm-core`，记录 no-send QVI Proposal；它不创建订单生命周期，也不授权真实发送。持续运行、日志延迟/完整性及目标主机资源仍须单独验收。两种服务不能共用 WAL 或运行目录。

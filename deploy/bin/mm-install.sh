@@ -191,7 +191,7 @@ Installed under $prefix (nothing was enabled or started). Next steps:
   sudo cp $config_dir/shadow.env.example $config_dir/binance-BTCUSDC.env
   sudo systemctl enable --now mm-shadow@binance-BTCUSDC
   # Decision Shadow is separate and requires an accepted, hash-bound ModelRelease:
-  # sudo systemctl enable --now mm-decision-shadow@binance-BTCUSDC
+  # sudo systemctl enable --now mm-decision-shadow@binance-BTCUSDC-decision
   # census:
   sudo systemctl enable --now mm-census
 EOF
