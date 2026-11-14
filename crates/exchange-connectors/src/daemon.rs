@@ -94,6 +94,16 @@ pub struct ConfigFile {
     /// The kernel never prepares a command from it. Default off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decision_shadow: bool,
+    /// Private read-only deployment: the private stream (and the offline
+    /// `account-check` reads) of a real account, without any order
+    /// capability: validation refuses it with `execution`, a control socket
+    /// or the decision shadow, so no write can be built or sent. Default off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// Inputs of the startup account check (`account_check`) the reads
+    /// cannot give: the owner's attestation about the API key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_check: Option<AccountCheckConfig>,
     #[serde(default)]
     pub execution: Option<crate::driver::Config>,
     /// Discardable diagnostics log; never read back, never part of recovery.
@@ -987,6 +997,18 @@ impl ConfigFile {
                     "reference_symbol is a Binance instrument other than the traded one".into(),
                 );
             }
+        }
+        if self.read_only
+            && (!self.private
+                || self.execution.is_some()
+                || self.control_socket.is_some()
+                || self.decision_shadow)
+        {
+            return Err(
+                "read_only is the private stream without order capability: private, no \
+                 execution, no control socket, no decision shadow"
+                    .into(),
+            );
         }
         if self.decision_shadow {
             if self.private || self.execution.is_some() || self.control_socket.is_some() {
@@ -3018,6 +3040,15 @@ const DERIVED_COMMIT_BOUND: Duration = Duration::from_secs(1);
 /// the read-only reference stream).
 fn is_public_record(kind: &str) -> bool {
     !kind.starts_with("private") && !kind.starts_with("reference")
+}
+/// See `ConfigFile::account_check`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountCheckConfig {
+    /// The owner's statement that the API key cannot withdraw and is
+    /// IP-restricted (`account_check::KeyAttestation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<crate::account_check::KeyAttestation>,
 }
 /// A model release referenced from the service config by path and hash.
 #[derive(Debug, Clone, Serialize, Deserialize)]

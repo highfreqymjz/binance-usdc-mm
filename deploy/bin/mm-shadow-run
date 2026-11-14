@@ -41,18 +41,32 @@ if [[ -e $dir/compliance_halt.json ]]; then
   exit 3
 fi
 
-paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" <<'PY'
+paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" "${MM_KIND:-shadow}" <<'PY'
 import json, os, sys
-path, run, venue, symbol, environment = sys.argv[1:]
+path, run, venue, symbol, environment, kind = sys.argv[1:]
 c = json.load(open(path))
 problems = []
-if c.get("private") is not False:
-    problems.append("private is not false")
 for key in ("execution", "control_socket"):
     if c.get(key) is not None:
         problems.append(key + " is set")
 decision = c.get("decision_shadow", False)
-if decision is True:
+if kind == "readonly":
+    # Private read-only (mm-readonly@.service, which alone carries the API
+    # key): the private stream of a real account, no order capability; the
+    # service itself refuses read_only with execution, a control socket or
+    # the decision shadow.
+    if c.get("read_only") is not True or c.get("private") is not True:
+        problems.append("the read-only unit needs read_only and private true")
+    if decision is not False:
+        problems.append("decision_shadow is set")
+    for key in ("model_release", "model_release_file"):
+        if c.get(key) is not None:
+            problems.append(key + " is set")
+elif kind != "shadow":
+    problems.append("unknown MM_KIND " + kind)
+elif c.get("private") is not False or c.get("read_only", False) is not False:
+    problems.append("private is not false (a private read-only config runs under mm-readonly@)")
+elif decision is True:
     # Model decision shadow: a release (inline or by file in the run
     # directory) against the account contract it was built for; the service
     # refuses it with any private stream, execution or control socket.
