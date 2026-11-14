@@ -139,6 +139,7 @@ impl Session {
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
     pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
         release.validate()?;
+        self.binding.bind_engine(engine)?;
         if release.artifact.contract_hash.as_ref()
             != Some(&mm_core::joint::controller::fingerprint(
                 &engine.state().config.contract,
@@ -175,6 +176,7 @@ impl Session {
     /// Derive health only from committed facts and proven transport state.
     /// This method never manufactures account reconciliation or posterior state.
     pub fn refresh_health(&self, engine: &mut Engine, now_ns: u64) -> Result<()> {
+        self.binding.bind_engine(engine)?;
         use mm_core::health::{FeedHealth, SystemHealth};
         let state = engine.state();
         let ttl = state
@@ -624,6 +626,7 @@ impl Session {
         receive_ns: u64,
         apply_ns: u64,
     ) -> Result<u64> {
+        self.binding.check_state(engine.state())?;
         let result = self.private_inner(engine, raw, receive_ns, apply_ns);
         if result.is_err() {
             engine.apply(Event::Trip {
@@ -719,6 +722,7 @@ impl Session {
         Ok(seq)
     }
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
+        self.binding.bind_engine(engine)?;
         if private {
             self.last_private_transport_ns = 0;
             engine.apply(Event::Trip {
@@ -732,6 +736,7 @@ impl Session {
     /// The public connection's evidence ends here: the book is invalid until
     /// a fresh snapshot, for `reason`.
     pub fn disconnect_public(&mut self, engine: &mut Engine, reason: &str) -> Result<()> {
+        self.binding.bind_engine(engine)?;
         self.last_public_transport_ns = 0;
         self.market.disconnect();
         engine.apply(Event::BookInvalid {
@@ -758,6 +763,7 @@ impl Session {
         now_ns: u64,
         apply_ns: u64,
     ) -> Result<u64> {
+        self.binding.bind_engine(engine)?;
         let source = if private {
             "private/transport"
         } else {
@@ -802,6 +808,7 @@ impl Session {
         extra: Vec<mm_core::input::Fact>,
         now_ns: u64,
     ) -> Result<u64> {
+        self.binding.bind_engine(engine)?;
         let mut registry = self.fills.clone();
         let (mut facts, external) = registry.facts(&self.binding, engine.state(), evidence)?;
         facts.extend(extra);
@@ -856,6 +863,7 @@ impl Session {
         reason: &str,
         now_ns: u64,
     ) -> Result<bool> {
+        self.binding.bind_engine(engine)?;
         if self.fee_schedule_expired.is_some() {
             return Ok(false);
         }
@@ -917,6 +925,7 @@ impl Session {
         orders: &[crate::private::Order],
     ) -> Result<mm_core::recovery::Report> {
         let snapshot = crate::reconcile::snapshot(&self.binding, engine.state(), coverage, orders)?;
+        self.binding.bind_engine(engine)?;
         engine.apply(Event::Reconciliation(Box::new(snapshot)))?;
         let report = engine
             .state()
@@ -946,6 +955,7 @@ impl Session {
         query_started_ns: u64,
         receive_ns: u64,
     ) -> Result<()> {
+        self.binding.check_state(engine.state())?;
         // Reject impossible response timing before applying the receipt. The
         // query start proves freshness relative to the attempted command;
         // receipt arrival must also be causal and monotone relative to Core.
@@ -971,6 +981,7 @@ impl Session {
         let signature = self
             .signature(engine.state(), &[], Some("receipt"))
             .unwrap_or_else(|e| format!("unquantized:{e}"));
+        self.binding.bind_engine(engine)?;
         engine.apply(Event::Receipt(
             receipt.ok_or("status does not prove command; UNKNOWN retained")?,
         ))?;
@@ -989,7 +1000,7 @@ impl Session {
         command_id: u64,
         response: &crate::rest::Response,
     ) -> Result<Option<String>> {
-        self.binding.check_state(engine.state())?;
+        self.binding.bind_engine(engine)?;
         let intent = engine
             .state()
             .commands
