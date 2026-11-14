@@ -1,6 +1,6 @@
 # Binance USDC 永续做市系统：统一内核设计规范
 
-更新于 2026-11-13。本文规定系统的目标行为与验收条件。实现进度见[实施状态](IMPLEMENTATION_STATUS.md)。
+更新于 2026-11-14。本文规定系统的目标行为与验收条件。实现进度见[实施状态](IMPLEMENTATION_STATUS.md)。
 
 本文是活动项目唯一的架构、数学、风险、经济计量和交付规范，整体替代此前内容，不再采用“后续补充章节覆盖旧章节”的规则。实现进度及复核范围见[实施状态](IMPLEMENTATION_STATUS.md)。
 
@@ -54,7 +54,7 @@
 |---|---|
 | 最终要实现什么、哪些行为禁止 | 本文：1.1运行边界，2–14数学/经济合同，15运行合同 |
 | 完整计算和交付流水线 | 本文16.3计算清单、16.4阶段交接、16.5数据方法、16.6持续改进 |
-| 模块/接口/数据如何衔接 | 本文17.1–17.5；16.2是完整产品交付索引 |
+| 模块/接口/数据如何衔接 | 本文17.1–17.7；16.2是完整产品交付索引 |
 | 任务归属、依赖与认领 | 对应 GitHub issue；流程见[协作要求](../AGENTS.md) |
 | 实现到哪里、还缺什么 | [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) |
 | 如何测试执行故障 | [运行手册的故障矩阵](OPERATIONS.md#执行故障验收矩阵) |
@@ -67,7 +67,7 @@
 
 启动按15.7完成身份、日志、预算、连接及账户恢复；进入运行后依次执行：接收并保留原始时间 → 原子提交canonical事实 → D映射完整观测 → F更新记忆/联合后验（包含无消息推进）→ 按7.5评价有限联合候选 → C按当前事实进行风控与持久准入 → B发送命令 → 回报经同一事实入口更新订单/账本。保护期限可打断普通计算；不得等待行情空闲。停止、故障与会话终点按4.2和15.3/15.7处理，保留未解决状态。
 
-事实只有一个写者；模型不直接改账或发单；adapter不选择经济动作；生产没有训练/研究求解/统计晋级作业。具体接口及拒绝语义见17.3。
+事实只有一个写者；模型不直接改账或发单；adapter不选择经济动作；生产没有训练/研究求解/统计晋级作业。具体接口及拒绝语义见17.5。
 
 ### 1.4 部署范围
 
@@ -1204,13 +1204,61 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 
 实现迁移完成时，一个版本化联合核、一个奖励/边界合同、一个控制入口和一个安全执行内核；旧策略 CLI 及其配置/分派须删除；有限枚举按 §7.1、§7.3 用于离线策略搜索与参考求解，不能成为第二控制入口。旧数据 schema 的读取是证据兼容，不是保留旧策略版本。
 
-### 17.1 代码依赖与生产/离线边界
+### 17.1 三个 crate 的唯一所有权合同
 
-共享核心拥有单位、规则、单写者账本、模型、决策和准入。交易进程经币安 adapter 收取事实、发送已准入的命令。只读诊断复用观测与模型接口，完整模拟复用生产策略入口并独立拥有市场真值和虚拟执行。协议解析并入 adapter，单位类型并入核心；逻辑边界无需额外 crate。输入、输出及失败语义见 §2 与 §17.3。
+crate 是代码所有权与依赖边界，不是把同一算法复制到多个运行环境。每项生产语义只有一个权威实现；独立验证 Oracle 可以另有实现，但只能用于检验，不能获得生产决策权。
 
-### 17.2 模块职责
+| Crate | 必须唯一拥有 | 绝对不得拥有 |
+|---|---|---|
+| `mm-core` | Canonical Book 与唯一事实状态；原子事实提交；订单 FSM；精确账本/财富；WAL、持久准入、fencing 与恢复语义；风险和资源门；Hawkes 增量记忆、联合 Bayesian Filter、QVI/继续价值运行时；唯一 Proposal 及 Core 事件反应器 | Binance API、网络/交易所传输；虚拟市场真值或撮合器；第二套策略/控制器；由 Connector 或 Simulator 管理的平行交易状态 |
+| `exchange-connectors` | Binance WebSocket/REST、鉴权、协议解码/编码、交易所规则与能力映射、原始证据和网络传输、账户/订单/费用查询、真实执行 I/O；启动/连接/关闭及 I/O 生命周期调度；将外部证据送入 Core 并将 Core Effects 送往真实端点的接线 | 自己的经济策略、库存/报价决策、订单账本或订单 FSM、队列后验、Core 风险状态机；把 ACK 当作订单终态；自行推断成交或取消成功 |
+| `mm-sim` | 市场事件生成器、独立虚拟 L3 撮合与隐藏竞争者真值、虚拟交易所账户/网络、历史回放调度、虚拟时钟、故障注入、实验编排与评价 | 生产 QVI、生产订单 FSM、生产库存/账务/风险逻辑、简化版生产策略或第二套 Canonical Book；替 Core 接受 Proposal 并直接改 Core 仓位 |
 
-以下是当前文件到目标职责的映射；重构允许合并/拆分文件，不能复制核心或保留双生产入口。
+依赖方向为 `mm-core` ← `exchange-connectors` ← `mm-sim`；`mm-sim` 可直接依赖 `mm-core` 的公开合同。Core 不依赖任何 connector 或 simulator。Connector 可以被模拟传输复用，但不反向依赖 `mm-sim`。从 `exchange-connectors/src/sim_replay.rs` 一类位置迁移闭环实验时，将市场/实验调度、反事实撮合和评价迁至 `mm-sim`；通用 Session 接线、事实归一化、核心状态推进仍复用既有唯一实现，禁止复制迁移。
+
+### 17.2 One Core：三个运行模式共享完整反应器
+
+跨 Live、Replay、Synthetic 共用对象是完整 Core 事件反应器，而非仅 `decide()` 或 QVI。下列是必须满足的语义接口示意，不声称仓库已有同名 Rust API：
+
+```text
+CoreInput = CanonicalFactBatch | Timer/NoMessageAdvance | CommandResult/PrivateReport
+          | DurableAcknowledgement | RecoveryEvidence | Health/Rule/FeeChange
+Core::step(input) -> CoreEffects
+CoreEffects = state transitions | proposal/rejection | authorized execution request
+            | required query/timer | protection/stop action
+```
+
+Core step 按合同校验并提交事实、更新 Canonical 状态/WAL、推进 Hawkes 与联合后验、评价有限联合动作、执行风险/预算/权限/期限准入，并持久化获准意图。外部环境只决定交付什么证据、命令如何传输、外部如何执行及何时反馈；不能改变 Core 的经济逻辑。WAL、持久确认、超时和恢复也不得因测试模式而绕过；crash/recovery 测试复用真实 WAL 与恢复实现，把磁盘/网络故障作为可控外部输入。
+
+| 模式 | 输入与执行结果 | 禁止的捷径 |
+|---|---|---|
+| Live | Connector 解码 Binance 原始帧并交付规范化事实；Core 产出授权 Effects；Connector 发送获准命令；ACK、成交、撤单回报和账户更新再经同一入口返回 Core | Adapter 选择报价、解释经济状态或自行更新账本；ACK 直接推进订单终态 |
+| 历史 Replay | 原始 Binance 录制按可得时间、连接代次、顺序和缺口调度，经同一 Binance 解码器、同一 Core；原运行复现需要原始私有回报、初态和发布包 | 把聚合历史帧当成未记录的逐笔真值；缺数据时编造成交/回报 |
+| Synthetic | `mm-sim` 虚拟交易所生成市场与协议帧、撮合订单并生成私有回报；尽可能经生产 Adapter 解码，之后进入同一 Core | Simulator 直接接受 Core Proposal 并改 Core 库存，或维护第二个 Core/简化策略 |
+
+反事实回测必须由虚拟交易所根据声明的队列、延迟和市场假设为新策略产生新的成交及回报，不能套用由另一策略产生的历史私有回报。专门的 Core 单测可以直接注入规范化事件，但不能冒充端到端验证。完整 Binance 端到端仿真应尽量生成符合 Binance 协议的公开帧和私有回报并复用生产 Adapter 解码。
+
+模拟器中的 L3 是 `mm-sim` 的隐藏市场真值；`mm-core` Canonical Book 是交易者按实际交付所能观测到的状态。两者不可合并。虚拟交易所可以决定命令何时生效、是否成交、何时回报；撤单是否成功、订单是否仍存在、Core 库存和账务如何变化，只能由 Core 按收到的证据解释并更新。模拟器可拥有自身物理账户用于撮合核算，但它不能替代 Core 账本；两者可独立对账。
+
+### 17.3 架构不变量及测试资格
+
+| 不变量 | 验收要求 |
+|---|---|
+| One Core | 所有交易、回放、模拟的经济动作、订单状态、风险和 Core 账务均由同一个 Core 执行 |
+| One Observation Contract | 规范化事实及观测 schema 不随 Live/Replay/Synthetic 来源改变语义；来源、时钟、epoch、序列和缺口显式保留 |
+| One Execution FSM | 只有 Core 解释执行回报并推进订单 FSM；环境只能产生外部回报 |
+| One Strategy | 只有一个生产 QVI/Proposal 入口；基准策略与独立 Bellman 枚举器仅用于离线比较/Oracle 验证 |
+| One Wealth Contract | 生产账本、Core 仿真账户和离线评价使用 §4 财富定义；交易所/虚拟交易所真值可作为独立核账 Oracle |
+| Strict Dependency Direction | Core 不依赖 Binance 或模拟器；模拟复用 Core 和适配能力，模拟专属代码不污染生产构建 |
+| No Production Shortcuts | 跳过 WAL、风险、期限、后验推进、持久准入或订单回报的测试不得标为完整系统/端到端测试；必须明确其较窄测试范围 |
+
+给定相同初始 Core 状态、冻结模型制品、规范化可见事件及时间顺序与确定性选项，三种运行路径必须产生语义相同的 Core 状态、后验、候选价值、决策、准入和账务。差异只能来自显式外部输入或执行反馈。环境内部的 L3、网络和撮合结果不要求相同，且须作为外部事件留证。
+
+### 17.4 模块职责
+
+重构允许合并/拆分文件，但不得破坏 17.1–17.3 的唯一所有权。当前文件路径不是职责授权；尤其 Connector 的 daemon/driver/session 仅拥有进程与 I/O 生命周期调度，不能拥有 Canonical State 或交易状态转换。
+
+
 
 | 当前代码区域 | 唯一目标职责 / 关键禁止项 |
 |---|---|
@@ -1218,12 +1266,13 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 | connector `auth/rest/network`、Binance 协议解析与适配器 | 协议认证/传输/错误映射；不直接更新账本或自行重试不明变更 |
 | connector `instrument/market/private` | 合约校验和公共/私有协议事实；原文/时间/序列完整，不伪造统一全序 |
 | connector `account/history/history_facts/reconcile/execution/service` | 账户/订单/费用/历史及命令编码、证据归一化；活动单与历史完整性分离 |
-| connector `daemon/driver/session/stream/broker` | 单写者、异步工作、预算门、时间与期限、公平调度和生产接线 |
-| connector `bootstrap/auto_recovery/watchdog/control` | 保守启动、恢复/独立接管/权限收敛/停机；不得制造未验证许可 |
-| connector `observation_bridge` | 从已提交canonical事实映射联合标签与支持域；不维护第二本盘口 |
-| core `input/facts/engine/status` | 原子事实/游标/状态提交及可检查状态 |
+| connector `daemon/driver/session/stream/broker` | 进程生命周期、I/O 工作、时间源接线、公平 I/O 调度及生产连接；Core 单写者事件循环由 Core 拥有，外部写入经 Core 输入队列/接口串行化 |
+| connector `bootstrap/auto_recovery/watchdog/control` | 连接启动、真实账户/规则证据收集、将恢复证据送入 Core、外部独立保护接管/权限收敛/停机执行；不能自行恢复或改写 Core 账本/订单 FSM |
+| connector `observation_bridge` | 从 Core 已提交 canonical 事实映射联合标签与支持域；不拥有 Canonical Book |
+| core `input/facts/engine/status` | 原子事实/游标/唯一状态提交、Core step及可检查状态 |
 | core `contracts/risk/orders/ledger/safety/actions` | 精确财富、硬风险、命令/订单FSM和独立应急；经济动作选择仍唯一 |
-| core `journal/request_budget/service/fencing/handoff/recovery` | 持久门、预算、独占发送、完整恢复和重放；不依赖具体交易所 |
+| core `journal/request_budget/service/fencing/handoff/recovery` | 持久门、预算状态、独占发送许可、完整恢复和重放；不依赖具体交易所 |
+| `mm-sim` | 独立市场真值、虚拟执行/账户/网络、时钟/故障和实验编排；所有 Core 决策与状态通过 Core 公共合同 |
 | core `joint::{observed_training, compile, qvi, numeric, evidence, job}`；connector `release_calibration` 与 CLI `calibrate-release` / `build-release` / `verify-release` | 一个离线拟合编排和正式发布链；`core-model job` 负责评分/诊断/参考，不能在实盘反应器做全域求解 |
 | core `joint` 中过程/过滤、控制/继续价值/缓存/证书及engine决策路径 | 固定发布模型的增量信念和有限候选；统一奖励/误差/风控检查 |
 | tests、CI、依赖清单/lockfile、README/示例/状态 | 独立一致性/故障/模拟接口/工程检查 |
@@ -1231,7 +1280,7 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 
 共享接口的修改与审核流程见[协作要求](../AGENTS.md)。
 
-### 17.3 公共接口的输入输出与失败合同
+### 17.5 公共接口的输入输出与失败合同
 
 接口方法名、Rust泛型/动态分派及DTO字段由A发布草案并与B/C/D/F冻结；以下语义是强制要求，不能由某adapter局部改写。此处不宣称trait已经实现。
 
@@ -1249,13 +1298,13 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 
 故障至少区分：无效配置/不支持能力、协议/序列、认证/权限、限流/地域限制、过期/时钟、传输未发送、结果不明、明确业务拒绝、历史不完整、存储损坏、模型越域及硬风险拒绝。可以在边界保留原始诊断字符串，但核心恢复/重试决策依赖类型和证据，不能依赖任意错误文字前缀。未知错误默认不授予风险，不自动切环境或重发订单。具体错误enum和官方code映射是A/B的必需产物。
 
-### 17.4 数据、制品和确定性合同
+### 17.6 数据、制品和确定性合同
 
 公共/私有raw记录→规范化Frame→已提交事实→联合观测/后验→Proposal→持久命令→发送与回报→账本形成有版本的证据链。Frame最少绑定市场身份、来源及epoch/游标、receive、raw hash、原子facts；apply时间和证据引用可独立审计。数值观测不替代精确记账，mark/reference/可执行深度各有身份，重复及乱序按来源规则处理。
 
 规则/能力/费用/预算manifest、模型/继续价值包、运行配置、WAL/checkpoint及离线报告是不同schema，分别有版本/兼容策略/大小界。发布包不包含运行缓存或私钥；checkpoint不是交易所账户真相。相同已发布语义、初始状态、规范化输入和确定性选项应产生相同候选选择/风险/FSM/账务；实时期限导致的降级必须记录，不把非确定运行计数混入语义hash。
 
-### 17.5 设计到验收的追溯
+### 17.7 设计到验收的追溯
 
 设计第2–3节→A/B/D的依赖/单位/同合同及模拟接口测试；第4、13节→C/F的财富、命令前缀和路径风险；第5–8节→D/F的生成/似然/过滤/控制/误差和缓存反例；第9–14节→F/G的离线证据/费用/容量；第15节→B/C/E/G的网络、调度、预算、恢复、接管、持久化、权限及运维。完整清单见16.2，具体故障矩阵见 [运行手册的故障矩阵](OPERATIONS.md#执行故障验收矩阵)。
 
