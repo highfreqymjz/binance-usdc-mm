@@ -145,8 +145,10 @@ fn wal_bytes(dir: &Path, name: &str) -> u64 {
 }
 
 pub(crate) fn run(records: u64, edit: impl FnOnce(&mut serde_json::Value)) -> Measured {
-    let mut v: serde_json::Value =
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../archive/kraken/examples/kraken-service.json"
+    ))
+    .unwrap();
     let t = tempfile::tempdir().unwrap();
     v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
     v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();

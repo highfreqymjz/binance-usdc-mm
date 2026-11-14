@@ -183,7 +183,7 @@ fn hot_cold_disabled_and_deserialized_artifacts_have_identical_proposals() {
     assert_eq!(fingerprint(&cold).unwrap(), fingerprint(&hot).unwrap());
     let serialized = serde_json::to_value(&artifact).unwrap();
     assert!(serialized.get("value_cache").is_none());
-    let mut restored: Artifact = serde_json::from_value(serialized).unwrap();
+    let restored: Artifact = serde_json::from_value(serialized).unwrap();
     assert!(restored.value_cache.is_none());
     assert_eq!(
         fingerprint(&restored.propose(&engine, &delivered, 0).unwrap()).unwrap(),
@@ -214,7 +214,7 @@ fn hot_cache_does_not_bypass_missing_health_or_risk_contract() {
     assert!(cold_error.contains("account reconciliation missing"));
     // With unknown value errors the risk-increasing post is never chosen:
     // the decision gate falls back to the baseline.
-    let (mut artifact, engine, delivered) = fixture(true);
+    let (artifact, engine, delivered) = fixture(true);
     assert!(artifact.has_unknown_value_error());
     let proposal = artifact.propose(&engine, &delivered, 0).unwrap();
     assert!(matches!(&proposal.decision.choice, Choice::Wait(id) if id == "keep"));

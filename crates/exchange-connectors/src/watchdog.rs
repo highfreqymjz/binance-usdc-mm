@@ -159,9 +159,10 @@ mod tests {
     fn a_stop_while_waiting_for_the_lease_ends_without_a_takeover() {
         use mm_core::handoff::MonotonicClock;
         let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-demo-execution.json"))
-                .unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-demo-execution.json"
+        ))
+        .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();

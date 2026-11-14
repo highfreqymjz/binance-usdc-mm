@@ -2948,8 +2948,10 @@ pub fn shutdown_is_clean(
 mod shutdown_tests {
     #[test]
     fn funded_shutdown_requires_fresh_complete_account_evidence_and_no_worker() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let mut state = mm_core::engine::State::new(config).unwrap();
         assert!(super::shutdown_is_flat(&state));
@@ -2995,7 +2997,10 @@ mod safe_exit_tests {
 
     /// The checked-in execution example (`archive/kraken/examples/kraken-demo-execution.json`).
     pub(super) fn demo_execution() -> super::ConfigFile {
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-demo-execution.json")).unwrap()
+        serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-demo-execution.json"
+        ))
+        .unwrap()
     }
 
     fn execution(health_ttl_ms: u64, emergency_only: bool) -> super::ConfigFile {
@@ -3029,9 +3034,10 @@ mod safe_exit_tests {
         let refused = super::validate_execution_freshness(execution, Some(fresh + 1)).unwrap_err();
         assert!(refused.contains("maximum_market_age_ns"), "{refused}");
         // The example release build allows 60 s: refused with execution.
-        let build: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/release-build-kraken.json"))
-                .unwrap();
+        let build: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/release-build-kraken.json"
+        ))
+        .unwrap();
         let age = build["maximum_market_age_ns"].as_u64().unwrap();
         assert!(super::validate_execution_freshness(execution, Some(age)).is_err());
     }
@@ -3055,8 +3061,10 @@ mod safe_exit_tests {
     /// refused as well.
     #[test]
     fn deadman_renewals_must_fit_half_the_request_budget() {
-        let service: super::ConfigFile =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let service: super::ConfigFile = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let mut core = service.core.clone();
         assert_eq!(core.safety_policy.renewal_interval_ms, Some(3_300));
         super::deadman_request_load(&core).unwrap();
@@ -3352,9 +3360,10 @@ mod stop_tests {
     #[test]
     fn a_stop_keeps_its_own_shutdown_halt_through_a_reconciliation() {
         for stopping in [false, true] {
-            let config: ConfigFile =
-                serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json"))
-                    .unwrap();
+            let config: ConfigFile = serde_json::from_str(include_str!(
+                "../../../archive/kraken/examples/kraken-service.json"
+            ))
+            .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let mut engine = Engine::create(
                 &dir.path().join("core.wal"),
@@ -3434,8 +3443,10 @@ mod evidence_barrier_tests {
     #[test]
     fn every_core_fsync_first_makes_pending_evidence_durable() {
         let t = tempfile::tempdir().unwrap();
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let config: mm_core::engine::Config = serde_json::from_value(v["core"].clone()).unwrap();
         let core = t.path().join("core.wal");
         let raw = t.path().join("raw.wal");
@@ -3470,7 +3481,10 @@ mod stream_config_tests {
     //! ticker period and far shorter than the ping interval, so reference,
     //! trade and book health flapped on a quiet but live connection.
     fn example() -> serde_json::Value {
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap()
+        serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap()
     }
     fn config(v: serde_json::Value) -> super::ConfigFile {
         serde_json::from_value(v).unwrap()
@@ -3788,8 +3802,10 @@ mod public_restart_tests {
         script: Script,
         edit: impl FnOnce(&mut serde_json::Value),
     ) -> crate::Result<super::Report> {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         edit(&mut v);
         let t = tempfile::tempdir().unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
@@ -3823,8 +3839,10 @@ mod public_restart_tests {
 
     /// Public-only service whose WALs are kept for inspection.
     fn serve_in(dir: &std::path::Path, script: Script) -> crate::Result<super::Report> {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();
@@ -3853,8 +3871,10 @@ mod public_restart_tests {
     #[test]
     fn a_stop_signal_takes_the_stop_file_path_and_writes_stopped() {
         let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -3923,9 +3943,10 @@ mod public_restart_tests {
     fn a_stop_requested_during_startup_opens_nothing_and_writes_an_unclean_stop() {
         use std::sync::atomic::Ordering;
         let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-demo-execution.json"))
-                .unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-demo-execution.json"
+        ))
+        .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -4022,8 +4043,10 @@ mod public_restart_tests {
     #[test]
     fn segmented_wals_rotate_archive_evidence_and_resume() {
         let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -4081,8 +4104,10 @@ mod public_restart_tests {
         dir: &std::path::Path,
         edit: impl FnOnce(&mut serde_json::Value),
     ) -> super::ConfigFile {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();
@@ -4947,8 +4972,10 @@ mod public_restart_tests {
     #[test]
     fn a_core_wal_at_its_reserve_stops_public_observation_without_resubscribing() {
         let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -5171,8 +5198,10 @@ mod overload_tests {
     }
 
     fn serve(script: Script, edit: impl FnOnce(&mut serde_json::Value)) -> Run {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         v["core_wal"] = dir.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.path().join("raw.wal").to_str().unwrap().into();
@@ -5196,8 +5225,10 @@ mod overload_tests {
         exit: Box<dyn super::StopExit>,
         dir: tempfile::TempDir,
     ) -> Run {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         v["core_wal"] = dir.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.path().join("stop").to_str().unwrap().into();
@@ -5404,9 +5435,10 @@ mod overload_tests {
                 Ok(())
             },
             |v| {
-                let example: serde_json::Value =
-                    serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json"))
-                        .unwrap();
+                let example: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../../archive/kraken/examples/kraken-service.json"
+                ))
+                .unwrap();
                 // The example's queue and group commit, not the flood setup.
                 v["queue_capacity"] = example["queue_capacity"].clone();
                 v["wal_group_commit"] = example["wal_group_commit"].clone();
@@ -5705,8 +5737,10 @@ mod cooldown_clear_tests {
     use mm_core::engine::{Engine, Event};
 
     fn config(dir: &std::path::Path) -> ConfigFile {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();
@@ -5948,14 +5982,17 @@ mod release_file_tests {
     #[test]
     fn a_release_file_is_loaded_only_with_its_hash() {
         let dir = tempfile::tempdir().unwrap();
-        let build: crate::observation_bridge::ReleaseBuild =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/release-build-kraken.json"))
-                .unwrap();
+        let build: crate::observation_bridge::ReleaseBuild = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/release-build-kraken.json"
+        ))
+        .unwrap();
         let release = serde_json::to_vec(&build.build().unwrap()).unwrap();
         let release_path = dir.path().join("release.json");
         std::fs::write(&release_path, &release).unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-shadow.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-shadow.json"
+        ))
+        .unwrap();
         let write = |v: &serde_json::Value| {
             let p = dir.path().join("config.json");
             std::fs::write(&p, serde_json::to_vec(v).unwrap()).unwrap();

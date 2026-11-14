@@ -256,7 +256,8 @@ impl Session {
         let artifact = engine
             .state()
             .continuous
-            .clone()
+            .as_deref()
+            .cloned()
             .ok_or("decision shadow needs an installed model release")?;
         self.shadow = Some(std::sync::Arc::new(std::sync::Mutex::new(DecisionShadow {
             artifact,
@@ -1276,8 +1277,10 @@ mod health_replay_tests {
 
     #[test]
     fn health_logged_on_change_replays_to_the_per_frame_state() {
-        let config: ConfigFile =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let config: ConfigFile = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let run = |name: &str, kernel_health: bool| {
             let path = dir.path().join(name);
@@ -1342,8 +1345,10 @@ mod reconcile_clear_tests {
     /// passed and that did not latch the halt itself); never by default.
     #[test]
     fn the_clock_halt_is_cleared_only_where_the_driver_allows_it() {
-        let config: ConfigFile =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let config: ConfigFile = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::create(
             &dir.path().join("core.wal"),

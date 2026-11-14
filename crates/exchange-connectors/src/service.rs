@@ -642,8 +642,10 @@ mod async_tests {
     use super::*;
     #[test]
     fn pending_read_poll_is_nonblocking_and_does_not_admit_again() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -761,8 +763,10 @@ mod async_tests {
     /// durable: the worker finds them on disk.
     #[test]
     fn a_staged_read_starts_only_after_its_attempt_is_on_disk() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wal");

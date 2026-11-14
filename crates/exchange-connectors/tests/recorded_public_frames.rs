@@ -17,8 +17,9 @@ use std::collections::BTreeMap;
 /// Bids and asks, ascending price.
 type Ladders = (Vec<(i64, i64)>, Vec<(i64, i64)>);
 
-const KRAKEN: &str =
-    include_str!("../../../archive/kraken/recorded/kf-20261113-01-r1794533385-PF_XMRUSD-excerpt.ndjson");
+const KRAKEN: &str = include_str!(
+    "../../../archive/kraken/recorded/kf-20261113-01-r1794533385-PF_XMRUSD-excerpt.ndjson"
+);
 const BINANCE: &str =
     include_str!("fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson");
 

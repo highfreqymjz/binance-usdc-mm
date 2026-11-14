@@ -462,7 +462,11 @@ fn cli_replays_both_archives_and_preserves_raw_hashes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let t = tempfile::tempdir().unwrap();
     for (venue, symbol) in [("kraken", "PF_XBTUSD"), ("binance", "BTCUSDC")] {
-        let examples = if venue == "binance" { "examples" } else { "archive/kraken/examples" };
+        let examples = if venue == "binance" {
+            "examples"
+        } else {
+            "archive/kraken/examples"
+        };
         let out = t.path().join(format!("{venue}.ndjson"));
         let run = || {
             std::process::Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
@@ -698,9 +702,10 @@ fn order_not_found_never_confirms_rejection() {
 #[test]
 fn service_stop_and_resume_keep_account_locked_without_network() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut c: daemon::ConfigFile =
-        serde_json::from_slice(&std::fs::read(root.join("archive/kraken/examples/kraken-service.json")).unwrap())
-            .unwrap();
+    let mut c: daemon::ConfigFile = serde_json::from_slice(
+        &std::fs::read(root.join("archive/kraken/examples/kraken-service.json")).unwrap(),
+    )
+    .unwrap();
     let t = tempfile::tempdir().unwrap();
     c.core_wal = t.path().join("core.wal");
     c.evidence_wal = t.path().join("raw.wal");

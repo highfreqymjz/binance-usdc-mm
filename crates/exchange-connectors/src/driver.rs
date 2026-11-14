@@ -1702,8 +1702,10 @@ pub(crate) fn refuse_while_cooling_down(
 mod readiness_tests {
     #[test]
     fn explicit_missing_expired_or_invalid_feed_cannot_use_old_valid_book() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let mut state = mm_core::engine::State::new(config).unwrap();
         state.book.invalid = None;

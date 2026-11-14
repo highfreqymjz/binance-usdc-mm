@@ -17,8 +17,10 @@ fn value(file: &str, name: &str) -> String {
         })
         .unwrap_or_else(|| panic!("fixture value {name}"))
 }
-const INPUTS: &str = include_str!("../../../archive/kraken/protocol/signing/futures_rest_authent_inputs.txt");
-const CHALLENGE: &str = include_str!("../../../archive/kraken/protocol/signing/kraken_cli_sign_challenge.txt");
+const INPUTS: &str =
+    include_str!("../../../archive/kraken/protocol/signing/futures_rest_authent_inputs.txt");
+const CHALLENGE: &str =
+    include_str!("../../../archive/kraken/protocol/signing/kraken_cli_sign_challenge.txt");
 
 /// Our own secret: base64 of the bytes 0..64.
 const SECRET: &[u8] =

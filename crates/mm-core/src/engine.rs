@@ -2536,9 +2536,7 @@ impl State {
                 }
                 self.check_delivered(received, *now_ns)?;
                 let artifact = self.continuous.as_ref().ok_or("observed model missing")?;
-                if model_hash != &artifact.model_hash()?
-                    || *now_ns >= artifact.expires_ns
-                {
+                if model_hash != &artifact.model_hash()? || *now_ns >= artifact.expires_ns {
                     return Err("observed prior model identity or expiry mismatch".into());
                 }
                 artifact.model.probabilities(initial)?;

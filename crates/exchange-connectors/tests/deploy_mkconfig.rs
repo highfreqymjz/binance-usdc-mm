@@ -13,7 +13,11 @@ fn root() -> std::path::PathBuf {
 }
 
 fn mkconfig(venue: &str, symbol: &str, instruments: &Path, out: &Path) -> daemon::ConfigFile {
-    let examples = if venue == "binance" { "examples" } else { "archive/kraken/examples" };
+    let examples = if venue == "binance" {
+        "examples"
+    } else {
+        "archive/kraken/examples"
+    };
     let example = root().join(examples).join(format!("{venue}-shadow.json"));
     let status = Command::new("python3")
         .arg("-I")

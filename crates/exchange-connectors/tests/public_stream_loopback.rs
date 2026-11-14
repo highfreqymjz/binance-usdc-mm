@@ -251,8 +251,10 @@ fn burst_is_drained_in_bounded_time_and_startup_frames_do_not_restart() {
     assert!(last.0.receive_ns - first_delta.0.receive_ns < 1_000_000_000);
 
     // Fed to a session in order, no record meets the daemon's restart condition.
-    let service: Value =
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+    let service: Value = serde_json::from_str(include_str!(
+        "../../../archive/kraken/examples/kraken-service.json"
+    ))
+    .unwrap();
     let binding: Binding = serde_json::from_value(service["binding"].clone()).unwrap();
     let config: Config = serde_json::from_value(service["core"].clone()).unwrap();
     let dir = tempfile::tempdir().unwrap();

@@ -96,8 +96,10 @@ fn standing_halt_file_refuses_query_capture_serve_and_watchdog() {
 
     // The service derives its state directory from core_wal and must refuse
     // before creating either WAL.
-    let mut config: serde_json::Value =
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../archive/kraken/examples/kraken-service.json"
+    ))
+    .unwrap();
     for (key, name) in [
         ("core_wal", "core.wal"),
         ("evidence_wal", "evidence.wal"),
@@ -145,8 +147,10 @@ fn standing_halt_file_refuses_query_capture_serve_and_watchdog() {
 #[test]
 fn serve_under_environment_proxy_is_refused_before_wal_creation() {
     let state = tempfile::tempdir().unwrap();
-    let mut config: serde_json::Value =
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../archive/kraken/examples/kraken-service.json"
+    ))
+    .unwrap();
     for (key, name) in [
         ("core_wal", "core.wal"),
         ("evidence_wal", "evidence.wal"),

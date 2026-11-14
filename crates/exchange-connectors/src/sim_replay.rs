@@ -258,7 +258,15 @@ impl Venue {
         let k = (at + self.report_ns, self.next());
         self.reports.insert(k, report);
     }
-    fn book_fill(&mut self, at: u64, order_id: u64, side: i8, price: i64, quantity: i64, maker: bool) {
+    fn book_fill(
+        &mut self,
+        at: u64,
+        order_id: u64,
+        side: i8,
+        price: i64,
+        quantity: i64,
+        maker: bool,
+    ) {
         let fee = self.money.fee(
             price,
             quantity,
@@ -306,7 +314,15 @@ impl Venue {
             self.apply_arrival(t, arrival, book);
         }
     }
-    fn receipt(&mut self, at: u64, command_id: u64, accepted: bool, total: i64, filled: i64, terminal: bool) {
+    fn receipt(
+        &mut self,
+        at: u64,
+        command_id: u64,
+        accepted: bool,
+        total: i64,
+        filled: i64,
+        terminal: bool,
+    ) {
         self.report(
             at,
             Report::Receipt(Receipt {
@@ -448,7 +464,11 @@ impl Venue {
             if r.side != -taker {
                 continue;
             }
-            let through = if r.side > 0 { price < r.price } else { price > r.price };
+            let through = if r.side > 0 {
+                price < r.price
+            } else {
+                price > r.price
+            };
             let remaining = r.total - r.filled;
             let q = if through {
                 remaining
@@ -535,7 +555,12 @@ fn mid2(book: &mm_core::facts::Book) -> Option<i64> {
 
 /// Close `position` by sweeping `book` with the taker fee; money atoms
 /// received (negative: paid), and whether the visible depth covered it.
-fn liquidation(book: &mm_core::facts::Book, money: Money, position: i64, taker: i64) -> (i128, bool) {
+fn liquidation(
+    book: &mm_core::facts::Book,
+    money: Money,
+    position: i64,
+    taker: i64,
+) -> (i128, bool) {
     if position == 0 {
         return (0, true);
     }
@@ -710,7 +735,12 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
 }
 
 impl ReleaseState {
-    fn new(binding: Binding, config: Config, release: ModelRelease, dir: &std::path::Path) -> Result<Self> {
+    fn new(
+        binding: Binding,
+        config: Config,
+        release: ModelRelease,
+        dir: &std::path::Path,
+    ) -> Result<Self> {
         std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let guard = tempdir::Dir(dir.to_path_buf());
         let mut engine = Engine::create(&dir.join("core.wal"), config, 1 << 26)?;
@@ -781,7 +811,8 @@ impl ReleaseState {
             orders: vec![],
             evidence_hash: crate::hash(b"sim-replay: empty account at start"),
         };
-        self.engine.apply(Event::Reconciliation(Box::new(snapshot)))?;
+        self.engine
+            .apply(Event::Reconciliation(Box::new(snapshot)))?;
         Ok(())
     }
     fn private_frame(&mut self, now: u64, facts: Vec<Fact>) -> Result<u64> {
@@ -802,7 +833,8 @@ impl ReleaseState {
             continuous: None,
         };
         let seq = self.session.canonical(&mut self.engine, frame, now)?;
-        self.session.transport_at(&mut self.engine, true, now, now)?;
+        self.session
+            .transport_at(&mut self.engine, true, now, now)?;
         Ok(seq)
     }
     fn health(&mut self, now: u64) -> Result<()> {
@@ -871,7 +903,12 @@ impl ReleaseState {
 
 /// Run every scheduled task the engine has at `now` that the replay can
 /// serve; submitted commands go to `venue`.
-fn service(r: &mut ReleaseState, venue: &mut Venue, clock: &mut Clock, commands: &mut BTreeMap<String, u64>) -> Result<()> {
+fn service(
+    r: &mut ReleaseState,
+    venue: &mut Venue,
+    clock: &mut Clock,
+    commands: &mut BTreeMap<String, u64>,
+) -> Result<()> {
     let mut last_decide = false;
     for _ in 0..32 {
         let now = clock.now;
@@ -901,16 +938,23 @@ fn service(r: &mut ReleaseState, venue: &mut Venue, clock: &mut Clock, commands:
             },
         };
         let name = format!("{work:?}");
-        count(&mut r.stats.work, name.split([' ', '{', '(']).next().unwrap_or(""));
+        count(
+            &mut r.stats.work,
+            name.split([' ', '{', '(']).next().unwrap_or(""),
+        );
         match work {
             Work::Submit { command_id } => {
-                let command = match r.engine.take_command(command_id, now, ReleaseState::accounting(now)) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        count(&mut r.stats.refused, &format!("take_command: {e}"));
-                        return Ok(());
-                    }
-                };
+                let command =
+                    match r
+                        .engine
+                        .take_command(command_id, now, ReleaseState::accounting(now))
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            count(&mut r.stats.refused, &format!("take_command: {e}"));
+                            return Ok(());
+                        }
+                    };
                 let lot = r.engine.state().config.contract.units().lot;
                 let tick = r.engine.state().config.contract.units().tick;
                 let arrival = match command.action {
@@ -959,9 +1003,12 @@ fn service(r: &mut ReleaseState, venue: &mut Venue, clock: &mut Clock, commands:
                 clock.tick();
             }
             Work::RefreshHealth => {
-                if r.engine.state().commands.values().any(|c| {
-                    matches!(c.status, CommandStatus::Attempted | CommandStatus::Unknown)
-                }) {
+                if r.engine
+                    .state()
+                    .commands
+                    .values()
+                    .any(|c| matches!(c.status, CommandStatus::Attempted | CommandStatus::Unknown))
+                {
                     return Ok(());
                 }
                 if let Err(e) = r.health(now) {
@@ -1045,7 +1092,13 @@ impl Clock {
 }
 
 /// Deliver the release's due reports through the session's canonical entry.
-fn deliver_release(r: &mut ReleaseState, venue: &mut Venue, clock: &mut Clock, until: u64, commands: &mut BTreeMap<String, u64>) -> Result<()> {
+fn deliver_release(
+    r: &mut ReleaseState,
+    venue: &mut Venue,
+    clock: &mut Clock,
+    until: u64,
+    commands: &mut BTreeMap<String, u64>,
+) -> Result<()> {
     loop {
         let Some(t) = venue.next_event() else { break };
         if t > until {
@@ -1100,9 +1153,7 @@ fn deliver_fixed(f: &mut Fixed, venue: &mut Venue, book: &mm_core::facts::Book, 
         venue.arrive(t, book);
         for (_, report) in venue.due(t) {
             match report {
-                Report::Fill {
-                    side, quantity, ..
-                } => f.position += i64::from(side) * quantity,
+                Report::Fill { side, quantity, .. } => f.position += i64::from(side) * quantity,
                 Report::Receipt(receipt) => {
                     if receipt.terminal || !receipt.accepted {
                         for s in &mut f.side {
@@ -1120,11 +1171,21 @@ fn deliver_fixed(f: &mut Fixed, venue: &mut Venue, book: &mm_core::facts::Book, 
 /// The fixed-spread rule: one order per side at the touch while the
 /// inventory has room; an order no longer at the touch is cancelled.
 /// Commands carry the order id as their id.
-fn fixed_rule(f: &mut Fixed, venue: &mut Venue, book: &mm_core::facts::Book, now: u64, lots: i64, max_inventory: i64, commands: &mut BTreeMap<String, u64>) {
+fn fixed_rule(
+    f: &mut Fixed,
+    venue: &mut Venue,
+    book: &mm_core::facts::Book,
+    now: u64,
+    lots: i64,
+    max_inventory: i64,
+    commands: &mut BTreeMap<String, u64>,
+) {
     if book.invalid.is_some() {
         return;
     }
-    let (Some((&bid, _)), Some((&ask, _))) = (book.bids.last_key_value(), book.asks.first_key_value()) else {
+    let (Some((&bid, _)), Some((&ask, _))) =
+        (book.bids.last_key_value(), book.asks.first_key_value())
+    else {
         return;
     };
     // Fills not yet reported cannot be known; the venue's resting set is not read.
@@ -1290,7 +1351,9 @@ pub fn run(
             break;
         };
         match record {
-            Record::Public { raw, receive_ns, .. } => {
+            Record::Public {
+                raw, receive_ns, ..
+            } => {
                 public_records += 1;
                 let t = receive_ns;
                 last_t = t;
@@ -1304,7 +1367,11 @@ pub fn run(
                     last_valid_book = Some(book.clone());
                 }
                 // A new public trade (one aggregate trade per frame).
-                let trade = market_engine.state().last_public_trade.clone().filter(|p| p.trade_id > last_trade);
+                let trade = market_engine
+                    .state()
+                    .last_public_trade
+                    .clone()
+                    .filter(|p| p.trade_id > last_trade);
                 let trade = trade.map(|p| {
                     last_trade = p.trade_id;
                     let quantity = binance_protocol::AggTrade::parse(&raw)
@@ -1328,7 +1395,13 @@ pub fn run(
                         .get_or_insert_with(|| Tracker::new(start_t, options.block_ms * 1_000_000));
                     match &mut run.kind {
                         Kind::Release(r) => {
-                            deliver_release(r, &mut run.venue, clock, t.saturating_sub(1), &mut run.commands)?;
+                            deliver_release(
+                                r,
+                                &mut run.venue,
+                                clock,
+                                t.saturating_sub(1),
+                                &mut run.commands,
+                            )?;
                             let now = clock.at(t);
                             // The private connection's keepalive (the
                             // service's user-data stream stays open).
@@ -1338,7 +1411,8 @@ pub fn run(
                             }
                             service(r, &mut run.venue, clock, &mut run.commands)?;
                             let now = clock.at(now);
-                            let before = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
+                            let before =
+                                r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                             if let Err(e) = r.session.public_at(&mut r.engine, &raw, now, now) {
                                 count(&mut r.stats.refused, &format!("public: {e}"));
                             }
@@ -1347,7 +1421,9 @@ pub fn run(
                                 r.stats.decisions += 1;
                                 r.note_decision();
                             }
-                            if r.stats.fault_after_s.is_none() && r.engine.state().model_fault.is_some() {
+                            if r.stats.fault_after_s.is_none()
+                                && r.engine.state().model_fault.is_some()
+                            {
                                 r.stats.fault_after_s = Some((now - start_t) as f64 * 1e-9);
                             }
                             let own_book = r.engine.state().book.clone();
@@ -1365,7 +1441,15 @@ pub fn run(
                                 run.venue.trade(t, taker, price, q);
                             }
                             run.venue.cross(t, &book);
-                            fixed_rule(f, &mut run.venue, &book, t, fixed_lots, fixed_max, &mut run.commands);
+                            fixed_rule(
+                                f,
+                                &mut run.venue,
+                                &book,
+                                t,
+                                fixed_lots,
+                                fixed_max,
+                                &mut run.commands,
+                            );
                             tracker.observe(t, &run.venue, mid2(&book), lot, usdc);
                         }
                     }
@@ -1379,7 +1463,9 @@ pub fn run(
                     }
                 }
             }
-            Record::MarketGap { reason, .. } => count(&mut market_refused, &format!("market_gap_{reason}")),
+            Record::MarketGap { reason, .. } => {
+                count(&mut market_refused, &format!("market_gap_{reason}"))
+            }
         }
     }
     let start = start.ok_or("empty recording")?;
@@ -1388,12 +1474,19 @@ pub fn run(
     for run in &mut runs {
         // Reports still in flight reach the venue's account already; the
         // position is the venue's.
-        let tracker = run.tracker.get_or_insert_with(|| Tracker::new(start, options.block_ms * 1_000_000));
+        let tracker = run
+            .tracker
+            .get_or_insert_with(|| Tracker::new(start, options.block_ms * 1_000_000));
         let m2 = mid2(&close_book);
         tracker.observe(last_t, &run.venue, m2, lot, usdc);
         *tracker.time_at.entry(tracker.last_pos).or_default() += last_t - tracker.last_t;
         let before = run.venue.wealth(m2).unwrap_or(0);
-        let (close, covered) = liquidation(&close_book, money, run.venue.position, options.taker_fee_millibp);
+        let (close, covered) = liquidation(
+            &close_book,
+            money,
+            run.venue.position,
+            options.taker_fee_millibp,
+        );
         let marked_close = close + money.notional(m2.unwrap_or(0), run.venue.position) / -2;
         let net = run.venue.cash + close;
         let mut blocks = tracker.blocks.clone();
@@ -1471,15 +1564,22 @@ pub fn run(
             ("fixed_spread", "no_trade"),
         ];
         for (a, b) in pairs {
-            let (Some(ra), Some(rb)) = (find(a), find(b)) else { continue };
+            let (Some(ra), Some(rb)) = (find(a), find(b)) else {
+                continue;
+            };
             let n = ra.blocks.len().min(rb.blocks.len());
             let diff: Vec<f64> = (0..n).map(|i| ra.blocks[i] - rb.blocks[i]).collect();
             let mean = diff.iter().sum::<f64>() / n.max(1) as f64;
             let mut by = BTreeMap::new();
             let mut widest: Option<(f64, f64)> = None;
             for &l in &options.bootstrap_block_lengths {
-                let ci = crate::passive_replay::circular_block_bootstrap_95(&diff, l, options.bootstrap, options.seed)
-                    .map(|(lo, hi)| (lo * blocks_per_hour, hi * blocks_per_hour));
+                let ci = crate::passive_replay::circular_block_bootstrap_95(
+                    &diff,
+                    l,
+                    options.bootstrap,
+                    options.seed,
+                )
+                .map(|(lo, hi)| (lo * blocks_per_hour, hi * blocks_per_hour));
                 if let Some((lo, hi)) = ci {
                     widest = Some(match widest {
                         Some((a, b)) if b - a >= hi - lo => (a, b),
@@ -1567,13 +1667,16 @@ mod tests {
     }
     const MS: u64 = 1_000_000;
     fn post(v: &mut Venue, b: &mm_core::facts::Book, side: i8, price: i64) {
-        v.submit(0, Arrival::Post {
-            command_id: 1,
-            order_id: 1,
-            side,
-            price,
-            total: 2,
-        });
+        v.submit(
+            0,
+            Arrival::Post {
+                command_id: 1,
+                order_id: 1,
+                side,
+                price,
+                total: 2,
+            },
+        );
         v.arrive(MS, b);
     }
 
@@ -1607,10 +1710,13 @@ mod tests {
         let b = book();
         let mut v = venue(QueueBound::Front);
         post(&mut v, &b, -1, 10_000);
-        v.submit(MS, Arrival::Cancel {
-            command_id: 2,
-            order_id: 1,
-        });
+        v.submit(
+            MS,
+            Arrival::Cancel {
+                command_id: 2,
+                order_id: 1,
+            },
+        );
         v.trade(MS + MS / 2, 1, 10_000, 5);
         v.arrive(3 * MS, &b);
         assert_eq!(v.position, -2);

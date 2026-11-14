@@ -561,8 +561,10 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let config = config(t.path());
         let (alerts, guard) = start(&config, "kraken", "PF_XBTUSD").unwrap();
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../archive/kraken/examples/kraken-service.json"
+        ))
+        .unwrap();
         let core = serde_json::from_value(fixture["core"].clone()).unwrap();
         let mut state = mm_core::engine::State::new(core).unwrap();
         let mut watch = Watch::default();
