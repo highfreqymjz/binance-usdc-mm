@@ -39,7 +39,7 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 
 [dev-dependencies]
 tempfile = "3"
-# Loopback TLS fixtures for egress tests; already in the workspace lock via legacy-regression.
+# Generate TLS certificates for connector transport tests.
 rcgen = "0.14"
 mm-core = { path = "../mm-core", features = ["fault-injection"] }
 
