@@ -406,6 +406,47 @@ impl Catalog {
     /// Every mode of the catalog, in its canonical order (inventory, then
     /// side states in catalog order). Two states with the same signature
     /// (an orphan command on either side) are one mode, the first kept.
+    /// The catalog's modes by signature (index and name), built once per
+    /// catalog and lot in the process: `catalog_mode` asks for it at every
+    /// observation, and `modes` rebuilds and hashes every mode (a third of a
+    /// model batch's CPU in the Tokyo shadow profile). The same function of
+    /// the catalog, computed once.
+    pub fn mode_index(
+        &self,
+        lot: i64,
+    ) -> Result<std::sync::Arc<std::collections::HashMap<String, (usize, String)>>> {
+        type Key = (Vec<i8>, Vec<i64>, i64, i64, i64);
+        type Index = std::sync::Arc<std::collections::HashMap<String, (usize, String)>>;
+        static CACHE: std::sync::Mutex<Option<std::collections::HashMap<Key, Index>>> =
+            std::sync::Mutex::new(None);
+        let key: Key = (
+            self.sides.clone(),
+            self.order_lots.clone(),
+            self.minimum_inventory_lots,
+            self.maximum_inventory_lots,
+            lot,
+        );
+        if let Some(index) = CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .get(&key)
+        {
+            return Ok(index.clone());
+        }
+        // The first mode of a signature, as the linear search found it.
+        let mut modes = std::collections::HashMap::new();
+        for (i, m) in self.modes(lot)?.into_iter().enumerate() {
+            modes.entry(m.signature).or_insert((i, m.name));
+        }
+        let index: Index = std::sync::Arc::new(modes);
+        CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(key, index.clone());
+        Ok(index)
+    }
     pub fn modes(&self, lot: i64) -> Result<Vec<CatalogMode>> {
         self.validate()?;
         if lot <= 0 {
@@ -864,13 +905,11 @@ impl Execution {
             return Ok(None);
         };
         let signature = self.signature(state, features)?;
-        let modes = catalog.modes(state.config.contract.units().lot)?;
-        let (index, mode) = modes
-            .iter()
-            .enumerate()
-            .find(|(_, m)| m.signature == signature)
+        let index = catalog.mode_index(state.config.contract.units().lot)?;
+        let (index, name) = index
+            .get(&signature)
             .ok_or("authoritative execution state outside the execution catalog")?;
-        Ok(Some((index, mode.name.clone())))
+        Ok(Some((*index, name.clone())))
     }
     /// The plan of action `id` in `mode`. A price on an axis bound to
     /// `Feature::QuoteEdge` (`features[axis - hidden_offset]`) is the

@@ -3758,20 +3758,91 @@ fn delivered_book(state: &State) -> Result<(serde_json::Value, serde_json::Value
 /// rebuilt from that state on replay (design 15.4: what the facts already
 /// determine is not written again).
 const CANONICAL_BOOK: &str = "book_from_state";
+/// Whether `delivered`'s depth is exactly the canonical book of `state` in
+/// model units (what `delivered_book` would write), compared on the typed
+/// maps: no JSON is built for the thousand levels of a depth book.
+fn is_canonical_book(state: &State, delivered: &Delivered) -> bool {
+    let units = state.config.contract.units();
+    let same = |levels: &crate::facts::Levels, model: &BTreeMap<i64, i64>| {
+        levels.len() == model.len()
+            && levels.iter().zip(model).all(|((p, q), (mp, mq))| {
+                p % units.tick == 0
+                    && q % units.lot == 0
+                    && p / units.tick == *mp
+                    && q / units.lot == *mq
+            })
+    };
+    same(&state.book.bids, &delivered.bids) && same(&state.book.asks, &delivered.asks)
+}
+/// `event` with its model observation's depth left out, when that depth is
+/// the canonical book of `state` (see `CANONICAL_BOOK`).
+fn without_canonical_book(state: &State, event: &Event) -> Option<Event> {
+    let strip = |d: &Delivered| Delivered {
+        time: d.time,
+        bids: BTreeMap::new(),
+        asks: BTreeMap::new(),
+        reference: d.reference,
+        inventory: d.inventory,
+        cash: d.cash,
+        remaining: d.remaining.clone(),
+        acknowledged: d.acknowledged.clone(),
+        cumulative_fills: d.cumulative_fills.clone(),
+        order_generations: d.order_generations.clone(),
+        terminal_orders: d.terminal_orders.clone(),
+        market_source_time: d.market_source_time,
+    };
+    match event {
+        Event::ContinuousEvidence {
+            flow_id,
+            label,
+            received,
+            options,
+            now_ns,
+            log_likelihood,
+        } if is_canonical_book(state, received) => Some(Event::ContinuousEvidence {
+            flow_id: flow_id.clone(),
+            label: label.clone(),
+            received: strip(received),
+            options: options.clone(),
+            now_ns: *now_ns,
+            log_likelihood: *log_likelihood,
+        }),
+        Event::ContinuousDecision {
+            proposal,
+            delivered,
+        } if is_canonical_book(state, delivered) => Some(Event::ContinuousDecision {
+            proposal: proposal.clone(),
+            delivered: strip(delivered),
+        }),
+        Event::ObservedPrior {
+            initial,
+            received,
+            model_hash,
+            evidence_hash,
+            now_ns,
+        } if is_canonical_book(state, received) => Some(Event::ObservedPrior {
+            initial: initial.clone(),
+            received: Box::new(strip(received)),
+            model_hash: model_hash.clone(),
+            evidence_hash: evidence_hash.clone(),
+            now_ns: *now_ns,
+        }),
+        _ => None,
+    }
+}
 fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_json::Value> {
-    let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
     if format == Format::V2
         && let Some(state) = state
-        && let Some(delivered) = delivered_mut(&mut payload)
-        && let Ok((bids, asks)) = delivered_book(state)
-        && delivered.get("bids") == Some(&bids)
-        && delivered.get("asks") == Some(&asks)
+        && let Some(stripped) = without_canonical_book(state, event)
     {
+        let mut payload = serde_json::to_value(&stripped).map_err(|e| e.to_string())?;
+        let delivered = delivered_mut(&mut payload).ok_or("model observation missing")?;
         delivered.remove("bids");
         delivered.remove("asks");
         delivered.insert(CANONICAL_BOOK.into(), true.into());
         return Ok(payload);
     }
+    let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
     let configured = match (state, event) {
         (Some(state), Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) => {
             frame.identity == state.config.contract.identity
