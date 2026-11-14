@@ -91,15 +91,15 @@ independent market-impact oracle and does not receive production Core Effects.
 ## Source-size accounting
 
 At baseline `efcc513`, `exchange-connectors` had a normal dependency on
-`mm-sim`. The current `mm-sim/src` contains 24 Rust files and 12,563 physical
+`mm-sim`. The current `mm-sim/src` contains 24 Rust files and 12,536 physical
 lines, including tests and the standalone simulator CLI; none are in the
 default connector dependency graph. Six offline-only connector modules add
-6,480 physical lines behind `offline-tools`. Together these remove 19,043
+6,473 physical lines behind `offline-tools`. Together these remove 19,009
 physical Rust source lines from the default live compile graph, including
 comments and test code; this is a source count, not a count of machine
 instructions or non-test Rust statements. In this worktree snapshot,
-`crates/`, `scripts/`, `tools/`, and `deploy/` contain 227 `.rs`, `.py`, `.sh`,
-and `.toml` files with 118,889 physical lines (113,261 Rust lines); these
+`crates/`, `scripts/`, `tools/`, and `deploy/` contain 228 `.rs`, `.py`, `.sh`,
+and `.toml` files with 118,864 physical lines (113,236 Rust lines); these
 counts include tests and fixtures and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does

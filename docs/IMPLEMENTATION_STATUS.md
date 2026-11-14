@@ -21,7 +21,9 @@
 - 删除了 `mm-sim` 中返回空意图的伪 `Production` 策略、重复且递归校验的 `ProtocolBinding` facade、依赖已删除归档样本的旧测试，以及非 Binance 行情回放分支。账户、历史、历史事实及请求成本模块改为明确的 Binance 所有者名称；旧直接 Engine 回放入口移除，由 `mm-sim-replay` 承接全闭环。
 - 录制与生成市场都进入 `mm-sim::production_replay`：Post/Cancel/Amend/Reduce 使用同一持久命令准入，并由 `mm-sim::recorded::Venue` 按录制 L2 队列界执行；Receipt/Fill 经 canonical 私有事实入口回写，事实拒绝会终止模拟。生成器的 L3 真值目前仍未接入这条命令执行路径（见运行边界）。connector 不再依赖 mm-sim；`mm-sim` 依赖 connector 的离线 Session/协议接口。
 - `wal-verify` / `wal-checkpoint` 已从 live CLI 移入 `exchange-offline`，报告工具和 CLI 用例同步；Binance census 移除无效单值 venue/source 参数，systemd 入口收为单一 `mm-census.service`。
-- 当前工作树通过 `cargo check --locked --workspace --all-features`，也通过 `cargo check --locked -p exchange-connectors --no-default-features --bin exchange-connectors`；Cargo 依赖树确认默认 connector 不依赖 `mm-sim`。`git diff --check` 通过。本次没有运行测试；编译通过不代表运行时、实盘、经济或目标主机验收。
+- 仅用于 adapter 边界/fault conformance 的 synthetic stream adapter 已从生产 connector 模块移到 integration-test support；默认 registry 只注册 Binance。
+- 当前工作树通过 `cargo check --locked --workspace --all-features`，也通过 `cargo check --locked -p mm-sim --all-features`；本轮没有运行测试。`git diff --check` 通过。编译不代表运行时、实盘、经济或目标主机验收。
+- `recording::generate` 不再复制未消费的初始 L3 venue 和事件带；`maximum_bytes` 现在限制实际产生的 Binance public/market 记录，不把不可消费的临时事件带算作输出。
 - 静态检查不代表模型校准、联合转移误差、隐藏队列、真实账户闭环或目标主机部署已验收。
 
 ## 收敛状态
