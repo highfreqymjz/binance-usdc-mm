@@ -8,6 +8,27 @@
 
 当前尚无满足[最终设计](../docs/FINAL_SYSTEM_DESIGN.md)的完整联合模型发布样例。生产装载仍须使用基于冻结数据校准、完成独立验证并绑定账户/合约身份的正式发布包；在该发布链和证据完成前，不得把上述夹具复制为生产模型或据此开放新增风险。
 
+## 控制请求和 watchdog 示例
+
+`control-status-request.json` 是 owner-only 控制 socket 的最小只读请求。只有服务配置启用了 `control_socket` 时才可使用；当前公开 shadow 示例不启用该接口。请求文件内容为 `{"kind":"status"}`，调用形式如下：
+
+```sh
+target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC \
+  control --socket /run/mm/control.sock --input examples/control-status-request.json
+```
+
+`watchdog` 要求配置包含明确的 `execution`/fencing 策略。下面只展示 **Binance demo** 示例配置的 CLI 形状；它不是实盘配置或部署指引。执行前必须把示例中的临时 WAL、authority 路径及 demo 账户凭据替换为隔离环境的值。该命令可能在旧 owner lease 过期后接管，并执行配置允许的 emergency-only 撤单/减仓，因此不要在真实账户上照抄：
+
+```sh
+target/release/exchange-connectors --venue binance --environment demo --symbol BTCUSDC \
+  watchdog --config examples/binance-demo-execution.json \
+  --emergency-wal /tmp/binance-demo-execution/emergency.wal \
+  --emergency-evidence /tmp/binance-demo-execution/emergency-evidence.wal \
+  --seconds 1
+```
+
+该示例只说明参数与配置结构，不证明主/应急进程接管、恢复或目标主机验收完成。
+
 ## Binance 影子配置（`binance-shadow.json`）
 
 **未经实网验证。** 这份配置从未连过 Binance，只用官方文档示例离线测过。第一次使用前按 `BINANCE_FIRST_CONNECT_CHECKLIST.md` 第一部分逐项核对。
