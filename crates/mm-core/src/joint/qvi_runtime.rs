@@ -58,6 +58,23 @@ pub enum Feature {
     QuoteEdge {
         side: i8,
     },
+    /// Bin of the top-of-book imbalance (bid − ask) / (bid + ask) of the
+    /// canonical book, `observation::content`'s `imbalance` (the `imb`
+    /// token): the number of `edges_permille` (thousandths) at or below it,
+    /// `0..=edges.len()`. Without a usable book it is the middle bin
+    /// `edges.len() / 2` (no evidence for either side's thickness).
+    BookImbalanceBin {
+        edges_permille: Vec<i64>,
+    },
+    /// Bin of the reference instrument's mid minus this venue's mid, in
+    /// ticks, `observation::content`'s `external_deviation_ticks` (the
+    /// `xdev` token), against `edges_milliticks` (thousandths of a tick);
+    /// the middle bin when it is unknown (no book, no reference quote, the
+    /// stream lost, or the quote older than `maximum_age_ms`).
+    ReferenceDeviationBin {
+        edges_milliticks: Vec<i64>,
+        maximum_age_ms: u64,
+    },
 }
 /// Receding-horizon clock of a time-homogeneous release (audit A8 time
 /// axis). The value function is solved on `[start, end]` of model time;
@@ -244,6 +261,32 @@ pub fn observed_values(
                     None => best_price(state, *side == 1)?,
                 };
                 Some(f64::from(*side) * (mark - price as f64 / tick))
+            }
+            Feature::BookImbalanceBin { edges_permille } => {
+                let content = crate::observation::content(state, &[])?;
+                Some(match content.imbalance {
+                    Some(x) => edges_permille
+                        .iter()
+                        .take_while(|e| (**e as f64) / 1000.0 <= x)
+                        .count(),
+                    None => edges_permille.len() / 2,
+                } as f64)
+            }
+            Feature::ReferenceDeviationBin {
+                edges_milliticks,
+                maximum_age_ms,
+            } => {
+                let content = crate::observation::content(state, &[])?;
+                let bound = maximum_age_ms.saturating_mul(1_000_000);
+                Some(
+                    match (content.external_deviation_ticks, content.external_age_ns) {
+                        (Some(x), Some(age)) if age <= bound => edges_milliticks
+                            .iter()
+                            .take_while(|e| (**e as f64) / 1000.0 <= x)
+                            .count(),
+                        _ => edges_milliticks.len() / 2,
+                    } as f64,
+                )
             }
             Feature::Inventory => Some(delivered.inventory as f64),
             Feature::Cash => Some(delivered.cash),

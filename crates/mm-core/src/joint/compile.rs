@@ -164,6 +164,14 @@ pub struct EdgeAccounting {
     pub pending: PendingExposure,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<MarginCost>,
+    /// Signed lots filled but not yet notified, per catalog mode and joint
+    /// hidden index (`execution_lift::ModeLift::unbooked_lots`): the
+    /// physical inventory of hidden state h of mode m is the mode's plus
+    /// `unbooked_lots[m][h]`, and both the drift bound and the terminal
+    /// close are charged on it. Empty: every hidden state holds the mode's
+    /// inventory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unbooked_lots: Vec<Vec<i64>>,
 }
 /// Fills of a live order before the closing cancel is confirmed (see
 /// [`EdgeAccounting`]).
@@ -1445,10 +1453,43 @@ impl Program {
             .and_then(|e| e.catalog.as_ref())
             .map(|c| (c.minimum_inventory_lots, c.maximum_inventory_lots))
             .ok_or("edge wealth requires the execution catalog")?;
+        if !accounting.unbooked_lots.is_empty()
+            && (accounting.unbooked_lots.len() != model.modes.len()
+                || accounting
+                    .unbooked_lots
+                    .iter()
+                    .any(|u| u.len() != self.hidden_states))
+        {
+            return Err("unbooked lots must be given per mode and hidden state".into());
+        }
         for (m, mode) in model.modes.iter_mut().enumerate() {
             let inventory = modes[m].inventory_lots;
             let q = inventory.unsigned_abs() as f64;
             let terminal = Self::terminal_cost(accounting, &modes[m], reach, taker)?;
+            // Hidden states holding an unnotified fill: the physical
+            // inventory, its close and its drift bound.
+            let unbooked = accounting.unbooked_lots.get(m);
+            let hidden: Vec<(f64, f64)> = (0..self.hidden_states)
+                .map(|h| {
+                    let u = unbooked.and_then(|u| u.get(h)).copied().unwrap_or(0);
+                    if u == 0 {
+                        return Ok((q, terminal));
+                    }
+                    let held = inventory.checked_add(u).ok_or("inventory overflow")?;
+                    let mut physical = modes[m].clone();
+                    physical.inventory_lots = held;
+                    // The filled side has no live order left.
+                    for (side, state) in &mut physical.sides {
+                        if i64::from(*side) * u > 0 {
+                            *state = super::parametric::SideState::Empty;
+                        }
+                    }
+                    Ok((
+                        held.unsigned_abs() as f64,
+                        Self::terminal_cost(accounting, &physical, reach, taker)?,
+                    ))
+                })
+                .collect::<Result<_>>()?;
             let capital = match &accounting.margin {
                 Some(margin) if inventory != 0 => {
                     let units = contract.units();
@@ -1472,12 +1513,13 @@ impl Program {
                 _ => 0.0,
             };
             for flow in &mut mode.flows {
-                for w in &mut flow.wealth_rate {
+                for (h, w) in flow.wealth_rate.iter_mut().enumerate() {
+                    let q = hidden.get(h).map_or(q, |x| x.0);
                     w.intercept -= q * accounting.drift_bound_ticks_per_second * tick_lot + capital;
                 }
             }
-            for t in &mut mode.terminal {
-                t.intercept -= tick_lot * terminal;
+            for (h, t) in mode.terminal.iter_mut().enumerate() {
+                t.intercept -= tick_lot * hidden.get(h).map_or(terminal, |x| x.1);
             }
         }
         Ok(())

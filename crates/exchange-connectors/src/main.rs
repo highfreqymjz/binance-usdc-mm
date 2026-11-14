@@ -289,6 +289,23 @@ enum Mode {
     /// Offline: an estimate's scenario and gate cells (per-fill edge
     /// against the order price) checked on a control estimate sampled with
     /// the same plan on a later, disjoint replay.
+    /// Offline: touch statistics, queue laws and the own-order delay prior
+    /// of a recording (`release_calibration::queue_statistics`): the
+    /// execution hidden states' input (`release_template::ExecutionInput`
+    /// takes its `delays`).
+    QueueStatistics {
+        /// `release_calibration::QueueStatisticsOptions`.
+        #[arg(long)]
+        options: PathBuf,
+        #[arg(long)]
+        tick: f64,
+        #[arg(long)]
+        l2: PathBuf,
+        #[arg(long)]
+        market: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
     MarkoutValidate {
         #[arg(long)]
         estimate: PathBuf,
@@ -437,6 +454,15 @@ enum Mode {
         /// and markPrice); `--l2` is then the `bn` file.
         #[arg(long, requires = "l2")]
         market: Option<PathBuf>,
+        /// Binance: a `/public` recording file (`bn-*`, the same one as
+        /// `--l2` or a second read of it) holding the book tickers of
+        /// `--reference-symbol` (the same coin's USDT perpetual), merged by
+        /// the recorder's receive clock: they feed the `xdev` observation
+        /// (`Session::reference_at`) as the live reference stream does.
+        #[arg(long, requires_all = ["market", "reference_symbol"])]
+        reference_l2: Option<PathBuf>,
+        #[arg(long, requires = "reference_l2")]
+        reference_symbol: Option<String>,
         /// New file for the dataset JSON.
         #[arg(long)]
         output: PathBuf,
@@ -1016,6 +1042,40 @@ fn run() -> Result<()> {
                 }),
             )
         }
+        Mode::QueueStatistics {
+            options,
+            tick,
+            l2,
+            market,
+            output,
+        } => {
+            use exchange_connectors::release_calibration;
+            let options: release_calibration::QueueStatisticsOptions =
+                serde_json::from_slice(&read_bounded(options, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let units = options.units.clone();
+            let mut inputs = Vec::new();
+            let stats = with_feed(
+                cli.venue,
+                &cli.symbol,
+                *tick,
+                units.as_ref(),
+                l2,
+                market.as_ref(),
+                None,
+                &mut inputs,
+                |feed| release_calibration::queue_statistics(feed, &options),
+            )?;
+            write_json(&mut create(output)?, &stats)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "delay_samples": stats.delay_samples,
+                    "negative_delays": stats.negative_delays,
+                    "inputs": inputs,
+                }),
+            )
+        }
         Mode::MarkoutValidate {
             estimate,
             control,
@@ -1350,6 +1410,8 @@ fn run() -> Result<()> {
             evidence_wal,
             l2,
             market,
+            reference_l2,
+            reference_symbol,
             output,
             scratch,
             maximum_records,
@@ -1397,24 +1459,43 @@ fn run() -> Result<()> {
                         std::fs::File::open(other)
                             .map_err(|e| format!("{}: {e}", other.display()))?,
                     );
-                    let report = export::replay_binance(
+                    let reference_file = match reference_l2 {
+                        Some(p) => Some(export::Hashed::new(
+                            std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?,
+                        )),
+                        None => None,
+                    };
+                    let mut reference_file = reference_file;
+                    let reference = match (&mut reference_file, reference_symbol) {
+                        (Some(file), Some(symbol)) => Some((
+                            exchange_connectors::binance_recording::ReferenceTickers::new(
+                                std::io::BufReader::with_capacity(1 << 20, file),
+                                symbol,
+                            ),
+                            symbol.as_str(),
+                        )),
+                        _ => None,
+                    };
+                    let report = export::replay_binance_with_reference(
                         &mut exporter,
                         std::io::BufReader::with_capacity(1 << 20, &mut hashed),
                         std::io::BufReader::with_capacity(1 << 20, &mut market_hashed),
                         &cli.symbol,
+                        reference,
                         *maximum_records,
                     )?;
                     eprintln!(
                         "{}",
                         serde_json::to_string(&report).map_err(|e| e.to_string())?
                     );
-                    (
-                        "binance_l2_recording",
-                        vec![
-                            hashed.finish(&name),
-                            market_hashed.finish(&other.display().to_string()),
-                        ],
-                    )
+                    let mut inputs = vec![
+                        hashed.finish(&name),
+                        market_hashed.finish(&other.display().to_string()),
+                    ];
+                    if let (Some(file), Some(p)) = (reference_file, reference_l2) {
+                        inputs.push(file.finish(&p.display().to_string()));
+                    }
+                    ("binance_l2_recording", inputs)
                 } else {
                     if market.is_some() {
                         return Err("--market is a Binance input".into());

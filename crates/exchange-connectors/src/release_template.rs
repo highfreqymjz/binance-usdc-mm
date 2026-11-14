@@ -71,6 +71,7 @@ use mm_core::{
             Perturbation, Program,
         },
         control::Plan as ControlPlan,
+        execution_lift::{self, DelayLaw, DelayLaws, LiftInput, QueueLaw},
         fitting::{self, DiffusionFit, DiffusionRequest, MeanRevertingFit},
         parametric::{
             Catalog, CatalogMode, CommandKind, Execution, OrderPending, Price, SideState, Slot,
@@ -84,16 +85,19 @@ use mm_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Axes of the base release (no execution hidden states): the feature
+/// axes start at 0. With hidden states every feature axis moves right by
+/// `hidden_states - 1` (see [`Layout`]).
 pub const BID_EDGE: usize = 0;
 pub const ASK_EDGE: usize = 1;
 pub const RISK: usize = 2;
-const DIMENSION: usize = 3;
 pub const PRIVATE: &str = "private";
 pub const MARKET: &str = "market";
 pub const FLOW: &str = "keep";
 const SIDES: [i8; 2] = [1, -1];
 
-/// The release's bound features, in axis order.
+/// The base release's bound features, in axis order (after the posterior
+/// prefix, if any). [`features_of`] adds the optional state axes.
 pub fn features() -> Vec<Feature> {
     vec![
         Feature::QuoteEdge { side: 1 },
@@ -101,7 +105,16 @@ pub fn features() -> Vec<Feature> {
         Feature::RiskBudget { index: 0 },
     ]
 }
+/// The bound features of a release built from `input`, in axis order
+/// after the posterior prefix.
+pub fn features_of(_input: &TemplateInput) -> Vec<Feature> {
+    features()
+}
 /// Their observation rules.
+pub fn observation_of(_input: &TemplateInput) -> Vec<FeatureObservation> {
+    observation()
+}
+/// The base release's observation rules.
 pub fn observation() -> Vec<FeatureObservation> {
     vec![
         FeatureObservation::Conditioned,
@@ -181,6 +194,113 @@ pub struct TemplateInput {
     /// (`exp(-k (e - theta))`): the edge coordinate carries the price.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_behind_ticks: Vec<i64>,
+    /// Execution hidden states; absent: the execution state is the catalog
+    /// mode alone (every own-order transition observed at once).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionInput>,
+}
+/// Execution hidden states (design 5.4, 6.1; `execution_lift`): the own
+/// orders' latent chain enters the program. The queue position has one
+/// class (the Front/Back bounds are two solves, coordinator ruling 1), so
+/// a side has at most 3 latent states: sent / effective / filled not
+/// notified, or cancelling / filled / cancelled not acknowledged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionInput {
+    /// Delay laws of placement, cancel and notification; without own
+    /// orders the conservative prior of
+    /// `release_calibration::queue_statistics` (its `delays`).
+    pub delays: DelayLaws,
+    /// Replace each delay by the exponential of its mean (one phase): the
+    /// minimal hidden chain; the tail's effect is a stated approximation.
+    #[serde(default)]
+    pub exponential_delays: bool,
+    /// Probability a post-only post is rejected; declared.
+    pub post_reject_probability: f64,
+    /// Sides without a latent chain (`LiftInput::untracked_sides`): a
+    /// cheaper release (see the module documentation of
+    /// `execution_lift`); empty: both sides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untracked_sides: Vec<i8>,
+}
+impl ExecutionInput {
+    fn delay(&self, law: &DelayLaw) -> Result<DelayLaw> {
+        if !self.exponential_delays {
+            return Ok(law.clone());
+        }
+        let (mean, _) = law.moments()?;
+        Ok(DelayLaw {
+            hazard: mm_core::joint::latency::Hazard {
+                knots: vec![0.0],
+                log_rates: vec![-mean.ln()],
+                coefficients: vec![],
+            },
+            features: vec![],
+            source: law.source.clone(),
+        })
+    }
+    /// The lift's input; `edge_axes` is set once the layout is known.
+    fn lift_input(&self, input: &TemplateInput) -> Result<LiftInput> {
+        Ok(LiftInput {
+            delays: DelayLaws {
+                place_effective: self.delay(&self.delays.place_effective)?,
+                cancel_effective: self.delay(&self.delays.cancel_effective)?,
+                notification: self.delay(&self.delays.notification)?,
+            },
+            queues: SIDES.iter().map(|s| (*s, QueueLaw::front())).collect(),
+            post_reject_probability: self.post_reject_probability,
+            administrative_rate: input.own_transition_prior_rate,
+            private_base: PRIVATE.into(),
+            held_post_bases: vec![PRIVATE.into(), MARKET.into(), String::new()],
+            flow: FLOW.into(),
+            edge_axes: vec![],
+            order_lots: input.order_lots[0],
+            untracked_sides: self.untracked_sides.clone(),
+        })
+    }
+}
+/// Axis positions of a release: the posterior prefix (`offset =
+/// hidden_states - 1` coordinates) first, then the bound features.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layout {
+    pub offset: usize,
+    pub dimension: usize,
+}
+impl Layout {
+    pub fn new(hidden_states: usize, features: usize) -> Self {
+        let offset = hidden_states.saturating_sub(1);
+        Self {
+            offset,
+            dimension: offset + features,
+        }
+    }
+    pub fn bid(&self) -> usize {
+        self.offset + BID_EDGE
+    }
+    pub fn ask(&self) -> usize {
+        self.offset + ASK_EDGE
+    }
+    pub fn risk(&self) -> usize {
+        self.offset + RISK
+    }
+    pub fn edge(&self, side: i8) -> usize {
+        if side > 0 { self.bid() } else { self.ask() }
+    }
+    fn c(&self, v: f64) -> Affine {
+        Affine {
+            intercept: v,
+            coefficients: vec![0.0; self.dimension],
+            nonlinear: vec![],
+        }
+    }
+    fn identity(&self, mode: usize) -> Reset {
+        Reset {
+            couplings: vec![],
+            mode,
+            scale: vec![1.0; self.dimension],
+            shift: vec![0.0; self.dimension],
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -232,24 +352,6 @@ pub struct Fitted {
     pub close_ticks: Vec<CloseCost>,
 }
 
-fn c(v: f64) -> Affine {
-    Affine {
-        intercept: v,
-        coefficients: vec![0.0; DIMENSION],
-        nonlinear: vec![],
-    }
-}
-fn identity(mode: usize) -> Reset {
-    Reset {
-        couplings: vec![],
-        mode,
-        scale: vec![1.0; DIMENSION],
-        shift: vec![0.0; DIMENSION],
-    }
-}
-fn axis_of(side: i8) -> usize {
-    if side > 0 { BID_EDGE } else { ASK_EDGE }
-}
 fn side_state(mode: &CatalogMode, side: i8) -> SideState {
     mode.sides
         .iter()
@@ -363,12 +465,12 @@ fn side_successors(state: SideState, partial_share: f64) -> Vec<Step> {
 }
 
 /// Fill intensity of a live order of `side` as a field of the coordinates.
-fn fill_weight(law: &FillLaw, side: i8, share: f64) -> Affine {
-    let mut field = c(law.decay_per_tick * law.join_edge);
-    field.coefficients[axis_of(side)] = -law.decay_per_tick;
+fn fill_weight(l: &Layout, law: &FillLaw, side: i8, share: f64) -> Affine {
+    let mut field = l.c(law.decay_per_tick * law.join_edge);
+    field.coefficients[l.edge(side)] = -law.decay_per_tick;
     Affine {
         intercept: 0.0,
-        coefficients: vec![0.0; DIMENSION],
+        coefficients: vec![0.0; l.dimension],
         nonlinear: vec![Nonlinear::Exponential {
             weight: law.join_rate * share,
             field: Box::new(field),
@@ -380,20 +482,28 @@ fn fill_weight(law: &FillLaw, side: i8, share: f64) -> Affine {
 pub struct Built {
     pub build: ReleaseBuild,
     pub targets: Vec<crate::release_calibration::AdverseSelectionTarget>,
+    /// What the execution hidden states approximate (`Lifted::caveats`).
+    pub caveats: Vec<String>,
 }
 /// Builds the release request from the fitted numbers. `adverse` is
 /// written afterwards from the estimate (see [`calibrate`]).
 pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     let sizes = &input.order_lots;
     let smallest = *sizes.first().ok_or("no order size")?;
+    let base_features = features_of(input).len();
     if smallest <= 0
         || sizes.windows(2).any(|w| w[1] <= w[0])
         || input.maximum_inventory_lots < smallest
-        || input.initial_coordinates.len() != DIMENSION
+        || input.initial_coordinates.len() != base_features
         || !(0.0..1.0).contains(&input.partial_fill_share)
         || input.edge_axis.len() < 3
     {
         return Err("invalid edge release template input".into());
+    }
+    if input.execution.is_some() && (sizes.len() != 1 || input.partial_fill_share != 0.0) {
+        // The lift fills an order's whole remainder with one front fill
+        // law per side.
+        return Err("execution hidden states need one order size and no partial fills".into());
     }
     let catalog = Catalog {
         sides: SIDES.to_vec(),
@@ -408,6 +518,58 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
             .iter()
             .position(|m| m.inventory_lots == inventory && m.sides == sides)
     };
+    // Hidden states first: they fix where every feature axis is.
+    let mut lift_input = input
+        .execution
+        .as_ref()
+        .map(|e| e.lift_input(input))
+        .transpose()?;
+    let hidden = match &lift_input {
+        Some(l) => execution_lift::hidden_states(l, &modes)?,
+        None => 1,
+    };
+    let l = Layout::new(hidden, base_features);
+    let h = hidden;
+    let c = |v: f64| l.c(v);
+    let diagonal = |rate: f64| -> Vec<Vec<Affine>> {
+        (0..h)
+            .map(|i| (0..h).map(|j| c(if i == j { rate } else { 0.0 })).collect())
+            .collect()
+    };
+    let zeros = || vec![vec![c(0.0); h]; h];
+    // The reset of an observed step of `side` from `source` to
+    // `destination`: the order is gone, the edge is the book's again,
+    // reset to the empty-side mean (conditioned at the next batch).
+    let step_reset = |source: SideState, next: SideState, side: i8, destination: usize| {
+        let mut reset = l.identity(destination);
+        if live(source) && !live(next) {
+            let k = usize::from(side < 0);
+            reset.scale[l.edge(side)] = 0.0;
+            reset.shift[l.edge(side)] = fitted.empty_edge[k].theta;
+        }
+        reset
+    };
+    let lifted = match &mut lift_input {
+        Some(li) => {
+            li.edge_axes = SIDES.iter().map(|s| (*s, l.edge(*s))).collect();
+            let law = fitted.fill_of(smallest)?;
+            Some(execution_lift::lift(
+                li,
+                &modes,
+                l.dimension,
+                &|side| Ok(fill_weight(&l, &law[usize::from(side < 0)], side, 1.0)),
+                &|source, destination, side| {
+                    Ok(step_reset(
+                        side_state(&modes[source], side),
+                        side_state(&modes[destination], side),
+                        side,
+                        destination,
+                    ))
+                },
+            )?)
+        }
+        None => None,
+    };
     let sigma_mark = fitted.mark.variance;
     let mut specs = Vec::new();
     let mut templates = Vec::new();
@@ -417,10 +579,10 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     // post template links.
     let mut complete: BTreeMap<(i8, i64), (usize, String)> = BTreeMap::new();
     for (m, mode) in modes.iter().enumerate() {
-        let mut drift = vec![c(0.0); DIMENSION];
-        let mut variance = vec![c(0.0); DIMENSION];
+        let mut drift = vec![c(0.0); l.dimension];
+        let mut variance = vec![c(0.0); l.dimension];
         for (k, side) in SIDES.iter().enumerate() {
-            let axis = axis_of(*side);
+            let axis = l.edge(*side);
             if live(side_state(mode, *side)) {
                 variance[axis] = c(sigma_mark);
             } else {
@@ -431,104 +593,67 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 variance[axis] = c(ou.variance);
             }
         }
+        // Batches that leave the execution as it is: the identity on the
+        // hidden state (an h x h diagonal kernel).
         let mut observations = vec![
             MarkedObservation {
                 label: MARKET.into(),
-                kernel: vec![vec![c(input.market_batch_rate)]],
-                wealth: vec![vec![c(0.0)]],
-                reset: identity(m),
+                kernel: diagonal(input.market_batch_rate),
+                wealth: zeros(),
+                reset: l.identity(m),
             },
             MarkedObservation {
                 label: PRIVATE.into(),
-                kernel: vec![vec![c(input.private_batch_rate)]],
-                wealth: vec![vec![c(0.0)]],
-                reset: identity(m),
+                kernel: diagonal(input.private_batch_rate),
+                wealth: zeros(),
+                reset: l.identity(m),
             },
         ];
-        for (k, side) in SIDES.iter().enumerate() {
-            let state = side_state(mode, *side);
-            for step in side_successors(state, input.partial_fill_share) {
-                let sides: Vec<(i8, SideState)> = mode
-                    .sides
-                    .iter()
-                    .map(|(s, x)| (*s, if s == side { step.next } else { *x }))
-                    .collect();
-                let inventory = mode.inventory_lots + i64::from(*side) * step.filled;
-                let Some(destination) = find(inventory, &sides) else {
-                    continue;
-                };
-                let waiting = |x: SideState| matches!(x, SideState::Held { .. });
-                // A held post changes with the kernel's own checks, which
-                // can follow any batch or none: every base label.
-                let bases: &[&str] = if waiting(state) || waiting(step.next) {
-                    &[PRIVATE, MARKET, ""]
-                } else {
-                    &[PRIVATE]
-                };
-                let mut reset = identity(destination);
-                // The order is gone: the edge is the book's again, reset to
-                // the empty-side mean (conditioned at the next batch).
-                if live(state) && !live(step.next) {
-                    let axis = axis_of(*side);
-                    reset.scale[axis] = 0.0;
-                    reset.shift[axis] = fitted.empty_edge[k].theta;
-                }
-                for base in bases {
-                    let label = execution_label(base, &modes[destination].name);
-                    if observations.iter().any(|o| o.label == label) {
-                        continue;
+        let (hidden_rates, hidden_wealth) = match &lifted {
+            Some(lifted) => {
+                let ml = &lifted.modes[m];
+                observations.extend(ml.observations.iter().cloned());
+                for a in &ml.edge_wealth {
+                    let fill = &a.paths[0].fills[0];
+                    let state = side_state(mode, fill.side);
+                    if let SideState::Order {
+                        total_lots,
+                        filled_lots: 0,
+                        ..
+                    } = state
+                        && fill.lots == total_lots
+                    {
+                        complete
+                            .entry((fill.side, total_lots))
+                            .or_insert((m, a.label.clone()));
                     }
-                    let rate = if step.filled > 0 {
-                        let SideState::Order {
-                            total_lots,
-                            filled_lots,
-                            ..
-                        } = state
-                        else {
-                            return Err("a fill from a side without an order".into());
-                        };
-                        if filled_lots == 0 && step.filled == total_lots && base == &PRIVATE {
-                            complete
-                                .entry((*side, total_lots))
-                                .or_insert((m, label.clone()));
-                        }
-                        let law = &fitted.fill_of(total_lots)?[k];
-                        edge_wealth.push(EdgeWealthAttachment {
-                            mode: m,
-                            flow: FLOW.into(),
-                            label: label.clone(),
-                            paths: vec![EdgePath {
-                                source: 0,
-                                destination: 0,
-                                weight: fill_weight(law, *side, step.share),
-                                fills: vec![EdgeFill {
-                                    liquidity: Liquidity::Maker,
-                                    side: *side,
-                                    lots: step.filled,
-                                    edge_axis: axis_of(*side),
-                                }],
-                            }],
-                        });
-                        targets.push(crate::release_calibration::AdverseSelectionTarget {
-                            mode: m,
-                            flow: FLOW.into(),
-                            label: label.clone(),
-                            side: *side,
-                            level_ticks: 0,
-                        });
-                        0.0
-                    } else {
-                        input.own_transition_prior_rate
-                    };
-                    observations.push(MarkedObservation {
-                        label,
-                        kernel: vec![vec![c(rate)]],
-                        wealth: vec![vec![c(0.0)]],
-                        reset: reset.clone(),
+                    targets.push(crate::release_calibration::AdverseSelectionTarget {
+                        mode: m,
+                        flow: FLOW.into(),
+                        label: a.label.clone(),
+                        side: fill.side,
+                        level_ticks: 0,
                     });
+                    edge_wealth.push(a.clone());
                 }
+                (ml.hidden_rates.clone(), ml.hidden_wealth.clone())
             }
-        }
+            None => {
+                program_steps(
+                    input,
+                    fitted,
+                    &l,
+                    &modes,
+                    m,
+                    &mut observations,
+                    &mut edge_wealth,
+                    &mut targets,
+                    &mut complete,
+                    &step_reset,
+                )?;
+                (vec![vec![c(0.0)]], vec![vec![c(0.0)]])
+            }
+        };
         let mut interventions = Vec::new();
         for side in SIDES {
             let state = side_state(mode, side);
@@ -569,12 +694,12 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                     } else {
                         format!("post_{name}_{lots}")
                     };
-                    let mut reset = identity(destination);
+                    let mut reset = l.identity(destination);
                     if behind > 0 {
                         id = format!("{id}_behind{behind}");
                         // The order's edge is the side's edge plus the
                         // ticks behind (parametric: shift = -side x offset).
-                        reset.shift[axis_of(side)] = behind as f64;
+                        reset.shift[l.edge(side)] = behind as f64;
                     }
                     interventions.push(InterventionSpec {
                         id: id.clone(),
@@ -592,7 +717,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                                 action: TemplateAction::Post {
                                     side,
                                     price: Price {
-                                        axis: axis_of(side),
+                                        axis: l.edge(side),
                                         offset_ticks: -i64::from(side) * behind,
                                     },
                                     lots,
@@ -635,7 +760,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 interventions.push(InterventionSpec {
                     id: id.clone(),
                     plan: ControlPlan::default(),
-                    reset: identity(destination),
+                    reset: l.identity(destination),
                     wealth: c(0.0),
                 });
                 templates.push((
@@ -660,15 +785,15 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 scheduled: None,
                 id: FLOW.into(),
                 plan: ControlPlan::default(),
-                hidden_rates: vec![vec![c(0.0)]],
-                hidden_wealth: vec![vec![c(0.0)]],
+                hidden_rates,
+                hidden_wealth,
                 drift,
                 variance,
-                wealth_rate: vec![c(0.0)],
+                wealth_rate: vec![c(0.0); h],
                 observations,
             }],
             interventions,
-            terminal: vec![c(0.0)],
+            terminal: vec![c(0.0); h],
             resolved_boundary: None,
         });
     }
@@ -693,6 +818,14 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     let empty =
         find(0, &[(1, SideState::Empty), (-1, SideState::Empty)]).ok_or("flat mode missing")?;
     let tick = contract.units().tick as f64;
+    let mut axes: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; l.offset];
+    axes.extend([
+        input.edge_axis.clone(),
+        input.edge_axis.clone(),
+        vec![0.0, 1.0],
+    ]);
+    let mut initial = execution_lift::point_prior(h);
+    initial.extend(input.initial_coordinates.iter().copied());
     let program = Program {
         execution: Some(Execution {
             maximum_slots: 2,
@@ -704,12 +837,12 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         feature_version: "quote-edge-v1".into(),
         observation_version: "quote-edge-v1".into(),
         calibration_version: "template".into(),
-        dimension: DIMENSION,
-        hidden_states: 1,
+        dimension: l.dimension,
+        hidden_states: h,
         modes: specs,
         risk_budgets: vec![RiskBudget {
-            axis: RISK,
-            terminal_loss: vec![vec![c(0.0)]; n],
+            axis: l.risk(),
+            terminal_loss: vec![vec![c(0.0); h]; n],
             minimum: 0.0,
             maximum: 1.0,
         }],
@@ -717,21 +850,17 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         joint_wealth: vec![],
         adverse_selection: None,
         domain: Domain {
-            axes: vec![
-                input.edge_axis.clone(),
-                input.edge_axis.clone(),
-                vec![0.0, 1.0],
-            ],
+            axes,
             modes: n,
-            simplex_prefix: 0,
+            simplex_prefix: l.offset,
             maximum_nodes: input.maximum_nodes,
         },
         numerical: input.numerical.clone(),
         refinement: None,
         binding: Binding {
-            features: features(),
+            features: features_of(input),
             mode_signatures: modes.iter().map(|m| m.signature.clone()).collect(),
-            observation: observation(),
+            observation: observation_of(input),
         },
         baseline_action: FLOW.into(),
         expires_ns: input.expires_ns,
@@ -761,8 +890,15 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 confirm_seconds: 1.0 / input.own_transition_prior_rate,
             },
             margin: None,
+            // Lots filled before the notification: the terminal closes the
+            // physical inventory (design 4.2: the exposure before the
+            // closing cancel is confirmed).
+            unbooked_lots: lifted
+                .as_ref()
+                .map(|x| x.modes.iter().map(|m| m.unbooked_lots.clone()).collect())
+                .unwrap_or_default(),
         }),
-        edge_taper: vec![BID_EDGE, ASK_EDGE],
+        edge_taper: vec![l.bid(), l.ask()],
         clock: Some(Clock {
             decision_time: input.numerical.start,
         }),
@@ -771,7 +907,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         program,
         initial: State {
             mode: empty,
-            coordinates: input.initial_coordinates.clone(),
+            coordinates: initial,
         },
         prior_evidence_hash: "0".repeat(64),
         risk_resources: vec![1.0],
@@ -783,7 +919,111 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         errors: input.errors.clone(),
         observation_schema: None,
     };
-    Ok(Built { build, targets })
+    Ok(Built {
+        build,
+        targets,
+        caveats: lifted.map(|x| x.caveats).unwrap_or_default(),
+    })
+}
+/// The observed execution steps of mode `m` of a release without hidden
+/// states (every own-order transition is observed when it happens).
+#[allow(clippy::too_many_arguments)]
+fn program_steps(
+    input: &TemplateInput,
+    fitted: &Fitted,
+    l: &Layout,
+    modes: &[CatalogMode],
+    m: usize,
+    observations: &mut Vec<MarkedObservation>,
+    edge_wealth: &mut Vec<EdgeWealthAttachment>,
+    targets: &mut Vec<crate::release_calibration::AdverseSelectionTarget>,
+    complete: &mut BTreeMap<(i8, i64), (usize, String)>,
+    step_reset: &dyn Fn(SideState, SideState, i8, usize) -> Reset,
+) -> Result<()> {
+    let mode = &modes[m];
+    let find = |inventory: i64, sides: &[(i8, SideState)]| {
+        modes
+            .iter()
+            .position(|m| m.inventory_lots == inventory && m.sides == sides)
+    };
+    for (k, side) in SIDES.iter().enumerate() {
+        let state = side_state(mode, *side);
+        for step in side_successors(state, input.partial_fill_share) {
+            let sides: Vec<(i8, SideState)> = mode
+                .sides
+                .iter()
+                .map(|(s, x)| (*s, if s == side { step.next } else { *x }))
+                .collect();
+            let inventory = mode.inventory_lots + i64::from(*side) * step.filled;
+            let Some(destination) = find(inventory, &sides) else {
+                continue;
+            };
+            let waiting = |x: SideState| matches!(x, SideState::Held { .. });
+            // A held post changes with the kernel's own checks, which
+            // can follow any batch or none: every base label.
+            let bases: &[&str] = if waiting(state) || waiting(step.next) {
+                &[PRIVATE, MARKET, ""]
+            } else {
+                &[PRIVATE]
+            };
+            let reset = step_reset(state, step.next, *side, destination);
+            for base in bases {
+                let label = execution_label(base, &modes[destination].name);
+                if observations.iter().any(|o| o.label == label) {
+                    continue;
+                }
+                let rate = if step.filled > 0 {
+                    let SideState::Order {
+                        total_lots,
+                        filled_lots,
+                        ..
+                    } = state
+                    else {
+                        return Err("a fill from a side without an order".into());
+                    };
+                    if filled_lots == 0 && step.filled == total_lots && base == &PRIVATE {
+                        complete
+                            .entry((*side, total_lots))
+                            .or_insert((m, label.clone()));
+                    }
+                    let law = &fitted.fill_of(total_lots)?[k];
+                    edge_wealth.push(EdgeWealthAttachment {
+                        mode: m,
+                        flow: FLOW.into(),
+                        label: label.clone(),
+                        paths: vec![EdgePath {
+                            source: 0,
+                            destination: 0,
+                            weight: fill_weight(l, law, *side, step.share),
+                            fills: vec![EdgeFill {
+                                liquidity: Liquidity::Maker,
+                                side: *side,
+                                lots: step.filled,
+                                edge_axis: l.edge(*side),
+                            }],
+                        }],
+                    });
+                    targets.push(crate::release_calibration::AdverseSelectionTarget {
+                        mode: m,
+                        flow: FLOW.into(),
+                        label: label.clone(),
+                        side: *side,
+                        level_ticks: 0,
+                    });
+                    0.0
+                } else {
+                    input.own_transition_prior_rate
+                };
+                observations.push(MarkedObservation {
+                    label,
+                    kernel: vec![vec![l.c(rate)]],
+                    wealth: vec![vec![l.c(0.0)]],
+                    reset: reset.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What [`calibrate`] fitted and wrote, with every input's sha256.
@@ -1132,8 +1372,8 @@ pub fn calibrate(
     let estimate: crate::passive_replay::Estimate =
         serde_json::from_slice(estimate_bytes).map_err(|e| e.to_string())?;
     let json = |v: &dyn erased::Json| v.json();
-    if json(&dataset.spec.features) != json(&features())
-        || json(&dataset.spec.observation) != json(&observation())
+    if json(&dataset.spec.features) != json(&features_of(input))
+        || json(&dataset.spec.observation) != json(&observation_of(input))
         || json(&dataset.spec.support) != json(&input.support)
         || json(&dataset.spec.batch_labels) != json(&Some(input.batch_labels.clone()))
         || dataset.spec.maximum_market_age_ns != input.maximum_market_age_ns
@@ -1258,6 +1498,47 @@ pub fn calibrate(
     if let Some(edge) = &input.edge_coverage {
         input.edge_axis = edge_axis(edge, &dataset, split, step)?;
     }
+    // Feature axes start after the posterior prefix.
+    let offset = match &input.execution {
+        Some(e) => {
+            let modes = Catalog {
+                sides: SIDES.to_vec(),
+                order_lots: input.order_lots.clone(),
+                minimum_inventory_lots: -input.maximum_inventory_lots,
+                maximum_inventory_lots: input.maximum_inventory_lots,
+            }
+            .modes(input.contract.units().lot)?;
+            execution_lift::hidden_states(&e.lift_input(&input)?, &modes)? - 1
+        }
+        None => 0,
+    };
+    let mut caveats = vec![
+        "fitted on a replayed public recording; not verified against a live venue".to_string(),
+        "fill intensities are replayed hypothetical orders: an upper bound of a real order's (no own queue position, no impact)".into(),
+        "own-order transitions other than fills keep the declared prior rate: public data has none (audit D2)".into(),
+        "the edge of a side without an order is fitted as a diffusion; it moves by jumps when the mark (1 s) or the touch changes".into(),
+    ];
+    if let Some(e) = &input.execution {
+        let priors = [
+            &e.delays.place_effective,
+            &e.delays.cancel_effective,
+            &e.delays.notification,
+        ]
+        .iter()
+        .any(|d| matches!(d.source, execution_lift::LawSource::ConservativePrior { .. }));
+        if priors {
+            // A prior is not evidence (execution_lift::LawSource): the
+            // structural term stays unknown, the gate admits no new risk.
+            input.errors.structural = Estimate::Unknown {
+                unknown: "execution hidden states use prior delay laws (no own-order data): the misspecification of the latent chain is unknown".into(),
+            };
+        }
+        caveats.push(format!(
+            "execution hidden states: one queue class (Front/Back bounds are separate solves), delays {}; untracked sides {:?} (collapsed chain, its error is not in belief_compression)",
+            if e.exponential_delays { "reduced to the exponential of their mean" } else { "as two-moment Coxian phases" },
+            e.untracked_sides
+        ));
+    }
     let fewest = fitted
         .fill
         .iter()
@@ -1271,8 +1552,8 @@ pub fn calibrate(
             z: input.statistical_z,
             fill_rate_relative_se: 1.0 / (fewest as f64).sqrt(),
             drift_mean_se_ticks: vec![
-                (BID_EDGE, fitted.empty_edge[0].theta_se),
-                (ASK_EDGE, fitted.empty_edge[1].theta_se),
+                (offset + BID_EDGE, fitted.empty_edge[0].theta_se),
+                (offset + ASK_EDGE, fitted.empty_edge[1].theta_se),
             ],
             evidence_sha256: dataset_sha256.clone(),
             description: format!(
@@ -1285,7 +1566,12 @@ pub fn calibrate(
     input.errors.event_tail = Estimate::Computed {
         computed: ComputedTerm::HorizonDoubling,
     };
-    let Built { mut build, targets } = program(&input, &fitted)?;
+    let Built {
+        mut build,
+        targets,
+        caveats: lift_caveats,
+    } = program(&input, &fitted)?;
+    caveats.extend(lift_caveats);
     let plan = crate::release_calibration::AdverseSelectionPlan {
         resets: targets,
         horizon_s: input.adverse_selection_horizon_s,
@@ -1313,12 +1599,7 @@ pub fn calibrate(
         modes: build.program.modes.len(),
         fitted,
         adverse_selection: applied,
-        caveats: vec![
-            "fitted on a replayed public recording; not verified against a live venue".into(),
-            "fill intensities are replayed hypothetical orders: an upper bound of a real order's (no own queue position, no impact)".into(),
-            "own-order transitions other than fills keep the declared prior rate: public data has none (audit D2)".into(),
-            "the edge of a side without an order is fitted as a diffusion; it moves by jumps when the mark (1 s) or the touch changes".into(),
-        ],
+        caveats,
     };
     Ok((build, report))
 }
@@ -1509,6 +1790,104 @@ pub(crate) mod tests {
         assert!(slices.first().unwrap().time >= 0.1 && slices.first().unwrap().time < 0.2);
         // The rebuild from the release's own program gives the same artifact.
         release.verify_rebuild().unwrap();
+    }
+
+    /// Test-only execution input: exponential delays of 50 ms, the ask
+    /// side untracked (3 hidden states).
+    pub(crate) fn execution() -> ExecutionInput {
+        let law = DelayLaw {
+            hazard: mm_core::joint::latency::Hazard {
+                knots: vec![0.0],
+                log_rates: vec![20f64.ln()],
+                coefficients: vec![],
+            },
+            features: vec![],
+            source: execution_lift::LawSource::ConservativePrior {
+                description: "test-only".into(),
+            },
+        };
+        ExecutionInput {
+            delays: DelayLaws {
+                place_effective: law.clone(),
+                cancel_effective: law.clone(),
+                notification: law,
+            },
+            exponential_delays: true,
+            post_reject_probability: 0.01,
+            untracked_sides: vec![-1],
+        }
+    }
+
+    // The execution hidden states in the release (execution_lift): the
+    // posterior prefix comes first and moves every feature axis, a resting
+    // bid's fill is first unnotified (a hidden step into the filled latent)
+    // and booked at its notification, and the terminal of that latent
+    // closes the physical inventory, as the flat mode holding that lot
+    // (synthetic numbers).
+    #[test]
+    fn execution_hidden_states_enter_the_release() {
+        let mut input = input(1);
+        input.execution = Some(execution());
+        let built = program(&input, &fitted(0.5)).unwrap();
+        let p = &built.build.program;
+        assert_eq!(p.hidden_states, 3);
+        assert_eq!(p.domain.simplex_prefix, 2);
+        assert_eq!(p.domain.axes.len(), 5);
+        assert_eq!(built.build.initial.coordinates, vec![1.0, 0.0, 0.5, 0.5, 1.0]);
+        let modes = p
+            .execution
+            .as_ref()
+            .unwrap()
+            .catalog
+            .as_ref()
+            .unwrap()
+            .modes(p.contract.as_ref().unwrap().units().lot)
+            .unwrap();
+        let resting = modes
+            .iter()
+            .position(|m| {
+                m.inventory_lots == 0
+                    && m.sides
+                        == [
+                            (
+                                1,
+                                SideState::Order {
+                                    total_lots: 1,
+                                    filled_lots: 0,
+                                    pending: OrderPending::Resting,
+                                },
+                            ),
+                            (-1, SideState::Empty),
+                        ]
+            })
+            .unwrap();
+        let unbooked = &p.edge_accounting.as_ref().unwrap().unbooked_lots[resting];
+        let filled = unbooked.iter().position(|u| *u == 1).unwrap();
+        let queued = 1 - filled;
+        let flow = &p.modes[resting].flows[0];
+        assert!(flow.hidden_rates[queued][filled].nonlinear.len() == 1);
+        assert!(
+            p.edge_wealth
+                .iter()
+                .any(|a| a.mode == resting && a.paths.iter().all(|x| x.source == filled))
+        );
+        let release = with_adverse(built, -1.0);
+        let model = release.program.model().unwrap();
+        model.validate().unwrap();
+        // The unnotified fill's terminal is the close of the filled lot,
+        // as in the flat-sided mode that holds it.
+        let long = modes
+            .iter()
+            .position(|m| {
+                m.inventory_lots == 1 && m.sides == [(1, SideState::Empty), (-1, SideState::Empty)]
+            })
+            .unwrap();
+        let t = &model.modes[resting].terminal;
+        let held = model.modes[long].terminal[0].intercept;
+        assert!((t[filled].intercept - held).abs() < 1e-15, "{t:?} {held}");
+        assert!((t[filled].intercept - t[queued].intercept).abs() > 1e-9, "{t:?}");
+        let release = release.build().unwrap();
+        release.validate().unwrap();
     }
 
     // The terminal is the swept close against the mark: an inventory of k

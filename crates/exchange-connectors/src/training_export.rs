@@ -220,6 +220,20 @@ impl Exporter {
         }
         self.observe(receive_ns)
     }
+    /// One book ticker of the read-only reference instrument `symbol`
+    /// (`Session::reference_at`): no model batch, it feeds the `xdev`
+    /// observation of the next market batch, as online.
+    pub fn reference(&mut self, symbol: &str, raw: &[u8], receive_ns: u64) -> Result<()> {
+        let receive_ns = receive_ns.max(self.last_receive_ns);
+        self.clock(receive_ns)?;
+        if let Err(reason) =
+            self.session
+                .reference_at(&mut self.engine, symbol, raw, receive_ns, receive_ns)
+        {
+            count(&mut self.refused, &reason);
+        }
+        self.observe(receive_ns)
+    }
     /// A public transport heartbeat.
     pub fn heartbeat(&mut self, receive_ns: u64) -> Result<()> {
         self.clock(receive_ns)?;
@@ -499,8 +513,32 @@ pub fn replay_binance(
     symbol: &str,
     maximum_records: Option<u64>,
 ) -> Result<crate::binance_recording::ReaderReport> {
+    replay_binance_with_reference(
+        exporter,
+        public,
+        market,
+        symbol,
+        None::<(crate::binance_recording::ReferenceTickers<std::io::Empty>, &str)>,
+        maximum_records,
+    )
+}
+/// [`replay_binance`] with the book tickers of a reference instrument
+/// (`reference`: the tickers of the same `/public` file and the reference
+/// symbol) merged in by the recorder's receive clock.
+pub fn replay_binance_with_reference<R: std::io::BufRead>(
+    exporter: &mut Exporter,
+    public: impl std::io::BufRead,
+    market: impl std::io::BufRead,
+    symbol: &str,
+    mut reference: Option<(crate::binance_recording::ReferenceTickers<R>, &str)>,
+    maximum_records: Option<u64>,
+) -> Result<crate::binance_recording::ReaderReport> {
     use crate::binance_recording::{Reader, Record};
     let mut reader = Reader::new(public, market, symbol);
+    let mut next_reference: Option<(Vec<u8>, u64)> = match &mut reference {
+        Some((tickers, _)) => tickers.next()?,
+        None => None,
+    };
     loop {
         if maximum_records.is_some_and(|m| exporter.replayed >= m) {
             count(&mut exporter.breaks, "maximum_records_reached");
@@ -510,6 +548,17 @@ pub fn replay_binance(
         let Some(record) = reader.next(invalid)? else {
             break;
         };
+        let at = match &record {
+            Record::Public { receive_ns, .. }
+            | Record::Disconnect { receive_ns }
+            | Record::MarketGap { receive_ns, .. } => *receive_ns,
+        };
+        if let Some((tickers, reference_symbol)) = &mut reference {
+            while let Some((raw, m)) = next_reference.take_if(|(_, m)| *m <= at) {
+                exporter.reference(reference_symbol, &raw, m)?;
+                next_reference = tickers.next()?;
+            }
+        }
         match record {
             Record::Public {
                 raw, receive_ns, ..

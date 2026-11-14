@@ -874,6 +874,9 @@ pub struct QueueStatisticsOptions {
     /// Description of the recording (path, sha256) for the delay prior's
     /// source.
     pub recording: String,
+    /// The instrument units of the replay feed (Binance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<crate::Units>,
 }
 /// Touch statistics of one side over the valid book time of a recording.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -937,7 +940,7 @@ pub struct QueueStatistics {
 ///   data). Each law is `LawSource::ConservativePrior`: the own-order path
 ///   (request, matching engine queue, user data stream) is not observed,
 ///   so the error terms it touches stay unknown.
-pub fn queue_statistics<F: crate::passive_replay::Feed>(
+pub fn queue_statistics<F: crate::passive_replay::Feed + ?Sized>(
     feed: &mut F,
     options: &QueueStatisticsOptions,
 ) -> Result<QueueStatistics> {
@@ -1235,6 +1238,7 @@ mod queue_statistics_tests {
             ahead_lots: vec![0.0, 2.0, 5.0],
             delay_knots_seconds: vec![0.0, 0.01],
             recording: "script".into(),
+            units: None,
         };
         let stats = queue_statistics(&mut feed, &options).unwrap();
         let bid = &stats.sides[0];

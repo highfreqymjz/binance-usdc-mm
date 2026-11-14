@@ -1052,6 +1052,28 @@ pub struct SamplingOptions {
     /// join orders also measure a passive exit ([`ExitProbe`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exit_probe_lots: Vec<f64>,
+    /// Keep one [`RestRecord`] per join order (level 0) in
+    /// `SamplingReport::orders`, for fill intensities by state cell
+    /// (`release_template`: book imbalance and trade memory at placement).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_orders: bool,
+}
+/// One hypothetical join order of the replay: when it went live, how long
+/// it rested, whether it was filled, and the book imbalance
+/// `(bid − ask) / (bid + ask)` of the touch quantities at its decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestRecord {
+    pub side: i8,
+    /// `None`: an order of `order_lots`; `Some(lots)`: an extra size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<f64>,
+    pub live_ms: u64,
+    /// Receive time (the feed's local clock, ms) when it went live: the
+    /// clock of a training export of the same recording.
+    pub live_rx_ms: u64,
+    pub rest_ms: u64,
+    pub filled: bool,
+    pub imbalance: Option<f64>,
 }
 
 /// The cost of closing `quantity` at once by sweeping the
@@ -1170,6 +1192,9 @@ pub struct SamplingReport {
     /// The plan's `lot` (base units per lot), for reading `exit_probe`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lot: Option<f64>,
+    /// With `SamplingOptions::record_orders`: every join order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<RestRecord>,
 }
 
 struct Pending {
@@ -1184,6 +1209,7 @@ struct Pending {
     price: i64,
     key: CellKey,
     mid0: f64,
+    imbalance: Option<f64>,
 }
 struct Live {
     mark0: Option<f64>,
@@ -1191,6 +1217,8 @@ struct Live {
     queue: Queue,
     key: CellKey,
     mid0: f64,
+    imbalance: Option<f64>,
+    rx0: u64,
 }
 struct Markout {
     key: CellKey,
@@ -1241,11 +1269,33 @@ fn cell(
     ))
 }
 
-fn rested(report: &mut SamplingReport, key: &CellKey, extra: Option<f64>, ms: u64, filled: bool) {
+/// `record`: the live order's (go-live time, decision imbalance) when the
+/// plan records orders.
+fn rested(
+    report: &mut SamplingReport,
+    key: &CellKey,
+    extra: Option<f64>,
+    ms: u64,
+    filled: bool,
+    record: Option<(u64, u64, Option<f64>)>,
+) {
     let k = size_key(key.side, key.level_ticks, extra);
     *report.rest_ms.entry(k.clone()).or_default() += ms;
     if filled {
         *report.fills.entry(k).or_default() += 1;
+    }
+    if let Some((live_ms, live_rx_ms, imbalance)) = record
+        && key.level_ticks == 0
+    {
+        report.orders.push(RestRecord {
+            side: key.side,
+            extra,
+            live_ms,
+            live_rx_ms,
+            rest_ms: ms,
+            filled,
+            imbalance,
+        });
     }
 }
 fn size_key(side: i8, level: i64, extra: Option<f64>) -> String {
@@ -1405,6 +1455,7 @@ pub fn sample_feed(
                         l.extra,
                         e.t - l.queue.t0.min(e.t),
                         false,
+                        options.record_orders.then_some((l.queue.t0, l.rx0, l.imbalance)),
                     );
                 }
                 live.clear();
@@ -1434,6 +1485,7 @@ pub fn sample_feed(
                         l.extra,
                         e.t - l.queue.t0.min(e.t),
                         true,
+                        options.record_orders.then_some((l.queue.t0, l.rx0, l.imbalance)),
                     );
                     if l.extra.is_some() {
                         continue;
@@ -1476,6 +1528,7 @@ pub fn sample_feed(
                         l.extra,
                         e.t - l.queue.t0.min(e.t),
                         false,
+                        options.record_orders.then_some((l.queue.t0, l.rx0, l.imbalance)),
                     );
                     report.abandoned += u64::from(l.extra.is_none());
                     continue;
@@ -1545,6 +1598,8 @@ pub fn sample_feed(
                     ),
                     key: p.key,
                     mid0: p.mid0,
+                    imbalance: p.imbalance,
+                    rx0: e.rx,
                 });
             }
             // New decisions on the sampling grid.
@@ -1572,6 +1627,10 @@ pub fn sample_feed(
                         }
                     }
                 }
+                let imbalance = match (feed.book().best_bid(), feed.book().best_ask()) {
+                    (Some((_, b)), Some((_, a))) if a + b > 0.0 => Some((b - a) / (b + a)),
+                    _ => None,
+                };
                 for side in [1i8, -1] {
                     let signal = options
                         .local_signal
@@ -1597,6 +1656,7 @@ pub fn sample_feed(
                                     price,
                                     key: key.clone(),
                                     mid0,
+                                    imbalance,
                                 });
                             }
                         }
@@ -1615,6 +1675,7 @@ pub fn sample_feed(
             l.extra,
             now - l.queue.t0.min(now),
             false,
+            options.record_orders.then_some((l.queue.t0, l.rx0, l.imbalance)),
         );
     }
     report.replay = feed.stats();
@@ -3827,6 +3888,7 @@ mod tests {
             close_support_ticks: None,
             extra_order_lots: vec![],
             exit_probe_lots: vec![],
+            record_orders: false,
         }
     }
 

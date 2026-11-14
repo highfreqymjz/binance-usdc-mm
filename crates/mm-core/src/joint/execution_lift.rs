@@ -318,6 +318,18 @@ pub struct LiftInput {
     pub edge_axes: Vec<(i8, usize)>,
     /// Lots of the post a held post releases (the template's order size).
     pub order_lots: i64,
+    /// Sides whose latent chain is collapsed to `Idle` (a cheaper release:
+    /// the posterior simplex grows with the product of the sides' latent
+    /// counts). Such a side moves between its catalog states directly, by
+    /// observed steps: ACK of a post at `(1 - ρ) / (m_place + m_notify)`,
+    /// reject at `ρ / (m_place + m_notify)`, cancel ACK at
+    /// `1 / (m_cancel + m_notify)` (the delays' means in series), and fills
+    /// of a resting or cancelling order at the front fill intensity,
+    /// notified at once. No fill while the post is in flight, none
+    /// unnotified: the error of this collapse is a `belief_compression`
+    /// item, not computed here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untracked_sides: Vec<i8>,
 }
 /// The hidden chain of one catalog mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,9 +394,12 @@ pub fn hidden_states(input: &LiftInput, modes: &[CatalogMode]) -> Result<usize> 
                 .find(|(s, _)| s == side)
                 .map(|(_, q)| q.ahead_lots.len())
                 .ok_or("queue law missing for a catalog side")?;
-            n = n
-                .checked_mul(side_latents(*state, classes, kp, kc).len())
-                .ok_or("hidden state count overflow")?;
+            let count = if input.untracked_sides.contains(side) {
+                1
+            } else {
+                side_latents(*state, classes, kp, kc).len()
+            };
+            n = n.checked_mul(count).ok_or("hidden state count overflow")?;
         }
         largest = largest.max(n);
     }
@@ -505,7 +520,13 @@ pub fn lift(
     let latents_of = |mode: &CatalogMode| -> Result<Vec<Vec<Latent>>> {
         mode.sides
             .iter()
-            .map(|(side, state)| Ok(side_latents(*state, classes(*side)?, kp, kc)))
+            .map(|(side, state)| {
+                Ok(if input.untracked_sides.contains(side) {
+                    vec![Latent::Idle]
+                } else {
+                    side_latents(*state, classes(*side)?, kp, kc)
+                })
+            })
             .collect()
     };
     let product = |sets: &[Vec<Latent>]| sets.iter().map(Vec::len).product::<usize>();
@@ -564,17 +585,30 @@ pub fn lift(
         }
         for (k, (side, state)) in mode.sides.iter().enumerate() {
             let law = queue(*side)?;
-            let steps = side_steps(
-                *state,
-                law,
-                &place_delay,
-                &cancel_delay,
-                nu,
-                rho,
-                admin,
-                &front_fill(*side)?,
-                &constant,
-            );
+            let steps = if input.untracked_sides.contains(side) {
+                collapsed_steps(
+                    *state,
+                    law,
+                    (place_mean + notify_mean, cancel_mean + notify_mean),
+                    nu,
+                    rho,
+                    admin,
+                    &front_fill(*side)?,
+                    &constant,
+                )
+            } else {
+                side_steps(
+                    *state,
+                    law,
+                    &place_delay,
+                    &cancel_delay,
+                    nu,
+                    rho,
+                    admin,
+                    &front_fill(*side)?,
+                    &constant,
+                )
+            };
             let edge_axis = input
                 .edge_axes
                 .iter()
@@ -703,6 +737,90 @@ fn add(entry: &mut Affine, rate: &Affine) -> Result<()> {
     }
     entry.nonlinear.extend(rate.nonlinear.iter().cloned());
     Ok(())
+}
+
+/// Steps of an untracked side (see [`LiftInput::untracked_sides`]): every
+/// latent is `Idle`; `confirm` is the mean time from send to the received
+/// ACK of a post and of a cancel.
+#[allow(clippy::too_many_arguments)]
+fn collapsed_steps(
+    state: SideState,
+    queue: &QueueLaw,
+    confirm: (f64, f64),
+    nu: f64,
+    rho: f64,
+    admin: f64,
+    front_fill: &Affine,
+    constant: &dyn Fn(f64) -> Affine,
+) -> Vec<Step> {
+    use CommandKind::Cancel;
+    use CommandStatus::{Attempted, Prepared};
+    let SideState::Order {
+        total_lots,
+        filled_lots,
+        pending,
+    } = state
+    else {
+        // Empty, held and orphan states have only `Idle` latents.
+        let place = PhaseDelay::exponential(1.0).expect("unit delay");
+        return side_steps(
+            state, queue, &place, &place, nu, rho, admin, front_fill, constant,
+        );
+    };
+    let order = |p| SideState::Order {
+        total_lots,
+        filled_lots,
+        pending: p,
+    };
+    let left = total_lots - filled_lots;
+    let step = |next, rate: Affine, filled| Step {
+        from: Latent::Idle,
+        to: Latent::Idle,
+        next: Some(next),
+        rate,
+        filled,
+        held: false,
+    };
+    let mut out = Vec::new();
+    match pending {
+        OrderPending::Place(Prepared) => {
+            out.push(step(order(OrderPending::Place(Attempted)), constant(admin), 0));
+            out.push(Step {
+                held: true,
+                ..step(SideState::Held { total_lots }, constant(admin), 0)
+            });
+            out.push(step(SideState::Empty, constant(admin), 0));
+        }
+        OrderPending::Place(Attempted) => {
+            out.push(step(
+                order(OrderPending::Resting),
+                constant((1.0 - rho) / confirm.0),
+                0,
+            ));
+            if rho > 0.0 {
+                out.push(step(SideState::Empty, constant(rho / confirm.0), 0));
+            }
+        }
+        OrderPending::Resting => out.push(step(SideState::Empty, front_fill.clone(), left)),
+        OrderPending::Cancel(Prepared) => {
+            out.push(step(
+                SideState::Orphan(Cancel, Prepared),
+                front_fill.clone(),
+                left,
+            ));
+            out.push(step(order(OrderPending::Cancel(Attempted)), constant(admin), 0));
+        }
+        OrderPending::Cancel(Attempted) => {
+            out.push(step(
+                SideState::Orphan(Cancel, Attempted),
+                front_fill.clone(),
+                left,
+            ));
+            out.push(step(SideState::Empty, constant(1.0 / confirm.1), 0));
+        }
+        OrderPending::Place(_) | OrderPending::Cancel(_) => {}
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1046,6 +1164,7 @@ mod tests {
             flow: "keep".into(),
             edge_axes: vec![(1, 0)],
             order_lots: 1,
+            untracked_sides: vec![],
         }
     }
     fn catalog_modes() -> Vec<CatalogMode> {

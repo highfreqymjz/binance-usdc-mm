@@ -539,6 +539,51 @@ fn data_is_depth(raw: &[u8]) -> bool {
     std::str::from_utf8(raw).is_ok_and(|t| t.contains("\"e\":\"depthUpdate\""))
 }
 
+/// The book tickers of a reference instrument (for example the same coin's
+/// USDT perpetual) in a `/public` recording file, in file order: each
+/// `(raw frame, receive_ns)`, the frame as the stream delivered it (the
+/// line's `r`) and the recorder's monotonic receive clock (`m`, the clock
+/// [`Reader`] stamps records with). Everything else is skipped. Feeds
+/// `Session::reference_at` (the `xdev` observation) in offline replays.
+pub struct ReferenceTickers<R> {
+    reader: R,
+    prefix: String,
+    buffer: String,
+    pub frames: u64,
+}
+impl<R: std::io::BufRead> ReferenceTickers<R> {
+    pub fn new(reader: R, symbol: &str) -> Self {
+        Self {
+            reader,
+            prefix: format!("\"stream\":\"{}@bookTicker\"", symbol.to_ascii_lowercase()),
+            buffer: String::new(),
+            frames: 0,
+        }
+    }
+    pub fn next(&mut self) -> Result<Option<(Vec<u8>, u64)>> {
+        loop {
+            self.buffer.clear();
+            let n = self
+                .reader
+                .read_line(&mut self.buffer)
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if !self.buffer.contains(&self.prefix) {
+                continue;
+            }
+            let v: Value =
+                serde_json::from_str(&self.buffer).map_err(|_| "invalid reference line")?;
+            let (Some(m), Some(r)) = (v["m"].as_u64(), v.get("r")) else {
+                continue;
+            };
+            self.frames += 1;
+            return Ok(Some((serde_json::to_vec(r).map_err(|e| e.to_string())?, m)));
+        }
+    }
+}
+
 /// `a` of an `aggTrade` frame (`None` for any other message).
 fn aggregate_id(raw: &[u8]) -> Option<u64> {
     let text = std::str::from_utf8(raw).ok()?;
