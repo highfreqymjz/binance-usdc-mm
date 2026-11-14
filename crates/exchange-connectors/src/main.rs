@@ -98,6 +98,18 @@ enum Mode {
         #[arg(long)]
         seconds: Option<u64>,
     },
+    /// Run a fixed released policy on public Binance data; never submits or
+    /// creates order lifecycle state, even when a candidate plan is nonempty.
+    Shadow {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long, value_enum, requires = "resume")]
+        tail_policy: Option<TailPolicy>,
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
     /// Public discovery or authenticated read. Secrets come only from environment variables.
     Query {
         #[arg(value_enum)]
@@ -414,6 +426,29 @@ fn run_cli(cli: Cli) -> Result<()> {
                 return Err("service CLI/config identity mismatch".into());
             }
             let report = exchange_connectors::daemon::run(
+                config,
+                *resume,
+                seconds.map(Duration::from_secs),
+            )?;
+            write_json(&mut std::io::stdout().lock(), &report)
+        }
+        Mode::Shadow {
+            config,
+            resume,
+            tail_policy,
+            seconds,
+        } => {
+            let mut config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if let Some(policy) = tail_policy {
+                config.wal_tail_policy = (*policy).into();
+            }
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("service CLI/config identity mismatch".into());
+            }
+            let report = exchange_connectors::daemon::run_shadow(
                 config,
                 *resume,
                 seconds.map(Duration::from_secs),
