@@ -567,16 +567,15 @@ impl CommandSink for crate::l3_execution::L3Execution {
                 .confirm_order(&mut state.engine, command_id, &bytes, now)?;
         }
         let now = clock.at(clock.now);
+        let mut orders = self.account_orders(&state.session.binding, "")?;
         let evidence_hash = hash(
-            serde_json::to_vec(&(
-                self.cash()?,
-                self.position(),
-                &state.engine.state().source_sequences,
-            ))
-            .map_err(|error| error.to_string())?
-            .as_slice(),
+            serde_json::to_vec(&(self.cash()?, self.position(), &orders))
+                .map_err(|error| error.to_string())?
+                .as_slice(),
         );
-        let orders = self.account_orders(&state.session.binding, &evidence_hash)?;
+        for order in &mut orders {
+            order.evidence_hash.clone_from(&evidence_hash);
+        }
         let private_watermarks = state
             .engine
             .state()
