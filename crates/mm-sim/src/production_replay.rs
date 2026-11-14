@@ -367,12 +367,23 @@ impl ReleaseState {
                 })
                 .collect(),
         })?;
+        // Establish the private transport source before claiming account
+        // snapshot overlap. A zero cursor for a source the Core has never
+        // observed is intentionally not accepted as coverage.
+        self.session
+            .transport_at(&mut self.engine, true, now, now)?;
         let state = self.engine.state();
+        let private_watermarks = state
+            .source_sequences
+            .iter()
+            .filter(|(source, _)| source.starts_with("private/"))
+            .map(|(source, (sequence, _))| (source.clone(), *sequence))
+            .collect();
         let snapshot = mm_core::recovery::Snapshot {
             identity: state.config.contract.identity.clone(),
             started_ns: now,
             completed_ns: now,
-            private_watermarks: BTreeMap::from([(PRIVATE_SOURCE.into(), self.private_sequence)]),
+            private_watermarks,
             complete_orders: true,
             complete_fills: true,
             complete_cash: true,
@@ -865,7 +876,7 @@ fn reconcile_l3(
     evidence_hash: String,
 ) -> Result<mm_core::recovery::Report> {
     let orders = execution.recovery_orders(&state.session.binding, world, &evidence_hash)?;
-    let private_watermarks = state
+    let private_watermarks: BTreeMap<String, u64> = state
         .engine
         .state()
         .source_sequences
