@@ -45,6 +45,8 @@
 - QVI 风险准入的配对误差 `B_V + B_W` 现在要求当前状态同时落在生产价值和无新增风险受限价值的截断证书覆盖范围内，且误差和有限；否则 epsilon 未知、该状态不准新增风险。离线 gated solve 的组合 bound 溢出也作为未知处理。避免仅凭两个已知标量误差、忽略受限价值自身的状态覆盖条件而接受新风险。格式、workspace all-features bins 编译及 diff 检查通过；未运行测试。
 - QVI gated continuation `Û` 只有自身误差总量已知且状态截断证书覆盖当前状态时，才能用于风险策略排序；否则回退到 `W`，该状态不新增风险。`Û` 的模型/网格身份仍先行核验，避免因证书未知而掩盖制品不匹配。
 - 真实异步订单 worker 创建失败时，`spawn` 错误证明 socket 闭包未启动；Connector 现在先向 Core WAL 写入明确 `not-sent` 拒绝，再报告基础设施故障，不再把确定未发送的命令伪装成 `UNKNOWN`。
+- 异步订单发送与撤销共用单个原子状态，`permitted → started` 和 `permitted → revoked` 只有一个胜者；revalidation 仅在确实赢得撤销转换时报告 `not-sent`，避免消费 permit 后、设置旧 `started` 标志前的竞态误报。仅做全功能和无默认功能 bins 编译及 diff 检查；未运行测试，发送/事实并发故障验收仍开放。
+- 恢复已有 Core WAL 前通过 `Engine::inspect_state` 只读验证持久化合同和 adapter 部署身份，然后才进入可能修复尾部、清理 checkpoint 临时文件或追加 Restart 的恢复路径；它复用 Core `Replay` 和 checkpoint verifier。仅编译和源码顺序检查，不代表并发多进程恢复验收；测试未运行。
 - `production_replay::service` 的 32 项即时 work 上限耗尽现在作为失败返回，不再把可能的调度循环/未完成周期报告为成功。编译、格式和 diff 检查通过，未运行测试。
 - 录制 L2 回放的平仓结算现在由 `recorded::liquidation` 在可见深度完整覆盖时返回现金；深度不足返回 `None`，不再按最后可见价外推；仓位绝对值和现金累加均使用 checked arithmetic，非法 tick/lot 与超域 taker fee 显式失败。生产回放在未解析时保留 mark-to-market 报告、将净结算和 close-adjusted 配对统计留空；只有两侧均完整平仓才发布配对结算统计。代码量快照见 `RUNTIME_BOUNDARIES.md`。仅做格式、主机编译与差异检查，未运行测试。
 - 同一 service 中 Core work 规划、持久命令准入、账户健康刷新和 deadman 请求失败现在传播为 replay 失败，不再只记拒绝计数后返回成功；这些属于内部调度/安全合同错误，不能与市场中的正常风险拒绝混为一谈。格式、bin 编译和 diff 检查通过，未运行测试。
