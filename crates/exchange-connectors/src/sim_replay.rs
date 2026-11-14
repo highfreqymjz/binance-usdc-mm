@@ -49,6 +49,7 @@ use mm_core::{
     request_budget::{CounterSnapshot, TimeRange},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Where an own order stands in its level's queue.
@@ -81,6 +82,9 @@ pub struct Options {
     pub bootstrap_block_lengths: Vec<usize>,
     pub seed: u64,
     pub queues: Vec<QueueBound>,
+    /// Keep every recorded event line (`RunReport::events_log`).
+    #[serde(default)]
+    pub log_events: bool,
     /// Hypothetical, not part of the release: also run the release with
     /// this outage contract (`ModelRelease::recovery`), so that a state
     /// outside the value support withdraws quotes and rewarms instead of
@@ -216,6 +220,12 @@ struct Venue {
     taker_fills: u64,
     volume: i64,
     rejected_posts: u64,
+    /// Running sha256 over every command, report and decision of the run
+    /// in order (`record`): two runs of the same artifact, inputs, options
+    /// and seed must agree; the event logs locate the first divergence.
+    digest: Sha256,
+    events: u64,
+    log: Option<Vec<String>>,
 }
 impl Venue {
     fn new(queue: QueueBound, money: Money, options: &Options) -> Self {
@@ -240,13 +250,25 @@ impl Venue {
             taker_fills: 0,
             volume: 0,
             rejected_posts: 0,
+            digest: Sha256::new(),
+            events: 0,
+            log: options.log_events.then(Vec::new),
         }
     }
     fn next(&mut self) -> u64 {
         self.seq += 1;
         self.seq
     }
+    fn record(&mut self, line: String) {
+        self.digest.update(line.as_bytes());
+        self.digest.update(b"\n");
+        self.events += 1;
+        if let Some(log) = &mut self.log {
+            log.push(line);
+        }
+    }
     fn submit(&mut self, now: u64, arrival: Arrival) {
+        self.record(format!("{now} submit {arrival:?}"));
         let delay = match arrival {
             Arrival::Cancel { .. } => self.cancel_ns,
             _ => self.place_ns,
@@ -255,6 +277,7 @@ impl Venue {
         self.arrivals.insert(k, arrival);
     }
     fn report(&mut self, at: u64, report: Report) {
+        self.record(format!("{} report {report:?}", at + self.report_ns));
         let k = (at + self.report_ns, self.next());
         self.reports.insert(k, report);
     }
@@ -614,6 +637,10 @@ pub struct RunReport {
     pub blocks: Vec<f64>,
     pub commands: BTreeMap<String, u64>,
     pub release: Option<ReleaseRun>,
+    pub events: u64,
+    pub event_digest: String,
+    #[serde(skip)]
+    pub events_log: Vec<String>,
 }
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ReleaseRun {
@@ -1069,6 +1096,12 @@ fn service(
                 if before != after {
                     r.stats.decisions += 1;
                     r.note_decision();
+                    if let Some(l) = &r.engine.state().last_continuous {
+                        venue.record(format!(
+                            "{} decide {:?} value {:e}",
+                            l.now_ns, l.decision.choice, l.decision.value
+                        ));
+                    }
                 }
             }
             _ => return Ok(()),
@@ -1249,6 +1282,10 @@ pub struct Report_ {
     pub reader: crate::binance_recording::ReaderReport,
     pub market_refused: BTreeMap<String, u64>,
     pub assumptions: Vec<String>,
+    /// FINAL_SYSTEM_DESIGN 2.3: a recording replayed with another
+    /// strategy's commands; its queue positions and fills are
+    /// counterfactual estimates, not the recorded run's.
+    pub mode: String,
 }
 pub type SimReport = Report_;
 
@@ -1418,6 +1455,12 @@ pub fn run(
                             if before != after {
                                 r.stats.decisions += 1;
                                 r.note_decision();
+                                if let Some(l) = &r.engine.state().last_continuous {
+                                    run.venue.record(format!(
+                                        "{} decide {:?} value {:e}",
+                                        l.now_ns, l.decision.choice, l.decision.value
+                                    ));
+                                }
                             }
                             if r.stats.fault_after_s.is_none()
                                 && r.engine.state().model_fault.is_some()
@@ -1537,6 +1580,11 @@ pub fn run(
             blocks,
             commands: run.commands.clone(),
             release,
+            events: run.venue.events,
+            event_digest: mm_core::journal::hex(&<[u8; 32]>::from(
+                run.venue.digest.clone().finalize(),
+            )),
+            events_log: run.venue.log.take().unwrap_or_default(),
         });
     }
     // No trade: zero in every block, by construction.
@@ -1606,6 +1654,7 @@ pub fn run(
         paired,
         reader: reader.report.clone(),
         market_refused,
+        mode: "counterfactual: recorded public messages, simulated own execution; queue and fills are estimates".into(),
         assumptions: vec![
             "hypothetical own orders: no market impact; queue position bracketed by front/back".into(),
             "account health is supplied by the replay (equity = engine ledger wealth at the mark) whenever the scheduler asks and no command is in flight; deadman renewals are confirmed at once; one complete reconciliation of an empty account at the start".into(),
@@ -1658,6 +1707,7 @@ mod tests {
             seed: 1,
             queues: vec![QueueBound::Front],
             release_recovery: None,
+            log_events: false,
         }
     }
     fn venue(queue: QueueBound) -> Venue {

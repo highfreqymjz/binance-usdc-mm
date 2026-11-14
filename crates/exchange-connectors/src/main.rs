@@ -347,6 +347,11 @@ enum Mode {
         /// Scratch directory (must not exist) for the replay kernels' journals.
         #[arg(long)]
         scratch: PathBuf,
+        /// New file: every run's commands, reports and decisions, one
+        /// line each (`run<TAB>queue<TAB>event`), to locate the first
+        /// divergence of two runs; sets `log_events`.
+        #[arg(long)]
+        events: Option<PathBuf>,
     },
     /// Offline: replay a public recording (an evidence WAL, or one
     /// record_l2.py source file as decompressed ndjson, `-` for stdin)
@@ -1030,6 +1035,7 @@ fn run() -> Result<()> {
             market,
             output,
             scratch,
+            events,
         } => {
             use exchange_connectors::{sim_replay, training_export as export};
             if cli.venue != Venue::Binance {
@@ -1045,9 +1051,10 @@ fn run() -> Result<()> {
             }
             let core: mm_core::engine::Config =
                 serde_json::from_value(service["core"].clone()).map_err(|e| e.to_string())?;
-            let options: sim_replay::Options =
+            let mut options: sim_replay::Options =
                 serde_json::from_slice(&read_bounded(options, cli.maximum_bytes)?)
                     .map_err(|e| e.to_string())?;
+            options.log_events |= events.is_some();
             let release_bytes = release
                 .as_ref()
                 .map(|p| std::fs::read(p).map_err(|e| e.to_string()))
@@ -1085,6 +1092,16 @@ fn run() -> Result<()> {
                 &cli.symbol,
                 scratch,
             )?;
+            if let Some(path) = events {
+                let mut out = std::io::BufWriter::new(create(path)?);
+                for run in &report.runs {
+                    for line in &run.events_log {
+                        writeln!(out, "{}\t{:?}\t{line}", run.strategy, run.queue)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                out.flush().map_err(|e| e.to_string())?;
+            }
             let inputs = vec![
                 public.finish(&l2.display().to_string()),
                 market_in.finish(&market.display().to_string()),
