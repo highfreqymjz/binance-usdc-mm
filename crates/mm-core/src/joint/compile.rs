@@ -125,10 +125,14 @@ pub struct EdgeWealthAttachment {
 /// - Every flow of every mode loses `|q| * drift_bound * tick_lot` per
 ///   second: the official mark drift is not known in sign, so its bound is
 ///   charged against whatever the position is.
-/// - Every terminal value loses `|q| * tick_lot * (exit_ticks + taker
-///   rate * maximum_mark_ticks)`: the position is closed at the horizon by
-///   crossing `exit_ticks` from the mark and paying the contract's taker
-///   fee.
+/// - Every terminal value is the close of the position against the mark,
+///   u(T, q) = X_close(q) − q·m = −|q| · tick_lot · (c(|q|) + taker rate ·
+///   maximum_mark_ticks): the position is swept at the horizon at an
+///   average `c(|q|)` ticks per lot from the mark (`close_ticks`, measured
+///   on the recorded depth, a conservative quantile) and pays the
+///   contract's taker fee. c is nondecreasing in |q| (a larger sweep
+///   reaches deeper levels), so the close cost |q|·c(|q|) is convex; every
+///   reachable |q| needs its entry (no interpolation, no linear default).
 /// - `[minimum_mark_ticks, maximum_mark_ticks]` must cover the release's
 ///   official mark support (checked at build), so the fee and adverse
 ///   selection bounds hold online.
@@ -138,7 +142,16 @@ pub struct EdgeAccounting {
     pub minimum_mark_ticks: f64,
     pub maximum_mark_ticks: f64,
     pub drift_bound_ticks_per_second: f64,
-    pub exit_ticks: f64,
+    /// Close cost per lot by inventory size, increasing `lots`.
+    pub close_ticks: Vec<CloseCost>,
+}
+/// `ticks_per_lot` of sweeping `lots` from the mark (see
+/// [`EdgeAccounting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseCost {
+    pub lots: i64,
+    pub ticks_per_lot: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1057,8 +1070,14 @@ impl Program {
         if !(low.is_finite() && high.is_finite() && low > 0.0 && high >= low)
             || !accounting.drift_bound_ticks_per_second.is_finite()
             || accounting.drift_bound_ticks_per_second < 0.0
-            || !accounting.exit_ticks.is_finite()
-            || accounting.exit_ticks < 0.0
+            || accounting
+                .close_ticks
+                .iter()
+                .any(|c| c.lots <= 0 || !c.ticks_per_lot.is_finite() || c.ticks_per_lot < 0.0)
+            || accounting
+                .close_ticks
+                .windows(2)
+                .any(|w| w[1].lots <= w[0].lots || w[1].ticks_per_lot < w[0].ticks_per_lot)
         {
             return Err("invalid edge accounting".into());
         }
@@ -1193,14 +1212,25 @@ impl Program {
         // Drift bound and the terminal close, on every mode.
         let taker = rate(super::wealth::Liquidity::Taker).max(0.0);
         for (m, mode) in model.modes.iter_mut().enumerate() {
-            let q = modes[m].inventory_lots.unsigned_abs() as f64;
+            let lots = modes[m].inventory_lots.unsigned_abs();
+            let q = lots as f64;
+            let close = if lots == 0 {
+                0.0
+            } else {
+                accounting
+                    .close_ticks
+                    .iter()
+                    .find(|c| c.lots.unsigned_abs() == lots)
+                    .ok_or_else(|| format!("no close cost for an inventory of {lots} lots"))?
+                    .ticks_per_lot
+            };
             for flow in &mut mode.flows {
                 for w in &mut flow.wealth_rate {
                     w.intercept -= q * accounting.drift_bound_ticks_per_second * tick_lot;
                 }
             }
             for t in &mut mode.terminal {
-                t.intercept -= q * tick_lot * (accounting.exit_ticks + taker * high);
+                t.intercept -= q * tick_lot * (close + taker * high);
             }
         }
         Ok(())

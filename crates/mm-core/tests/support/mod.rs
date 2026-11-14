@@ -158,7 +158,9 @@ fn step(mode: &CatalogMode) -> Vec<(i64, SideState)> {
     };
     match bid(mode) {
         SideState::Empty => {}
-        SideState::Orphan(Post, _) => next.push((inventory, SideState::Empty)),
+        SideState::Orphan(Post, _) | SideState::Held { .. } => {
+            next.push((inventory, SideState::Empty))
+        }
         SideState::Orphan(Cancel, Prepared) => {
             next.push((inventory, SideState::Orphan(Cancel, Attempted)));
             next.push((inventory, SideState::Empty));
