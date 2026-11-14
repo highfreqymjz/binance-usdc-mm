@@ -296,7 +296,10 @@ impl Session {
                     .ok_or("posterior time absent")?;
                 if received.time <= last {
                     if signature.is_some() {
-                        return Err("multiple model batches share a physical timestamp".into());
+                        return Err(format!(
+                            "multiple model batches share a physical timestamp: signature={signature:?}, received={}, previous={last}",
+                            received.time
+                        ));
                     }
                     return Ok(());
                 }
@@ -304,7 +307,9 @@ impl Session {
                     Some(s) => config
                         .batch_labels
                         .get(s)
-                        .ok_or("received batch outside released observation schema")?
+                        .ok_or_else(|| {
+                            format!("received batch outside released observation schema: {s}")
+                        })?
                         .clone(),
                     None => None,
                 };
@@ -923,13 +928,23 @@ impl Session {
         }
         Ok(report)
     }
+    /// Confirm an order from a query begun after the durable attempt. The
+    /// query-start time proves causal freshness; the separate receive time is
+    /// when the returned evidence actually became available to Core.
     pub fn confirm_order(
         &self,
         engine: &mut Engine,
         command_id: u64,
         raw_status: &[u8],
         query_started_ns: u64,
+        receive_ns: u64,
     ) -> Result<()> {
+        // Reject impossible response timing before applying the receipt. The
+        // query start proves freshness relative to the attempted command;
+        // receipt arrival must also be causal and monotone relative to Core.
+        if receive_ns < query_started_ns || receive_ns < engine.state().clock_ns {
+            return Err("order status receipt has backward or impossible time".into());
+        }
         let orders = crate::reconcile::order_status(&self.binding, raw_status)?;
         let mut receipt = None;
         for order in &orders {
@@ -952,7 +967,10 @@ impl Session {
         let signature = self
             .signature(engine.state(), &[], Some("receipt"))
             .unwrap_or_else(|e| format!("unquantized:{e}"));
-        self.observe_model(engine, Some(&signature), engine.state().clock_ns)?;
+        // The query boundary was checked against current state in
+        // `reconcile::receipt`; model time is the report's arrival, not when
+        // the request began. The prior Core clock may precede this response.
+        self.observe_model(engine, Some(&signature), receive_ns)?;
         Ok(())
     }
     /// Apply the complete response to an already attempted durable order

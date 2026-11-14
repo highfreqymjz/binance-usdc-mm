@@ -342,7 +342,9 @@ impl ReleaseState {
     /// The private source, request counters and one complete
     /// reconciliation (an empty account), before the first decision.
     fn bootstrap(&mut self, now: u64) -> Result<()> {
-        self.private_frame(now, vec![])?;
+        // An empty account snapshot is recovery evidence, not an observation
+        // batch. Sending an empty private frame through Session would create
+        // an unsupported model label before any production decision.
         let dims: Vec<(String, u64)> = self
             .engine
             .state()
@@ -564,7 +566,7 @@ impl CommandSink for crate::l3_execution::L3Execution {
             let bytes = serde_json::to_vec(&raw).map_err(|error| error.to_string())?;
             state
                 .session
-                .confirm_order(&mut state.engine, command_id, &bytes, now)?;
+                .confirm_order(&mut state.engine, command_id, &bytes, now, now)?;
         }
         let now = clock.at(clock.now);
         let mut orders = self.account_orders(&state.session.binding, "")?;
@@ -603,8 +605,7 @@ impl CommandSink for crate::l3_execution::L3Execution {
             return Err(format!(
                 "L3 authoritative reconciliation failed: {:?}",
                 report.issues
-            )
-            .into());
+            ));
         }
         Ok(())
     }
@@ -618,9 +619,15 @@ fn service<V: CommandSink>(
 ) -> Result<()> {
     let mut last_decide = false;
     for _ in 0..32 {
-        let now = clock.now;
+        let mut now = clock.now;
         if r.engine.state().recovery.is_none() {
             if r.engine.state().book.invalid.is_none() && r.engine.state().official_mark.is_some() {
+                // The triggering mark/book batch may already have initialized
+                // the posterior at this exact receive time. Empty-account
+                // reconciliation is another private observation, so give it
+                // a distinct monotonic instant before entering Session.
+                clock.tick();
+                now = clock.now;
                 r.bootstrap(now)?;
             } else {
                 return Ok(());
@@ -1735,7 +1742,7 @@ fn confirmable_l3_receipt(
     let bytes = serde_json::to_vec(&raw).map_err(|error| error.to_string())?;
     state
         .session
-        .confirm_order(&mut state.engine, command_id, &bytes, now)?;
+        .confirm_order(&mut state.engine, command_id, &bytes, now, now)?;
     Ok(true)
 }
 

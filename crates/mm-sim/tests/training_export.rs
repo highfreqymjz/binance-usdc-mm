@@ -17,10 +17,7 @@ use mm_core::{
     },
     observation::Schema,
 };
-use mm_sim::{
-    release_calibration,
-    training_export::{self, Exporter, Spec, replay_l2},
-};
+use mm_sim::training_export::{Exporter, Spec, replay_l2};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -493,7 +490,7 @@ fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers
 
 #[test]
 fn excitation_marks_come_from_the_recorded_quantities_of_each_label() {
-    use exchange_connectors::{
+    use mm_sim::{
         release_calibration::{HawkesChannelPlan, label_mark_quantities},
         training_export::Dataset,
     };
@@ -543,13 +540,13 @@ fn excitation_marks_come_from_the_recorded_quantities_of_each_label() {
 /// multiples of 10 ms, so the resolution is 0.01 s, not a nanosecond.
 #[test]
 fn the_hawkes_fit_takes_the_dataset_resolution_and_the_plan_latency() {
-    use exchange_connectors::{
+    use mm_core::joint::numeric::FitOptions;
+    use mm_sim::{
         release_calibration::{
             HawkesChannelPlan, HawkesPlan, hawkes_request, timestamp_resolution,
         },
         training_export::Dataset,
     };
-    use mm_core::joint::numeric::FitOptions;
     let dir = tempfile::tempdir().unwrap();
     let dataset: Dataset = serde_json::from_slice(&exported(dir.path())).unwrap();
     let plan = HawkesPlan {

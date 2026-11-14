@@ -715,7 +715,10 @@ pub(crate) mod tests {
                 "minimum_official_mark": 100 * tick, "maximum_official_mark": 300 * tick,
                 "max_step_seconds": 0.05, "max_steps": 100000, "tolerance": 1e-6,
                 "maximum_money_projection_error": 1e-9},
-            "batch_labels": {"book_delta": "market", "fill": "private"},
+            "batch_labels": {
+                "book_delta": "market", "book_snapshot": "market",
+                "official_mark+reference_price": "market", "public_trade": "market",
+                "fill": "private", "receipt": "private"},
             "maximum_market_age_ns": 3_000_000_000u64,
             "errors": {"maximum_nodes": 4000000,
                 "action_restriction": bound("test-only"),

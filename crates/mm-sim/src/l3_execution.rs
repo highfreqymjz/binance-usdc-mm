@@ -263,8 +263,7 @@ impl L3Execution {
                 status,
             }));
         }
-        Ok(self
-            .terminal_orders
+        self.terminal_orders
             .get(&order_id)
             .map(|order| -> Result<OrderStatus> {
                 Ok(OrderStatus {
@@ -284,7 +283,7 @@ impl L3Execution {
                     status: order.status,
                 })
             })
-            .transpose()?)
+            .transpose()
     }
 
     pub fn fill_history(&self) -> &[Report] {
@@ -760,7 +759,11 @@ impl L3Execution {
             .receipt_count
             .checked_add(1)
             .ok_or("L3 receipt counter overflow")?;
-        if self.unknown_receipt_every > 0 && self.receipt_count % self.unknown_receipt_every == 0 {
+        if self.unknown_receipt_every > 0
+            && self
+                .receipt_count
+                .is_multiple_of(self.unknown_receipt_every)
+        {
             let timeout = self
                 .receipt_timeout_ns
                 .max(self.report_ns)

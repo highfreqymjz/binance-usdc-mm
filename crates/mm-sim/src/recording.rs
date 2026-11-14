@@ -488,6 +488,11 @@ impl GeneratedMarket {
         }
         let now = applied.time.0;
         let public = self.encode_depth_frame(now)?;
+        self.report.public_frames = self
+            .report
+            .public_frames
+            .checked_add(1)
+            .ok_or("generated public frame count overflow")?;
 
         let mut market = Vec::new();
         if !applied.fills.is_empty() {

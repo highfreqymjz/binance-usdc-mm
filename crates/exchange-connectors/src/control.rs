@@ -160,7 +160,7 @@ pub fn apply(
             command_id,
             raw,
             query_started_ns,
-        } => session.confirm_order(engine, command_id, raw.as_bytes(), query_started_ns)?,
+        } => session.confirm_order(engine, command_id, raw.as_bytes(), query_started_ns, now_ns)?,
     }
     let now = now_ns.max(engine.state().clock_ns);
     serde_json::to_value(mm_core::status::snapshot(engine.state(), now)?).map_err(|e| e.to_string())
