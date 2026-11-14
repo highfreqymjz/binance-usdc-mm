@@ -18,7 +18,9 @@
 //!   bin of an upper bound of the visible quantity ahead of it: the depth at
 //!   its price minus its own unfilled quantity. Visible depth cannot say where
 //!   in the level the order sits, so the whole level counts as ahead (the
-//!   conservative side: fills are not overstated). `-` when there is none;
+//!   conservative side: fills are not overstated). `-` when there is none and
+//!   `unknown` when a sent/ambiguous order command means venue presence or
+//!   price is not established by exchange facts;
 //! - `xdev`: external reference minus this venue's mid, in ticks, for a
 //!   cross-venue lead signal. No external source feeds the kernel yet, so a
 //!   schema that asks for it always gets `xdev=na`: missing, never zero.
