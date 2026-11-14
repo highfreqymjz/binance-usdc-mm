@@ -260,6 +260,9 @@ pub(crate) struct State {
     /// connection and refuses new ones.
     pub reference_offset: i64,
     pub reference_down: bool,
+    /// Depth snapshots still to answer stale: `lastUpdateId` five updates
+    /// behind the stream, as a lagging REST cache would.
+    pub stale_snapshots: u32,
     /// Interval of the depth frames (50 ms unless a test sets another).
     pub depth_every_ms: u64,
     /// Wall ms at which each depth frame was written.
@@ -336,6 +339,7 @@ impl Binance {
             ticker_every_ms: 1_000,
             reference_offset: 20,
             reference_down: false,
+            stale_snapshots: 0,
             depth_every_ms: 50,
             depth_sent_ms: vec![],
             depth_schedule: None,
@@ -1025,7 +1029,13 @@ fn answer(s: &mut State, request: &Request, p: &BTreeMap<String, String>, push: 
         }
         ("GET", "/fapi/v1/depth") => {
             let mut v = template(fixture!("depthSnapshot"));
-            v["lastUpdateId"] = json!(s.depth_sequence);
+            let stale = if s.stale_snapshots > 0 {
+                s.stale_snapshots -= 1;
+                5
+            } else {
+                0
+            };
+            v["lastUpdateId"] = json!(s.depth_sequence - stale);
             v["E"] = json!(now);
             v["T"] = json!(now);
             v["bids"] = json!([[decimal(s.bid.into(), PRICE_DECIMALS), "1.000"]]);

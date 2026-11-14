@@ -3498,3 +3498,31 @@ fn run_reasons(run: &Run, reason: &str) -> usize {
         .filter(|l| l["reason"] == reason)
         .count()
 }
+
+/// A Binance depth snapshot older than the stream (its lastUpdateId five
+/// updates before the first buffered update's U, as a lagging REST cache
+/// answers) is taken again on the same connection, as the venue documents,
+/// instead of failing the bridge and replacing the connection: two stale
+/// answers, then the book bridges without a resubscription. Loopback.
+#[test]
+fn e2e_a_stale_depth_snapshot_is_taken_again_not_resubscribed_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    venue.state.lock().unwrap().stale_snapshots = 2;
+    let config = config(dir.path());
+    let mut run = Run::start(venue, dir, config);
+    run.wait_runlog("book_restored", 1);
+    run.wait_runlog("recovery_completed", 1);
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let reasons = finished.runlog_reasons();
+    for bad in ["reconnect_book_invalid", "protocol_resubscribe"] {
+        assert!(
+            !reasons.iter().any(|r| r == bad),
+            "{bad}\n{}",
+            finished.diagnostics
+        );
+    }
+    assert!(finished.venue.count("GET", "/fapi/v1/depth") >= 3);
+    assert_eq!(finished.venue.state.lock().unwrap().stale_snapshots, 0);
+}
