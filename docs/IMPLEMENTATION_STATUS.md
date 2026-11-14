@@ -32,6 +32,7 @@
 - 录制接线审计修复 receive-time 单调戳、连接切换/断连/快照/gap 传播和聚合成交 ID 邻接的溢出边界；生成市场 Binance wall timestamp 溢出时显式失败，不再饱和成相同的最大时间。`cargo fmt --all -- --check`、`cargo check --workspace --all-features --bins`、`git diff --check` 通过；未运行测试。
 - 生成市场帧由本地控制的 generator 创建，`production_replay::feed_generated_stream` 不再把 Session 解码/应用拒绝记入报告后继续；拒绝现在使整次生成回放失败。录制的外部历史帧仍按逐帧拒绝统计。编译和格式检查通过，未运行测试。
 - 录制读取器在时间戳检查成功后才移除 held frame 或提交连接/快照/成交 gap 状态；时间戳溢出错误不会先丢掉当前帧。编译、格式和 diff 检查通过，未运行测试。
+- `production_replay::service` 的 32 项即时 work 上限耗尽现在作为失败返回，不再把可能的调度循环/未完成周期报告为成功。编译、格式和 diff 检查通过，未运行测试。
 - 静态检查不代表模型校准、联合转移误差、隐藏队列、真实账户闭环或目标主机部署已验收。
 
 ## 收敛状态

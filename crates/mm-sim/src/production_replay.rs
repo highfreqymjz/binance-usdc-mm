@@ -847,7 +847,7 @@ fn service<V: CommandSink>(
             }
         }
     }
-    Ok(())
+    Err("production replay service exceeded its immediate work bound".into())
 }
 
 /// The replay's strictly increasing clock (receive nanoseconds).
