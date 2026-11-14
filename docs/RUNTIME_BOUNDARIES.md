@@ -123,9 +123,9 @@ behind `offline-tools` contain 1,918 physical Rust lines. These are separate
 directory counts, not a claim that they account for every source line excluded
 from the live build: feature-gated parts of shared files are not counted here.
 They include comments and test code, and are not machine-instruction counts.
-At local `main` `54512bf`, across `crates/`, `scripts/`, `tools/`, and `deploy/`,
-the source tree contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,170
-physical lines (115,526 Rust lines); these counts include tests and fixtures,
+At local `main` `1ec9e0f`, across `crates/`, `scripts/`, `tools/`, and `deploy/`,
+the source tree contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,183
+physical lines (115,539 Rust lines); these counts include tests and fixtures,
 and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does
