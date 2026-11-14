@@ -668,7 +668,18 @@ fn service<V: CommandSink>(
                     r.note_decision();
                 }
             }
-            _ => return Ok(()),
+            Work::Reconcile => {
+                return Err(
+                    "production replay requires authoritative reconciliation evidence for pending commands"
+                        .into(),
+                );
+            }
+            // These tasks are driven by the outer market scheduler, which
+            // supplies the next canonical frame or advances to the review
+            // deadline before calling service again.
+            Work::RefreshPublicBook | Work::WaitUntil { .. } | Work::Emergency { .. } => {
+                return Ok(());
+            }
         }
     }
     Ok(())
