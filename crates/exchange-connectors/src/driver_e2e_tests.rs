@@ -3349,14 +3349,17 @@ fn e2e_decision_shadow_proposes_and_never_writes_unverified_live() {
         mm_core::joint::controller::fingerprint(installed.as_ref()).unwrap(),
         release.artifact_hash
     );
-    // A restart (--resume) loads the release file again by its sha256,
-    // replays the WAL onto the same artifact and goes on proposing; the
-    // release is not installed a second time.
-    let before = proposals.len();
+    // A restart (--resume) loads the release file again by its sha256 and
+    // replays the WAL onto the same artifact; the release is not installed
+    // a second time. (This synthetic release has no rewarm contract, so the
+    // restarted model stays unavailable, "restart requires posterior
+    // rewarm", and proposes nothing more.)
+    // The inspection copy's engine holds its WAL lock: release it.
+    drop(engine);
     let config = clone_config(&finished.config);
     let venue = finished.venue.clone();
     let mut run = Run::resume(venue, finished.dir, config);
-    run.wait_runlog("shadow_proposal", before + 3);
+    run.wait_runlog("connection_ready", 2);
     let finished = run.finish();
     assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
     let rows = mm_core::journal::Journal::reader_with_policy(
