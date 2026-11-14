@@ -1980,6 +1980,10 @@ fn l3_private_fill(binding: &Binding, report: &Report, receive_ns: u64) -> Resul
         side,
         quantity,
         price,
+        order_price,
+        order_type,
+        time_in_force,
+        reduce_only,
         fee,
         fee_residual,
         total,
@@ -2005,7 +2009,12 @@ fn l3_private_fill(binding: &Binding, report: &Report, receive_ns: u64) -> Resul
     if *price <= 0 || units.tick <= 0 || *price % units.tick != 0 {
         return Err("private fill price does not align to contract tick".into());
     }
-    let price_ticks = price / units.tick;
+    let order_price_ticks = order_price / units.tick;
+    let expiry_reason = if *terminal && *cumulative < *total {
+        if *order_type == "MARKET" { 9 } else { 2 }
+    } else {
+        0
+    };
     let payload = serde_json::json!({
         "e": "ORDER_TRADE_UPDATE",
         "E": event_ms,
@@ -2014,10 +2023,10 @@ fn l3_private_fill(binding: &Binding, report: &Report, receive_ns: u64) -> Resul
             "s": binding.contract.identity.instrument,
             "c": client_id,
             "S": if *side > 0 { "BUY" } else { "SELL" },
-            "o": "LIMIT",
-            "f": "GTX",
+            "o": order_type,
+            "f": time_in_force,
             "q": scaled_decimal(i128::from(*total), units.quantity_decimals)?,
-            "p": scaled_decimal(i128::from(price_ticks), units.price_decimals)?,
+            "p": scaled_decimal(i128::from(order_price_ticks), units.price_decimals)?,
             "ap": "0",
             "sp": "0",
             "x": "TRADE",
@@ -2039,12 +2048,13 @@ fn l3_private_fill(binding: &Binding, report: &Report, receive_ns: u64) -> Resul
             "b": "0",
             "a": "0",
             "m": *side < 0,
-            "R": false,
+            "R": reduce_only,
             "wt": "CONTRACT_PRICE",
             "ps": "BOTH",
             "cp": false,
             "rp": "0",
-            "V": "EXPIRE_MAKER"
+            "V": "EXPIRE_MAKER",
+            "er": expiry_reason
         }
     });
     serde_json::to_string(&payload).map_err(|error| error.to_string())

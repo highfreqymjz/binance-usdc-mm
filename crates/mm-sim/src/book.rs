@@ -318,6 +318,23 @@ impl Book {
         Ok(Execution { fills, unfilled })
     }
 
+    /// Immediate-or-cancel limit aggression. Any quantity that cannot trade
+    /// at `limit` or better expires instead of resting in the book.
+    pub fn limit_ioc(
+        &mut self,
+        owner: Owner,
+        side: Side,
+        limit: i64,
+        quantity: i64,
+        time: SimTime,
+    ) -> Result<Execution> {
+        if limit <= 0 || quantity <= 0 {
+            return Err("limit IOC needs a positive price and quantity".into());
+        }
+        let (fills, unfilled) = self.take(owner, side, quantity, Some(limit), time)?;
+        Ok(Execution { fills, unfilled })
+    }
+
     /// Match an aggressor against the opposite side, best price first and
     /// FIFO within a level, up to an optional limit price.
     fn take(
