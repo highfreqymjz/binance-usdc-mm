@@ -642,6 +642,39 @@ impl Session {
         let source = format!("private/{}", source.trim_end_matches("_snapshot"));
         let mut next = self.clone();
         let (facts, external) = next.fills.facts(&self.binding, engine.state(), &evidence)?;
+        let event = v["e"].as_str();
+        let requires_account_refresh = external > 0
+            || !evidence.orders.is_empty()
+            || !evidence.removed.is_empty()
+            || matches!(
+                event,
+                Some("ACCOUNT_UPDATE" | "MARGIN_CALL" | "ACCOUNT_CONFIG_UPDATE")
+            );
+        // Commit the risk lock before this private frame can advance the
+        // model. Otherwise a stale account health snapshot could authorize a
+        // decision in between observing the event and applying its halt.
+        if requires_account_refresh {
+            engine.apply(Event::Trip {
+                reason: "account_refresh_required".into(),
+            })?;
+        }
+        let halt = match event {
+            Some("MARGIN_CALL") => Some(MARGIN_CALL_HALT),
+            Some("ACCOUNT_CONFIG_UPDATE") => Some(ACCOUNT_MODE_HALT),
+            Some("listenKeyExpired") => Some("private_connection_lost"),
+            Some(
+                "ALGO_UPDATE"
+                | "STRATEGY_UPDATE"
+                | "GRID_UPDATE"
+                | "CONDITIONAL_ORDER_TRIGGER_REJECT",
+            ) => Some(EXTERNAL_ALGO_HALT),
+            _ => None,
+        };
+        if let Some(reason) = halt {
+            engine.apply(Event::Trip {
+                reason: reason.into(),
+            })?;
+        }
         let sequence = engine
             .state()
             .source_sequences
@@ -666,7 +699,7 @@ impl Session {
         if let Some((command_id, total, filled)) =
             correlated_cancelled_amendment(&self.binding, engine, &evidence)?
         {
-            engine.apply(Event::Receipt(Receipt {
+            seq = engine.apply(Event::Receipt(Receipt {
                 command_id,
                 accepted: false,
                 total,
@@ -675,50 +708,8 @@ impl Session {
                 evidence: evidence.evidence_hash.clone(),
             }))?;
         }
-        // A fill of an order this system did not place (`FillRegistry::facts`)
-        // leaves the position unconfirmed: reconcile before any new risk.
-        if external > 0
-            || !evidence.orders.is_empty()
-            || !evidence.removed.is_empty()
-            || matches!(
-                v["e"].as_str(),
-                Some("ACCOUNT_UPDATE" | "MARGIN_CALL" | "ACCOUNT_CONFIG_UPDATE")
-            )
-        {
-            seq = engine.apply(Event::Trip {
-                reason: "account_refresh_required".into(),
-            })?;
-        }
-        let halt = match v["e"].as_str() {
-            // "When the user's position risk ratio is too high": no new
-            // risk, and an alert, until an operator clears it after a
-            // complete reconciliation. Not cleared automatically.
-            Some("MARGIN_CALL") => Some(MARGIN_CALL_HALT),
-            // A leverage or multi-assets change: the modes recovery
-            // proved (one-way, single-asset, isolated) are no longer
-            // proven until a recovery reads them again after it.
-            Some("ACCOUNT_CONFIG_UPDATE") => Some(ACCOUNT_MODE_HALT),
-            // Normally ends the connection before it reaches here.
-            Some("listenKeyExpired") => Some("private_connection_lost"),
-            // Algo (conditional), strategy and grid orders: this system
-            // places none. A NEW algo order waits in the Algo Service,
-            // outside the open-order reads recovery compares, so a
-            // reconciliation cannot prove it gone: no new risk until an
-            // operator clears this after checking the account. Its
-            // executions, if any, also arrive as ORDER_TRADE_UPDATE.
-            Some(
-                "ALGO_UPDATE"
-                | "STRATEGY_UPDATE"
-                | "GRID_UPDATE"
-                | "CONDITIONAL_ORDER_TRIGGER_REJECT",
-            ) => Some(EXTERNAL_ALGO_HALT),
-            _ => None,
-        };
-        if let Some(reason) = halt {
-            seq = engine.apply(Event::Trip {
-                reason: reason.into(),
-            })?;
-        }
+        // Account/order changes and event-specific halts were risk-locked
+        // before the model-facing canonical frame.
         next.last_private_transport_ns = receive_ns;
         *self = next;
         Ok(seq)
