@@ -120,6 +120,18 @@ pub enum Report {
         fee: i128,
         fee_residual: i128,
     },
+    L3Fill {
+        order_id: u64,
+        trade_id: u64,
+        side: i8,
+        quantity: i64,
+        price: i64,
+        fee: i128,
+        fee_residual: i128,
+        total: i64,
+        cumulative: i64,
+        terminal: bool,
+    },
     Receipt(Receipt),
 }
 

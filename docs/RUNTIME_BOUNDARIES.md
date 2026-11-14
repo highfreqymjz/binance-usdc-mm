@@ -89,13 +89,16 @@ its execution model is `mm-sim::recorded::Venue`, and its front/back queue
 bounds are hypotheses over observed L2. `run_generated` is the generated-world
 closed loop: `GeneratedMarket` advances the same L3 book used by
 `L3Execution`; public Binance-shaped depth/trade/mark frames enter the
-production `Session` and `Engine`; Core commands arrive at that L3 book; and
-virtual fills/receipts return through `Session::canonical`. The L3 path reports
-its declared fee, latency, and generated-process assumptions. It does not
-establish live Binance queue position, fees, structural error, or real PnL.
-Private reports are currently normalized by the simulator before the canonical
-Session entry; raw Binance user-stream decoding and exchange-specific ACK
-parity remain an integration gap against FINAL_SYSTEM_DESIGN §17.4.
+production `Session` and `Engine`; Core commands arrive at that L3 book. L3
+fills are encoded as Binance `ORDER_TRADE_UPDATE` frames, decoded through
+`Session::private_at`, and followed by account recovery from independent L3
+position, cash, and open-order state. Accepted post/cancel/reduce reports use
+the production order-status parser and `Session::confirm_order`. Amendment
+ACKs and venue refusals still use canonical `Receipt` facts and remain an
+adapter-parity gap. The L3 path reports its declared fee, latency, and
+generated-process assumptions. It does not establish live Binance queue
+position, fees, structural error, or real PnL; its recovery snapshot is
+simulator evidence, not live account evidence.
 
 
 ## Source-size accounting

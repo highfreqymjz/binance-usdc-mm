@@ -638,7 +638,9 @@ fn deliver_fixed(
         venue.arrive(t, book)?;
         for (_, report) in venue.due(t) {
             match report {
-                Report::Fill { side, quantity, .. } => f.position += i64::from(side) * quantity,
+                Report::Fill { side, quantity, .. } | Report::L3Fill { side, quantity, .. } => {
+                    f.position += i64::from(side) * quantity
+                }
                 Report::Receipt(receipt) => {
                     if receipt.terminal || !receipt.accepted {
                         for s in &mut f.side {
@@ -1172,6 +1174,7 @@ fn generated_payloads(bytes: &[u8]) -> Result<Vec<(Vec<u8>, u64)>> {
     Ok(frames)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn feed_generated_stream(
     state: &mut ReleaseState,
     execution: &mut crate::l3_execution::L3Execution,
@@ -1222,6 +1225,7 @@ fn feed_generated_stream(
 fn deliver_l3_reports(
     state: &mut ReleaseState,
     execution: &mut crate::l3_execution::L3Execution,
+    world: &crate::venue::Venue,
     clock: &mut Clock,
     commands: &mut BTreeMap<String, u64>,
     until: u64,
@@ -1236,11 +1240,228 @@ fn deliver_l3_reports(
         .clone();
     for (at, report) in execution.due(until) {
         let now = clock.at(at);
-        state.private_frame(now, vec![report_fact(symbol.clone(), report)])?;
+        match report {
+            Report::L3Fill { .. } => {
+                let raw = l3_private_fill(&state.session.binding, &report, now)?;
+                state
+                    .session
+                    .private_at(&mut state.engine, raw.as_bytes(), now, now)?;
+                let evidence_hash = hash(raw.as_bytes());
+                let orders =
+                    execution.recovery_orders(&state.session.binding, world, &evidence_hash)?;
+                let private_watermarks = state
+                    .engine
+                    .state()
+                    .source_sequences
+                    .iter()
+                    .filter(|(source, _)| source.starts_with("private/"))
+                    .map(|(source, (sequence, _))| (source.clone(), *sequence))
+                    .collect();
+                let coverage = exchange_connectors::reconcile::Coverage {
+                    started_ns: now,
+                    completed_ns: now,
+                    private_watermarks,
+                    fills_complete: true,
+                    cash_complete: true,
+                    orders_complete: true,
+                    equivalent_cash: execution.cash()?,
+                    equivalent_cash_tolerance: 0,
+                    position: execution.position(),
+                    evidence_hashes: vec![evidence_hash],
+                };
+                state
+                    .session
+                    .recover(&mut state.engine, coverage, &orders)?;
+                state
+                    .session
+                    .transport_at(&mut state.engine, true, now, now)?;
+            }
+            report @ Report::Receipt(_) => {
+                let Report::Receipt(receipt) = report else {
+                    unreachable!()
+                };
+                if receipt.accepted
+                    && confirmable_l3_receipt(state, receipt.command_id, &receipt, now)?
+                {
+                    // The simulated venue answers the same production order
+                    // status query and parser used after an uncertain write.
+                } else {
+                    state.private_frame(now, vec![Fact::Receipt(receipt)])?;
+                }
+            }
+            report @ Report::Fill { .. } => {
+                state.private_frame(now, vec![report_fact(symbol.clone(), report)])?;
+            }
+        }
         clock.tick();
         service(state, execution, clock, commands)?;
     }
     Ok(())
+}
+
+fn confirmable_l3_receipt(
+    state: &mut ReleaseState,
+    command_id: u64,
+    receipt: &mm_core::engine::Receipt,
+    now: u64,
+) -> Result<bool> {
+    let intent = state
+        .engine
+        .state()
+        .commands
+        .get(&command_id)
+        .ok_or("L3 receipt has no durable command")?;
+    let units = state.session.binding.contract.units();
+    let (order_id, side, price) = match &intent.command.action {
+        Action::Post {
+            key, side, price, ..
+        } => (key.id, *side, *price),
+        Action::Cancel { key } => {
+            let order = state
+                .engine
+                .state()
+                .orders
+                .get(&key.id)
+                .ok_or("L3 cancel receipt has no managed order")?;
+            (
+                key.id,
+                i8::try_from(order.order.side).map_err(|_| "managed order side overflow")?,
+                order.price,
+            )
+        }
+        Action::Amend { .. } => return Ok(false),
+        Action::Reduce { side, limit, .. } => {
+            let order = state
+                .engine
+                .state()
+                .orders
+                .get(&command_id)
+                .ok_or("L3 reduce receipt has no managed order")?;
+            (command_id, *side, limit.unwrap_or(order.price))
+        }
+    };
+    let status = if receipt.terminal {
+        if receipt.filled == receipt.total {
+            "FILLED"
+        } else {
+            "CANCELED"
+        }
+    } else if receipt.filled > 0 {
+        "PARTIALLY_FILLED"
+    } else {
+        "NEW"
+    };
+    let raw = serde_json::json!({
+        "symbol": state.session.binding.contract.identity.instrument,
+        "positionSide": "BOTH",
+        "status": status,
+        "clientOrderId": state.session.binding.client_id(order_id)?,
+        "orderId": order_id,
+        "price": scaled_decimal(i128::from(price), units.price_decimals)?,
+        "side": if side > 0 { "BUY" } else { "SELL" },
+        "origQty": scaled_decimal(i128::from(receipt.total), units.quantity_decimals)?,
+        "executedQty": scaled_decimal(i128::from(receipt.filled), units.quantity_decimals)?,
+    });
+    let bytes = serde_json::to_vec(&raw).map_err(|error| error.to_string())?;
+    state
+        .session
+        .confirm_order(&mut state.engine, command_id, &bytes, now)?;
+    Ok(true)
+}
+
+fn scaled_decimal(value: i128, decimals: u8) -> Result<String> {
+    let negative = value < 0;
+    let magnitude = value.checked_abs().ok_or("decimal magnitude overflow")?;
+    let scale = 10i128
+        .checked_pow(u32::from(decimals))
+        .ok_or("decimal scale overflow")?;
+    let whole = magnitude / scale;
+    if decimals == 0 {
+        return Ok(format!("{}{whole}", if negative { "-" } else { "" }));
+    }
+    let fraction = magnitude % scale;
+    Ok(format!(
+        "{}{whole}.{fraction:0width$}",
+        if negative { "-" } else { "" },
+        width = usize::from(decimals)
+    ))
+}
+
+fn l3_private_fill(binding: &Binding, report: &Report, receive_ns: u64) -> Result<String> {
+    let Report::L3Fill {
+        order_id,
+        trade_id,
+        side,
+        quantity,
+        price,
+        fee,
+        fee_residual,
+        total,
+        cumulative,
+        terminal,
+    } = report
+    else {
+        return Err("L3 private fill encoder received a non-fill report".into());
+    };
+    let units = binding.contract.units();
+    let client_id = binding.client_id(*order_id)?;
+    let event_ms = receive_ns / 1_000_000;
+    let fee_precision = 18u8
+        .checked_sub(binding.contract.money_decimals)
+        .ok_or("contract money precision exceeds private fee precision")?;
+    let fee_scale = 10i128
+        .checked_pow(u32::from(fee_precision))
+        .ok_or("private fee scale overflow")?;
+    let fee_fine = fee
+        .checked_mul(fee_scale)
+        .and_then(|value| value.checked_add(*fee_residual))
+        .ok_or("private fee amount overflow")?;
+    if *price <= 0 || units.tick <= 0 || *price % units.tick != 0 {
+        return Err("private fill price does not align to contract tick".into());
+    }
+    let price_ticks = price / units.tick;
+    let payload = serde_json::json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "E": event_ms,
+        "T": event_ms,
+        "o": {
+            "s": binding.contract.identity.instrument,
+            "c": client_id,
+            "S": if *side > 0 { "BUY" } else { "SELL" },
+            "o": "LIMIT",
+            "f": "GTX",
+            "q": scaled_decimal(i128::from(*total), units.quantity_decimals)?,
+            "p": scaled_decimal(i128::from(price_ticks), units.price_decimals)?,
+            "ap": "0",
+            "sp": "0",
+            "x": "TRADE",
+            "X": if *cumulative >= *total {
+                "FILLED"
+            } else if *terminal {
+                "EXPIRED"
+            } else {
+                "PARTIALLY_FILLED"
+            },
+            "i": order_id.to_string(),
+            "l": scaled_decimal(i128::from(*quantity), units.quantity_decimals)?,
+            "z": scaled_decimal(i128::from(*cumulative), units.quantity_decimals)?,
+            "L": scaled_decimal(i128::from(*price), units.price_decimals)?,
+            "N": binding.contract.identity.settlement_currency,
+            "n": scaled_decimal(fee_fine, 18)?,
+            "T": event_ms,
+            "t": trade_id.to_string(),
+            "b": "0",
+            "a": "0",
+            "m": *side < 0,
+            "R": false,
+            "wt": "CONTRACT_PRICE",
+            "ps": "BOTH",
+            "cp": false,
+            "rp": "0",
+            "V": "EXPIRE_MAKER"
+        }
+    });
+    serde_json::to_string(&payload).map_err(|error| error.to_string())
 }
 
 fn report_fact(symbol: String, report: Report) -> Fact {
@@ -1253,6 +1474,27 @@ fn report_fact(symbol: String, report: Report) -> Fact {
             price,
             fee,
             fee_residual,
+        } => Fact::Fill {
+            order_id,
+            trade: mm_core::ledger::Trade {
+                symbol,
+                id: trade_id,
+                side: i64::from(side),
+                quantity,
+                price,
+                fee: Some(fee),
+                fee_residual,
+            },
+        },
+        Report::L3Fill {
+            order_id,
+            trade_id,
+            side,
+            quantity,
+            price,
+            fee,
+            fee_residual,
+            ..
         } => Fact::Fill {
             order_id,
             trade: mm_core::ledger::Trade {
@@ -1379,6 +1621,7 @@ pub fn run_generated(
             deliver_l3_reports(
                 &mut state,
                 &mut execution,
+                &market.venue,
                 &mut clock,
                 &mut commands,
                 event.applied.time.0,
@@ -1420,6 +1663,7 @@ pub fn run_generated(
         deliver_l3_reports(
             &mut state,
             &mut execution,
+            &market.venue,
             &mut clock,
             &mut commands,
             deadline,

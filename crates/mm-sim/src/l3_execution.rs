@@ -126,6 +126,51 @@ impl L3Execution {
         self.account.economic_cash()
     }
 
+    /// Independent active-order snapshot used after Binance private evidence
+    /// has latched account reconciliation. The adapter identity is generated
+    /// from the same deployment binding used for production commands.
+    pub fn recovery_orders(
+        &self,
+        binding: &exchange_connectors::execution::Binding,
+        world: &Venue,
+        evidence_hash: &str,
+    ) -> Result<Vec<exchange_connectors::private::Order>> {
+        world
+            .book
+            .own_orders()
+            .into_iter()
+            .map(|resting| {
+                let known = self
+                    .orders
+                    .get(&resting.id)
+                    .ok_or("L3 order snapshot missing account state")?;
+                let price = resting
+                    .price
+                    .checked_mul(self.units.tick)
+                    .ok_or("L3 order price overflow")?;
+                let total = known
+                    .total
+                    .checked_mul(self.units.lot)
+                    .ok_or("L3 order total overflow")?;
+                let filled = known
+                    .filled
+                    .checked_mul(self.units.lot)
+                    .ok_or("L3 order fill overflow")?;
+                Ok(exchange_connectors::private::Order {
+                    client_id: Some(binding.client_id(resting.id)?),
+                    exchange_order_id: resting.id.to_string(),
+                    symbol: binding.contract.identity.instrument.clone(),
+                    price: Some(price),
+                    side: i64::from(resting.side.sign()),
+                    total,
+                    filled,
+                    terminal: false,
+                    evidence_hash: evidence_hash.to_owned(),
+                })
+            })
+            .collect()
+    }
+
     pub fn submit(&mut self, now: u64, arrival: Arrival) -> Result<()> {
         let delay = match arrival {
             Arrival::Cancel { .. } => self.cancel_ns,
@@ -390,30 +435,28 @@ impl L3Execution {
         let mut own_fills = Vec::new();
         let mut filled = 0i64;
         let mut rested = 0i64;
-        if let Some(execution) = execution {
-            if let Submission::Accepted {
-                fills,
-                rested: left,
-            } = execution
-            {
-                rested = left;
-                for fill in fills {
-                    if fill.aggressor_owner != Owner::Own {
-                        return Err("reduce fill lacks own aggressor identity".into());
-                    }
-                    filled = filled
-                        .checked_add(fill.quantity)
-                        .ok_or("reduce fill overflow")?;
-                    self.book_fill(
-                        at,
-                        command_id,
-                        side,
-                        fill.price,
-                        fill.quantity,
-                        Liquidity::Taker,
-                    )?;
-                    own_fills.push(fill);
+        if let Some(Submission::Accepted {
+            fills,
+            rested: left,
+        }) = execution
+        {
+            rested = left;
+            for fill in fills {
+                if fill.aggressor_owner != Owner::Own {
+                    return Err("reduce fill lacks own aggressor identity".into());
                 }
+                filled = filled
+                    .checked_add(fill.quantity)
+                    .ok_or("reduce fill overflow")?;
+                self.book_fill(
+                    at,
+                    command_id,
+                    side,
+                    fill.price,
+                    fill.quantity,
+                    Liquidity::Taker,
+                )?;
+                own_fills.push(fill);
             }
         }
         let total_atoms = total;
@@ -433,6 +476,7 @@ impl L3Execution {
         } else {
             self.completed
                 .insert(command_id, (total_atoms, filled_atoms));
+            self.mark_order_terminal(command_id);
         }
         self.receipt(at, command_id, true, total_atoms, filled_atoms, rested == 0)?;
         Ok(own_fills)
@@ -500,7 +544,7 @@ impl L3Execution {
             .ok_or("L3 fill quantity overflow")?;
         self.schedule_report(
             at,
-            Report::Fill {
+            Report::L3Fill {
                 order_id,
                 trade_id,
                 side: side.sign(),
@@ -508,6 +552,9 @@ impl L3Execution {
                 price,
                 fee,
                 fee_residual,
+                total,
+                cumulative: filled,
+                terminal: complete,
             },
         )?;
         if complete {
@@ -537,6 +584,20 @@ impl L3Execution {
                 evidence: format!("l3-sim:{command_id}:{at}"),
             }),
         )
+    }
+
+    fn mark_order_terminal(&mut self, order_id: u64) {
+        for report in self.reports.values_mut() {
+            if let Report::L3Fill {
+                order_id: report_order_id,
+                terminal,
+                ..
+            } = report
+                && *report_order_id == order_id
+            {
+                *terminal = true;
+            }
+        }
     }
 
     fn schedule_report(&mut self, at: u64, report: Report) -> Result<()> {
