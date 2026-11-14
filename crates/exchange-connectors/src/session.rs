@@ -275,12 +275,12 @@ impl Session {
         if artifact.gated_value.is_none() {
             return Err("refusing incomplete release: no gated value; risk-increasing actions cannot be admitted".into());
         }
-        if let Some(gated) = &artifact.gated_value {
-            if !gated.admission_bound.is_finite() || gated.admission_bound < 0.0 {
-                return Err(
-                    "refusing incomplete release: gated value has no finite admission bound".into(),
-                );
-            }
+        if let Some(gated) = &artifact.gated_value
+            && (!gated.admission_bound.is_finite() || gated.admission_bound < 0.0)
+        {
+            return Err(
+                "refusing incomplete release: gated value has no finite admission bound".into(),
+            );
         }
 
         Ok(())
