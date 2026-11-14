@@ -500,6 +500,10 @@ impl Session {
     }
     /// Production and fixture adapters use this shared boundary.
     pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
+        // Canonical frames share the same persistent deployment identity as
+        // decoded public/private input. Do not let this public entry point
+        // apply evidence before the adapter binding has been checked and WALed.
+        self.binding.bind_engine(engine)?;
         self.apply_frame(engine, frame, apply_ns, false)
     }
     fn apply_frame(
