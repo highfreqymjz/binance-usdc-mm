@@ -1,8 +1,8 @@
 # Binance 公开只读采集部署
 
-这里部署 Binance 公开行情 Recorder；不交付私有账户、真实订单权限或实盘 watchdog。独立 `exchange-connectors shadow` 是单独的 no-send QVI 入口，必须显式提供完整有效的 ModelRelease。标准完整联合模型发布包和目标主机验收仍未完成。
+这里部署 Binance 公开行情 Recorder；不交付私有账户、真实订单权限或实盘 watchdog。独立 `exchange-connectors shadow` 是 no-send QVI 入口，必须显式提供完整有效的 ModelRelease。`mm-decision-shadow@` 提供该入口的独立 systemd 部署包装；它不生成或校准模型，也不把 Recorder 冒充 Decision Shadow。标准完整联合模型发布包和目标主机验收仍未完成。
 
-`mm-shadow-run` 要求 `private=false`，没有 execution、control_socket 或任何模型发布配置，交易能力关闭；它只是 Recorder。`shadow` 命令由 Core 独立检查 `model_release_file` 的 SHA-256 和大小上限，并且拒绝缺少完整 ModelRelease 的启动。合成示例必须根据 Binance 实际 exchangeInfo 生成规则；不能直接启用账户或交易。
+`mm-shadow-run` 要求 `private=false`，没有 execution、control_socket 或任何模型发布配置，交易能力关闭；它只是 Recorder。`mm-decision-shadow-run` 则要求 `private=false`、无 execution/control socket、所有交易能力关闭，并要求 hash 绑定的 `model_release_file` 位于该实例目录；启动器与 `shadow` 进程分别校验安全边界，服务端再校验 release 内容及完整性。release 缺失、哈希不符或模型结构不完整时启动失败。Recorder 与 Decision Shadow 应使用不同实例目录和 WAL。合约规则示例必须根据 Binance 实际 exchangeInfo 生成；不能直接启用账户或交易。
 
 ## 安装
 
@@ -37,6 +37,18 @@ sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC \
 `mm-mkconfig` 从原生合约规则精确生成 tick/lot/乘数/数量和预算维度；拒绝非 USDC 永续、错误状态或不能精确表示的规则。保留输入规则文件的 hash。已有配置默认拒绝覆盖；规则变更后不得强行沿用身份不一致的 WAL。
 
 在 `/etc/mm/binance-BTCUSDC.env` 设置 `VENUE=binance`、`SYMBOL=BTCUSDC`、`ENVIRONMENT=live`。确认规则、时钟、空间、留存和首次连接证据后，才可由操作者启用 `mm-shadow@binance-BTCUSDC`。
+
+## 启动 Core Decision Shadow
+
+Decision Shadow 需要经过真实数据校准、`build-release` / `verify-release` 校验并审查的完整联合 `ModelRelease`。仓库当前没有可作为生产模型的标准完整 release；在此发布链完成前，下面的服务会因缺少/不合格模型拒绝启动。不得使用合成 fixture、模拟或回测输出替代这项前置条件。
+
+准备单独的实例目录和配置：以公开 Recorder 配置为基础，修改 WAL/stop 路径到独立目录，并在 `model_release_file` 中填写该目录内 release 的绝对路径、文件 SHA-256 和字节上限；删除 `model_release`、`execution`、`control_socket`，保持 `private=false` 与所有交易能力关闭。先对 release 执行 `exchange-offline verify-release`，再启动独立 unit：
+
+```sh
+sudo systemctl enable --now mm-decision-shadow@binance-BTCUSDC
+```
+
+Decision Shadow 仅将真实公开事件送入 `mm-core`，记录 no-send QVI Proposal；它不创建订单生命周期，也不授权真实发送。持续运行、日志延迟/完整性及目标主机资源仍须单独验收。两种服务不能共用 WAL 或运行目录。
 
 ## 运维工具
 

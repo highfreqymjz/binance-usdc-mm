@@ -1,0 +1,52 @@
+# Public-data Core Decision Shadow. The connector and systemd unit both refuse
+# private feeds and execution; the loaded release can only propose and log.
+[Unit]
+Description=Public Binance Core Decision Shadow %i (no order transmission)
+Documentation=file:///opt/mm/share/deploy/README.md
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mm
+Group=mm
+EnvironmentFile=/etc/mm/%i.env
+Environment=MM_BIN=/opt/mm/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90
+ExecStart=/opt/mm/bin/mm-decision-shadow-run %i
+ExecStop=/opt/mm/bin/mm-shadow-stop %i
+TimeoutStopSec=120
+KillMode=control-group
+Restart=on-failure
+RestartSec=30
+RestartSteps=5
+RestartMaxDelaySec=600
+RestartPreventExitStatus=3 75 78
+LimitNOFILE=65536
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mm/%i
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

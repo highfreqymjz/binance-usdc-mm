@@ -109,7 +109,7 @@ done
 put 0755 "$bin" "$prefix/bin/exchange-connectors"
 put 0755 "$offline_bin" "$prefix/bin/exchange-offline"
 put 0755 "$economics_bin" "$prefix/bin/account-economics"
-for f in mm-shadow-run mm-shadow-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
+for f in mm-shadow-run mm-decision-shadow-run mm-shadow-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
   put 0755 "$repo/deploy/bin/$f" "$prefix/bin/$f"
 done
 for f in binance-shadow.json BINANCE_FIRST_CONNECT_CHECKLIST.md README.md; do
@@ -129,7 +129,7 @@ done
 mkdir_if_missing 0755 "$unit_dir"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for unit in mm-shadow@.service mm-census.service; do
+for unit in mm-shadow@.service mm-decision-shadow@.service mm-census.service; do
   sed -e "s#/opt/mm#$prefix#g" -e "s#/var/lib/mm#$state_root#g" -e "s#/etc/mm#$config_dir#g" \
     -e "s#^User=mm\$#User=$user#" -e "s#^Group=mm\$#Group=$user#" \
     "$repo/deploy/systemd/$unit" >"$tmp/$unit"
@@ -190,6 +190,8 @@ Installed under $prefix (nothing was enabled or started). Next steps:
     --example $prefix/share/examples/binance-shadow.json --out $state_root/binance-BTCUSDC
   sudo cp $config_dir/shadow.env.example $config_dir/binance-BTCUSDC.env
   sudo systemctl enable --now mm-shadow@binance-BTCUSDC
+  # Decision Shadow is separate and requires an accepted, hash-bound ModelRelease:
+  # sudo systemctl enable --now mm-decision-shadow@binance-BTCUSDC
   # census:
   sudo systemctl enable --now mm-census
 EOF
