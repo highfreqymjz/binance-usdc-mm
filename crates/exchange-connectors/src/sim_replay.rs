@@ -1478,3 +1478,118 @@ pub fn run(
         ],
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn book() -> mm_core::facts::Book {
+        let units = mm_core::Units {
+            price_decimals: 4,
+            quantity_decimals: 2,
+            tick: 100,
+            lot: 1,
+        };
+        let mut b = mm_core::facts::Book::new(units, 1000).unwrap();
+        let level = |price, quantity| mm_core::facts::Level { price, quantity };
+        b.snapshot(&mm_core::facts::Snapshot {
+            epoch: 1,
+            sequence: 1,
+            receive_ns: 1,
+            bids: vec![level(9_900, 500)],
+            asks: vec![level(10_000, 500)],
+            coverage: mm_core::facts::Coverage {
+                bid_floor: 9_000,
+                ask_ceiling: 11_000,
+            },
+        })
+        .unwrap();
+        b
+    }
+    fn options() -> Options {
+        Options {
+            place_latency_ms: 1.0,
+            cancel_latency_ms: 1.0,
+            report_latency_ms: 1.0,
+            maker_fee_millibp: 0,
+            taker_fee_millibp: 4000,
+            fixed_lots: 1,
+            fixed_maximum_inventory_lots: 1,
+            block_ms: 1000,
+            bootstrap: 100,
+            bootstrap_block_lengths: vec![1],
+            seed: 1,
+            queues: vec![QueueBound::Front],
+        }
+    }
+    fn venue(queue: QueueBound) -> Venue {
+        Venue::new(queue, Money { num: 1, den: 1 }, &options())
+    }
+    const MS: u64 = 1_000_000;
+    fn post(v: &mut Venue, b: &mm_core::facts::Book, side: i8, price: i64) {
+        v.submit(0, Arrival::Post {
+            command_id: 1,
+            order_id: 1,
+            side,
+            price,
+            total: 2,
+        });
+        v.arrive(MS, b);
+    }
+
+    // Front fills on the first touching trade; back waits for the visible
+    // 500 ahead; a trade through the price fills whole either way.
+    #[test]
+    fn the_queue_bounds_bracket_the_fill() {
+        let b = book();
+        let (mut front, mut back) = (venue(QueueBound::Front), venue(QueueBound::Back));
+        for v in [&mut front, &mut back] {
+            post(v, &b, 1, 9_900);
+            v.trade(2 * MS, -1, 9_900, 300);
+        }
+        assert_eq!(front.position, 2);
+        assert_eq!(back.position, 0);
+        back.trade(3 * MS, -1, 9_900, 201);
+        assert_eq!(back.position, 1, "200 left ahead, 1 of 201 reaches us");
+        back.trade(4 * MS, -1, 9_800, 1);
+        assert_eq!(back.position, 2, "a trade through fills the rest");
+        assert_eq!(back.cash, -2 * 9_900);
+        // Reports reach the strategy one report latency later, in order.
+        let due = back.due(10 * MS);
+        assert!(matches!(due[0].1, Report::Receipt(ref r) if r.accepted && !r.terminal));
+        assert_eq!(due.len(), 3);
+    }
+
+    // A fill before the cancel reaches the venue still counts; a cross on
+    // arrival is rejected (post-only).
+    #[test]
+    fn a_cancel_in_flight_still_fills_and_a_crossing_post_is_rejected() {
+        let b = book();
+        let mut v = venue(QueueBound::Front);
+        post(&mut v, &b, -1, 10_000);
+        v.submit(MS, Arrival::Cancel {
+            command_id: 2,
+            order_id: 1,
+        });
+        v.trade(MS + MS / 2, 1, 10_000, 5);
+        v.arrive(3 * MS, &b);
+        assert_eq!(v.position, -2);
+        let due = v.due(10 * MS);
+        let Report::Receipt(cancel) = &due.last().unwrap().1 else {
+            panic!()
+        };
+        assert!(cancel.terminal && cancel.filled == 2);
+        let mut w = venue(QueueBound::Front);
+        post(&mut w, &b, 1, 10_000);
+        assert_eq!(w.rejected_posts, 1);
+    }
+
+    // The close sweeps the book with the taker fee.
+    #[test]
+    fn the_close_pays_the_spread_and_the_taker_fee() {
+        let (cash, covered) = liquidation(&book(), Money { num: 1, den: 1 }, 2, 4000);
+        assert!(covered);
+        // 2 x 9900 received, fee ceil(19800 * 4000 / 1e7) = 8.
+        assert_eq!(cash, 19_800 - 8);
+    }
+}
