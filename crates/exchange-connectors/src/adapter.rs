@@ -68,67 +68,21 @@ pub struct ProtocolBinding {
 }
 impl ProtocolBinding {
     pub fn validate(&self) -> Result<()> {
-        self.contract.validate()?;
-        if self.adapter_key.is_empty()
-            || self.deployment.is_empty()
-            || self.adapter_key != self.contract.identity.venue
-            || !self
-                .adapter_key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err("incomplete protocol binding".into());
-        }
-        Ok(())
+        // 协议绑定的核心校验归 Binding（精确单位、规则、身份）；
+        // 这里只承担 registry key 与合约身份的一致性。
+        self.builtin()?.validate()
     }
     pub fn check_state(&self, state: &State) -> Result<()> {
-        self.validate()?;
-        if mm_core::joint::controller::fingerprint(&self.contract)?
-            != mm_core::joint::controller::fingerprint(&state.config.contract)?
-        {
-            return Err("protocol/core contract mismatch".into());
-        }
-        Ok(())
+        self.builtin()?.check_state(state)
     }
     pub fn client_id(&self, order_id: u64) -> Result<String> {
-        self.validate()?;
-        let namespace = crate::hash(
-            serde_json::to_string(&(
-                &self.adapter_key,
-                self.environment,
-                &self.contract.identity.account,
-                &self.contract.identity.instrument,
-                &self.deployment,
-            ))
-            .map_err(|e| e.to_string())?
-            .as_bytes(),
-        );
-        Ok(format!("mm{}{:016x}", &namespace[..16], order_id))
+        self.builtin()?.client_id(order_id)
     }
     pub fn order_id(&self, client_id: &str) -> Result<u64> {
-        if client_id.len() != 34 || !client_id.is_ascii() {
-            return Err("foreign client order id".into());
-        }
-        let id =
-            u64::from_str_radix(&client_id[18..], 16).map_err(|_| "invalid client order id")?;
-        if self.client_id(id)? != client_id {
-            return Err("foreign client order namespace".into());
-        }
-        Ok(id)
+        self.builtin()?.order_id(client_id)
     }
     pub fn bind_engine(&self, engine: &mut mm_core::engine::Engine) -> Result<()> {
-        self.check_state(engine.state())?;
-        let fingerprint = mm_core::joint::controller::fingerprint(&(
-            &self.adapter_key,
-            self.environment,
-            &self.deployment,
-            &self.contract.identity.account,
-            &self.contract.identity.instrument,
-        ))?;
-        if engine.state().adapter_binding.as_ref() != Some(&fingerprint) {
-            engine.apply(mm_core::engine::Event::BindAdapter { fingerprint })?;
-        }
-        Ok(())
+        self.builtin()?.bind_engine(engine)
     }
     /// Adapter implementation detail. Generic callers must select their
     /// registered protocol, never fall back to a built-in on an unknown key.

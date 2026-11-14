@@ -2,10 +2,10 @@
 //!
 //! Simulates own orders through a price-time book, delayed messages and
 //! exact accounting. Three independent baselines and a calibrated reference
-//! policy share the simulated command path. The production decision entry
-//! (`Engine::decide_continuous`) is wired here as `Strategy::Production` so
-//! the same decision path that runs live is exercised offline against
-//! independent G1/G2/G3 market generators.
+//! policy share the simulated command path. `Strategy::Production` is
+//! declared so the production decision path can be exercised offline against
+//! independent G1/G2/G3 market generators once calibrated release wiring is
+//! added; it currently returns no intents and does not trade.
 //!
 //! Results describe the declared simulated world. Real-market calibration,
 //! real order execution and economic acceptance require separate evidence.

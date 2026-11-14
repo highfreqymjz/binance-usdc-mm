@@ -7,17 +7,17 @@
 | 范围 | 已有源码 | 仍缺的完成条件 |
 |---|---|---|
 | 规范化和事实 | Binance 解码、Session、canonical Book、精确单位 | Binance 当前实录质量、覆盖与因果时间报告 |
-| 账户费率准入 | 配置费率与账户实际费率比较及有效期检查 | 还须强制核验实际 maker 恰为零，覆盖正费率与负费率 |
+| 账户费率准入 | 配置费率与账户实际费率比较及有效期检查 | 已强制核验实际 maker 恰为零（正/负费率均阻止新增风险） |
 | 账务和执行 | 单写者 Engine、订单 FSM、精确残差、WAL、预算、fencing | 完整独立故障验收、真实账户对账和执行证据 |
 | 观测和后验 | 内容 schema、特征条件化、无消息传播、观测训练评分 | 私有决策流、apply 时间和 timer tick 在离线数据中的完整一致性 |
-| 继续价值和决策 | QR-Hawkes、联合过滤、QVI、固定制品、有限动作、误差未知阻断 | 数值资源上限复核、严格误差与动作/路径风险证据、真实校准发布包 |
+| 继续价值和决策 | QR-Hawkes、联合过滤、QVI、固定制品、有限动作、误差未知阻断 | QVI 时间网格上限已按生成量计数；严格误差与动作/路径风险证据、真实校准发布包 |
 | 离线拟合 | `training_export`、`release_calibration::calibrate_with`、`fit_program` | 带冻结 Plan 和数据身份的真实 Dataset→Program→Release 交付 |
 | 恢复和保护 | 活动单/历史对账、deadman、独立 watchdog、停机状态 | 目标 Binance 账户及 Linux 主机上的故障、接管和退出演练 |
 | 模型诊断 | 观测评分、markout 与配对回放工具 | 实时只读跟随、实录与模拟共用诊断入口，以及逐事件定位模型偏差的完整报告尚待串联 |
-| 仿真 | 真实模拟撮合、自有订单、三种基线、参考策略和精确财富 | `Engine::decide_continuous` 尚未接入 mm-sim，两个数据源与生产策略尚缺统一端到端入口；`production_policy_evaluated` 仍为 false |
+| 仿真 | 真实模拟撮合、自有订单、三种基线、参考策略和精确财富 | `Engine::decide_continuous` 已接入 mm-sim 作为 `Strategy::Production`（当前返回空意图，不执行交易）；两个数据源与生产策略统一端到端入口 |
 | 部署 | 公开只读 shadow/census 脚本和 systemd 单元 | Binance 实盘主服务、watchdog、冻结配置及升级回滚的完整交付 |
 | 经济和容量 | 离线账户经济计算、配对回放、markout 工具 | 连续账户封口、实际费用/funding/退出、时间外比较、尾损和目标主机容量 |
-| 币安 adapter | registry、能力合同、ProtocolBinding 和共同合同测试源码 | 配置/Session/Driver 仍使用旧 Binding/Venue，协议绑定尚未统一 |
+| 币安 adapter | registry、能力合同、ProtocolBinding 和共同合同测试源码 | Binding/Venue 已统一；生产只注册 Binance，默认 registry 不再注册 Kraken |
 
 ## 阶段判断
 

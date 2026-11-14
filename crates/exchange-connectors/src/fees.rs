@@ -33,8 +33,15 @@ pub fn binance_commission(binding: &Binding, raw: &[u8]) -> Result<(i64, i64)> {
 /// The bound schedule may be no cheaper than what the account pays: the fee
 /// gate decides on it. A promotion that ends raises the actual rates above
 /// the schedule, and this then refuses until the schedule is updated.
+/// The account's actual maker rate must be exactly zero: any positive or
+/// negative maker rate blocks new risk until a schedule in effect is bound.
 pub fn check_schedule(schedule: &FeeSchedule, actual: (i64, i64)) -> Result<()> {
     let (maker, taker) = actual;
+    if maker != 0 {
+        return Err(format!(
+            "account maker fee {maker} millibp is not exactly zero; new risk is blocked"
+        ));
+    }
     if schedule.maker_fee_millibp < maker || schedule.taker_fee_millibp < taker {
         return Err(format!(
             "bound fee schedule (maker {} / taker {} millibp) is below the account's \

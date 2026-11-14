@@ -1,6 +1,6 @@
 //! Adapter registry: selects the venue implementation by config key.
 //!
-//! `default_registry()` builds in Kraken + Binance. Third adapters register
+//! `default_registry()` builds in Binance. Third adapters register
 //! themselves without touching core logic. The registry contains no
 //! venue-name branches for auth/endpoint/parsing/order semantics.
 

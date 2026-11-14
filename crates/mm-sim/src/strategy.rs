@@ -209,7 +209,9 @@ impl Strategy for NoTrade {
 /// Production decision entry: runs `Engine::decide_continuous` against a
 /// journaled kernel with a frozen release artifact. The same decision path
 /// that runs live is exercised offline against independent G1/G2/G3 market
-//! generators.
+/// generators. Calibrated release wiring is not yet complete, so `review`
+/// currently returns no intents (no trading) instead of panicking; wire the
+/// release artifact and decision translation before enabling real trading.
 #[derive(Debug)]
 pub struct Production {
     pub engine: mm_core::engine::Engine,
@@ -226,7 +228,10 @@ impl Strategy for Production {
         "production"
     }
     fn review(&mut self, _observed: &Observed) -> Vec<Intent> {
-        todo!("production strategy requires a calibrated release artifact; not yet wired")
+        // Calibrated release wiring is absent: refuse to trade rather than
+        // panic. Return no intents until `Engine::decide_continuous` is driven
+        // by a frozen release artifact here.
+        Vec::new()
     }
 }
 

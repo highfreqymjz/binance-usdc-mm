@@ -1489,7 +1489,7 @@ pub fn solve(
             required.retain(|t| *t > options.start && *t < options.end);
             required.sort_by(|a, b| b.total_cmp(a));
             while time > options.start {
-                if output.slices.len() > options.maximum_steps {
+                if t.len() > options.maximum_steps {
                     return Err("HJB-QVI time capacity exceeded".into());
                 }
                 // The next required time below `time`, landed on exactly.
