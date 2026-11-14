@@ -770,6 +770,37 @@ pub fn estimate_errors_with(
         &|domain, numerical| qvi::solve_values(&rebuild(domain)?, domain, numerical, None),
     )
 }
+/// An alternative of the released problem a computed declared term
+/// re-solves (see `Program::alternatives`): `group` None for the doubled
+/// horizon, Some(k) for perturbation group k.
+struct Alternative {
+    group: Option<usize>,
+    program: Program,
+}
+/// (alternative group, (window change, compared points, scale)).
+type GroupChange = (Option<usize>, (f64, usize, f64));
+/// An alternative solved (values only): its model, V′ and W′, and the
+/// window changes (change, compared points, scale) of the release's V and W
+/// against them.
+struct Solved {
+    group: Option<usize>,
+    model: Model,
+    domain: qvi::Domain,
+    numerical: qvi::Options,
+    value: qvi::ValueFunction,
+    restricted: Option<qvi::ValueFunction>,
+    value_change: (f64, usize, f64),
+    restricted_change: Option<(f64, usize, f64)>,
+}
+impl Solved {
+    fn what(&self) -> &'static str {
+        if self.group.is_none() {
+            "horizon doubling"
+        } else {
+            "statistical"
+        }
+    }
+}
 /// The outcome of one of the independent estimates of
 /// [`estimate_model_errors`], run concurrently.
 enum Measured {
@@ -1686,78 +1717,98 @@ impl Program {
             ("structural", &estimation.structural),
             ("event_tail", &estimation.event_tail),
         ];
-        // The value's budget, its computed declared terms and the
-        // no-new-risk value's budget all read only the compiled artifact:
-        // they run concurrently (`qvi::run_tasks`); only the gated value
-        // waits for both budgets. Results are taken in the sequential order.
-        enum Part {
-            Budget(qvi::ErrorBudget),
-            Term(qvi::ErrorTerm),
-            Restricted(Option<qvi::ErrorBudget>),
-        }
-        let rebuild = |domain: &qvi::Domain| self.model_on(domain);
-        let shared = &compiled;
-        let mut tasks: Vec<qvi::Task<'_, Part>> = vec![Box::new(|| {
-            estimate_errors_with(
-                &shared.artifact.model,
-                &rebuild,
-                &shared.artifact.value,
-                &self.numerical,
-                self.maximum_review_seconds,
-                &declared,
-            )
-            .map(Part::Budget)
-        })];
         for (name, estimate) in named {
             match estimate {
                 Estimate::Computed {
                     computed: ComputedTerm::HorizonDoubling,
-                } if name == "event_tail" => tasks.push(Box::new(|| {
-                    self.horizon_doubling(shared, &program_hash).map(Part::Term)
-                })),
-                Estimate::Perturbation { perturbation } if name == "statistical" => {
-                    tasks.push(Box::new(|| {
-                        self.parameter_perturbation(shared, perturbation)
-                            .map(Part::Term)
-                    }))
+                } if name == "event_tail" => {}
+                Estimate::Perturbation { .. } if name == "statistical" => {}
+                Estimate::Computed { .. } | Estimate::Perturbation { .. } => {
+                    return Err(format!("{name} error cannot be computed that way"));
                 }
                 _ => {}
             }
         }
-        tasks.push(Box::new(|| {
-            restricted_errors(&shared.artifact, &self.numerical, &declared, Some(&rebuild))
-                .map(Part::Restricted)
-        }));
+        // The computed declared terms re-solve alternatives of the release
+        // (the doubled horizon, the moved parameters) and compare on the
+        // released window, for each of V, W and U alike: without W's and
+        // U's, B_W and B_U stay unknown and the gate never admits new risk.
+        let alternatives = self.alternatives(estimation)?;
+        // V's budget, W's budget and the alternatives' V′ and W′ read only
+        // the compiled artifact: they run concurrently (`qvi::run_tasks`).
+        // Results are taken in the sequential order.
+        enum Part {
+            Budget(qvi::ErrorBudget),
+            Restricted(Option<qvi::ErrorBudget>),
+            Alternative(Box<Solved>),
+        }
+        let rebuild = |domain: &qvi::Domain| self.model_on(domain);
+        let shared = &compiled;
+        let mut tasks: Vec<qvi::Task<'_, Part>> = vec![
+            Box::new(|| {
+                estimate_errors_with(
+                    &shared.artifact.model,
+                    &rebuild,
+                    &shared.artifact.value,
+                    &self.numerical,
+                    self.maximum_review_seconds,
+                    &declared,
+                )
+                .map(Part::Budget)
+            }),
+            Box::new(|| {
+                restricted_errors(&shared.artifact, &self.numerical, &declared, Some(&rebuild))
+                    .map(Part::Restricted)
+            }),
+        ];
+        for alternative in &alternatives {
+            tasks.push(Box::new(|| {
+                Self::solve_alternative(alternative, &shared.artifact)
+                    .map(|s| Part::Alternative(Box::new(s)))
+            }));
+        }
         let mut results = qvi::run_tasks(tasks).into_iter();
         let mut next = || results.next().ok_or("missing error estimate")?;
         let Part::Budget(mut budget) = next()? else {
             return Err("misordered error estimates".into());
         };
-        for (name, estimate) in named {
-            let term = match estimate {
-                Estimate::Computed {
-                    computed: ComputedTerm::HorizonDoubling,
-                } if name == "event_tail" => next()?,
-                Estimate::Perturbation { .. } if name == "statistical" => next()?,
-                Estimate::Computed { .. } | Estimate::Perturbation { .. } => {
-                    return Err(format!("{name} error cannot be computed that way"));
-                }
-                _ => continue,
-            };
-            let Part::Term(term) = term else {
-                return Err("misordered error estimates".into());
-            };
-            match name {
-                "statistical" => budget.statistical = Some(term),
-                _ => budget.event_tail = Some(term),
-            }
-        }
         let Part::Restricted(restricted) = next()? else {
             return Err("misordered error estimates".into());
         };
+        let mut solved = Vec::with_capacity(alternatives.len());
+        for _ in &alternatives {
+            let Part::Alternative(one) = next()? else {
+                return Err("misordered error estimates".into());
+            };
+            solved.push(*one);
+        }
+        let value_changes: Vec<_> = solved.iter().map(|s| (s.group, s.value_change)).collect();
+        self.computed_terms(
+            estimation,
+            &program_hash,
+            "value",
+            &value_changes,
+            &mut budget,
+        )?;
         budget.validate()?;
         compiled.artifact.value.error = budget;
-        if let Some(error) = restricted {
+        if let Some(mut error) = restricted {
+            let changes = solved
+                .iter()
+                .map(|s| {
+                    s.restricted_change
+                        .map(|c| (s.group, c))
+                        .ok_or_else(|| "alternative without its no-new-risk value".to_string())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.computed_terms(
+                estimation,
+                &program_hash,
+                "no-new-risk value",
+                &changes,
+                &mut error,
+            )?;
+            error.validate()?;
             compiled
                 .artifact
                 .restricted_value
@@ -1771,6 +1822,70 @@ impl Program {
             &declared,
             Some(&rebuild),
         )?;
+        // U's computed terms: each alternative's gated value Û′ (its V′ and
+        // W′ as tables, the release's admission bound), against Û.
+        if let (Some(gated), Some(_)) = (
+            &compiled.artifact.gated_value,
+            &compiled.artifact.restricted_value,
+        ) {
+            let artifact = &compiled.artifact;
+            let risk = |state: &qvi::State, id: &str| artifact.adds_risk_offline(state.mode, id);
+            let risk = &risk;
+            let tasks: Vec<qvi::Task<'_, GroupChange>> = solved
+                .iter()
+                .map(|s| -> qvi::Task<'_, GroupChange> {
+                    Box::new(move || {
+                        let restricted = s
+                            .restricted
+                            .as_ref()
+                            .ok_or("alternative without its no-new-risk value")?;
+                        // V′ and W′ as tables on the released window only,
+                        // as the release's V and W are: the gate admits
+                        // nothing beyond the window in either problem.
+                        let window = |table: &qvi::ValueFunction| {
+                            let top = artifact.value.slices[0].time;
+                            let mut table = table.clone();
+                            table.slices.retain(|slice| slice.time <= top);
+                            table
+                        };
+                        let (value, restricted) = (window(&s.value), window(restricted));
+                        let times: Vec<f64> = gated.value.slices.iter().map(|s| s.time).collect();
+                        let model = qvi::Gated::new(
+                            &s.model,
+                            &value,
+                            &restricted,
+                            gated.admission_bound,
+                            artifact.maximum_review_seconds,
+                            &artifact.baseline_action,
+                            risk,
+                        )?;
+                        let other =
+                            qvi::solve_values(&model, &s.domain, &s.numerical, Some(&times))?;
+                        let change = Self::window_change(&gated.value, &other, s.what())?;
+                        Ok((s.group, change))
+                    })
+                })
+                .collect();
+            let changes = qvi::run_tasks(tasks)
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            let mut error = gated.value.error.clone();
+            self.computed_terms(
+                estimation,
+                &program_hash,
+                "gated value",
+                &changes,
+                &mut error,
+            )?;
+            error.validate()?;
+            compiled
+                .artifact
+                .gated_value
+                .as_mut()
+                .ok_or("gated value vanished")?
+                .value
+                .error = error;
+        }
         compiled.artifact.validate()?;
         Ok(compiled)
     }
@@ -1799,43 +1914,40 @@ impl Program {
     fn positive(amount: f64, scale: f64) -> f64 {
         amount.max(64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE))
     }
-    /// `event_tail` of a receding-horizon program: re-solve on a horizon
-    /// twice as long and compare on the released window.
-    fn horizon_doubling(&self, compiled: &Compiled, program_hash: &str) -> Result<qvi::ErrorTerm> {
-        if self.clock.is_none() {
-            return Err("horizon doubling needs the receding-horizon clock".into());
+    /// The alternatives the computed declared terms re-solve: for
+    /// `event_tail` = horizon doubling, the program on a horizon twice as
+    /// long; for `statistical` = perturbation, the program at the fitted
+    /// parameters moved by ±z standard errors (see [`Perturbation`]), group
+    /// 0 the fill intensities, group k the mean of the k-th listed axis.
+    /// Every alternative keeps all its slices (no receding-horizon clock),
+    /// so the released window's times are covered.
+    fn alternatives(&self, estimation: &ErrorEstimation) -> Result<Vec<Alternative>> {
+        let mut alternatives = Vec::new();
+        if matches!(
+            estimation.event_tail,
+            Estimate::Computed {
+                computed: ComputedTerm::HorizonDoubling
+            }
+        ) {
+            if self.clock.is_none() {
+                return Err("horizon doubling needs the receding-horizon clock".into());
+            }
+            let mut long = self.clone();
+            long.clock = None;
+            long.numerical.end += self.numerical.end - self.numerical.start;
+            long.numerical.maximum_steps = long
+                .numerical
+                .maximum_steps
+                .checked_mul(2)
+                .ok_or("doubled horizon capacity overflow")?;
+            alternatives.push(Alternative {
+                group: None,
+                program: long,
+            });
         }
-        let mut long = self.numerical.clone();
-        long.end += self.numerical.end - self.numerical.start;
-        long.maximum_steps = long
-            .maximum_steps
-            .checked_mul(2)
-            .ok_or("doubled horizon capacity overflow")?;
-        let longer = qvi::solve_values(&compiled.artifact.model, &self.domain, &long, None)?;
-        let (change, compared, scale) =
-            Self::window_change(&compiled.artifact.value, &longer, "horizon doubling")?;
-        Ok(qvi::ErrorTerm {
-            money: Self::positive(TRUNCATION_FACTOR * change, scale),
-            source: qvi::ErrorSource::Declared {
-                evidence_sha256: program_hash.to_owned(),
-                description: format!(
-                    "computed by compile_release: horizon {} s re-solved on {} s; largest value \
-                     change on the released decision window {change:e} over {compared} points, \
-                     times {TRUNCATION_FACTOR} (each further doubling assumed to change at most \
-                     half as much); evidence is the program hash; re-checked by rebuilding",
-                    self.numerical.end - self.numerical.start,
-                    long.end - long.start
-                ),
-            },
-        })
-    }
-    /// `statistical`: re-solves at the fitted parameters moved by `z`
-    /// standard errors (see [`Perturbation`]).
-    fn parameter_perturbation(
-        &self,
-        compiled: &Compiled,
-        perturbation: &Perturbation,
-    ) -> Result<qvi::ErrorTerm> {
+        let Estimate::Perturbation { perturbation } = &estimation.statistical else {
+            return Ok(alternatives);
+        };
         let hex = perturbation.evidence_sha256.len() == 64
             && perturbation
                 .evidence_sha256
@@ -1859,27 +1971,25 @@ impl Program {
             coefficients: vec![0.0; self.dimension],
             nonlinear: vec![],
         };
-        // Group 1: fill intensities; group 2 and on: the mean of each listed
-        // mean-reverting axis. Each moved program at +z and −z.
-        let mut moved_programs = Vec::new();
         for sign in [1.0, -1.0] {
             let factor =
                 (1.0 + sign * perturbation.z * perturbation.fill_rate_relative_se).max(0.0);
             let mut moved = self.clone();
-            // Every slice, so the base window's times are all covered.
             moved.clock = None;
             for attachment in &mut moved.edge_wealth {
                 for path in &mut attachment.paths {
                     path.weight = times(&path.weight, &constant(factor));
                 }
             }
-            moved_programs.push((0, moved));
+            alternatives.push(Alternative {
+                group: Some(0),
+                program: moved,
+            });
         }
         for (group, (axis, se)) in perturbation.drift_mean_se_ticks.iter().enumerate() {
             for sign in [1.0, -1.0] {
                 let delta = sign * perturbation.z * se;
                 let mut moved = self.clone();
-                // Every slice, so the base window's times are all covered.
                 moved.clock = None;
                 for mode in &mut moved.modes {
                     for flow in &mut mode.flows {
@@ -1890,57 +2000,140 @@ impl Program {
                         }
                     }
                 }
-                moved_programs.push((group + 1, moved));
+                alternatives.push(Alternative {
+                    group: Some(group + 1),
+                    program: moved,
+                });
             }
         }
-        // Independent re-solves, run concurrently (`qvi::run_tasks`).
-        let tasks: Vec<qvi::Task<'_, (f64, f64)>> = moved_programs
-            .iter()
-            .map(|(_, moved)| -> qvi::Task<'_, (f64, f64)> {
-                Box::new(move || {
-                    let (_, other, _) = moved.compile_value(false)?;
-                    let (c, _, s) =
-                        Self::window_change(&compiled.artifact.value, &other, "statistical")?;
-                    Ok((c, s))
-                })
-            })
-            .collect();
-        let groups = 1 + perturbation.drift_mean_se_ticks.len();
-        let mut largest = vec![0.0_f64; groups];
-        let mut scale: f64 = 0.0;
-        for ((group, _), result) in moved_programs.iter().zip(qvi::run_tasks(tasks)) {
-            let (c, s) = result?;
-            largest[*group] = largest[*group].max(c);
-            scale = scale.max(s);
-        }
-        let mut total = 0.0;
-        let mut parts = Vec::new();
-        total += largest[0];
-        parts.push(format!(
-            "fill intensity ±{}·{}: {:e}",
-            perturbation.z, perturbation.fill_rate_relative_se, largest[0]
-        ));
-        for (k, (axis, se)) in perturbation.drift_mean_se_ticks.iter().enumerate() {
-            let group = largest[k + 1];
-            total += group;
-            parts.push(format!(
-                "mean of axis {axis} ±{}·{se}: {group:e}",
-                perturbation.z
-            ));
-        }
-        Ok(qvi::ErrorTerm {
-            money: Self::positive(total, scale),
-            source: qvi::ErrorSource::Declared {
-                evidence_sha256: perturbation.evidence_sha256.clone(),
-                description: format!(
-                    "computed by compile_release: re-solved at the fitted parameters moved by \
-                     z standard errors, largest value change on the released window per group \
-                     summed ({}); {}; re-checked by rebuilding",
-                    parts.join("; "),
-                    perturbation.description
-                ),
-            },
+        Ok(alternatives)
+    }
+    /// V′ of `alternative` and, when the release has a no-new-risk value,
+    /// W′ (the same restriction, on V′'s slice times), each measured
+    /// against the release's on its window. Values only.
+    fn solve_alternative(
+        alternative: &Alternative,
+        artifact: &qvi_runtime::Artifact,
+    ) -> Result<Solved> {
+        let what = if alternative.group.is_none() {
+            "horizon doubling"
+        } else {
+            "statistical"
+        };
+        let program = &alternative.program;
+        let (model, value, _) = program.compile_value(false)?;
+        let value_change = Self::window_change(&artifact.value, &value, what)?;
+        let (restricted, restricted_change) = match &artifact.restricted_value {
+            Some(released) => {
+                let admits =
+                    |state: &qvi::State, id: &str| Ok(!artifact.adds_risk_offline(state.mode, id)?);
+                let times: Vec<f64> = value.slices.iter().map(|s| s.time).collect();
+                let other = qvi::solve_values(
+                    &qvi::Restricted {
+                        model: &model,
+                        admits: &admits,
+                    },
+                    &program.domain,
+                    &program.numerical,
+                    Some(&times),
+                )?;
+                let change = Self::window_change(released, &other, what)?;
+                (Some(other), Some(change))
+            }
+            None => (None, None),
+        };
+        Ok(Solved {
+            group: alternative.group,
+            model,
+            domain: program.domain.clone(),
+            numerical: program.numerical.clone(),
+            value,
+            restricted,
+            value_change,
+            restricted_change,
         })
+    }
+    /// The computed declared terms of one released table (`label`: value,
+    /// no-new-risk value or gated value) from its window changes against
+    /// the alternatives, (group, (change, compared, scale)), written into
+    /// `budget`: `event_tail` (horizon doubling: the change times
+    /// TRUNCATION_FACTOR) and `statistical` (perturbation: per group the
+    /// larger of the two signs, summed).
+    fn computed_terms(
+        &self,
+        estimation: &ErrorEstimation,
+        program_hash: &str,
+        label: &str,
+        changes: &[GroupChange],
+        budget: &mut qvi::ErrorBudget,
+    ) -> Result<()> {
+        if matches!(
+            estimation.event_tail,
+            Estimate::Computed {
+                computed: ComputedTerm::HorizonDoubling
+            }
+        ) {
+            let (change, compared, scale) = changes
+                .iter()
+                .find(|(g, _)| g.is_none())
+                .map(|(_, c)| *c)
+                .ok_or("missing horizon-doubling alternative")?;
+            let long = 2.0 * (self.numerical.end - self.numerical.start);
+            budget.event_tail = Some(qvi::ErrorTerm {
+                money: Self::positive(TRUNCATION_FACTOR * change, scale),
+                source: qvi::ErrorSource::Declared {
+                    evidence_sha256: program_hash.to_owned(),
+                    description: format!(
+                        "computed by compile_release: horizon {} s re-solved on {long} s; \
+                         largest {label} change on the released decision window {change:e} \
+                         over {compared} points, times {TRUNCATION_FACTOR} (each further \
+                         doubling assumed to change at most half as much); evidence is the \
+                         program hash; re-checked by rebuilding",
+                        self.numerical.end - self.numerical.start,
+                    ),
+                },
+            });
+        }
+        if let Estimate::Perturbation { perturbation } = &estimation.statistical {
+            let groups = 1 + perturbation.drift_mean_se_ticks.len();
+            let mut largest = vec![0.0_f64; groups];
+            let mut scale: f64 = 0.0;
+            for (group, (c, _, s)) in changes {
+                if let Some(group) = group {
+                    largest[*group] = largest[*group].max(*c);
+                    scale = scale.max(*s);
+                }
+            }
+            let mut total = 0.0;
+            let mut parts = Vec::new();
+            total += largest[0];
+            parts.push(format!(
+                "fill intensity ±{}·{}: {:e}",
+                perturbation.z, perturbation.fill_rate_relative_se, largest[0]
+            ));
+            for (k, (axis, se)) in perturbation.drift_mean_se_ticks.iter().enumerate() {
+                let group = largest[k + 1];
+                total += group;
+                parts.push(format!(
+                    "mean of axis {axis} ±{}·{se}: {group:e}",
+                    perturbation.z
+                ));
+            }
+            budget.statistical = Some(qvi::ErrorTerm {
+                money: Self::positive(total, scale),
+                source: qvi::ErrorSource::Declared {
+                    evidence_sha256: perturbation.evidence_sha256.clone(),
+                    description: format!(
+                        "computed by compile_release: re-solved at the fitted parameters moved \
+                         by z standard errors, largest {label} change on the released window \
+                         per group summed ({}); {}; re-checked by rebuilding",
+                        parts.join("; "),
+                        perturbation.description
+                    ),
+                },
+            });
+        }
+        Ok(())
     }
     /// The checked model and its solved value (with the adaptive refinement
     /// report): what [`Program::compile`] releases, without the restricted

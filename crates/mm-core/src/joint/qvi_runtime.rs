@@ -862,9 +862,12 @@ impl Artifact {
             &self.baseline_action,
             &risk,
         )?;
+        // On the released value's slice times, like the restricted value
+        // (the whole horizon is solved; the released window is kept).
+        let fixed_times: Vec<f64> = self.value.slices.iter().map(|s| s.time).collect();
         Ok(Some(GatedValue {
             admission_bound: bound,
-            value: qvi::solve(&model, &self.value.domain, options, None)?,
+            value: qvi::solve(&model, &self.value.domain, options, Some(&fixed_times))?,
         }))
     }
     /// Whether action `id` of `mode` adds risk, decided from the release
