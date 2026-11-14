@@ -43,7 +43,6 @@ pub mod belief_qvi;
 
 pub mod qvi_runtime;
 
-pub mod value_cache;
 
 pub mod wealth;
 
@@ -52,8 +51,6 @@ pub mod queue_lift;
 pub mod execution_lift;
 
 pub mod compile;
-
-
 
 pub mod observed_training;
 

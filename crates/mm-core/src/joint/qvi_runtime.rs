@@ -4,7 +4,6 @@ use super::{
     control::{Delivered, Plan},
     identity::{self, Identity},
     qvi::{self, InformationModel},
-    value_cache,
 };
 use crate::{
     Result,
@@ -387,9 +386,6 @@ pub struct Artifact {
     /// evidence ([`Artifact::propagation_model`]); derived, ephemeral.
     #[serde(skip)]
     pub propagation_cache: std::sync::OnceLock<Model>,
-    /// Ephemeral acceleration state; never part of release identity or WAL semantics.
-    #[serde(skip)]
-    pub value_cache: Option<value_cache::ValueCache>,
 }
 /// Û with the gate bound it was solved for (see `Artifact::gated_value`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,7 +492,6 @@ impl Artifact {
             return Ok(cached.clone());
         }
         let identity = Self {
-            value_cache: None,
             identity_cache: std::sync::OnceLock::new(),
             model_hash_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),

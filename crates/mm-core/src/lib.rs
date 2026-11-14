@@ -21,7 +21,6 @@ pub mod fencing;
 pub mod handoff;
 pub mod recovery;
 
-
 pub mod status;
 
 pub mod service;
