@@ -21,7 +21,7 @@
 | `deploy` | Binance 公开只读采集部署；实盘服务完整交付仍待完成 |
 | `examples` | 明确标注的合成配置与离线样例，不代表账户规则 |
 
-生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`mm-sim-replay` 和 `account-economics` 是离线工具，不是并行实盘策略入口。旧的固定报价 runner、模拟市场与假设收益、独立市场路径统计以及重复公共采集示例已从当前活动源码删除；保留独立的 QVI 数值 Oracle、账务测试与真实观测校准工具，但不作为策略盈利证据。
+**项目不承诺旧二进制、旧 Release、旧 WAL 或旧 checkpoint 的向后兼容。** 当前版本只识别单一格式；破坏性发布前必须先独立确认真实交易所的未决订单和库存，然后从全新受控 epoch 恢复；旧日志只作事故证据，不得自动转换或覆盖。生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`mm-sim-replay` 和 `account-economics` 是离线工具，不是并行实盘策略入口。旧的固定报价 runner、模拟市场与假设收益、独立市场路径统计以及重复公共采集示例已从当前活动源码删除；保留独立的 QVI 数值 Oracle、账务测试与真实观测校准工具，但不作为策略盈利证据。
 
 `mm-sim-replay calibrate-release` 只接受通用 `release_calibration::Plan`；Plan 可声明 diffusion、mean-reverting/OU、Hawkes、延迟和观测似然拟合目标。它不读取假设队列成交，也不从公开行情生成 adverse-selection 校准值；发布模板中已有的 adverse-selection 参数不会被本命令拟合，不能声称已获真实自有成交数据支持。显式要求拟合但数据无法识别的目标会使校准失败；未声明的参数仍沿用模板值，不能视为已校准。旧 quote-edge 构造器仅留在 `offline-tools + test` 的执行管线夹具，不进入普通库或生产 CLI。正式模型发布仍由 `exchange-offline build-release` 生成、由 `exchange-offline verify-release` 校验并可重建制品。设计 §16.3 要求的完整联合模型、动作条件财富/转移核、继续价值误差证据及时间外验证尚未全部接通或由目标数据证明，当前制品不得据此标为生产完成。
 
