@@ -625,6 +625,40 @@ fn deliver_release(
     Ok(())
 }
 
+/// Obtain one independent virtual-account snapshot after simulated private
+/// evidence. This is deliberately a read of L3 venue truth, not a copy of the
+/// Core ledger; the Core reconciliation code compares the two.
+fn reconcile_l3(
+    state: &mut ReleaseState,
+    execution: &crate::l3_execution::L3Execution,
+    world: &crate::venue::Venue,
+    now: u64,
+    evidence_hash: String,
+) -> Result<mm_core::recovery::Report> {
+    let orders = execution.recovery_orders(&state.session.binding, world, &evidence_hash)?;
+    let private_watermarks = state
+        .engine
+        .state()
+        .source_sequences
+        .iter()
+        .filter(|(source, _)| source.starts_with("private/"))
+        .map(|(source, (sequence, _))| (source.clone(), *sequence))
+        .collect();
+    let coverage = exchange_connectors::reconcile::Coverage {
+        started_ns: now,
+        completed_ns: now,
+        private_watermarks,
+        fills_complete: true,
+        cash_complete: true,
+        orders_complete: true,
+        equivalent_cash: execution.cash()?,
+        equivalent_cash_tolerance: 0,
+        position: execution.position(),
+        evidence_hashes: vec![evidence_hash],
+    };
+    state.session.recover(&mut state.engine, coverage, &orders)
+}
+
 fn deliver_fixed(
     f: &mut Fixed,
     venue: &mut Venue,
@@ -1250,31 +1284,7 @@ fn deliver_l3_reports(
                     .session
                     .private_at(&mut state.engine, raw.as_bytes(), now, now)?;
                 let evidence_hash = hash(raw.as_bytes());
-                let orders =
-                    execution.recovery_orders(&state.session.binding, world, &evidence_hash)?;
-                let private_watermarks = state
-                    .engine
-                    .state()
-                    .source_sequences
-                    .iter()
-                    .filter(|(source, _)| source.starts_with("private/"))
-                    .map(|(source, (sequence, _))| (source.clone(), *sequence))
-                    .collect();
-                let coverage = exchange_connectors::reconcile::Coverage {
-                    started_ns: now,
-                    completed_ns: now,
-                    private_watermarks,
-                    fills_complete: true,
-                    cash_complete: true,
-                    orders_complete: true,
-                    equivalent_cash: execution.cash()?,
-                    equivalent_cash_tolerance: 0,
-                    position: execution.position(),
-                    evidence_hashes: vec![evidence_hash],
-                };
-                state
-                    .session
-                    .recover(&mut state.engine, coverage, &orders)?;
+                reconcile_l3(state, execution, world, now, evidence_hash)?;
                 state
                     .session
                     .transport_at(&mut state.engine, true, now, now)?;
@@ -1283,6 +1293,7 @@ fn deliver_l3_reports(
                 let Report::Receipt(receipt) = report else {
                     unreachable!()
                 };
+                let evidence_hash = hash(receipt.evidence.as_bytes());
                 if receipt.accepted
                     && confirmable_l3_receipt(state, receipt.command_id, &receipt, now)?
                 {
@@ -1291,12 +1302,14 @@ fn deliver_l3_reports(
                 } else {
                     state.private_frame(now, vec![Fact::Receipt(receipt)])?;
                 }
+                reconcile_l3(state, execution, world, now, evidence_hash)?;
             }
             Report::Response {
                 command_id,
                 status,
                 body,
             } => {
+                let evidence_hash = hash(&body);
                 let response = exchange_connectors::rest::Response {
                     complete: true,
                     status,
@@ -1308,6 +1321,7 @@ fn deliver_l3_reports(
                     state
                         .session
                         .order_response(&mut state.engine, command_id, &response)?;
+                reconcile_l3(state, execution, world, now, evidence_hash)?;
             }
             report @ Report::Fill { .. } => {
                 state.private_frame(now, vec![report_fact(symbol.clone(), report)?])?;
