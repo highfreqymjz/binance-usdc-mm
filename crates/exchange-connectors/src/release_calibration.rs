@@ -23,6 +23,7 @@ use crate::{
 use mm_core::{
     contracts::ReleaseBuild,
     joint::{
+        execution_lift::{CancelAllocation, DelayLaw, DelayLaws, LawSource, QueueLaw},
         fitting::{
             self, DiffusionFit, DiffusionRequest, EventWindow, HawkesFit, HawkesRequest,
             LatencyFit, LatencyRequest, ProgramFit, ProgramFitRequest,
@@ -832,5 +833,420 @@ mod timestamp_tests {
         assert_eq!(grid(0.7), 0.1);
         assert_eq!(grid(0.137), 1e-3);
         assert_eq!(grid(1.0), 1.0);
+    }
+}
+
+/// What [`queue_statistics`] counts and fits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueStatisticsOptions {
+    /// Base units of one lot.
+    pub lot_quantity: f64,
+    /// Ahead classes of the queue law, lots, strictly increasing from 0.
+    pub ahead_lots: Vec<f64>,
+    /// Knots (seconds, from 0) of the public one-way delay hazard.
+    pub delay_knots_seconds: Vec<f64>,
+    /// Description of the recording (path, sha256) for the delay prior's
+    /// source.
+    pub recording: String,
+}
+/// Touch statistics of one side over the valid book time of a recording.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideQueueStatistics {
+    pub side: i8,
+    /// Seconds (exchange time) with a valid book and a touch on this side.
+    pub exposure_seconds: f64,
+    /// Lots traded against this side at (or through) its touch.
+    pub traded_lots: f64,
+    /// Trades against this side at or through its touch: each fills an
+    /// order at the front.
+    pub front_fills: u64,
+    /// Decreases of the touch quantity not explained by trades, lots: the
+    /// cancellations (an aggregate: trades and level updates are separate
+    /// streams).
+    pub cancelled_lots: f64,
+    /// Seconds the touch quantity was in each ahead class, rounded up (an
+    /// order joining behind the visible quantity has at least that much
+    /// ahead); the last class also holds every larger quantity.
+    pub class_seconds: Vec<f64>,
+    /// Seconds the touch quantity exceeded the last class.
+    pub beyond_last_class_seconds: f64,
+    pub front_fills_per_second: f64,
+    /// Front bound: the order at the front, every cancellation ahead.
+    pub front: QueueLaw,
+    /// Back bound: behind the whole visible touch quantity, no cancellation
+    /// ever ahead (`passive_replay::QueueModel::Back`).
+    pub back: QueueLaw,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueStatistics {
+    pub sides: Vec<SideQueueStatistics>,
+    /// Prior delay laws: no own-order data (see `caveats`).
+    pub delays: DelayLaws,
+    /// Public receive-minus-exchange-time samples used, and refused
+    /// (negative: clock offset).
+    pub delay_samples: u64,
+    pub negative_delays: u64,
+    pub caveats: Vec<String>,
+    pub feed_stats: BTreeMap<String, u64>,
+}
+
+/// Queue priors, fill and cancel intensities at the touch, and a prior of
+/// the own-order delay laws, from a recorded public feed (Binance:
+/// `passive_replay::BinanceFeed`).
+///
+/// - Queue position: an order joining the touch stands behind the visible
+///   quantity. The time-weighted distribution of the touch quantity over
+///   the ahead classes is the Back bound's prior; the Front bound puts it
+///   first. The two bounds are solved separately (decision
+///   identifiability, design 6.4).
+/// - Intensities per second of valid touch time: lots traded against the
+///   side at or through the touch, trades doing so (fills of a front
+///   order), and touch decreases not explained by trades (cancellations).
+/// - Delays: a public recording has no own orders. The prior of the
+///   placement, cancel and notification delays is the recording's own
+///   one-way delay `receive - exchange time` of depth and trade frames,
+///   as a piecewise hazard with the maximum-likelihood rate per segment
+///   (`events / exposure`), with every segment's rate capped at the
+///   smallest one from the segment's start on (a heavier tail than the
+///   data). Each law is `LawSource::ConservativePrior`: the own-order path
+///   (request, matching engine queue, user data stream) is not observed,
+///   so the error terms it touches stay unknown.
+pub fn queue_statistics<F: crate::passive_replay::Feed>(
+    feed: &mut F,
+    options: &QueueStatisticsOptions,
+) -> Result<QueueStatistics> {
+    use crate::passive_replay::Event;
+    let lot = options.lot_quantity;
+    let classes = &options.ahead_lots;
+    let knots = &options.delay_knots_seconds;
+    if !lot.is_finite()
+        || lot <= 0.0
+        || classes.is_empty()
+        || classes[0] != 0.0
+        || classes.windows(2).any(|w| w[1] <= w[0])
+        || knots.first() != Some(&0.0)
+        || knots.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err("invalid queue statistics options".into());
+    }
+    struct Side {
+        exposure_ms: f64,
+        traded: f64,
+        fills: u64,
+        decreased: f64,
+        class_ms: Vec<f64>,
+        beyond_ms: f64,
+    }
+    let mut sides: Vec<Side> = (0..2)
+        .map(|_| Side {
+            exposure_ms: 0.0,
+            traded: 0.0,
+            fills: 0,
+            decreased: 0.0,
+            class_ms: vec![0.0; classes.len()],
+            beyond_ms: 0.0,
+        })
+        .collect();
+    let slot = |side: i8| usize::from(side < 0);
+    let touch = |book: &crate::passive_replay::Book, side: i8| {
+        if side > 0 {
+            book.best_bid()
+        } else {
+            book.best_ask()
+        }
+    };
+    // State as of the end of the previous input unit.
+    type Touches = [Option<(i64, f64)>; 2];
+    let mut previous: Option<(u64, Touches)> = None;
+    let (mut exposure, mut events) = (vec![0.0; knots.len()], vec![0u64; knots.len()]);
+    let (mut delay_samples, mut negative_delays) = (0u64, 0u64);
+    while let Some(unit) = feed.next_events()? {
+        let now = unit.iter().map(|e| e.t).max();
+        for e in &unit {
+            if matches!(e.event, Event::Delta(..) | Event::Trade { .. }) && e.t > 0 {
+                let delay = (e.rx as f64 - e.t as f64 + 0.5) / 1000.0;
+                if delay <= 0.0 {
+                    negative_delays += 1;
+                } else {
+                    delay_samples += 1;
+                    for (k, start) in knots.iter().enumerate() {
+                        let end = knots.get(k + 1).copied().unwrap_or(f64::INFINITY);
+                        if delay > *start {
+                            exposure[k] += delay.min(end) - start;
+                            if delay <= end {
+                                events[k] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((_, touches)) = &previous else {
+                continue;
+            };
+            match &e.event {
+                Event::Trade {
+                    price,
+                    qty,
+                    taker,
+                    book_trade: true,
+                    snapshot: false,
+                } => {
+                    let side = -*taker;
+                    let Some((at, visible)) = touches[slot(side)] else {
+                        continue;
+                    };
+                    let through = if side > 0 { *price < at } else { *price > at };
+                    if *price == at || through {
+                        let s = &mut sides[slot(side)];
+                        s.traded += if through { visible } else { *qty } / lot;
+                        s.fills += 1;
+                    }
+                }
+                Event::Delta(side, price, qty, old)
+                    if touches[slot(*side)].is_some_and(|(at, _)| at == *price) && qty < old =>
+                {
+                    sides[slot(*side)].decreased += (old - qty) / lot;
+                }
+                _ => {}
+            }
+        }
+        let Some(now) = now else {
+            continue;
+        };
+        if let Some((then, touches)) = &previous {
+            let dt = now.saturating_sub(*then) as f64;
+            for (k, t) in touches.iter().enumerate() {
+                let Some((_, visible)) = t else {
+                    continue;
+                };
+                let s = &mut sides[k];
+                s.exposure_ms += dt;
+                let ahead = visible / lot;
+                match classes.iter().position(|a| *a >= ahead) {
+                    Some(c) => s.class_ms[c] += dt,
+                    None => {
+                        s.class_ms[classes.len() - 1] += dt;
+                        s.beyond_ms += dt;
+                    }
+                }
+            }
+        }
+        previous = feed.valid().then(|| {
+            let book = feed.book();
+            (now, [touch(book, 1), touch(book, -1)])
+        });
+    }
+    let mut caveats = vec![
+        "queue: Binance USD-M has no hidden quantity at the touch; RPI orders are outside the visible book and trades are counted by their non-RPI quantity".into(),
+        "cancellations: touch decreases less traded lots, aggregated over the recording (trades and depth updates are separate streams)".into(),
+        "ahead classes are rounded up from the visible quantity; quantities beyond the last class are put in it (optimistic for them)".into(),
+    ];
+    let mut out = Vec::new();
+    for (k, side) in [1i8, -1].into_iter().enumerate() {
+        let s = &sides[k];
+        let seconds = s.exposure_ms / 1000.0;
+        if seconds <= 0.0 {
+            return Err("no valid touch time in the recording".into());
+        }
+        let cancelled = (s.decreased - s.traded).max(0.0);
+        let prior: Vec<f64> = s.class_ms.iter().map(|t| t / s.exposure_ms).collect();
+        let mut front_prior = vec![0.0; classes.len()];
+        front_prior[0] = 1.0;
+        let law = |prior: Vec<f64>, allocation| QueueLaw {
+            ahead_lots: classes.clone(),
+            prior,
+            traded_lots_per_second: s.traded / seconds,
+            cancelled_lots_per_second: cancelled / seconds,
+            allocation,
+        };
+        if s.beyond_ms > 0.0 {
+            caveats.push(format!(
+                "side {side}: touch above the last ahead class {:.1}% of the time",
+                100.0 * s.beyond_ms / s.exposure_ms
+            ));
+        }
+        out.push(SideQueueStatistics {
+            side,
+            exposure_seconds: seconds,
+            traded_lots: s.traded,
+            front_fills: s.fills,
+            cancelled_lots: cancelled,
+            class_seconds: s.class_ms.iter().map(|t| t / 1000.0).collect(),
+            beyond_last_class_seconds: s.beyond_ms / 1000.0,
+            front_fills_per_second: s.fills as f64 / seconds,
+            front: law(front_prior, CancelAllocation::Front),
+            back: law(prior, CancelAllocation::Back),
+        });
+    }
+    // Piecewise MLE rate per segment, then a tail no lighter than the
+    // smallest rate up to it.
+    let rates: Vec<f64> = events
+        .iter()
+        .zip(&exposure)
+        .map(|(n, x)| if *x > 0.0 { *n as f64 / x } else { 0.0 })
+        .collect();
+    let floor = rates
+        .iter()
+        .copied()
+        .filter(|r| *r > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    if !floor.is_finite() {
+        return Err("no public delay samples in the recording".into());
+    }
+    let mut capped = Vec::with_capacity(rates.len());
+    let mut running = f64::INFINITY;
+    for r in rates {
+        let r = if r > 0.0 { r } else { floor };
+        running = running.min(r);
+        capped.push(running);
+    }
+    let hazard = Hazard {
+        knots: knots.clone(),
+        log_rates: capped.iter().map(|r| r.ln()).collect(),
+        coefficients: vec![],
+    };
+    hazard.validate()?;
+    let prior = |path: &str| DelayLaw {
+        hazard: hazard.clone(),
+        features: vec![],
+        source: LawSource::ConservativePrior {
+            description: format!(
+                "{path}: no own-order data; the public one-way delay (receive - exchange time) of {delay_samples} depth/trade frames of {}, segment rates capped non-increasing (heavier tail); assumes the own path is no faster than the public feed, local clock offset not corrected ({negative_delays} negative samples refused)",
+                options.recording
+            ),
+        },
+    };
+    Ok(QueueStatistics {
+        sides: out,
+        delays: DelayLaws {
+            place_effective: prior("send to effective of a post"),
+            cancel_effective: prior("send to effective of a cancel"),
+            notification: prior("effective to received of an own-order notification"),
+        },
+        delay_samples,
+        negative_delays,
+        caveats,
+        feed_stats: feed.stats(),
+    })
+}
+
+#[cfg(test)]
+mod queue_statistics_tests {
+    use super::*;
+    use crate::passive_replay::{Book, Event, Feed, Stamped};
+
+    /// Units of `(events, book after them)`.
+    struct Script {
+        units: std::collections::VecDeque<(Vec<Stamped>, Book)>,
+        book: Book,
+    }
+    impl Feed for Script {
+        fn next_events(&mut self) -> Result<Option<Vec<Stamped>>> {
+            Ok(self.units.pop_front().map(|(e, b)| {
+                self.book = b;
+                e
+            }))
+        }
+        fn book(&self) -> &Book {
+            &self.book
+        }
+        fn valid(&self) -> bool {
+            true
+        }
+        fn stats(&self) -> BTreeMap<String, u64> {
+            BTreeMap::new()
+        }
+    }
+    fn book(bid: f64, ask: f64) -> Book {
+        Book {
+            bids: [(99, bid)].into_iter().collect(),
+            asks: [(101, ask)].into_iter().collect(),
+        }
+    }
+    fn at(t: u64, delay: u64, event: Event) -> Stamped {
+        Stamped {
+            t,
+            rx: t + delay,
+            event,
+        }
+    }
+
+    /// Bid touch 3 lots for 1 s, then a sell trade of 1 lot at the touch
+    /// and a cancellation of 1 lot (the level falls by 2), then 1 lot for
+    /// 1 s. Ask touch 10 lots throughout, never traded.
+    #[test]
+    fn touch_statistics_give_the_front_and_back_queue_bounds() {
+        let units = vec![
+            (vec![at(1_000, 5, Event::Snapshot)], book(3.0, 10.0)),
+            (
+                vec![
+                    at(
+                        2_000,
+                        5,
+                        Event::Trade {
+                            price: 99,
+                            qty: 1.0,
+                            taker: -1,
+                            book_trade: true,
+                            snapshot: false,
+                        },
+                    ),
+                    at(2_000, 40, Event::Delta(1, 99, 1.0, 3.0)),
+                ],
+                book(1.0, 10.0),
+            ),
+            (
+                vec![at(3_000, 5, Event::Delta(-1, 101, 10.0, 10.0))],
+                book(1.0, 10.0),
+            ),
+        ];
+        let mut feed = Script {
+            units: units.into(),
+            book: Book::default(),
+        };
+        let options = QueueStatisticsOptions {
+            lot_quantity: 1.0,
+            ahead_lots: vec![0.0, 2.0, 5.0],
+            delay_knots_seconds: vec![0.0, 0.01],
+            recording: "script".into(),
+        };
+        let stats = queue_statistics(&mut feed, &options).unwrap();
+        let bid = &stats.sides[0];
+        assert_eq!(bid.exposure_seconds, 2.0);
+        assert_eq!(
+            (bid.traded_lots, bid.front_fills, bid.cancelled_lots),
+            (1.0, 1, 1.0)
+        );
+        // 3 lots → class 5 (rounded up) for 1 s, 1 lot → class 2 for 1 s.
+        assert_eq!(bid.class_seconds, vec![0.0, 1.0, 1.0]);
+        assert_eq!(bid.back.prior, vec![0.0, 0.5, 0.5]);
+        assert_eq!(bid.front.prior, vec![1.0, 0.0, 0.0]);
+        assert_eq!(bid.back.allocation, CancelAllocation::Back);
+        assert_eq!(bid.front.allocation, CancelAllocation::Front);
+        assert_eq!(bid.back.traded_lots_per_second, 0.5);
+        assert_eq!(bid.back.cancelled_lots_per_second, 0.5);
+        bid.back.validate().unwrap();
+        bid.front.validate().unwrap();
+        let ask = &stats.sides[1];
+        assert_eq!(ask.class_seconds, vec![0.0, 0.0, 2.0]);
+        assert_eq!(ask.beyond_last_class_seconds, 2.0);
+        assert_eq!(ask.front_fills, 0);
+        // Delays 5 ms (two frames) and 40 ms (one), each + 0.5 ms for the
+        // millisecond resolution: every law is a prior with a tail no
+        // lighter than its first segment.
+        assert_eq!((stats.delay_samples, stats.negative_delays), (3, 0));
+        let h = &stats.delays.notification.hazard;
+        assert!(h.log_rates[1] <= h.log_rates[0]);
+        assert!(matches!(
+            stats.delays.place_effective.source,
+            LawSource::ConservativePrior { .. }
+        ));
+        // Segment 0 (0, 10 ms]: 2 events over 2 * 5.5 + 10 ms; segment 1:
+        // 1 event over 30.5 ms.
+        let r0: f64 = 2.0 / (2.0 * 0.0055 + 0.01);
+        let r1: f64 = 1.0 / 0.0305;
+        assert!((h.log_rates[0] - r0.ln()).abs() < 1e-9);
+        assert!((h.log_rates[1] - r1.ln()).abs() < 1e-9);
     }
 }
