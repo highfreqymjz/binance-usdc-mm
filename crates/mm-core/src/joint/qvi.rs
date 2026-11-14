@@ -2388,8 +2388,18 @@ impl ValueFunction {
         };
         let epsilon = gate
             .value_bound
-            .zip(restricted.map(|(_, _, b)| b))
-            .map(|(v, w)| v + w);
+            .zip(restricted)
+            .and_then(|(v, (wfn, _, w))| {
+                // The paired advantage is certified only where both value
+                // functions' state-truncation budgets cover this state. A known
+                // scalar total alone does not extend a certificate beyond its
+                // declared exit-probability domain.
+                if !self.error.covers(time, state) || !wfn.error.covers(time, state) {
+                    return None;
+                }
+                let paired = v + w;
+                paired.is_finite().then_some(paired)
+            });
         // Highest supported candidate (the baseline wins ties); a
         // risk-increasing one only when `admit(name, value)` passes it.
         // Returns the index, its value and whether it adds risk.
@@ -2430,7 +2440,6 @@ impl ValueFunction {
                     && name != gate.baseline
                     && (gate.increases_risk)(&name)?
                     && value - w - e > 0.0
-                    && self.error.covers(time, state)
                 {
                     admitted.insert(name);
                 }
