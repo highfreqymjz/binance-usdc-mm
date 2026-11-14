@@ -395,7 +395,7 @@ impl<R: std::io::Read> std::io::Read for Hashed<R> {
     }
 }
 
-/// Convert a recorded [`Dataset`] into an [`observed_training::Request`]
+/// Convert a recorded [`Dataset`] into an [`mm_core::joint::observed_training::Request`]
 /// for offline fitting. The dataset's spec already names the features,
 /// observation rules, support domain and initial flow; this fills the model
 /// (from the spec's initial state), the rate fields (one per bound feature,
