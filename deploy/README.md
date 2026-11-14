@@ -1,8 +1,8 @@
 # Binance 公开只读采集部署
 
-这里只交付 Binance 公开行情 shadow/census，不交付私有账户、模型报价或实盘 watchdog。
+这里部署 Binance 公开行情 Recorder；不交付私有账户、真实订单权限或实盘 watchdog。独立 `exchange-connectors shadow` 是单独的 no-send QVI 入口，必须显式提供完整有效的 ModelRelease。标准完整联合模型发布包和目标主机验收仍未完成。
 
-`mm-shadow-run` 要求 `private=false`，没有 execution/control_socket/model_release，交易能力关闭。合成示例必须根据 Binance 实际 exchangeInfo 生成规则；不能直接启用账户或交易。
+`mm-shadow-run` 要求 `private=false`，没有 execution、control_socket 或任何模型发布配置，交易能力关闭；它只是 Recorder。`shadow` 命令由 Core 独立检查 `model_release_file` 的 SHA-256 和大小上限，并且拒绝缺少完整 ModelRelease 的启动。合成示例必须根据 Binance 实际 exchangeInfo 生成规则；不能直接启用账户或交易。
 
 ## 安装
 

@@ -1297,6 +1297,11 @@ pub(crate) fn run_stoppable(
             "Decision Shadow requires private=false and no execution or control socket".into(),
         );
     }
+    if decision_shadow && config.model_release.is_none() {
+        return Err(
+            "Decision Shadow requires a complete calibrated ModelRelease; use serve for public recording".into(),
+        );
+    }
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
     // checkpoint files, append Restart, create evidence WALs, or arm egress.
@@ -2408,14 +2413,13 @@ pub(crate) fn run_stoppable(
                     "candidate_plan": proposal.plan,
                     "send_authorized": false,
                 });
-                if let Ok(detail) = serde_json::to_string(&diagnostic) {
-                    runlog.emit(
-                        Log::new(Category::Model, Reason::DecisionShadowEvaluated)
-                            .wal_seq(engine.state().sequence)
-                            .hash(&proposal.artifact_hash)
-                            .detail(&detail),
-                    );
-                }
+                runlog.emit(
+                    Log::new(Category::Model, Reason::DecisionShadowEvaluated)
+                        .wal_seq(engine.state().sequence)
+                        .hash(&proposal.artifact_hash)
+                        .detail("no-send QVI candidate")
+                        .diagnostic(diagnostic),
+                );
             }
             alert_watch.observe(&alerts, engine.state());
             latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);

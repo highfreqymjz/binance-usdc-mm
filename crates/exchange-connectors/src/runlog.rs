@@ -569,6 +569,10 @@ pub struct Entry {
     /// Public SHA-256 hex digest (e.g. config hash); never free text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
+    /// Bounded structured diagnostics. Set only for an explicit no-send model
+    /// decision trace; arbitrary log detail remains redacted and short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<serde_json::Value>,
 }
 
 /// Builder for an event; `detail` is always redacted.
@@ -583,6 +587,7 @@ pub struct Event {
     values: Vec<(&'static str, i128)>,
     detail: Option<String>,
     hash: Option<String>,
+    diagnostic: Option<serde_json::Value>,
 }
 impl Event {
     pub fn new(category: Category, reason: Reason) -> Self {
@@ -597,6 +602,7 @@ impl Event {
             values: Vec::new(),
             detail: None,
             hash: None,
+            diagnostic: None,
         }
     }
     /// Accepts only a 64-char lowercase hex digest; anything else is dropped.
@@ -640,6 +646,16 @@ impl Event {
     }
     pub fn detail(mut self, text: &str) -> Self {
         self.detail = Some(redact(text));
+        self
+    }
+    pub fn diagnostic(mut self, value: serde_json::Value) -> Self {
+        if self.category == Category::Model && self.reason == Reason::DecisionShadowEvaluated {
+            let bounded =
+                serde_json::to_vec(&value).is_ok_and(|encoded| encoded.len() <= 16 * 1024);
+            if bounded {
+                self.diagnostic = Some(value);
+            }
+        }
         self
     }
 }
@@ -776,6 +792,7 @@ impl RunLog {
                 .collect(),
             detail: event.detail,
             hash: event.hash,
+            diagnostic: event.diagnostic,
         };
         if tx.try_send(Message::Entry(entry)).is_err() {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
@@ -988,6 +1005,7 @@ impl Writer {
                 .collect(),
                 detail: None,
                 hash: None,
+                diagnostic: None,
             };
             self.last_dropped = dropped;
             self.write_entry(&entry);

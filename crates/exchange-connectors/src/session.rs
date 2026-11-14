@@ -152,11 +152,34 @@ impl Session {
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
     pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
+        self.configure_model_inner(engine, release, true)
+    }
+
+    /// Install a deliberately synthetic release for connector state-machine
+    /// tests. This entry point is absent from optimized production builds and
+    /// is never reachable from service configuration or CLI input.
+    #[cfg(debug_assertions)]
+    pub fn configure_model_for_test(
+        &mut self,
+        engine: &mut Engine,
+        release: ModelRelease,
+    ) -> Result<()> {
+        self.configure_model_inner(engine, release, false)
+    }
+
+    fn configure_model_inner(
+        &mut self,
+        engine: &mut Engine,
+        release: ModelRelease,
+        production_admission: bool,
+    ) -> Result<()> {
         release.validate()?;
         // Reject an incomplete release before it can ever gate a production
         // decision. Startup fails closed; it does not silently install a
         // reduced model or claim that a Recorder is a Decision Shadow.
-        Self::reject_incomplete_release(&release)?;
+        if production_admission {
+            Self::reject_incomplete_release(&release)?;
+        }
         if release.artifact.contract_hash.as_ref()
             != Some(&mm_core::joint::controller::fingerprint(
                 &engine.state().config.contract,
@@ -205,6 +228,17 @@ impl Session {
         if release.program.memory.is_empty() {
             return Err("refusing incomplete release: program.memory is empty; QR-Hawkes memory is required".into());
         }
+        let (has_hawkes, has_queue_belief) = Self::release_has_joint_components(&release.program);
+        if !has_hawkes {
+            return Err(
+                "refusing incomplete release: observation law has no QR-Hawkes mark term".into(),
+            );
+        }
+        if !has_queue_belief {
+            return Err(
+                "refusing incomplete release: observation law has no queue-belief term".into(),
+            );
+        }
         if release
             .program
             .execution
@@ -250,6 +284,64 @@ impl Session {
         }
 
         Ok(())
+    }
+
+    fn release_has_joint_components(program: &mm_core::joint::compile::Program) -> (bool, bool) {
+        use mm_core::joint::belief_qvi::{Affine, Nonlinear};
+        fn visit(value: &Affine, hawkes: &mut bool, queue: &mut bool) {
+            for term in &value.nonlinear {
+                match term {
+                    Nonlinear::Queue { .. } => *queue = true,
+                    Nonlinear::HawkesMark { .. } => *hawkes = true,
+                    Nonlinear::Product { left, right }
+                    | Nonlinear::Quotient {
+                        numerator: left,
+                        denominator: right,
+                    } => {
+                        visit(left, hawkes, queue);
+                        visit(right, hawkes, queue);
+                    }
+                    Nonlinear::Hazard { features, .. } => {
+                        for feature in features {
+                            visit(feature, hawkes, queue);
+                        }
+                    }
+                    Nonlinear::Exponential { field, .. } | Nonlinear::Logistic { field, .. } => {
+                        visit(field, hawkes, queue)
+                    }
+                }
+            }
+        }
+        fn visit_matrix(matrix: &[Vec<Affine>], hawkes: &mut bool, queue: &mut bool) {
+            for value in matrix.iter().flatten() {
+                visit(value, hawkes, queue);
+            }
+        }
+        let mut hawkes = false;
+        let mut queue = false;
+        for mode in &program.modes {
+            for flow in &mode.flows {
+                for matrix in [&flow.hidden_rates, &flow.hidden_wealth] {
+                    visit_matrix(matrix, &mut hawkes, &mut queue);
+                }
+                for vector in [&flow.drift, &flow.variance, &flow.wealth_rate] {
+                    for value in vector {
+                        visit(value, &mut hawkes, &mut queue);
+                    }
+                }
+                for observation in &flow.observations {
+                    visit_matrix(&observation.kernel, &mut hawkes, &mut queue);
+                    visit_matrix(&observation.wealth, &mut hawkes, &mut queue);
+                }
+                if let Some(scheduled) = &flow.scheduled {
+                    for observation in &scheduled.observations {
+                        visit_matrix(&observation.kernel, &mut hawkes, &mut queue);
+                        visit_matrix(&observation.wealth, &mut hawkes, &mut queue);
+                    }
+                }
+            }
+        }
+        (hawkes, queue)
     }
     /// Binance: the private transport is up.
     pub fn private_ready(&self) -> bool {
