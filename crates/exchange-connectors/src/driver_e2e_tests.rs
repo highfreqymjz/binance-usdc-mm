@@ -1011,10 +1011,9 @@ fn e2e_fault_deadman_receipt_after_the_delivery_budget_is_lost_not_armed_unverif
 /// deadline (FINAL_SYSTEM_DESIGN 15.6.1), the mark-dependent checks being
 /// made at the latest mark. With ticker, trade and mark frames every 50 ms
 /// a renewal goes out once per interval, recovery completes within its
-/// time bound and the run stops cleanly. (The name is kept from when it
-/// was an ignored known-defect test.) Loopback, unverified live.
+/// time bound and the run stops cleanly. Loopback, unverified live.
 #[test]
-fn e2e_known_defect_market_frames_starve_deadman_renewals_unverified_live() {
+fn e2e_dense_market_frames_do_not_starve_deadman_renewals_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
     venue.state.lock().unwrap().ticker_every_ms = 50;
@@ -1288,8 +1287,8 @@ fn evidence(finished: &Finished) -> Vec<serde_json::Value> {
 /// (`signals::requested`, passed as `stop_requested` exactly as
 /// `run_claimed` does), ends the run through the controlled stop: no
 /// order write after the request, and a clean `Stopped` record last in the
-/// evidence WAL. Emergency-only (no resting order to cancel; see the
-/// blocked scenario 3). Loopback, not verified against the live venue.
+/// evidence WAL. Emergency-only, with no resting order to cancel. Loopback,
+/// not verified against the live venue.
 fn stops_cleanly(by_file: bool) {
     let dir = tempfile::tempdir().unwrap();
     let venue = Binance::start(INITIAL_WALLET);
@@ -3087,13 +3086,10 @@ fn e2e_fault_listen_key_keepalive_failure_reconnects_with_a_new_key_unverified_l
 
 /// A decided bid on the double's normal cadence (depth every 50 ms,
 /// ticker, trade and mark every second, pongs every 500 ms on each
-/// connection; no quiet bursts) reaches the venue. Formerly ignored as a
-/// known issue: every ingress record revoked an order write that had not
-/// reached its socket (`Driver::invalidate_pending` per record), and in a
-/// debug build the worker reached the socket 4.6 ms after its dispatch
-/// started, so a frame queued meanwhile revoked it. A frame alone no longer
-/// revokes it: after each committed batch the unsent write is checked once
-/// against the latest committed state (`Driver::revalidate_pending`).
+/// connection; no quiet bursts) reaches the venue. A frame alone does not
+/// revoke a pending write: after each committed batch the unsent write is
+/// checked once against the latest committed state
+/// (`Driver::revalidate_pending`).
 /// Loopback, not verified against the live venue.
 #[test]
 fn e2e_dense_frames_do_not_revoke_a_decided_bid_unverified_live() {
