@@ -552,16 +552,17 @@ pub fn mid2(book: &mm_core::facts::Book) -> Option<i64> {
     Some(b + a)
 }
 
-/// Close `position` by sweeping `book` with the taker fee; money atoms
-/// received (negative: paid), and whether the visible depth covered it.
+/// Close `position` by sweeping `book` with the taker fee. Returns `None` when
+/// visible depth cannot resolve the full position; never extrapolates missing
+/// depth from the last visible price.
 pub fn liquidation(
     book: &mm_core::facts::Book,
     contract: &ContractSpec,
     position: i64,
     taker: i64,
-) -> Result<(i128, bool)> {
+) -> Result<Option<i128>> {
     if position == 0 {
-        return Ok((0, true));
+        return Ok(Some(0));
     }
     if position % contract.lot_atoms != 0 {
         return Err("simulated position is not aligned to contract lot".into());
@@ -574,7 +575,6 @@ pub fn liquidation(
     };
     let mut left = position.abs();
     let mut cash = 0i128;
-    let mut last = None;
     for (p, q) in levels {
         let take = left.min(q);
         if p % contract.tick_atoms != 0 || take % contract.lot_atoms != 0 {
@@ -587,20 +587,11 @@ pub fn liquidation(
         let rounded_fee = if residual > 0 { fee + 1 } else { fee };
         cash += -i128::from(side) * notional - rounded_fee;
         left -= take;
-        last = Some(p);
         if left == 0 {
-            return Ok((cash, true));
+            return Ok(Some(cash));
         }
     }
-    let p = last.unwrap_or(0);
-    if p % contract.tick_atoms != 0 || left % contract.lot_atoms != 0 {
-        return Err("book depth is not aligned to contract tick/lot".into());
-    }
-    let notional = contract.notional(p / contract.tick_atoms, left / contract.lot_atoms)?;
-    let (fee, residual) = rate_amount(notional, taker, contract.money_decimals)?;
-    let rounded_fee = if residual > 0 { fee + 1 } else { fee };
-    cash += -i128::from(side) * notional - rounded_fee;
-    Ok((cash, false))
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -746,9 +737,9 @@ mod tests {
             multiplier_numerator: 1,
             multiplier_denominator: 1,
         };
-        let (cash, covered) = liquidation(&book(), &contract, 2, 4000).unwrap();
-        assert!(covered);
+        let cash = liquidation(&book(), &contract, 2, 4000).unwrap();
+        assert!(cash.is_some());
         // 2 x 9900 received, fee ceil(19800 * 4000 / 1e7) = 8.
-        assert_eq!(cash, 19_800 - 8);
+        assert_eq!(cash, Some(19_800 - 8));
     }
 }

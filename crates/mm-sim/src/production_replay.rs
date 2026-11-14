@@ -1317,21 +1317,29 @@ pub fn run(
         tracker.observe(last_t, &run.venue, m2, lot, usdc)?;
         *tracker.time_at.entry(tracker.last_pos).or_default() += last_t - tracker.last_t;
         let before = run.venue.wealth(m2)?.unwrap_or(0);
-        let (close, covered) = liquidation(
+        let close = liquidation(
             &close_book,
             &contract,
             run.venue.position(),
             options.taker_fee_millibp,
         )?;
-        let marked_close = close
-            + contract.notional_atoms(
-                i128::from(m2.unwrap_or(0)),
-                i128::from(run.venue.position()),
-            )? / -2;
-        let resolved_close = covered.then_some(marked_close);
-        let net = covered
-            .then(|| run.venue.cash().map(|cash| cash + close))
-            .transpose()?;
+        let close_covered = close.is_some();
+        let (resolved_close, net) = match close {
+            Some(close) => {
+                let marked_close = close
+                    + contract.notional_atoms(
+                        i128::from(m2.unwrap_or(0)),
+                        i128::from(run.venue.position()),
+                    )? / -2;
+                let net = run
+                    .venue
+                    .cash()?
+                    .checked_add(close)
+                    .ok_or("simulated net cash overflow")?;
+                (Some(marked_close), Some(net))
+            }
+            None => (None, None),
+        };
         let mut mark_blocks = tracker.blocks.clone();
         let mark_tail = (before - tracker.last_wealth) as f64 / usdc;
         if let Some(b) = mark_blocks.last_mut() {
@@ -1374,7 +1382,7 @@ pub fn run(
             net_usdc: net.map(|value| value as f64 / usdc),
             net_before_close_usdc: before as f64 / usdc,
             close_usdc: resolved_close.map(|value| value as f64 / usdc),
-            close_covered: covered,
+            close_covered,
             fees_usdc: run.venue.fees_fine()? as f64 / 1e18,
             maker_fills: run.venue.maker_fills,
             taker_fills: run.venue.taker_fills,
