@@ -309,7 +309,7 @@ pub struct LiftInput {
     /// Base label of private batches.
     pub private_base: String,
     /// Base labels of steps into or out of a post the kernel holds
-    /// (`Orphan(Post, Waiting)`): every label, as the kernel's own checks
+    /// (`SideState::Held`): every label, as the kernel's own checks
     /// can follow any batch or none.
     pub held_post_bases: Vec<String>,
     /// Flow id of the edge wealth attachments.
@@ -574,7 +574,6 @@ pub fn lift(
                 admin,
                 &front_fill(*side)?,
                 &constant,
-                input.order_lots,
             );
             let edge_axis = input
                 .edge_axes
@@ -717,10 +716,9 @@ fn side_steps(
     admin: f64,
     front_fill: &Affine,
     constant: &dyn Fn(f64) -> Affine,
-    order_lots: i64,
 ) -> Vec<Step> {
-    use CommandKind::{Cancel, Post};
-    use CommandStatus::{Attempted, Prepared, Waiting};
+    use CommandKind::Cancel;
+    use CommandStatus::{Attempted, Prepared};
     let mut out = Vec::new();
     let mut push = |from, to, next, rate: Affine, filled, held| {
         out.push(Step {
@@ -735,13 +733,13 @@ fn side_steps(
     let classes = queue.ahead_lots.len();
     match state {
         SideState::Empty => {}
-        SideState::Orphan(Post, Waiting) => {
+        SideState::Held { total_lots } => {
             // Released by the kernel, or abandoned when it expires.
             push(
                 Latent::Idle,
                 Latent::Idle,
                 Some(SideState::Order {
-                    total_lots: order_lots,
+                    total_lots,
                     filled_lots: 0,
                     pending: OrderPending::Place(Prepared),
                 }),
@@ -830,7 +828,7 @@ fn side_steps(
                     push(
                         Latent::Idle,
                         Latent::Idle,
-                        Some(SideState::Orphan(Post, Waiting)),
+                        Some(SideState::Held { total_lots }),
                         constant(admin),
                         0,
                         true,
