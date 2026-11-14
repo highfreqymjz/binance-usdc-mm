@@ -144,13 +144,7 @@ fn state_command(b: &Binding, action: Action) -> (State, Command) {
 }
 fn adapter(venue: Venue) -> MarketAdapter {
     let b = binding(venue);
-    MarketAdapter::new(
-        venue,
-        b.contract.identity.clone(),
-        b.contract.units().clone(),
-        100,
-    )
-    .unwrap()
+    MarketAdapter::new(venue, b.contract.identity.clone(), *b.contract.units(), 100).unwrap()
 }
 #[test]
 fn url_encoding_preserves_signed_bytes() {
@@ -209,44 +203,40 @@ fn persisted_binding_prevents_cross_environment_wal_reuse() {
 }
 #[test]
 fn post_mapping_converts_ticks_lots_and_preserves_post_only() {
-    for venue in [Venue::Binance] {
-        let b = binding(venue);
-        let (s, c) = state_command(
-            &b,
-            Action::Post {
-                key: OrderKey {
-                    id: 1,
-                    generation: 0,
-                },
-                side: 1,
-                price: 200,
-                lots: 125,
+    let b = binding(Venue::Binance);
+    let (s, c) = state_command(
+        &b,
+        Action::Post {
+            key: OrderKey {
+                id: 1,
+                generation: 0,
             },
-        );
-        let w = prepare(&b, &s, &c).unwrap();
+            side: 1,
+            price: 200,
+            lots: 125,
+        },
+    );
+    let w = prepare(&b, &s, &c).unwrap();
 
-        assert_eq!(w.parameters["timeInForce"], "GTX");
-        assert_eq!(w.parameters["quantity"], "0.125");
-        assert_eq!(w.parameters["price"], "100.0");
-    }
+    assert_eq!(w.parameters["timeInForce"], "GTX");
+    assert_eq!(w.parameters["quantity"], "0.125");
+    assert_eq!(w.parameters["price"], "100.0");
 }
 #[test]
 fn cancel_targets_stable_order_identity() {
-    for venue in [Venue::Binance] {
-        let b = binding(venue);
-        let (s, c) = state_command(
-            &b,
-            Action::Cancel {
-                key: OrderKey {
-                    id: 42,
-                    generation: 3,
-                },
+    let b = binding(Venue::Binance);
+    let (s, c) = state_command(
+        &b,
+        Action::Cancel {
+            key: OrderKey {
+                id: 42,
+                generation: 3,
             },
-        );
-        let w = prepare(&b, &s, &c).unwrap();
-        assert_eq!(w.parameters["origClientOrderId"], b.client_id(42).unwrap());
-        assert!(!w.parameters.contains_key("price"));
-    }
+        },
+    );
+    let w = prepare(&b, &s, &c).unwrap();
+    assert_eq!(w.parameters["origClientOrderId"], b.client_id(42).unwrap());
+    assert!(!w.parameters.contains_key("price"));
 }
 #[test]
 fn unsupported_reduce_and_changed_intent_are_rejected() {
@@ -287,46 +277,45 @@ fn foreign_contract_is_rejected() {
 fn cli_replay_preserves_raw_hashes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let t = tempfile::tempdir().unwrap();
-    for (venue, symbol) in [("binance", "BTCUSDC")] {
-        let examples = "examples";
-        let out = t.path().join(format!("{venue}.ndjson"));
-        let run = || {
-            std::process::Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
-                .current_dir(&root)
-                .args([
-                    "--venue",
-                    venue,
-                    "--symbol",
-                    symbol,
-                    "replay",
-                    "--input",
-                    &format!("{examples}/{venue}-connection.ndjson"),
-                    "--binding",
-                    &format!("{examples}/{venue}-connection.json"),
-                    "--output",
-                ])
-                .arg(&out)
-                .output()
-                .unwrap()
-        };
-        assert!(run().status.success());
-        let output = std::fs::read_to_string(&out).unwrap();
-        let frames: Vec<serde_json::Value> = output
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(frames.len(), 2);
-        let input =
-            std::fs::read_to_string(root.join(format!("{examples}/{venue}-connection.ndjson")))
-                .unwrap();
-        let first: serde_json::Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
-        assert_eq!(
-            frames[0]["evidence_hash"],
-            hash(first["raw"].as_str().unwrap().as_bytes())
-        );
-        assert!(!run().status.success()); // never overwrite existing archives
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), output);
-    }
+    let venue = "binance";
+    let symbol = "BTCUSDC";
+    let examples = "examples";
+    let out = t.path().join(format!("{venue}.ndjson"));
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
+            .current_dir(&root)
+            .args([
+                "--venue",
+                venue,
+                "--symbol",
+                symbol,
+                "replay",
+                "--input",
+                &format!("{examples}/{venue}-connection.ndjson"),
+                "--binding",
+                &format!("{examples}/{venue}-connection.json"),
+                "--output",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    let output = std::fs::read_to_string(&out).unwrap();
+    let frames: Vec<serde_json::Value> = output
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    let input = std::fs::read_to_string(root.join(format!("{examples}/{venue}-connection.ndjson")))
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        frames[0]["evidence_hash"],
+        hash(first["raw"].as_str().unwrap().as_bytes())
+    );
+    assert!(!run().status.success()); // never overwrite existing archives
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), output);
 }
 #[test]
 fn credential_validation_and_subscription_redaction_boundary() {
@@ -805,35 +794,34 @@ fn recovery_requires_observed_private_watermark_even_on_fresh_session() {
 #[test]
 fn venue_adapter_queries_are_pure_and_bound_to_the_transport_environment() {
     let registry = exchange_connectors::registry::default_registry();
-    for venue in [Venue::Binance] {
-        let b = binding(venue);
-        let adapter = registry.get(venue.name()).unwrap();
-        assert_eq!(adapter.key(), venue.name());
-        let client = rest::Client::new(
-            venue,
-            Environment::Demo,
-            std::time::Duration::from_secs(1),
-            4096,
-        )
+    let venue = Venue::Binance;
+    let b = binding(venue);
+    let adapter = registry.get(venue.name()).unwrap();
+    assert_eq!(adapter.key(), venue.name());
+    let client = rest::Client::new(
+        venue,
+        Environment::Demo,
+        std::time::Duration::from_secs(1),
+        4096,
+    )
+    .unwrap();
+    let (wire, private) = adapter
+        .query_request(&b, &client, rest::Query::Account, None)
         .unwrap();
-        let (wire, private) = adapter
-            .query_request(&b, &client, rest::Query::Account, None)
-            .unwrap();
-        assert!(private);
-        assert!(!wire.path.is_empty());
-        let wrong = rest::Client::new(
-            venue,
-            Environment::Live,
-            std::time::Duration::from_secs(1),
-            4096,
-        )
-        .unwrap();
-        assert!(
-            adapter
-                .query_request(&b, &wrong, rest::Query::Account, None)
-                .is_err()
-        );
-    }
+    assert!(private);
+    assert!(!wire.path.is_empty());
+    let wrong = rest::Client::new(
+        venue,
+        Environment::Live,
+        std::time::Duration::from_secs(1),
+        4096,
+    )
+    .unwrap();
+    assert!(
+        adapter
+            .query_request(&b, &wrong, rest::Query::Account, None)
+            .is_err()
+    );
 }
 
 #[test]
