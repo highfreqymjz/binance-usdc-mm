@@ -201,7 +201,8 @@ fn the_reference_strategy_plays_the_solved_policy() {
         venue_time: SimTime(start),
         bids: vec![(99, 5)],
         asks: vec![(101, 5)],
-    }).unwrap();
+    })
+    .unwrap();
     o.now = SimTime(start + 49 * interval);
     o.position = 2;
     assert_eq!(

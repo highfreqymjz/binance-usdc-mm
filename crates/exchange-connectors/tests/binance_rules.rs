@@ -88,9 +88,12 @@ fn documented_filters_compile_to_the_bound_grid() {
 #[test]
 fn maximum_orders_may_not_exceed_the_documented_max_num_orders() {
     let info = exchange_info();
-    let spec =
-        exchange_connectors::protocol::metadata::compile(&serde_json::to_vec(&info).unwrap(), "BTCUSDC", 1)
-            .unwrap();
+    let spec = exchange_connectors::protocol::metadata::compile(
+        &serde_json::to_vec(&info).unwrap(),
+        "BTCUSDC",
+        1,
+    )
+    .unwrap();
     assert_eq!(spec.max_num_orders, Some(200));
     assert!(
         !spec

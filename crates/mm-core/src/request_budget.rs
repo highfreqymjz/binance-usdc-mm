@@ -1,9 +1,9 @@
 //! Shared venue request accounting. Inputs are versioned capability costs and
 //! bounded server accounting-time intervals, never strategy estimates.
 //! No transport retries, credentials or runtime state mutations live here.
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use crate::Result;
 pub type Costs = BTreeMap<String, u64>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limit {

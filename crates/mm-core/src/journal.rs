@@ -10,6 +10,7 @@
 //! header naming the first sequence and previous hash (a chain may start
 //! after a checkpoint), `previous_hash` is 64 lowercase hex digits. V1
 //! journals are still read, resumed and appended to in V1.
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,7 +20,6 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use crate::Result;
 const MAGIC: &[u8; 8] = b"BMMWAL01";
 const MAGIC_V2: &[u8; 8] = b"BMMWAL02";
 /// On-disk record format of one journal (see the module documentation).

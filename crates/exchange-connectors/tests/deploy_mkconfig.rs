@@ -63,8 +63,12 @@ fn ticks_that_are_not_powers_of_ten_give_the_grid_the_service_checks() {
     // Synthetic Binance rule variations verify exact decimal-grid conversion.
     let t = tempfile::tempdir().unwrap();
     let baseline: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(root().join("crates/exchange-connectors/tests/fixtures/binance/exchangeInfo.json")).unwrap(),
-    ).unwrap();
+        &std::fs::read(
+            root().join("crates/exchange-connectors/tests/fixtures/binance/exchangeInfo.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     for (tick, minimum, maximum, decimals, atoms) in [
         ("0.5", "0.5", "1000000.0", 1u8, 5i64),
         ("25", "25", "1000000", 0, 25),

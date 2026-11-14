@@ -15,7 +15,11 @@ pub struct Units {
 }
 impl Units {
     pub fn validate(&self) -> super::Result<()> {
-        if self.tick <= 0 || self.lot <= 0 || self.price_decimals > 18 || self.quantity_decimals > 18 {
+        if self.tick <= 0
+            || self.lot <= 0
+            || self.price_decimals > 18
+            || self.quantity_decimals > 18
+        {
             return Err("invalid units".into());
         }
         Ok(())
@@ -77,7 +81,11 @@ impl LimitRules {
         Ok(())
     }
     /// Legal integer lot count interval at a price. No amount buckets or equity fractions.
-    pub fn quantity_domain(&self, price: i64, reduce_only: bool) -> super::Result<Option<(i64, i64)>> {
+    pub fn quantity_domain(
+        &self,
+        price: i64,
+        reduce_only: bool,
+    ) -> super::Result<Option<(i64, i64)>> {
         self.validate()?;
         if price <= 0
             || price % self.units.tick != 0
@@ -143,14 +151,24 @@ impl PriceBand {
             return Err("invalid price band check".into());
         }
         let one = 10i128.pow(u32::from(self.multiplier_decimals));
-        let quoted = i128::from(price).checked_mul(one).and_then(|x| x.checked_mul(BP)).ok_or("price band overflow")?;
+        let quoted = i128::from(price)
+            .checked_mul(one)
+            .and_then(|x| x.checked_mul(BP))
+            .ok_or("price band overflow")?;
         let (multiplier, factor) = if side > 0 {
             (self.multiplier_up, BP - margin)
         } else {
             (self.multiplier_down, BP + margin)
         };
-        let bound = i128::from(mark).checked_mul(i128::from(multiplier)).and_then(|x| x.checked_mul(factor)).ok_or("price band overflow")?;
-        Ok(if side > 0 { quoted <= bound } else { quoted >= bound })
+        let bound = i128::from(mark)
+            .checked_mul(i128::from(multiplier))
+            .and_then(|x| x.checked_mul(factor))
+            .ok_or("price band overflow")?;
+        Ok(if side > 0 {
+            quoted <= bound
+        } else {
+            quoted >= bound
+        })
     }
 }
 

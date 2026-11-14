@@ -61,7 +61,10 @@ fn fee_rates_require_the_canonical_millibp_unit() {
     let written = serde_json::to_value(&canonical).unwrap();
     assert_eq!(written["maker_fee_millibp"], json!(0));
     assert!(written.get("maker_fee_bp").is_none());
-    assert_eq!(serde_json::from_value::<FeeSchedule>(written).unwrap(), canonical);
+    assert_eq!(
+        serde_json::from_value::<FeeSchedule>(written).unwrap(),
+        canonical
+    );
     assert!(wire(json!({"maker_fee_bp": 0, "taker_fee_bp": 5})).is_err());
 }
 

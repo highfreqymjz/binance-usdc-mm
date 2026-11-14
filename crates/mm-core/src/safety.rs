@@ -1,8 +1,8 @@
 //! Strategy-independent execution interlocks. All times are local monotonic
 //! milliseconds in one process epoch. Restart invalidates every health permit.
+use crate::Result;
 use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
-use crate::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

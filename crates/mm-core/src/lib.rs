@@ -2,7 +2,10 @@
 pub mod decimal;
 pub mod rules;
 pub type Result<T> = std::result::Result<T, String>;
-pub use crate::decimal::{scaled as atoms, scaled_wide as wide_atoms, scaled_wide_nearest as nearest_atoms, scaled, scaled_wide, scaled_wide_nearest, rounded_atoms, RESIDUAL_DECIMALS};
+pub use crate::decimal::{
+    RESIDUAL_DECIMALS, rounded_atoms, scaled as atoms, scaled, scaled_wide as wide_atoms,
+    scaled_wide, scaled_wide_nearest as nearest_atoms, scaled_wide_nearest,
+};
 pub use crate::rules::{LimitRules, PriceBand, Units, Units as CoreUnits};
 pub mod checkpoint;
 pub mod contracts;

@@ -153,8 +153,14 @@ impl Venue {
         };
         let levels = i64::try_from(config.levels).map_err(|_| "venue level count overflow")?;
         for i in 0..levels {
-            let bid = config.best_bid.checked_sub(i).ok_or("venue bid price overflow")?;
-            let ask = config.best_ask.checked_add(i).ok_or("venue ask price overflow")?;
+            let bid = config
+                .best_bid
+                .checked_sub(i)
+                .ok_or("venue bid price overflow")?;
+            let ask = config
+                .best_ask
+                .checked_add(i)
+                .ok_or("venue ask price overflow")?;
             venue.seed(Side::Bid, bid, config.lots_per_level)?;
             venue.seed(Side::Ask, ask, config.lots_per_level)?;
         }

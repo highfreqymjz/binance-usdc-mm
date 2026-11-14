@@ -1017,7 +1017,11 @@ fn model_tool_builds_diagnostic_and_refuses_overwrite_or_oversized_input() {
     );
     assert_eq!(std::fs::read(&artifact).unwrap(), original);
     let refused = directory.join("oversized.json");
-    assert!(!run("compile-diagnostic", &program, &refused, "16").status.success());
+    assert!(
+        !run("compile-diagnostic", &program, &refused, "16")
+            .status
+            .success()
+    );
     assert!(!refused.exists());
     #[cfg(unix)]
     {

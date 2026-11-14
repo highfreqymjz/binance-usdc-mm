@@ -1,7 +1,7 @@
 //! Exact self-financing economic ledger, NOT the exchange wallet or margin balance.
+use crate::Result;
 use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
-use crate::Result;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trade {
     pub symbol: String,

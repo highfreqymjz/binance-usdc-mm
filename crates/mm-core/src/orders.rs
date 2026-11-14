@@ -1,7 +1,7 @@
 //! Command uncertainty is separate from exchange order facts.
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use crate::Result;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pending {
     None,

@@ -226,11 +226,7 @@ pub fn account(
     )
 }
 
-pub fn model(
-    state: &crate::engine::State,
-    ttl_ns: u64,
-    now_ns: u64,
-) -> crate::Result<FeedHealth> {
+pub fn model(state: &crate::engine::State, ttl_ns: u64, now_ns: u64) -> crate::Result<FeedHealth> {
     if let Some(reason) = state
         .model_fault
         .as_ref()
