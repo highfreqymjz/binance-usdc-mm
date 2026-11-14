@@ -102,7 +102,9 @@ fn setup(schema: Option<Schema>) -> (tempfile::TempDir, Engine, Session, ModelRe
         maximum_market_age_ns: 100_000_000,
         recovery: None,
         errors: serde_json::from_value(test_only_errors()).unwrap(),
-        observation_schema: schema,
+        observation_schema: schema.unwrap_or_else(|| {
+            serde_json::from_str(r#"{"version":"test-event-kind"}"#).unwrap()
+        }),
     }
     .build()
     .unwrap();
@@ -166,9 +168,9 @@ fn batches_of_the_same_types_but_different_volume_move_the_posterior_differently
     );
     // Without a schema the label is the fact type alone: the volume cannot
     // reach the posterior.
-    let legacy_small = posterior_after(None, "0.001");
-    let legacy_large = posterior_after(None, "0.005");
-    assert_eq!(legacy_small, legacy_large);
+    let coarse_small = posterior_after(None, "0.001");
+    let coarse_large = posterior_after(None, "0.005");
+    assert_eq!(coarse_small, coarse_large);
 }
 
 #[test]
