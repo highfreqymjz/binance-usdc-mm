@@ -10,11 +10,11 @@ use crate::{
 };
 use mm_core::{
     contracts::{self, ModelRecovery, ModelRelease, SupportDomain},
-    observation,
     engine::{CommandStatus, Engine, Event, Receipt, Work},
     handoff::{MonotonicClock, Outcome},
     input::Frame,
     joint::control::Action,
+    observation,
     orders::Pending,
 };
 use serde::{Deserialize, Serialize};
