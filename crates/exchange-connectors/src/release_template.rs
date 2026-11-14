@@ -93,6 +93,9 @@ pub const ASK_EDGE: usize = 1;
 pub const RISK: usize = 2;
 pub const PRIVATE: &str = "private";
 pub const MARKET: &str = "market";
+/// Base label of public trade batches when the release carries the trade
+/// Hawkes memory ([`TradeHawkes`]); the other public batches stay `market`.
+pub const TRADE: &str = "trade";
 pub const FLOW: &str = "keep";
 const SIDES: [i8; 2] = [1, -1];
 
@@ -107,12 +110,41 @@ pub fn features() -> Vec<Feature> {
 }
 /// The bound features of a release built from `input`, in axis order
 /// after the posterior prefix.
-pub fn features_of(_input: &TemplateInput) -> Vec<Feature> {
-    features()
+pub fn features_of(input: &TemplateInput) -> Vec<Feature> {
+    let mut f = features();
+    if let Some(i) = &input.imbalance {
+        f.push(Feature::BookImbalanceBin {
+            edges_permille: i.edges_permille.clone(),
+        });
+    }
+    if input.hawkes.is_some() {
+        f.push(Feature::ObservedMemory {
+            channel: 0,
+            basis: 0,
+        });
+    }
+    if let Some(r) = &input.reference {
+        f.push(Feature::ReferenceDeviationBin {
+            edges_milliticks: r.edges_milliticks.clone(),
+            maximum_age_ms: r.maximum_age_ms,
+        });
+    }
+    f
 }
-/// Their observation rules.
-pub fn observation_of(_input: &TemplateInput) -> Vec<FeatureObservation> {
-    observation()
+/// Their observation rules: the bins are conditioned on the received book.
+pub fn observation_of(input: &TemplateInput) -> Vec<FeatureObservation> {
+    let mut o = observation();
+    if input.imbalance.is_some() {
+        o.push(FeatureObservation::Conditioned);
+    }
+    if input.hawkes.is_some() {
+        // The model propagates the memory (no received value).
+        o.push(FeatureObservation::Predicted { tolerance: 0.0 });
+    }
+    if input.reference.is_some() {
+        o.push(FeatureObservation::Conditioned);
+    }
+    o
 }
 /// The base release's observation rules.
 pub fn observation() -> Vec<FeatureObservation> {
@@ -198,6 +230,101 @@ pub struct TemplateInput {
     /// mode alone (every own-order transition observed at once).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<ExecutionInput>,
+    /// Book imbalance state axis: the bin of `observation::content`'s
+    /// top-of-book imbalance (`Feature::BookImbalanceBin`), and own fill
+    /// intensities by that bin ([`FillCell`]). Absent: no such axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imbalance: Option<ImbalanceInput>,
+    /// Fit the compressed trade Hawkes memory ([`TradeHawkes`]): one memory
+    /// axis, trades `trade` batches, and own fill intensities by memory
+    /// node ([`FillCell`]). Absent: no memory axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hawkes: Option<HawkesInput>,
+    /// USDT reference deviation state axis (`xdev`): the bin of the
+    /// reference mid minus this venue's mid (`Feature::ReferenceDeviationBin`,
+    /// the observation module's function online and in the export), with
+    /// its own jump chain and the official mark's drift conditional on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<ReferenceInput>,
+    /// Orders fill whole (`Catalog::whole_orders`): for orders of many lots
+    /// (the contract's minimum notional), the catalog keeps no partly
+    /// filled state and only inventories that are multiples of the order
+    /// size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_orders: bool,
+}
+/// Reference deviation bins: two edges (thousandths of a tick) give
+/// three bins; a quote older than `maximum_age_ms` (or none) is the middle
+/// bin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceInput {
+    pub edges_milliticks: Vec<i64>,
+    pub maximum_age_ms: u64,
+}
+/// The official mark's drift by reference deviation bin (ticks per
+/// second, training part): `drift[b] = sum of increments / time` over the
+/// mark sampled every `sampling_seconds` whose increment starts in bin b,
+/// `drift_se[b] = sqrt(mark variance / time in b)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReferenceFit {
+    pub chain: BinChain,
+    pub drift: Vec<f64>,
+    pub drift_se: Vec<f64>,
+    pub seconds: Vec<f64>,
+}
+/// How [`calibrate`] fits the trade memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HawkesInput {
+    /// Quantiles of the training path of the memory that become the axis
+    /// nodes after 0 (3 to 5 nodes in all).
+    pub node_quantiles: Vec<f64>,
+    pub mark_edges: Vec<i64>,
+    pub cap_multiple: f64,
+    pub execution_latency_seconds: f64,
+    pub options: mm_core::joint::numeric::FitOptions,
+}
+/// One univariate marked Hawkes law of the public trades of both sides
+/// pooled (`hawkes::Parameters` with one channel and one decay, fitted by
+/// `fitting::fit_hawkes`): intensity `baseline + excitation · h`, memory h
+/// in 1/s decaying at `beta` and jumping by `beta · g(q)` at a trade of q
+/// lots, `g(q) = q / (q + mark_scale)`. The model carries h as one axis
+/// (design 7.2 compression: the two sides' and the book events' memories
+/// are not kept apart) and jumps by `mean_jump = beta · E[g]` at a trade
+/// batch (the mark is not in the model). Own fills are not scaled by the
+/// trade intensity (that did not match the replay, fa56ca5): their
+/// intensity is fitted by memory node on the replay ([`FillCell`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradeHawkes {
+    pub baseline: f64,
+    pub excitation: f64,
+    pub beta: f64,
+    pub mark_scale: f64,
+    pub mean_jump: f64,
+    /// Training-part trades per second.
+    pub mean_rate: f64,
+    /// Memory axis nodes, 0 first.
+    pub axis: Vec<f64>,
+    pub fit: fitting::HawkesFit,
+}
+impl TradeHawkes {
+    /// `factor · (baseline + excitation · h)`.
+    fn intensity(&self, l: &Layout, factor: f64) -> Result<Affine> {
+        let axis = l.memory.ok_or("memory axis missing")?;
+        let mut a = l.c(factor * self.baseline);
+        a.coefficients[axis] = factor * self.excitation;
+        Ok(a)
+    }
+}
+/// Book imbalance bins: two edges (permille of `(bid − ask) / (bid + ask)`)
+/// give three bins, read for the bid as thin / mid / thick and for the ask
+/// as thick / mid / thin. The pipeline takes the edges from the estimate
+/// span's quantiles (`estimate-quantiles`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImbalanceInput {
+    pub edges_permille: Vec<i64>,
 }
 /// Execution hidden states (design 5.4, 6.1; `execution_lift`): the own
 /// orders' latent chain enters the program. The queue position has one
@@ -251,7 +378,11 @@ impl ExecutionInput {
             post_reject_probability: self.post_reject_probability,
             administrative_rate: input.own_transition_prior_rate,
             private_base: PRIVATE.into(),
-            held_post_bases: vec![PRIVATE.into(), MARKET.into(), String::new()],
+            held_post_bases: if input.hawkes.is_some() {
+                vec![PRIVATE.into(), MARKET.into(), TRADE.into(), String::new()]
+            } else {
+                vec![PRIVATE.into(), MARKET.into(), String::new()]
+            },
             flow: FLOW.into(),
             edge_axes: vec![],
             order_lots: input.order_lots[0],
@@ -261,17 +392,32 @@ impl ExecutionInput {
 }
 /// Axis positions of a release: the posterior prefix (`offset =
 /// hidden_states - 1` coordinates) first, then the bound features.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     pub offset: usize,
     pub dimension: usize,
+    /// Axis of the book imbalance bin.
+    pub imbalance: Option<usize>,
+    /// Axis of the trade memory and its nodes.
+    pub memory: Option<usize>,
+    pub memory_nodes: Vec<f64>,
+    /// Axis of the reference deviation bin.
+    pub reference: Option<usize>,
 }
 impl Layout {
-    pub fn new(hidden_states: usize, features: usize) -> Self {
+    pub fn new(hidden_states: usize, input: &TemplateInput) -> Self {
         let offset = hidden_states.saturating_sub(1);
+        let features = features_of(input);
+        let at = |want: &dyn Fn(&Feature) -> bool| {
+            features.iter().position(want).map(|i| offset + i)
+        };
         Self {
             offset,
-            dimension: offset + features,
+            dimension: offset + features.len(),
+            imbalance: at(&|f| matches!(f, Feature::BookImbalanceBin { .. })),
+            memory: at(&|f| matches!(f, Feature::ObservedMemory { .. })),
+            memory_nodes: vec![],
+            reference: at(&|f| matches!(f, Feature::ReferenceDeviationBin { .. })),
         }
     }
     pub fn bid(&self) -> usize {
@@ -318,6 +464,31 @@ pub struct FillLaw {
     pub behind_rate: Option<f64>,
     pub decay_per_tick: f64,
     pub join_edge: f64,
+    /// Join intensity by state cell (book imbalance bin): replaces
+    /// `join_rate` where given. Its logarithm is interpolated between the
+    /// cells by the Lagrange polynomial through the cell nodes (exact at
+    /// every node, the only points the bins take).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<FillCell>,
+}
+/// Replayed join orders of one state cell: `rate = (fills + 1) / (rest +
+/// 1 / pooled)`, one pseudo-fill at the pooled join rate (no cell is
+/// zero, a thin cell shrinks to the pooled rate).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FillCell {
+    pub imbalance_bin: Option<usize>,
+    /// Nearest memory node of the order at its go-live time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_node: Option<usize>,
+    pub fills: u64,
+    pub rest_seconds: f64,
+    pub rate: f64,
+}
+impl FillLaw {
+    /// Largest intensity over the cells (or the join rate).
+    fn largest_join_rate(&self) -> f64 {
+        self.cells.iter().map(|c| c.rate).fold(self.join_rate, f64::max)
+    }
 }
 /// The fill laws of orders of `lots`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -350,6 +521,13 @@ pub struct Fitted {
     pub fill: Vec<SizeFill>,
     /// Close cost per lot by inventory size (see `EdgeAccounting`).
     pub close_ticks: Vec<CloseCost>,
+    /// Jump chain of the book imbalance bin (fitted on the dataset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imbalance: Option<BinChain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hawkes: Option<TradeHawkes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<ReferenceFit>,
 }
 
 fn side_state(mode: &CatalogMode, side: i8) -> SideState {
@@ -468,13 +646,132 @@ fn side_successors(state: SideState, partial_share: f64) -> Vec<Step> {
 fn fill_weight(l: &Layout, law: &FillLaw, side: i8, share: f64) -> Affine {
     let mut field = l.c(law.decay_per_tick * law.join_edge);
     field.coefficients[l.edge(side)] = -law.decay_per_tick;
+    let weight = if law.cells.is_empty() {
+        law.join_rate * share
+    } else {
+        // log rate = sum over cells of ln(rate) times the cell's basis.
+        for cell in &law.cells {
+            let mut basis = l.c(1.0);
+            if let (Some(axis), Some(bin)) = (l.imbalance, cell.imbalance_bin) {
+                basis = product(l, basis, lagrange(l, axis, &BIN_NODES, bin));
+            }
+            if let (Some(axis), Some(node)) = (l.memory, cell.memory_node) {
+                basis = product(l, basis, lagrange(l, axis, &l.memory_nodes, node));
+            }
+            field.nonlinear.push(Nonlinear::Product {
+                left: Box::new(basis),
+                right: Box::new(l.c(cell.rate.ln())),
+            });
+        }
+        share
+    };
     Affine {
         intercept: 0.0,
         coefficients: vec![0.0; l.dimension],
         nonlinear: vec![Nonlinear::Exponential {
-            weight: law.join_rate * share,
+            weight,
             field: Box::new(field),
         }],
+    }
+}
+/// Nodes of a three-bin state axis (the bin index).
+const BIN_NODES: [f64; 3] = [0.0, 1.0, 2.0];
+/// `a * b`.
+fn product(l: &Layout, a: Affine, b: Affine) -> Affine {
+    Affine {
+        intercept: 0.0,
+        coefficients: vec![0.0; l.dimension],
+        nonlinear: vec![Nonlinear::Product {
+            left: Box::new(a),
+            right: Box::new(b),
+        }],
+    }
+}
+/// The Lagrange basis polynomial of node `i` of `nodes` on `axis`:
+/// `prod_{k != i} (x - x_k) / (x_i - x_k)`, 1 at node i and 0 at the others.
+fn lagrange(l: &Layout, axis: usize, nodes: &[f64], i: usize) -> Affine {
+    let mut basis = l.c(1.0);
+    for (k, xk) in nodes.iter().enumerate() {
+        if k == i {
+            continue;
+        }
+        let d = nodes[i] - xk;
+        let mut factor = l.c(-xk / d);
+        factor.coefficients[axis] = 1.0 / d;
+        basis = product(l, basis, factor);
+    }
+    basis
+}
+/// The field through `values` at `nodes` of `axis` (Lagrange).
+fn through(l: &Layout, axis: usize, nodes: &[f64], values: &[f64]) -> Affine {
+    let mut field = l.c(0.0);
+    for (i, v) in values.iter().enumerate() {
+        if *v != 0.0 {
+            field.nonlinear.push(Nonlinear::Product {
+                left: Box::new(lagrange(l, axis, nodes, i)),
+                right: Box::new(l.c(*v)),
+            });
+        }
+    }
+    field
+}
+/// Jump chain of a binned state between batches (fitted on the dataset's
+/// consecutive bins, training part): `up[b]` the rate of `b -> b + 1`,
+/// `down[b]` of `b -> b - 1` (a jump of two bins counts as one). On a
+/// mesh of spacing 1 the solver's upwind transport and diffusion
+/// reproduce it exactly at the nodes: drift `up - down` with the
+/// common part as variance, `sigma^2 = 2 min(up, down)` (an interior node
+/// moves up at `sigma^2/2 + max(b, 0)`, down at `sigma^2/2 + max(-b, 0)`);
+/// the end nodes move only inward.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BinChain {
+    pub up: Vec<f64>,
+    pub down: Vec<f64>,
+    pub seconds: Vec<f64>,
+    pub transitions: Vec<Vec<u64>>,
+}
+impl BinChain {
+    fn fields(&self, l: &Layout, axis: usize) -> (Affine, Affine) {
+        let n = self.up.len();
+        let drift: Vec<f64> = (0..n).map(|b| self.up[b] - self.down[b]).collect();
+        let variance: Vec<f64> = (0..n).map(|b| 2.0 * self.up[b].min(self.down[b])).collect();
+        (
+            through(l, axis, &BIN_NODES[..n], &drift),
+            through(l, axis, &BIN_NODES[..n], &variance),
+        )
+    }
+    /// Fit on the series of a bin feature (`series`), up to `split`.
+    fn fit(series: &[Vec<(f64, f64)>], bins: usize, split: Option<f64>) -> Result<Self> {
+        let mut seconds = vec![0.0; bins];
+        let mut transitions = vec![vec![0u64; bins]; bins];
+        for s in series {
+            for w in s.windows(2) {
+                if split.is_some_and(|t| w[1].0 > t) {
+                    break;
+                }
+                let (a, b) = (w[0].1 as usize, w[1].1 as usize);
+                if a >= bins || b >= bins || w[0].1.fract() != 0.0 || w[1].1.fract() != 0.0 {
+                    return Err("a bin feature outside its bins".into());
+                }
+                seconds[a] += w[1].0 - w[0].0;
+                transitions[a][b] += 1;
+            }
+        }
+        if seconds.iter().any(|t| *t <= 0.0) {
+            return Err("a bin never seen in the training part".into());
+        }
+        let up = (0..bins)
+            .map(|a| transitions[a][a + 1..].iter().sum::<u64>() as f64 / seconds[a])
+            .collect();
+        let down = (0..bins)
+            .map(|a| transitions[a][..a].iter().sum::<u64>() as f64 / seconds[a])
+            .collect();
+        Ok(Self {
+            up,
+            down,
+            seconds,
+            transitions,
+        })
     }
 }
 
@@ -500,6 +797,24 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     {
         return Err("invalid edge release template input".into());
     }
+    // The contract's minimum notional (`limits.min_notional_product_atoms`,
+    // price atoms × quantity atoms; Binance `MIN_NOTIONAL`) holds for the
+    // smallest order at the lowest official mark the release supports.
+    let limits = &input.contract.limits;
+    let floor = i128::from(smallest)
+        * i128::from(input.contract.units().lot)
+        * i128::from(input.support.minimum_official_mark);
+    if floor < i128::from(limits.min_notional_product_atoms) {
+        let per_lot = i128::from(input.contract.units().lot)
+            * i128::from(input.support.minimum_official_mark);
+        let need = (i128::from(limits.min_notional_product_atoms) + per_lot - 1) / per_lot.max(1);
+        return Err(format!(
+            "an order of {smallest} lots is below the contract's minimum notional at the lowest supported mark: at least {need} lots"
+        ));
+    }
+    if input.whole_orders && input.partial_fill_share != 0.0 {
+        return Err("whole orders have no partial fills".into());
+    }
     if input.execution.is_some() && (sizes.len() != 1 || input.partial_fill_share != 0.0) {
         // The lift fills an order's whole remainder with one front fill
         // law per side.
@@ -509,6 +824,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         sides: SIDES.to_vec(),
         order_lots: sizes.clone(),
         minimum_inventory_lots: -input.maximum_inventory_lots,
+        minimum_inventory_lots: -input.whole_orders: false,
         maximum_inventory_lots: input.maximum_inventory_lots,
     };
     let contract = &input.contract;
@@ -528,7 +844,16 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         Some(l) => execution_lift::hidden_states(l, &modes)?,
         None => 1,
     };
-    let l = Layout::new(hidden, base_features);
+    let mut l = Layout::new(hidden, input);
+    if input.hawkes.is_some() {
+        l.memory_nodes = fitted
+            .hawkes
+            .as_ref()
+            .ok_or("the memory axis needs its fitted trade Hawkes law")?
+            .axis
+            .clone();
+    }
+    let l = l;
     let h = hidden;
     let c = |v: f64| l.c(v);
     let diagonal = |rate: f64| -> Vec<Vec<Affine>> {
@@ -585,6 +910,13 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
             let axis = l.edge(*side);
             if live(side_state(mode, *side)) {
                 variance[axis] = c(sigma_mark);
+                // The order's price is fixed: its edge side·(mark − p)
+                // drifts with the mark, at the mark's drift given the
+                // reference deviation bin.
+                if let (Some(x), Some(r)) = (l.reference, &fitted.reference) {
+                    let mu: Vec<f64> = r.drift.iter().map(|d| f64::from(*side) * d).collect();
+                    drift[axis] = through(&l, x, &BIN_NODES, &mu);
+                }
             } else {
                 let ou = &fitted.empty_edge[k];
                 let mut d = c(ou.kappa * ou.theta);
@@ -592,6 +924,21 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 drift[axis] = d;
                 variance[axis] = c(ou.variance);
             }
+        }
+        if let (Some(axis), Some(chain)) = (l.imbalance, &fitted.imbalance) {
+            let (d, v) = chain.fields(&l, axis);
+            drift[axis] = d;
+            variance[axis] = v;
+        }
+        if let (Some(axis), Some(r)) = (l.reference, &fitted.reference) {
+            let (d, v) = r.chain.fields(&l, axis);
+            drift[axis] = d;
+            variance[axis] = v;
+        }
+        if let (Some(axis), Some(hk)) = (l.memory, &fitted.hawkes) {
+            let mut d = c(0.0);
+            d.coefficients[axis] = -hk.beta;
+            drift[axis] = d;
         }
         // Batches that leave the execution as it is: the identity on the
         // hidden state (an h x h diagonal kernel).
@@ -609,6 +956,24 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 reset: l.identity(m),
             },
         ];
+        if let (Some(axis), Some(hk)) = (l.memory, &fitted.hawkes) {
+            let mut reset = l.identity(m);
+            reset.shift[axis] = hk.mean_jump;
+            let rate = hk.intensity(&l, 1.0)?;
+            observations.push(MarkedObservation {
+                label: TRADE.into(),
+                kernel: (0..h)
+                    .map(|i| {
+                        (0..h)
+                            .map(|j| if i == j { rate.clone() } else { c(0.0) })
+                            .collect()
+                    })
+                    .collect(),
+                wealth: zeros(),
+                reset,
+            });
+        }
+        let first_execution = observations.len();
         let (hidden_rates, hidden_wealth) = match &lifted {
             Some(lifted) => {
                 let ml = &lifted.modes[m];
@@ -654,6 +1019,15 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 (vec![vec![c(0.0)]], vec![vec![c(0.0)]])
             }
         };
+        // A trade batch that also moved the execution state still excites
+        // the memory.
+        if let (Some(axis), Some(hk)) = (l.memory, &fitted.hawkes) {
+            for o in &mut observations[first_execution..] {
+                if o.label == execution_label(TRADE, &modes[o.reset.mode].name) {
+                    o.reset.shift[axis] += hk.mean_jump;
+                }
+            }
+        }
         let mut interventions = Vec::new();
         for side in SIDES {
             let state = side_state(mode, side);
@@ -824,6 +1198,21 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         input.edge_axis.clone(),
         vec![0.0, 1.0],
     ]);
+    if let Some(i) = &input.imbalance {
+        if i.edges_permille.len() != 2 || fitted.imbalance.is_none() {
+            return Err("the imbalance axis needs two edges and its fitted chain".into());
+        }
+        axes.push(BIN_NODES.to_vec());
+    }
+    if input.hawkes.is_some() {
+        axes.push(l.memory_nodes.clone());
+    }
+    if let Some(r) = &input.reference {
+        if r.edges_milliticks.len() != 2 || fitted.reference.is_none() {
+            return Err("the reference axis needs two edges and its fit".into());
+        }
+        axes.push(BIN_NODES.to_vec());
+    }
     let mut initial = execution_lift::point_prior(h);
     initial.extend(input.initial_coordinates.iter().copied());
     let program = Program {
@@ -884,7 +1273,8 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                             .iter()
                             .copied()
                             .fold(f64::INFINITY, f64::min);
-                        f.join_rate * (f.decay_per_tick * (f.join_edge - nearest).max(0.0)).exp()
+                        f.largest_join_rate()
+                            * (f.decay_per_tick * (f.join_edge - nearest).max(0.0)).exp()
                     })
                     .fold(0.0, f64::max),
                 confirm_seconds: 1.0 / input.own_transition_prior_rate,
@@ -961,10 +1351,10 @@ fn program_steps(
             let waiting = |x: SideState| matches!(x, SideState::Held { .. });
             // A held post changes with the kernel's own checks, which
             // can follow any batch or none: every base label.
-            let bases: &[&str] = if waiting(state) || waiting(step.next) {
-                &[PRIVATE, MARKET, ""]
-            } else {
-                &[PRIVATE]
+            let bases: &[&str] = match (waiting(state) || waiting(step.next), &fitted.hawkes) {
+                (true, Some(_)) => &[PRIVATE, MARKET, TRADE, ""],
+                (true, None) => &[PRIVATE, MARKET, ""],
+                (false, _) => &[PRIVATE],
             };
             let reset = step_reset(state, step.next, *side, destination);
             for base in bases {
@@ -1156,7 +1546,13 @@ pub(crate) fn close_table(
     sampling: &crate::passive_replay::SamplingReport,
 ) -> Result<Vec<CloseCost>> {
     let mut table: Vec<CloseCost> = Vec::new();
-    for lots in 1..=input.maximum_inventory_lots {
+    // Whole orders: only multiples of the order size are reachable.
+    let step = if input.whole_orders {
+        input.order_lots.iter().fold(0, |g, l| gcd(g, *l)).max(1)
+    } else {
+        1
+    };
+    for lots in (step..=input.maximum_inventory_lots).step_by(step as usize) {
         let quantity = lot_quantity(&input.contract, lots);
         // The exit rule of the model (design 4.2, 7.1): a passive exit at
         // the touch, swept after the rest limit, where the estimate probed
@@ -1230,6 +1626,84 @@ pub(crate) fn close_table(
     }
     Ok(table)
 }
+/// Join intensities of `side`'s orders of size `extra` by state cell, from
+/// the estimate's per-order records (`SamplingOptions::record_orders`, the
+/// same replay as the pooled rate: queue bound and latency of the plan):
+/// the cell of an order is the bin of the book imbalance at its decision
+/// (`None`, no book: the middle bin, as online). Empty without a binned
+/// state axis.
+fn fill_cells(
+    input: &TemplateInput,
+    sampling: &crate::passive_replay::SamplingReport,
+    side: i8,
+    extra: Option<f64>,
+    pooled: f64,
+    memory: Option<(&TradeHawkes, &[(f64, f64)])>,
+) -> Result<Vec<FillCell>> {
+    if input.imbalance.is_none() && memory.is_none() {
+        return Ok(vec![]);
+    }
+    let edges: &[i64] = input
+        .imbalance
+        .as_ref()
+        .map_or(&[], |i| i.edges_permille.as_slice());
+    let records: Vec<_> = sampling
+        .orders
+        .iter()
+        .filter(|r| r.side == side && r.extra == extra)
+        .collect();
+    if records.is_empty() {
+        return Err("the estimate has no order records (plan record_orders)".into());
+    }
+    let bin = |x: Option<f64>| match x {
+        Some(x) => edges.iter().take_while(|e| (**e as f64) / 1000.0 <= x).count(),
+        None => edges.len() / 2,
+    };
+    // The nearest memory node at the order's go-live (receive clock, the
+    // export's).
+    let node = |r: &crate::passive_replay::RestRecord| {
+        memory.map(|(hk, path)| {
+            let m = memory_at(hk, path, r.live_rx_ms as f64 / 1000.0);
+            (0..hk.axis.len())
+                .min_by(|a, b| (hk.axis[*a] - m).abs().total_cmp(&(hk.axis[*b] - m).abs()))
+                .unwrap_or(0)
+        })
+    };
+    let bins: Vec<Option<usize>> = if input.imbalance.is_some() {
+        (0..=edges.len()).map(Some).collect()
+    } else {
+        vec![None]
+    };
+    let nodes: Vec<Option<usize>> = match memory {
+        Some((hk, _)) => (0..hk.axis.len()).map(Some).collect(),
+        None => vec![None],
+    };
+    let mut cells = Vec::new();
+    for b in &bins {
+        for n in &nodes {
+            let (mut fills, mut ms) = (0u64, 0u64);
+            for r in records
+                .iter()
+                .filter(|r| b.is_none_or(|b| bin(r.imbalance) == b) && node(r) == *n)
+            {
+                fills += u64::from(r.filled);
+                ms += r.rest_ms;
+            }
+            let rest_seconds = ms as f64 / 1000.0;
+            cells.push(FillCell {
+                imbalance_bin: *b,
+                memory_node: *n,
+                fills,
+                rest_seconds,
+                rate: (fills as f64 + 1.0) / (rest_seconds + 1.0 / pooled),
+            });
+        }
+    }
+    Ok(cells)
+}
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { a.abs() } else { gcd(b, a % b) }
+}
 /// z of the passive exit's conservative bound (one-sided 95 %).
 const EXIT_Z: f64 = 1.645;
 /// The estimate's lot (base units per sampling lot), from its sweeps'
@@ -1245,6 +1719,154 @@ fn lot_quantity(contract: &Contract, lots: i64) -> f64 {
 }
 fn same_quantity(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
+}
+/// Fits the compressed trade memory on the dataset's public trades of both
+/// sides, pooled into one channel, training part only (`split`); the axis
+/// is 0 and the requested quantiles of the training memory path sampled
+/// every second (increasing, duplicates dropped).
+fn fit_trade_hawkes(
+    h: &HawkesInput,
+    dataset: &Dataset,
+    holdout_fraction: f64,
+    split: Option<f64>,
+) -> Result<TradeHawkes> {
+    use mm_core::joint::{fitting::EventWindow, hawkes::EventKind};
+    if h.node_quantiles.is_empty()
+        || h.node_quantiles.len() > 4
+        || h.node_quantiles.iter().any(|q| !(*q > 0.0 && *q < 1.0))
+        || h.node_quantiles.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err("hawkes node_quantiles: 1 to 4 increasing values in (0, 1)".into());
+    }
+    let windows: Vec<EventWindow> = dataset
+        .sequences
+        .iter()
+        .zip(&dataset.annotations)
+        .filter_map(|(s, notes)| {
+            let end = s.received.last()?.end;
+            let mut events = Vec::new();
+            for (r, n) in s.received.iter().zip(notes) {
+                let Some(content) = &n.content else { continue };
+                let lots: i64 = content.trades.iter().flatten().map(|t| t.lots).sum();
+                if lots > 0 {
+                    events.push((r.end, 0, lots));
+                }
+            }
+            Some(EventWindow {
+                start: s.start,
+                end,
+                events,
+                warmup: Vec::new(),
+            })
+        })
+        .collect();
+    let times: Vec<f64> = dataset
+        .sequences
+        .iter()
+        .flat_map(|s| std::iter::once(s.start).chain(s.received.iter().map(|r| r.end)))
+        .collect();
+    // `kinds` only names the channel: both aggressor sides are in it.
+    let request = fitting::HawkesRequest {
+        kinds: vec![EventKind::ConsumeBid],
+        windows: windows.clone(),
+        mark_edges: h.mark_edges.clone(),
+        cap_multiple: h.cap_multiple,
+        holdout_fraction,
+        options: h.options.clone(),
+        split_time: split,
+        time_resolution: crate::release_calibration::timestamp_resolution(&times)?,
+        execution_latency: h.execution_latency_seconds,
+    };
+    let fit = fitting::fit_hawkes(&request)?;
+    let p = fit
+        .parameters
+        .clone()
+        .ok_or_else(|| format!("no trade Hawkes fit: {}", fit.note))?;
+    let channel = &p.channels[0];
+    let baseline = p.baseline(&[1.0])?[0];
+    let (beta, excitation) = (p.beta[0], p.excitation[0][0][0]);
+    let g = |q: i64| q as f64 / (q as f64 + channel.mark_scale);
+    // Training-part path of the memory, sampled every second, its mean
+    // jump and the mean rate.
+    let train = |t: f64| split.is_none_or(|s| t <= s);
+    let (mut jumps, mut count, mut span) = (0.0, 0u64, 0.0);
+    let mut samples = Vec::new();
+    for w in &windows {
+        let mut memory = 0.0;
+        let mut at = w.start;
+        let mut next_sample = w.start + 1.0;
+        let end = split.map_or(w.end, |s| w.end.min(s));
+        if end > w.start {
+            span += end - w.start;
+        }
+        for (t, _, q) in &w.events {
+            if !train(*t) {
+                break;
+            }
+            while next_sample <= *t {
+                samples.push(memory * (-beta * (next_sample - at)).exp());
+                next_sample += 1.0;
+            }
+            memory = memory * (-beta * (t - at)).exp() + beta * g(*q);
+            at = *t;
+            jumps += g(*q);
+            count += 1;
+        }
+    }
+    if count == 0 || span <= 0.0 || samples.is_empty() {
+        return Err("no training trades for the trade Hawkes memory".into());
+    }
+    samples.sort_by(f64::total_cmp);
+    let mut axis = vec![0.0];
+    for q in &h.node_quantiles {
+        let v = samples[((samples.len() - 1) as f64 * q).round() as usize];
+        if v > *axis.last().unwrap_or(&0.0) {
+            axis.push(v);
+        }
+    }
+    if axis.len() < 2 {
+        return Err("the trade memory never left 0 at the requested quantiles".into());
+    }
+    Ok(TradeHawkes {
+        baseline,
+        excitation,
+        beta,
+        mark_scale: channel.mark_scale,
+        mean_jump: beta * jumps / count as f64,
+        mean_rate: count as f64 / span,
+        axis,
+        fit,
+    })
+}
+/// The memory path of the whole dataset (training and holdout): after
+/// every trade batch `(time, memory just after it)`, memory 0 at each
+/// sequence start, as [`fit_trade_hawkes`] computes it.
+fn trade_path(hk: &TradeHawkes, dataset: &Dataset) -> Vec<(f64, f64)> {
+    let g = |q: i64| q as f64 / (q as f64 + hk.mark_scale);
+    let mut path = Vec::new();
+    for (s, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
+        let (mut memory, mut at) = (0.0, s.start);
+        path.push((s.start, 0.0));
+        for (r, n) in s.received.iter().zip(notes) {
+            let Some(content) = &n.content else { continue };
+            let lots: i64 = content.trades.iter().flatten().map(|t| t.lots).sum();
+            if lots > 0 {
+                memory = memory * (-hk.beta * (r.end - at)).exp() + hk.beta * g(lots);
+                at = r.end;
+                path.push((at, memory));
+            }
+        }
+    }
+    path.sort_by(|a, b| a.0.total_cmp(&b.0));
+    path
+}
+/// Memory at `t` on `path`: the last value before it, decayed.
+fn memory_at(hk: &TradeHawkes, path: &[(f64, f64)], t: f64) -> f64 {
+    let k = path.partition_point(|(x, _)| *x <= t);
+    match k.checked_sub(1) {
+        Some(i) => path[i].1 * (-hk.beta * (t - path[i].0)).exp(),
+        None => 0.0,
+    }
 }
 /// The queue-position bound (coordinator ruling: Front/Back solves; design
 /// 6.4 identifiability): `front` and `back` are releases of the same grid
@@ -1435,6 +2057,22 @@ pub fn calibrate(
     let mark_drift_bound = mark.drift.abs() + 2.0 * mark_drift_se;
     let sampling = &estimate.sampling;
     let plan = &estimate.plan.sampling;
+    let hawkes = match &input.hawkes {
+        Some(h) => {
+            if input.batch_labels.get("trade") != Some(&Some(TRADE.to_owned())) {
+                return Err("the trade memory needs batch_labels trade -> \"trade\"".into());
+            }
+            Some(fit_trade_hawkes(
+                h,
+                &dataset,
+                input.holdout_fraction,
+                split,
+            )?)
+        }
+        None => None,
+    };
+    let path = hawkes.as_ref().map(|hk| trade_path(hk, &dataset));
+    let memory = hawkes.as_ref().zip(path.as_deref());
     let law = |side: i8, k: usize, extra: Option<f64>| -> Result<FillLaw> {
         let join_rate = crate::passive_replay::fill_intensity_of(sampling, side, 0, extra)
             .filter(|r| *r > 0.0)
@@ -1454,6 +2092,7 @@ pub fn calibrate(
             behind_rate,
             decay_per_tick: decay,
             join_edge: empty_edge[k].theta,
+            cells: fill_cells(input, sampling, side, extra, join_rate, memory)?,
         })
     };
     // Each template size takes the replayed orders of the same quantity; a
@@ -1486,6 +2125,59 @@ pub fn calibrate(
         });
     }
     let close_ticks = close_table(input, sampling)?;
+    let imbalance = match &input.imbalance {
+        Some(_) => {
+            let axis = features_of(input)
+                .iter()
+                .position(|f| matches!(f, Feature::BookImbalanceBin { .. }))
+                .ok_or("imbalance feature missing")?;
+            Some(BinChain::fit(&series(&dataset, axis), 3, split)?)
+        }
+        None => None,
+    };
+    let reference = match &input.reference {
+        Some(_) => {
+            let axis = features_of(input)
+                .iter()
+                .position(|f| matches!(f, Feature::ReferenceDeviationBin { .. }))
+                .ok_or("reference feature missing")?;
+            let bins = series(&dataset, axis);
+            let chain = BinChain::fit(&bins, 3, split)?;
+            // The bin in force at each time (sample and hold).
+            let mut at: Vec<(f64, f64)> = bins.into_iter().flatten().collect();
+            at.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (mut sum, mut seconds) = (vec![0.0; 3], vec![0.0; 3]);
+            for w in mark_series.iter().flat_map(|s| s.windows(2)) {
+                if split.is_some_and(|t| w[1].0 > t) {
+                    continue;
+                }
+                let k = at.partition_point(|(t, _)| *t <= w[0].0);
+                let Some(i) = k.checked_sub(1) else { continue };
+                let b = at[i].1 as usize;
+                if b < 3 {
+                    sum[b] += w[1].1 - w[0].1;
+                    seconds[b] += w[1].0 - w[0].0;
+                }
+            }
+            if seconds.iter().any(|t| *t <= 0.0) {
+                return Err("a reference deviation bin has no mark increment".into());
+            }
+            Some(ReferenceFit {
+                chain,
+                drift: (0..3).map(|b| sum[b] / seconds[b]).collect(),
+                drift_se: (0..3).map(|b| (mark.variance / seconds[b]).sqrt()).collect(),
+                seconds,
+            })
+        }
+        None => None,
+    };
+    // With the drift given the deviation bin in the model, the charged
+    // bound is what its estimate leaves unknown: two standard errors of
+    // the least-known bin.
+    let mark_drift_bound = match &reference {
+        Some(r) => r.drift_se.iter().map(|s| 2.0 * s).fold(0.0, f64::max),
+        None => mark_drift_bound,
+    };
     let fitted = Fitted {
         empty_edge,
         mark,
@@ -1493,6 +2185,9 @@ pub fn calibrate(
         mark_drift_bound,
         fill,
         close_ticks,
+        imbalance,
+        hawkes,
+        reference,
     };
     let mut input = input.clone();
     if let Some(edge) = &input.edge_coverage {
@@ -1505,6 +2200,7 @@ pub fn calibrate(
                 sides: SIDES.to_vec(),
                 order_lots: input.order_lots.clone(),
                 minimum_inventory_lots: -input.maximum_inventory_lots,
+                minimum_inventory_lots: -input.whole_orders: false,
                 maximum_inventory_lots: input.maximum_inventory_lots,
             }
             .modes(input.contract.units().lot)?;
@@ -1539,11 +2235,14 @@ pub fn calibrate(
             e.untracked_sides
         ));
     }
+    // The thinnest cell sets the fill intensity's relative error.
     let fewest = fitted
         .fill
         .iter()
         .flat_map(|f| f.laws.iter())
-        .map(|f| f.join_fills)
+        .flat_map(|f| {
+            std::iter::once(f.join_fills).chain(f.cells.iter().map(|c| c.fills))
+        })
         .min()
         .unwrap_or(0)
         .max(1);

@@ -1547,9 +1547,16 @@ impl Program {
                 if total_lots <= filled_lots {
                     continue;
                 }
-                let next = q
-                    .checked_add(i64::from(*side))
+                // The fill of the order's remainder (the whole order of a
+                // whole-order catalog), else of one lot.
+                let whole = q
+                    .checked_add(i64::from(*side) * (total_lots - filled_lots))
                     .ok_or("inventory overflow")?;
+                let next = if whole >= reach.0 && whole <= reach.1 {
+                    whole
+                } else {
+                    q.checked_add(i64::from(*side)).ok_or("inventory overflow")?
+                };
                 if next < reach.0 || next > reach.1 {
                     continue;
                 }

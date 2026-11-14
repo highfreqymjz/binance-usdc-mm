@@ -176,6 +176,13 @@ pub struct Catalog {
     pub order_lots: Vec<i64>,
     pub minimum_inventory_lots: i64,
     pub maximum_inventory_lots: i64,
+    /// Orders fill whole: no partly filled order state, and only the
+    /// inventories that are multiples of the order sizes' greatest common
+    /// divisor. For orders of many lots (a minimum notional of several
+    /// lots) the catalog otherwise grows with every partial fill. Online a
+    /// partial fill is then outside the catalog: no mode, no new risk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_orders: bool,
 }
 /// Kind of an unresolved command in an execution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -298,6 +305,16 @@ fn encode(
     super::identity::fingerprint(&(inventory, slots, pending))
 }
 impl Catalog {
+    /// Inventories of the catalog are multiples of this.
+    pub fn inventory_step(&self) -> i64 {
+        if !self.whole_orders {
+            return 1;
+        }
+        fn gcd(a: i64, b: i64) -> i64 {
+            if b == 0 { a.abs() } else { gcd(b, a % b) }
+        }
+        self.order_lots.iter().fold(0, |g, l| gcd(g, *l)).max(1)
+    }
     fn side_states(&self) -> Vec<SideState> {
         use CommandStatus::{Attempted, Prepared};
         let mut states = vec![
@@ -313,7 +330,8 @@ impl Catalog {
                 filled_lots: 0,
                 pending: OrderPending::Place(Prepared),
             });
-            for filled_lots in 0..total_lots {
+            let filled_states = if self.whole_orders { 1 } else { total_lots };
+            for filled_lots in 0..filled_states {
                 for pending in [
                     OrderPending::Place(Attempted),
                     OrderPending::Resting,
@@ -415,7 +433,7 @@ impl Catalog {
         &self,
         lot: i64,
     ) -> Result<std::sync::Arc<std::collections::HashMap<String, (usize, String)>>> {
-        type Key = (Vec<i8>, Vec<i64>, i64, i64, i64);
+        type Key = (Vec<i8>, Vec<i64>, i64, i64, i64, bool);
         type Index = std::sync::Arc<std::collections::HashMap<String, (usize, String)>>;
         static CACHE: std::sync::Mutex<Option<std::collections::HashMap<Key, Index>>> =
             std::sync::Mutex::new(None);
@@ -425,6 +443,7 @@ impl Catalog {
             self.minimum_inventory_lots,
             self.maximum_inventory_lots,
             lot,
+            self.whole_orders,
         );
         if let Some(index) = CACHE
             .lock()
@@ -462,7 +481,11 @@ impl Catalog {
         }
         let mut modes = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
+        let step = self.inventory_step();
         for inventory_lots in self.minimum_inventory_lots..=self.maximum_inventory_lots {
+            if inventory_lots % step != 0 {
+                continue;
+            }
             let mut combinations: Vec<Vec<(i8, SideState)>> = vec![vec![]];
             for side in &self.sides {
                 combinations = combinations
@@ -1115,6 +1138,7 @@ mod tests {
                 order_lots: vec![2],
                 minimum_inventory_lots: -2,
                 maximum_inventory_lots: 2,
+                whole_orders: false,
             }),
         }
     }

@@ -77,6 +77,7 @@ pub fn catalog() -> Catalog {
         order_lots: vec![ORDER_LOTS],
         minimum_inventory_lots: 0,
         maximum_inventory_lots: 4,
+        whole_orders: false,
     }
 }
 pub fn c(v: f64) -> Affine {

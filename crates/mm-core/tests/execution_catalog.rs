@@ -42,6 +42,7 @@ fn catalog_modes_are_finite_unique_and_named() {
         order_lots: vec![1_000],
         minimum_inventory_lots: -1_000,
         maximum_inventory_lots: 1_000,
+        whole_orders: false,
         ..catalog()
     };
     assert!(huge.modes(1).unwrap_err().contains("exceeds"));
@@ -61,6 +62,7 @@ fn catalog_modes_are_finite_unique_and_named() {
         Catalog {
             minimum_inventory_lots: 1,
             maximum_inventory_lots: 0,
+            whole_orders: false,
             ..catalog()
         },
     ] {

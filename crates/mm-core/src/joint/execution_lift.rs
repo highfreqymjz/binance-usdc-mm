@@ -1173,6 +1173,7 @@ mod tests {
             order_lots: vec![1],
             minimum_inventory_lots: 0,
             maximum_inventory_lots: 1,
+            whole_orders: false,
         }
         .modes(1)
         .unwrap()
