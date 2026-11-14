@@ -5,11 +5,12 @@ use crate::{
     auth::Credentials,
     execution::{Binding, DispatchOptions},
     market::MarketAdapter,
-    observation_bridge::{self, ModelRecovery, ModelRelease, SupportDomain},
     private::{self, FillRegistry},
     rest::Client,
 };
 use mm_core::{
+    contracts::{self, ModelRecovery, ModelRelease, SupportDomain},
+    observation,
     engine::{CommandStatus, Engine, Event, Receipt, Work},
     handoff::{MonotonicClock, Outcome},
     input::Frame,
@@ -444,7 +445,7 @@ impl Session {
             };
         }
         let result = (|| -> Result<()> {
-            let received = observation_bridge::delivered(
+            let received = contracts::delivered(
                 engine.state(),
                 now_ns,
                 &config.support,
@@ -662,7 +663,7 @@ impl Session {
                 // optionally overridden by `kinds` (e.g. a receipt derives its
                 // own label). No content needs to be computed.
                 match kinds {
-                    None => observation_bridge::batch_signature(before, facts, None),
+                    None => observation::batch_signature(before, facts, None),
                     Some(k) => Ok(k.to_owned()),
                 }
             }
@@ -723,7 +724,7 @@ impl Session {
             .map(|m| &m.observation_schema);
         #[cfg(feature = "offline-tools")]
         let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
-        let (signature, _content) = observation_bridge::content(engine.state(), &frame.facts)
+        let (signature, _content) = observation::content(engine.state(), &frame.facts)
             .map(|mut content| {
                 if frame.source.starts_with("private/") {
                     content.kinds = if content.kinds.is_empty() {
