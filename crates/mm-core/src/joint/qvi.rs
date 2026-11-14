@@ -2230,82 +2230,84 @@ impl Mesh<'_> {
             supported[i] = support;
             policy[i] = choice;
         }
-        // Same-time interventions in increasing resource rank. A node's
-        // outcomes may only reach nodes of a lower rank (else an error), so
-        // the nodes of one rank read only final values and are independent.
-        let mut group_start = 0;
-        while group_start < closure_order.len() {
-            let rank = ranks[closure_order[group_start]];
-            let group_end = group_start
-                + closure_order[group_start..]
-                    .iter()
-                    .position(|&i| ranks[i] != rank)
-                    .unwrap_or(closure_order.len() - group_start);
-            let group = &closure_order[group_start..group_end];
-            group_start = group_end;
-            let (values_now, supported_now) = (&values, &supported);
-            let updates = split_range(group.len(), PARALLEL_NODES, &|range| {
-                let mut updates = Vec::new();
-                for &i in &group[range] {
-                    if !matches!(generators.nodes[i], NodeGenerator::Inside { .. }) {
+        // Same-time interventions in increasing resource rank. The model's
+        // interventions and their destinations' stencils do not depend on
+        // the values: they are evaluated for every node first, across
+        // threads (most of the cost; a release's ranks are often one per
+        // mode, too small to split). The closure then runs in rank order on
+        // them, with the same arithmetic in the same order.
+        type Outcomes = Vec<(f64, f64, Vec<(usize, f64)>)>;
+        let impulses = split_range(n, PARALLEL_NODES, &|range| {
+            let mut found: Vec<Vec<(String, Outcomes)>> = Vec::with_capacity(range.len());
+            for i in range {
+                if !matches!(generators.nodes[i], NodeGenerator::Inside { .. }) {
+                    found.push(Vec::new());
+                    continue;
+                }
+                let interventions = model.interventions(at, &self.states[i])?;
+                if interventions.len() > options.maximum_actions {
+                    return Err("intervention action capacity exceeded".into());
+                }
+                let mut ids = std::collections::BTreeSet::new();
+                let mut node = Vec::with_capacity(interventions.len());
+                for intervention in interventions {
+                    if intervention.id.is_empty()
+                        || !ids.insert(intervention.id.clone())
+                        || intervention.outcomes.is_empty()
+                        || intervention.outcomes.len() > options.maximum_branches
+                    {
+                        return Err("invalid intervention domain".into());
+                    }
+                    let mut outcomes = Vec::with_capacity(intervention.outcomes.len());
+                    for (probability, destination, reward) in intervention.outcomes {
+                        if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
+                            return Err("invalid intervention outcome".into());
+                        }
+                        outcomes.push((probability, reward, domain.stencil(&destination)?));
+                    }
+                    node.push((intervention.id, outcomes));
+                }
+                found.push(node);
+            }
+            Ok(found)
+        })?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        for &i in closure_order {
+            if !matches!(generators.nodes[i], NodeGenerator::Inside { .. }) {
+                continue;
+            }
+            for (id, outcomes) in &impulses[i] {
+                let mut mass = 0.0;
+                let mut value = 0.0;
+                let mut supported_outcomes = true;
+                for (probability, reward, stencil) in outcomes {
+                    if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
+                        return Err(
+                            "instantaneous control cycle or missing resource-state augmentation"
+                                .into(),
+                        );
+                    }
+                    mass += probability;
+                    if !stencil_supported(stencil, &supported) {
+                        supported_outcomes = false;
                         continue;
                     }
-                    let mut best = (values_now[i], supported_now[i], None);
-                    let interventions = model.interventions(at, &self.states[i])?;
-                    if interventions.len() > options.maximum_actions {
-                        return Err("intervention action capacity exceeded".into());
-                    }
-                    let mut ids = std::collections::BTreeSet::new();
-                    for intervention in interventions {
-                        if intervention.id.is_empty()
-                            || !ids.insert(intervention.id.clone())
-                            || intervention.outcomes.is_empty()
-                            || intervention.outcomes.len() > options.maximum_branches
-                        {
-                            return Err("invalid intervention domain".into());
-                        }
-                        let mut mass = 0.0;
-                        let mut value = 0.0;
-                        let mut supported_outcomes = true;
-                        for (probability, destination, reward) in intervention.outcomes {
-                            if !probability.is_finite() || probability <= 0.0 || !reward.is_finite()
-                            {
-                                return Err("invalid intervention outcome".into());
-                            }
-                            let stencil = domain.stencil(&destination)?;
-                            if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
-                                return Err("instantaneous control cycle or missing \
-                                            resource-state augmentation"
-                                    .into());
-                            }
-                            mass += probability;
-                            if !stencil_supported(&stencil, supported_now) {
-                                supported_outcomes = false;
-                                continue;
-                            }
-                            value += probability * (reward + weighted(&stencil, values_now)?);
-                        }
-                        if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
-                            return Err("intervention law is not normalized".into());
-                        }
-                        if !supported_outcomes {
-                            continue;
-                        }
-                        finite(value)?;
-                        if value > best.0 {
-                            best = (value, true, Some(Choice::Intervene(intervention.id)));
-                        }
-                    }
-                    if let (value, support, Some(choice)) = best {
-                        updates.push((i, value, support, choice));
-                    }
+                    value += probability * (reward + weighted(stencil, &values)?);
                 }
-                Ok(updates)
-            })?;
-            for (i, value, support, choice) in updates.into_iter().flatten() {
-                values[i] = value;
-                supported[i] = support;
-                policy[i] = choice;
+                if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
+                    return Err("intervention law is not normalized".into());
+                }
+                if !supported_outcomes {
+                    continue;
+                }
+                finite(value)?;
+                if value > values[i] {
+                    values[i] = value;
+                    supported[i] = true;
+                    policy[i] = self.choice(|| Choice::Intervene(id.clone()));
+                }
             }
         }
         for i in 0..n {
