@@ -623,9 +623,7 @@ fn command_state_change_rewarms_into_registered_mode() {
     assert_eq!(posterior.mode, 0);
     let artifact = engine.state().continuous.clone().unwrap();
     let state = with_command(engine.state(), CommandStatus::Attempted);
-    let delivered =
-        mm_core::contracts::delivered(&state, 20, &support, 100_000_000)
-            .unwrap();
+    let delivered = mm_core::contracts::delivered(&state, 20, &support, 100_000_000).unwrap();
     let error = artifact
         .check_received(&state, &posterior, &delivered)
         .unwrap_err();
