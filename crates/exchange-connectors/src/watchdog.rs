@@ -120,15 +120,9 @@ fn run_until(
     let mut last_renew = Instant::now();
     let source_torn_tail = if resume_emergency {
         // A prior watchdog may have already taken over and recorded emergency
-        // actions. Resume that independent ledger after acquiring a fresh
-        // fencing term; never fork the stale primary over it or resend its
-        // unresolved commands as new intents.
-        let resumed = Engine::resume_report(
-            &emergency_wal,
-            config.maximum_record_bytes,
-            config.wal_tail_policy,
-        )?;
-        config.binding.check_state(resumed.engine.state())?;
+        // actions. `run_claimed` resumes that independent ledger after the
+        // fresh fencing term; never fork the stale primary over it or resend
+        // its unresolved commands as new intents.
         None
     } else {
         let (mut engine, torn_tail) = Engine::fork_recovery_with_policy(
