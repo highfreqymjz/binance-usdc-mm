@@ -1927,6 +1927,8 @@ fn confirmable_l3_receipt(
     let status = if receipt.terminal {
         if receipt.filled == receipt.total {
             "FILLED"
+        } else if matches!(&intent.command.action, Action::Reduce { .. }) {
+            "EXPIRED"
         } else {
             "CANCELED"
         }
