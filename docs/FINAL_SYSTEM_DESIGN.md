@@ -101,14 +101,12 @@ flowchart TD
   BN[Binance public / private / REST] <--> AD[Binance adapter and transport]
   AD --> FACT[Canonical input with source / epoch / clocks]
   REC[Recorded raw facts and timers] -->|same decoder and Core ingress| FACT
-  FAULT[Small fault scripts / optional virtual venue] -->|test-only adapter transport| FACT
+  FAULT[Fixed math and execution fault vectors] -->|test only, no economic inference| FACT
   FACT --> CORE[One mm-core: Facts / Book / Hawkes / Belief / QVI]
   CORE --> GATE[One mm-core: Risk / Budget / WAL / Orders FSM]
   GATE -->|live: admitted request| AD
   WD[Independent protective watchdog] --> GATE
   GATE -->|shadow: diagnostic only, hard no-send| TRACE[Bounded decision and model trace]
-  GATE -->|paper/fault only: simulated command| VENU[Minimal virtual venue and account]
-  VENU -->|private replies through decoder| FACT
   CORE -->|frozen predictions| DIAG[Read-only offline / live diagnostic]
   TRACE --> DIAG
   REL[Offline fitting / Oracle / release build] -->|frozen validated model| CORE
@@ -130,7 +128,7 @@ flowchart TD
 | Live Recorder（可先运行） | Binance 公共 WS/REST → 同一 Adapter → 原始 WAL/Canonical Facts；无下单权限，可不加载模型 | 连接、序列、缺口、盘口、时钟、存储和资源 | 已完成模型决策、账户恢复或盈利验证 |
 | **Core Observation Shadow（默认目标）** | 同一实时市场入口 → 同一 Core 事实/信念/QVI 候选计算；**硬禁用真实发送**，只记录候选、期限、误差与拒绝原因 | 在线推断、动作价值、计算延迟、风控评估、前瞻市场预测 | 无资金仍可发送、虚构 ACK/Fill/账户财富、真实成交或真实 PnL |
 | Historical Event Replay（按需） | 录制的 Raw/Canonical 证据、持久水位、定时事件及可得的私有回报 → 同一 Adapter/Session/Core，以虚拟时钟重放 | 复现已观察到的事实、状态、后验、决策、拒绝、WAL 与故障 | 没记录的订单执行历史或真实反事实成交 |
-| Deterministic Execution Test（按需） | 少量人工指定或从真实片段提取的行情/故障事件，经模拟 Transport/最小虚拟 venue → 同一 Core | Post/Cancel/Amend/部分成交/UNKNOWN/恢复的核心安全行为 | 市场分布真实性、可获得的成交率或策略盈利 |
+| Deterministic Execution Test（按需） | 少量固定合法协议回报与异常时序，通过生产 decoder 或受控 Core 输入验收 | Post/Cancel/Amend/部分成交/UNKNOWN/恢复的核心安全行为 | 市场分布真实性、成交概率或策略盈利 |
 
 **零资金账户下的真实准入拒绝必须保留**。不建立虚构账户资金/成交的第二策略环境，不把理论候选写成实际挂单。Observation Shadow 可以在准入之前记录理论候选；无发送权限时不可把未发送意图推进为已发送/已受理订单，不得留下虚构 Pending 状态。可选只读账户信息必须来自合法只读权限，不能从公开行情推定。
 
@@ -1001,8 +999,8 @@ Core 校验并提交事实、更新唯一状态/WAL、推进 Hawkes 和联合后
 |---|---|---|
 | Live | Binance Adapter → Canonical Facts → 唯一 Core；正式准入且有独立真实发送授权的命令交 Connector；私有/账户回报再经同一事实入口 | Adapter 自己定价/记账/推断订单终态；ACK 当实际撮合生效 |
 | **Observation Shadow（默认）** | 相同实时 Binance 公共流和 Core 决策计算；真实传输硬禁下单，只读记录候选、价值/误差/拒绝、模型和资源 | 注入假资金、伪造 Sent/Pending/Fill、把数据采集 Recorder 报成完整模型 Shadow |
-| Historical Replay | 原始录制与可得时刻、持久水位、必要真实账户回报 → 同一 Adapter/Session/Core；虚拟时钟只控制交付时间 | 重复实现 Book/FSM/模型；补造缺失私有成交；用未来数据改变过去决策 |
-| Minimal Fault Test | 固定/小型事件序列和可控虚拟 Transport/最小 L3 真值产生 ACK/Fill/Cancel/超时 → 同一 Core | 维护第二套风险或策略；直接修改 Core 库存；以虚拟成交代替实盘验证 |
+| Historical Evidence Reconstruction | 原始真实录制与可得时刻、持久水位、必要真实账户回报 → 同一 Adapter/Session/Core；固定时钟仅重现原事实交付 | 重复实现 Book/FSM/模型；补造缺失私有成交；用未来数据改变过去决策 |
+| Minimal Fault Test | 固定命令/私有回报/超时向量，经生产 decoder 或受控 Core 测试输入 → 同一 Core | 维护第二套风险或策略；直接修改 Core 库存；以测试向量推断真实成交率或盈利 |
 
 Replay 若有原命令、私有事件、账户初态与冻结 Release 才能核对原运行四层结果；否则报告可复现层级及首个不可比较位置。不得对替换策略制造反事实私有执行或挪用历史另一策略的成交。当前不构造虚拟 L3 市场作为策略证据；Core 的 Canonical Book 只能来自已交付观察。安全测试可采用明确给出的固定命令/回报序列，但不得让 Core 提前读取未来测试事件，也不得用测试数据估计收益。少量规范化事件直接注入可用于 Core 单测，但不能冒充 Binance 协议端到端验收。
 
@@ -1015,7 +1013,7 @@ Replay 若有原命令、私有事件、账户初态与冻结 Release 才能核�
 | One Core | 所有真实交易、Shadow 和证据复现的经济动作、订单状态、风险和 Core 账务均由同一个 Core 执行 |
 | One Observation Contract | 规范化事实/观测 schema 不随 Live/Shadow/真实证据复现/固定故障测试来源改变语义；来源、时钟、epoch、序列和缺口显式保留 |
 | One Execution FSM | 只有 Core 解释执行回报并推进订单 FSM；环境只能产生外部回报 |
-| One Strategy | 只有一个生产 QVI/Proposal 入口；基准策略与独立 Bellman 枚举器仅用于离线比较/Oracle 验证 |
+| One Strategy | 只有一个生产 QVI/Proposal 入口；独立 Bellman 枚举器仅用于数学算子/误差验收，不进行策略收益回测 |
 | One Wealth Contract | 生产账本与真实账户离线评价使用 §4 财富定义；独立代数/精确账单可作为核账 Oracle，故障测试向量不当经济样本 |
 | Strict Dependency Direction | Core 不依赖 Binance 传输或合成市场；离线真实证据工具仅复用 Core 与适配能力，不污染生产构建 |
 | No Production Shortcuts | 跳过 WAL、风险、期限、后验推进、持久准入或订单回报的测试不得标为完整系统/端到端测试；必须明确其较窄测试范围 |
