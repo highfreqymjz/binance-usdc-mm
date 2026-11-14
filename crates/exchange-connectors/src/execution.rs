@@ -699,8 +699,14 @@ impl AsyncDispatch {
                 let _ = sender.send(result);
             });
         if spawned.is_err() {
-            engine.apply(Event::Timeout { command_id: id })?;
-            return Err("order worker could not start; admitted command remains unknown".into());
+            // `spawn` returns an error only when the closure was not started,
+            // so there is no socket attempt to reconcile. Persist that exact
+            // local no-send fact before surfacing the infrastructure failure.
+            engine.apply(Event::Receipt(refusal(
+                id,
+                "not-sent: order worker could not start".into(),
+            )))?;
+            return Err("order worker could not start; command durably recorded not-sent".into());
         }
         Ok(Self {
             id,
