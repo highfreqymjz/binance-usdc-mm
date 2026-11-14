@@ -22,7 +22,7 @@
 - 录制与生成市场都进入 `mm-sim::production_replay`：Post/Cancel/Amend/Reduce 使用同一持久命令准入，并由 `mm-sim::recorded::Venue` 按录制 L2 队列界执行；Receipt/Fill 经 canonical 私有事实入口回写，事实拒绝会终止模拟。生成器的 L3 真值目前仍未接入这条命令执行路径（见运行边界）。connector 不再依赖 mm-sim；`mm-sim` 依赖 connector 的离线 Session/协议接口。
 - `wal-verify` / `wal-checkpoint` 已从 live CLI 移入 `exchange-offline`，报告工具和 CLI 用例同步；Binance census 移除无效单值 venue/source 参数，systemd 入口收为单一 `mm-census.service`。
 - 仅用于 adapter 边界/fault conformance 的 synthetic stream adapter 已从生产 connector 模块移到 integration-test support；默认 registry 只注册 Binance。
-- 当前工作树通过 `cargo check --locked --workspace --all-features`，也通过 `cargo check --locked -p mm-sim --all-features`；本轮没有运行测试。`git diff --check` 通过。编译不代表运行时、实盘、经济或目标主机验收。
+- 当前主干通过 `cargo fmt --all -- --check`、`cargo check --locked --workspace --all-features`、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features`、`cargo build --locked --release --workspace --all-features` 和 `cargo +1.94.0 check --locked --workspace --all-features`；新增的 `adapter_boundary`、`connectors`、`mm-sim --tests --all-features` 目标也通过 `cargo check` 编译，未执行测试。`cargo audit --no-fetch --no-yanked` 基于本地 advisory DB `4ef2df8e`（2026-11-13）扫描 Cargo.lock 中 170 个 crate，未发现已知漏洞；未检查 yanked 状态。默认 audit 更新数据库因 `~/.cargo` 锁文件只读而失败。以上编译和静态门禁不代表运行时、实盘、经济或目标主机验收。
 - 后续主干修复 `344ea04` 收紧生成市场配置：拒绝超出 `i64` 的层数和无法表示的盘口端点，逐档 bid/ask 价格使用 checked arithmetic；生成器在分配 L3 盘口前核验配置种子深度的保守字节预算（warmup 可能修剪档位，因此不代表最终快照大小）。`cargo check --locked --workspace --all-features` 通过；未运行测试。
 - `recording::generate` 不再复制未消费的初始 L3 venue 和事件带；`maximum_bytes` 现在限制实际产生的 Binance public/market 记录，不把不可消费的临时事件带算作输出。
 - 静态检查不代表模型校准、联合转移误差、隐藏队列、真实账户闭环或目标主机部署已验收。
