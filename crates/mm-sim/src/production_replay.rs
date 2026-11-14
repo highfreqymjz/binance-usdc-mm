@@ -1012,6 +1012,9 @@ fn deliver_fixed(
                 Report::Response { .. } => {
                     return Err("recorded L2 venue emitted a raw exchange response".into());
                 }
+                Report::L3OrderUpdate { .. } => {
+                    return Err("recorded L2 venue emitted an L3-only order update".into());
+                }
                 Report::Timeout { .. } => {
                     return Err("recorded L2 venue emitted an L3-only timeout fault".into());
                 }
@@ -1741,6 +1744,14 @@ fn deliver_l3_reports(
                     .session
                     .transport_at(&mut state.engine, true, now, now)?;
             }
+            Report::L3OrderUpdate { .. } => {
+                let raw = l3_private_order_update(&state.session.binding, &report, now)?;
+                state
+                    .session
+                    .private_at(&mut state.engine, raw.as_bytes(), now, now)?;
+                let evidence_hash = hash(raw.as_bytes());
+                reconcile_l3(state, execution, world, now, evidence_hash)?;
+            }
             report @ Report::Receipt(_) => {
                 let Report::Receipt(receipt) = report else {
                     unreachable!()
@@ -1765,6 +1776,18 @@ fn deliver_l3_reports(
                 body,
             } => {
                 let evidence_hash = hash(&body);
+                let amend_gtx_cancel = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| value["code"].as_i64())
+                    == Some(-5022)
+                    && state
+                        .engine
+                        .state()
+                        .commands
+                        .get(&command_id)
+                        .is_some_and(|intent| {
+                            matches!(intent.command.action, Action::Amend { .. })
+                        });
                 let response = exchange_connectors::rest::Response {
                     complete: true,
                     status,
@@ -1776,7 +1799,9 @@ fn deliver_l3_reports(
                     state
                         .session
                         .order_response(&mut state.engine, command_id, &response)?;
-                reconcile_l3(state, execution, world, now, evidence_hash)?;
+                if !amend_gtx_cancel {
+                    reconcile_l3(state, execution, world, now, evidence_hash)?;
+                }
             }
             report @ Report::Fill { .. } => {
                 state.private_frame(now, vec![report_fact(symbol.clone(), report)?])?;
@@ -2064,6 +2089,67 @@ fn l3_private_fill(binding: &Binding, report: &Report, receive_ns: u64) -> Resul
     serde_json::to_string(&payload).map_err(|error| error.to_string())
 }
 
+fn l3_private_order_update(binding: &Binding, report: &Report, receive_ns: u64) -> Result<String> {
+    let Report::L3OrderUpdate {
+        order_id,
+        side,
+        price,
+        total,
+        filled,
+        status,
+        execution_type,
+    } = report
+    else {
+        return Err("L3 private order encoder received a non-order report".into());
+    };
+    let units = binding.contract.units();
+    if ![-1, 1].contains(side)
+        || *price <= 0
+        || *total <= 0
+        || *filled < 0
+        || *filled > *total
+        || !matches!((*status, *execution_type), ("CANCELED", "CANCELED"))
+    {
+        return Err("invalid L3 terminal order update".into());
+    }
+    let event_ms = receive_ns / 1_000_000;
+    let payload = serde_json::json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "E": event_ms,
+        "T": event_ms,
+        "o": {
+            "s": binding.contract.identity.instrument,
+            "c": binding.client_id(*order_id)?,
+            "S": if *side > 0 { "BUY" } else { "SELL" },
+            "o": "LIMIT",
+            "f": "GTX",
+            "q": scaled_decimal(i128::from(*total), units.quantity_decimals)?,
+            "p": scaled_decimal(i128::from(*price), units.price_decimals)?,
+            "ap": "0",
+            "sp": "0",
+            "x": execution_type,
+            "X": status,
+            "i": order_id.to_string(),
+            "l": "0",
+            "z": scaled_decimal(i128::from(*filled), units.quantity_decimals)?,
+            "L": "0",
+            "N": binding.contract.identity.settlement_currency,
+            "n": "0",
+            "t": 0,
+            "m": false,
+            "R": false,
+            "wt": "CONTRACT_PRICE",
+            "ot": "LIMIT",
+            "ps": "BOTH",
+            "cp": false,
+            "rp": "0",
+            "V": "NONE",
+            "er": "0"
+        }
+    });
+    serde_json::to_string(&payload).map_err(|error| error.to_string())
+}
+
 fn report_fact(symbol: String, report: Report) -> Result<Fact> {
     Ok(match report {
         Report::Fill {
@@ -2110,6 +2196,9 @@ fn report_fact(symbol: String, report: Report) -> Result<Fact> {
         Report::Receipt(receipt) => Fact::Receipt(receipt),
         Report::Response { .. } => {
             return Err("raw exchange response is not a canonical fact".into());
+        }
+        Report::L3OrderUpdate { .. } => {
+            return Err("simulated private order update is not a canonical fact".into());
         }
         Report::Timeout { .. } => {
             return Err("simulated client timeout is not a canonical venue fact".into());

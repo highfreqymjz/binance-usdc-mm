@@ -514,17 +514,48 @@ impl L3Execution {
                 )? {
                     Submission::Rejected(Reject::PostOnlyWouldCross) => {
                         self.orders.remove(&order_id);
+                        let total = old
+                            .total
+                            .checked_mul(self.units.lot)
+                            .ok_or("amended order total quantity overflow")?;
                         let filled = old
                             .filled
                             .checked_mul(self.units.lot)
                             .ok_or("amended order fill quantity overflow")?;
+                        let price = old
+                            .price_ticks
+                            .checked_mul(self.units.tick)
+                            .ok_or("amended order price overflow")?;
                         self.completed.insert(order_id, (total, filled));
+                        self.terminal_orders.insert(
+                            order_id,
+                            TerminalOrder {
+                                side: old.side,
+                                price_ticks: old.price_ticks,
+                                total: old.total,
+                                filled: old.filled,
+                                status: "CANCELED",
+                            },
+                        );
                         self.response(
                             at,
                             command_id,
                             400,
                             -5022,
                             "GTX amendment would have matched",
+                        )?;
+                        self.schedule_report(
+                            at.checked_add(1)
+                                .ok_or("amend cancellation time overflow")?,
+                            Report::L3OrderUpdate {
+                                order_id,
+                                side: old.side.sign(),
+                                price,
+                                total,
+                                filled,
+                                status: "CANCELED",
+                                execution_type: "CANCELED",
+                            },
                         )?;
                     }
                     Submission::Accepted { fills, rested } => {

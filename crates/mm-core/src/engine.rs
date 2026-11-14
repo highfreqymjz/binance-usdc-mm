@@ -509,12 +509,12 @@ pub enum Event {
     },
     Receipt(Receipt),
     /// Venue evidence that an order with no command pending reached a final
-    /// state on the venue's own initiative: a deadman (countdown) cancel, a
-    /// liquidation or administrative cancel, an expiry. Its cumulative
-    /// quantities must be the kernel's: executions are booked first, from
-    /// their own records. Evidence is order history or an individual order
-    /// status read after the order was accepted (`auto_recovery`), never
-    /// the absence of an order from an active-order snapshot.
+    /// state: a deadman cancel, liquidation, administrative cancel, expiry,
+    /// or a side effect of a command already resolved as rejected. Its
+    /// cumulative quantities must be the kernel's: executions are booked
+    /// first, from their own records. Evidence is an order update/history or
+    /// an individual order status read after acceptance, never the absence
+    /// of an order from an active-order snapshot.
     OrderClosed {
         order_id: u64,
         generation: u64,
@@ -3163,9 +3163,22 @@ impl State {
                             .ok_or("price overflow")?;
                     }
                 } else {
+                    if receipt.terminal {
+                        if !matches!(&intent.command.action, Action::Amend { .. })
+                            || receipt.total != order.order.total
+                            || receipt.filled != order.order.filled
+                        {
+                            return Err(
+                                "rejected terminal receipt does not match the prior order".into()
+                            );
+                        }
+                    }
                     order.order.reject_command()?;
                     if let Some(price) = intent.previous_price {
                         order.price = price;
+                    }
+                    if receipt.terminal {
+                        order.order.reconcile(receipt.total, receipt.filled, true)?;
                     }
                 }
                 let item = self

@@ -10,9 +10,11 @@ use crate::{
     rest::Client,
 };
 use mm_core::{
-    engine::{Engine, Event, Work},
+    engine::{CommandStatus, Engine, Event, Receipt, Work},
     handoff::{MonotonicClock, Outcome},
     input::Frame,
+    joint::control::Action,
+    orders::Pending,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -641,12 +643,24 @@ impl Session {
             receive_ns,
             wall_time_ns: receive_ns,
             exchange_time_ns: None,
-            evidence_hash: evidence.evidence_hash,
+            evidence_hash: evidence.evidence_hash.clone(),
             facts,
             delivered: None,
             continuous: None,
         };
         let mut seq = next.canonical(engine, frame, apply_ns)?;
+        if let Some((command_id, total, filled)) =
+            correlated_cancelled_amendment(&self.binding, engine, &evidence)?
+        {
+            engine.apply(Event::Receipt(Receipt {
+                command_id,
+                accepted: false,
+                total,
+                filled,
+                terminal: true,
+                evidence: evidence.evidence_hash.clone(),
+            }))?;
+        }
         // A fill of an order this system did not place (`FillRegistry::facts`)
         // leaves the position unconfirmed: reconcile before any new risk.
         if external > 0
@@ -1099,6 +1113,100 @@ impl Session {
         }
     }
 }
+
+/// A Binance GTX amendment that would cross cancels the existing order while
+/// rejecting the amendment. Correlate that side effect only when the private
+/// cancellation exactly describes the pre-amend order and all its executions
+/// are already in Core; otherwise leave the command unresolved for recovery.
+fn correlated_cancelled_amendment(
+    binding: &Binding,
+    engine: &Engine,
+    evidence: &private::PrivateEvidence,
+) -> Result<Option<(u64, i64, i64)>> {
+    let raw = evidence.raw.get("data").unwrap_or(&evidence.raw);
+    let update = &raw["o"];
+    if raw["e"] != "ORDER_TRADE_UPDATE"
+        || update["x"] != "CANCELED"
+        || update["X"] != "CANCELED"
+        || evidence.orders.len() != 1
+    {
+        return Ok(None);
+    }
+    let Some(client_id) = evidence.orders[0].client_id.as_deref() else {
+        return Ok(None);
+    };
+    let Ok(order_id) = binding.order_id(client_id) else {
+        return Ok(None);
+    };
+    if evidence.orders[0].exchange_order_id != order_id.to_string() {
+        return Ok(None);
+    }
+    let Some(order) = engine.state().orders.get(&order_id) else {
+        return Ok(None);
+    };
+    let observed = &evidence.orders[0];
+    if !observed.terminal
+        || observed.symbol != binding.contract.identity.instrument
+        || observed.side != order.order.side
+        || observed.total != order.order.total
+        || observed.filled != order.order.filled
+        || observed.price != Some(order.price)
+    {
+        return Ok(None);
+    }
+    let lot = binding.contract.units().lot;
+    let tick = binding.contract.units().tick;
+    let mut match_command = None;
+    for (&command_id, intent) in &engine.state().commands {
+        if !matches!(
+            intent.status,
+            CommandStatus::Attempted | CommandStatus::Unknown
+        ) || intent.request_serial.is_none()
+        {
+            continue;
+        }
+        let Action::Amend {
+            key,
+            new_generation,
+            price,
+            total_lots,
+        } = &intent.command.action
+        else {
+            continue;
+        };
+        if key.id != order_id {
+            continue;
+        }
+        let requested_total = total_lots
+            .checked_mul(lot)
+            .ok_or("amend cancellation quantity overflow")?;
+        let requested_price = price
+            .checked_mul(tick)
+            .ok_or("amend cancellation price overflow")?;
+        let pending_matches = matches!(
+            order.order.pending,
+            Pending::Amend { new_total } | Pending::UnknownAmend { new_total }
+                if new_total == requested_total
+        );
+        if !pending_matches
+            || *new_generation
+                != order
+                    .generation
+                    .checked_add(1)
+                    .ok_or("order generation overflow")?
+            || intent.previous_price != Some(order.price)
+            || (requested_total == order.order.total && requested_price == order.price)
+        {
+            continue;
+        }
+        if match_command.is_some() {
+            return Ok(None);
+        }
+        match_command = Some((command_id, order.order.total, order.order.filled));
+    }
+    Ok(match_command)
+}
+
 #[derive(Debug, Serialize)]
 pub enum Step {
     Progress,

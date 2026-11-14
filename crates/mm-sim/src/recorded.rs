@@ -148,6 +148,15 @@ pub enum Report {
         cumulative: i64,
         terminal: bool,
     },
+    L3OrderUpdate {
+        order_id: u64,
+        side: i8,
+        price: i64,
+        total: i64,
+        filled: i64,
+        status: &'static str,
+        execution_type: &'static str,
+    },
     Receipt(Receipt),
     Response {
         command_id: u64,
