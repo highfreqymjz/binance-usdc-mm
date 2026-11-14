@@ -2256,7 +2256,7 @@ impl Mesh<'_> {
         // threads (most of the cost; a release's ranks are often one per
         // mode, too small to split). The closure then runs in rank order on
         // them, with the same arithmetic in the same order.
-        type Outcomes = Vec<(f64, f64, Vec<(usize, f64)>)>;
+        type Outcomes = Vec<(f64, f64, Option<Vec<(usize, f64)>>)>;
         let impulses = split_range(n, PARALLEL_NODES, &|range| {
             let mut found: Vec<Vec<(String, Outcomes)>> = Vec::with_capacity(range.len());
             for i in range {
@@ -2283,7 +2283,16 @@ impl Mesh<'_> {
                         if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
                             return Err("invalid intervention outcome".into());
                         }
-                        outcomes.push((probability, reward, domain.stencil(&destination)?));
+                        // An outcome outside the value support (a post
+                        // behind the touch from the top of the edge axis)
+                        // makes its intervention no action at this node, as
+                        // an unsupported flow is not in the step-size rule.
+                        let stencil = match domain.stencil(&destination) {
+                            Ok(stencil) => Some(stencil),
+                            Err(e) if *e == *"continuous state outside value support" => None,
+                            Err(e) => return Err(e),
+                        };
+                        outcomes.push((probability, reward, stencil));
                     }
                     node.push((intervention.id, outcomes));
                 }
@@ -2303,6 +2312,11 @@ impl Mesh<'_> {
                 let mut value = 0.0;
                 let mut supported_outcomes = true;
                 for (probability, reward, stencil) in outcomes {
+                    let Some(stencil) = stencil else {
+                        mass += probability;
+                        supported_outcomes = false;
+                        continue;
+                    };
                     if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
                         return Err(
                             "instantaneous control cycle or missing resource-state augmentation"
