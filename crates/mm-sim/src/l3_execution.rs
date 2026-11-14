@@ -590,6 +590,10 @@ impl L3Execution {
         } else {
             0
         };
+        if closable == 0 {
+            self.response(at, command_id, 400, -2024, "Position is not sufficient")?;
+            return Ok(Vec::new());
+        }
         let lots = (total / self.units.lot).min(closable);
         let price = limit.map(|p| p / self.units.tick);
         let execution = if lots == 0 {
