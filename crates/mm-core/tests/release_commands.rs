@@ -92,7 +92,7 @@ fn a_release_that_can_post_without_the_execution_catalog_is_refused() {
         initial_flow: "keep".into(),
         maximum_market_age_ns: 100_000_000,
         recovery: None,
-        observation_schema: None,
+        observation_schema: serde_json::from_str(r#"{"version":"test-event-kind"}"#).unwrap(),
         errors: serde_json::from_value(serde_json::json!({
             "maximum_nodes": 10_000,
             "action_restriction": bound(),
