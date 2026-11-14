@@ -93,8 +93,10 @@ closed loop: `GeneratedMarket` advances the same L3 book used by
 `L3Execution`; public Binance-shaped depth/trade/mark frames enter the
 production `Session` and `Engine`; Core commands arrive at that L3 book. L3
 fills are encoded as Binance `ORDER_TRADE_UPDATE` frames, decoded through
-`Session::private_at`, and followed by account recovery from independent L3
-position, cash, and open-order state. Accepted post/cancel/amend/reduce reports
+`Session::private_at`. Initial recovery cash/position, subsequent account
+health, and reconciliation all read the independent L3 execution account;
+Core ledger values are not used to manufacture those account observations.
+Accepted post/cancel/amend/reduce reports
 use the production order-status parser and `Session::confirm_order`. Known
 post-only and no-op amendment rejections pass through the same Binance outcome
 classifier as live writes. Outcomes that classifier marks uncertain time out
