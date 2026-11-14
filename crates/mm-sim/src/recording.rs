@@ -370,7 +370,46 @@ impl GeneratedMarket {
         if self.total_bytes > self.maximum_bytes {
             return Err("generated recording exceeded maximum_bytes".into());
         }
+        self.report.public_frames = self
+            .report
+            .public_frames
+            .checked_add(1)
+            .ok_or("generated public frame count overflow")?;
         Ok(Some(frame))
+    }
+
+    /// Encode public trades caused by a simulated own taker command. Fill
+    /// reports remain private and are returned separately by L3Execution.
+    pub fn capture_own_fills(&mut self, now: u64, fills: &[crate::book::Fill]) -> Result<Vec<u8>> {
+        if fills.is_empty() {
+            return Ok(Vec::new());
+        }
+        let trades: Vec<_> = fills
+            .iter()
+            .map(|fill| (fill.aggressor_side(), fill.price, fill.quantity))
+            .collect();
+        let mut market = Vec::new();
+        let added = trade_frames(
+            &mut market,
+            &self.symbol,
+            &trades,
+            self.units,
+            now,
+            &mut self.trade_id,
+        )?;
+        self.report.market_frames = self
+            .report
+            .market_frames
+            .checked_add(added)
+            .ok_or("generated market frame count overflow")?;
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(market.len() as u64)
+            .ok_or("generated recording byte count overflow")?;
+        if self.total_bytes > self.maximum_bytes {
+            return Err("generated recording exceeded maximum_bytes".into());
+        }
+        Ok(market)
     }
 
     fn encode_depth_frame(&mut self, now: u64) -> Result<Vec<u8>> {
@@ -499,11 +538,6 @@ impl GeneratedMarket {
             .events
             .checked_add(1)
             .ok_or("generated event count overflow")?;
-        self.report.public_frames = self
-            .report
-            .public_frames
-            .checked_add(1)
-            .ok_or("generated public frame count overflow")?;
         self.report.final_sequence = self.seq;
         self.report.final_bid_levels = self.previous_bid.len();
         self.report.final_ask_levels = self.previous_ask.len();

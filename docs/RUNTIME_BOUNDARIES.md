@@ -39,7 +39,8 @@ does not depend on or import `mm-sim`.
 | `MarkoutEstimate`, `MarkoutValidate`, `PairedBaseline` → `passive_replay` | Hypothetical passive-order fills, costs, and diagnostics on recorded feeds | KEEP_OFFLINE |
 | `CalibrateRelease` → `release_calibration` | Fit the canonical `ReleaseBuild` inputs from exported records | KEEP_OFFLINE |
 | `ExportTraining` → `training_export` / `binance_recording` | Replay through production `Session` and export observed batches | KEEP_OFFLINE |
-| `mm-sim-replay` → `mm-sim::production_replay` → connector `Session` / production `Engine` → `mm-sim::recorded::Venue` | Recorded and generated inputs share the production Core pipeline and virtual execution/account owner | KEEP_OFFLINE |
+| `mm-sim-replay` → `production_replay::run` | Captured L2 data, production `Session` / `Engine`, and the bounded L2 counterfactual venue | KEEP_OFFLINE |
+| `mm-sim-replay` → `production_replay::run_generated` | Generated Binance public facts feed the production `Session` / `Engine`; commands reach an L3 venue whose public depth changes and delayed canonical reports return to Core | KEEP_OFFLINE |
 | `WalVerify`, `WalCheckpoint`, `EvidenceReport`, `WalBench` | Offline WAL validation/checkpointing, evidence inspection, and storage benchmark | KEEP_OFFLINE |
 | `exchange-offline` binary | `src/bin/offline.rs` delegates to the shared CLI with `offline-tools`; exposes the gated release, WAL, evidence, calibration, export, markout, and replay-analysis commands | KEEP_OFFLINE |
 | `account-economics` binary | `scripts/account_economics.rs`; standalone bounded file-in/file-out accounting, with no connector dependency | KEEP_OFFLINE |
@@ -83,20 +84,24 @@ through the production `Session` and `mm-core::Engine` path.
 
 ### Replay scope and explicit limits
 
-`production_replay::run_generated` currently calls `recording::generate` to
-produce an exogenous Binance-shaped recording, then passes those bytes through
-the same replay loop used for captured data. That loop executes Core commands
-in `mm-sim::recorded::Venue`, whose fills use the L2 front/back queue bound.
-Generated exogenous events are unchanged by strategy orders. This is the
-declared no-impact counterfactual mode; the report does not call its result
-real PnL or generated-world L3 PnL. Hidden queue position, live fees, and
-structural error remain unknown. The separate L3 simulator remains an
-independent market-impact oracle and does not receive production Core Effects.
+`production_replay::run` is the captured-data, no-impact counterfactual path:
+its execution model is `mm-sim::recorded::Venue`, and its front/back queue
+bounds are hypotheses over observed L2. `run_generated` is the generated-world
+closed loop: `GeneratedMarket` advances the same L3 book used by
+`L3Execution`; public Binance-shaped depth/trade/mark frames enter the
+production `Session` and `Engine`; Core commands arrive at that L3 book; and
+virtual fills/receipts return through `Session::canonical`. The L3 path reports
+its declared fee, latency, and generated-process assumptions. It does not
+establish live Binance queue position, fees, structural error, or real PnL.
+Private reports are currently normalized by the simulator before the canonical
+Session entry; raw Binance user-stream decoding and exchange-specific ACK
+parity remain an integration gap against FINAL_SYSTEM_DESIGN §17.4.
+
 
 ## Source-size accounting
 
 At baseline `efcc513`, `exchange-connectors` had a normal dependency on
-`mm-sim`. The current `mm-sim/src` contains 24 Rust files and 12,587 physical
+`mm-sim`. The current `mm-sim/src` contains 25 Rust files and 13,637 physical
 lines, including tests and the standalone simulator CLI; none are in the
 default connector dependency graph. Six offline-only connector modules add
 6,473 physical lines behind `offline-tools`. Together these remove 19,060
@@ -104,7 +109,7 @@ physical Rust source lines from the default live compile graph, including
 comments and test code; this is a source count, not a count of machine
 instructions or non-test Rust statements. In this worktree snapshot,
 `crates/`, `scripts/`, `tools/`, and `deploy/` contain 228 `.rs`, `.py`, `.sh`,
-and `.toml` files with 119,162 physical lines (113,531 Rust lines); these
+and `.toml` files with 120,066 physical lines (114,435 Rust lines); these
 counts include tests and fixtures and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does

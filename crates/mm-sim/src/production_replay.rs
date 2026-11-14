@@ -51,6 +51,7 @@ use mm_core::{
     request_budget::{CounterSnapshot, TimeRange},
 };
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub use crate::{
@@ -382,9 +383,25 @@ impl ReleaseState {
 
 /// Run every scheduled task the engine has at `now` that the replay can
 /// serve; submitted commands go to `venue`.
-fn service(
+trait CommandSink {
+    fn submit_arrival(&mut self, now: u64, arrival: Arrival) -> Result<()>;
+}
+
+impl CommandSink for Venue {
+    fn submit_arrival(&mut self, now: u64, arrival: Arrival) -> Result<()> {
+        self.submit(now, arrival)
+    }
+}
+
+impl CommandSink for crate::l3_execution::L3Execution {
+    fn submit_arrival(&mut self, now: u64, arrival: Arrival) -> Result<()> {
+        self.submit(now, arrival)
+    }
+}
+
+fn service<V: CommandSink>(
     r: &mut ReleaseState,
-    venue: &mut Venue,
+    venue: &mut V,
     clock: &mut Clock,
     commands: &mut BTreeMap<String, u64>,
 ) -> Result<()> {
@@ -487,7 +504,7 @@ fn service(
                     Arrival::Reduce { .. } => "reduce",
                 };
                 count(commands, kind);
-                venue.submit(now, arrival)?;
+                venue.submit_arrival(now, arrival)?;
                 clock.tick();
             }
             Work::RefreshHealth => {
@@ -597,29 +614,7 @@ fn deliver_release(
         for (_, report) in venue.due(t) {
             let now = clock.at(t);
             let symbol = r.engine.state().config.contract.identity.instrument.clone();
-            let fact = match report {
-                Report::Fill {
-                    order_id,
-                    trade_id,
-                    side,
-                    quantity,
-                    price,
-                    fee,
-                    fee_residual,
-                } => Fact::Fill {
-                    order_id,
-                    trade: mm_core::ledger::Trade {
-                        symbol,
-                        id: trade_id,
-                        side: i64::from(side),
-                        quantity,
-                        price,
-                        fee: Some(fee),
-                        fee_residual,
-                    },
-                },
-                Report::Receipt(receipt) => Fact::Receipt(receipt),
-            };
+            let fact = report_fact(symbol, report);
             r.private_frame(now, vec![fact])?;
             clock.tick();
             let decided = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
@@ -1151,43 +1146,348 @@ pub struct GeneratedReport {
     pub simulation: SimReport,
 }
 
+fn generated_payloads(bytes: &[u8]) -> Result<Vec<(Vec<u8>, u64)>> {
+    let mut frames = Vec::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let envelope: Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+        let receive_ns = envelope["m"]
+            .as_u64()
+            .ok_or("generated frame lacks receive time")?;
+        let raw = if envelope["mk"] == "snapshot" {
+            envelope["body"]
+                .as_str()
+                .ok_or("generated snapshot lacks raw body")?
+                .as_bytes()
+                .to_vec()
+        } else {
+            serde_json::to_vec(
+                envelope["r"]["data"]
+                    .as_object()
+                    .ok_or("generated frame lacks Binance data object")?,
+            )
+            .map_err(|e| e.to_string())?
+        };
+        frames.push((raw, receive_ns));
+    }
+    Ok(frames)
+}
+
+fn feed_generated_stream(
+    state: &mut ReleaseState,
+    execution: &mut crate::l3_execution::L3Execution,
+    clock: &mut Clock,
+    commands: &mut BTreeMap<String, u64>,
+    refused: &mut BTreeMap<String, u64>,
+    bytes: &[u8],
+    source: &str,
+    start_ns: u64,
+) -> Result<u64> {
+    let mut delivered = 0;
+    for (raw, receive_ns) in generated_payloads(bytes)? {
+        let now = clock.at(receive_ns);
+        let before = state
+            .engine
+            .state()
+            .last_continuous
+            .as_ref()
+            .map(|l| l.now_ns);
+        if let Err(e) = state.session.public_at(&mut state.engine, &raw, now, now) {
+            count(refused, &format!("{source}: {e}"));
+        }
+        let after = state
+            .engine
+            .state()
+            .last_continuous
+            .as_ref()
+            .map(|l| l.now_ns);
+        if before != after {
+            state.stats.decisions += 1;
+            state.note_decision();
+        }
+        if state.stats.fault_after_s.is_none() && state.engine.state().model_fault.is_some() {
+            state.stats.fault_after_s = Some(now.saturating_sub(start_ns) as f64 * 1e-9);
+        }
+        if now >= state.private_transport_ns.saturating_add(1_000_000_000) {
+            state
+                .session
+                .transport_at(&mut state.engine, true, now, now)?;
+            state.private_transport_ns = now;
+        }
+        service(state, execution, clock, commands)?;
+        delivered += 1;
+    }
+    Ok(delivered)
+}
+
+fn deliver_l3_reports(
+    state: &mut ReleaseState,
+    execution: &mut crate::l3_execution::L3Execution,
+    clock: &mut Clock,
+    commands: &mut BTreeMap<String, u64>,
+    until: u64,
+) -> Result<()> {
+    let symbol = state
+        .engine
+        .state()
+        .config
+        .contract
+        .identity
+        .instrument
+        .clone();
+    for (at, report) in execution.due(until) {
+        let now = clock.at(at);
+        state.private_frame(now, vec![report_fact(symbol.clone(), report)])?;
+        clock.tick();
+        service(state, execution, clock, commands)?;
+    }
+    Ok(())
+}
+
+fn report_fact(symbol: String, report: Report) -> Fact {
+    match report {
+        Report::Fill {
+            order_id,
+            trade_id,
+            side,
+            quantity,
+            price,
+            fee,
+            fee_residual,
+        } => Fact::Fill {
+            order_id,
+            trade: mm_core::ledger::Trade {
+                symbol,
+                id: trade_id,
+                side: i64::from(side),
+                quantity,
+                price,
+                fee: Some(fee),
+                fee_residual,
+            },
+        },
+        Report::Receipt(receipt) => Fact::Receipt(receipt),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_generated(
-    binding: Binding,
-    config: Config,
+    mut binding: Binding,
+    mut config: Config,
     release: Option<ModelRelease>,
     gate: Option<mm_core::joint::adverse_selection::GateTable>,
     options: Options,
-    generated: &crate::recording::Spec,
+    generated_spec: &crate::recording::Spec,
     symbol: &str,
     scratch: &std::path::Path,
 ) -> Result<GeneratedReport> {
-    let release_contract = release
-        .as_ref()
-        .and_then(|r| r.program.contract.as_ref())
-        .unwrap_or(&config.contract);
-    if generated.units != *release_contract.units() {
+    options.validate()?;
+    let mut release =
+        release.ok_or("generated production replay requires a frozen model release")?;
+    config.contract = release
+        .program
+        .contract
+        .clone()
+        .ok_or("release program without a contract")?;
+    if generated_spec.units != *config.contract.units() {
         return Err("generated market units differ from the effective service contract".into());
     }
-    let recording = crate::recording::generate(generated, symbol)?;
-    let public_sha256 = hash(&recording.public);
-    let market_sha256 = hash(&recording.market);
-    let generator = recording.report;
-    let simulation = run(
+    if let Some(gate) = gate {
+        config.fee_gate.adverse_selection = Some(gate);
+    }
+    if let Some(recovery) = options.release_recovery.clone() {
+        release.recovery = Some(recovery);
+    }
+    let release_sha256 = release.artifact_hash.clone();
+    let contract = ContractSpec::from_contract(&config.contract)?;
+    let units = config.contract.units();
+    let lot = units.lot;
+    let usdc = 10f64.powi(i32::from(config.contract.money_decimals));
+    std::fs::create_dir(scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+    let _scratch = tempdir::Dir(scratch.to_path_buf());
+    let mut market = crate::recording::GeneratedMarket::new(generated_spec, symbol)?;
+    let end_ns = market.end_ns()?;
+    binding.contract = config.contract.clone();
+    let initial_cash = config.initial_cash;
+    let mut state = ReleaseState::new(
         binding,
-        config,
+        config.clone(),
         release,
-        gate,
-        options,
-        std::io::Cursor::new(recording.public),
-        std::io::Cursor::new(recording.market),
-        symbol,
-        scratch,
+        &scratch.join("production-l3"),
     )?;
+    let mut execution = crate::l3_execution::L3Execution::new(contract, &options, initial_cash)?;
+    let mut clock = Clock { now: 0 };
+    let mut commands = BTreeMap::new();
+    let mut refused = BTreeMap::new();
+    let mut public_bytes = Vec::new();
+    let mut market_bytes = Vec::new();
+    let start_ns = generated_spec.warmup_ns;
+    let (initial_public, initial_market) = market
+        .take_initial()
+        .ok_or("generated market initial frames missing")?;
+    public_bytes.extend_from_slice(&initial_public);
+    market_bytes.extend_from_slice(&initial_market);
+    let mut public_records = feed_generated_stream(
+        &mut state,
+        &mut execution,
+        &mut clock,
+        &mut commands,
+        &mut refused,
+        &initial_public,
+        "public",
+        start_ns,
+    )?;
+    let mut market_records = feed_generated_stream(
+        &mut state,
+        &mut execution,
+        &mut clock,
+        &mut commands,
+        &mut refused,
+        &initial_market,
+        "market",
+        start_ns,
+    )?;
+    service(&mut state, &mut execution, &mut clock, &mut commands)?;
+
+    loop {
+        let now = clock.now.max(market.venue.time.0);
+        let next_external = execution.next_event().unwrap_or(end_ns);
+        let deadline = next_external.max(now).min(end_ns);
+        if let Some(event) = market.step_until(deadline)? {
+            execution.market_event(&event.applied)?;
+            public_bytes.extend_from_slice(&event.public);
+            market_bytes.extend_from_slice(&event.market);
+            public_records += feed_generated_stream(
+                &mut state,
+                &mut execution,
+                &mut clock,
+                &mut commands,
+                &mut refused,
+                &event.public,
+                "public",
+                start_ns,
+            )?;
+            market_records += feed_generated_stream(
+                &mut state,
+                &mut execution,
+                &mut clock,
+                &mut commands,
+                &mut refused,
+                &event.market,
+                "market",
+                start_ns,
+            )?;
+            deliver_l3_reports(
+                &mut state,
+                &mut execution,
+                &mut clock,
+                &mut commands,
+                event.applied.time.0,
+            )?;
+            continue;
+        }
+
+        if deadline < market.venue.time.0 {
+            return Err("generated scheduler deadline precedes virtual clock".into());
+        }
+        let own_fills = execution.arrive(&mut market.venue, deadline)?;
+        if let Some(depth) = market.capture_own_book_change(deadline)? {
+            public_bytes.extend_from_slice(&depth);
+            public_records += feed_generated_stream(
+                &mut state,
+                &mut execution,
+                &mut clock,
+                &mut commands,
+                &mut refused,
+                &depth,
+                "public",
+                start_ns,
+            )?;
+        }
+        let own_trades = market.capture_own_fills(deadline, &own_fills)?;
+        if !own_trades.is_empty() {
+            market_bytes.extend_from_slice(&own_trades);
+            market_records += feed_generated_stream(
+                &mut state,
+                &mut execution,
+                &mut clock,
+                &mut commands,
+                &mut refused,
+                &own_trades,
+                "market",
+                start_ns,
+            )?;
+        }
+        deliver_l3_reports(
+            &mut state,
+            &mut execution,
+            &mut clock,
+            &mut commands,
+            deadline,
+        )?;
+        if deadline >= end_ns {
+            break;
+        }
+    }
+
+    let end_position = execution.position();
+    let before_close = execution.wealth(market.venue.mark)? - initial_cash;
+    let net = execution
+        .close(&mut market.venue, end_ns)?
+        .ok_or("generated L3 world lacks enough external depth to close position")?;
+    let state_snapshot = state.engine.state();
+    let mut release_stats = state.stats.clone();
+    release_stats.engine_wealth_usdc = state_snapshot.official_mark.as_ref().and_then(|mark| {
+        state_snapshot
+            .ledger
+            .trading_wealth(
+                mark.price_atoms,
+                state_snapshot.config.contract.money_decimals,
+            )
+            .ok()
+            .map(|wealth| (wealth - state_snapshot.config.initial_cash) as f64 / usdc)
+    });
+    release_stats.engine_position_lots = state_snapshot.ledger.position as f64 / lot as f64;
+    release_stats.halts = state_snapshot.halted.iter().cloned().collect();
+    release_stats.model_fault = state_snapshot.model_fault.clone();
+    release_stats.model_outages = state_snapshot.model_outages;
+    let report = RunReport {
+        strategy: "production_l3".into(),
+        queue: options.queues[0],
+        net_usdc: (net - initial_cash) as f64 / usdc,
+        net_before_close_usdc: before_close as f64 / usdc,
+        close_usdc: (net - initial_cash - before_close) as f64 / usdc,
+        close_covered: true,
+        fees_usdc: execution.fees_fine()? as f64 / 1e18,
+        maker_fills: execution.maker_fills,
+        taker_fills: execution.taker_fills,
+        volume_lots: execution.volume_lots as f64 / lot as f64,
+        rejected_posts: execution.rejected_posts,
+        final_position_lots: end_position as f64 / lot as f64,
+        commands,
+        release: Some(release_stats),
+        ..Default::default()
+    };
+    let simulation = Report_ {
+        options: options.clone(),
+        release_artifact_hash: Some(release_sha256),
+        seconds_replayed: (end_ns - start_ns) as f64 * 1e-9,
+        public_records,
+        market_records,
+        runs: vec![report],
+        paired: vec![],
+        reader: Default::default(),
+        market_refused: refused,
+        assumptions: vec![
+            "generated market and own orders share one L3 price-time matching book; public L2 is delivered through the production Session and Core".into(),
+            "private receipts and fills are scheduled after configured report latency and enter Core through Session::canonical".into(),
+            "maker and taker fees use the explicit replay fee inputs; the closing sweep uses actual external L3 depth and fails if it cannot flatten".into(),
+            "L3 queue priority is simulator truth under the selected generated process; it is not calibrated evidence of Binance hidden liquidity".into(),
+        ],
+    };
     Ok(GeneratedReport {
-        generator,
-        public_sha256,
-        market_sha256,
+        generator: market.report().clone(),
+        public_sha256: hash(&public_bytes),
+        market_sha256: hash(&market_bytes),
         simulation,
     })
 }

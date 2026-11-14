@@ -1,0 +1,566 @@
+//! L3 virtual execution for the production replay. This owns venue-side
+//! timing, matching outcomes and the simulated account; Core receives only
+//! delayed canonical reports and remains the sole order FSM and ledger.
+
+use crate::{
+    SimTime,
+    accounting::{Account, ContractSpec, FeeRates, Liquidity},
+    book::{Fill, Owner, Reject, Side, Submission},
+    recorded::{Arrival, Options, Report},
+    venue::Venue,
+};
+use mm_core::{Result, engine::Receipt};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy)]
+struct OwnOrder {
+    side: Side,
+    total: i64,
+    filled: i64,
+}
+
+/// Virtual exchange execution schedule attached to one L3 world.
+pub struct L3Execution {
+    account: Account,
+    units: mm_core::Units,
+    arrivals: BTreeMap<(u64, u64), Arrival>,
+    reports: BTreeMap<(u64, u64), Report>,
+    orders: BTreeMap<u64, OwnOrder>,
+    completed: BTreeMap<u64, (i64, i64)>,
+    sequence: u64,
+    place_ns: u64,
+    cancel_ns: u64,
+    report_ns: u64,
+    pub maker_fills: u64,
+    pub taker_fills: u64,
+    pub volume_lots: i64,
+    pub rejected_posts: u64,
+}
+
+impl L3Execution {
+    pub fn new(contract: ContractSpec, options: &Options, start_cash: i128) -> Result<Self> {
+        let units = contract.units();
+        if units.tick <= 0 || units.lot <= 0 {
+            return Err("L3 execution requires positive tick and lot units".into());
+        }
+        Ok(Self {
+            account: Account::new(
+                contract,
+                FeeRates {
+                    maker_millibp: options.maker_fee_millibp,
+                    taker_millibp: options.taker_fee_millibp,
+                },
+                start_cash,
+            )?,
+            units,
+            arrivals: BTreeMap::new(),
+            reports: BTreeMap::new(),
+            orders: BTreeMap::new(),
+            completed: BTreeMap::new(),
+            sequence: 0,
+            place_ns: latency_ns(options.place_latency_ms)?,
+            cancel_ns: latency_ns(options.cancel_latency_ms)?,
+            report_ns: latency_ns(options.report_latency_ms)?,
+            maker_fills: 0,
+            taker_fills: 0,
+            volume_lots: 0,
+            rejected_posts: 0,
+        })
+    }
+
+    pub fn position(&self) -> i64 {
+        self.account.ledger.position
+    }
+
+    pub fn fees_fine(&self) -> Result<i128> {
+        self.account.fees_fine()
+    }
+
+    pub fn wealth(&self, mark_ticks: i64) -> Result<i128> {
+        let units = self.account.contract.units();
+        let position_lots = self.position() / units.lot;
+        self.account
+            .economic_cash()?
+            .checked_add(self.account.contract.notional(mark_ticks, position_lots)?)
+            .ok_or_else(|| "L3 wealth overflow".into())
+    }
+
+    /// Cancel own resting orders and close only against actual external depth.
+    /// `None` means the world lacked enough executable quantity to flatten.
+    pub fn close(&mut self, world: &mut Venue, now: u64) -> Result<Option<i128>> {
+        for order in world.book.own_orders() {
+            world.book.cancel(order.id);
+        }
+        self.orders.clear();
+        if now < world.time.0 {
+            return Err("L3 close time moved backwards".into());
+        }
+        world.advance(SimTime(now))?;
+        let units = self.account.contract.units();
+        if self.position() % units.lot != 0 {
+            return Err("L3 position does not align to contract lot".into());
+        }
+        let position = self.position() / units.lot;
+        if position != 0 {
+            let side = if position > 0 { Side::Ask } else { Side::Bid };
+            let execution = world
+                .book
+                .market(Owner::Own, side, position.abs(), SimTime(now))?;
+            for fill in &execution.fills {
+                self.account
+                    .fill(side, fill.price, fill.quantity, Liquidity::Taker)?;
+                self.taker_fills += 1;
+                self.volume_lots = self
+                    .volume_lots
+                    .checked_add(fill.quantity)
+                    .ok_or("L3 volume overflow")?;
+            }
+            if execution.unfilled != 0 {
+                return Ok(None);
+            }
+        }
+        Ok(Some(self.account.economic_cash()?))
+    }
+
+    pub fn cash(&self) -> Result<i128> {
+        self.account.economic_cash()
+    }
+
+    pub fn submit(&mut self, now: u64, arrival: Arrival) -> Result<()> {
+        let delay = match arrival {
+            Arrival::Cancel { .. } => self.cancel_ns,
+            _ => self.place_ns,
+        };
+        let at = now.checked_add(delay).ok_or("L3 arrival time overflow")?;
+        let key = (at, self.next_sequence()?);
+        self.arrivals.insert(key, arrival);
+        Ok(())
+    }
+
+    pub fn next_event(&self) -> Option<u64> {
+        match (
+            self.arrivals.first_key_value().map(|(key, _)| key.0),
+            self.reports.first_key_value().map(|(key, _)| key.0),
+        ) {
+            (Some(a), Some(r)) => Some(a.min(r)),
+            (a, r) => a.or(r),
+        }
+    }
+
+    /// Apply commands whose latency has elapsed against the shared L3 world.
+    /// Returned fills are initiated by this account and must be broadcast as
+    /// public trades as well as delivered later on the private stream.
+    pub fn arrive(&mut self, world: &mut Venue, now: u64) -> Result<Vec<Fill>> {
+        if now < world.time.0 {
+            return Err("L3 command time moved backwards".into());
+        }
+        world.advance(SimTime(now))?;
+        let mut own_aggressor_fills = Vec::new();
+        while let Some((&key, _)) = self.arrivals.first_key_value() {
+            if key.0 > now {
+                break;
+            }
+            let arrival = self.arrivals.remove(&key).ok_or("L3 arrival disappeared")?;
+            own_aggressor_fills.extend(self.apply_arrival(world, key.0, arrival)?);
+        }
+        Ok(own_aggressor_fills)
+    }
+
+    /// Apply one external market event to virtual account truth. Only an own
+    /// resting maker fill changes this account; Core learns it through `due`.
+    pub fn market_event(&mut self, applied: &crate::venue::Applied) -> Result<()> {
+        for fill in &applied.fills {
+            if fill.maker_owner != Owner::Own {
+                continue;
+            }
+            if fill.aggressor_owner != Owner::External {
+                return Err("external L3 event has a non-external aggressor".into());
+            }
+            self.book_fill(
+                fill.time.0,
+                fill.maker_id,
+                fill.maker_side,
+                fill.price,
+                fill.quantity,
+                Liquidity::Maker,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn due(&mut self, now: u64) -> Vec<(u64, Report)> {
+        let mut due = Vec::new();
+        while let Some((&key, _)) = self.reports.first_key_value() {
+            if key.0 > now {
+                break;
+            }
+            if let Some(report) = self.reports.remove(&key) {
+                due.push((key.0, report));
+            }
+        }
+        due
+    }
+
+    fn apply_arrival(&mut self, world: &mut Venue, at: u64, arrival: Arrival) -> Result<Vec<Fill>> {
+        match arrival {
+            Arrival::Post {
+                command_id,
+                order_id,
+                side,
+                price,
+                total,
+            } => {
+                let (side, price_ticks, lots) = self.decode(side, price, total)?;
+                match world.book.submit_limit(
+                    order_id,
+                    Owner::Own,
+                    side,
+                    price_ticks,
+                    lots,
+                    true,
+                    SimTime(at),
+                )? {
+                    Submission::Rejected(Reject::PostOnlyWouldCross) => {
+                        self.rejected_posts += 1;
+                        self.completed.insert(order_id, (total, 0));
+                        self.receipt(at, command_id, false, total, 0, true)?;
+                    }
+                    Submission::Accepted { fills, rested } => {
+                        if !fills.is_empty() || rested != lots {
+                            return Err("post-only order unexpectedly executed".into());
+                        }
+                        self.orders.insert(
+                            order_id,
+                            OwnOrder {
+                                side,
+                                total: lots,
+                                filled: 0,
+                            },
+                        );
+                        self.receipt(at, command_id, true, total, 0, false)?;
+                    }
+                }
+                Ok(vec![])
+            }
+            Arrival::Cancel {
+                command_id,
+                order_id,
+            } => {
+                if world.book.cancel(order_id).is_some() {
+                    let order = self
+                        .orders
+                        .remove(&order_id)
+                        .ok_or("L3 live order state absent")?;
+                    let total = order
+                        .total
+                        .checked_mul(self.units.lot)
+                        .ok_or("cancel total overflow")?;
+                    let filled = order
+                        .filled
+                        .checked_mul(self.units.lot)
+                        .ok_or("cancel fill overflow")?;
+                    self.completed.insert(order_id, (total, filled));
+                    self.receipt(at, command_id, true, total, filled, true)?;
+                } else if let Some(&(total, filled)) = self.completed.get(&order_id) {
+                    self.receipt(at, command_id, true, total, filled, true)?;
+                } else {
+                    self.receipt(at, command_id, false, 0, 0, true)?;
+                }
+                Ok(vec![])
+            }
+            Arrival::Amend {
+                command_id,
+                order_id,
+                price,
+                total,
+            } => {
+                let Some(old) = self.orders.get(&order_id).copied() else {
+                    let (total, filled) = self.completed.get(&order_id).copied().unwrap_or((0, 0));
+                    self.receipt(at, command_id, false, total, filled, true)?;
+                    return Ok(vec![]);
+                };
+                let (side, price_ticks, lots) = self.decode(old.side.sign(), price, total)?;
+                let remaining = lots
+                    .checked_sub(old.filled)
+                    .ok_or("amend quantity underflow")?;
+                if remaining <= 0 {
+                    self.receipt(
+                        at,
+                        command_id,
+                        false,
+                        total,
+                        old.filled * self.units.lot,
+                        false,
+                    )?;
+                    return Ok(vec![]);
+                }
+                world.book.cancel(order_id);
+                match world.book.submit_limit(
+                    order_id,
+                    Owner::Own,
+                    side,
+                    price_ticks,
+                    remaining,
+                    true,
+                    SimTime(at),
+                )? {
+                    Submission::Rejected(Reject::PostOnlyWouldCross) => {
+                        self.orders.remove(&order_id);
+                        let filled = old.filled * self.units.lot;
+                        self.completed.insert(order_id, (total, filled));
+                        self.receipt(at, command_id, false, total, filled, true)?;
+                    }
+                    Submission::Accepted { fills, rested } => {
+                        if !fills.is_empty() || rested != remaining {
+                            return Err("amended post-only order unexpectedly executed".into());
+                        }
+                        self.orders.insert(
+                            order_id,
+                            OwnOrder {
+                                side,
+                                total: lots,
+                                filled: old.filled,
+                            },
+                        );
+                        self.receipt(
+                            at,
+                            command_id,
+                            true,
+                            total,
+                            old.filled * self.units.lot,
+                            false,
+                        )?;
+                    }
+                }
+                Ok(vec![])
+            }
+            Arrival::Reduce {
+                command_id,
+                side,
+                total,
+                limit,
+            } => self.reduce(world, at, command_id, side, total, limit),
+        }
+    }
+
+    fn reduce(
+        &mut self,
+        world: &mut Venue,
+        at: u64,
+        command_id: u64,
+        side: i8,
+        total: i64,
+        limit: Option<i64>,
+    ) -> Result<Vec<Fill>> {
+        if total % self.units.lot != 0 || limit.is_some_and(|p| p % self.units.tick != 0) {
+            return Err("L3 reduce does not align to contract units".into());
+        }
+        let side = Side::from_sign(side)?;
+        let position = self.position() / self.units.lot;
+        let closable = if position.signum() == i64::from(side.sign()) {
+            position.abs()
+        } else {
+            0
+        };
+        let lots = (total / self.units.lot).min(closable);
+        let price = limit.map(|p| p / self.units.tick);
+        let execution = if let Some(price) = price {
+            if lots == 0 {
+                None
+            } else {
+                Some(world.book.submit_limit(
+                    command_id,
+                    Owner::Own,
+                    side,
+                    price,
+                    lots,
+                    false,
+                    SimTime(at),
+                )?)
+            }
+        } else if lots > 0 {
+            let e = world.book.market(Owner::Own, side, lots, SimTime(at))?;
+            Some(Submission::Accepted {
+                fills: e.fills,
+                rested: 0,
+            })
+        } else {
+            None
+        };
+        let mut own_fills = Vec::new();
+        let mut filled = 0i64;
+        let mut rested = 0i64;
+        if let Some(execution) = execution {
+            if let Submission::Accepted {
+                fills,
+                rested: left,
+            } = execution
+            {
+                rested = left;
+                for fill in fills {
+                    if fill.aggressor_owner != Owner::Own {
+                        return Err("reduce fill lacks own aggressor identity".into());
+                    }
+                    filled = filled
+                        .checked_add(fill.quantity)
+                        .ok_or("reduce fill overflow")?;
+                    self.book_fill(
+                        at,
+                        command_id,
+                        side,
+                        fill.price,
+                        fill.quantity,
+                        Liquidity::Taker,
+                    )?;
+                    own_fills.push(fill);
+                }
+            }
+        }
+        let total_atoms = total;
+        let filled_atoms = filled
+            .checked_mul(self.units.lot)
+            .ok_or("reduce quantity overflow")?;
+        if rested > 0 {
+            self.completed.remove(&command_id);
+            self.orders.insert(
+                command_id,
+                OwnOrder {
+                    side,
+                    total: lots,
+                    filled,
+                },
+            );
+        } else {
+            self.completed
+                .insert(command_id, (total_atoms, filled_atoms));
+        }
+        self.receipt(at, command_id, true, total_atoms, filled_atoms, rested == 0)?;
+        Ok(own_fills)
+    }
+
+    fn decode(&self, side: i8, price: i64, quantity: i64) -> Result<(Side, i64, i64)> {
+        if price % self.units.tick != 0 || quantity % self.units.lot != 0 {
+            return Err("L3 command does not align to contract units".into());
+        }
+        Ok((
+            Side::from_sign(side)?,
+            price / self.units.tick,
+            quantity / self.units.lot,
+        ))
+    }
+
+    fn book_fill(
+        &mut self,
+        at: u64,
+        order_id: u64,
+        side: Side,
+        price: i64,
+        lots: i64,
+        liquidity: Liquidity,
+    ) -> Result<()> {
+        let (trade_id, fee, fee_residual) = self.account.fill(side, price, lots, liquidity)?;
+        match liquidity {
+            Liquidity::Maker => self.maker_fills += 1,
+            Liquidity::Taker => self.taker_fills += 1,
+        }
+        self.volume_lots = self
+            .volume_lots
+            .checked_add(lots)
+            .ok_or("L3 volume overflow")?;
+        let (total, filled, complete) = {
+            let order = self.orders.entry(order_id).or_insert(OwnOrder {
+                side,
+                total: lots,
+                filled: 0,
+            });
+            if order.side != side {
+                return Err("L3 fill side differs from order".into());
+            }
+            order.filled = order
+                .filled
+                .checked_add(lots)
+                .ok_or("L3 fill total overflow")?;
+            (
+                order
+                    .total
+                    .checked_mul(self.units.lot)
+                    .ok_or("L3 order total overflow")?,
+                order
+                    .filled
+                    .checked_mul(self.units.lot)
+                    .ok_or("L3 filled total overflow")?,
+                order.filled >= order.total,
+            )
+        };
+        let price = price
+            .checked_mul(self.units.tick)
+            .ok_or("L3 fill price overflow")?;
+        let quantity = lots
+            .checked_mul(self.units.lot)
+            .ok_or("L3 fill quantity overflow")?;
+        self.schedule_report(
+            at,
+            Report::Fill {
+                order_id,
+                trade_id,
+                side: side.sign(),
+                quantity,
+                price,
+                fee,
+                fee_residual,
+            },
+        )?;
+        if complete {
+            self.completed.insert(order_id, (total, filled));
+            self.orders.remove(&order_id);
+        }
+        Ok(())
+    }
+
+    fn receipt(
+        &mut self,
+        at: u64,
+        command_id: u64,
+        accepted: bool,
+        total: i64,
+        filled: i64,
+        terminal: bool,
+    ) -> Result<()> {
+        self.schedule_report(
+            at,
+            Report::Receipt(Receipt {
+                command_id,
+                accepted,
+                total,
+                filled,
+                terminal,
+                evidence: format!("l3-sim:{command_id}:{at}"),
+            }),
+        )
+    }
+
+    fn schedule_report(&mut self, at: u64, report: Report) -> Result<()> {
+        let deadline = at
+            .checked_add(self.report_ns)
+            .ok_or("L3 report deadline overflow")?;
+        let key = (deadline, self.next_sequence()?);
+        self.reports.insert(key, report);
+        Ok(())
+    }
+
+    fn next_sequence(&mut self) -> Result<u64> {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or("L3 event sequence overflow")?;
+        Ok(self.sequence)
+    }
+}
+
+fn latency_ns(ms: f64) -> Result<u64> {
+    let ns = ms * 1_000_000.0;
+    if !ms.is_finite() || ms < 0.0 || !ns.is_finite() || ns >= u64::MAX as f64 {
+        return Err("L3 latency outside nanosecond clock range".into());
+    }
+    Ok(ns.round() as u64)
+}
