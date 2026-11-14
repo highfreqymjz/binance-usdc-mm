@@ -979,13 +979,13 @@ crate 是代码所有权与依赖边界，不是把同一算法复制到多个�
 |---|---|---|
 | `mm-core` | Canonical Book 与唯一事实状态；原子事实提交；订单 FSM；精确账本/财富；WAL、持久准入、fencing 与恢复语义；风险和资源门；Hawkes 增量记忆、联合 Bayesian Filter、QVI/继续价值运行时；唯一 Proposal 及 Core 事件反应器 | Binance API、网络/交易所传输；虚拟市场真值或撮合器；第二套策略/控制器；由 Connector 或 Simulator 管理的平行交易状态 |
 | `exchange-connectors` | Binance WebSocket/REST、鉴权、协议解码/编码、交易所规则与能力映射、原始证据和网络传输、账户/订单/费用查询、真实执行 I/O；启动/连接/关闭及 I/O 生命周期调度；将外部证据送入 Core 并将 Core Effects 送往真实端点的接线 | 自己的经济策略、库存/报价决策、订单账本或订单 FSM、队列后验、Core 风险状态机；录制回放的实验调度、反事实撮合、markout/基准策略、拟合/训练导出工作流；把 ACK 当作订单终态；自行推断成交或取消成功 |
-| `mm-sim` | 市场事件生成器、独立虚拟 L3 撮合与隐藏竞争者真值、虚拟交易所账户/网络、历史回放调度、虚拟时钟、故障注入、实验编排与评价；离线录制分析、反事实队列/markout、训练导出与发布校准工作流（复用 `mm-core` 数学与 connector 解码） | 生产 QVI、生产订单 FSM、生产库存/账务/风险逻辑、简化版生产策略或第二套 Canonical Book；替 Core 接受 Proposal 并直接改 Core 仓位 |
+| `mm-sim` | **一个最小历史 Event Replay 入口**、虚拟时钟、固定执行故障时序、足够生成关键回报的最小虚拟交易所/账户、必要的独立数值 Oracle、按需模型压力反例；离线录制分析/训练导出/校准编排复用 Core 数学与 Connector 解码 | 生产 QVI、生产订单 FSM、生产库存/账务/风险逻辑、第二套 Canonical Book；长期并行的 Synthetic 市场平台、重复的 Replay/Runner/Strategy、把模拟 PnL 当真实收益 |
 
-依赖方向为 `mm-core` ← `exchange-connectors` ← `mm-sim`；`mm-sim` 可直接依赖 `mm-core` 的公开合同。Core 不依赖任何 connector 或 simulator。Connector 可以被模拟传输复用，但不反向依赖 `mm-sim`。闭环实验和 `production_replay` 归 `mm-sim` 所有；它复用 connector 的通用 Session 接线、Binance 录制解码和 Core 状态推进，不复制这些实现。市场/实验调度、反事实撮合和评价由 `mm-sim` 拥有。
+依赖方向为 `mm-core` ← `exchange-connectors` ← `mm-sim`；`mm-sim` 可直接依赖 `mm-core` 的公开合同。Core 不依赖任何 connector 或 simulator。Connector 可以被虚拟 Transport 复用，但不反向依赖 `mm-sim`。完整 Recorder 和 Core Shadow 的运行接线使用同一 Connector/Engine；最小 Replay 与故障实验归 `mm-sim`，复用 Connector 的 Session、Binance 录制解码和 Core 状态推进。**未来接入其他 CEX 时只新增适配层和经过验证的 venue capability，不复制 Core，不在 Binance 首版预建无需求的多交易所路径。**
 
-### 17.2 One Core：三个运行模式共享完整反应器
+### 17.2 One Core：所有环境共享完整反应器
 
-跨 Live、Replay、Synthetic 共用对象是完整 Core 事件反应器，而非仅 `decide()` 或 QVI。下列是必须满足的语义接口示意，不声称仓库已有同名 Rust API：
+跨 Live、Observation Shadow、Historical Replay、Deterministic Fault Test 和可选 Paper 共用的，是**完整 Core 事件反应器及状态转移语义**，而不是单独复用 `decide()` 或 QVI。下列是语义示意，不声称已有同名 Rust API：
 
 ```text
 CoreInput = CanonicalFactBatch | Timer/NoMessageAdvance | CommandResult/PrivateReport
@@ -995,31 +995,33 @@ CoreEffects = state transitions | proposal/rejection | authorized execution requ
             | required query/timer | protection/stop action
 ```
 
-Core step 按合同校验并提交事实、更新 Canonical 状态/WAL、推进 Hawkes 与联合后验、评价有限联合动作、执行风险/预算/权限/期限准入，并持久化获准意图。外部环境只决定交付什么证据、命令如何传输、外部如何执行及何时反馈；不能改变 Core 的经济逻辑。WAL、持久确认、超时和恢复也不得因测试模式而绕过；crash/recovery 测试复用真实 WAL 与恢复实现，把磁盘/网络故障作为可控外部输入。
+Core 校验并提交事实、更新唯一状态/WAL、推进 Hawkes 和联合后验、评价有限联合动作、执行风险/预算/权限/期限检查及相应持久化语义。环境只决定交付什么外部证据、命令是否拥有发送许可、外部如何执行及何时反馈；不能更改经济目标、控制器或 Core 账务。同一 Core 可以做无发送的候选观察，但不能把这种诊断路径升级成已发送的订单状态。
 
-| 模式 | 输入与执行结果 | 禁止的捷径 |
+| 模式 | 入口与外部效果 | 禁止的捷径 |
 |---|---|---|
-| Live | Connector 解码 Binance 原始帧并交付规范化事实；Core 产出授权 Effects；Connector 发送获准命令；ACK、成交、撤单回报和账户更新再经同一入口返回 Core | Adapter 选择报价、解释经济状态或自行更新账本；ACK 直接推进订单终态 |
-| 历史 Replay | 原始 Binance 录制按可得时间、连接代次、顺序和缺口调度，经同一 Binance 解码器、同一 Core；原运行复现需要原始私有回报、初态和发布包。若只有公开行情并由虚拟交易所推断成交，结果必须机器可读地标为反事实回放，不得称为原运行复现 | 把聚合历史帧当成未记录的逐笔真值；缺私有回报、初态或发布包时编造成交/回报，或把反事实结果标为实盘收益 |
-| Synthetic | `mm-sim` 虚拟交易所生成市场与协议帧、撮合订单并生成私有回报；尽可能经生产 Adapter 解码，之后进入同一 Core | Simulator 直接接受 Core Proposal 并改 Core 库存，或维护第二个 Core/简化策略 |
+| Live | Binance Adapter → Canonical Facts → 唯一 Core；正式准入且有独立真实发送授权的命令交 Connector；私有/账户回报再经同一事实入口 | Adapter 自己定价/记账/推断订单终态；ACK 当实际撮合生效 |
+| **Observation Shadow（默认）** | 相同实时 Binance 公共流和 Core 决策计算；真实传输硬禁下单，只读记录候选、价值/误差/拒绝、模型和资源 | 注入假资金、伪造 Sent/Pending/Fill、把数据采集 Recorder 报成完整模型 Shadow |
+| Historical Replay | 原始录制与可得时刻、持久水位、必要真实账户回报 → 同一 Adapter/Session/Core；虚拟时钟只控制交付时间 | 重复实现 Book/FSM/模型；补造缺失私有成交；用未来数据改变过去决策 |
+| Minimal Fault Test | 固定/小型事件序列和可控虚拟 Transport/最小 L3 真值产生 ACK/Fill/Cancel/超时 → 同一 Core | 维护第二套风险或策略；直接修改 Core 库存；以虚拟成交代替实盘验证 |
+| Counterfactual Paper（可选） | 真实公共流 + 另一个独立 Core 实例/虚拟账户 + 声明队列与延迟假设；所有私有回报标注虚拟来源 | 把 Paper 状态混入真实账户、把假设成交标成真实账户 PnL |
 
-反事实回测必须由虚拟交易所根据声明的队列、延迟和市场假设为新策略产生新的成交及回报，不能套用由另一策略产生的历史私有回报。专门的 Core 单测可以直接注入规范化事件，但不能冒充端到端验证。完整 Binance 端到端仿真应尽量生成符合 Binance 协议的公开帧和私有回报并复用生产 Adapter 解码。
+Replay 若有原命令、私有事件、账户初态与冻结 Release 才能核对原运行四层结果；否则报告可复现层级及首个不可比较位置。Paper 更换策略时必须重新生成其反事实私有执行结果，不得把历史另一策略的成交挪用。测试中需要的 L3 是虚拟交易所的**独立物理真值**；Core Canonical L2 则只能来自已交付观察。两者不可合并；Core 不得提前读取测试真值。少量规范化事件直接注入可用于 Core 单测，但不能冒充 Binance 协议端到端验收。
 
-模拟器中的 L3 是 `mm-sim` 的隐藏市场真值；`mm-core` Canonical Book 是交易者按实际交付所能观测到的状态。两者不可合并。虚拟交易所可以决定命令何时生效、是否成交、何时回报；撤单是否成功、订单是否仍存在、Core 库存和账务如何变化，只能由 Core 按收到的证据解释并更新。模拟器可拥有自身物理账户用于撮合核算，但它不能替代 Core 账本；两者可独立对账。
+大规模合成市场是**可选研究工件**，而非生产运行方式、必需 crate 接口或日常回归依赖。若某种生成过程确实能提供独立反例，只保留能证明它新增了信息的最小实现和可复算样本；不保留重复的长期调度/控制闭环。
 
 ### 17.3 架构不变量及测试资格
 
 | 不变量 | 验收要求 |
 |---|---|
 | One Core | 所有交易、回放、模拟的经济动作、订单状态、风险和 Core 账务均由同一个 Core 执行 |
-| One Observation Contract | 规范化事实及观测 schema 不随 Live/Replay/Synthetic 来源改变语义；来源、时钟、epoch、序列和缺口显式保留 |
+| One Observation Contract | 规范化事实/观测 schema 不随 Live/Shadow/Replay/Fault/Paper 来源改变语义；来源、时钟、epoch、序列、缺口和虚拟 provenance 显式保留 |
 | One Execution FSM | 只有 Core 解释执行回报并推进订单 FSM；环境只能产生外部回报 |
 | One Strategy | 只有一个生产 QVI/Proposal 入口；基准策略与独立 Bellman 枚举器仅用于离线比较/Oracle 验证 |
 | One Wealth Contract | 生产账本、Core 仿真账户和离线评价使用 §4 财富定义；交易所/虚拟交易所真值可作为独立核账 Oracle |
 | Strict Dependency Direction | Core 不依赖 Binance 或模拟器；模拟复用 Core 和适配能力，模拟专属代码不污染生产构建 |
 | No Production Shortcuts | 跳过 WAL、风险、期限、后验推进、持久准入或订单回报的测试不得标为完整系统/端到端测试；必须明确其较窄测试范围 |
 
-给定相同初始 Core 状态、冻结模型制品、规范化可见事件及时间顺序与确定性选项，三种运行路径必须产生语义相同的 Core 状态、后验、候选价值、决策、准入和账务。差异只能来自显式外部输入或执行反馈。环境内部的 L3、网络和撮合结果不要求相同，且须作为外部事件留证。
+给定相同初始 Core 状态、冻结模型制品、规范化可见事件及时间顺序与确定性选项，所有可执行 Core 的环境必须产生语义相同的事实状态、后验、候选价值和风险结论；具备相同账户/权限及外部回报时，执行 FSM 与账务也须一致。Shadow 缺真实订单反馈时只能比较其实际覆盖的阶段，不能要求它与假设成交的 Paper 账务相同。差异只能来自显式外部输入或执行反馈。环境内部的 L3、网络和撮合结果不要求相同，且须作为外部事件留证。
 
 ### 17.4 模块职责
 
@@ -1039,11 +1041,11 @@ Core step 按合同校验并提交事实、更新 Canonical 状态/WAL、推进 
 | core `input/facts/engine/status` | 原子事实/游标/唯一状态提交、Core step及可检查状态 |
 | core `contracts/risk/orders/ledger/safety/actions` | 精确财富、硬风险、命令/订单FSM和独立应急；经济动作选择仍唯一 |
 | core `journal/request_budget/service/fencing/handoff/recovery` | 持久门、预算状态、独占发送许可、完整恢复和重放；不依赖具体交易所 |
-| `mm-sim` | 独立市场真值、虚拟执行/账户/网络、时钟/故障和实验编排；所有 Core 决策与状态通过 Core 公共合同 |
-| `mm-sim::production_replay` | 历史/生成输入闭环调度；复用 connector reader、Adapter、Session 和 Core；不提供第二控制器 |
+| `mm-sim` | 最小真实证据 Replay、可控时钟/交付、执行故障替身与按需独立市场真值；所有 Core 决策与状态必须调用相同 Core/Adapter 接口 |
+| `mm-sim::production_replay` | 收敛为一个权威 Event Replay / 可选 Paper 接线；复用 Connector reader、Adapter、Session 和 Core。任何旧重复 Replay/Runner 只保留独立数学或数据核验功能，不能再提供第二控制器 |
 | core `joint::{observed_training, compile, qvi, numeric, evidence, job}`；`mm-sim` 的录制/训练/校准编排与离线 CLI | 一个离线拟合编排和正式发布链；共享数学与正式制品校验由 Core 提供；`core-model job` 负责评分/诊断/参考，不能在实盘反应器做全域求解；connector 不拥有研究/回放工作流 |
 | core `joint` 中过程/过滤、控制/继续价值/缓存/证书及engine决策路径 | 固定发布模型的增量信念和有限候选；统一奖励/误差/风控检查 |
-| tests、CI、依赖清单/lockfile、README/示例/状态 | 独立一致性/故障/模拟接口/工程检查 |
+| tests、CI、依赖清单/lockfile、README/示例/状态 | 本地小型合同与关键风险回归、真实短片段 Replay、按影响范围运行的完整安全/数值测试和目标主机 Shadow；大型 Synthetic 研究不做每次提交默认门禁 |
 | 发布/运维脚本、manifest和离线账户经济工具 | 可安装运行、停止恢复、升级回滚和完整账户统计；按需运行 |
 
 共享接口的修改与审核流程见[协作要求](../AGENTS.md)。
@@ -1074,9 +1076,25 @@ Core step 按合同校验并提交事实、更新 Canonical 状态/WAL、推进 
 
 ### 17.7 设计到验收的追溯
 
-设计第2–3节→A/B/D的依赖/单位/同合同及模拟接口测试；第4、13节→C/F的财富、命令前缀和路径风险；第5–8节→D/F的生成/似然/过滤/控制/误差和缓存反例；第9–14节→F/G的离线证据/费用/容量；第15节→B/C/E/G的网络、调度、预算、恢复、接管、持久化、权限及运维。完整清单见16.2，具体故障矩阵见 [运行手册的故障矩阵](OPERATIONS.md#执行故障验收矩阵)。
+设计第2–3节→A/B/D的真实事件/单位/Shadow 与 Replay 同合同测试；第4、13节→C/F的财富、命令前缀和路径风险；第5–8节→D/F的真实样本外似然/过滤/控制/误差和有限 Oracle 反例；第9–14节→F/G的真实市场诊断、按需故障与费用/容量证据；第15节→B/C/E/G的网络、调度、预算、恢复、接管、持久化、权限及运维。完整清单见16.2，具体故障矩阵见 [运行手册的故障矩阵](OPERATIONS.md#执行故障验收矩阵)。
 
 每项实现PR必须给出设计条款→代码/接口→可识别原缺陷的测试→检查结果→非作者审核的链条。精确Rust签名、协议manifest、序列化schema、资源数值和部署参数在对应任务中冻结并回写本文或其明确引用的使用说明；未冻结项属于实施依赖，不能称为现有代码合同。完整代码设计是模块与行为合同及其可验证实现，不要求在规范中复制全部函数源码。
+
+
+
+### 17.8 旧代码删除与简化的资格
+
+目标不是按 LOC 优化，而是移除**不属于三个 crate 唯一职责**的实现和没有独立证据价值的常驻实验框架。逐项对真实生产入口、测试入口和离线命令建立调用图，分为 `KEEP_CORE`（唯一事实/策略/风险/账务）、`KEEP_ADAPTER`（Binance 协议/传输/接线）、`KEEP_MINIMAL_TEST`（真实录制/最小故障/有限 Oracle）、`MOVE_OFFLINE`（确有独立数据或数学价值）、`DELETE`（已被唯一实现替代且无必要调用者）、`UNKNOWN`（证据不足不删除）。分类不等于直接删文件。
+
+| 删除或合并候选 | 执行条件 |
+|---|---|
+| 多个 Replay / Runner / Strategy / Book 的生产镜像 | 先识别谁拥有真实市场输入、谁拥有虚拟 L3 真值；保留唯一 Core/Session 调用，删除第二生产决策/订单状态路径。独立撮合真值不是重复 Core |
+| 长期生成市场、独立基准盈利大实验、人工模拟市场报表 | 默认停止构建和日常 CI 调用；没有唯一可复算反例或真实数据校准价值则删除/归档。只保留最小的故障场景、有限数值 Oracle 和确有证据价值的离线统计 |
+| 旧专用拟合器、简化 QuoteEdge Release、过期配置 CLI | 完整真实数据到联合 Release 的唯一编译/加载链验收后删除旧生产入口；不要留下静默退回简化策略的路径 |
+| 旧格式、历史数据及测试 fixture | 明确兼容/恢复承诺，先证明替代读取与回归；不能误删 WAL 恢复、订单 UNKNOWN、费用或账户历史缺口证据 |
+| 巨型 `daemon/engine/qvi` 文件 | 仅按真正的职责和生产依赖边界拆分；禁止通过丢掉反例、风险分支或模型项来减行数 |
+
+每次迁移必须留下“原调用者 → 唯一新入口 → 被删功能 → 必要的定向测试/真实片段 → 新旧行为与资源差异 → 仍未知的证据”，并证明离线工具关闭后 Live/Shadow 的 Core 能独立运行。当前实际代码是否已经迁移/删除，只能由 [实施状态](IMPLEMENTATION_STATUS.md) 及对应 PR 的实际证据断言；本规范**不宣称上述目标已经实现**。
 
 ## 18. 来源、适用范围与复算
 
