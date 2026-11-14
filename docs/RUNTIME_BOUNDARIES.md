@@ -124,8 +124,8 @@ directory counts, not a claim that they account for every source line excluded
 from the live build: feature-gated parts of shared files are not counted here.
 They include comments and test code, and are not machine-instruction counts.
 At local `main` `faadc70`, across `crates/`, `scripts/`, `tools/`, and `deploy/`,
-the source tree contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,205
-physical lines (115,561 Rust lines); these counts include tests and fixtures,
+the source tree contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,206
+physical lines (115,562 Rust lines); these counts include tests and fixtures,
 and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does

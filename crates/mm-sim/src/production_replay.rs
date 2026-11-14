@@ -470,7 +470,7 @@ impl ReleaseState {
         self.engine.apply(Event::Health(health))?;
         Ok(())
     }
-    fn next_id(&self) -> u64 {
+    fn next_id(&self) -> Result<u64> {
         self.engine
             .state()
             .commands
@@ -478,7 +478,8 @@ impl ReleaseState {
             .next_back()
             .copied()
             .unwrap_or(0)
-            + 1
+            .checked_add(1)
+            .ok_or_else(|| "simulated command id overflow".into())
     }
     fn note_decision(&mut self) {
         if let Some(last) = &self.engine.state().last_continuous {
@@ -669,7 +670,7 @@ fn service<V: CommandSink>(
                 return Ok(());
             }
         }
-        let id = r.next_id();
+        let id = r.next_id()?;
         let safety = r
             .engine
             .state()

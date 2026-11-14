@@ -28,7 +28,7 @@
 - GitHub Actions 的自动 push run [#98](https://github.com/highfreqymjz/binance-usdc-mm/actions/runs/43581216937) 在 `91c4d67` 上执行了离线工具测试：市场 census 的 22 项通过，deploy 的 25 项中 2 项失败。失败分别是 census systemd 参数断言未包含现有的 `--symbols ${CENSUS_SYMBOLS}`，以及 mkconfig 的“不得覆盖现存配置”用例使用了未列出 BTCUSDC 的 BLZUSDT 样本。后续自动 run [#99](https://github.com/highfreqymjz/binance-usdc-mm/actions/runs/43581733904) 已结束且失败，指向 `96539de`；日志显示相同两项 deploy 失败、census 22 项通过，Rust format/clippy job 通过而 Regression job 被取消。两项 fixture/assertion 修正存在于本地 `8b1801a`，但失败 SHA 不包含该提交，修正尚无 CI 验证。本工作按用户要求未重跑测试；不得将修正记录为已验证通过。
 - 后续主干修复 `344ea04` 收紧生成市场配置：拒绝超出 `i64` 的层数和无法表示的盘口端点，逐档 bid/ask 价格使用 checked arithmetic；生成器在分配 L3 盘口前核验配置种子深度的保守字节预算（warmup 可能修剪档位，因此不代表最终快照大小）。`cargo check --locked --workspace --all-features` 通过；未运行测试。
 - `recording::generate` 不再复制未消费的初始 L3 venue 和事件带；`maximum_bytes` 现在限制实际产生的 Binance public/market 记录，不把不可消费的临时事件带算作输出。
-- 本次静态审查发现并修复 `mm-sim::production_replay::Clock`、安全退出期限和录制回放私有 keepalive 截止时间的普通整数加法：现在使用 checked arithmetic 或饱和比较，无法表示的虚拟时间显式失败。仅执行 `cargo fmt --all -- --check` 和 `cargo check --workspace --all-features --bins`，两者通过；未运行测试。该修复不构成时钟边界运行验收。
+- 本次静态审查发现并修复 `mm-sim::production_replay` 中虚拟时钟推进、安全退出期限、私有 keepalive 截止比较及 Core 命令 ID 生成的边界问题：危险加法现在使用 checked arithmetic，无法表示的虚拟时间/ID 显式失败，keepalive 比较使用饱和截止值。仅执行 `cargo fmt --all -- --check` 和 `cargo check --workspace --all-features --bins`，两者通过；未运行测试。该修复不构成时钟/ID 边界运行验收。
 - 静态检查不代表模型校准、联合转移误差、隐藏队列、真实账户闭环或目标主机部署已验收。
 
 ## 收敛状态
