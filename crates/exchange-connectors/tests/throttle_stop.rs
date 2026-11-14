@@ -53,6 +53,7 @@ fn run(failures: Vec<network::ConnectError>) -> (exchange_connectors::Result<()>
         duration: None,
         reconnects: 100,
         private: false,
+        reference: false,
         origin: clock.base,
         base_ns: 1_000_000_000,
         restart: Restart::default(),

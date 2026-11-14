@@ -228,12 +228,6 @@ pub(crate) fn quoting_config(dir: &Path, price: i64) -> ConfigFile {
         contract.capabilities.amend_loses_priority = true;
     }
     config.execution.as_mut().unwrap().emergency_only = false;
-    // The release is one core WAL record when it is installed: with its
-    // no-new-risk value its JSON is about 6.8 MB for one lot, more for two,
-    // above the example's 4 MiB record bound (refused as "record capacity
-    // exceeded"). Test configuration only; a deployed model config needs
-    // the same room.
-    config.maximum_record_bytes = 64 << 20;
     // The release's test-only adverse selection estimate, admitted at zero
     // displacement on both sides (invented).
     config.core.fee_gate.adverse_selection = Some(mm_core::joint::adverse_selection::GateTable {
@@ -362,7 +356,7 @@ impl Run {
         }
         let handle = {
             let venue = venue.clone();
-            let config = clone_config(&config);
+            let config = by_release_file(&config, dir.path());
             let stop = stop.clone();
             std::thread::spawn(move || {
                 let mut registry = crate::registry::AdapterRegistry::new();
@@ -664,6 +658,36 @@ fn runlog_lines(dir: &Path) -> Vec<serde_json::Value> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+/// The service config as a deployed service reads it: an inline release
+/// is written to `release.json` in `dir`, the config names it by path and
+/// sha256 (`model_release_file`), and the config is read back through
+/// `daemon::load`, which checks the hash. The core WAL then records the
+/// release's identity only (`Event::InstallRelease`), so a resumed run must
+/// load the same file.
+fn by_release_file(config: &ConfigFile, dir: &Path) -> ConfigFile {
+    let mut value = serde_json::to_value(config).unwrap();
+    let Some(release) = value
+        .as_object_mut()
+        .unwrap()
+        .remove("model_release")
+        .filter(|r| !r.is_null())
+    else {
+        return clone_config(config);
+    };
+    let bytes = serde_json::to_vec(&release).unwrap();
+    let release_path = dir.join("release.json");
+    std::fs::write(&release_path, &bytes).unwrap();
+    value["model_release_file"] = serde_json::json!({
+        "path": release_path,
+        "sha256": crate::passive_replay::sha256_hex(&bytes),
+        "maximum_bytes": crate::daemon::DEFAULT_RELEASE_FILE_BYTES,
+    });
+    let config_path = dir.join("service.json");
+    std::fs::write(&config_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let loaded = crate::daemon::load(&config_path, 1 << 30).unwrap();
+    assert!(loaded.model_release.is_some() && loaded.model_release_file.is_none());
+    loaded
 }
 fn clone_config(config: &ConfigFile) -> ConfigFile {
     serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap()
@@ -3288,4 +3312,177 @@ fn e2e_decision_shadow_proposes_and_never_writes_unverified_live() {
         "the kernel prepared a command"
     );
     assert!(engine.state().orders.is_empty());
+    // The run read its release from the file by sha256; the core WAL holds
+    // the release's identity, never its body, and the WAL resumes onto the
+    // same artifact.
+    let release = finished.config.model_release.as_ref().unwrap();
+    let rows = mm_core::journal::Journal::reader_with_policy(
+        &finished.config.core_wal,
+        finished.config.maximum_record_bytes,
+        mm_core::journal::TailPolicy::RepairTorn,
+    )
+    .unwrap()
+    .collect::<Result<Vec<_>>>()
+    .unwrap();
+    let installs: Vec<_> = rows
+        .iter()
+        .filter_map(|r| r.payload.get("InstallRelease"))
+        .collect();
+    assert_eq!(installs.len(), 1);
+    let installs_hash = installs[0]["artifact_sha256"].as_str().unwrap().to_owned();
+    assert!(
+        rows.iter()
+            .all(|r| r.payload.get("InstallContinuous").is_none())
+    );
+    let largest = rows
+        .iter()
+        .map(|r| serde_json::to_vec(&r.payload).unwrap().len())
+        .max()
+        .unwrap();
+    assert!(largest < 1 << 20, "a {largest}-byte core WAL record");
+    let installed = engine.state().continuous.as_ref().unwrap();
+    assert_eq!(
+        installs[0]["artifact_sha256"],
+        installed.identity().unwrap().0.as_str()
+    );
+    assert_eq!(
+        mm_core::joint::controller::fingerprint(installed.as_ref()).unwrap(),
+        release.artifact_hash
+    );
+    // A restart (--resume) loads the release file again by its sha256 and
+    // replays the WAL onto the same artifact; the release is not installed
+    // a second time. (This synthetic release has no rewarm contract, so the
+    // restarted model stays unavailable, "restart requires posterior
+    // rewarm", and proposes nothing more.)
+    // The inspection copy's engine holds its WAL lock: release it.
+    drop(engine);
+    let config = clone_config(&finished.config);
+    let venue = finished.venue.clone();
+    let mut run = Run::resume(venue, finished.dir, config);
+    run.wait_runlog("connection_ready", 2);
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let rows = mm_core::journal::Journal::reader_with_policy(
+        &finished.config.core_wal,
+        finished.config.maximum_record_bytes,
+        mm_core::journal::TailPolicy::RepairTorn,
+    )
+    .unwrap()
+    .collect::<Result<Vec<_>>>()
+    .unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.payload.get("InstallRelease").is_some())
+            .count(),
+        1
+    );
+    let resumed = finished.engine();
+    assert_eq!(
+        resumed
+            .state()
+            .continuous
+            .as_ref()
+            .unwrap()
+            .identity()
+            .unwrap()
+            .0,
+        installs_hash
+    );
+}
+
+/// The read-only reference stream (`ConfigFile::reference_symbol`), in a
+/// decision shadow: the double's BTCUSDT book ticker is read on its own
+/// connection and its quote, in this contract's price atoms, reaches the
+/// core as `ExternalQuote` frames at the local receive time; when the
+/// reference stream goes down the quote is cleared (`xdev` unknown) and the
+/// traded instrument's book is not invalidated. Loopback, unverified live.
+#[test]
+fn e2e_reference_stream_feeds_external_quotes_and_its_loss_spares_the_book_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = quoting_config(dir.path(), BID_TICKS);
+    config.decision_shadow = true;
+    config.execution = None;
+    config.private = false;
+    config.reference_symbol = Some("BTCUSDC".into());
+    assert!(config.validate().is_err(), "the traded symbol as reference");
+    config.reference_symbol = Some("BTCUSDT".into());
+    config.validate().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let mut run = Run::start(venue, dir, config);
+    let quotes = |run: &Run| {
+        mm_core::journal::Journal::reader_with_policy(
+            &run.config.core_wal,
+            run.config.maximum_record_bytes,
+            mm_core::journal::TailPolicy::RepairTorn,
+        )
+        .map(|r| {
+            r.filter_map(|r| r.ok())
+                .filter(|r| r.payload["EvidenceApplied"]["frame"]["source"] == "public_reference")
+                .count()
+        })
+        .unwrap_or(0)
+    };
+    run.wait_with("reference quotes", |run| quotes(run) >= 5);
+    run.wait_runlog("shadow_proposal", 1);
+    let book_invalid_before = run_reasons(&run, "book_invalid");
+    run.venue.state.lock().unwrap().reference_down = true;
+    let lost = |run: &Run| {
+        mm_core::journal::Journal::reader_with_policy(
+            &run.config.core_wal,
+            run.config.maximum_record_bytes,
+            mm_core::journal::TailPolicy::RepairTorn,
+        )
+        .map(|r| {
+            r.filter_map(|r| r.ok()).any(|r| {
+                r.payload["EvidenceApplied"]["frame"]["facts"][0]
+                    .get("ExternalQuoteLost")
+                    .is_some()
+            })
+        })
+        .unwrap_or(false)
+    };
+    run.wait_with("the reference loss", lost);
+    // The traded book is still served after the loss.
+    let proposals = run_reasons(&run, "shadow_proposal");
+    run.wait_runlog("shadow_proposal", proposals + 2);
+    assert_eq!(run_reasons(&run, "book_invalid"), book_invalid_before);
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let engine = finished.engine();
+    let state = engine.state();
+    assert!(state.external_quote.is_none());
+    let rows = mm_core::journal::Journal::reader_with_policy(
+        &finished.config.core_wal,
+        finished.config.maximum_record_bytes,
+        mm_core::journal::TailPolicy::RepairTorn,
+    )
+    .unwrap()
+    .collect::<Result<Vec<_>>>()
+    .unwrap();
+    let quote = rows
+        .iter()
+        .find_map(|r| {
+            r.payload["EvidenceApplied"]["frame"]["facts"][0]
+                .get("ExternalQuote")
+                .cloned()
+        })
+        .unwrap();
+    assert_eq!(quote["symbol"], "BTCUSDT");
+    // The double's book shifted by 20 atoms (bid 99.5 + 2.0).
+    let bid = quote["bid"].as_i64().unwrap();
+    let ask = quote["ask"].as_i64().unwrap();
+    assert!(ask > bid, "{quote}");
+    assert!(
+        finished
+            .venue
+            .log()
+            .iter()
+            .all(|l| l.method == "GET" && l.verified.is_none())
+    );
+}
+fn run_reasons(run: &Run, reason: &str) -> usize {
+    runlog_lines(run.dir.path())
+        .iter()
+        .filter(|l| l["reason"] == reason)
+        .count()
 }

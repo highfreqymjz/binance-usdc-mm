@@ -136,7 +136,7 @@ fn the_kernel_refuses_a_model_whose_estimate_is_not_the_fee_gates() {
     let mut engine = Engine::create(&dir.path().join("wal"), config, 1 << 24).unwrap();
     let refused = engine
         .apply(Event::InstallContinuous {
-            artifact: Box::new(release.artifact.clone()),
+            artifact: Box::new((*release.artifact).clone()),
             risk_resources: release.risk_resources.clone(),
         })
         .unwrap_err();
@@ -147,7 +147,7 @@ fn the_kernel_refuses_a_model_whose_estimate_is_not_the_fee_gates() {
     let mut engine = Engine::create(&dir.path().join("wal"), config, 1 << 24).unwrap();
     engine
         .apply(Event::InstallContinuous {
-            artifact: Box::new(release.artifact.clone()),
+            artifact: Box::new((*release.artifact).clone()),
             risk_resources: release.risk_resources.clone(),
         })
         .unwrap();

@@ -25,6 +25,18 @@ struct Cli {
     timeout_ms: u64,
     #[arg(long, default_value_t = 4194304)]
     maximum_bytes: usize,
+    /// A model release file to load before any core WAL is read (offline
+    /// tools: wal-verify, wal-checkpoint, replay --wal): a core WAL names its
+    /// installed release by hash only, so it is replayed only with the same
+    /// release loaded. Requires --release-sha256.
+    #[arg(long, global = true, requires = "release_sha256")]
+    release: Option<PathBuf>,
+    /// sha256 of the --release file's bytes (lower-case hex).
+    #[arg(long, global = true, requires = "release")]
+    release_sha256: Option<String>,
+    /// Byte bound of the --release file.
+    #[arg(long, global = true, default_value_t = exchange_connectors::daemon::DEFAULT_RELEASE_FILE_BYTES)]
+    release_maximum_bytes: u64,
     #[command(subcommand)]
     command: Mode,
 }
@@ -554,6 +566,16 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     exchange_connectors::validate_symbol(&cli.symbol)?;
+    if let (Some(path), Some(sha256)) = (&cli.release, &cli.release_sha256) {
+        let release = exchange_connectors::daemon::load_release_file(
+            &exchange_connectors::daemon::ReleaseFile {
+                path: path.clone(),
+                sha256: sha256.clone(),
+                maximum_bytes: cli.release_maximum_bytes,
+            },
+        )?;
+        mm_core::joint::qvi_runtime::register_release_artifact(release.artifact.clone())?;
+    }
     match &cli.command {
         Mode::BuildRelease { input, output } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
@@ -1385,6 +1407,7 @@ fn capture(cli: &Cli, path: &PathBuf, seconds: u64, reconnects: u32, private: bo
             duration: Some(Duration::from_secs(seconds)),
             reconnects,
             private,
+            reference: false,
             origin: Instant::now(),
             base_ns: 0,
             restart: Default::default(),

@@ -71,6 +71,11 @@ pub struct Options {
     pub duration: Option<Duration>,
     pub reconnects: u32,
     pub private: bool,
+    /// A read-only reference stream (`ConfigFile::reference_symbol`): the
+    /// `bookTicker` of `symbol` only, no REST snapshot, ready at connect;
+    /// its records are `reference`, `reference_heartbeat` and
+    /// `reference_disconnect`. Never private.
+    pub reference: bool,
     pub origin: Instant,
     pub base_ns: u64,
     pub restart: Restart,
@@ -314,6 +319,10 @@ pub fn run_with_clock(
         .connection_lifetime
         .or(venue_connection_lifetime(options.venue));
     let private = options.private;
+    let reference = options.reference;
+    if reference && (private || options.venue != Venue::Binance) {
+        return Err("a reference stream is public and Binance only".into());
+    }
     if client.venue != options.venue || client.environment != options.environment {
         return Err("stream client does not match the session venue".into());
     }
@@ -354,10 +363,12 @@ pub fn run_with_clock(
             symbol: cli.symbol.clone(),
             connection,
             receive_ns,
-            kind: if kind == "disconnect" && private {
-                "private_disconnect"
-            } else {
-                kind
+            kind: match kind {
+                "disconnect" if private => "private_disconnect",
+                "disconnect" if reference => "reference_disconnect",
+                "public" if reference => "reference",
+                "public_heartbeat" if reference => "reference_heartbeat",
+                other => other,
             }
             .into(),
             payload,
@@ -427,6 +438,15 @@ pub fn run_with_clock(
                 } else {
                     vec![cli.venue.private_websocket_route(cli.environment, None)?]
                 }
+            } else if reference {
+                crate::validate_symbol(&cli.symbol)?;
+                vec![(
+                    cli.venue.websocket_host(cli.environment),
+                    format!(
+                        "/public/stream?streams={}@bookTicker",
+                        cli.symbol.to_ascii_lowercase()
+                    ),
+                )]
             } else {
                 cli.venue
                     .public_websocket_routes(cli.environment, &cli.symbol)?
@@ -486,6 +506,9 @@ pub fn run_with_clock(
                         &options.broker,
                     )?;
                 }
+            } else if reference {
+                // Top of book only: nothing to bridge, ready at connect.
+                ready_at = Some(time.now());
             } else if !private {
                 // Sockets established before the REST snapshot: subsequent
                 // reads include the updates buffered since.

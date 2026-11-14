@@ -99,7 +99,7 @@ impl Venue {
             _ => Err("invalid private stream route".into()),
         }
     }
-    fn websocket_host(self, env: Environment) -> &'static str {
+    pub fn websocket_host(self, env: Environment) -> &'static str {
         match (self, env) {
             (Self::Kraken, Environment::Live) => "futures.kraken.com",
             (Self::Kraken, Environment::Demo) => "demo-futures.kraken.com",

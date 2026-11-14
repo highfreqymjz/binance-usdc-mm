@@ -139,6 +139,7 @@ fn run(tuning: Tuning, reconnects: u32, done: impl Fn(&[Record]) -> bool) -> (Ru
         duration: Some(Duration::from_secs(10)),
         reconnects,
         private: false,
+        reference: false,
         origin: Instant::now(),
         base_ns: 1_000_000_000,
         restart: Default::default(),

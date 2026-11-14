@@ -77,6 +77,15 @@ pub struct ConfigFile {
     pub evidence_wal_retained_segments: Option<usize>,
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
+    /// Read-only reference instrument (Binance only), for example the
+    /// traded asset's USDT perpetual: its public `bookTicker` stream is read
+    /// on its own connection and enters the core as
+    /// `Fact::ExternalQuote` at the local receive time, feeding the
+    /// observation's `xdev` token only. Its loss or staleness makes `xdev`
+    /// unknown and never touches the traded instrument's book. None
+    /// (default): no reference stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_symbol: Option<String>,
     /// Public, read-only decision shadow: with a model release and public
     /// market data only (no private stream, no execution, no control
     /// socket, so no credentials are read and no write can be sent), the
@@ -969,6 +978,16 @@ impl ConfigFile {
                 }
             }
         }
+        if let Some(reference) = &self.reference_symbol {
+            crate::validate_symbol(reference)?;
+            if self.binding.venue != crate::Venue::Binance
+                || reference.eq_ignore_ascii_case(&self.binding.contract.identity.instrument)
+            {
+                return Err(
+                    "reference_symbol is a Binance instrument other than the traded one".into(),
+                );
+            }
+        }
         if self.decision_shadow {
             if self.private || self.execution.is_some() || self.control_socket.is_some() {
                 return Err(
@@ -1322,6 +1341,13 @@ pub(crate) fn run_stoppable(
     let mut alert_watch = crate::alerts::Watch::default();
     let mut repaired_tails = Vec::new();
     let mut resumed_from = None;
+    // The core WAL and its checkpoints name an installed release by hash
+    // only (`Event::InstallRelease`): its artifact, loaded from the release
+    // file (sha256 checked by `load`), is registered before the WAL is
+    // resumed. A WAL installed from another release does not resume.
+    if let Some(release) = &config.model_release {
+        mm_core::joint::qvi_runtime::register_release_artifact(release.artifact.clone())?;
+    }
     let mut engine = if resume {
         let resumed = Engine::resume_report(
             &config.core_wal,
@@ -1580,9 +1606,16 @@ pub(crate) fn run_stoppable(
     // the backlog bound): set by the workers and the service.
     let overload_public = stream::Restart::default();
     let overload_private = stream::Restart::default();
-    for private in [false, true] {
+    // The reference stream's own restart flags: never requested by the
+    // service (a stale or lost reference only makes `xdev` unknown).
+    let restart_reference = stream::Restart::default();
+    let overload_reference = stream::Restart::default();
+    for (private, reference) in [(false, false), (true, false), (false, true)] {
         startup_interrupted |= startup_stop();
-        if (private && !config.private) || startup_interrupted {
+        if (private && !config.private)
+            || (reference && config.reference_symbol.is_none())
+            || startup_interrupted
+        {
             continue;
         }
         let tx = tx.clone();
@@ -1592,21 +1625,30 @@ pub(crate) fn run_stoppable(
             gate: Some(gate.clone()),
             venue: config.binding.venue,
             environment: config.binding.environment,
-            symbol: config.binding.contract.identity.instrument.clone(),
+            symbol: if reference {
+                config.reference_symbol.clone().unwrap_or_default()
+            } else {
+                config.binding.contract.identity.instrument.clone()
+            },
             timeout_ms: config.timeout_ms,
             maximum_bytes: config.maximum_record_bytes,
             duration,
             reconnects: config.reconnects,
             private,
+            reference,
             origin,
             base_ns,
             restart: if private {
                 restart_private.clone()
+            } else if reference {
+                restart_reference.clone()
             } else {
                 restart_public.clone()
             },
             overload: if private {
                 overload_private.clone()
+            } else if reference {
+                overload_reference.clone()
             } else {
                 overload_public.clone()
             },
@@ -1614,6 +1656,8 @@ pub(crate) fn run_stoppable(
             tuning: config.stream_tuning(),
         };
         let overload = options.overload.clone();
+        let (options_venue, options_environment, reference_symbol) =
+            (options.venue, options.environment, options.symbol.clone());
         workers.push(std::thread::spawn(move || {
             let result = registry
                 .get(options.venue.name())
@@ -1624,7 +1668,9 @@ pub(crate) fn run_stoppable(
                         // `raw` and journals them without the parsed copy:
                         // drop it here, off the service thread, so a queued
                         // record holds only its raw frame.
-                        if matches!(r.kind.as_str(), "public" | "private") && r.raw.is_some() {
+                        if matches!(r.kind.as_str(), "public" | "private" | "reference")
+                            && r.raw.is_some()
+                        {
                             r.payload = serde_json::Value::Null;
                         }
                         let connection = r.connection;
@@ -1634,6 +1680,10 @@ pub(crate) fn run_stoppable(
                             Err(mpsc::TrySendError::Full(_)) => {
                                 // The service learns of the lost records from
                                 // this flag, ahead of the queued backlog.
+                                if reference {
+                                    // A dropped quote is replaced by the next.
+                                    return Ok(());
+                                }
                                 overload.request(connection);
                                 if private {
                                     Err("private evidence queue full; service stops".into())
@@ -1652,7 +1702,22 @@ pub(crate) fn run_stoppable(
                     })
                 });
             if let Err(reason) = result {
-                let _ = tx.send(Err((private, reason)));
+                if reference {
+                    // The reference worker gave up: its quote is unknown for
+                    // the rest of the run; the service goes on.
+                    let _ = tx.send(Ok(stream::Record {
+                        venue: options_venue,
+                        environment: options_environment,
+                        symbol: reference_symbol,
+                        connection: u32::MAX,
+                        receive_ns: 0,
+                        kind: "reference_disconnect".into(),
+                        payload: serde_json::json!({"reason": reason}),
+                        raw: None,
+                    }));
+                } else {
+                    let _ = tx.send(Err((private, reason)));
+                }
             }
         }));
     }
@@ -1989,7 +2054,9 @@ pub(crate) fn run_stoppable(
                     }
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
-                if let Ok(record) = &received {
+                if let Ok(record) = &received
+                    && !record.kind.starts_with("reference")
+                {
                     let latest = if record.kind.starts_with("private") {
                         &mut private_connection
                     } else {
@@ -2000,7 +2067,7 @@ pub(crate) fn run_stoppable(
                 // The shed connection's queued records are dropped unjournaled:
                 // they never entered the service. Private records are kept.
                 if let Ok(record) = &received
-                    && !record.kind.starts_with("private")
+                    && is_public_record(&record.kind)
                     && shed_public.is_some_and(|shed| record.connection <= shed)
                 {
                     dropped = dropped.saturating_add(1);
@@ -2009,7 +2076,7 @@ pub(crate) fn run_stoppable(
                 }
                 // A successor's record: the shed backlog is behind it.
                 if let Ok(record) = &received
-                    && !record.kind.starts_with("private")
+                    && is_public_record(&record.kind)
                 {
                     note_overload(&runlog, &mut overload_pending, overload_dropped);
                 }
@@ -2047,16 +2114,25 @@ pub(crate) fn run_stoppable(
                 }
                 match received {
                     Ok(record) => {
+                        let symbol = if record.kind.starts_with("reference") {
+                            config.reference_symbol.as_deref().unwrap_or_default()
+                        } else {
+                            config.binding.contract.identity.instrument.as_str()
+                        };
                         if record.venue != config.binding.venue
                             || record.environment != config.binding.environment
-                            || record.symbol != config.binding.contract.identity.instrument
+                            || record.symbol != symbol
                         {
                             return Err("foreign stream record identity".into());
                         }
                         let appended = Instant::now();
                         // Only public observations wait for the group commit;
                         // private and control records stay durable at once.
-                        journal.input(&record, group.is_some() && record.kind == "public")?;
+                        journal.input(
+                            &record,
+                            group.is_some()
+                                && matches!(record.kind.as_str(), "public" | "reference"),
+                        )?;
                         latency.record_since(Stage::EvidenceAppend, appended);
                         connections.record(&runlog, &record);
                         if journal.with(|j| Ok(j.past_soft_watermark()))?
@@ -2076,7 +2152,15 @@ pub(crate) fn run_stoppable(
                         latency.record(Stage::IngressLag, now.saturating_sub(record.receive_ns));
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
-                        if !record.kind.starts_with("private")
+                        // A late reference quote is useless, not an overload:
+                        // dropped (the next one replaces it).
+                        if record.kind == "reference"
+                            && now.saturating_sub(record.receive_ns) > backlog_ns
+                        {
+                            dropped = dropped.saturating_add(1);
+                            continue;
+                        }
+                        if is_public_record(&record.kind)
                             && now.saturating_sub(record.receive_ns) > backlog_ns
                         {
                             overload_public.request(record.connection);
@@ -2136,6 +2220,33 @@ pub(crate) fn run_stoppable(
                                 .transport_at(&mut engine, false, record.receive_ns, now)
                                 .map(|_| ()),
                             "disconnect" => session.disconnect(&mut engine, false),
+                            "reference_heartbeat" => Ok(()),
+                            "reference_disconnect" => session.reference_lost(
+                                &mut engine,
+                                "reference_connection_lost",
+                                now,
+                            ),
+                            // A reference frame the core refuses only makes
+                            // the quote unknown; the traded book is untouched.
+                            "reference" => match raw.map(|raw| {
+                                session.reference_at(
+                                    &mut engine,
+                                    &record.symbol,
+                                    raw,
+                                    record.receive_ns,
+                                    now,
+                                )
+                            }) {
+                                Some(Err(reason)) => {
+                                    runlog.emit(
+                                        Log::new(Category::Connection, Reason::ApplyFailed)
+                                            .stream(false)
+                                            .detail(&format!("reference: {reason}")),
+                                    );
+                                    session.reference_lost(&mut engine, &reason, now)
+                                }
+                                _ => Ok(()),
+                            },
                             "private_disconnect" => session.disconnect(&mut engine, true),
                             "public" => {
                                 if let Some(raw) = raw {
@@ -2864,6 +2975,11 @@ pub fn state_dir(config: &ConfigFile) -> PathBuf {
         _ => PathBuf::from("."),
     }
 }
+/// A record of the traded instrument's public connection (not private, not
+/// the read-only reference stream).
+fn is_public_record(kind: &str) -> bool {
+    !kind.starts_with("private") && !kind.starts_with("reference")
+}
 /// A model release referenced from the service config by path and hash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2871,11 +2987,70 @@ pub struct ReleaseFile {
     pub path: PathBuf,
     /// sha256 of the file's bytes (lower-case hex).
     pub sha256: String,
-    /// Byte bound of the file; at most [`MAXIMUM_RELEASE_FILE_BYTES`].
+    /// Byte bound of the file (default [`DEFAULT_RELEASE_FILE_BYTES`]).
+    #[serde(default = "default_release_file_bytes")]
     pub maximum_bytes: u64,
 }
-/// Largest release file a config may reference.
-pub const MAXIMUM_RELEASE_FILE_BYTES: u64 = 256 << 20;
+/// Default byte bound of a release file: 512 MiB (a calibrated release is
+/// expected at 30 to 50 MB; the 40 GB of ruling 3 is the build's memory).
+pub const DEFAULT_RELEASE_FILE_BYTES: u64 = 512 << 20;
+fn default_release_file_bytes() -> u64 {
+    DEFAULT_RELEASE_FILE_BYTES
+}
+/// Reads the release `file` names, streaming: the bytes are hashed as the
+/// JSON is parsed, never held whole beside the parsed release, and the
+/// release is refused unless the whole file is within its bound and has
+/// its sha256. Offline tools and the service load a release through here.
+pub fn load_release_file(file: &ReleaseFile) -> Result<crate::observation_bridge::ModelRelease> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    struct Hashing<R> {
+        inner: R,
+        hash: Sha256,
+        bytes: u64,
+    }
+    impl<R: Read> Read for Hashing<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.hash.update(&buf[..n]);
+            self.bytes += n as u64;
+            Ok(n)
+        }
+    }
+    let what = |e: &dyn std::fmt::Display| format!("model release file: {e}");
+    let opened = std::fs::File::open(&file.path).map_err(|e| what(&e))?;
+    let mut reader = Hashing {
+        inner: std::io::BufReader::new(opened).take(file.maximum_bytes + 1),
+        hash: Sha256::new(),
+        bytes: 0,
+    };
+    let parsed: std::result::Result<crate::observation_bridge::ModelRelease, String> = {
+        let mut de = serde_json::Deserializer::from_reader(&mut reader);
+        serde::Deserialize::deserialize(&mut de)
+            .and_then(|release| de.end().map(|()| release))
+            .map_err(|e| what(&e))
+    };
+    // The bound first: a parse cut off by it is a bound error.
+    if reader.bytes > file.maximum_bytes {
+        return Err("model release file exceeds its byte bound".into());
+    }
+    let release = parsed?;
+    std::io::copy(&mut reader, &mut std::io::sink()).map_err(|e| what(&e))?;
+    if reader.bytes > file.maximum_bytes {
+        return Err("model release file exceeds its byte bound".into());
+    }
+    let digest: String = reader
+        .hash
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if digest != file.sha256 {
+        return Err("model release file does not match its sha256".into());
+    }
+    release.validate()?;
+    Ok(release)
+}
 fn read_bounded_file(path: &Path, maximum_bytes: u64, what: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -2896,17 +3071,7 @@ pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
         if config.model_release.is_some() {
             return Err("model_release and model_release_file are exclusive".into());
         }
-        if file.maximum_bytes > MAXIMUM_RELEASE_FILE_BYTES {
-            return Err("model release file bound exceeds the largest allowed".into());
-        }
-        let release = read_bounded_file(&file.path, file.maximum_bytes, "model release file")?;
-        if crate::passive_replay::sha256_hex(&release) != file.sha256 {
-            return Err("model release file does not match its sha256".into());
-        }
-        let release: crate::observation_bridge::ModelRelease =
-            serde_json::from_slice(&release).map_err(|e| e.to_string())?;
-        release.validate()?;
-        config.model_release = Some(release);
+        config.model_release = Some(load_release_file(&file)?);
     }
     Ok(config)
 }

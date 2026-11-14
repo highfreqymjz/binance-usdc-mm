@@ -16,6 +16,10 @@ pub enum Fact {
     ReferencePrice(facts::OfficialMark),
     PublicTrade(facts::PublicTrade),
     Ticker(facts::Ticker),
+    /// The reference instrument's quote (`facts::ExternalQuote`).
+    ExternalQuote(facts::ExternalQuote),
+    /// The reference stream ended or failed: its quote is unknown.
+    ExternalQuoteLost(String),
     BookSnapshot(facts::Snapshot),
     BookDelta(facts::Delta),
     BookInvalid(String),

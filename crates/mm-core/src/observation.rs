@@ -19,9 +19,12 @@
 //!   its price minus its own unfilled quantity. Visible depth cannot say where
 //!   in the level the order sits, so the whole level counts as ahead (the
 //!   conservative side: fills are not overstated). `-` when there is none;
-//! - `xdev`: external reference minus this venue's mid, in ticks, for a
-//!   cross-venue lead signal. No external source feeds the kernel yet, so a
-//!   schema that asks for it always gets `xdev=na`: missing, never zero.
+//! - `xdev`: the reference instrument's mid (`State::external_quote`, the
+//!   read-only reference stream of `reference_symbol`, for example the same
+//!   asset's USDT perpetual) minus this venue's mid, in ticks, for a lead
+//!   signal. `xdev=na` (missing, never zero) without a usable book, without
+//!   a reference quote, after its stream was lost, or when the quote is older
+//!   than `external_maximum_age_ms` at the batch.
 //!
 //! The content is computed from the canonical state BEFORE the batch is
 //! applied (the book the trades hit, the queue the order was in) and the
@@ -51,11 +54,16 @@ pub struct Schema {
     pub queue_lots: Vec<i64>,
     #[serde(default)]
     pub imbalance: Vec<f64>,
-    /// Present: the `xdev` token is emitted (and is `na` until an external
-    /// source exists). Absent: no token.
+    /// Present: the `xdev` token is emitted. Absent: no token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_deviation_ticks: Option<Vec<f64>>,
+    /// Oldest reference quote `xdev` is computed from, at the batch; an
+    /// older one gives `xdev=na`. Default [`DEFAULT_EXTERNAL_MAXIMUM_AGE_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_maximum_age_ms: Option<u64>,
 }
+/// Default oldest reference quote `xdev` uses: one second.
+pub const DEFAULT_EXTERNAL_MAXIMUM_AGE_MS: u64 = 1_000;
 
 /// Trades or fills of one side in one batch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,8 +94,12 @@ pub struct Content {
     pub imbalance: Option<f64>,
     /// Index 0 bid, 1 ask.
     pub queue: [Option<Queue>; 2],
-    /// Always None: no external reference source feeds the kernel.
+    /// Reference mid minus this venue's mid, in ticks; None without a
+    /// usable book or a reference quote.
     pub external_deviation_ticks: Option<f64>,
+    /// Age of that reference quote at the batch (ns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_age_ns: Option<u64>,
 }
 
 fn side_index(side: i64) -> Result<usize> {
@@ -193,13 +205,38 @@ pub fn content(before: &State, facts: &[Fact]) -> Result<Content> {
             queue[i] = Some(candidate);
         }
     }
+    // The batch's time: the latest receive time it carries, else the
+    // kernel clock before it.
+    let batch_ns = facts
+        .iter()
+        .filter_map(|f| match f {
+            Fact::PublicTrade(t) => Some(t.receive_ns),
+            Fact::Ticker(t) => Some(t.receive_ns),
+            Fact::OfficialMark(m) | Fact::ReferencePrice(m) => Some(m.receive_ns),
+            Fact::BookSnapshot(b) => Some(b.receive_ns),
+            Fact::BookDelta(d) => Some(d.receive_ns),
+            Fact::ExternalQuote(q) => Some(q.receive_ns),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(before.clock_ns)
+        .max(before.clock_ns);
+    let (external_deviation_ticks, external_age_ns) =
+        match (&before.external_quote, best_bid, best_ask) {
+            (Some(q), Some((bid, _)), Some((ask, _))) => (
+                Some(((q.bid + q.ask) as f64 - (bid + ask) as f64) / 2.0 / tick as f64),
+                Some(batch_ns.saturating_sub(q.receive_ns)),
+            ),
+            _ => (None, None),
+        };
     Ok(Content {
         kinds: crate::contracts::batch_signature(facts),
         trades,
         fills,
         imbalance,
         queue,
-        external_deviation_ticks: None,
+        external_deviation_ticks,
+        external_age_ns,
     })
 }
 
@@ -282,9 +319,13 @@ impl Schema {
             }
         }
         if let Some(edges) = &self.external_deviation_ticks {
-            tokens.push(match c.external_deviation_ticks {
-                Some(x) => format!("xdev={}", bin(edges, &x)),
-                None => "xdev=na".into(),
+            let bound_ns = self
+                .external_maximum_age_ms
+                .unwrap_or(DEFAULT_EXTERNAL_MAXIMUM_AGE_MS)
+                .saturating_mul(1_000_000);
+            tokens.push(match (c.external_deviation_ticks, c.external_age_ns) {
+                (Some(x), Some(age)) if age <= bound_ns => format!("xdev={}", bin(edges, &x)),
+                _ => "xdev=na".into(),
             });
         }
         if tokens.is_empty() {
@@ -351,6 +392,7 @@ mod tests {
             queue_lots: vec![1, 5],
             imbalance: vec![-0.5, 0.5],
             external_deviation_ticks: Some(vec![-1.0, 1.0]),
+            external_maximum_age_ms: None,
         }
     }
 
@@ -414,5 +456,47 @@ mod tests {
         let mut bad = full();
         bad.trade_lots = vec![3, 2];
         assert!(bad.validate().is_err());
+    }
+
+    /// `xdev`: the reference instrument's mid minus this venue's mid, in
+    /// ticks, binned; `na` without a reference quote, with a quote older than
+    /// the schema's bound at the batch, and after the stream was lost.
+    #[test]
+    fn xdev_bins_the_reference_deviation_and_is_unknown_when_stale_or_lost() {
+        let schema = full();
+        let mut s = state();
+        let at = |s: &State, receive_ns: u64| {
+            let mut t = trade(1, 1010, 1);
+            if let Fact::PublicTrade(p) = &mut t {
+                p.receive_ns = receive_ns;
+            }
+            schema.signature(&content(s, &[t]).unwrap())
+        };
+        assert!(at(&s, 1).ends_with("xdev=na"), "{}", at(&s, 1));
+        // Reference mid 102.5, venue mid 100.0: +25 atoms, 5 ticks of 5.
+        s.external_quote = Some(crate::facts::ExternalQuote {
+            symbol: "BTCUSDT".into(),
+            bid: 1020,
+            ask: 1030,
+            receive_ns: 1,
+        });
+        let c = content(&s, &[trade(1, 1010, 1)]).unwrap();
+        assert_eq!(c.external_deviation_ticks, Some(5.0));
+        assert!(at(&s, 2).ends_with("xdev=2"), "{}", at(&s, 2));
+        // Older than the default one-second bound at the batch: unknown.
+        assert!(at(&s, 1 + 1_000_000_001).ends_with("xdev=na"));
+        let tight = Schema {
+            external_maximum_age_ms: Some(0),
+            ..full()
+        };
+        let mut later = trade(1, 1010, 1);
+        if let Fact::PublicTrade(p) = &mut later {
+            p.receive_ns = 2;
+        }
+        assert!(
+            tight
+                .signature(&content(&s, &[later]).unwrap())
+                .ends_with("xdev=na")
+        );
     }
 }
