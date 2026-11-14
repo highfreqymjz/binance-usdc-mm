@@ -149,11 +149,8 @@ pub const BINANCE_CONNECTION_LIFETIME: Duration = Duration::from_secs(23 * 3600 
 pub const LISTEN_KEY_RENEWAL: Duration = Duration::from_secs(30 * 60);
 /// Disconnect reason of a planned rotation.
 pub const CONNECTION_LIFETIME: &str = "planned rotation before the venue connection lifetime";
-pub fn venue_connection_lifetime(venue: Venue) -> Option<Duration> {
-    match venue {
-        Venue::Binance => Some(BINANCE_CONNECTION_LIFETIME),
-        Venue::Kraken => None,
-    }
+pub fn venue_connection_lifetime(_venue: Venue) -> Option<Duration> {
+    Some(BINANCE_CONNECTION_LIFETIME)
 }
 /// Whether a frame ends its subscription: a rejected subscription, or the
 /// Binance `listenKeyExpired` event, after which "no more user data event
@@ -468,25 +465,7 @@ pub fn run_with_clock(
             }
             // The venue's lifetime runs from the connect, not the snapshot.
             let connected = time.now();
-            if cli.venue == Venue::Kraken {
-                let feed = &mut links.first_mut().ok_or("no Kraken connection")?.feed;
-                if let Some(c) = &credentials {
-                    send(
-                        feed,
-                        tungstenite::Message::Text(c.challenge_request().to_string().into()),
-                        &options.broker,
-                    )?;
-                } else {
-                    // Book first: trade and ticker are requested only once the
-                    // book snapshot arrived, so no market frame precedes it.
-                    let request = serde_json::json!({"event":"subscribe","feed":"book","product_ids":[cli.symbol]});
-                    send(
-                        feed,
-                        tungstenite::Message::Text(request.to_string().into()),
-                        &options.broker,
-                    )?;
-                }
-            } else if !private {
+            if !private {
                 // Sockets established before the REST snapshot: subsequent
                 // reads include the updates buffered since.
                 let ticket =
@@ -527,9 +506,8 @@ pub fn run_with_clock(
                     clock()?,
                 )?;
             }
-            let mut subscriptions = BTreeSet::new();
-            // Only a Kraken public connection waits for an in-band snapshot.
-            let mut book_ready = private || cli.venue != Venue::Kraken;
+            let mut subscriptions: BTreeSet<String> = BTreeSet::new();
+            let mut book_ready = private;
             let mut last_renew = time.now();
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
@@ -613,65 +591,10 @@ pub fn run_with_clock(
                             tungstenite::Message::Text(raw) => {
                                 let v: serde_json::Value = serde_json::from_str(raw.as_str())
                                     .map_err(|_| "invalid websocket JSON")?;
-                                if private && cli.venue == Venue::Kraken {
-                                    if v["event"] == "challenge" {
-                                        let challenge =
-                                            v["message"].as_str().ok_or("missing challenge")?;
-                                        for name in
-                                            ["fills", "open_orders", "open_positions", "balances"]
-                                        {
-                                            let request = credentials
-                                                .as_ref()
-                                                .ok_or("missing credentials")?
-                                                .kraken_subscription(name, challenge)?;
-                                            send(
-                                                feed,
-                                                tungstenite::Message::Text(
-                                                    request.to_string().into(),
-                                                ),
-                                                &options.broker,
-                                            )?;
-                                        }
-                                        continue;
-                                    }
-                                    // Auth acknowledgements can echo keys and signatures: never archive them.
-                                    if v.get("event").is_some() {
-                                        if v["event"] == "subscribed" {
-                                            if let Some(name) = v["feed"].as_str() {
-                                                subscriptions.insert(name.to_owned());
-                                            }
-                                            if [
-                                                "fills",
-                                                "open_orders",
-                                                "open_positions",
-                                                "balances",
-                                            ]
-                                            .iter()
-                                            .all(|name| subscriptions.contains(*name))
-                                            {
-                                                ready_at.get_or_insert_with(|| time.now());
-                                                emit(
-                                                    attempt,
-                                                    "private_ready",
-                                                    serde_json::json!({"authenticated":true}),
-                                                    None,
-                                                    receive_ns,
-                                                )?;
-                                            }
-                                        }
-                                        if matches!(
-                                            v["event"].as_str(),
-                                            Some("error" | "subscribed_failed")
-                                        ) {
-                                            return Err("private subscription rejected".into());
-                                        }
-                                        continue;
-                                    }
-                                }
                                 if subscription_ended(&v) {
                                     return Err("subscription expired or rejected".into());
                                 }
-                                if !private && cli.venue == Venue::Kraken {
+                                if !private {
                                     if matches!(
                                         v["event"].as_str(),
                                         Some("unsubscribed" | "unsubscribed_failed")

@@ -2,25 +2,20 @@
 //! model; conversion to exchange atoms is explicit at the boundary. Model output
 //! is not execution authorization. All resource truncations are reported or fail.
 pub mod adverse_selection;
-pub mod artifact;
-pub mod connected;
 pub mod control;
 pub mod ctmc;
-pub mod decision;
 pub mod evidence;
+pub mod statistics;
 pub mod hawkes;
-pub mod inference;
 pub mod latency;
 pub mod market;
 pub mod mpc;
 pub mod numeric;
 pub mod observable;
-pub mod outcome;
 pub mod smdp;
-pub mod training;
 
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use crate::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Budget {
@@ -64,7 +59,6 @@ pub mod compile;
 
 pub mod certificate;
 
-pub mod anytime;
 
 pub mod observed_training;
 

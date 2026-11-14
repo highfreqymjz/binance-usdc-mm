@@ -3,7 +3,7 @@
 //! separate statistical, causal-support, and compression certification.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use trading_types::Result;
+use crate::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Branch {

@@ -286,7 +286,7 @@ fn classify(venue: Venue, v: &Value) -> Message {
         book: None,
     };
     match venue {
-        Venue::Kraken => {
+        Venue::Binance => {
             if let Some(event) = v.get("event").and_then(Value::as_str) {
                 m.kind = format!("event:{event}");
                 return m;
@@ -541,7 +541,7 @@ impl Analysis {
             BookMessage::Snapshot(s) => {
                 self.book.snapshots += 1;
                 self.book_state = match self.venue {
-                    Venue::Kraken => BookState::Kraken(s),
+                    Venue::Binance => BookState::Kraken(s),
                     Venue::Binance => BookState::Binance {
                         last: s,
                         bridged: false,

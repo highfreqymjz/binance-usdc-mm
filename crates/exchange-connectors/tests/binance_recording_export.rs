@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 const DOGE: &str =
     include_str!("fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson");
 
-fn units() -> trading_types::Units {
-    trading_types::Units {
+fn units() -> mm_core::Units {
+    mm_core::Units {
         price_decimals: 6,
         quantity_decimals: 0,
         tick: 10,

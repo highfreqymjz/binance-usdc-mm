@@ -15,7 +15,7 @@ pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
     let u = binding.contract.units();
     let h = hash(bytes);
     let mut result = Vec::new();
-    if binding.venue == Venue::Kraken {
+    if binding.venue == Venue::Binance {
         if v["result"] != "success" {
             return Err("order status query rejected".into());
         }

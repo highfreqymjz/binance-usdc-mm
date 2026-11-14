@@ -6,7 +6,6 @@ rust-version = "1.94"
 
 [dependencies]
 mm-core = { path = "../mm-core" }
-trading-types = { path = "../trading-types" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

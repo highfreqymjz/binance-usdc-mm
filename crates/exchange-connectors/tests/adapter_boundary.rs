@@ -21,7 +21,7 @@ fn options() -> Options {
     Options {
         broker: None,
         gate: None,
-        venue: Venue::Kraken,
+        venue: Venue::Binance,
         environment: Environment::Demo,
         symbol: "PF_XBTUSD".into(),
         timeout_ms: 10,
@@ -39,7 +39,7 @@ fn options() -> Options {
 }
 fn record() -> Record {
     Record {
-        venue: Venue::Kraken,
+        venue: Venue::Binance,
         environment: Environment::Demo,
         symbol: "PF_XBTUSD".into(),
         connection: 1,
@@ -86,7 +86,7 @@ fn fixture_and_live_adapters_use_the_same_registry_worker_entry() {
     wrong.venue = Venue::Binance;
     assert!(
         registry
-            .run_stream("kraken", wrong, &mut |_| panic!("foreign venue connected"))
+            .run_stream("binance", wrong, &mut |_| panic!("foreign venue connected"))
             .is_err()
     );
 }
@@ -126,7 +126,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     let (mut binding, mut state) = binding();
     binding.contract.capabilities.post_only = true;
     state.config.contract = binding.contract.clone();
-    let adapter = registry.get("kraken").unwrap();
+    let adapter = registry.get("binance").unwrap();
     let command = Command {
         id: 1,
         after_ack: vec![],
@@ -182,7 +182,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     };
     assert!(adapter.prepare(&binding, &state, &changed).is_err());
     let client = Client::new(
-        Venue::Kraken,
+        Venue::Binance,
         Environment::Demo,
         Duration::from_millis(10),
         4096,
@@ -195,7 +195,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     assert_eq!(wire.parameters["symbol"], "PF_XBTUSD");
     assert!(!private);
     let client = Client::new(
-        Venue::Kraken,
+        Venue::Binance,
         Environment::Live,
         Duration::from_millis(10),
         4096,
@@ -301,7 +301,7 @@ fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
 
     // query_request must always be rejected by the fixture adapter.
     let client = Client::new(
-        Venue::Kraken,
+        Venue::Binance,
         Environment::Demo,
         Duration::from_millis(10),
         4096,
@@ -332,7 +332,7 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
     use std::time::Instant;
 
     let record = Record {
-        venue: Venue::Kraken,
+        venue: Venue::Binance,
         environment: Environment::Demo,
         symbol: "PF_XBTUSD".into(),
         connection: 1,
@@ -353,7 +353,7 @@ fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
     let options = Options {
         broker: None,
         gate: None,
-        venue: Venue::Kraken,
+        venue: Venue::Binance,
         environment: Environment::Demo,
         symbol: "PF_XBTUSD".into(),
         timeout_ms: 10,

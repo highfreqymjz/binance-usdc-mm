@@ -2,7 +2,7 @@
 //! milliseconds in one process epoch. Restart invalidates every health permit.
 use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use crate::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -9,7 +9,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use trading_types::Result;
+use crate::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FrozenEvent {

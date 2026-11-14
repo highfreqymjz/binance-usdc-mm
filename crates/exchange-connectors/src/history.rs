@@ -27,7 +27,7 @@ pub const BINANCE_RETENTION_MS: u64 = 88 * 86_400_000;
 pub fn retention_floor(venue: Venue, now_ms: u64) -> u64 {
     match venue {
         Venue::Binance => now_ms.saturating_sub(BINANCE_RETENTION_MS),
-        Venue::Kraken => 0,
+        Venue::Binance => 0,
     }
 }
 
@@ -38,7 +38,7 @@ pub fn windows(venue: Venue, since_ms: u64, before_ms: u64) -> Result<Vec<(u64, 
     }
     let step = match venue {
         Venue::Binance => BINANCE_MAX_RANGE_MS,
-        Venue::Kraken => return Ok(vec![(since_ms, before_ms)]),
+        Venue::Binance => return Ok(vec![(since_ms, before_ms)]),
     };
     let mut out = Vec::new();
     let mut start = since_ms;
@@ -107,7 +107,7 @@ impl Pager {
         }
         let mut p = BTreeMap::new();
         let path = match (self.binding.venue, self.kind) {
-            (Venue::Kraken, Kind::Fills | Kind::Orders) => {
+            (Venue::Binance, Kind::Fills | Kind::Orders) => {
                 p.insert("since".into(), self.since_ms.to_string());
                 p.insert("before".into(), self.before_ms.to_string());
                 p.insert("sort".into(), "asc".into());
@@ -125,7 +125,7 @@ impl Pager {
                     "/api/history/v3/executions"
                 }
             }
-            (Venue::Kraken, Kind::Cash) => {
+            (Venue::Binance, Kind::Cash) => {
                 p.insert("since".into(), self.since_ms.to_string());
                 p.insert("before".into(), self.before_ms.to_string());
                 p.insert("sort".into(), "asc".into());
@@ -193,7 +193,7 @@ impl Pager {
         let v: Value =
             serde_json::from_slice(&response.body).map_err(|_| "invalid history JSON")?;
         let mut next = self.clone();
-        if self.binding.venue == Venue::Kraken {
+        if self.binding.venue == Venue::Binance {
             let account = v["accountUid"]
                 .as_str()
                 .ok_or("missing history account identity")?;
@@ -203,8 +203,8 @@ impl Pager {
             next.account_uid = Some(account.into());
         }
         let rows = match (self.binding.venue, self.kind) {
-            (Venue::Kraken, Kind::Fills | Kind::Orders) => v["elements"].as_array(),
-            (Venue::Kraken, Kind::Cash) => v["logs"].as_array(),
+            (Venue::Binance, Kind::Fills | Kind::Orders) => v["elements"].as_array(),
+            (Venue::Binance, Kind::Cash) => v["logs"].as_array(),
             _ => v.as_array(),
         }
         .ok_or("missing history records")?;
@@ -216,7 +216,7 @@ impl Pager {
         let mut reached_end = false;
         for row in rows {
             let id = match (self.binding.venue, self.kind) {
-                (Venue::Kraken, Kind::Fills | Kind::Orders) => row["uid"]
+                (Venue::Binance, Kind::Fills | Kind::Orders) => row["uid"]
                     .as_str()
                     .ok_or("missing execution event id")?
                     .to_string(),
@@ -277,7 +277,7 @@ impl Pager {
             }
         }
         match (self.binding.venue, self.kind) {
-            (Venue::Kraken, Kind::Fills | Kind::Orders) => {
+            (Venue::Binance, Kind::Fills | Kind::Orders) => {
                 let body = v["continuationToken"].as_str().filter(|s| !s.is_empty());
                 let header = response
                     .continuation_token
@@ -352,11 +352,11 @@ mod tests {
             vec![(10, 10 + w), (10 + w, 11 + w)]
         );
         assert_eq!(
-            windows(Venue::Kraken, 10, 10 + 5 * w).unwrap(),
+            windows(Venue::Binance, 10, 10 + 5 * w).unwrap(),
             vec![(10, 10 + 5 * w)]
         );
         assert!(windows(Venue::Binance, 10, 10).is_err());
-        assert_eq!(retention_floor(Venue::Kraken, 5), 0);
+        assert_eq!(retention_floor(Venue::Binance, 5), 0);
         assert_eq!(retention_floor(Venue::Binance, 5), 0);
     }
 

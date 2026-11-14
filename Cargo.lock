@@ -245,17 +245,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
-name = "binance-protocol"
-version = "0.1.0"
-dependencies = [
- "hmac",
- "serde",
- "serde_json",
- "sha2",
- "trading-types",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -828,7 +817,6 @@ name = "exchange-connectors"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "binance-protocol",
  "clap",
  "hmac",
  "libc",
@@ -841,7 +829,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "time",
- "trading-types",
  "tungstenite",
  "ureq",
  "webpki-roots",
@@ -1442,7 +1429,6 @@ dependencies = [
  "sha2",
  "sprs",
  "tempfile",
- "trading-types",
 ]
 
 [[package]]
@@ -1456,7 +1442,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "trading-types",
 ]
 
 [[package]]
@@ -2701,13 +2686,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
-]
-
-[[package]]
-name = "trading-types"
-version = "0.1.0"
-dependencies = [
- "serde",
 ]
 
 [[package]]

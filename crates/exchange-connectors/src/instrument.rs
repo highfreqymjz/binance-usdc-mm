@@ -9,7 +9,7 @@ pub fn validate_orders(binding: &Binding, raw: &[u8], maximum_orders: usize) -> 
     validate(binding, raw)?;
     if binding.venue == Venue::Binance {
         let c = &binding.contract;
-        let spec = binance_protocol::metadata::compile(
+        let spec = crate::protocol::metadata::compile(
             raw,
             &c.identity.instrument,
             c.identity.rules_version,
@@ -28,7 +28,7 @@ pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
     binding.validate()?;
     let c = &binding.contract;
     if binding.venue == Venue::Binance {
-        let spec = binance_protocol::metadata::compile(
+        let spec = crate::protocol::metadata::compile(
             raw,
             &c.identity.instrument,
             c.identity.rules_version,

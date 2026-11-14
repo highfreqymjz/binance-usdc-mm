@@ -17,7 +17,7 @@
 use crate::{SimTime, book::Side};
 use mm_core::joint::numeric::Random;
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use mm_core::Result;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RejectReason {

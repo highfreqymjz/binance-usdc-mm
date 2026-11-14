@@ -152,17 +152,12 @@ pub fn reads(venue: Venue, work: Work) -> &'static [Read] {
         (Venue::Binance, Work::Full) => BINANCE_FULL,
         (Venue::Binance, Work::Commission) => BINANCE_COMMISSION,
         (Venue::Binance, Work::Deadman) => BINANCE_DEADMAN,
-        (Venue::Kraken, Work::Light) => KRAKEN_LIGHT,
-        (Venue::Kraken, Work::Full) => KRAKEN_FULL,
-        (Venue::Kraken, Work::Commission) => &[],
-        (Venue::Kraken, Work::Deadman) => KRAKEN_DEADMAN,
     }
 }
 /// The pools a venue's recovery is charged to.
 pub fn pools(venue: Venue) -> &'static [Pool] {
     match venue {
         Venue::Binance => &[BINANCE_REQUEST_WEIGHT],
-        Venue::Kraken => &[KRAKEN_DERIVATIVES, KRAKEN_HISTORY],
     }
 }
 /// Cost of one `work` in `pool`.
@@ -324,11 +319,11 @@ mod tests {
         assert_eq!(cost(Venue::Binance, Work::Full, w), 73);
         assert_eq!(cost(Venue::Binance, Work::Commission, w), 20);
         assert_eq!(cost(Venue::Binance, Work::Deadman, w), 10);
-        assert_eq!(cost(Venue::Kraken, Work::Light, KRAKEN_DERIVATIVES), 6);
-        assert_eq!(cost(Venue::Kraken, Work::Full, KRAKEN_DERIVATIVES), 10);
-        assert_eq!(cost(Venue::Kraken, Work::Full, KRAKEN_HISTORY), 5);
-        assert_eq!(cost(Venue::Kraken, Work::Light, KRAKEN_HISTORY), 0);
-        assert_eq!(cost(Venue::Kraken, Work::Deadman, KRAKEN_DERIVATIVES), 25);
+        assert_eq!(cost(Venue::Binance, Work::Light, KRAKEN_DERIVATIVES), 6);
+        assert_eq!(cost(Venue::Binance, Work::Full, KRAKEN_DERIVATIVES), 10);
+        assert_eq!(cost(Venue::Binance, Work::Full, KRAKEN_HISTORY), 5);
+        assert_eq!(cost(Venue::Binance, Work::Light, KRAKEN_HISTORY), 0);
+        assert_eq!(cost(Venue::Binance, Work::Deadman, KRAKEN_DERIVATIVES), 25);
         // The reads a cycle sends, as `auto_recovery` counts them.
         let b = binding("binance", true);
         assert_eq!(
@@ -340,12 +335,12 @@ mod tests {
             crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH
         );
         assert_eq!(
-            reads(Venue::Kraken, Work::Light).len() as u64,
+            reads(Venue::Binance, Work::Light).len() as u64,
             crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH
         );
         assert_eq!(
-            reads(Venue::Kraken, Work::Full).len() as u64,
-            crate::auto_recovery::full_queries_without_commission(&binding("kraken", false))
+            reads(Venue::Binance, Work::Full).len() as u64,
+            crate::auto_recovery::full_queries_without_commission(&binding("binance", false))
         );
     }
 
@@ -366,7 +361,7 @@ mod tests {
         let error = check(&b, &policy(1_000, None), 3_100).unwrap_err();
         assert!(error.contains("61 Full × 73"), "{error}");
         // Kraken: the derivatives pool fits, the history pool does not.
-        let k = binding("kraken", false);
+        let k = binding("binance", false);
         let loads = loads(&k, &policy(400, None), 3_100);
         assert_eq!(loads[0].total, 26 * 10 + 4 * 25);
         assert!(loads[0].total <= loads[0].allowed());
@@ -399,7 +394,7 @@ mod tests {
         // 13 full cycles a minute: 1901.
         let error = check(&b, &policy(1_000, light(5_000)), 3_100).unwrap_err();
         assert!(error.contains("13 Full × 73"), "{error}");
-        let k = binding("kraken", false);
+        let k = binding("binance", false);
         // History: 600000 / 45000 + 1 = 14 full cycles × 5 = 70 of 75.
         assert!(check(&k, &policy(400, light(45_000)), 3_100).is_ok());
         let error = check(&k, &policy(400, light(40_000)), 3_100).unwrap_err();

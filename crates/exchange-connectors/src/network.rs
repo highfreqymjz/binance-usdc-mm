@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
-use trading_types::Result;
+use mm_core::Result;
 use tungstenite::{WebSocket, protocol::WebSocketConfig};
 pub enum Socket {
     Startup {
@@ -226,8 +226,8 @@ pub fn public_get(host: &str, path: &str, timeout: Duration, max_body: usize) ->
             host,
             "fapi.binance.com"
                 | "demo-fapi.binance.com"
-                | "futures.kraken.com"
-                | "demo-futures.kraken.com"
+                | "fapi.binance.com"
+                | "demo-fapi.binance.com"
         )
     {
         return Err("invalid public REST destination/options".into());

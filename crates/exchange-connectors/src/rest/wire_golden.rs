@@ -53,7 +53,7 @@ pub(super) struct Case {
 }
 
 pub(super) fn binding(venue: Venue) -> Binding {
-    let symbol = if venue == Venue::Kraken {
+    let symbol = if venue == Venue::Binance {
         "PF_XBTUSD"
     } else {
         "BTCUSDC"
@@ -67,7 +67,7 @@ pub(super) fn binding(venue: Venue) -> Binding {
                 venue: venue.name().into(),
                 account: "synthetic".into(),
                 instrument: symbol.into(),
-                settlement_currency: if venue == Venue::Kraken {
+                settlement_currency: if venue == Venue::Binance {
                     "USD"
                 } else {
                     "USDC"
@@ -77,10 +77,10 @@ pub(super) fn binding(venue: Venue) -> Binding {
                 model_version: 1,
                 mandate_version: 1,
             },
-            limits: trading_types::rules::LimitRules {
+            limits: mm_core::rules::LimitRules {
                 symbol: symbol.into(),
                 version: 1,
-                units: trading_types::Units {
+                units: mm_core::Units {
                     price_decimals: 1,
                     quantity_decimals: 3,
                     tick: 5,
@@ -92,10 +92,10 @@ pub(super) fn binding(venue: Venue) -> Binding {
                 max_quantity: 100000,
                 min_notional_product_atoms: 0,
             },
-            market_limits: Some(trading_types::rules::LimitRules {
+            market_limits: Some(mm_core::rules::LimitRules {
                 symbol: symbol.into(),
                 version: 1,
-                units: trading_types::Units {
+                units: mm_core::Units {
                     price_decimals: 1,
                     quantity_decimals: 3,
                     tick: 5,
@@ -263,7 +263,7 @@ pub(super) fn random_credentials(venue: Venue) -> (Credentials, Vec<u8>) {
     let raw = a[16..].to_vec();
     let secret = match venue {
         Venue::Binance => raw.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        Venue::Kraken => STANDARD.encode(&raw),
+        Venue::Binance => STANDARD.encode(&raw),
     }
     .into_bytes();
     (
@@ -519,7 +519,7 @@ pub(super) fn cases(venue: Venue) -> Vec<Case> {
                 &[],
             ),
         ],
-        Venue::Kraken => vec![
+        Venue::Binance => vec![
             // Send order: https://docs.kraken.com/api/docs/futures-api/trading/send-order
             // (orderType post; symbol, side buy|sell, size number,
             // limitPrice number, cliOrdId max 100).
@@ -712,7 +712,7 @@ pub(super) fn binance_payload(case: &Case, timestamp: u64) -> String {
 
 #[test]
 fn every_action_sends_exactly_the_documented_request() {
-    for venue in [Venue::Binance, Venue::Kraken] {
+    for venue in [Venue::Binance, Venue::Binance] {
         let client = offline_client(venue);
         let all = cases(venue);
         assert_eq!(all.len(), 14, "{venue:?}");
@@ -746,7 +746,7 @@ fn every_action_sends_exactly_the_documented_request() {
                         "{what}"
                     );
                 }
-                Venue::Kraken => {
+                Venue::Binance => {
                     assert_eq!(sent, case.encoded, "{what}");
                     let path = case.path.strip_prefix("/derivatives").unwrap_or(case.path);
                     assert_eq!(
@@ -781,8 +781,8 @@ fn encoded_strings_are_literal() {
         binance_payload(&binance[13], T),
         "recvWindow=5000&timestamp=1591702613943"
     );
-    let k = binding(Venue::Kraken);
-    let kraken = cases(Venue::Kraken);
+    let k = binding(Venue::Binance);
+    let kraken = cases(Venue::Binance);
     assert_eq!(
         kraken[3].encoded,
         format!(

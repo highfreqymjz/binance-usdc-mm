@@ -1,7 +1,7 @@
 //! USDⓈ-M wire contracts. No account mutations or networking.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-pub use trading_types::{Result, Units, atoms, wide_atoms};
+pub use mm_core::{Result, Units, atoms, wide_atoms};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DepthSnapshot {
     #[serde(rename = "lastUpdateId")]
@@ -95,7 +95,7 @@ mod signing_tests {
     use super::*;
 
     fn fixture(name: &str) -> String {
-        include_str!("../tests/fixtures/general_info_hmac.txt")
+        include_str!("../../tests/fixtures/general_info_hmac.txt")
             .lines()
             .find_map(|line| {
                 let (k, v) = line.split_once(' ')?;

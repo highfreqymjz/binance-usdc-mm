@@ -635,7 +635,6 @@ pub fn validate_execution_timing(
             Kind::PublicRead,
             Kind::ListenKey,
         ],
-        crate::Venue::Kraken => &[Kind::WsConnect, Kind::WsMessage],
     };
     for kind in stream_kinds {
         if !core.requests.command_costs.contains_key(kind.cost_key()) {
@@ -714,8 +713,8 @@ pub fn validate_execution_timing(
     }
     Ok(())
 }
-/// Kraken closes a connection that sends no ping for a minute.
-const KRAKEN_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
+/// Binance closes a connection that sends no ping for a minute.
+const BINANCE_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
 /// Pure public observations are fsynced in batches bounded by a record count
 /// and an age. Every order, cancel or service request is still preceded by a
 /// durable record whose fsync covers the evidence WAL and every earlier core
@@ -867,10 +866,10 @@ impl ConfigFile {
                  a pong must be able to arrive before the connection is declared dead"
             ));
         }
-        if self.binding.venue == crate::Venue::Kraken && ping > KRAKEN_MAXIMUM_PING_INTERVAL_MS {
+        if ping > BINANCE_MAXIMUM_PING_INTERVAL_MS {
             return Err(format!(
-                "ping_interval_ms ({ping}) exceeds the Kraken limit of \
-                 {KRAKEN_MAXIMUM_PING_INTERVAL_MS} ms between pings"
+                "ping_interval_ms ({ping}) exceeds the Binance limit of \
+                 {BINANCE_MAXIMUM_PING_INTERVAL_MS} ms between pings"
             ));
         }
         if ttl <= ping {

@@ -114,15 +114,15 @@ fn routes_follow_the_documented_public_market_split() {
         } else {
             "public"
         };
-        assert!(binance_protocol::market::decode(&raw, SYMBOL, route).is_ok());
-        assert!(binance_protocol::market::decode(&raw, SYMBOL, other).is_err());
+        assert!(exchange_connectors::protocol::market::decode(&raw, SYMBOL, route).is_ok());
+        assert!(exchange_connectors::protocol::market::decode(&raw, SYMBOL, other).is_err());
     }
     // Kraken keeps its single connection.
     assert_eq!(
-        Venue::Kraken
+        Venue::Binance
             .public_websocket_routes(Environment::Live, "PF_XBTUSD")
             .unwrap(),
-        vec![("futures.kraken.com", "/ws/v1".to_owned())]
+        vec![("fapi.binance.com", "/ws/v1".to_owned())]
     );
 }
 

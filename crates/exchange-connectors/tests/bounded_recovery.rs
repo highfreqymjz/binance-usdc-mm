@@ -21,7 +21,7 @@ use mm_core::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use tempfile::TempDir;
-use trading_types::Units;
+use mm_core::Units;
 
 const T0: u64 = 1_700_000_000_000;
 const HOUR: u64 = 3_600_000;
@@ -43,7 +43,7 @@ fn binding() -> Binding {
                 model_version: 1,
                 mandate_version: 1,
             },
-            limits: trading_types::rules::LimitRules {
+            limits: mm_core::rules::LimitRules {
                 symbol: "BTCUSDC".into(),
                 version: 1,
                 units: Units {

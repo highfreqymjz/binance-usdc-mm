@@ -1,6 +1,36 @@
-//! Exact basic LIMIT filters. Other venue/account filters require additional safety checks.
-use crate::{Result, Units};
+//! Exact order rules and price bands derived from exchange filters.
+//! Moved in from the retired `trading-types` crate (§17.1: 精确单位归核心).
+//! Filter precision comes from filter decimals, never from display precision.
+
+use super::decimal::scaled;
 use serde::{Deserialize, Serialize};
+
+/// Exact venue units: price/quantity decimals and tick/lot granularity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Units {
+    pub price_decimals: u8,
+    pub quantity_decimals: u8,
+    pub tick: i64,
+    pub lot: i64,
+}
+impl Units {
+    pub fn validate(&self) -> super::Result<()> {
+        if self.tick <= 0 || self.lot <= 0 || self.price_decimals > 18 || self.quantity_decimals > 18 {
+            return Err("invalid units".into());
+        }
+        Ok(())
+    }
+    pub fn level(&self, row: &[String; 2]) -> super::Result<(i64, i64)> {
+        self.validate()?;
+        let p = scaled(&row[0], self.price_decimals)?;
+        let q = scaled(&row[1], self.quantity_decimals)?;
+        if p <= 0 || q < 0 || p % self.tick != 0 || q % self.lot != 0 {
+            return Err("off-grid depth level".into());
+        }
+        Ok((p, q))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitRules {
@@ -14,7 +44,7 @@ pub struct LimitRules {
     pub min_notional_product_atoms: i128,
 }
 impl LimitRules {
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> super::Result<()> {
         self.units.validate()?;
         if self.symbol.is_empty()
             || self.min_price < 0
@@ -28,7 +58,7 @@ impl LimitRules {
         }
         Ok(())
     }
-    pub fn check(&self, price: i64, quantity: i64, reduce_only: bool) -> Result<()> {
+    pub fn check(&self, price: i64, quantity: i64, reduce_only: bool) -> super::Result<()> {
         self.validate()?;
         if price <= 0
             || price % self.units.tick != 0
@@ -47,7 +77,7 @@ impl LimitRules {
         Ok(())
     }
     /// Legal integer lot count interval at a price. No amount buckets or equity fractions.
-    pub fn quantity_domain(&self, price: i64, reduce_only: bool) -> Result<Option<(i64, i64)>> {
+    pub fn quantity_domain(&self, price: i64, reduce_only: bool) -> super::Result<Option<(i64, i64)>> {
         self.validate()?;
         if price <= 0
             || price % self.units.tick != 0
@@ -77,8 +107,8 @@ impl LimitRules {
 }
 
 /// Venue price protection around the official mark price (Binance USDⓈ-M
-/// `PERCENT_PRICE`): a buy is accepted at or below `mark × multiplier_up`, a
-/// sell at or above `mark × multiplier_down`. The multipliers are integers
+/// `PERCENT_PRICE`): a buy is accepted at or below `mark × multiplier_up`,
+/// a sell at or above `mark × multiplier_down`. The multipliers are integers
 /// at `multiplier_decimals` (`"1.1500"` at 4 is 11500).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,10 +117,11 @@ pub struct PriceBand {
     pub multiplier_down: i64,
     pub multiplier_decimals: u8,
 }
+
 /// Basis points in one.
 const BP: i128 = 10_000;
 impl PriceBand {
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> super::Result<()> {
         if self.multiplier_decimals > 18 {
             return Err("price band precision unsupported".into());
         }
@@ -105,37 +136,27 @@ impl PriceBand {
     /// by `margin_bp` on the side it binds: a buy must be at or below
     /// `mark × up × (1 − margin)`, a sell at or above
     /// `mark × down × (1 + margin)`. Exact integers; an overflow is an error.
-    pub fn admits(&self, side: i64, price: i64, mark: i64, margin_bp: u32) -> Result<bool> {
+    pub fn admits(&self, side: i64, price: i64, mark: i64, margin_bp: u32) -> super::Result<bool> {
         self.validate()?;
         let margin = i128::from(margin_bp);
         if side == 0 || price <= 0 || mark <= 0 || margin >= BP {
             return Err("invalid price band check".into());
         }
         let one = 10i128.pow(u32::from(self.multiplier_decimals));
-        let quoted = i128::from(price)
-            .checked_mul(one)
-            .and_then(|x| x.checked_mul(BP))
-            .ok_or("price band overflow")?;
+        let quoted = i128::from(price).checked_mul(one).and_then(|x| x.checked_mul(BP)).ok_or("price band overflow")?;
         let (multiplier, factor) = if side > 0 {
             (self.multiplier_up, BP - margin)
         } else {
             (self.multiplier_down, BP + margin)
         };
-        let bound = i128::from(mark)
-            .checked_mul(i128::from(multiplier))
-            .and_then(|x| x.checked_mul(factor))
-            .ok_or("price band overflow")?;
-        Ok(if side > 0 {
-            quoted <= bound
-        } else {
-            quoted >= bound
-        })
+        let bound = i128::from(mark).checked_mul(i128::from(multiplier)).and_then(|x| x.checked_mul(factor)).ok_or("price band overflow")?;
+        Ok(if side > 0 { quoted <= bound } else { quoted >= bound })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PriceBand;
+    use super::*;
     fn band() -> PriceBand {
         // The documentation example: multiplierUp 1.1500, multiplierDown 0.8500.
         PriceBand {
@@ -147,24 +168,20 @@ mod tests {
     #[test]
     fn the_band_is_inclusive_at_its_edges() {
         let b = band();
-        // mark 1000: buys up to 1150, sells down to 850.
         assert!(b.admits(1, 1150, 1000, 0).unwrap());
         assert!(!b.admits(1, 1151, 1000, 0).unwrap());
         assert!(b.admits(-1, 850, 1000, 0).unwrap());
         assert!(!b.admits(-1, 849, 1000, 0).unwrap());
-        // The band never binds the other side.
         assert!(b.admits(1, 1, 1000, 0).unwrap());
         assert!(b.admits(-1, 1_000_000, 1000, 0).unwrap());
     }
     #[test]
     fn the_margin_narrows_the_band_on_the_side_it_binds() {
         let b = band();
-        // 10 bp: buys up to 1150 × 0.999 = 1148.85, sells from 850 × 1.001 = 850.85.
         assert!(b.admits(1, 1148, 1000, 10).unwrap());
         assert!(!b.admits(1, 1149, 1000, 10).unwrap());
         assert!(b.admits(-1, 851, 1000, 10).unwrap());
         assert!(!b.admits(-1, 850, 1000, 10).unwrap());
-        // Exactly on the narrowed edge: mark 100000, 1.15 × 0.999 = 114885.
         assert!(b.admits(1, 114_885, 100_000, 10).unwrap());
         assert!(!b.admits(1, 114_886, 100_000, 10).unwrap());
         assert!(b.admits(-1, 85_085, 100_000, 10).unwrap());

@@ -12,7 +12,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use trading_types::rules::LimitRules;
+use crate::rules::LimitRules;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -46,7 +46,7 @@ pub struct Contract {
     /// (Kraken); then it is not serialized, so contracts without it keep
     /// their fingerprints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub price_band: Option<trading_types::rules::PriceBand>,
+    pub price_band: Option<crate::rules::PriceBand>,
 }
 impl Contract {
     pub fn validate(&self) -> Result<()> {

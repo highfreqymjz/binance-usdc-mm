@@ -424,7 +424,7 @@ fn equivalent_cash_tracks_the_ledger_through_pnl_funding_and_rebates() {
     let mut ledger = Ledger::with_contract(&b.contract, 10_000_000).unwrap();
     let mut id = 0;
     let mut fill = |ledger: &mut Ledger, side: i64, quantity: i64, price: i64, fee: &str| {
-        let (fee, fee_residual) = trading_types::rounded_atoms(fee, 4).unwrap();
+        let (fee, fee_residual) = mm_core::rounded_atoms(fee, 4).unwrap();
         id += 1;
         ledger
             .trade(Trade {

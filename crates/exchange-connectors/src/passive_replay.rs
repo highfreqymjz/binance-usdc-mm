@@ -33,7 +33,7 @@ use crate::Result;
 use mm_core::joint::adverse_selection::{Bins, CellKey, Sample};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use trading_types::Units;
+use mm_core::Units;
 
 /// Kraken book trades (block and termination trades do not execute
 /// against the book).
@@ -669,7 +669,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> BinanceFeed<P, M> {
                         }
                         mm_core::input::Fact::PublicTrade(p) => {
                             self.count("trades");
-                            let trade = binance_protocol::AggTrade::parse(&raw)?;
+                            let trade = crate::protocol::AggTrade::parse(&raw)?;
                             let t = self.clock.max(trade.transaction_ms);
                             self.clock = t;
                             let total = self.quantity(p.quantity);

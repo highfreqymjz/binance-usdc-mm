@@ -168,16 +168,9 @@ impl Session {
         });
         Ok(())
     }
-    /// Kraken: the first (snapshot) frame of each subscribed private feed has
-    /// been committed in this connection. Binance: the private transport is up.
+    /// Binance: the private transport is up.
     pub fn private_ready(&self) -> bool {
-        if self.binding.venue == Venue::Kraken {
-            ["fills", "open_orders", "open_positions", "balances"]
-                .iter()
-                .all(|s| self.private_snapshots.contains(&format!("private/{s}")))
-        } else {
-            self.last_private_transport_ns != 0
-        }
+        self.last_private_transport_ns != 0
     }
     /// Derive health only from committed facts and proven transport state.
     /// This method never manufactures account reconciliation or posterior state.
@@ -470,7 +463,13 @@ impl Session {
         };
         match schema {
             None => {
-                Ok(kinds.map_or_else(|| observation_bridge::batch_signature(facts), str::to_owned))
+                // Without a schema the signature is the fact-type signature,
+                // optionally overridden by `kinds` (e.g. a receipt derives its
+                // own label). No content needs to be computed.
+                match kinds {
+                    None => observation_bridge::batch_signature(before, facts, None),
+                    Some(k) => Ok(k.to_owned()),
+                }
             }
             Some(schema) => {
                 let mut content = mm_core::observation::content(before, facts)?;
@@ -513,14 +512,17 @@ impl Session {
         // book its trades hit and the queue its fills came from.
         // A batch whose content cannot be quantized still reaches the core;
         // its signature is then outside every released schema (refused).
-        let signature = self
-            .signature(engine.state(), &frame.facts, None)
-            .unwrap_or_else(|e| format!("unquantized:{e}"));
-        let content = self
-            .tap
-            .is_some()
-            .then(|| mm_core::observation::content(engine.state(), &frame.facts).ok())
-            .flatten();
+        // `batch_with_content` computes content once and derives the
+        // signature from it, so the tap and the kernel see the same content.
+        let schema = self
+            .model
+            .as_ref()
+            .and_then(|m| m.observation_schema.as_ref())
+            .or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
+        let (signature, content) =
+            observation_bridge::batch_with_content(engine.state(), &frame.facts, schema)
+                .map(|(sig, content)| (sig, Some(content)))
+                .unwrap_or_else(|e| (format!("unquantized:{e}"), None));
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
@@ -614,65 +616,16 @@ impl Session {
         self.binding.bind_engine(engine)?;
         let evidence = private::decode(&self.binding, raw)?;
         let v = evidence.raw.get("data").unwrap_or(&evidence.raw);
-        let source = if self.binding.venue == Venue::Kraken {
-            v["feed"].as_str().ok_or("missing private feed")?
-        } else {
-            v["e"].as_str().ok_or("missing private event")?
-        };
+        let source = v["e"].as_str().ok_or("missing private event")?;
         let source = format!("private/{}", source.trim_end_matches("_snapshot"));
         let mut next = self.clone();
         if v["feed"]
             .as_str()
             .is_some_and(|s| s.ends_with("_snapshot") || s == "open_positions")
         {
-            // Kraken documents `fills_snapshot`, `open_orders_snapshot` and
-            // `balances_snapshot`, but the snapshot of `open_positions` keeps
-            // the feed name itself (the page documents only that full-list
-            // message). Its first frame is therefore the snapshot.
+            // Binance ACCOUNT_UPDATE carries no snapshot identifier; treat
+            // the first full-account frame of a connection as the snapshot.
             next.private_snapshots.insert(source.clone());
-        }
-
-        // Kraken documents `seq` only as "The subscription message sequence
-        // number" (its snapshot example has 36 then 39), with no promise that
-        // consecutive fills are consecutive numbers. So the only check here is
-        // that every delta fill is above the highest `seq` already seen; a
-        // jump is accepted. This cannot detect a lost delta: that is caught by
-        // the periodic reconciliation, which reads the fill history and the
-        // account position over REST and refuses to clear on any difference.
-        // The snapshot anchors the sequence even when it is empty (a new
-        // account), at 0: documented `seq` values are positive.
-        if self.binding.venue == Venue::Kraken && v["feed"] == "fills_snapshot" {
-            let mut max = 0;
-            for fill in v["fills"].as_array().ok_or("missing fills snapshot")? {
-                let seq = fill["seq"]
-                    .as_u64()
-                    .ok_or("missing private fill sequence")?;
-                max = max.max(seq);
-            }
-            next.private_sequences.insert(source.clone(), max);
-        } else if self.binding.venue == Venue::Kraken && v["feed"] == "fills" {
-            let Some(&old) = next.private_sequences.get(&source) else {
-                engine.apply(Event::Trip {
-                    reason: "private_sequence_unanchored".into(),
-                })?;
-                return Err("private sequence anchor requires overlapping recovery".into());
-            };
-            let mut highest = old;
-            for fill in v["fills"].as_array().ok_or("missing fills")? {
-                let seq = fill["seq"]
-                    .as_u64()
-                    .ok_or("missing private fill sequence")?;
-                // Fills of one message may share its sequence number; each
-                // must still be above everything seen before this message.
-                if seq <= old {
-                    engine.apply(Event::Trip {
-                        reason: "private_stream_gap".into(),
-                    })?;
-                    return Err("private sequence not increasing; overlapping recovery".into());
-                }
-                highest = highest.max(seq);
-            }
-            next.private_sequences.insert(source.clone(), highest);
         }
         let (facts, external) = next.fills.facts(&self.binding, engine.state(), &evidence)?;
         let sequence = engine

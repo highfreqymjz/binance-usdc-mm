@@ -4,7 +4,7 @@
 use super::smdp::{Action, Branch, Node, Problem};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use trading_types::Result;
+use crate::Result;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Outcome {

@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use trading_types::Result;
+use crate::Result;
 const MAGIC: &[u8; 8] = b"BMMWAL01";
 const MAGIC_V2: &[u8; 8] = b"BMMWAL02";
 /// On-disk record format of one journal (see the module documentation).

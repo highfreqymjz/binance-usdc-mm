@@ -11,7 +11,7 @@ use serde_json::Value;
 /// One fee rate: a decimal fraction, exactly in millibp (7 decimals).
 fn millibp(v: &Value) -> Result<i64> {
     let raw = v.as_str().ok_or("missing commission rate")?;
-    trading_types::atoms(raw, 7).map_err(|_| "commission rate finer than 1/1000 bp".into())
+    mm_core::atoms(raw, 7).map_err(|_| "commission rate finer than 1/1000 bp".into())
 }
 
 /// `(maker, taker)` in 1/1000 bp for the bound symbol.

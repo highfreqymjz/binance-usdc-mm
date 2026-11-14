@@ -134,13 +134,11 @@ impl ProtocolBinding {
     /// registered protocol, never fall back to a built-in on an unknown key.
     pub fn builtin(&self) -> Result<Binding> {
         self.validate()?;
-        let venue = match self.adapter_key.as_str() {
-            "kraken" => crate::Venue::Kraken,
-            "binance" => crate::Venue::Binance,
-            _ => return Err("binding requires its registered protocol implementation".into()),
-        };
+        if self.adapter_key != "binance" {
+            return Err("binding requires its registered protocol implementation".into());
+        }
         Ok(Binding {
-            venue,
+            venue: crate::Venue::Binance,
             environment: self.environment,
             deployment: self.deployment.clone(),
             contract: self.contract.clone(),

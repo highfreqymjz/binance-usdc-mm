@@ -3,7 +3,7 @@
 //! No transport retries, credentials or runtime state mutations live here.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use trading_types::Result;
+use crate::Result;
 pub type Costs = BTreeMap<String, u64>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limit {

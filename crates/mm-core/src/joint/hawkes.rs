@@ -1,7 +1,7 @@
 use super::numeric::{Random, positive_mass, sigmoid, stability_certificate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use trading_types::Result;
+use crate::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Mark {

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use crate::Result;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {

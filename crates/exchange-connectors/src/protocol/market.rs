@@ -1,5 +1,6 @@
 //! Public observations. Field precision is independent of order-entry filters.
-use crate::{DepthDelta, Result, wide_atoms};
+use crate::protocol::DepthDelta;
+use crate::{Result, wide_atoms};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

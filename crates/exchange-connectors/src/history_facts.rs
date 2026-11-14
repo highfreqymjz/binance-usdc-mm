@@ -15,7 +15,7 @@ fn text(v: &Value) -> Result<String> {
     }
 }
 fn money(v: &Value, scale: u8) -> Result<i128> {
-    trading_types::wide_atoms(&text(v)?, scale)
+    mm_core::wide_atoms(&text(v)?, scale)
 }
 pub fn fills(
     binding: &Binding,
@@ -283,7 +283,7 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
             }
             // Income is reported to 8 decimals; finer than the money unit it
             // is booked rounded, with the exact residual kept.
-            let (delta, residual) = trading_types::rounded_atoms(
+            let (delta, residual) = mm_core::rounded_atoms(
                 &text(&row["income"])?,
                 binding.contract.money_decimals,
             )?;
@@ -343,7 +343,7 @@ pub fn enrich_fees(
     evidence: &mut PrivateEvidence,
     cash_rows: &[Value],
 ) -> Result<()> {
-    if binding.venue != Venue::Kraken {
+    if binding.venue != Venue::Binance {
         return Ok(());
     }
     let mut fees = std::collections::BTreeMap::new();
@@ -403,7 +403,7 @@ mod order_event_tests {
     /// fee credit is a trading result.
     #[test]
     fn kraken_transfers_are_capital_and_fee_credits_are_not() {
-        let b = binding(Venue::Kraken);
+        let b = binding(Venue::Binance);
         let currency = b.contract.identity.settlement_currency.clone();
         for (info, capital) in [
             ("deposit", true),
@@ -424,7 +424,7 @@ mod order_event_tests {
 
     #[test]
     fn rejected_placement_is_a_terminal_fact_not_a_recovery_error() {
-        let b = binding(Venue::Kraken);
+        let b = binding(Venue::Binance);
         let client = b.client_id(POST).unwrap();
         let rows = [row(
             json!({"OrderRejected":{"order":order("u-rejected", &client),
@@ -445,7 +445,7 @@ mod order_event_tests {
 
     #[test]
     fn rejected_placement_in_history_resolves_an_unknown_post() {
-        let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
+        let (_dir, mut engine, b) = attempted(Venue::Binance, post);
         poll(&mut engine, &b, Err("timed out".into()), true);
         assert_eq!(status(&engine), CommandStatus::Unknown);
         let rows = [row(
@@ -487,7 +487,7 @@ mod order_event_tests {
 
     #[test]
     fn not_found_and_rejected_edit_leave_the_order_as_last_reported() {
-        let b = binding(Venue::Kraken);
+        let b = binding(Venue::Binance);
         let client = b.client_id(POST).unwrap();
         let live = order("u-live", &client);
         let mut attempted = live.clone();
@@ -519,7 +519,7 @@ mod order_event_tests {
 
     #[test]
     fn rejected_duplicate_does_not_shadow_the_live_order_with_the_same_client_id() {
-        let b = binding(Venue::Kraken);
+        let b = binding(Venue::Binance);
         let client = b.client_id(POST).unwrap();
         let rows = [
             row(
@@ -540,7 +540,7 @@ mod order_event_tests {
 
     #[test]
     fn undocumented_event_still_stops_recovery() {
-        let b = binding(Venue::Kraken);
+        let b = binding(Venue::Binance);
         let rows = [row(json!({"OrderTeleported":{"order":order("u", "c")}}))];
         assert!(orders(&b, &rows).is_err());
     }

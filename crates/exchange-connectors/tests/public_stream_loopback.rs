@@ -107,7 +107,7 @@ fn run(
     let options = Options {
         broker: None,
         gate: None,
-        venue: Venue::Kraken,
+        venue: Venue::Binance,
         environment: Environment::Demo,
         symbol: SYMBOL.into(),
         timeout_ms: 5_000,

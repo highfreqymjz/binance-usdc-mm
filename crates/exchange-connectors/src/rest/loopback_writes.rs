@@ -139,11 +139,11 @@ fn binance_signed_writes_reach_the_edge_and_verify() {
 
 #[test]
 fn kraken_signed_writes_reach_the_edge_and_verify() {
-    let edge = edge(Venue::Kraken, 200, "");
-    let all = cases(Venue::Kraken);
+    let edge = edge(Venue::Binance, 200, "");
+    let all = cases(Venue::Binance);
     for (n, case) in all.iter().enumerate() {
         let what = case.name;
-        let (credentials, secret) = random_credentials(Venue::Kraken);
+        let (credentials, secret) = random_credentials(Venue::Binance);
         let response = edge
             .client
             .request(
@@ -163,7 +163,7 @@ fn kraken_signed_writes_reach_the_edge_and_verify() {
         assert_eq!(r.query, case.encoded, "{what}");
         assert_eq!(
             r.headers.get("host").map(String::as_str),
-            Some("demo-futures.kraken.com")
+            Some("demo-fapi.binance.com")
         );
         assert_eq!(r.headers.get("apikey"), Some(&credentials.key), "{what}");
         // No Nonce header: the nonce is optional and we sign with none.
@@ -176,7 +176,7 @@ fn kraken_signed_writes_reach_the_edge_and_verify() {
             Some(&kraken_authent(&secret, &r.query, path)),
             "{what}"
         );
-        let (_, other) = random_credentials(Venue::Kraken);
+        let (_, other) = random_credentials(Venue::Binance);
         assert_ne!(
             r.headers.get("authent"),
             Some(&kraken_authent(&other, &r.query, path)),

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 
 /// Longest closing phase after the session, in 100 ms market steps.
 pub const RESOLUTION_STEPS: u32 = 600;
-use trading_types::Result;
+use mm_core::Result;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ProcessSpec {

@@ -519,7 +519,7 @@ pub struct HawkesFit {
     pub holdout_poisson_log_likelihood: Option<f64>,
     /// Time-rescaling of the held-out superposed process: compensator
     /// increments between events are Exp(1) under the fitted law.
-    pub holdout_calibration: Option<super::training::Calibration>,
+    pub holdout_calibration: Option<super::statistics::Calibration>,
     /// Within-cell imputation of tied records and its residual bias.
     #[serde(default)]
     pub tie_imputation: Option<TieImputation>,
@@ -894,7 +894,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         (
             Some(conditional_ll(&parameters)?),
             Some(conditional_ll(&poisson)?),
-            super::training::time_rescaling(&residuals).ok(),
+            super::statistics::time_rescaling(&residuals).ok(),
         )
     };
     Ok(HawkesFit {

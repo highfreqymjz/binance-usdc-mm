@@ -314,7 +314,7 @@ pub(crate) fn fake_credentials(venue: Venue) -> Credentials {
     let raw = digest[16..].to_vec();
     let secret = match venue {
         Venue::Binance => raw,
-        Venue::Kraken => base64::engine::general_purpose::STANDARD
+        Venue::Binance => base64::engine::general_purpose::STANDARD
             .encode(&raw)
             .into_bytes(),
     };
@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn a_double_serves_demo_hosts_only() {
-        let double = Double::start(Venue::Kraken, Arc::new(|_| Reply::json(200, "{}")));
+        let double = Double::start(Venue::Binance, Arc::new(|_| Reply::json(200, "{}")));
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             double.client(Environment::Live, Duration::from_secs(1), 16)
         }));

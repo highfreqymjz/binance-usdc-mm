@@ -1003,24 +1003,10 @@ impl Recovery {
 
 fn decode_mark(binding: &Binding, body: &[u8]) -> Result<i64> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "invalid mark response")?;
-    let value = if binding.venue == Venue::Kraken {
-        let mut it = v["tickers"]
-            .as_array()
-            .ok_or("missing tickers")?
-            .iter()
-            .filter(|t| t["symbol"].as_str() == Some(&binding.contract.identity.instrument));
-        let t = it.next().ok_or("mark instrument missing")?;
-        if it.next().is_some() {
-            return Err("duplicate mark instrument".into());
-        }
-        &t["markPrice"]
-    } else {
-        if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
-            return Err("foreign mark instrument".into());
-        }
-        &v["markPrice"]
-    };
-    let mark = crate::decimal(value, binding.contract.units().price_decimals)?;
+    if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
+        return Err("foreign mark instrument".into());
+    }
+    let mark = crate::decimal(&v["markPrice"], binding.contract.units().price_decimals)?;
     if mark <= 0 {
         return Err("invalid mark price".into());
     }

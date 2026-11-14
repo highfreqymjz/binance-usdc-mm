@@ -19,7 +19,7 @@ use crate::{
     SimTime,
     venue::{Applied, Venue},
 };
-use trading_types::Result;
+use mm_core::Result;
 
 pub trait MarketProcess {
     /// Short name for reports.

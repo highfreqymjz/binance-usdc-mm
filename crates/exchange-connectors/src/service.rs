@@ -22,27 +22,16 @@ pub fn deadman_request(binding: &Binding, countdown_ms: u64) -> Result<WireReque
     if countdown_ms == 0 {
         return Err("disabling deadman is not an execution capability".into());
     }
-    let (path, parameters) = match binding.venue {
-        Venue::Kraken => {
-            if !countdown_ms.is_multiple_of(1000) || countdown_ms / 1000 > u64::from(u32::MAX) {
-                return Err("Kraken deadman requires whole uint32 seconds".into());
-            }
+    let (path, parameters) = (
+        "/fapi/v1/countdownCancelAll",
+        BTreeMap::from([
             (
-                "/derivatives/api/v3/cancelallordersafter",
-                BTreeMap::from([("timeout".into(), (countdown_ms / 1000).to_string())]),
-            )
-        }
-        Venue::Binance => (
-            "/fapi/v1/countdownCancelAll",
-            BTreeMap::from([
-                (
-                    "symbol".into(),
-                    binding.contract.identity.instrument.clone(),
-                ),
-                ("countdownTime".into(), countdown_ms.to_string()),
-            ]),
-        ),
-    };
+                "symbol".into(),
+                binding.contract.identity.instrument.clone(),
+            ),
+            ("countdownTime".into(), countdown_ms.to_string()),
+        ]),
+    );
     Ok(WireRequest {
         method: "POST".into(),
         path: path.into(),
@@ -65,19 +54,12 @@ pub fn validate_deadman_response(
     }
     let v: serde_json::Value =
         serde_json::from_slice(&response.body).map_err(|_| "invalid deadman response")?;
-    let valid = match binding.venue {
-        Venue::Kraken => {
-            v["result"] == "success"
-                && iso_ns(&v["status"]["triggerTime"])? - iso_ns(&v["status"]["currentTime"])?
-                    == i128::from(countdown_ms) * 1_000_000
-        }
-        Venue::Binance => {
-            v["symbol"].as_str() == Some(&binding.contract.identity.instrument)
-                && v["countdownTime"]
-                    .as_u64()
-                    .or_else(|| v["countdownTime"].as_str().and_then(|s| s.parse().ok()))
-                    == Some(countdown_ms)
-        }
+    let valid = {
+        v["symbol"].as_str() == Some(&binding.contract.identity.instrument)
+            && v["countdownTime"]
+                .as_u64()
+                .or_else(|| v["countdownTime"].as_str().and_then(|s| s.parse().ok()))
+                == Some(countdown_ms)
     };
     if !valid {
         return Err("deadman receipt does not match requested countdown/scope".into());

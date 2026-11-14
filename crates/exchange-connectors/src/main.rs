@@ -415,34 +415,19 @@ fn with_feed<T>(
         })
     };
     let mut public = Hashed::new(open(l2)?);
-    let result = match venue {
-        Venue::Kraken => {
-            if market.is_some() {
-                return Err("--market is a Binance input".into());
-            }
-            let mut feed = passive_replay::KrakenFeed::new(
-                std::io::BufReader::with_capacity(1 << 20, &mut public),
-                symbol,
-                tick,
-            )?;
-            f(&mut feed)
-        }
-        Venue::Binance => {
-            let market = market.ok_or("Binance replay needs --market (the bnm file)")?;
-            let units = units.ok_or("Binance replay needs the instrument units")?;
-            let mut other = Hashed::new(open(market)?);
-            let r = {
-                let mut feed = passive_replay::BinanceFeed::new(
-                    std::io::BufReader::with_capacity(1 << 20, &mut public),
-                    std::io::BufReader::with_capacity(1 << 20, &mut other),
-                    symbol,
-                    units.clone(),
-                )?;
-                f(&mut feed)
-            };
-            inputs.push(other.finish(&market.display().to_string()));
-            r
-        }
+    let result = {
+        let market_path = market.ok_or("Binance replay needs --market (the bnm file)")?;
+        let units = units.ok_or("Binance replay needs the instrument units")?;
+        let mut other = Hashed::new(open(market_path)?);
+        let mut feed = passive_replay::BinanceFeed::new(
+            std::io::BufReader::with_capacity(1 << 20, &mut public),
+            std::io::BufReader::with_capacity(1 << 20, &mut other),
+            symbol,
+            units.clone(),
+        )?;
+        let r = f(&mut feed)?;
+        inputs.push(other.finish(&market_path.display().to_string()));
+        Ok(r)
     };
     inputs.insert(0, public.finish(&l2.display().to_string()));
     result

@@ -54,7 +54,7 @@ use mm_core::joint::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use trading_types::Result;
+use mm_core::Result;
 
 /// Index of each feature in `mm_core::joint::market::Market::features`.
 pub mod feature {
@@ -610,7 +610,7 @@ pub(crate) mod tests {
     fn time_rescaled_interarrivals_are_unit_exponential() {
         let (g, _, events) = run(&QrHawkesSpec::default(), 3, 120);
         assert!(events.len() > 2_000, "{} events", events.len());
-        let cal = mm_core::joint::training::time_rescaling(&g.compensators).unwrap();
+        let cal = mm_core::joint::statistics::time_rescaling(&g.compensators).unwrap();
         assert!(
             (cal.mean - 1.0).abs() < 4.0 * cal.standard_error + 0.01,
             "{cal:?}"

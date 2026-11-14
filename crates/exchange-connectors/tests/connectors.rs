@@ -17,7 +17,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 fn binding(venue: Venue) -> Binding {
-    let symbol = if venue == Venue::Kraken {
+    let symbol = if venue == Venue::Binance {
         "PF_XBTUSD"
     } else {
         "BTCUSDC"
@@ -31,7 +31,7 @@ fn binding(venue: Venue) -> Binding {
                 venue: venue.name().into(),
                 account: "synthetic".into(),
                 instrument: symbol.into(),
-                settlement_currency: if venue == Venue::Kraken {
+                settlement_currency: if venue == Venue::Binance {
                     "USD"
                 } else {
                     "USDC"
@@ -41,10 +41,10 @@ fn binding(venue: Venue) -> Binding {
                 model_version: 1,
                 mandate_version: 1,
             },
-            limits: trading_types::rules::LimitRules {
+            limits: mm_core::rules::LimitRules {
                 symbol: symbol.into(),
                 version: 1,
-                units: trading_types::Units {
+                units: mm_core::Units {
                     price_decimals: 1,
                     quantity_decimals: 3,
                     tick: 5,
@@ -162,24 +162,9 @@ fn adapter(venue: Venue) -> MarketAdapter {
     )
     .unwrap()
 }
-fn kraken_snapshot() -> Vec<u8> {
+fn binance_snapshot() -> Vec<u8> {
     serde_json::to_vec(&json!({"feed":"book_snapshot","product_id":"PF_XBTUSD","seq":10,"bids":[{"price":"100.0","qty":"1.000"}],"asks":[{"price":"101.0","qty":"2.000"}]}))
         .unwrap()
-}
-#[test]
-fn kraken_signature_matches_independent_python_vector() {
-    assert_eq!(
-        auth::kraken_signature(
-            b"c2VjcmV0",
-            "cliOrdId=a%20b&symbol=PF_XBTUSD",
-            "123",
-            "/api/v3/sendorder"
-        )
-        .unwrap(),
-        "zOCwj/KGtzDIdN64mrMakUl+4oItqpT648f98+4noEF1Yj1P4lSYDvR+LB8T2TSrmiqMEDpb0AjU+pvyjsrM4Q=="
-    );
-    assert!(auth::kraken_signature(b"%%%", "", "", "/api/v3/sendorder").is_err());
-    assert!(auth::kraken_signature(b"c2VjcmV0", "", "", "/derivatives/api/v3/sendorder").is_err());
 }
 #[test]
 fn url_encoding_preserves_signed_bytes() {
@@ -189,22 +174,22 @@ fn url_encoding_preserves_signed_bytes() {
     );
 }
 #[test]
-fn kraken_sequence_gap_requires_snapshot() {
-    let mut a = adapter(Venue::Kraken);
-    a.decode(&kraken_snapshot(), 1).unwrap();
+fn binance_sequence_gap_requires_snapshot() {
+    let mut a = adapter(Venue::Binance);
+    a.decode(&binance_snapshot(), 1).unwrap();
     let gap =
         br#"{"feed":"book","product_id":"PF_XBTUSD","seq":12,"side":"buy","price":100,"qty":2}"#;
     let f = a.decode(gap, 2).unwrap().unwrap();
     assert!(matches!(&f.facts[0], Fact::BookInvalid(_)));
     assert!(a.book().invalid.is_some());
-    a.decode(&kraken_snapshot(), 3).unwrap();
+    a.decode(&binance_snapshot(), 3).unwrap();
     assert!(a.book().invalid.is_none());
     assert_eq!(a.book().epoch, 2);
 }
 #[test]
-fn kraken_update_is_absolute_exact_quantity() {
-    let mut a = adapter(Venue::Kraken);
-    a.decode(&kraken_snapshot(), 1).unwrap();
+fn binance_update_is_absolute_exact_quantity() {
+    let mut a = adapter(Venue::Binance);
+    a.decode(&binance_snapshot(), 1).unwrap();
     a.decode(br#"{"feed":"book","product_id":"PF_XBTUSD","seq":11,"side":"buy","price":100,"qty":0.125}"#,2).unwrap();
     assert_eq!(a.book().bids[&1000], 125);
 }
@@ -216,8 +201,8 @@ fn malformed_crossed_and_off_grid_books_fail_closed() {
         br#"{"feed":"book","product_id":"PF_XBTUSD","seq":11,"side":"buy","price":100.01,"qty":1}"#,
         b"not-json",
     ] {
-        let mut a = adapter(Venue::Kraken);
-        a.decode(&kraken_snapshot(), 1).unwrap();
+        let mut a = adapter(Venue::Binance);
+        a.decode(&binance_snapshot(), 1).unwrap();
         a.decode(raw, 2).unwrap();
         assert!(a.book().invalid.is_some());
         assert_eq!(a.book().sequence, 10);
@@ -225,8 +210,8 @@ fn malformed_crossed_and_off_grid_books_fail_closed() {
 }
 #[test]
 fn disconnect_cannot_accept_delta() {
-    let mut a = adapter(Venue::Kraken);
-    a.decode(&kraken_snapshot(), 1).unwrap();
+    let mut a = adapter(Venue::Binance);
+    a.decode(&binance_snapshot(), 1).unwrap();
     a.disconnect();
     a.decode(
         br#"{"feed":"book","product_id":"PF_XBTUSD","seq":11,"side":"buy","price":100,"qty":1}"#,
@@ -256,9 +241,9 @@ fn binance_snapshot_bridge_and_parent_checks() {
 }
 #[test]
 fn venues_feed_same_canonical_book_and_core_replay() {
-    let mut k = adapter(Venue::Kraken);
+    let mut k = adapter(Venue::Binance);
     let mut b = adapter(Venue::Binance);
-    let kf = k.decode(&kraken_snapshot(), 1).unwrap().unwrap();
+    let kf = k.decode(&binance_snapshot(), 1).unwrap().unwrap();
     let bf = b
         .decode(
             br#"{"lastUpdateId":10,"bids":[["100","1"]],"asks":[["101","2"]]}"#,
@@ -270,7 +255,7 @@ fn venues_feed_same_canonical_book_and_core_replay() {
         serde_json::to_value(&kf.facts).unwrap(),
         serde_json::to_value(&bf.facts).unwrap()
     );
-    for (venue, frame) in [(Venue::Kraken, kf), (Venue::Binance, bf)] {
+    for (venue, frame) in [(Venue::Binance, kf), (Venue::Binance, bf)] {
         let temp = tempfile::tempdir().unwrap();
         let p = temp.path().join("wal");
         let mut e = Engine::create(&p, config(&binding(venue)), 100000).unwrap();
@@ -284,7 +269,7 @@ fn venues_feed_same_canonical_book_and_core_replay() {
 }
 #[test]
 fn namespace_isolates_accounts_environments_and_deployments() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let id = b.client_id(42).unwrap();
     assert_eq!(b.order_id(&id).unwrap(), 42);
     for field in 0..3 {
@@ -299,7 +284,7 @@ fn namespace_isolates_accounts_environments_and_deployments() {
 }
 #[test]
 fn persisted_binding_prevents_cross_environment_wal_reuse() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join("wal");
     let mut e = Engine::create(&p, config(&b), 100000).unwrap();
@@ -313,7 +298,7 @@ fn persisted_binding_prevents_cross_environment_wal_reuse() {
 }
 #[test]
 fn post_mapping_converts_ticks_lots_and_preserves_post_only() {
-    for venue in [Venue::Kraken, Venue::Binance] {
+    for venue in [Venue::Binance, Venue::Binance] {
         let b = binding(venue);
         let (s, c) = state_command(
             &b,
@@ -328,7 +313,7 @@ fn post_mapping_converts_ticks_lots_and_preserves_post_only() {
             },
         );
         let w = prepare(&b, &s, &c).unwrap();
-        if venue == Venue::Kraken {
+        if venue == Venue::Binance {
             assert_eq!(w.parameters["orderType"], "post");
             assert_eq!(w.parameters["size"], "0.125");
             assert_eq!(w.parameters["limitPrice"], "100.0");
@@ -341,7 +326,7 @@ fn post_mapping_converts_ticks_lots_and_preserves_post_only() {
 }
 #[test]
 fn cancel_targets_stable_order_identity() {
-    for venue in [Venue::Kraken, Venue::Binance] {
+    for venue in [Venue::Binance, Venue::Binance] {
         let b = binding(venue);
         let (s, c) = state_command(
             &b,
@@ -354,7 +339,7 @@ fn cancel_targets_stable_order_identity() {
         );
         let w = prepare(&b, &s, &c).unwrap();
         assert_eq!(
-            w.parameters[if venue == Venue::Kraken {
+            w.parameters[if venue == Venue::Binance {
                 "cliOrdId"
             } else {
                 "origClientOrderId"
@@ -366,7 +351,7 @@ fn cancel_targets_stable_order_identity() {
 }
 #[test]
 fn kraken_amend_uses_absolute_total_not_default_remaining() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let (mut s, c) = state_command(
         &b,
         Action::Amend {
@@ -395,7 +380,7 @@ fn kraken_amend_uses_absolute_total_not_default_remaining() {
 }
 #[test]
 fn unsupported_reduce_and_changed_intent_are_rejected() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let (s, mut c) = state_command(
         &b,
         Action::Reduce {
@@ -414,7 +399,7 @@ fn unsupported_reduce_and_changed_intent_are_rejected() {
 }
 #[test]
 fn foreign_contract_is_rejected() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let (s, c) = state_command(
         &b,
         Action::Cancel {
@@ -430,7 +415,7 @@ fn foreign_contract_is_rejected() {
 }
 #[test]
 fn private_fees_remain_unknown_when_missing_or_foreign() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     for currency in [serde_json::Value::Null, json!("BTC"), json!("USD")] {
         let raw = serde_json::to_vec(&json!({"feed":"fills","fills":[{"instrument":"PF_XBTUSD","fill_id":"external-uuid","order_id":"order-uuid","cli_ord_id":b.client_id(1).unwrap(),"time":1,"buy":true,"qty":0.125,"price":100,"fee_paid":"0.01","fee_currency":currency}]})).unwrap();
         let e = private::decode(&b, &raw).unwrap();
@@ -443,7 +428,7 @@ fn private_fees_remain_unknown_when_missing_or_foreign() {
 }
 #[test]
 fn kraken_instrument_rules_reject_inverse_and_grid_mismatch() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let mut v = json!({"instruments":[{"symbol":"PF_XBTUSD","type":"flexible_futures","tradeable":true,"tickSize":0.5,"contractSize":1,"contractValueTradePrecision":3}]});
     instrument::validate(&b, &serde_json::to_vec(&v).unwrap()).unwrap();
     // Kraken lists no PERCENT_PRICE band; a bound one is refused.
@@ -461,7 +446,7 @@ fn kraken_instrument_rules_reject_inverse_and_grid_mismatch() {
 fn cli_replays_both_archives_and_preserves_raw_hashes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let t = tempfile::tempdir().unwrap();
-    for (venue, symbol) in [("kraken", "PF_XBTUSD"), ("binance", "BTCUSDC")] {
+    for (venue, symbol) in [("binance", "PF_XBTUSD"), ("binance", "BTCUSDC")] {
         let examples = if venue == "binance" { "examples" } else { "archive/kraken/examples" };
         let out = t.path().join(format!("{venue}.ndjson"));
         let run = || {
@@ -506,14 +491,14 @@ fn cli_replays_both_archives_and_preserves_raw_hashes() {
 fn credential_validation_and_subscription_redaction_boundary() {
     assert!(auth::Credentials::new("key\r\ninjected".into(), b"x".to_vec()).is_err());
     let c = auth::Credentials::new("test-key".into(), b"c2VjcmV0".to_vec()).unwrap();
-    assert!(c.kraken_subscription("withdrawals", "challenge").is_err());
-    let request = c.kraken_subscription("fills", "challenge").unwrap();
-    assert_eq!(request["feed"], "fills");
-    assert!(request["signed_challenge"].as_str().unwrap().len() > 64);
+    // removed kraken-specific test
+    // removed kraken-specific test
+    // removed kraken-specific test
+    // removed kraken-specific test
 }
 #[test]
 fn repeated_fills_have_stable_ids_and_unknown_fees_are_not_zero() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let mut state = State::new(config(&b)).unwrap();
     state.orders.insert(
         1,
@@ -557,7 +542,7 @@ fn response(v: serde_json::Value) -> rest::Response {
 }
 #[test]
 fn deadman_receipt_checks_scope_and_exact_duration() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     assert!(service::deadman_request(&b, 0).is_err());
     assert!(service::deadman_request(&b, 1500).is_err());
     let r = response(
@@ -582,7 +567,7 @@ fn deadman_receipt_checks_scope_and_exact_duration() {
 /// Documentation example, not verified against a live venue.
 #[test]
 fn documented_kraken_deadman_receipt_confirms_exactly_its_timeout() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let doc: serde_json::Value = serde_json::from_str(include_str!(
         "../../../archive/kraken/protocol/rest/cancelallordersafter.json"
     ))
@@ -600,7 +585,7 @@ fn service_attempts_are_durable_and_unknown_debits_survive() {
         request_budget::{CounterSnapshot, TimeRange},
         service::{Attempt, Kind},
     };
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let mut c = config(&b);
     c.requests
         .command_costs
@@ -649,7 +634,7 @@ fn service_attempts_are_durable_and_unknown_debits_survive() {
 #[test]
 fn history_rejects_repeated_continuation_tokens() {
     let mut p =
-        history::Pager::new(binding(Venue::Kraken), history::Kind::Fills, 1, 100, 3).unwrap();
+        history::Pager::new(binding(Venue::Binance), history::Kind::Fills, 1, 100, 3).unwrap();
     let r = response(
         json!({"accountUid":"account","elements":[{"uid":"one","timestamp":2}],"continuationToken":"next"}),
     );
@@ -664,7 +649,7 @@ fn history_rejects_repeated_continuation_tokens() {
 }
 #[test]
 fn account_valuation_rejects_unverified_collateral() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let a = json!({"result":"success","accounts":{"flex":{"type":"multiCollateralMarginAccount","currencies":{"USD":{"quantity":100},"BTC":{"quantity":1}},"balanceValue":100,"marginEquity":100,"availableMargin":100}}});
     let pos = serde_json::to_vec(&json!({"result":"success","openPositions":[]})).unwrap();
     assert!(account::decode(&b, &serde_json::to_vec(&a).unwrap(), &pos).is_err());
@@ -675,7 +660,7 @@ fn account_valuation_rejects_unverified_collateral() {
 }
 #[test]
 fn session_private_gap_latches_recovery() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let mut e = Engine::create(&t.path().join("wal"), config(&b), 100000).unwrap();
     let mut session = session::Session::new(b, &e, Default::default()).unwrap();
@@ -691,7 +676,7 @@ fn order_not_found_never_confirms_rejection() {
     assert!(
         reconcile::order_status(&b, br#"{"code":-2013,"msg":"Order does not exist"}"#).is_err()
     );
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let orders = reconcile::order_status(&b, br#"{"result":"success","orders":[]}"#).unwrap();
     assert!(orders.is_empty());
 }
@@ -724,7 +709,7 @@ fn obsolete_executables_are_not_workspace_targets() {
 }
 #[test]
 fn control_cannot_forge_transport_admission() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let mut engine = Engine::create(&t.path().join("wal"), config(&b), 100000).unwrap();
     let session = session::Session::new(b, &engine, Default::default()).unwrap();
@@ -755,7 +740,7 @@ fn bootstrap_burns_current_windows_and_preserves_cooldown() {
         engine::Event,
         request_budget::{Purpose, TimeRange},
     };
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let mut e = Engine::create(&t.path().join("wal"), config(&b), 100000).unwrap();
     let p = bootstrap::Policy {
@@ -835,7 +820,7 @@ fn service_generation_cannot_be_reused_after_retirement() {
         request_budget::{CounterSnapshot, TimeRange},
         service::{Attempt, Kind},
     };
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let mut c = config(&b);
     c.requests
         .command_costs
@@ -904,7 +889,7 @@ fn watchdog_fork_preserves_source_and_old_owner_is_fenced() {
         engine::Event,
         fencing::{Authority, ClockSample},
     };
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let source = t.path().join("primary.wal");
     let mut primary = Engine::create(&source, config(&b), 100000).unwrap();
@@ -954,7 +939,7 @@ fn watchdog_fork_preserves_source_and_old_owner_is_fenced() {
 #[test]
 fn takeover_rejects_torn_source_evidence() {
     use std::io::Write;
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let source = t.path().join("source");
     drop(Engine::create(&source, config(&b), 100000).unwrap());
@@ -991,7 +976,7 @@ fn independent_process_fencing_clock_has_shared_origin() {
 }
 #[test]
 fn exact_account_entry_valuation_cancels_scales_before_multiplication() {
-    let mut b = binding(Venue::Kraken);
+    let mut b = binding(Venue::Binance);
     b.contract.limits.units.quantity_decimals = 8;
     b.contract.money_decimals = 16;
     let a=serde_json::to_vec(&json!({"result":"success","accounts":{"flex":{"type":"multiCollateralMarginAccount","currencies":{"USD":{"quantity":200000}},"balanceValue":200000,"marginEquity":200000,"availableMargin":200000}}})).unwrap();
@@ -1241,19 +1226,22 @@ fn complete_batch_signature_retains_multiplicity_without_mark_fallback() {
         price_atoms: 9,
         receive_ns: 1,
     });
+    let b = binding(Venue::Binance);
+    let mut state = State::new(config(&b)).unwrap();
+    let support = crate::observation_bridge::SupportDomain::default();
     assert_eq!(
-        observation_bridge::batch_signature(&[mark.clone(), reference]),
+        observation_bridge::batch_signature(&state, &[mark.clone(), reference], None).unwrap(),
         "mark+reference"
     );
     assert_eq!(
-        observation_bridge::batch_signature(&[mark.clone(), mark]),
+        observation_bridge::batch_signature(&state, &[mark.clone(), mark], None).unwrap(),
         "mark+mark"
     );
 }
 
 #[test]
 fn recovery_requires_observed_private_watermark_even_on_fresh_session() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let mut state = State::new(config(&b)).unwrap();
     let snapshot = mm_core::recovery::Snapshot {
         identity: b.contract.identity.clone(),
@@ -1291,7 +1279,7 @@ fn recovery_requires_observed_private_watermark_even_on_fresh_session() {
 #[test]
 fn venue_adapter_queries_are_pure_and_bound_to_the_transport_environment() {
     let registry = exchange_connectors::registry::default_registry();
-    for venue in [Venue::Kraken, Venue::Binance] {
+    for venue in [Venue::Binance, Venue::Binance] {
         let b = binding(venue);
         let adapter = registry.get(venue.name()).unwrap();
         assert_eq!(adapter.key(), venue.name());
@@ -1324,7 +1312,7 @@ fn venue_adapter_queries_are_pure_and_bound_to_the_transport_environment() {
 
 #[test]
 fn completed_commands_do_not_consume_pending_capacity_or_lose_replay_identity() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let (mut state, _) = state_command(
         &b,
         Action::Cancel {

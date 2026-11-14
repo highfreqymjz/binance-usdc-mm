@@ -12,7 +12,7 @@ use crate::{
     venue::Diagnostics,
 };
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use mm_core::Result;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyResult {

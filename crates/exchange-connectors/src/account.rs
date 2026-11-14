@@ -29,19 +29,19 @@ fn money_text(v: &Value) -> Result<String> {
     }
 }
 fn money(v: &Value, scale: u8) -> Result<i128> {
-    trading_types::wide_atoms(&money_text(v)?, scale)
+    mm_core::wide_atoms(&money_text(v)?, scale)
 }
 /// A wallet amount in money atoms, rounded to the nearest atom when the
 /// venue reports more decimals (neither venue documents a precision for
 /// these fields), and the atoms of tolerance that adds: 1 when rounded.
 fn wallet_money(v: &Value, scale: u8) -> Result<(i128, i128)> {
-    let (atoms, residual) = trading_types::rounded_atoms(&money_text(v)?, scale)?;
+    let (atoms, residual) = mm_core::rounded_atoms(&money_text(v)?, scale)?;
     Ok((atoms, i128::from(residual != 0)))
 }
 /// An equity or free-margin amount rounded down to the atom when finer, so
 /// the resources the risk checks see are never overstated.
 fn resource_money(v: &Value, scale: u8) -> Result<i128> {
-    let (atoms, residual) = trading_types::rounded_atoms(&money_text(v)?, scale)?;
+    let (atoms, residual) = mm_core::rounded_atoms(&money_text(v)?, scale)?;
     Ok(if residual < 0 { atoms - 1 } else { atoms })
 }
 /// Relative bound on the venue's average entry price: `2^-AVERAGE_PRICE_BITS`
@@ -65,7 +65,7 @@ fn entry_notional(binding: &Binding, position: i64, entry: &Value) -> Result<(i1
         return Ok((0, 0));
     }
     let c = &binding.contract;
-    let price = trading_types::nearest_atoms(&money_text(entry)?, 18)?;
+    let price = mm_core::nearest_atoms(&money_text(entry)?, 18)?;
     if price <= 0 {
         return Err("invalid average entry price".into());
     }
@@ -125,7 +125,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         serde_json::from_slice(positions_raw).map_err(|_| "invalid position JSON")?;
     let c = &binding.contract;
     let (position, entry, wallet, equity, free_margin, position_equity) = match binding.venue {
-        Venue::Kraken => {
+        Venue::Binance => {
             if account["result"] != "success"
                 || positions["result"] != "success"
                 || c.identity.settlement_currency != "USD"

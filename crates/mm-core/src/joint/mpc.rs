@@ -1,15 +1,12 @@
-//! Bounded finite integer-domain compilation and action-domain dependencies.
-//! Kept as a bounded search/test tool only; never the physical maximum nor
-//! inferred from the largest historical fill. Legacy MPC trading entry
-//! (Request/Proposal/solve/continuation policies) removed per design sections 8
-//! and 17.
+//! Finite legal integer action domains and their state dependencies.
+//! Candidate bounds are explicit resource limits, not economic optima.
 use super::{
     control::{Action, Command, IntegerAxis, Plan},
     market::OrderKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use trading_types::{Result, rules::LimitRules};
+use crate::{Result, rules::LimitRules};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Slot {
@@ -195,13 +192,13 @@ mod tests {
     #[test]
     fn domain_axes_are_bounded() {
         // Domain axes must always be finite per-slot bounds, never open-ended.
-        let units = trading_types::Units {
+        let units = crate::CoreUnits {
             price_decimals: 4,
             quantity_decimals: 0,
             tick: 1,
             lot: 1,
         };
-        let rules = trading_types::rules::LimitRules {
+        let rules = crate::rules::LimitRules {
             symbol: "TEST".into(),
             version: 0,
             units,

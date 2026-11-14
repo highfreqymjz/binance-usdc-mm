@@ -1,2 +1,2 @@
 //! Compatibility export; shared constraints have one implementation.
-pub use trading_types::rules::*;
+pub use mm_core::rules::*;

@@ -65,7 +65,7 @@ fn kraken_book(seq: u64, ts: u64) -> Value {
 /// Two connections, a book sequence gap, a disconnect, a fault and a clean
 /// stop, with sealed segments moved to `archive/`.
 fn kraken_wal(dir: &Path) -> std::path::PathBuf {
-    let mut w = Wal::new(dir, "kraken", "PF_XBTUSD", Some(700));
+    let mut w = Wal::new(dir, "binance", "PF_XBTUSD", Some(700));
     let t0 = 1_794_446_380_000u64; // exchange ms
     w.input(
         0,
@@ -124,7 +124,7 @@ fn kraken_wal(dir: &Path) -> std::path::PathBuf {
 fn a_kraken_wal_reports_counts_gaps_connections_silence_and_faults() {
     let t = tempfile::tempdir().unwrap();
     let wal = kraken_wal(t.path());
-    let r = report(&wal, Venue::Kraken, "PF_XBTUSD");
+    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
     assert_eq!(r["chain"]["verified"], true, "{}", r["chain"]);
     assert_eq!(r["chain"]["complete"], true);
     assert_eq!(r["chain"]["records"], 14);
@@ -180,7 +180,7 @@ fn a_kraken_wal_reports_counts_gaps_connections_silence_and_faults() {
 #[test]
 fn exchange_minus_receive_is_reported_against_its_floor() {
     let t = tempfile::tempdir().unwrap();
-    let mut w = Wal::new(t.path(), "kraken", "PF_XBTUSD", None);
+    let mut w = Wal::new(t.path(), "binance", "PF_XBTUSD", None);
     let t0 = 1_000_000u64;
     w.public(
         0,
@@ -197,7 +197,7 @@ fn exchange_minus_receive_is_reported_against_its_floor() {
         );
     }
     drop(w);
-    let r = report(&t.path().join("evidence.wal"), Venue::Kraken, "PF_XBTUSD");
+    let r = report(&t.path().join("evidence.wal"), Venue::Binance, "PF_XBTUSD");
     let lag = &r["exchange_time"]["latency_above_floor_ms"];
     assert_eq!(r["exchange_time"]["frames"], 4);
     assert_eq!(lag["p50"], 0.0);
@@ -272,12 +272,12 @@ fn a_bridge_that_does_not_cover_the_snapshot_is_counted() {
 #[test]
 fn a_receive_clock_that_runs_backwards_is_flagged() {
     let t = tempfile::tempdir().unwrap();
-    let mut w = Wal::new(t.path(), "kraken", "PF_XBTUSD", None);
+    let mut w = Wal::new(t.path(), "binance", "PF_XBTUSD", None);
     w.input(0, 10 * MS, "public_heartbeat", json!({"alive": true}), None);
     w.input(0, 5 * MS, "public_heartbeat", json!({"alive": true}), None);
     w.input(0, 5 * MS, "public_heartbeat", json!({"alive": true}), None);
     drop(w);
-    let r = report(&t.path().join("evidence.wal"), Venue::Kraken, "PF_XBTUSD");
+    let r = report(&t.path().join("evidence.wal"), Venue::Binance, "PF_XBTUSD");
     assert_eq!(r["receive_clock"]["monotonic"], false);
     assert_eq!(r["receive_clock"]["decreases"], 1);
     assert_eq!(r["receive_clock"]["equal"], 1);
@@ -302,7 +302,7 @@ fn damage_in_an_archived_segment_fails_the_chain() {
     let last = bytes.len() - 40;
     bytes[last] ^= 1;
     std::fs::write(&victim, bytes).unwrap();
-    let r = report(&wal, Venue::Kraken, "PF_XBTUSD");
+    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
     assert_eq!(r["chain"]["verified"], false);
     assert!(
         r["chain"]["error"].as_str().unwrap().contains("checksum"),
@@ -321,7 +321,7 @@ fn deleted_or_compressed_archive_segments_are_named_not_hidden() {
     let mut gz = files[1].clone().into_os_string();
     gz.push(".gz");
     std::fs::rename(&files[1], &gz).unwrap();
-    let r = report(&wal, Venue::Kraken, "PF_XBTUSD");
+    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
     // What is readable still verifies; the report says what it could not read.
     assert_eq!(r["chain"]["verified"], true, "{}", r["chain"]);
     assert_eq!(r["chain"]["complete"], false);
@@ -369,7 +369,7 @@ fn the_cli_is_read_only_and_refuses_a_foreign_wal_or_a_broken_chain() {
             )
         })
         .collect();
-    let (ok, r, err) = cli(&wal, "kraken", "PF_XBTUSD");
+    let (ok, r, err) = cli(&wal, "binance", "PF_XBTUSD");
     assert!(ok, "{err}");
     assert_eq!(r["records"]["total"], 14);
     // The human summary goes to stderr as well.
@@ -385,7 +385,7 @@ fn the_cli_is_read_only_and_refuses_a_foreign_wal_or_a_broken_chain() {
         })
         .collect();
     assert_eq!(before, after);
-    let (ok, _, err) = cli(&wal, "kraken", "PF_ETHUSD");
+    let (ok, _, err) = cli(&wal, "binance", "PF_ETHUSD");
     assert!(!ok);
     assert!(err.contains("identity"), "{err}");
     let victim = archived(t.path())[0].clone();
@@ -393,7 +393,7 @@ fn the_cli_is_read_only_and_refuses_a_foreign_wal_or_a_broken_chain() {
     let last = bytes.len() - 40;
     bytes[last] ^= 1;
     std::fs::write(&victim, bytes).unwrap();
-    let (ok, r, _) = cli(&wal, "kraken", "PF_XBTUSD");
+    let (ok, r, _) = cli(&wal, "binance", "PF_XBTUSD");
     assert!(!ok);
     assert_eq!(r["chain"]["verified"], false);
 }
@@ -417,7 +417,7 @@ fn a_torn_final_frame_is_reported_but_one_inside_a_sealed_segment_is_damage() {
         .unwrap()
         .set_len(len - 10)
         .unwrap();
-    let r = report(&wal, Venue::Kraken, "PF_XBTUSD");
+    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
     assert_eq!(r["chain"]["verified"], true, "{}", r["chain"]);
     assert!(r["chain"]["torn_tail"]["bytes"].as_u64().unwrap() > 10);
     assert_eq!(r["chain"]["records"], 13);
@@ -430,7 +430,7 @@ fn a_torn_final_frame_is_reported_but_one_inside_a_sealed_segment_is_damage() {
         .unwrap()
         .set_len(len - 10)
         .unwrap();
-    let r = report(&wal, Venue::Kraken, "PF_XBTUSD");
+    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
     assert_eq!(r["chain"]["verified"], false);
     assert!(
         r["chain"]["error"]

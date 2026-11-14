@@ -131,7 +131,7 @@ pub fn received(
     deadline: Option<u64>,
     ttl_ns: u64,
     now_ns: u64,
-) -> trading_types::Result<FeedHealth> {
+) -> crate::Result<FeedHealth> {
     let Some(at) = at else {
         return Ok(FeedHealth::missing());
     };
@@ -181,7 +181,7 @@ pub fn public(
     transport_ns: u64,
     ttl_ns: u64,
     now_ns: u64,
-) -> trading_types::Result<(FeedHealth, FeedHealth, FeedHealth)> {
+) -> crate::Result<(FeedHealth, FeedHealth, FeedHealth)> {
     let book = if let Some(reason) = &state.book.invalid {
         FeedHealth::invalid(reason.clone())
     } else {
@@ -217,7 +217,7 @@ pub fn account(
     state: &crate::engine::State,
     ttl_ns: u64,
     now_ns: u64,
-) -> trading_types::Result<FeedHealth> {
+) -> crate::Result<FeedHealth> {
     received(
         state.health.as_ref().map(|h| h.observed_ns),
         state.health.as_ref().map(|h| h.valid_until_ns),
@@ -230,7 +230,7 @@ pub fn model(
     state: &crate::engine::State,
     ttl_ns: u64,
     now_ns: u64,
-) -> trading_types::Result<FeedHealth> {
+) -> crate::Result<FeedHealth> {
     if let Some(reason) = state
         .model_fault
         .as_ref()

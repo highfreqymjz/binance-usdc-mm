@@ -1,7 +1,7 @@
 //! Exact self-financing economic ledger, NOT the exchange wallet or margin balance.
 use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use crate::Result;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trade {
     pub symbol: String,
@@ -13,7 +13,7 @@ pub struct Trade {
     pub fee: Option<i128>,
     /// The fee as the venue reported it minus `fee`, exactly, in `10^-18`
     /// money units, when the venue reports more decimals than the money
-    /// unit (`trading_types::rounded_atoms`). Cash is booked in whole atoms;
+    /// unit (`crate::rounded_atoms`). Cash is booked in whole atoms;
     /// reconciliation subtracts the accumulated residual so the comparison
     /// stays exact. Left out when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -137,7 +137,7 @@ impl Ledger {
     pub fn with_money_scale(
         symbol: String,
         cash: i128,
-        units: &trading_types::Units,
+        units: &crate::CoreUnits,
         money_scale: u8,
     ) -> Result<Self> {
         units.validate()?;
@@ -319,7 +319,7 @@ impl Ledger {
     /// an atom per booking, and in one direction when a fixed fee rate
     /// rounds the same way every time.
     pub fn risk_cash(&self, money_decimals: u8) -> Result<i128> {
-        let scale = trading_types::RESIDUAL_DECIMALS
+        let scale = crate::RESIDUAL_DECIMALS
             .checked_sub(money_decimals)
             .ok_or("money unit finer than the residual unit")?;
         let factor = 10i128.pow(u32::from(scale));
@@ -344,7 +344,7 @@ impl Ledger {
     /// protected floor are measured on: a deposit does not widen them and a
     /// withdrawal is not a loss. Never above the exact value.
     pub fn trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
-        let scale = trading_types::RESIDUAL_DECIMALS
+        let scale = crate::RESIDUAL_DECIMALS
             .checked_sub(money_decimals)
             .ok_or("money unit finer than the residual unit")?;
         let factor = 10i128.pow(u32::from(scale));

@@ -3,8 +3,9 @@
 //! Simulates own orders through a price-time book, delayed messages and
 //! exact accounting. Three independent baselines and a calibrated reference
 //! policy share the simulated command path. The production decision entry
-//! is not wired into this simulator; see `strategy` and the explicit
-//! `production_policy_evaluated` flag in `economics::Verdict`.
+//! (`Engine::decide_continuous`) is wired here as `Strategy::Production` so
+//! the same decision path that runs live is exercised offline against
+//! independent G1/G2/G3 market generators.
 //!
 //! Results describe the declared simulated world. Real-market calibration,
 //! real order execution and economic acceptance require separate evidence.
@@ -28,7 +29,7 @@ pub mod strategy;
 pub mod venue;
 
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use mm_core::Result;
 
 /// Reproducible, simulation-local clock in nanoseconds.
 #[derive(

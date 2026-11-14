@@ -20,7 +20,7 @@ use crate::{
 };
 use mm_core::joint::numeric::Random;
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use mm_core::Result;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdversarialSpec {

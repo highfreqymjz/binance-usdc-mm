@@ -295,13 +295,25 @@ impl Schema {
     }
 }
 
-/// The signature the released observation law is keyed by: the legacy
-/// fact-type signature without a schema, the quantized one with it.
+/// 已发布批次签名命名完整的接收批次（包含重复性），而非将每个事实视为独立似然。
+/// 与 [`content`] 共享同一次扫描：先算出量化内容，再从其中取 `kinds` 作为签名前缀，
+/// 避免会话与训练导出各自遍历两遍事实。
+pub fn batch_with_content(
+    before: &State,
+    facts: &[Fact],
+    schema: Option<&Schema>,
+) -> Result<(String, Content)> {
+    let content = content(before, facts)?;
+    let signature = match schema {
+        None => crate::contracts::batch_signature(facts),
+        Some(schema) => schema.signature(&content),
+    };
+    Ok((signature, content))
+}
+
+/// 已发布批次签名（保留向后兼容）：等价于 `batch_with_content(...).0`。
 pub fn batch_signature(before: &State, facts: &[Fact], schema: Option<&Schema>) -> Result<String> {
-    match schema {
-        None => Ok(crate::contracts::batch_signature(facts)),
-        Some(schema) => Ok(schema.signature(&content(before, facts)?)),
-    }
+    Ok(batch_with_content(before, facts, schema)?.0)
 }
 
 /// The fact-type part of a (possibly quantized) signature.

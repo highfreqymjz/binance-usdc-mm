@@ -166,7 +166,7 @@ fn compliance_signal_is_persisted_sticky_and_cleared_only_by_hash() {
     egress.arm(state.path()).unwrap();
     for status in [200u16, 400, 401, 404, 418, 429, 500, 503] {
         egress
-            .observe("rest", "futures.kraken.com", "/x", status)
+            .observe("rest", "fapi.binance.com", "/x", status)
             .unwrap();
     }
     assert!(egress.check().is_ok() && !file.exists());
@@ -174,7 +174,7 @@ fn compliance_signal_is_persisted_sticky_and_cleared_only_by_hash() {
     let notice = egress
         .observe(
             "rest",
-            "futures.kraken.com",
+            "fapi.binance.com",
             "/derivatives/api/v3/sendorder?orderType=post&signature=SECRET",
             451,
         )
@@ -198,7 +198,7 @@ fn compliance_signal_is_persisted_sticky_and_cleared_only_by_hash() {
             "http_451",
             451,
             "rest",
-            "futures.kraken.com",
+            "fapi.binance.com",
             "/derivatives/api/v3/sendorder",
             std::process::id(),
         )
@@ -251,7 +251,7 @@ fn a_halt_file_from_another_process_is_kept_and_blocks_later_arming() {
     let file = state.path().join(HALT_FILE);
     std::fs::write(&file, b"first signal").unwrap();
     assert!(egress.preflight().is_err());
-    egress.trip("websocket", "demo-futures.kraken.com", "/ws/v1", 403);
+    egress.trip("websocket", "demo-fapi.binance.com", "/ws/v1", 403);
     assert_eq!(std::fs::read(&file).unwrap(), b"first signal");
     // A second directory armed later is still checked, though not written to.
     let other = tempfile::tempdir().unwrap();
@@ -291,7 +291,7 @@ fn unwritable_state_directory_still_halts_and_says_so() {
     let egress = Egress::new();
     egress.arm(&missing).unwrap();
     std::fs::remove_dir(&missing).unwrap();
-    let notice = egress.trip("rest", "futures.kraken.com", "/x", 451);
+    let notice = egress.trip("rest", "fapi.binance.com", "/x", 451);
     assert!(notice.contains("NOT persisted"), "{notice}");
     assert!(egress.check().is_err());
 }

@@ -10,16 +10,14 @@ path = "../../scripts/account_economics.rs"
 
 [dependencies]
 mm-core = { path = "../mm-core" }
-trading-types = { path = "../trading-types" }
 hmac = "0.12"
 libc = "0.2"
 base64 = "0.22"
 time = { version = "0.3", features = ["parsing"] }
-binance-protocol = { path = "../binance-protocol" }
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
 clap = { version = "4", features = ["derive"] }
-sha2 = "0.10"
 
 mio = { version = "1.2", features = ["os-poll", "net"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }

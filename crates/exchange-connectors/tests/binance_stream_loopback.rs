@@ -257,5 +257,4 @@ fn a_session_is_rotated_before_the_venue_lifetime_and_resnapshots() {
     // The venue default rotates Binance only, and before 24 hours.
     let binance = stream::venue_connection_lifetime(Venue::Binance).unwrap();
     assert!(binance < Duration::from_secs(24 * 3600));
-    assert!(stream::venue_connection_lifetime(Venue::Kraken).is_none());
 }

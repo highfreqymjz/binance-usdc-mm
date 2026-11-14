@@ -21,7 +21,7 @@ use mm_core::{
     ledger::{Ledger, Trade},
 };
 use serde::{Deserialize, Serialize};
-use trading_types::{RESIDUAL_DECIMALS, Result, Units};
+use mm_core::{RESIDUAL_DECIMALS, Result, Units};
 
 /// How simulated ticks and lots map to the contract's decimal units.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

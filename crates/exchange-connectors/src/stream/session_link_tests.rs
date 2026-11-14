@@ -120,11 +120,11 @@ fn a_session_refuses_missing_extra_or_mismatched_link_material() {
         ),
         // A Binance client for a Kraken session.
         run_with_clock(
-            options(Venue::Kraken, true, stop()),
+            options(Venue::Binance, true, stop()),
             Tuning::default(),
             &SystemClock,
             client(),
-            Some(fake_credentials(Venue::Kraken)),
+            Some(fake_credentials(Venue::Binance)),
             never_dial,
             never_snapshot,
             |_| Ok(()),

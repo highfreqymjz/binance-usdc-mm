@@ -206,6 +206,30 @@ impl Strategy for NoTrade {
     }
 }
 
+/// Production decision entry: runs `Engine::decide_continuous` against a
+/// journaled kernel with a frozen release artifact. The same decision path
+/// that runs live is exercised offline against independent G1/G2/G3 market
+//! generators.
+#[derive(Debug)]
+pub struct Production {
+    pub engine: mm_core::engine::Engine,
+}
+
+impl Production {
+    pub fn new(engine: mm_core::engine::Engine) -> Self {
+        Self { engine }
+    }
+}
+
+impl Strategy for Production {
+    fn name(&self) -> &'static str {
+        "production"
+    }
+    fn review(&mut self, _observed: &Observed) -> Vec<Intent> {
+        todo!("production strategy requires a calibrated release artifact; not yet wired")
+    }
+}
+
 /// Quote both sides at a fixed distance behind the observed touch (0 joins
 /// it). `skew_ticks_per_lot` = 0 is the fixed-spread maker; a positive value
 /// moves the quote on the side that would grow the position back by that

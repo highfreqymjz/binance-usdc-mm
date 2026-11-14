@@ -5,5 +5,6 @@
 //! this module re-exports them under the `observation_bridge` path so existing
 //! callers keep working while the canonical implementation stays in mm-core.
 pub use mm_core::contracts::{
-    ModelRecovery, ModelRelease, ReleaseBuild, SupportDomain, batch_signature, delivered,
+    ModelRecovery, ModelRelease, ReleaseBuild, SupportDomain, delivered,
 };
+pub use mm_core::observation::{batch_signature, batch_with_content};

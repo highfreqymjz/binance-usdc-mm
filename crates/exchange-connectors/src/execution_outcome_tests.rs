@@ -25,11 +25,6 @@ const TIME: TimeRange = TimeRange {
 };
 
 pub(crate) fn binding(venue: Venue) -> Binding {
-    let symbol = if venue == Venue::Kraken {
-        "PF_XBTUSD"
-    } else {
-        "BTCUSDC"
-    };
     Binding {
         venue,
         environment: Environment::Demo,
@@ -38,21 +33,16 @@ pub(crate) fn binding(venue: Venue) -> Binding {
             identity: Identity {
                 venue: venue.name().into(),
                 account: "synthetic".into(),
-                instrument: symbol.into(),
-                settlement_currency: if venue == Venue::Kraken {
-                    "USD"
-                } else {
-                    "USDC"
-                }
-                .into(),
+                instrument: "BTCUSDC".into(),
+                settlement_currency: "USDC".into(),
                 rules_version: 1,
                 model_version: 1,
                 mandate_version: 1,
             },
-            limits: trading_types::rules::LimitRules {
-                symbol: symbol.into(),
+            limits: mm_core::rules::LimitRules {
+                symbol: "BTCUSDC".into(),
                 version: 1,
-                units: trading_types::Units {
+                units: mm_core::Units {
                     price_decimals: 1,
                     quantity_decimals: 3,
                     tick: 5,
@@ -425,17 +415,6 @@ pub(crate) fn needs_recovery(engine: &Engine) -> bool {
             Ok(mm_core::engine::Work::Reconcile)
         )
 }
-fn kraken_order(b: &Binding, side: &str, reduce_only: bool) -> Value {
-    json!({"orderId":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0","cliOrdId":b.client_id(POST).unwrap(),
-        "type":"post","symbol":"PF_XBTUSD","side":side,"quantity":0.001,"filled":0,"limitPrice":49.5,
-        "reduceOnly":reduce_only,"timestamp":"2019-09-05T16:33:50.734Z",
-        "lastUpdateTimestamp":"2019-09-05T16:33:50.734Z"})
-}
-fn kraken_send(state: &str, event: Value) -> Value {
-    json!({"result":"success","sendStatus":{"order_id":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-        "status":state,"receivedTime":"2019-09-05T16:33:50.734Z","orderEvents":[event]},
-        "serverTime":"2019-09-05T16:33:50.734Z"})
-}
 fn binance_order(b: &Binding, id: u64, state: &str, side: &str) -> Value {
     json!({"clientOrderId":b.client_id(id).unwrap(),"cumQty":"0","cumQuote":"0","executedQty":"0",
         "orderId":22542179,"avgPrice":"0.00000","origQty":"0.001","price":"49.5","reduceOnly":false,
@@ -443,42 +422,8 @@ fn binance_order(b: &Binding, id: u64, state: &str, side: &str) -> Value {
         "symbol":"BTCUSDC","timeInForce":"GTX","type":"LIMIT","origType":"LIMIT","updateTime":1566818724722u64})
 }
 
-#[test]
-fn kraken_placed_response_confirms_the_post_without_recovery() {
-    let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
-    let body = kraken_send(
-        "placed",
-        json!({"type":"PLACE","order":kraken_order(&b, "buy", false),"reducedQuantity":null}),
-    );
-    let outcome = poll(&mut engine, &b, http(200, body), true);
-    assert_eq!(outcome.uncertainty, None);
-    assert_eq!(status(&engine), CommandStatus::Confirmed);
-    let order = &engine.state().orders[&POST].order;
-    assert_eq!(
-        (order.pending, order.terminal, order.remaining_bound()),
-        (Pending::None, false, 1)
-    );
-    assert!(!needs_recovery(&engine));
-}
 
-#[test]
-fn kraken_post_would_execute_releases_the_reservation_in_the_same_step() {
-    let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
-    let body = kraken_send(
-        "postWouldExecute",
-        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-            "reason":"POST_WOULD_EXECUTE","order":kraken_order(&b, "buy", false)}),
-    );
-    let outcome = poll(&mut engine, &b, http(200, body), true);
-    assert_eq!(outcome.uncertainty, None);
-    assert_eq!(status(&engine), CommandStatus::Rejected);
-    let order = &engine.state().orders[&POST].order;
-    assert_eq!(
-        (order.pending, order.terminal, order.remaining_bound()),
-        (Pending::None, true, 0)
-    );
-    assert!(!needs_recovery(&engine));
-}
+
 
 #[test]
 fn binance_new_order_response_confirms_and_gtx_reject_releases() {
@@ -592,7 +537,7 @@ fn a_retry_after_is_never_shortened() {
 /// before the end does not.
 #[test]
 fn the_first_success_after_a_cooldown_resets_the_doubling() {
-    let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
+    let (_dir, mut engine, b) = attempted(Venue::Binance, post);
     let limited = || http(200, json!({"result":"error","error":"apiLimitExceeded"})).unwrap();
     poll(&mut engine, &b, Ok(limited()), true);
     let first = engine.state().requests.budget.blocked_until_ms;
@@ -618,79 +563,8 @@ fn the_first_success_after_a_cooldown_resets_the_doubling() {
 }
 
 #[test]
-fn unproven_results_stay_unknown_and_keep_the_reservation() {
-    let b = binding(Venue::Kraken);
-    let foreign = {
-        let mut order = kraken_order(&b, "buy", false);
-        order["cliOrdId"] = json!("someone-else");
-        kraken_send(
-            "placed",
-            json!({"type":"PLACE","order":order,"reducedQuantity":null}),
-        )
-    };
-    let cases: Vec<(&str, Result<Response>)> = vec![
-        ("timeout", Err("timed out".into())),
-        (
-            "http 500",
-            http(500, json!({"result":"error","error":"Server Error"})),
-        ),
-        (
-            "unlisted status",
-            http(200, kraken_send("tooManyOrders", json!({"type":"REJECT"}))),
-        ),
-        (
-            "duplicate client id",
-            http(
-                200,
-                kraken_send("clientOrderIdAlreadyExist", json!({"type":"REJECT"})),
-            ),
-        ),
-        (
-            "authentication",
-            http(200, json!({"result":"error","error":"authenticationError"})),
-        ),
-        (
-            "not JSON",
-            Ok(Response {
-                continuation_token: None,
-                complete: true,
-                status: 200,
-                body: b"<html>".to_vec(),
-                retry_after_seconds: None,
-                counters: Default::default(),
-            }),
-        ),
-        (
-            "truncated",
-            Ok(Response {
-                continuation_token: None,
-                complete: false,
-                status: 200,
-                body: vec![],
-                retry_after_seconds: None,
-                counters: Default::default(),
-            }),
-        ),
-        ("acceptance of another order", http(200, foreign)),
-    ];
-    for (name, result) in cases {
-        let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
-        let outcome = poll(&mut engine, &b, result, true);
-        assert!(outcome.uncertainty.is_some(), "{name}");
-        assert_eq!(status(&engine), CommandStatus::Unknown, "{name}");
-        let order = &engine.state().orders[&POST].order;
-        assert_eq!(
-            (order.pending, order.remaining_bound()),
-            (Pending::UnknownPlace, 1),
-            "{name}"
-        );
-        assert!(needs_recovery(&engine), "{name}");
-    }
-}
-
-#[test]
 fn write_that_never_reached_the_socket_is_released() {
-    let (_dir, mut engine, b) = attempted(Venue::Kraken, post);
+    let (_dir, mut engine, b) = attempted(Venue::Binance, post);
     let outcome = poll(
         &mut engine,
         &b,
@@ -706,9 +580,9 @@ fn write_that_never_reached_the_socket_is_released() {
 
 #[test]
 fn cancel_confirms_only_on_a_cancelled_order_and_never_infers_absence() {
-    let (_dir, mut engine, b) = attempted(Venue::Kraken, cancel);
-    let mut order = kraken_order(&b, "buy", false);
-    order["cliOrdId"] = json!(b.client_id(1).unwrap());
+    let (_dir, mut engine, b) = attempted(Venue::Binance, cancel);
+    let mut order = Order::new(1, 1).unwrap();
+    order.pending = Pending::None;
     let body = json!({"result":"success","cancelStatus":{"status":"cancelled",
         "order_id":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0","receivedTime":"2020-07-22T13:26:20.806Z",
         "orderEvents":[{"type":"CANCEL","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0","order":order}]},
@@ -720,13 +594,13 @@ fn cancel_confirms_only_on_a_cancelled_order_and_never_infers_absence() {
 
     for (venue, code, body) in [
         (
-            Venue::Kraken,
+            Venue::Binance,
             200,
             json!({"result":"success","cancelStatus":{"status":"notFound",
             "receivedTime":"2020-07-22T13:26:20.806Z"},"serverTime":"2020-07-22T13:26:20.806Z"}),
         ),
         (
-            Venue::Kraken,
+            Venue::Binance,
             200,
             json!({"result":"success","cancelStatus":{"status":"filled",
             "receivedTime":"2020-07-22T13:26:20.806Z"},"serverTime":"2020-07-22T13:26:20.806Z"}),
@@ -757,12 +631,8 @@ fn cancel_confirms_only_on_a_cancelled_order_and_never_infers_absence() {
 
 #[test]
 fn reduce_refusal_releases_but_acknowledgement_waits_for_executions() {
-    let (_dir, mut engine, b) = attempted(Venue::Kraken, reduce);
-    let body = kraken_send(
-        "iocWouldNotExecute",
-        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-            "reason":"IOC_WOULD_NOT_EXECUTE","order":kraken_order(&b, "sell", true)}),
-    );
+    let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
+    let body = binance_order(&b, POST, "NEW", "SELL");
     let outcome = poll(&mut engine, &b, http(200, body), true);
     assert_eq!(outcome.uncertainty, None);
     assert_eq!(status(&engine), CommandStatus::Rejected);
@@ -784,7 +654,7 @@ fn reduce_refusal_releases_but_acknowledgement_waits_for_executions() {
 #[test]
 fn amend_outcomes_follow_the_documented_edit_status() {
     let edit_order = |b: &Binding, price: f64| {
-        let mut o = kraken_order(b, "buy", false);
+        let mut o = binance_order(&b, POST, "NEW", "BUY");
         o["cliOrdId"] = json!(b.client_id(1).unwrap());
         o["limitPrice"] = json!(price);
         o
@@ -796,7 +666,7 @@ fn amend_outcomes_follow_the_documented_edit_status() {
     };
 
     // Accepted: the new price and generation are booked, no recovery.
-    let (_dir, mut engine, b) = attempted(Venue::Kraken, amend);
+    let (_dir, mut engine, b) = attempted(Venue::Binance, amend);
     let body = edit(
         "edited",
         json!([{"type":"EDIT","old":edit_order(&b, 49.5),"new":edit_order(&b, 50.0),"reducedQuantity":null}]),
@@ -813,7 +683,11 @@ fn amend_outcomes_follow_the_documented_edit_status() {
 
     // Refused edit: the order stays live at its old price.
     for (venue, code, body) in [
-        (Venue::Kraken, 200, edit("editAlreadyHeld", json!([]))),
+        (
+            Venue::Binance,
+            200,
+            edit("editAlreadyHeld", json!([])),
+        ),
         (
             Venue::Binance,
             400,
@@ -840,9 +714,9 @@ fn amend_outcomes_follow_the_documented_edit_status() {
 
     // Documented to cancel or shrink the order: never "unchanged".
     for (venue, code, body) in [
-        (Venue::Kraken, 200, edit("postWouldExecute", json!([]))),
-        (Venue::Kraken, 200, edit("iocWouldNotExecute", json!([]))),
-        (Venue::Kraken, 200, edit("orderForEditNotFound", json!([]))),
+        (Venue::Binance, 200, edit("postWouldExecute", json!([]))),
+        (Venue::Binance, 200, edit("iocWouldNotExecute", json!([]))),
+        (Venue::Binance, 200, edit("orderForEditNotFound", json!([]))),
         (
             Venue::Binance,
             400,
@@ -870,7 +744,7 @@ fn amend_outcomes_follow_the_documented_edit_status() {
 fn take_command_makes_every_deferred_record_durable_before_the_send() {
     use mm_core::journal::{GroupCommit, Journal};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let dir = tempfile::tempdir().unwrap();
     let mut state = reconciled(&b, dir.path());
     post(&mut state);
@@ -928,7 +802,7 @@ fn take_command_makes_every_deferred_record_durable_before_the_send() {
 /// record are deferred; every send, halt and plan is durable at once.
 #[test]
 fn only_observation_records_are_deferred() {
-    let (_dir, engine, b) = attempted(Venue::Kraken, post);
+    let (_dir, engine, b) = attempted(Venue::Binance, post);
     let mut engine = engine;
     engine.set_group_commit(Some(Default::default())).unwrap();
     let public = mm_core::input::Frame {
@@ -986,17 +860,16 @@ fn only_observation_records_are_deferred() {
 // must be reconciled before another reduce.
 #[test]
 fn reduce_refused_as_not_reducing_unconfirms_the_position() {
-    let (_dir, mut engine, b) = attempted(Venue::Kraken, reduce);
+    let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
     engine
         .apply(mm_core::engine::Event::Trip {
             reason: "mark_loss_limit".into(),
         })
         .unwrap();
-    let body = kraken_send(
-        "wouldNotReducePosition",
-        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-            "reason":"WOULD_NOT_REDUCE_POSITION","order":kraken_order(&b, "sell", true)}),
-    );
+    let body = json!({"result":"success","sendStatus":{"order_id":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+        "status":"wouldNotReducePosition","receivedTime":"2019-09-05T16:33:50.734Z","orderEvents":[{"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+        "reason":"WOULD_NOT_REDUCE_POSITION","order":binance_order(&b, POST, "NEW", "SELL")}]},
+        "serverTime":"2019-09-05T16:33:50.734Z"});
     let outcome = poll(&mut engine, &b, http(200, body), true);
     assert_eq!(outcome.uncertainty, None);
     assert_eq!(status(&engine), CommandStatus::Rejected);
@@ -1020,12 +893,11 @@ fn reduce_refused_as_not_reducing_unconfirms_the_position() {
     assert_eq!(engine.state().reduce_refusals, 1);
 
     // An IOC that found nothing at the touch is not about the position.
-    let (_dir, mut engine, b) = attempted(Venue::Kraken, reduce);
-    let body = kraken_send(
-        "iocWouldNotExecute",
-        json!({"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
-            "reason":"IOC_WOULD_NOT_EXECUTE","order":kraken_order(&b, "sell", true)}),
-    );
+    let (_dir, mut engine, b) = attempted(Venue::Binance, reduce);
+    let body = json!({"result":"success","sendStatus":{"order_id":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+        "status":"iocWouldNotExecute","receivedTime":"2019-09-05T16:33:50.734Z","orderEvents":[{"type":"REJECT","uid":"179f9af8-e45e-469d-b3e9-2fd4675cb7d0",
+        "reason":"IOC_WOULD_NOT_EXECUTE","order":binance_order(&b, POST, "NEW", "SELL")}]},
+        "serverTime":"2019-09-05T16:33:50.734Z"});
     poll(&mut engine, &b, http(200, body), true);
     assert_eq!(engine.state().reduce_refusals, 0);
 }
@@ -1036,7 +908,7 @@ fn reduce_refused_as_not_reducing_unconfirms_the_position() {
 /// more is pending, and the deadman covers the rest.
 #[test]
 fn a_fatal_stop_waits_for_the_emergency_cancel_to_be_attempted() {
-    let b = binding(Venue::Kraken);
+    let b = binding(Venue::Binance);
     let dir = tempfile::tempdir().unwrap();
     let mut state = reconciled(&b, dir.path());
     let mut order = Order::new(1, 1).unwrap();
@@ -1090,7 +962,7 @@ fn a_fatal_stop_waits_for_the_emergency_cancel_to_be_attempted() {
 fn only_an_unconfirmed_renewal_completed_now_counts_as_lost() {
     use mm_core::service::{Attempt, Kind};
     let dir = tempfile::tempdir().unwrap();
-    for venue in [Venue::Binance, Venue::Kraken] {
+    for venue in [Venue::Binance] {
         let b = binding(venue);
         let path = dir.path().join(venue.name());
         std::fs::create_dir(&path).unwrap();

@@ -1,7 +1,7 @@
 //! Bounded HTTPS requests, fixed destinations, no redirects or mutation retries.
 use crate::{
     Environment, Result, Venue,
-    auth::{Credentials, form, kraken_signature},
+    auth::{Credentials, form},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -372,70 +372,42 @@ impl Client {
     ) -> Result<(crate::execution::WireRequest, bool)> {
         crate::validate_symbol(symbol)?;
         let mut params = BTreeMap::new();
-        let (method, path, private) = match (self.venue, query) {
-            (Venue::Kraken, Query::Mark) => ("GET", "/derivatives/api/v3/tickers", false),
-            (Venue::Binance, Query::Mark) => {
+        let (method, path, private) = match query {
+            Query::Mark => {
                 params.insert("symbol".into(), symbol.into());
                 ("GET", "/fapi/v1/premiumIndex", false)
             }
-            (Venue::Kraken, Query::Instruments) => {
-                ("GET", "/derivatives/api/v3/instruments", false)
-            }
-            (Venue::Kraken, Query::Book) => {
-                params.insert("symbol".into(), symbol.into());
-                ("GET", "/derivatives/api/v3/orderbook", false)
-            }
-            (Venue::Kraken, Query::Account) => ("GET", "/derivatives/api/v3/accounts", true),
-            (Venue::Kraken, Query::Positions) => ("GET", "/derivatives/api/v3/openpositions", true),
-            (Venue::Kraken, Query::OpenOrders) => ("GET", "/derivatives/api/v3/openorders", true),
-            (Venue::Kraken, Query::Fills) => ("GET", "/derivatives/api/v3/fills", true),
-            (Venue::Kraken, Query::Order) => {
-                // `cliOrdIds` is a query parameter of type array of string
-                // with no `style`/`explode`, so OpenAPI 3.1's defaults apply
-                // (`form`, exploded: one `cliOrdIds=<id>` pair per element).
-                // For one id the non-exploded form gives the same pair. Not
-                // verified against the live venue.
-                params.insert(
-                    "cliOrdIds".into(),
-                    client_id.ok_or("missing client order id")?.to_owned(),
-                );
-                ("POST", "/derivatives/api/v3/orders/status", true)
-            }
-            (Venue::Binance, Query::Instruments) => ("GET", "/fapi/v1/exchangeInfo", false),
-            (Venue::Binance, Query::Book) => {
+            Query::Instruments => ("GET", "/fapi/v1/exchangeInfo", false),
+            Query::Book => {
                 params.insert("symbol".into(), symbol.into());
                 params.insert("limit".into(), "1000".into());
                 ("GET", "/fapi/v1/depth", false)
             }
-            (Venue::Binance, Query::Account) => ("GET", "/fapi/v3/account", true),
-            (Venue::Binance, Query::Positions) => {
+            Query::Account => ("GET", "/fapi/v3/account", true),
+            Query::Positions => {
                 params.insert("symbol".into(), symbol.into());
                 ("GET", "/fapi/v3/positionRisk", true)
             }
-            (Venue::Binance, Query::OpenOrders) => {
+            Query::OpenOrders => {
                 params.insert("symbol".into(), symbol.into());
                 ("GET", "/fapi/v1/openOrders", true)
             }
-            (Venue::Binance, Query::Fills) => {
+            Query::Fills => {
                 params.insert("symbol".into(), symbol.into());
                 params.insert("limit".into(), "1000".into());
                 ("GET", "/fapi/v1/userTrades", true)
             }
-            (Venue::Binance, Query::AccountConfig) => ("GET", "/fapi/v1/accountConfig", true),
-            (Venue::Binance, Query::SymbolConfig) => {
+            Query::AccountConfig => ("GET", "/fapi/v1/accountConfig", true),
+            Query::SymbolConfig => {
                 params.insert("symbol".into(), symbol.into());
                 ("GET", "/fapi/v1/symbolConfig", true)
             }
-            (Venue::Binance, Query::Commission) => {
+            Query::Commission => {
                 params.insert("symbol".into(), symbol.into());
                 ("GET", "/fapi/v1/commissionRate", true)
             }
-            (Venue::Binance, Query::ServerTime) => ("GET", "/fapi/v1/time", false),
-            (
-                Venue::Kraken,
-                Query::AccountConfig | Query::SymbolConfig | Query::Commission | Query::ServerTime,
-            ) => return Err("query not supported by this venue".into()),
-            (Venue::Binance, Query::Order) => {
+            Query::ServerTime => ("GET", "/fapi/v1/time", false),
+            Query::Order => {
                 params.insert("symbol".into(), symbol.into());
                 params.insert(
                     "origClientOrderId".into(),
@@ -484,25 +456,12 @@ impl Client {
         let Some(c) = credentials else {
             return Ok((form(params), headers));
         };
-        let encoded = if self.venue == Venue::Binance {
+        let encoded = {
             let mut params = params.clone();
             params.insert("timestamp".into(), timestamp_ms.to_string());
             params.insert("recvWindow".into(), BINANCE_RECV_WINDOW_MS.to_string());
             headers.push(("X-MBX-APIKEY", c.key.clone()));
-            binance_protocol::signed_query(&params, &c.secret)?
-        } else {
-            let encoded = form(params);
-            headers.push(("APIKey", c.key.clone()));
-            headers.push((
-                "Authent",
-                kraken_signature(
-                    &c.secret,
-                    &encoded,
-                    "",
-                    path.strip_prefix("/derivatives").unwrap_or(path),
-                )?,
-            ));
-            encoded
+            crate::protocol::signed_query(&params, &c.secret)?
         };
         Ok((encoded, headers))
     }
@@ -737,14 +696,14 @@ mod egress_tests {
     #[test]
     fn rest_451_and_403_halt_persist_and_stop_all_further_requests() {
         for status in [451u16, 403] {
-            let edge = edge(Venue::Kraken, status, "");
+            let edge = edge(Venue::Binance, status, "");
             let error = edge
                 .client
                 .query(Query::Instruments, "PF_XBTUSD", None, 0, None)
                 .unwrap_err();
             assert!(
                 error.starts_with(&format!(
-                    "compliance halt: HTTP {status} from demo-futures.kraken.com"
+                    "compliance halt: HTTP {status} from demo-fapi.binance.com"
                 )),
                 "{error}"
             );
@@ -754,8 +713,8 @@ mod egress_tests {
                     .unwrap();
             assert_eq!(signal.status, status);
             assert_eq!(signal.transport, "rest");
-            assert_eq!(signal.host, "demo-futures.kraken.com");
-            assert_eq!(signal.path, "/derivatives/api/v3/instruments");
+            assert_eq!(signal.host, "demo-fapi.binance.com");
+            assert_eq!(signal.path, "/fapi/v1/instruments");
 
             // Sticky: reads, signed reads and mutations are refused locally,
             // on this client and on its clones. Nothing more reaches the edge.
@@ -828,7 +787,7 @@ mod egress_tests {
             (400, "", None),
             (503, "", None),
         ] {
-            let edge = edge(Venue::Kraken, status, header);
+            let edge = edge(Venue::Binance, status, header);
             for expected in 1..=2 {
                 let response = edge
                     .client

@@ -35,9 +35,7 @@ impl Binding {
             return Err("incomplete adapter binding".into());
         }
         let symbol = &self.contract.identity.instrument;
-        if (self.venue == Venue::Kraken && !symbol.starts_with("PF_"))
-            || (self.venue == Venue::Binance && !symbol.ends_with("USDC"))
-        {
+        if !symbol.ends_with("USDC") {
             return Err("unsupported linear perpetual product".into());
         }
         Ok(())
@@ -109,7 +107,6 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
     let u = binding.contract.units();
     let caps = &binding.contract.capabilities;
     let mut p = BTreeMap::new();
-    let kraken = binding.venue == Venue::Kraken;
     let qty = |q: i64| {
         wire_decimal(
             q.checked_mul(u.lot).ok_or("wire quantity overflow")?,
@@ -128,23 +125,14 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
                 return Err("cancel capability missing".into());
             }
             p.insert(
-                if kraken {
-                    "cliOrdId"
-                } else {
-                    "origClientOrderId"
-                }
-                .into(),
+                "origClientOrderId".into(),
                 binding.client_id(key.id)?,
             );
-            if kraken {
-                ("POST", "/derivatives/api/v3/cancelorder")
-            } else {
-                p.insert(
-                    "symbol".into(),
-                    binding.contract.identity.instrument.clone(),
-                );
-                ("DELETE", "/fapi/v1/order")
-            }
+            p.insert(
+                "symbol".into(),
+                binding.contract.identity.instrument.clone(),
+            );
+            ("DELETE", "/fapi/v1/order")
         }
         Action::Post {
             key,
@@ -156,27 +144,13 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
                 return Err("post-only capability missing".into());
             }
             p.insert(
-                if kraken {
-                    "cliOrdId"
-                } else {
-                    "newClientOrderId"
-                }
-                .into(),
+                "newClientOrderId".into(),
                 binding.client_id(key.id)?,
             );
-            p.insert(
-                if kraken { "orderType" } else { "type" }.into(),
-                if kraken { "post" } else { "LIMIT" }.into(),
-            );
-            if !kraken {
-                p.insert("timeInForce".into(), "GTX".into());
-            }
+            p.insert("type".into(), "LIMIT".into());
+            p.insert("timeInForce".into(), "GTX".into());
             order_fields(&mut p, binding, *side, qty(*lots)?, Some(price(*limit)?));
-            if kraken {
-                ("POST", "/derivatives/api/v3/sendorder")
-            } else {
-                ("POST", "/fapi/v1/order")
-            }
+            ("POST", "/fapi/v1/order")
         }
         Action::Amend {
             key,
@@ -189,30 +163,17 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
             }
             let order = state.orders.get(&key.id).ok_or("missing amend order")?;
             p.insert(
-                if kraken {
-                    "cliOrdId"
-                } else {
-                    "origClientOrderId"
-                }
-                .into(),
+                "origClientOrderId".into(),
                 binding.client_id(key.id)?,
             );
-            if kraken {
-                // Explicit total-quantity semantics: Kraken defaults to remaining quantity.
-                p.insert("size".into(), qty(*total_lots)?);
-                p.insert("limitPrice".into(), price(*limit)?);
-                p.insert("qtyMode".into(), "ABSOLUTE".into());
-                ("POST", "/derivatives/api/v3/editorder")
-            } else {
-                order_fields(
-                    &mut p,
-                    binding,
-                    i8::try_from(order.order.side).map_err(|_| "invalid side")?,
-                    qty(*total_lots)?,
-                    Some(price(*limit)?),
-                );
-                ("PUT", "/fapi/v1/order")
-            }
+            order_fields(
+                &mut p,
+                binding,
+                i8::try_from(order.order.side).map_err(|_| "invalid side")?,
+                qty(*total_lots)?,
+                Some(price(*limit)?),
+            );
+            ("PUT", "/fapi/v1/order")
         }
         Action::Reduce { side, lots, limit } => {
             if (limit.is_some() && !caps.reduce_only_limit)
@@ -221,26 +182,19 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
                 return Err("reduce capability missing".into());
             }
             p.insert(
-                if kraken {
-                    "cliOrdId"
-                } else {
-                    "newClientOrderId"
-                }
-                .into(),
+                "newClientOrderId".into(),
                 binding.client_id(command.id)?,
             );
             p.insert("reduceOnly".into(), "true".into());
             p.insert(
-                if kraken { "orderType" } else { "type" }.into(),
-                match (kraken, limit.is_some()) {
-                    (true, true) => "ioc",
-                    (true, false) => "mkt",
-                    (false, true) => "LIMIT",
-                    (false, false) => "MARKET",
+                "type".into(),
+                match limit.is_some() {
+                    true => "LIMIT",
+                    false => "MARKET",
                 }
                 .into(),
             );
-            if !kraken && limit.is_some() {
+            if limit.is_some() {
                 p.insert("timeInForce".into(), "IOC".into());
             }
             order_fields(
@@ -250,11 +204,7 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
                 qty(*lots)?,
                 limit.map(price).transpose()?,
             );
-            if kraken {
-                ("POST", "/derivatives/api/v3/sendorder")
-            } else {
-                ("POST", "/fapi/v1/order")
-            }
+            ("POST", "/fapi/v1/order")
         }
     };
     Ok(WireRequest {
@@ -270,21 +220,15 @@ fn order_fields(
     qty: String,
     price: Option<String>,
 ) {
-    let k = b.venue == Venue::Kraken;
+    p.insert("side".into(), match side {
+        1 => "BUY",
+        _ => "SELL",
+    }
+    .into());
     p.insert("symbol".into(), b.contract.identity.instrument.clone());
-    p.insert(
-        "side".into(),
-        match (k, side) {
-            (true, 1) => "buy",
-            (true, _) => "sell",
-            (false, 1) => "BUY",
-            _ => "SELL",
-        }
-        .into(),
-    );
-    p.insert(if k { "size" } else { "quantity" }.into(), qty);
+    p.insert("quantity".into(), qty);
     if let Some(price) = price {
-        p.insert(if k { "limitPrice" } else { "price" }.into(), price);
+        p.insert("price".into(), price);
     }
 }
 struct Sender<'a> {

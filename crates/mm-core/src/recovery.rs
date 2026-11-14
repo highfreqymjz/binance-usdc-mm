@@ -50,7 +50,7 @@ fn is_zero(v: &i128) -> bool {
 /// may differ by at most `equivalent_cash_tolerance` atoms. All in integers
 /// at `10^-18`; an overflow counts as a difference.
 fn cash_agrees(state: &State, snapshot: &Snapshot) -> bool {
-    let Some(scale) = trading_types::RESIDUAL_DECIMALS.checked_sub(snapshot.money_decimals) else {
+    let Some(scale) = crate::RESIDUAL_DECIMALS.checked_sub(snapshot.money_decimals) else {
         return false;
     };
     let factor = 10i128.pow(u32::from(scale));

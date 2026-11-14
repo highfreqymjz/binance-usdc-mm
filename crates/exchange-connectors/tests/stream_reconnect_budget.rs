@@ -500,7 +500,7 @@ fn a_rotation_before_the_connection_is_ready_counts_against_the_budget() {
     let options = Options {
         broker: None,
         gate: None,
-        venue: Venue::Kraken,
+        venue: Venue::Binance,
         environment: Environment::Demo,
         symbol: "PF_XBTUSD".into(),
         timeout_ms: 5_000,

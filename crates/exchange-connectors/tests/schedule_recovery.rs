@@ -15,18 +15,18 @@ use mm_core::{
 use serde_json::json;
 use std::collections::BTreeMap;
 use tempfile::TempDir;
-use trading_types::Units;
+use mm_core::Units;
 
 const EVIDENCE_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn kraken_binding() -> Binding {
     Binding {
-        venue: Venue::Kraken,
+        venue: Venue::Binance,
         environment: Environment::Demo,
         deployment: "synthetic-test-only".into(),
         contract: Contract {
             identity: Identity {
-                venue: "kraken".into(),
+                venue: "binance".into(),
                 account: "synthetic".into(),
                 instrument: "PF_XBTUSD".into(),
                 settlement_currency: "USD".into(),
@@ -34,7 +34,7 @@ fn kraken_binding() -> Binding {
                 model_version: 1,
                 mandate_version: 1,
             },
-            limits: trading_types::rules::LimitRules {
+            limits: mm_core::rules::LimitRules {
                 symbol: "PF_XBTUSD".into(),
                 version: 1,
                 units: Units {

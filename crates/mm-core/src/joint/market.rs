@@ -7,7 +7,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use trading_types::Result;
+use crate::Result;
 
 /// Error of a take that consumes more than the modelled depth. Callers that
 /// carry an explicit out-of-support mass (CTMC overflow state, particle

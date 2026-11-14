@@ -19,7 +19,7 @@ pub struct Fill {
     /// unknown (never zero). Positive is a cost, negative a rebate.
     pub fee: Option<i128>,
     /// The reported fee minus `fee`, exactly, in `10^-18` money units
-    /// (`trading_types::rounded_atoms`): the rounding is kept, not lost.
+    /// (`mm_core::rounded_atoms`): the rounding is kept, not lost.
     #[serde(default)]
     pub fee_residual: i128,
     pub fee_currency: Option<String>,
@@ -72,7 +72,7 @@ pub(crate) fn fee(v: &Value, scale: u8) -> Result<(Option<i128>, i128)> {
         return Ok((None, 0));
     }
     let s = text(v)?;
-    let (atoms, residual) = trading_types::rounded_atoms(&s, scale)?;
+    let (atoms, residual) = mm_core::rounded_atoms(&s, scale)?;
     Ok((Some(atoms), residual))
 }
 /// Documented Binance user-data events that carry no fill: recorded as
@@ -105,106 +105,8 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     let mut removed = Vec::new();
     let h = hash(raw);
     let u = binding.contract.units();
-    if binding.venue == Venue::Kraken {
-        match v["feed"].as_str() {
-            Some("fills" | "fills_snapshot") => {
-                for f in v["fills"].as_array().ok_or("missing Kraken fills")? {
-                    let symbol = text(&f["instrument"])?;
-                    if symbol != binding.contract.identity.instrument {
-                        continue;
-                    }
-                    let currency = f["fee_currency"].as_str().map(str::to_owned);
-                    // `fee_paid` is documented as a "positive float", but the
-                    // documented example has -0.00009142857 on a maker fill and
-                    // 0.00685588921 on a taker fill: the value is booked as
-                    // reported, positive a cost and negative a rebate.
-                    // A fee in another currency than settlement stays unknown.
-                    let (fee_atoms, fee_residual) = if currency.as_deref()
-                        == Some(&binding.contract.identity.settlement_currency)
-                    {
-                        fee(&f["fee_paid"], binding.contract.money_decimals)?
-                    } else {
-                        (None, 0)
-                    };
-                    fills.push(Fill {
-                        external_id: text(&f["fill_id"])?,
-                        client_id: f["cli_ord_id"].as_str().map(str::to_owned),
-                        exchange_order_id: text(&f["order_id"])?,
-                        symbol,
-                        side: if f["buy"].as_bool().ok_or("missing fill direction")? {
-                            1
-                        } else {
-                            -1
-                        },
-                        quantity: decimal(&f["qty"], u.quantity_decimals)?,
-                        price: decimal(&f["price"], u.price_decimals)?,
-                        fee: fee_atoms,
-                        fee_residual,
-                        fee_currency: currency,
-                        event_ms: f["time"].as_u64().ok_or("missing fill clock")?,
-                        evidence_hash: h.clone(),
-                    });
-                }
-            }
-            Some("open_orders" | "open_orders_snapshot") => {
-                let list: Vec<&Value> = if v["feed"] == "open_orders_snapshot" {
-                    v["orders"]
-                        .as_array()
-                        .ok_or("missing open orders")?
-                        .iter()
-                        .collect()
-                } else {
-                    vec![&v["order"]]
-                };
-                if v["feed"] == "open_orders" && v["order"].is_null() {
-                    // Removal-only message ("Example: Cancelled Order"): no
-                    // cumulative quantities to invent; recorded as a removal.
-                    if v["is_cancel"] != true {
-                        return Err("Kraken open_orders message without order or removal".into());
-                    }
-                    removed.push(Removal {
-                        exchange_order_id: text(&v["order_id"])?,
-                        reason: v["reason"].as_str().map(str::to_owned),
-                    });
-                }
-                for o in list {
-                    // An order without cumulative quantities: keep the raw
-                    // evidence, do not invent a filled/zero total.
-                    if o.is_null() || o.get("qty").is_none() {
-                        continue;
-                    }
-                    let symbol = text(&o["instrument"])?;
-                    if symbol != binding.contract.identity.instrument {
-                        continue;
-                    }
-                    orders.push(Order {
-                        client_id: o["cli_ord_id"].as_str().map(str::to_owned),
-                        exchange_order_id: text(&o["order_id"])?,
-                        symbol,
-                        total: decimal(&o["qty"], u.quantity_decimals)?,
-                        filled: decimal(&o["filled"], u.quantity_decimals)?,
-                        price: if o["limit_price"].is_null() {
-                            None
-                        } else {
-                            Some(decimal(&o["limit_price"], u.price_decimals)?)
-                        },
-                        side: match o["direction"].as_u64() {
-                            Some(0) => 1,
-                            Some(1) => -1,
-                            _ => return Err("invalid Kraken order direction".into()),
-                        },
-                        terminal: v["is_cancel"] == true,
-                        evidence_hash: h.clone(),
-                    });
-                }
-            }
-            // The documented feed names: `open_positions` has no `_snapshot`
-            // variant (its snapshot uses `open_positions` itself).
-            // https://docs.kraken.com/exchange/api-reference/futures-websocket/open_position
-            Some("open_positions" | "balances" | "balances_snapshot") => {}
-            _ => return Err("unsupported Kraken private feed".into()),
-        }
-    } else if v["e"] == "ORDER_TRADE_UPDATE" {
+    let v = root.get("data").unwrap_or(&root);
+    if v["e"] == "ORDER_TRADE_UPDATE" {
         let o = &v["o"];
         let symbol = text(&o["s"])?;
         if symbol != binding.contract.identity.instrument {

@@ -29,7 +29,7 @@ pub enum Fact {
         delta: i128,
         /// The amount as the venue reported it minus `delta`, exactly, in
         /// `10^-18` money units, when it has more decimals than the money
-        /// unit (`trading_types::rounded_atoms`); see `Ledger::cash_event`.
+        /// unit (`crate::rounded_atoms`); see `Ledger::cash_event`.
         /// Left out when zero.
         #[serde(default, skip_serializing_if = "crate::ledger::is_zero")]
         residual: i128,

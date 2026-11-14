@@ -89,9 +89,8 @@ fn parse() -> Result<Args> {
     Ok(Args {
         mode,
         venue: match get("venue")?.as_str() {
-            "kraken" => Venue::Kraken,
             "binance" => Venue::Binance,
-            _ => return Err("--venue kraken|binance".into()),
+            _ => return Err("--venue binance".into()),
         },
         symbol: get("symbol")?,
         price_decimals: num("price-decimals", 0)? as u8,
@@ -114,7 +113,7 @@ fn parse() -> Result<Args> {
 /// observation-only configuration shipped in `examples/`.
 fn configuration(a: &Args) -> Result<(Binding, Config)> {
     let text = match a.venue {
-        Venue::Kraken => include_str!("../../../archive/kraken/examples/kraken-service.json"),
+        Venue::Binance => include_str!("../../../archive/kraken/examples/kraken-service.json"),
         Venue::Binance => include_str!("../../../examples/binance-service.json"),
     };
     let mut fixture: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
@@ -297,7 +296,7 @@ fn source_ms(v: &Value) -> Option<u64> {
         .find_map(|k| d.get(*k).and_then(Value::as_u64))
 }
 
-fn fact_summary(f: &Fact, u: &trading_types::Units) -> Value {
+fn fact_summary(f: &Fact, u: &mm_core::Units) -> Value {
     let p = |x: i64| decimal(x, u.price_decimals);
     let q = |x: i64| decimal(x, u.quantity_decimals);
     let side = |l: &[mm_core::facts::Level]| -> Vec<Value> {
@@ -658,7 +657,7 @@ fn split(line: &str) -> Option<Line> {
 /// How `stream.rs` classifies one Kraken public message of a connection
 /// subscribed to `symbol` only. None: the venue would not have sent it to
 /// such a connection (another product of the multi-product recording).
-fn kraken_kind(v: &Value, symbol: &str) -> Option<&'static str> {
+fn binance_kind(v: &Value, symbol: &str) -> Option<&'static str> {
     if let Some(p) = v.get("product_id").and_then(Value::as_str) {
         return (p == symbol).then_some("public");
     }
@@ -770,7 +769,7 @@ fn replay(args: Args) -> Result<()> {
             continue;
         };
         match venue {
-            Venue::Kraken => match kraken_kind(&v, &symbol) {
+            Venue::Binance => match binance_kind(&v, &symbol) {
                 None => skipped_other += 1,
                 Some(kind) => {
                     let raw = (kind == "public").then_some(raw.as_slice());
@@ -815,7 +814,7 @@ fn replay(args: Args) -> Result<()> {
 /// with `private: false`, which reads no credentials) feeding the same
 /// session calls. Only Kraken is allowed from this machine.
 fn live(args: Args) -> Result<()> {
-    if args.venue != Venue::Kraken {
+    if args.venue != Venue::Binance {
         return Err("live capture is restricted to Kraken Futures public data".into());
     }
     let seconds = args.seconds;
@@ -832,7 +831,7 @@ fn live(args: Args) -> Result<()> {
     let options = stream::Options {
         broker: None,
         gate: None,
-        venue: Venue::Kraken,
+        venue: Venue::Binance,
         environment: exchange_connectors::Environment::Live,
         symbol,
         timeout_ms: 10_000,

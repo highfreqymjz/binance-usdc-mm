@@ -5,7 +5,7 @@
 //! venue-name branches for auth/endpoint/parsing/order semantics.
 
 use crate::adapter::ExecutionAdapter;
-use crate::adapters::{binance::BinanceAdapter, kraken::KrakenAdapter};
+use crate::adapters::binance::BinanceAdapter;
 use std::collections::BTreeMap;
 
 /// Holds all registered venue adapters, keyed by venue registry key.
@@ -68,13 +68,12 @@ impl AdapterRegistry {
     }
 }
 
-/// Build the default registry with Kraken and Binance built in.
+/// Build the default registry with Binance built in.
 ///
 /// This is the only place venue-specific adapter types are wired into keys.
 /// Core never references venue names; it only looks up an adapter by key.
 pub fn default_registry() -> AdapterRegistry {
     let mut registry = AdapterRegistry::new();
-    registry.register("kraken".into(), Box::new(KrakenAdapter));
     registry.register("binance".into(), Box::new(BinanceAdapter));
     registry
 }

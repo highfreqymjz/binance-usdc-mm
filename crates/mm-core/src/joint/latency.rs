@@ -2,7 +2,7 @@
 //! A congestion state is shared by all deliveries/commands on a connection path.
 use super::numeric::{Fit, FitOptions, Random, minimize};
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use crate::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Clock {

@@ -51,7 +51,7 @@ use crate::{
     strategy::{Intent, Maker, Observed, Strategy, quote_side},
 };
 use serde::{Deserialize, Serialize};
-use trading_types::Result;
+use mm_core::Result;
 
 /// What the calibration counted and the model it produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

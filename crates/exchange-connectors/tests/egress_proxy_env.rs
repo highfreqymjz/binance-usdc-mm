@@ -14,7 +14,7 @@ const VARIABLES: [&str; 6] = [
 
 fn client() -> exchange_connectors::Result<Client> {
     Client::new(
-        Venue::Kraken,
+        Venue::Binance,
         Environment::Demo,
         Duration::from_millis(500),
         4096,
@@ -53,7 +53,7 @@ fn any_proxy_variable_refuses_before_dns_or_connect() {
         assert!(refusal.contains(name), "{refusal}");
         // Refused locally: no DNS for the venue and nothing reaches the proxy.
         let refusal = network::public_get(
-            "demo-futures.kraken.com",
+            "demo-fapi.binance.com",
             "/derivatives/api/v3/instruments",
             Duration::from_millis(500),
             4096,
@@ -61,7 +61,7 @@ fn any_proxy_variable_refuses_before_dns_or_connect() {
         .unwrap_err();
         assert!(refusal.contains(name), "{refusal}");
         let refusal = network::connect(
-            "demo-futures.kraken.com",
+            "demo-fapi.binance.com",
             "/ws/v1",
             Duration::from_millis(500),
             4096,

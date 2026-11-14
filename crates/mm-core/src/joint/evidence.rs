@@ -1,12 +1,12 @@
 //! Evidence calculations consume reconciled economic ledger values. They never
 //! manufacture missing fills/fees or sum overlapping per-order markouts as PnL.
 use super::{
-    decision::{Estimate, estimate},
+    statistics::{Estimate, estimate},
     numeric::positive_mass,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use trading_types::Result;
+use crate::Result;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LotScenario {
     pub probability: f64,

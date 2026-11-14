@@ -19,7 +19,7 @@ fn cli(arguments: &[&str], environment: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_exchange-connectors"));
     command.args([
         "--venue",
-        "kraken",
+        "binance",
         "--symbol",
         "PF_XBTUSD",
         "--timeout-ms",
@@ -39,7 +39,7 @@ fn halt_file(directory: &Path) -> std::path::PathBuf {
     let path = directory.join("compliance_halt.json");
     std::fs::write(
         &path,
-        br#"{"version":1,"signal":"http_451","status":451,"host":"demo-futures.kraken.com"}"#,
+        br#"{"version":1,"signal":"http_451","status":451,"host":"demo-fapi.binance.com"}"#,
     )
     .unwrap();
     path
