@@ -68,9 +68,10 @@ pub struct RunReport {
     /// Resolved net wealth change after fees and the closing sweep, USDC.
     /// `None` means visible L2 depth could not resolve the terminal position.
     pub net_usdc: Option<f64>,
-    pub net_before_close_usdc: f64,
+    /// Marked wealth change before the terminal close; `None` without a valid mid.
+    pub net_before_close_usdc: Option<f64>,
     /// Terminal resolution value relative to pre-close marked wealth.
-    /// `None` means the position could not be fully liquidated from visible depth.
+    /// `None` means the close was uncovered or the final mid was unavailable.
     pub close_usdc: Option<f64>,
     pub close_covered: bool,
     pub fees_usdc: f64,
@@ -83,13 +84,13 @@ pub struct RunReport {
     pub inventory_time_share: BTreeMap<String, f64>,
     /// (seconds since start, position lots) at each change.
     pub inventory_path: Vec<(f64, f64)>,
-    /// Marked wealth at the end of each hour (USDC), before the close.
-    pub hourly_wealth_usdc: Vec<f64>,
+    /// Marked wealth at the end of each hour (USDC), before the close; null without a mid.
+    pub hourly_wealth_usdc: Vec<Option<f64>>,
     /// Wealth change of each accounting block (USDC); the close is in the last.
     #[serde(skip)]
-    pub blocks: Vec<f64>,
+    pub blocks: Vec<Option<f64>>,
     #[serde(skip)]
-    mark_blocks: Vec<f64>,
+    mark_blocks: Vec<Option<f64>>,
     pub commands: BTreeMap<String, u64>,
     pub release: Option<ReleaseRun>,
 }
@@ -157,9 +158,10 @@ struct Tracker {
     block_ns: u64,
     block_end: u64,
     last_wealth: i128,
-    blocks: Vec<f64>,
+    mark_unavailable: bool,
+    blocks: Vec<Option<f64>>,
     hour_end: u64,
-    hourly: Vec<f64>,
+    hourly: Vec<Option<f64>>,
     last_t: u64,
     last_pos: i64,
     time_at: BTreeMap<i64, u64>,
@@ -177,6 +179,7 @@ impl Tracker {
                 .checked_add(block_ns)
                 .ok_or("replay tracker block deadline overflow")?,
             last_wealth: 0,
+            mark_unavailable: false,
             blocks: vec![],
             hour_end: start
                 .checked_add(3_600_000_000_000)
@@ -199,6 +202,10 @@ impl Tracker {
         if t < self.last_t {
             return Err("replay tracker time moved backwards".into());
         }
+        let wealth = venue.wealth(mid2)?;
+        if wealth.is_none() {
+            self.mark_unavailable = true;
+        }
         if venue.position() != self.last_pos {
             let elapsed = t
                 .checked_sub(self.last_t)
@@ -218,23 +225,28 @@ impl Tracker {
             ));
         }
         while t >= self.block_end {
-            if let Some(w) = venue.wealth(mid2)? {
-                let delta = w
-                    .checked_sub(self.last_wealth)
-                    .ok_or("replay wealth delta overflow")?;
-                self.blocks.push(delta as f64 / usdc);
-                self.last_wealth = w;
-            } else {
-                self.blocks.push(0.0);
-            }
-            self.block_end = self
+            let boundary_end = self
                 .block_end
                 .checked_add(self.block_ns)
                 .ok_or("replay tracker block deadline overflow")?;
+            let boundary_observed = t < boundary_end;
+            if let Some(w) = wealth.filter(|_| !self.mark_unavailable && boundary_observed) {
+                let delta = w
+                    .checked_sub(self.last_wealth)
+                    .ok_or("replay wealth delta overflow")?;
+                self.blocks.push(Some(delta as f64 / usdc));
+                self.last_wealth = w;
+            } else {
+                self.blocks.push(None);
+                if let Some(w) = wealth {
+                    self.last_wealth = w;
+                }
+            }
+            self.mark_unavailable = wealth.is_none() || !boundary_observed;
+            self.block_end = boundary_end;
         }
         while t >= self.hour_end {
-            self.hourly
-                .push(venue.wealth(mid2)?.map_or(f64::NAN, |w| w as f64 / usdc));
+            self.hourly.push(wealth.map(|w| w as f64 / usdc));
             self.hour_end = self
                 .hour_end
                 .checked_add(3_600_000_000_000)
@@ -1144,10 +1156,13 @@ pub struct Paired {
     pub a: String,
     pub b: String,
     pub queue: QueueBound,
+    /// Number of accounting blocks with missing or invalid marked wealth on
+    /// either side of the pair.
+    pub unknown_mark_blocks: usize,
     pub blocks: usize,
-    /// Paired mark-to-market comparison; retained even for unresolved terminals.
-    pub per_hour_marked_usdc: f64,
-    /// Resolved net comparison. `None` if either run could not close from visible depth.
+    /// Paired mark-to-market comparison; null if either run has missing marks.
+    pub per_hour_marked_usdc: Option<f64>,
+    /// Resolved net comparison. `None` if close depth or any paired block is unknown.
     pub per_hour_usdc: Option<f64>,
     /// Widest 95 % circular block bootstrap interval of the per-hour
     /// difference over the block lengths.
@@ -1461,7 +1476,7 @@ pub fn run(
         *final_time = final_time
             .checked_add(final_elapsed)
             .ok_or("replay final inventory time overflow")?;
-        let before = run.venue.wealth(m2)?.unwrap_or(0);
+        let before = run.venue.wealth(m2)?;
         let close = liquidation(
             &close_book,
             &contract,
@@ -1469,49 +1484,55 @@ pub fn run(
             options.taker_fee_millibp,
         )?;
         let close_covered = close.is_some();
-        let (resolved_close, net) = match close {
-            Some(close) => {
+        let close_marked = match (close, m2) {
+            (Some(close), Some(mid2)) => {
                 let mark_adjustment = contract
-                    .notional_atoms(
-                        i128::from(m2.unwrap_or(0)),
-                        i128::from(run.venue.position()),
-                    )?
+                    .notional_atoms(i128::from(mid2), i128::from(run.venue.position()))?
                     .checked_div(-2)
                     .ok_or("simulated marked close overflow")?;
-                let marked_close = close
-                    .checked_add(mark_adjustment)
-                    .ok_or("simulated marked close overflow")?;
-                let net = run
-                    .venue
+                Some(
+                    close
+                        .checked_add(mark_adjustment)
+                        .ok_or("simulated marked close overflow")?,
+                )
+            }
+            _ => None,
+        };
+        let net = if let Some(close) = close {
+            Some(
+                run.venue
                     .cash()?
                     .checked_add(close)
-                    .ok_or("simulated net cash overflow")?;
-                (Some(marked_close), Some(net))
-            }
-            None => (None, None),
+                    .ok_or("simulated net cash overflow")?,
+            )
+        } else {
+            None
         };
         let mut mark_blocks = tracker.blocks.clone();
-        let mark_delta = before
-            .checked_sub(tracker.last_wealth)
-            .ok_or("simulated mark wealth delta overflow")?;
-        let mark_tail = mark_delta as f64 / usdc;
-        if !mark_tail.is_finite() {
+        let mark_tail = if tracker.mark_unavailable {
+            None
+        } else {
+            before
+                .map(|wealth| {
+                    wealth
+                        .checked_sub(tracker.last_wealth)
+                        .ok_or("simulated mark wealth delta overflow")
+                        .map(|delta| delta as f64 / usdc)
+                })
+                .transpose()?
+        };
+        if mark_tail.is_some_and(|value| !value.is_finite()) {
             return Err("simulated mark wealth is not finite".into());
         }
-        if let Some(b) = mark_blocks.last_mut() {
-            *b += mark_tail;
-        } else {
-            mark_blocks.push(mark_tail);
-        }
+        mark_blocks.push(mark_tail);
         let mut blocks = mark_blocks.clone();
-        let tail = mark_tail + resolved_close.unwrap_or(0) as f64 / usdc;
-        if !tail.is_finite() {
-            return Err("simulated close wealth is not finite".into());
+        if let Some(tail) = blocks.last_mut() {
+            *tail = tail
+                .zip(close_marked.map(|close| close as f64 / usdc))
+                .map(|(mark, close)| mark + close);
         }
-        if let Some(b) = blocks.last_mut() {
-            *b += tail;
-        } else {
-            blocks.push(tail);
+        if blocks.iter().flatten().any(|value| !value.is_finite()) {
+            return Err("simulated close wealth is not finite".into());
         }
         let total = tracker.time_at.values().try_fold(0u64, |sum, value| {
             sum.checked_add(*value)
@@ -1542,8 +1563,8 @@ pub fn run(
             strategy: run.name.clone(),
             queue: run.venue.queue,
             net_usdc: net.map(|value| value as f64 / usdc),
-            net_before_close_usdc: before as f64 / usdc,
-            close_usdc: resolved_close.map(|value| value as f64 / usdc),
+            net_before_close_usdc: before.map(|value| value as f64 / usdc),
+            close_usdc: close_marked.map(|value| value as f64 / usdc),
             close_covered,
             fees_usdc: run.venue.fees_fine()? as f64 / 1e18,
             maker_fills: run.venue.maker_fills,
@@ -1572,8 +1593,8 @@ pub fn run(
             queue,
             net_usdc: Some(0.0),
             close_usdc: Some(0.0),
-            blocks: vec![0.0; nblocks],
-            mark_blocks: vec![0.0; nblocks],
+            blocks: vec![Some(0.0); nblocks],
+            mark_blocks: vec![Some(0.0); nblocks],
             close_covered: true,
             ..Default::default()
         });
@@ -1593,14 +1614,20 @@ pub fn run(
             let (Some(ra), Some(rb)) = (find(a), find(b)) else {
                 continue;
             };
-            let n = ra.mark_blocks.len().min(rb.mark_blocks.len());
+            let n = ra.mark_blocks.len().max(rb.mark_blocks.len());
             let marked_diff: Vec<f64> = (0..n)
-                .map(|i| ra.mark_blocks[i] - rb.mark_blocks[i])
+                .filter_map(|i| {
+                    Some(ra.mark_blocks.get(i).copied()?? - rb.mark_blocks.get(i).copied()??)
+                })
                 .collect();
-            let marked_mean = marked_diff.iter().sum::<f64>() / n.max(1) as f64;
-            let resolved = ra.close_covered && rb.close_covered;
-            let diff: Vec<f64> = (0..n).map(|i| ra.blocks[i] - rb.blocks[i]).collect();
-            let mean = resolved.then(|| diff.iter().sum::<f64>() / n.max(1) as f64);
+            let unknown_mark_blocks = n.saturating_sub(marked_diff.len());
+            let marked_mean = (n > 0 && unknown_mark_blocks == 0)
+                .then(|| marked_diff.iter().sum::<f64>() / n as f64);
+            let diff: Vec<f64> = (0..n)
+                .filter_map(|i| Some(ra.blocks.get(i).copied()?? - rb.blocks.get(i).copied()??))
+                .collect();
+            let resolved = n > 0 && ra.close_covered && rb.close_covered && diff.len() == n;
+            let mean = resolved.then(|| diff.iter().sum::<f64>() / n as f64);
             let mut by = BTreeMap::new();
             let mut widest: Option<(f64, f64)> = None;
             for &l in &options.bootstrap_block_lengths {
@@ -1627,8 +1654,9 @@ pub fn run(
                 a: a.into(),
                 b: b.into(),
                 queue,
+                unknown_mark_blocks,
                 blocks: n,
-                per_hour_marked_usdc: marked_mean * blocks_per_hour,
+                per_hour_marked_usdc: marked_mean.map(|value| value * blocks_per_hour),
                 per_hour_usdc: mean.map(|value| value * blocks_per_hour),
                 per_hour_95: widest,
                 by_block_length: by,
@@ -2462,7 +2490,7 @@ pub fn run_generated(
         strategy: "production_l3".into(),
         queue: options.queues[0],
         net_usdc: Some((net - initial_cash) as f64 / usdc),
-        net_before_close_usdc: before_close as f64 / usdc,
+        net_before_close_usdc: Some(before_close as f64 / usdc),
         close_usdc: Some((net - initial_cash - before_close) as f64 / usdc),
         close_covered: true,
         fees_usdc: execution.fees_fine()? as f64 / 1e18,
@@ -2612,7 +2640,7 @@ mod tests {
             "a production Engine decision must reach the L3 virtual venue: {live:?}"
         );
         assert!(live[0].net_usdc.is_some_and(f64::is_finite));
-        assert!(live[0].net_before_close_usdc.is_finite());
+        assert!(live[0].net_before_close_usdc.is_some_and(f64::is_finite));
         assert!(live[0].fees_usdc.is_finite());
         assert!(live[0].close_covered);
         assert!(

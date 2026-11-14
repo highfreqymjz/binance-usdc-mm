@@ -52,6 +52,7 @@
 - 私有订单回报的观测内容现在在 Core 应用 receipt 前捕获，因而使用回报到达前的订单/队列状态；查询确认、直接响应与 `Session::step` 共享该顺序。无 HTTP 响应不再伪装为 `receipt` 批次，而以无消息观测推进后验。全功能与禁用 live-order transport 的 bin 编译、格式及 diff 检查通过；未运行测试。
 - Binance 私有 user-stream frame 的 observation kind 现在包含其规范事件源（如 `private/ACCOUNT_UPDATE`、`private/ORDER_TRADE_UPDATE`）及同批 Core facts；空 facts 的账户/订单事件不再共用空签名。线上模型与 ObservationTap 共用此批次内容，未发布事件类型仍会被 release label 白名单拒绝。
 - 私有解码得到的账户/订单变更先持久化 `account_refresh_required`，MARGIN_CALL、账户模式变更、listen-key 过期及外部算法/策略/网格事件也先写入各自 trip，再提交会触发模型推进的 canonical frame，消除了 stale health 下的准入窗口并保证崩溃时 fail-closed。ORDER_TRADE_UPDATE 的改单副作用 receipt 仍在事实帧后关联；无效帧由 `private_at` 追加 `private_evidence_invalid` trip。两种 transport feature bin 编译、格式及 diff 检查通过；未运行测试。
+- 录制 L2 的 mark 不可用区间现在保留为 JSON `null`，不再填 0；最终双边 mid 缺失时 `net_before_close_usdc` 与相对 mark 的 `close_usdc` 为未知，能够独立算出的现金加可见平仓仍可给 `net_usdc`。配对 marked 值/区间和净收益置信区间只在所需区间完整时发布，并记录未知 mark block 数。仅格式、workspace all-features bins 编译及 diff 检查通过；未运行测试。
 - 录制 L2 深度不足以完全平仓时，回放不再用最后可见价给缺失深度外推终值：`net_usdc` 与 `close_usdc` 输出未解决（JSON `null`），mark-to-market 结果仍保留；配对报告分开保留 marked 对比，仅双方终值都完整解析时才输出 resolved 净收益/置信区间。生成 L3 回放本就因无法平仓而失败。格式、bin 编译和 diff 检查通过；未运行测试。
 - 静态检查不代表模型校准、联合转移误差、隐藏队列、真实账户闭环或目标主机部署已验收。
 
