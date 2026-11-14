@@ -3389,3 +3389,100 @@ fn e2e_decision_shadow_proposes_and_never_writes_unverified_live() {
         installs_hash
     );
 }
+
+/// The read-only reference stream (`ConfigFile::reference_symbol`), in a
+/// decision shadow: the double's BTCUSDT book ticker is read on its own
+/// connection and its quote, in this contract's price atoms, reaches the
+/// core as `ExternalQuote` frames at the local receive time; when the
+/// reference stream goes down the quote is cleared (`xdev` unknown) and the
+/// traded instrument's book is not invalidated. Loopback, unverified live.
+#[test]
+fn e2e_reference_stream_feeds_external_quotes_and_its_loss_spares_the_book_unverified_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = quoting_config(dir.path(), BID_TICKS);
+    config.decision_shadow = true;
+    config.execution = None;
+    config.private = false;
+    config.reference_symbol = Some("BTCUSDC".into());
+    assert!(config.validate().is_err(), "the traded symbol as reference");
+    config.reference_symbol = Some("BTCUSDT".into());
+    config.validate().unwrap();
+    let venue = Binance::start(INITIAL_WALLET);
+    let mut run = Run::start(venue, dir, config);
+    let quotes = |run: &Run| {
+        mm_core::journal::Journal::reader_with_policy(
+            &run.config.core_wal,
+            run.config.maximum_record_bytes,
+            mm_core::journal::TailPolicy::RepairTorn,
+        )
+        .map(|r| {
+            r.filter_map(|r| r.ok())
+                .filter(|r| r.payload["EvidenceApplied"]["frame"]["source"] == "public_reference")
+                .count()
+        })
+        .unwrap_or(0)
+    };
+    run.wait_with("reference quotes", |run| quotes(run) >= 5);
+    run.wait_runlog("shadow_proposal", 1);
+    let book_invalid_before = run_reasons(&run, "book_invalid");
+    run.venue.state.lock().unwrap().reference_down = true;
+    let lost = |run: &Run| {
+        mm_core::journal::Journal::reader_with_policy(
+            &run.config.core_wal,
+            run.config.maximum_record_bytes,
+            mm_core::journal::TailPolicy::RepairTorn,
+        )
+        .map(|r| {
+            r.filter_map(|r| r.ok()).any(|r| {
+                r.payload["EvidenceApplied"]["frame"]["facts"][0]
+                    .get("ExternalQuoteLost")
+                    .is_some()
+            })
+        })
+        .unwrap_or(false)
+    };
+    run.wait_with("the reference loss", lost);
+    // The traded book is still served after the loss.
+    let proposals = run_reasons(&run, "shadow_proposal");
+    run.wait_runlog("shadow_proposal", proposals + 2);
+    assert_eq!(run_reasons(&run, "book_invalid"), book_invalid_before);
+    let finished = run.finish();
+    assert!(finished.report().clean_shutdown, "{}", finished.diagnostics);
+    let engine = finished.engine();
+    let state = engine.state();
+    assert!(state.external_quote.is_none());
+    let rows = mm_core::journal::Journal::reader_with_policy(
+        &finished.config.core_wal,
+        finished.config.maximum_record_bytes,
+        mm_core::journal::TailPolicy::RepairTorn,
+    )
+    .unwrap()
+    .collect::<Result<Vec<_>>>()
+    .unwrap();
+    let quote = rows
+        .iter()
+        .find_map(|r| {
+            r.payload["EvidenceApplied"]["frame"]["facts"][0]
+                .get("ExternalQuote")
+                .cloned()
+        })
+        .unwrap();
+    assert_eq!(quote["symbol"], "BTCUSDT");
+    // The double's book shifted by 20 atoms (bid 99.5 + 2.0).
+    let bid = quote["bid"].as_i64().unwrap();
+    let ask = quote["ask"].as_i64().unwrap();
+    assert!(ask > bid, "{quote}");
+    assert!(
+        finished
+            .venue
+            .log()
+            .iter()
+            .all(|l| l.method == "GET" && l.verified.is_none())
+    );
+}
+fn run_reasons(run: &Run, reason: &str) -> usize {
+    runlog_lines(run.dir.path())
+        .iter()
+        .filter(|l| l["reason"] == reason)
+        .count()
+}

@@ -312,6 +312,12 @@ pub enum Event {
     ReferencePrice(crate::facts::OfficialMark),
     PublicTrade(crate::facts::PublicTrade),
     Ticker(crate::facts::Ticker),
+    /// The reference instrument's quote; only `State::external_quote`.
+    ExternalQuote(crate::facts::ExternalQuote),
+    /// The reference stream is gone: `State::external_quote` is cleared.
+    ExternalQuoteLost {
+        reason: String,
+    },
     ReplaceObservedModel {
         artifact: Box<crate::joint::qvi_runtime::Artifact>,
         initial: Box<crate::joint::qvi::State>,
@@ -613,6 +619,11 @@ pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 pub struct State {
     #[serde(default)]
     pub reference_price: Option<crate::facts::OfficialMark>,
+    /// Latest quote of the read-only reference instrument
+    /// (`ServiceConfig::reference_symbol`), None until one arrives and after
+    /// its stream is lost. Feeds only the `xdev` observation token.
+    #[serde(default)]
+    pub external_quote: Option<crate::facts::ExternalQuote>,
     #[serde(default)]
     pub official_mark: Option<crate::facts::OfficialMark>,
     #[serde(default)]
@@ -731,6 +742,7 @@ impl State {
         Ok(Self {
             official_mark: None,
             reference_price: None,
+            external_quote: None,
             model_fault: None,
             model_unavailable: None,
             model_outages: 0,
@@ -2298,6 +2310,15 @@ impl State {
                             }
                             Event::Ticker(ticker.clone())
                         }
+                        Fact::ExternalQuote(quote) => {
+                            if quote.receive_ns != frame.receive_ns {
+                                return Err("external quote frame clock mismatch".into());
+                            }
+                            Event::ExternalQuote(quote.clone())
+                        }
+                        Fact::ExternalQuoteLost(reason) => Event::ExternalQuoteLost {
+                            reason: reason.clone(),
+                        },
                         Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
                         Fact::BookDelta(d) => Event::BookDelta(d.clone()),
                         Fact::BookInvalid(reason) => Event::BookInvalid {
@@ -2458,6 +2479,24 @@ impl State {
                 }
                 // Top-of-book evidence only: account health is unaffected.
                 self.last_ticker = Some(ticker.clone());
+            }
+            Event::ExternalQuote(quote) => {
+                self.clock(quote.receive_ns)?;
+                if quote.bid <= 0 || quote.ask <= 0 || quote.bid > quote.ask {
+                    return Err("crossed or invalid external quote".into());
+                }
+                if self
+                    .external_quote
+                    .as_ref()
+                    .is_some_and(|q| q.symbol != quote.symbol || quote.receive_ns <= q.receive_ns)
+                {
+                    return Err("external quote symbol change or timestamp regression".into());
+                }
+                // Another market's quote: no book, account or health effect.
+                self.external_quote = Some(quote.clone());
+            }
+            Event::ExternalQuoteLost { .. } => {
+                self.external_quote = None;
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
@@ -4297,6 +4336,8 @@ impl Engine {
                 | Event::ReferencePrice(_)
                 | Event::PublicTrade(_)
                 | Event::Ticker(_)
+                | Event::ExternalQuote(_)
+                | Event::ExternalQuoteLost { .. }
                 | Event::BookSnapshot(_)
                 | Event::BookDelta(_)
                 | Event::HealthSystem { .. }
@@ -4332,6 +4373,8 @@ impl Engine {
                             | Fact::ReferencePrice(_)
                             | Fact::PublicTrade(_)
                             | Fact::Ticker(_)
+                            | Fact::ExternalQuote(_)
+                            | Fact::ExternalQuoteLost(_)
                             | Fact::BookSnapshot(_)
                             | Fact::BookDelta(_)
                     )
@@ -4362,6 +4405,8 @@ impl Engine {
             | Event::ReferencePrice(_)
             | Event::PublicTrade(_)
             | Event::Ticker(_)
+            | Event::ExternalQuote(_)
+            | Event::ExternalQuoteLost { .. }
             | Event::BookSnapshot(_)
             | Event::BookDelta(_)
             | Event::ContinuousEvidence { .. } => Class::Routine,
