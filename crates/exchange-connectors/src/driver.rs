@@ -553,8 +553,9 @@ impl Driver {
         match task.recheck(engine.state(), now) {
             Ok(()) => Ok(false),
             Err(_) => {
-                task.cancel_unsent();
-                Ok(true)
+                // The async sender and this cancellation race at one atomic
+                // handoff point. Report revocation only if this thread won it.
+                Ok(task.cancel_unsent())
             }
         }
     }

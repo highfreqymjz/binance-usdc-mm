@@ -599,14 +599,17 @@ pub(crate) fn write_fits(
 /// At most one bounded order write, with no Engine or WAL in the I/O worker.
 /// Dropping/cancelling this handle never releases the admitted risk; only
 /// `poll` does, on a stated refusal or when the worker never reached the socket.
+const WRITE_PERMITTED: u8 = 0;
+const WRITE_REVOKED: u8 = 1;
+const WRITE_STARTED: u8 = 2;
+
 pub struct AsyncDispatch {
     id: u64,
     binding: Binding,
     upper_server_ms: u64,
     maximum_response_bytes: usize,
-    permit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handoff: std::sync::Arc<std::sync::atomic::AtomicU8>,
     receiver: std::sync::mpsc::Receiver<Result<Response>>,
-    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     finished: bool,
     timeout_ns: u64,
 }
@@ -711,10 +714,8 @@ impl AsyncDispatch {
         let maximum_admission_ns = options.maximum_admission_ns;
         let maximum_response_bytes = options.maximum_response_bytes;
         let timestamp_ms = options.timestamp_ms;
-        let permit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let worker_permit = permit.clone();
-        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_started = started.clone();
+        let handoff = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(WRITE_PERMITTED));
+        let worker_handoff = handoff.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
             .name("order-write".into())
@@ -735,9 +736,9 @@ impl AsyncDispatch {
                         &worker_clock.fencing_sample()?,
                         timeout_ns,
                     )?;
-                    // This atomic handoff is the start of the socket attempt. New
-                    // facts may revoke an unsent permit, never roll back a sent one.
-                    send_if_permitted(&worker_permit, &worker_started, || {
+                    // The successful state transition is the start of the
+                    // socket attempt. Cancellation cannot win afterward.
+                    send_if_permitted(&worker_handoff, || {
                         client.request(
                             &wire.method,
                             &wire.path,
@@ -764,9 +765,8 @@ impl AsyncDispatch {
             binding: binding.clone(),
             upper_server_ms: options.accounting_time.upper_ms,
             maximum_response_bytes,
-            permit,
+            handoff,
             receiver,
-            started,
             finished: false,
             timeout_ns,
         })
@@ -775,10 +775,7 @@ impl AsyncDispatch {
     /// The write has not been handed to its socket and has not been
     /// revoked: a check may still stop it.
     pub fn unsent(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        !self.finished
-            && !self.started.load(Ordering::Acquire)
-            && self.permit.load(Ordering::Acquire)
+        !self.finished && self.handoff.load(std::sync::atomic::Ordering::Acquire) == WRITE_PERMITTED
     }
     /// Whether the write, still unsent, may go on `state` at `now_ns`: the
     /// checks of its admission (`State::attempt_still_admissible`) and a
@@ -794,9 +791,15 @@ impl AsyncDispatch {
         }
         Ok(())
     }
-    pub fn cancel_unsent(&self) {
-        self.permit
-            .store(false, std::sync::atomic::Ordering::Release);
+    pub fn cancel_unsent(&self) -> bool {
+        self.handoff
+            .compare_exchange(
+                WRITE_PERMITTED,
+                WRITE_REVOKED,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
     }
     pub fn is_finished(&self) -> bool {
         self.finished
@@ -848,7 +851,7 @@ impl AsyncDispatch {
             // The worker stopped before the socket handoff: nothing was sent,
             // so nothing can exist at the exchange.
             Err(reason)
-                if !self.started.load(std::sync::atomic::Ordering::Acquire)
+                if self.handoff.load(std::sync::atomic::Ordering::Acquire) != WRITE_STARTED
                     && awaiting_response(engine, self.id) =>
             {
                 engine
@@ -876,7 +879,7 @@ impl AsyncDispatch {
         }
         Ok(Some(handoff::Outcome {
             command_id: self.id,
-            sent: self.started.load(std::sync::atomic::Ordering::Acquire),
+            sent: self.handoff.load(std::sync::atomic::Ordering::Acquire) == WRITE_STARTED,
             response,
             uncertainty,
         }))
@@ -890,36 +893,40 @@ impl Drop for AsyncDispatch {
 
 #[cfg(feature = "live-orders")]
 fn send_if_permitted<T>(
-    permit: &std::sync::atomic::AtomicBool,
-    started: &std::sync::atomic::AtomicBool,
+    handoff: &std::sync::atomic::AtomicU8,
     send: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     use std::sync::atomic::Ordering;
-    if !permit.swap(false, Ordering::AcqRel) {
+    if handoff
+        .compare_exchange(
+            WRITE_PERMITTED,
+            WRITE_STARTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
         return Err("asynchronous write permit revoked before send".into());
     }
-    started.store(true, Ordering::Release);
     send()
 }
 
 #[cfg(test)]
 mod asynchronous_write_tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU8, Ordering};
     #[test]
     fn revoked_or_consumed_permit_never_calls_socket_sender() {
-        let permit = AtomicBool::new(false);
-        let started = AtomicBool::new(false);
+        let handoff = AtomicU8::new(WRITE_REVOKED);
         assert!(
-            send_if_permitted::<()>(&permit, &started, || panic!("revoked write reached socket"))
-                .is_err()
+            send_if_permitted::<()>(&handoff, || panic!("revoked write reached socket")).is_err()
         );
-        assert!(!started.load(Ordering::Acquire));
-        permit.store(true, Ordering::Release);
-        let response = send_if_permitted(&permit, &started, || Ok("one write")).unwrap();
+        assert_eq!(handoff.load(Ordering::Acquire), WRITE_REVOKED);
+        handoff.store(WRITE_PERMITTED, Ordering::Release);
+        let response = send_if_permitted(&handoff, || Ok("one write")).unwrap();
         assert_eq!(response, "one write");
-        assert!(started.load(Ordering::Acquire));
-        assert!(send_if_permitted::<()>(&permit, &started, || panic!("write repeated")).is_err());
+        assert_eq!(handoff.load(Ordering::Acquire), WRITE_STARTED);
+        assert!(send_if_permitted::<()>(&handoff, || panic!("write repeated")).is_err());
     }
 }
 
