@@ -51,8 +51,7 @@
 - 观测桥的 own-queue 内容不再把 `Pending::Place` 的未发送委托或 Amend 的保守价格包络当成交易所活跃队列。已发送/未知的下单、撤单、改单会显式签成 `qb=unknown`/`qa=unknown`，与“无自有队列”分开；等待/准备中的挂单不计作现有队列，等待/准备中的改单使用已确认旧价。训练导出与在线会话共用该签名函数，因此未知状态不会伪造精确队列标签，且未发布的签名会按现有机制 fail closed。仅格式、workspace all-features bins 编译及 diff 检查通过；未运行测试。
 - 私有订单回报的观测内容现在在 Core 应用 receipt 前捕获，因而使用回报到达前的订单/队列状态；查询确认、直接响应与 `Session::step` 共享该顺序。无 HTTP 响应不再伪装为 `receipt` 批次，而以无消息观测推进后验。全功能与禁用 live-order transport 的 bin 编译、格式及 diff 检查通过；未运行测试。
 - Binance 私有 user-stream frame 的 observation kind 现在包含其规范事件源（如 `private/ACCOUNT_UPDATE`、`private/ORDER_TRADE_UPDATE`）及同批 Core facts；空 facts 的账户/订单事件不再共用空签名。线上模型与 ObservationTap 共用此批次内容，未发布事件类型仍会被 release label 白名单拒绝。
-- 会改变账户/订单可信度的私有事件，现在先持久化 `account_refresh_required`、margin/account-mode、expired-stream 或 external-algo trip，再提交会触发模型推进的 canonical frame。崩溃或模型运行都不能越过该风险锁；ORDER_TRADE_UPDATE 的改单副作用 receipt 仍在对应事实帧之后关联。仅格式、两种 transport feature bin 编译及 diff 检查通过；未运行测试。
-- 私有解码得到的账户/订单变更会在模型观测之前持久化 reconciliation halt；MARGIN_CALL、模式变更、listen-key 过期和外部算法/策略/网格事件也提前写入各自 halt，消除了 canonical 帧触发模型前的风险准入窗口。后续帧验证失败仍由 `private_at` 追加 `private_evidence_invalid` trip。两种 transport feature 编译通过；未运行测试。
+- 私有解码得到的账户/订单变更先持久化 `account_refresh_required`，MARGIN_CALL、账户模式变更、listen-key 过期及外部算法/策略/网格事件也先写入各自 trip，再提交会触发模型推进的 canonical frame，消除了 stale health 下的准入窗口并保证崩溃时 fail-closed。ORDER_TRADE_UPDATE 的改单副作用 receipt 仍在事实帧后关联；无效帧由 `private_at` 追加 `private_evidence_invalid` trip。两种 transport feature bin 编译、格式及 diff 检查通过；未运行测试。
 - 录制 L2 深度不足以完全平仓时，回放不再用最后可见价给缺失深度外推终值：`net_usdc` 与 `close_usdc` 输出未解决（JSON `null`），mark-to-market 结果仍保留；配对报告分开保留 marked 对比，仅双方终值都完整解析时才输出 resolved 净收益/置信区间。生成 L3 回放本就因无法平仓而失败。格式、bin 编译和 diff 检查通过；未运行测试。
 - 静态检查不代表模型校准、联合转移误差、隐藏队列、真实账户闭环或目标主机部署已验收。
 
