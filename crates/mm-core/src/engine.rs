@@ -5173,8 +5173,6 @@ mod wire_tests {
             .is_err()
         );
     }
-
-
 }
 
 #[cfg(test)]
