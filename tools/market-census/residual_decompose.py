@@ -101,7 +101,37 @@ def main():
         for r in out_rows:
             g[(r["queue"], r[key]) if key != "queue" else (r["queue"],)].append(r)
         groups[key] = {"/".join(map(str, k)): summary(v) for k, v in sorted(g.items(), key=lambda x: str(x[0])) if v}
-    out = {"windows": len(out_rows), "groups": groups, "command": sys.argv,
+    # Direct horizon bound (design 7.4): the residual of each window is
+    # already a whole-horizon comparison (no accumulation over reviews);
+    # 60 s block means, circular block bootstrap, 97.5 % of |mean|.
+    import random
+    direct = {}
+    for queue in sorted({r["queue"] for r in out_rows}):
+        blocks = defaultdict(list)
+        for r, w in zip(out_rows, rows):
+            if r["queue"] == queue:
+                blocks[w["t_ns"] // 60_000_000_000].append(r["residual"])
+        means = [st.fmean(v) for _, v in sorted(blocks.items())]
+        rng = random.Random(7)
+        by = {}
+        for length in (1, 5, 10, 20):
+            n = len(means)
+            if n < 2 * length:
+                continue
+            ms = []
+            for _ in range(2000):
+                acc, taken = [], 0
+                while taken < n:
+                    s0 = rng.randrange(n)
+                    for k in range(min(length, n - taken)):
+                        acc.append(means[(s0 + k) % n])
+                    taken += min(length, n - taken)
+                ms.append(abs(st.fmean(acc)))
+            ms.sort()
+            by[length] = ms[int(round(0.975 * (len(ms) - 1)))]
+        direct[queue] = {"blocks": len(means), "mean_window_residual": st.fmean(means) if means else None,
+                         "upper_abs_mean_by_block_length": by, "bound_money": max(by.values()) if by else None}
+    out = {"windows": len(out_rows), "groups": groups, "direct_horizon_bound": direct, "command": sys.argv,
            "caveat": "counterfactual: hypothetical own orders on public data, queue bounds front/back, no own fills"}
     json.dump(out, open(a.output, "w"), indent=1)
     print(json.dumps(groups["queue"], indent=1))
