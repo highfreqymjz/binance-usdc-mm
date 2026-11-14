@@ -45,6 +45,7 @@ does not depend on or import `mm-sim`.
 | `account-economics` binary | `scripts/account_economics.rs`; standalone bounded file-in/file-out accounting, with no connector dependency | KEEP_OFFLINE |
 | `core-model`, `core-kernel` binaries | `mm-core/src/bin`; offline model job dispatch and finite reference solver, not called by `exchange-connectors` | KEEP_OFFLINE |
 | `mm-sim`, `mm-sim-replay` binaries | `mm-sim` simulation and shared production-kernel replay CLIs; `mm-sim` enables connector `offline-tools` | KEEP_OFFLINE |
+| `mm-sim::runner` and `mm-sim::strategy` | Standalone L3 baseline/reference experiments (`NoTrade`, fixed maker rules) with their own delivered-information view; not called by `production_replay` and not an alternate production Core/FSM | KEEP_OFFLINE_BASELINE |
 | `BinanceFeed` in `passive_replay` | Hypothetical queue and markout analysis over the shared Binance recording reader and production market adapter | KEEP_OFFLINE |
 | `market_replay` example | Capture-format per-event Session/observation diagnostics; public-only live mode is short-duration and read-only | KEEP_OFFLINE_DIAGNOSTIC |
 | `mm-sim::book` and `mm-sim::recorded` | Independent simulated world, matching, latency, and account oracle | KEEP_OFFLINE; intentionally independent |
@@ -75,6 +76,10 @@ calculations. This view is not a second canonical book. Golden coverage for
 the shared Binance recording path is in `tests/binance_recording_export.rs`.
 The separate `mm-sim::book` is the independent virtual matching world and
 must remain independent to serve as the execution oracle.
+The L3 `runner`/`strategy` pair is a separate offline baseline experiment: its
+local order view is updated only from simulated delivery messages and is never
+used by `production_replay` or the live connector. Release decisions continue
+through the production `Session` and `mm-core::Engine` path.
 
 ### Replay scope and explicit limits
 
