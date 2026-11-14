@@ -201,6 +201,9 @@ impl EdgeAccounting {
             .ok_or_else(|| format!("no close cost for an inventory of {lots} lots"))?;
         Ok(lots as f64 * (c.ticks_per_lot + c.taker_share * taker * self.maximum_mark_ticks))
     }
+    // NaN guards read as `!(finite && in range)`; clippy 1.94 (the MSRV)
+    // folds them into one long negation.
+    #[allow(clippy::nonminimal_bool)]
     fn validate(&self) -> Result<()> {
         let (low, high) = (self.minimum_mark_ticks, self.maximum_mark_ticks);
         let p = &self.pending;
@@ -1528,6 +1531,9 @@ impl Program {
     /// is an observed feature (conditioned on the received official mark
     /// at the next batch), and a jump from the lower edge of the mark axis
     /// would leave the value support.
+    // NaN guards read as `!(finite && in range)`; clippy 1.94 (the MSRV)
+    // folds them into one long negation.
+    #[allow(clippy::nonminimal_bool)]
     #[allow(clippy::type_complexity)]
     fn adverse_selection_factors(
         &self,
@@ -1964,6 +1970,9 @@ impl Program {
     /// 0 the fill intensities, group k the mean of the k-th listed axis.
     /// Every alternative keeps all its slices (no receding-horizon clock),
     /// so the released window's times are covered.
+    // NaN guards read as `!(finite && in range)`; clippy 1.94 (the MSRV)
+    // folds them into one long negation.
+    #[allow(clippy::nonminimal_bool)]
     fn alternatives(&self, estimation: &ErrorEstimation) -> Result<Vec<Alternative>> {
         let mut alternatives = Vec::new();
         if matches!(

@@ -809,11 +809,11 @@ impl Artifact {
             );
         }
         if increases_risk
-            && !state
+            && state
                 .official_mark
                 .as_ref()
                 .zip(state.health.as_ref())
-                .is_some_and(|(m, h)| m.price_atoms == h.mark_price)
+                .is_none_or(|(m, h)| m.price_atoms != h.mark_price)
         {
             return Err("model mark and account risk valuation are not synchronized".into());
         }

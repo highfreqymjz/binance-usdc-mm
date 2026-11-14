@@ -313,6 +313,9 @@ pub fn resample(series: &[Vec<(f64, f64)>], step: f64) -> Result<Vec<Vec<(f64, f
 /// `kappa = -ln(b) / step`, `theta = a / (1 - b)`, `variance = var(e) * 2
 /// kappa / (1 - b^2)`; standard errors by the delta method. Held-out
 /// statistics as [`fit_mean_reverting`].
+// NaN guards read as `!(finite && in range)`; clippy 1.94 (the MSRV)
+// folds them into one long negation.
+#[allow(clippy::nonminimal_bool)]
 pub fn fit_mean_reverting_sampled(
     request: &DiffusionRequest,
     step: f64,

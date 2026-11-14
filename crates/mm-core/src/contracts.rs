@@ -105,7 +105,7 @@ impl Contract {
             return Err("contract lacks the cancel capability required to exit".into());
         }
         if !self.capabilities.reduce_only_limit
-            && !(self.capabilities.reduce_only_market && self.market_limits.is_some())
+            && (!self.capabilities.reduce_only_market || self.market_limits.is_none())
         {
             return Err("contract lacks a usable reduce-only exit (limit or market)".into());
         }
