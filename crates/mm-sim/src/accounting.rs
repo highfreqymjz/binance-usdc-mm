@@ -45,6 +45,14 @@ fn one() -> i128 {
 }
 
 impl ContractSpec {
+    pub fn validate(&self) -> Result<()> {
+        if self.tick_atoms <= 0 || self.lot_atoms <= 0 {
+            return Err("contract tick and lot must be positive".into());
+        }
+        self.multiplier()?;
+        Ok(())
+    }
+
     /// A USDC-settled linear perpetual: price in 0.01 USDC ticks, 0.001
     /// contract lots, money in 1e-6 USDC atoms.
     pub fn usdc_linear() -> Self {
@@ -71,7 +79,7 @@ impl ContractSpec {
             multiplier_numerator: contract.multiplier_numerator,
             multiplier_denominator: contract.multiplier_denominator,
         };
-        out.multiplier()?;
+        out.validate()?;
         Ok(out)
     }
     pub fn units(&self) -> Units {
@@ -125,6 +133,9 @@ impl ContractSpec {
     }
     /// Notional in money atoms of `lots` at `price` ticks.
     pub fn notional(&self, price: i64, lots: i64) -> Result<i128> {
+        if self.tick_atoms <= 0 || self.lot_atoms <= 0 || price <= 0 {
+            return Err("contract notional requires positive tick, lot, and price".into());
+        }
         let price_atoms = i128::from(price)
             .checked_mul(i128::from(self.tick_atoms))
             .ok_or("notional overflow")?;
@@ -161,7 +172,8 @@ impl FeeRates {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        if self.maker_millibp.abs() > 10_000_000 || !(0..=10_000_000).contains(&self.taker_millibp)
+        if self.maker_millibp.unsigned_abs() > 10_000_000
+            || !(0..=10_000_000).contains(&self.taker_millibp)
         {
             return Err("fee rate outside the supported domain".into());
         }
@@ -214,6 +226,8 @@ pub fn exit_value(
     fees: &FeeRates,
     position: i64,
 ) -> Result<ExitValue> {
+    fees.validate()?;
+    contract.validate()?;
     if position == 0 {
         return Ok(ExitValue {
             proceeds_atoms: 0,
@@ -221,11 +235,18 @@ pub fn exit_value(
         });
     }
     let side = if position > 0 { Side::Bid } else { Side::Ask };
-    let mut left = position.abs();
+    let mut left = position
+        .checked_abs()
+        .ok_or("exit position magnitude overflow")?;
     let mut notional = 0i128;
     for (price, _, external) in book.levels(side) {
+        if external == 0 {
+            continue;
+        }
         let n = left.min(external);
-        notional += contract.notional(price, n)?;
+        notional = notional
+            .checked_add(contract.notional(price, n)?)
+            .ok_or("exit notional overflow")?;
         left -= n;
         if left == 0 {
             break;
@@ -237,10 +258,14 @@ pub fn exit_value(
     // Round the exit fee up: never understate a cost that is not yet paid.
     let (mut fee, residual) = rate_amount(notional, fees.taker_millibp, contract.money_decimals)?;
     if residual > 0 {
-        fee += 1;
+        fee = fee.checked_add(1).ok_or("exit fee overflow")?;
     }
     Ok(ExitValue {
-        proceeds_atoms: if position > 0 { notional } else { -notional },
+        proceeds_atoms: if position > 0 {
+            notional
+        } else {
+            notional.checked_neg().ok_or("exit proceeds overflow")?
+        },
         taker_fee_atoms: fee,
     })
 }
@@ -278,8 +303,19 @@ impl DepthExtrapolation {
     }
 
     /// Ticks beyond the extrapolation start of the j-th extrapolated lot.
-    pub fn offset(&self, j: i64) -> i64 {
-        (j * self.per_ticks + self.lots - 1) / self.lots - 1
+    pub fn offset(&self, j: i64) -> Result<i64> {
+        self.validate()?;
+        if j <= 0 {
+            return Err("depth extrapolation index must be positive".into());
+        }
+        let numerator = j
+            .checked_mul(self.per_ticks)
+            .and_then(|value| value.checked_add(self.lots - 1))
+            .ok_or("depth extrapolation offset overflow")?;
+        numerator
+            .checked_div(self.lots)
+            .and_then(|value| value.checked_sub(1))
+            .ok_or_else(|| "depth extrapolation offset overflow".into())
     }
 }
 
@@ -301,16 +337,18 @@ pub struct ExitRange {
 
 impl ExitValue {
     /// Proceeds less the fee: what the close adds to cash.
-    pub fn net_atoms(&self) -> i128 {
-        self.proceeds_atoms - self.taker_fee_atoms
+    pub fn net_atoms(&self) -> Result<i128> {
+        self.proceeds_atoms
+            .checked_sub(self.taker_fee_atoms)
+            .ok_or_else(|| "exit net proceeds overflow".into())
     }
 }
 
 fn taker_fee(notional: i128, fees: &FeeRates, contract: &ContractSpec, up: bool) -> Result<i128> {
     let (fee, residual) = rate_amount(notional, fees.taker_millibp, contract.money_decimals)?;
     Ok(match (up, residual.signum()) {
-        (true, 1) => fee + 1,
-        (false, -1) => fee - 1,
+        (true, 1) => fee.checked_add(1).ok_or("taker fee rounding overflow")?,
+        (false, -1) => fee.checked_sub(1).ok_or("taker fee rounding overflow")?,
         _ => fee,
     })
 }
@@ -325,6 +363,8 @@ pub fn exit_range(
     x: &DepthExtrapolation,
 ) -> Result<ExitRange> {
     x.validate()?;
+    fees.validate()?;
+    contract.validate()?;
     if position == 0 {
         let zero = ExitValue {
             proceeds_atoms: 0,
@@ -339,7 +379,9 @@ pub fn exit_range(
     let side = if position > 0 { Side::Bid } else { Side::Ask };
     // Price steps away from the touch: down for bids, up for asks.
     let away = if position > 0 { -1 } else { 1 };
-    let mut left = position.abs();
+    let mut left = position
+        .checked_abs()
+        .ok_or("exit-range position magnitude overflow")?;
     let mut visible = 0i128;
     let (mut best, mut deepest) = (None, None);
     for (price, _, external) in book.levels(side) {
@@ -349,7 +391,9 @@ pub fn exit_range(
         best.get_or_insert(price);
         deepest = Some(price);
         let n = left.min(external);
-        visible += contract.notional(price, n)?;
+        visible = visible
+            .checked_add(contract.notional(price, n)?)
+            .ok_or("visible exit notional overflow")?;
         left -= n;
         if left == 0 {
             break;
@@ -360,25 +404,48 @@ pub fn exit_range(
         let (best, deepest) = best
             .zip(deepest)
             .ok_or("no external depth to value an exit")?;
-        let beyond_deepest = deepest + away;
-        let beyond_window = best + away * (x.window + 1);
+        let beyond_deepest = deepest
+            .checked_add(away)
+            .ok_or("exit extrapolation price overflow")?;
+        let window_ticks = x
+            .window
+            .checked_add(1)
+            .and_then(|ticks| ticks.checked_mul(away))
+            .ok_or("exit extrapolation window overflow")?;
+        let beyond_window = best
+            .checked_add(window_ticks)
+            .ok_or("exit extrapolation price overflow")?;
         let start = if away < 0 {
             beyond_deepest.min(beyond_window)
         } else {
             beyond_deepest.max(beyond_window)
         };
         for j in 1..=left {
-            let price = start + away * x.offset(j);
+            let offset = x
+                .offset(j)?
+                .checked_mul(away)
+                .ok_or("exit extrapolation price overflow")?;
+            let price = start
+                .checked_add(offset)
+                .ok_or("exit extrapolation price overflow")?;
             if price <= 0 {
                 return Err("extrapolated exit price is not positive".into());
             }
-            low += contract.notional(price, 1)?;
+            low = low
+                .checked_add(contract.notional(price, 1)?)
+                .ok_or("extrapolated exit notional overflow")?;
         }
-        high += contract.notional(beyond_deepest, left)?;
+        high = high
+            .checked_add(contract.notional(beyond_deepest, left)?)
+            .ok_or("extrapolated exit notional overflow")?;
     }
     let value = |notional: i128, adverse: bool| -> Result<ExitValue> {
         Ok(ExitValue {
-            proceeds_atoms: if position > 0 { notional } else { -notional },
+            proceeds_atoms: if position > 0 {
+                notional
+            } else {
+                notional.checked_neg().ok_or("exit proceeds overflow")?
+            },
             taker_fee_atoms: taker_fee(notional, fees, contract, adverse)?,
         })
     };
@@ -409,7 +476,7 @@ pub struct Account {
 impl Account {
     pub fn new(contract: ContractSpec, fees: FeeRates, start_cash: i128) -> Result<Self> {
         fees.validate()?;
-        contract.multiplier()?;
+        contract.validate()?;
         let ledger = Ledger::with_money_scale(
             contract.symbol.clone(),
             start_cash,
@@ -462,6 +529,9 @@ impl Account {
         lots: i64,
         liquidity: Liquidity,
     ) -> Result<(u64, i128, i128)> {
+        if price <= 0 || lots <= 0 {
+            return Err("simulated fill requires positive price and lots".into());
+        }
         let notional = self.contract.notional(price, lots)?;
         let rate = match liquidity {
             Liquidity::Maker => self.fees.maker_millibp,
@@ -469,35 +539,67 @@ impl Account {
         };
         let (fee, residual) = rate_amount(notional, rate, self.contract.money_decimals)?;
         let id = self.next_trade_id;
-        self.next_trade_id += 1;
+        let next_trade_id = id.checked_add(1).ok_or("simulated trade id overflow")?;
+        let quantity = lots
+            .checked_mul(self.contract.lot_atoms)
+            .ok_or("simulated trade quantity overflow")?;
+        let price_atoms = price
+            .checked_mul(self.contract.tick_atoms)
+            .ok_or("simulated trade price overflow")?;
+        let fees_atoms = self
+            .fees_atoms
+            .checked_add(fee)
+            .ok_or("simulated fee total overflow")?;
+        let filled_lots = self
+            .filled_lots
+            .checked_add(lots)
+            .ok_or("simulated filled-lot total overflow")?;
         self.ledger.trade(Trade {
             symbol: self.contract.symbol.clone(),
             id,
             side: i64::from(side.sign()),
-            quantity: lots * self.contract.lot_atoms,
-            price: price * self.contract.tick_atoms,
+            quantity,
+            price: price_atoms,
             fee: Some(fee),
             fee_residual: residual,
         })?;
-        self.fees_atoms += fee;
-        self.filled_lots += lots;
+        self.next_trade_id = next_trade_id;
+        self.fees_atoms = fees_atoms;
+        self.filled_lots = filled_lots;
         Ok((id, fee, residual))
     }
 
     /// Funding at `mark` ticks with `rate_millibp` (positive: longs pay).
     pub fn funding(&mut self, id: &str, mark: i64, rate_millibp: i64) -> Result<(i128, i128)> {
         let lots = self.position_lots();
-        let value = self.contract.notional(mark, lots.abs())? * i128::from(lots.signum());
+        let magnitude = lots
+            .checked_abs()
+            .ok_or("funding position magnitude overflow")?;
+        let value = self
+            .contract
+            .notional(mark, magnitude)?
+            .checked_mul(i128::from(lots.signum()))
+            .ok_or("funding notional overflow")?;
         let (paid, residual) = rate_amount(value, rate_millibp, self.contract.money_decimals)?;
-        self.ledger.cash_event(id.into(), -paid, -residual)?;
-        self.funding_atoms -= paid;
-        Ok((-paid, -residual))
+        let cash_delta = paid.checked_neg().ok_or("funding cash delta overflow")?;
+        let residual_delta = residual.checked_neg().ok_or("funding residual overflow")?;
+        let funding_atoms = self
+            .funding_atoms
+            .checked_sub(paid)
+            .ok_or("funding total overflow")?;
+        self.ledger
+            .cash_event(id.into(), cash_delta, residual_delta)?;
+        self.funding_atoms = funding_atoms;
+        Ok((cash_delta, residual_delta))
     }
 
     /// Wealth if the position were closed now against `book`.
     pub fn executable_wealth(&self, book: &Book) -> Result<i128> {
         let exit = exit_value(book, &self.contract, &self.fees, self.position_lots())?;
-        Ok(self.economic_cash()? + exit.proceeds_atoms - exit.taker_fee_atoms)
+        self.economic_cash()?
+            .checked_add(exit.proceeds_atoms)
+            .and_then(|cash| cash.checked_sub(exit.taker_fee_atoms))
+            .ok_or_else(|| "executable wealth overflow".into())
     }
 
     /// Wealth range if the position were closed now against `book`, the
@@ -507,8 +609,10 @@ impl Account {
         let r = exit_range(book, &self.contract, &self.fees, self.position_lots(), x)?;
         let cash = self.economic_cash()?;
         Ok((
-            cash + r.low.net_atoms(),
-            cash + r.high.net_atoms(),
+            cash.checked_add(r.low.net_atoms()?)
+                .ok_or("low executable wealth overflow")?,
+            cash.checked_add(r.high.net_atoms()?)
+                .ok_or("high executable wealth overflow")?,
             r.extrapolated_lots,
         ))
     }
@@ -612,7 +716,14 @@ mod tests {
             lots: 2,
             per_ticks: 4,
         };
-        assert_eq!((x.offset(1), x.offset(2), x.offset(3)), (1, 3, 5));
+        assert_eq!(
+            (
+                x.offset(1).unwrap(),
+                x.offset(2).unwrap(),
+                x.offset(3).unwrap()
+            ),
+            (1, 3, 5)
+        );
         let n = |p, q| c.notional(p, q).unwrap();
         let up = |v: i128| {
             let (f, r) = rate_amount(v, 4_000, 6).unwrap();
@@ -632,16 +743,16 @@ mod tests {
         let high = n(99, 2) + n(97, 5) + n(96, 3);
         assert_eq!(r.high.proceeds_atoms, high);
         assert_eq!(r.high.taker_fee_atoms, down(high));
-        assert!(r.low.net_atoms() < r.high.net_atoms());
+        assert!(r.low.net_atoms().unwrap() < r.high.net_atoms().unwrap());
         // Below the mid-price value of the whole position, fee or not.
-        assert!(r.low.net_atoms() < n(100, 10) - up(n(100, 10)));
+        assert!(r.low.net_atoms().unwrap() < n(100, 10) - up(n(100, 10)));
         // Short 8: 5 visible at 101, 3 beyond from 101 + 4 = 105: 106, 108, 110.
         let s = exit_range(&b, &c, &fees, -8, &x).unwrap();
         let cost = n(101, 5) + n(106, 1) + n(108, 1) + n(110, 1);
         assert_eq!(s.low.proceeds_atoms, -cost);
         assert_eq!(s.low.taker_fee_atoms, up(cost));
         assert_eq!(s.high.proceeds_atoms, -(n(101, 5) + n(102, 3)));
-        assert!(s.low.net_atoms() < s.high.net_atoms());
+        assert!(s.low.net_atoms().unwrap() < s.high.net_atoms().unwrap());
         // Within the visible depth: both are the executable value.
         for q in [4, -3, 0] {
             let r = exit_range(&b, &c, &fees, q, &x).unwrap();
@@ -651,7 +762,7 @@ mod tests {
         // A thinner density prices the extrapolated lots lower.
         let thin = DepthExtrapolation { lots: 1, ..x };
         let t = exit_range(&b, &c, &fees, 10, &thin).unwrap();
-        assert!(t.low.net_atoms() < r.low.net_atoms());
+        assert!(t.low.net_atoms().unwrap() < r.low.net_atoms().unwrap());
         assert!(exit_range(&b, &c, &fees, 10, &DepthExtrapolation { lots: 0, ..x }).is_err());
     }
 
@@ -717,9 +828,14 @@ mod tests {
             let mut curve = b.clone();
             let mut open = b.clone();
             for j in 1..=extra {
-                add(&mut curve, Owner::External, start + away * x.offset(j), 1);
+                add(
+                    &mut curve,
+                    Owner::External,
+                    start + away * x.offset(j).unwrap(),
+                    1,
+                );
                 // Anywhere from one tick beyond the window to the curve.
-                let off = pick(x.offset(j) + 1);
+                let off = pick(x.offset(j).unwrap() + 1);
                 add(&mut open, Owner::External, start + away * off, 1);
             }
             // More liquidity than the assumption needs changes nothing worse.
@@ -727,17 +843,24 @@ mod tests {
             let on_curve = exit_value(&curve, &c, &fees, position).unwrap();
             assert_eq!(on_curve, r.low, "case {case}");
             let real = exit_value(&open, &c, &fees, position).unwrap();
-            assert!(r.low.net_atoms() <= real.net_atoms(), "case {case}");
-            assert!(real.net_atoms() <= r.high.net_atoms(), "case {case}");
+            assert!(
+                r.low.net_atoms().unwrap() <= real.net_atoms().unwrap(),
+                "case {case}"
+            );
+            assert!(
+                real.net_atoms().unwrap() <= r.high.net_atoms().unwrap(),
+                "case {case}"
+            );
             strictly_inside += usize::from(
-                r.low.net_atoms() < real.net_atoms() && real.net_atoms() < r.high.net_atoms(),
+                r.low.net_atoms().unwrap() < real.net_atoms().unwrap()
+                    && real.net_atoms().unwrap() < r.high.net_atoms().unwrap(),
             );
             // Never better than the mid of the visible touch, fee or not.
             let mid_value = c.notional(best, q).unwrap();
             if long {
-                assert!(r.high.net_atoms() < mid_value);
+                assert!(r.high.net_atoms().unwrap() < mid_value);
             } else {
-                assert!(r.high.net_atoms() < -mid_value);
+                assert!(r.high.net_atoms().unwrap() < -mid_value);
             }
         }
         assert!(strictly_inside > 100, "{strictly_inside}");
