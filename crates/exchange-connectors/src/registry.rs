@@ -1,8 +1,8 @@
-//! Adapter registry: selects the venue implementation by config key.
+//! Adapter registry: resolves the Binance implementation selected by config.
 //!
-//! `default_registry()` builds in Binance. Third adapters register
-//! themselves without touching core logic. The registry contains no
-//! venue-name branches for auth/endpoint/parsing/order semantics.
+//! The default production registry contains Binance only. The registry keeps
+//! wire and transport details behind the connector interface; Core never
+//! branches on Binance protocol names.
 
 use crate::adapter::ExecutionAdapter;
 use crate::adapters::binance::BinanceAdapter;
@@ -38,7 +38,7 @@ impl AdapterRegistry {
     }
 
     /// Shared worker entry for live and fixture implementations. A configured
-    /// key must resolve exactly; unknown keys never fall back to another venue.
+    /// key must resolve exactly; unknown keys never fall back to a default.
     pub fn run_stream(
         &self,
         key: &str,

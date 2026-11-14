@@ -1,6 +1,6 @@
 //! Binance USD-M account snapshots for linear, single-market accounting.
 //! Multi-collateral FX, hedge mode, external positions and inexact conversion
-//! fail closed instead of inheriting another venue's account assumptions.
+//! fail closed instead of inheriting unproven account-mode assumptions.
 use crate::{Result, decimal, execution::Binding, hash};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
