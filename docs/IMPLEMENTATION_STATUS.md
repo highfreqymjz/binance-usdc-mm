@@ -30,6 +30,7 @@
 - `recording::generate` 不再复制未消费的初始 L3 venue 和事件带；`maximum_bytes` 现在限制实际产生的 Binance public/market 记录，不把不可消费的临时事件带算作输出。
 - 本次静态审查发现并修复 `mm-sim::production_replay` 中虚拟时钟推进、安全退出期限、私有 keepalive 截止比较及 Core 命令 ID 生成的边界问题：危险加法现在使用 checked arithmetic，无法表示的虚拟时间/ID 显式失败，keepalive 比较使用饱和截止值。仅执行 `cargo fmt --all -- --check` 和 `cargo check --workspace --all-features --bins`，两者通过；未运行测试。该修复不构成时钟/ID 边界运行验收。
 - 录制接线审计修复 receive-time 单调戳、连接切换/断连/快照/gap 传播和聚合成交 ID 邻接的溢出边界；生成市场 Binance wall timestamp 溢出时显式失败，不再饱和成相同的最大时间。`cargo fmt --all -- --check`、`cargo check --workspace --all-features --bins`、`git diff --check` 通过；未运行测试。
+- 生成市场帧由本地控制的 generator 创建，`production_replay::feed_generated_stream` 不再把 Session 解码/应用拒绝记入报告后继续；拒绝现在使整次生成回放失败。录制的外部历史帧仍按逐帧拒绝统计。编译和格式检查通过，未运行测试。
 - 静态检查不代表模型校准、联合转移误差、隐藏队列、真实账户闭环或目标主机部署已验收。
 
 ## 收敛状态

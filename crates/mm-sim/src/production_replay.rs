@@ -1509,7 +1509,6 @@ fn feed_generated_stream(
     execution: &mut crate::l3_execution::L3Execution,
     clock: &mut Clock,
     commands: &mut BTreeMap<String, u64>,
-    refused: &mut BTreeMap<String, u64>,
     bytes: &[u8],
     source: &str,
     start_ns: u64,
@@ -1523,9 +1522,12 @@ fn feed_generated_stream(
             .last_continuous
             .as_ref()
             .map(|l| l.now_ns);
-        if let Err(e) = state.session.public_at(&mut state.engine, &raw, now, now) {
-            count(refused, &format!("{source}: {e}"));
-        }
+        state
+            .session
+            .public_at(&mut state.engine, &raw, now, now)
+            .map_err(|error| {
+                format!("generated {source} frame rejected by production Session: {error}")
+            })?;
         let after = state
             .engine
             .state()
@@ -1643,7 +1645,6 @@ fn drain_generated_tail(
     market: &mut crate::recording::GeneratedMarket,
     clock: &mut Clock,
     commands: &mut BTreeMap<String, u64>,
-    refused: &mut BTreeMap<String, u64>,
     public_records: &mut u64,
     market_records: &mut u64,
     start_ns: u64,
@@ -1686,7 +1687,6 @@ fn drain_generated_tail(
                 execution,
                 clock,
                 commands,
-                refused,
                 &depth,
                 "public_shutdown",
                 start_ns,
@@ -1699,7 +1699,6 @@ fn drain_generated_tail(
                 execution,
                 clock,
                 commands,
-                refused,
                 &own_trades,
                 "market_shutdown",
                 start_ns,
@@ -1989,7 +1988,6 @@ pub fn run_generated(
     let mut execution = crate::l3_execution::L3Execution::new(contract, &options, initial_cash)?;
     let mut clock = Clock { now: 0 };
     let mut commands = BTreeMap::new();
-    let mut refused = BTreeMap::new();
     let mut public_bytes = Vec::new();
     let mut market_bytes = Vec::new();
     let start_ns = generated_spec.warmup_ns;
@@ -2003,7 +2001,6 @@ pub fn run_generated(
         &mut execution,
         &mut clock,
         &mut commands,
-        &mut refused,
         &initial_public,
         "public",
         start_ns,
@@ -2013,7 +2010,6 @@ pub fn run_generated(
         &mut execution,
         &mut clock,
         &mut commands,
-        &mut refused,
         &initial_market,
         "market",
         start_ns,
@@ -2033,7 +2029,6 @@ pub fn run_generated(
                 &mut execution,
                 &mut clock,
                 &mut commands,
-                &mut refused,
                 &event.public,
                 "public",
                 start_ns,
@@ -2043,7 +2038,6 @@ pub fn run_generated(
                 &mut execution,
                 &mut clock,
                 &mut commands,
-                &mut refused,
                 &event.market,
                 "market",
                 start_ns,
@@ -2070,7 +2064,6 @@ pub fn run_generated(
                 &mut execution,
                 &mut clock,
                 &mut commands,
-                &mut refused,
                 &depth,
                 "public",
                 start_ns,
@@ -2084,7 +2077,6 @@ pub fn run_generated(
                 &mut execution,
                 &mut clock,
                 &mut commands,
-                &mut refused,
                 &own_trades,
                 "market",
                 start_ns,
@@ -2109,7 +2101,6 @@ pub fn run_generated(
         &mut market,
         &mut clock,
         &mut commands,
-        &mut refused,
         &mut public_records,
         &mut market_records,
         start_ns,
@@ -2166,7 +2157,7 @@ pub fn run_generated(
         runs: vec![report],
         paired: vec![],
         reader: Default::default(),
-        market_refused: refused,
+        market_refused: BTreeMap::new(),
         assumptions: vec![
             "generated market and own orders share one L3 price-time matching book; public L2 is delivered through the production Session and Core".into(),
             "private receipts and fills are scheduled after configured report latency and enter Core through Session::canonical".into(),
