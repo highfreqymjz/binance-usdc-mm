@@ -1,5 +1,6 @@
-//! Independent process takeover. Fences the old owner before copying its WAL;
-//! emergency storage is separate and the resulting driver cannot post or amend.
+//! Independent process takeover. Fences the old owner before forking its WAL;
+//! a restarted watchdog resumes its emergency WAL, and its driver cannot post
+//! or amend.
 use crate::{
     Result,
     daemon::{ConfigFile, Report},
@@ -57,6 +58,18 @@ fn run_until(
     {
         return Err("watchdog requires bounded independent emergency storage".into());
     }
+    let emergency_core_exists = emergency_wal
+        .try_exists()
+        .map_err(|e| format!("inspect emergency core WAL: {e}"))?;
+    let emergency_evidence_exists = emergency_evidence
+        .try_exists()
+        .map_err(|e| format!("inspect emergency evidence WAL: {e}"))?;
+    if emergency_core_exists != emergency_evidence_exists {
+        return Err(
+            "incomplete watchdog state: emergency core/evidence WALs must both exist".into(),
+        );
+    }
+    let resume_emergency = emergency_core_exists;
     let execution = config
         .execution
         .as_mut()
@@ -105,38 +118,55 @@ fn run_until(
         std::thread::sleep(Duration::from_millis(100));
     };
     let mut last_renew = Instant::now();
-    let (mut engine, source_torn_tail) = Engine::fork_recovery_with_policy(
-        &config.core_wal,
-        &emergency_wal,
-        config.maximum_record_bytes,
-        maximum_source_records,
-        config.wal_tail_policy,
-        || {
-            if last_renew.elapsed().as_nanos() >= u128::from(lease_ns / 3) {
-                authority.renew(&owner, term, &clock.fencing_sample()?, lease_ns)?;
-                last_renew = Instant::now();
-            }
-            Ok(())
-        },
-    )?;
-    if let Some(tail) = &source_torn_tail {
-        eprintln!(
-            "watchdog fork left out a torn source tail: {}",
-            serde_json::to_string(tail).map_err(|e| e.to_string())?
-        );
-    }
-    config.binding.bind_engine(&mut engine)?;
-    drop(engine);
+    let source_torn_tail = if resume_emergency {
+        // A prior watchdog may have already taken over and recorded emergency
+        // actions. Resume that independent ledger after acquiring a fresh
+        // fencing term; never fork the stale primary over it or resend its
+        // unresolved commands as new intents.
+        let resumed = Engine::resume_report(
+            &emergency_wal,
+            config.maximum_record_bytes,
+            config.wal_tail_policy,
+        )?;
+        config.binding.check_state(resumed.engine.state())?;
+        None
+    } else {
+        let (mut engine, torn_tail) = Engine::fork_recovery_with_policy(
+            &config.core_wal,
+            &emergency_wal,
+            config.maximum_record_bytes,
+            maximum_source_records,
+            config.wal_tail_policy,
+            || {
+                if last_renew.elapsed().as_nanos() >= u128::from(lease_ns / 3) {
+                    authority.renew(&owner, term, &clock.fencing_sample()?, lease_ns)?;
+                    last_renew = Instant::now();
+                }
+                Ok(())
+            },
+        )?;
+        if let Some(tail) = &torn_tail {
+            eprintln!(
+                "watchdog fork left out a torn source tail: {}",
+                serde_json::to_string(tail).map_err(|e| e.to_string())?
+            );
+        }
+        config.binding.bind_engine(&mut engine)?;
+        drop(engine);
+        torn_tail
+    };
     config.stop_file = emergency_wal.with_extension("stop");
     config.core_wal = emergency_wal;
     config.evidence_wal = emergency_evidence;
     config.control_socket = None;
     // The emergency evidence log is initialized independently, with its own
     // binding proof. It cannot overwrite or truncate the primary raw journal.
-    let mut evidence =
-        mm_core::journal::Journal::create(&config.evidence_wal, config.maximum_record_bytes)?;
-    evidence.append(&serde_json::json!({"Initialize":{"binding_hash":mm_core::joint::controller::fingerprint(&config.binding)?}}))?;
-    drop(evidence);
+    if !resume_emergency {
+        let mut evidence =
+            mm_core::journal::Journal::create(&config.evidence_wal, config.maximum_record_bytes)?;
+        evidence.append(&serde_json::json!({"Initialize":{"binding_hash":mm_core::joint::controller::fingerprint(&config.binding)?}}))?;
+        drop(evidence);
+    }
     let remaining = duration.map(|d| d.saturating_sub(started.elapsed()));
     let report = crate::daemon::run_claimed(config, true, remaining, Some(term))?;
     Ok(Outcome {
