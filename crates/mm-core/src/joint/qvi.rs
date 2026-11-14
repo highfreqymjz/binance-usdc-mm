@@ -1808,7 +1808,7 @@ pub fn solve(
                         // unsupported node does.
                         let stencil = match domain.weights(&destination) {
                             Ok(stencil) => stencil,
-                            Err(e) if e.to_string() == "continuous state outside value support" => {
+                            Err(e) if *e == *"continuous state outside value support" => {
                                 mass += probability;
                                 supported_outcomes = false;
                                 continue;
