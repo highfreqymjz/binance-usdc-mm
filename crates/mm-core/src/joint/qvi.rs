@@ -2272,7 +2272,19 @@ impl Mesh<'_> {
                             {
                                 return Err("invalid intervention outcome".into());
                             }
-                            let stencil = domain.stencil(&destination)?;
+                            // An outcome outside the value support (a post
+                            // behind the touch from the top of the edge
+                            // axis) is not an action at this node, as an
+                            // unsupported flow is not in the step-size rule.
+                            let stencil = match domain.stencil(&destination) {
+                                Ok(stencil) => stencil,
+                                Err(e) if *e == *"continuous state outside value support" => {
+                                    mass += probability;
+                                    supported_outcomes = false;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
                             if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
                                 return Err("instantaneous control cycle or missing \
                                             resource-state augmentation"

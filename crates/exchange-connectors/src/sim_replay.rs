@@ -42,6 +42,7 @@ use crate::{
     observation_bridge::ModelRelease,
     session::Session,
 };
+use mm_core::joint::parametric::{OrderPending, SideState};
 use mm_core::{
     engine::{AccountHealth, CommandStatus, Config, Engine, Event, Receipt, Work},
     input::{Fact, Frame},
@@ -49,6 +50,7 @@ use mm_core::{
     request_budget::{CounterSnapshot, TimeRange},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Where an own order stands in its level's queue.
@@ -81,12 +83,29 @@ pub struct Options {
     pub bootstrap_block_lengths: Vec<usize>,
     pub seed: u64,
     pub queues: Vec<QueueBound>,
+    /// Keep every recorded event line (`RunReport::events_log`).
+    #[serde(default)]
+    pub log_events: bool,
     /// Hypothetical, not part of the release: also run the release with
     /// this outage contract (`ModelRelease::recovery`), so that a state
     /// outside the value support withdraws quotes and rewarms instead of
     /// latching a model fault for the rest of the run.
     #[serde(default)]
     pub release_recovery: Option<mm_core::contracts::ModelRecovery>,
+    /// Diagnostic only (the structural error estimate), never a gate: at
+    /// every release decision, each post candidate of the decided state is
+    /// also simulated on its own copy of the venue under the run's queue
+    /// bound, without reaching the kernel; at the next decision its
+    /// marked wealth change plus the model value of the state it would
+    /// have reached is compared with the candidate's model value Q̂
+    /// (`counterfactual` in the release report). A counterfactual
+    /// estimate, not own-fill evidence.
+    #[serde(default)]
+    pub counterfactual_diagnostic: bool,
+    /// The release's value horizon (template `numerical.end - start`):
+    /// the bound accumulates one review's residual over it.
+    #[serde(default)]
+    pub counterfactual_horizon_seconds: f64,
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
@@ -124,8 +143,8 @@ impl Money {
             - i32::from(u.price_decimals)
             - i32::from(u.quantity_decimals);
         let (mut num, mut den) = (
-            i128::from(contract.multiplier_numerator),
-            i128::from(contract.multiplier_denominator),
+            contract.multiplier_numerator,
+            contract.multiplier_denominator,
         );
         if e >= 0 {
             num *= 10i128.pow(e as u32);
@@ -216,6 +235,12 @@ struct Venue {
     taker_fills: u64,
     volume: i64,
     rejected_posts: u64,
+    /// Running sha256 over every command, report and decision of the run
+    /// in order (`record`): two runs of the same artifact, inputs, options
+    /// and seed must agree; the event logs locate the first divergence.
+    digest: Sha256,
+    events: u64,
+    log: Option<Vec<String>>,
 }
 impl Venue {
     fn new(queue: QueueBound, money: Money, options: &Options) -> Self {
@@ -240,13 +265,25 @@ impl Venue {
             taker_fills: 0,
             volume: 0,
             rejected_posts: 0,
+            digest: Sha256::new(),
+            events: 0,
+            log: options.log_events.then(Vec::new),
         }
     }
     fn next(&mut self) -> u64 {
         self.seq += 1;
         self.seq
     }
+    fn record(&mut self, line: String) {
+        self.digest.update(line.as_bytes());
+        self.digest.update(b"\n");
+        self.events += 1;
+        if let Some(log) = &mut self.log {
+            log.push(line);
+        }
+    }
     fn submit(&mut self, now: u64, arrival: Arrival) {
+        self.record(format!("{now} submit {arrival:?}"));
         let delay = match arrival {
             Arrival::Cancel { .. } => self.cancel_ns,
             _ => self.place_ns,
@@ -255,6 +292,7 @@ impl Venue {
         self.arrivals.insert(k, arrival);
     }
     fn report(&mut self, at: u64, report: Report) {
+        self.record(format!("{} report {report:?}", at + self.report_ns));
         let k = (at + self.report_ns, self.next());
         self.reports.insert(k, report);
     }
@@ -543,6 +581,68 @@ impl Venue {
     }
 }
 
+fn counterfactual_summary(
+    diag: &Diagnostic,
+    start: u64,
+    options: &Options,
+    horizon: f64,
+) -> Counterfactual {
+    let n = diag.residuals.len();
+    let mut out = Counterfactual {
+        residuals: n,
+        unsupported: diag.unsupported,
+        horizon_seconds: horizon,
+        ..Default::default()
+    };
+    if n == 0 {
+        return out;
+    }
+    out.mean_residual_money = diag.residuals.iter().map(|r| r.1).sum::<f64>() / n as f64;
+    out.mean_review_seconds = diag.residuals.iter().map(|r| r.3).sum::<f64>() / n as f64;
+    for side in [1i8, -1] {
+        let v: Vec<f64> = diag
+            .residuals
+            .iter()
+            .filter(|r| r.2 == side)
+            .map(|r| r.1)
+            .collect();
+        if !v.is_empty() {
+            out.mean_residual_by_side.insert(
+                if side > 0 { "bid" } else { "ask" }.into(),
+                v.iter().sum::<f64>() / v.len() as f64,
+            );
+        }
+    }
+    let block = options.block_ms * 1_000_000;
+    let mut blocks: BTreeMap<u64, (f64, usize)> = BTreeMap::new();
+    for r in &diag.residuals {
+        let e = blocks.entry((r.0 - start) / block).or_default();
+        e.0 += r.1;
+        e.1 += 1;
+    }
+    let means: Vec<f64> = blocks.values().map(|(s, c)| s / *c as f64).collect();
+    let mut widest: Option<f64> = None;
+    for &l in &options.bootstrap_block_lengths {
+        if let Some((lo, hi)) = crate::passive_replay::circular_block_bootstrap_95(
+            &means,
+            l,
+            options.bootstrap,
+            options.seed,
+        ) {
+            let q = lo.abs().max(hi.abs());
+            out.upper_abs_mean_by_block_length.insert(l, q);
+            widest = Some(widest.map_or(q, |w: f64| w.max(q)));
+        }
+    }
+    if let Some(w) = widest
+        && out.mean_review_seconds > 0.0
+        && horizon > 0.0
+    {
+        out.bound_money = Some(w * (horizon / out.mean_review_seconds).max(1.0));
+    }
+    out
+}
+
 /// Twice the mid of a valid book.
 fn mid2(book: &mm_core::facts::Book) -> Option<i64> {
     if book.invalid.is_some() {
@@ -614,6 +714,10 @@ pub struct RunReport {
     pub blocks: Vec<f64>,
     pub commands: BTreeMap<String, u64>,
     pub release: Option<ReleaseRun>,
+    pub events: u64,
+    pub event_digest: String,
+    #[serde(skip)]
+    pub events_log: Vec<String>,
 }
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ReleaseRun {
@@ -630,6 +734,7 @@ pub struct ReleaseRun {
     pub fault_after_s: Option<f64>,
     pub model_outages: u64,
     pub recovery: Option<mm_core::contracts::ModelRecovery>,
+    pub counterfactual: Option<Counterfactual>,
     pub refused: BTreeMap<String, u64>,
 }
 
@@ -710,6 +815,39 @@ struct ReleaseState {
     facts_version: u64,
     stats: ReleaseRun,
     private_transport_ns: u64,
+    diagnostic: Option<Diagnostic>,
+}
+/// One candidate simulated from one decision to the next.
+struct Branch {
+    side: i8,
+    venue: Venue,
+    q_hat: f64,
+    opened_ns: u64,
+}
+/// State of the counterfactual diagnostic of one release run.
+struct Diagnostic {
+    queue: QueueBound,
+    money: Money,
+    options: Options,
+    branches: Vec<Branch>,
+    /// (receive ns at the next decision, residual money, side, seconds).
+    residuals: Vec<(u64, f64, i8, f64)>,
+    unsupported: u64,
+}
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Counterfactual {
+    pub residuals: usize,
+    pub unsupported: u64,
+    pub mean_residual_money: f64,
+    pub mean_review_seconds: f64,
+    pub mean_residual_by_side: BTreeMap<String, f64>,
+    /// 97.5 % upper quantile of |block mean residual| (60 s blocks,
+    /// circular block bootstrap), by block length.
+    pub upper_abs_mean_by_block_length: BTreeMap<usize, f64>,
+    /// horizon / mean review interval x the widest upper quantile: the
+    /// residual of one review accumulated over the value horizon.
+    pub bound_money: Option<f64>,
+    pub horizon_seconds: f64,
 }
 mod tempdir {
     pub struct Dir(pub std::path::PathBuf);
@@ -760,6 +898,7 @@ impl ReleaseState {
             facts_version: 0,
             stats: ReleaseRun::default(),
             private_transport_ns: 0,
+            diagnostic: None,
         })
     }
     fn accounting(now: u64) -> TimeRange {
@@ -879,6 +1018,164 @@ impl ReleaseState {
             .copied()
             .unwrap_or(0)
             + 1
+    }
+    /// Closes the branches opened at the previous decision against the
+    /// state just decided, then opens one branch per post candidate.
+    fn diagnose(&mut self, now: u64) {
+        let Some(diag) = &mut self.diagnostic else {
+            return;
+        };
+        let state = self.engine.state();
+        let (Some(artifact), Some(last), Some(mark)) = (
+            state.continuous.as_deref(),
+            state.last_continuous.as_ref(),
+            state.official_mark.as_ref(),
+        ) else {
+            return;
+        };
+        let units = state.config.contract.units();
+        let (lot, tick) = (units.lot, units.tick);
+        let usdc = 10f64.powi(i32::from(state.config.contract.money_decimals));
+        let decision = &last.decision;
+        let version = &artifact.value.model_version;
+        // Receding horizon: every decision is valued at the release's fixed
+        // value time, not at the kernel clock.
+        let value_time = artifact
+            .clock
+            .as_ref()
+            .map_or(decision.time, |c| c.decision_time);
+        let Some(modes) = artifact
+            .execution
+            .as_ref()
+            .and_then(|e| e.catalog.as_ref())
+            .and_then(|c| c.modes(lot).ok())
+        else {
+            return;
+        };
+        let actual = &decision.state;
+        for b in std::mem::take(&mut diag.branches) {
+            let pending = !b.venue.arrivals.is_empty() || b.venue.reports.keys().any(|k| k.0 > now);
+            let resting = b.venue.resting.first();
+            let filled = b.venue.position / lot;
+            let (inventory, side_state, edge) = if pending {
+                let price_edge = resting.map(|r| {
+                    let e = (mark.price_atoms - r.price) as f64 / tick as f64;
+                    if b.side > 0 { e } else { -e }
+                });
+                (
+                    0,
+                    SideState::Order {
+                        total_lots: 1,
+                        filled_lots: 0,
+                        pending: OrderPending::Place(mm_core::engine::CommandStatus::Attempted),
+                    },
+                    price_edge,
+                )
+            } else if let Some(r) = resting {
+                let e = (mark.price_atoms - r.price) as f64 / tick as f64;
+                (
+                    0,
+                    SideState::Order {
+                        total_lots: 1,
+                        filled_lots: 0,
+                        pending: OrderPending::Resting,
+                    },
+                    Some(if b.side > 0 { e } else { -e }),
+                )
+            } else {
+                (filled, SideState::Empty, None)
+            };
+            let base = &modes[actual.mode.min(modes.len() - 1)];
+            let sides: Vec<(i8, SideState)> = base
+                .sides
+                .iter()
+                .map(|(s, x)| (*s, if *s == b.side { side_state } else { *x }))
+                .collect();
+            let Some(mode) = modes.iter().position(|m| {
+                m.inventory_lots == base.inventory_lots + inventory && m.sides == sides
+            }) else {
+                diag.unsupported += 1;
+                continue;
+            };
+            let mut coordinates = actual.coordinates.clone();
+            if let Some(e) = edge {
+                coordinates[if b.side > 0 { 0 } else { 1 }] = e;
+            }
+            let reached = mm_core::joint::qvi::State { mode, coordinates };
+            let Ok(v) = artifact.value.value(value_time, &reached, version) else {
+                diag.unsupported += 1;
+                continue;
+            };
+            let wealth = (b.venue.cash + diag.money.notional(mark.price_atoms, b.venue.position))
+                as f64
+                / usdc;
+            diag.residuals.push((
+                now,
+                wealth + v - b.q_hat,
+                b.side,
+                (now - b.opened_ns) as f64 * 1e-9,
+            ));
+        }
+        let Some(mode) = artifact.model.modes.get(actual.mode) else {
+            return;
+        };
+        for intervention in mode
+            .interventions
+            .iter()
+            .filter(|i| i.id.starts_with("post"))
+        {
+            let side = if intervention.id.contains("bid") {
+                1i8
+            } else {
+                -1
+            };
+            let reset = &intervention.reset;
+            let coordinates = actual
+                .coordinates
+                .iter()
+                .zip(&reset.scale)
+                .zip(&reset.shift)
+                .map(|((x, a), b)| x * a + b)
+                .collect();
+            let destination = mm_core::joint::qvi::State {
+                mode: reset.mode,
+                coordinates,
+            };
+            let q_hat = match artifact.value.value(value_time, &destination, version) {
+                Ok(v) => v,
+                Err(e) => {
+                    diag.unsupported += 1;
+                    if diag.unsupported <= 3 {
+                        eprintln!("counterfactual Q: {e} at {destination:?} time {value_time}");
+                    }
+                    continue;
+                }
+            };
+            let touch = if side > 0 {
+                state.book.bids.last_key_value()
+            } else {
+                state.book.asks.first_key_value()
+            };
+            let Some((&price, _)) = touch else { continue };
+            let mut venue = Venue::new(diag.queue, diag.money, &diag.options);
+            venue.log = None;
+            venue.submit(
+                now,
+                Arrival::Post {
+                    command_id: 1,
+                    order_id: 1,
+                    side,
+                    price,
+                    total: lot,
+                },
+            );
+            diag.branches.push(Branch {
+                side,
+                venue,
+                q_hat,
+                opened_ns: now,
+            });
+        }
     }
     fn note_decision(&mut self) {
         if let Some(last) = &self.engine.state().last_continuous {
@@ -1069,6 +1366,13 @@ fn service(
                 if before != after {
                     r.stats.decisions += 1;
                     r.note_decision();
+                    r.diagnose(now);
+                    if let Some(l) = &r.engine.state().last_continuous {
+                        venue.record(format!(
+                            "{} decide {:?} value {:e}",
+                            l.now_ns, l.decision.choice, l.decision.value
+                        ));
+                    }
                 }
             }
             _ => return Ok(()),
@@ -1099,8 +1403,7 @@ fn deliver_release(
     until: u64,
     commands: &mut BTreeMap<String, u64>,
 ) -> Result<()> {
-    loop {
-        let Some(t) = venue.next_event() else { break };
+    while let Some(t) = venue.next_event() {
         if t > until {
             break;
         }
@@ -1145,8 +1448,7 @@ fn deliver_release(
 }
 
 fn deliver_fixed(f: &mut Fixed, venue: &mut Venue, book: &mm_core::facts::Book, until: u64) {
-    loop {
-        let Some(t) = venue.next_event() else { break };
+    while let Some(t) = venue.next_event() {
         if t > until {
             break;
         }
@@ -1251,6 +1553,10 @@ pub struct Report_ {
     pub reader: crate::binance_recording::ReaderReport,
     pub market_refused: BTreeMap<String, u64>,
     pub assumptions: Vec<String>,
+    /// FINAL_SYSTEM_DESIGN 2.3: a recording replayed with another
+    /// strategy's commands; its queue positions and fills are
+    /// counterfactual estimates, not the recorded run's.
+    pub mode: String,
 }
 pub type SimReport = Report_;
 
@@ -1318,6 +1624,16 @@ pub fn run(
                     &scratch.join(format!("release-{i}-{j}")),
                 )?;
                 state.stats.recovery = recovery;
+                if options.counterfactual_diagnostic {
+                    state.diagnostic = Some(Diagnostic {
+                        queue,
+                        money,
+                        options: options.clone(),
+                        branches: vec![],
+                        residuals: vec![],
+                        unsupported: 0,
+                    });
+                }
                 runs.push(Run {
                     name: name.into(),
                     venue: Venue::new(queue, money, &options),
@@ -1420,6 +1736,13 @@ pub fn run(
                             if before != after {
                                 r.stats.decisions += 1;
                                 r.note_decision();
+                                r.diagnose(now);
+                                if let Some(l) = &r.engine.state().last_continuous {
+                                    run.venue.record(format!(
+                                        "{} decide {:?} value {:e}",
+                                        l.now_ns, l.decision.choice, l.decision.value
+                                    ));
+                                }
                             }
                             if r.stats.fault_after_s.is_none()
                                 && r.engine.state().model_fault.is_some()
@@ -1431,6 +1754,15 @@ pub fn run(
                                 run.venue.trade(now, taker, price, q);
                             }
                             run.venue.cross(now, &own_book);
+                            if let Some(diag) = &mut r.diagnostic {
+                                for b in &mut diag.branches {
+                                    b.venue.arrive(now, &own_book);
+                                    if let Some((taker, price, q)) = trade {
+                                        b.venue.trade(now, taker, price, q);
+                                    }
+                                    b.venue.cross(now, &own_book);
+                                }
+                            }
                             clock.tick();
                             service(r, &mut run.venue, clock, &mut run.commands)?;
                             tracker.observe(t, &run.venue, mid2(&own_book), lot, usdc);
@@ -1512,6 +1844,11 @@ pub fn run(
                 stats.halts = state.halted.iter().cloned().collect();
                 stats.model_fault = state.model_fault.clone();
                 stats.model_outages = state.model_outages;
+                if let Some(diag) = &r.diagnostic {
+                    let horizon = options.counterfactual_horizon_seconds;
+                    stats.counterfactual =
+                        Some(counterfactual_summary(diag, start, &options, horizon));
+                }
                 Some(stats)
             }
             Kind::Fixed(_) => None,
@@ -1539,6 +1876,11 @@ pub fn run(
             blocks,
             commands: run.commands.clone(),
             release,
+            events: run.venue.events,
+            event_digest: mm_core::journal::hex(&<[u8; 32]>::from(
+                run.venue.digest.clone().finalize(),
+            )),
+            events_log: run.venue.log.take().unwrap_or_default(),
         });
     }
     // No trade: zero in every block, by construction.
@@ -1608,6 +1950,7 @@ pub fn run(
         paired,
         reader: reader.report.clone(),
         market_refused,
+        mode: "counterfactual: recorded public messages, simulated own execution; queue and fills are estimates".into(),
         assumptions: vec![
             "hypothetical own orders: no market impact; queue position bracketed by front/back".into(),
             "account health is supplied by the replay (equity = engine ledger wealth at the mark) whenever the scheduler asks and no command is in flight; deadman renewals are confirmed at once; one complete reconciliation of an empty account at the start".into(),
@@ -1660,6 +2003,9 @@ mod tests {
             seed: 1,
             queues: vec![QueueBound::Front],
             release_recovery: None,
+            log_events: false,
+            counterfactual_diagnostic: false,
+            counterfactual_horizon_seconds: 0.0,
         }
     }
     fn venue(queue: QueueBound) -> Venue {

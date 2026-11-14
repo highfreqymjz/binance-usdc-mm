@@ -287,3 +287,28 @@ driver 启动时测一次服务器时钟偏移（`GET /fapi/v1/time`），偏移
 - 恢复：锁存后，本次运行内不会解除，之后测量正常也不解除。重启后 driver 启动时重新测量（不合格就拒绝启动），通过后，该次运行的第一次完整对账清除这个 halt。
 
 私有流过载，或者公开流连续过载导致停机时，先按内核的紧急计划尽力撤单，再停机。撤单走 driver 已有的路径：发送前落盘、请求预算、fencing，总时长不超过一个 `timeout_ms`。没撤完的，交给交易所的 deadman。
+
+## 整个系统在录制上的闭环回放（`sim-replay`，SOLUSDC，2026-11-13 06 时）
+
+离线、反事实（设计 2.3）：录制的公开消息原样按本机接收时间进入生产 `Session` 和内核；内核装发布包自己决策；它准备的命令由模拟交易所在生产解码器重建的盘口上执行（挂单/撤单 50 ms、回报 20 ms；排在最前/最后两个界；post-only；撤单生效前仍可成交）；成交和回执作为规范私有帧经 `Session::canonical` 回到内核。所有做法同一个财富账户，收盘按最后有效盘口扫单并付 4 bp taker 费（输入），maker 0。账户健康、deadman 确认、开局对账由回放提供（报告 `assumptions`）。未经实网验证。
+
+```sh
+X="exchange-connectors --venue binance --environment live --symbol SOLUSDC --maximum-bytes 1073741824"
+# 估计（04–05 时，加 close_quantities [0.01]、close_support_ticks、extra_order_lots [1]）→ est / gate
+# export-training 两次（spec-edge: QuoteEdge×2+风险预算；spec-mark: MarkPrice）→ calibrate-edge-release → build-release（2717 s，峰值 3.2 GB）
+$X sim-replay --service service-SOLUSDC.json --release release.json --gate gate-SOLUSDC-back.json \
+  --options options.json --l2 bn-06.ndjson --market bnm-06.ndjson --output full-06.json --scratch scr --events ev.tsv
+```
+
+输入：bn-06 解压 sha256 `f9c5297f…`，bnm-06 `206c2f0e…`；release.json `65f65740…`（build.json `92125e67…`，est `9df8678f…`，gate `50ad876a…`，dataset-edge `fa3373ac…`）。单位 1 张（0.01 SOL），库存 ±1 张。1.00 h，492,443 条公开记录，59 个 60 s 块，回放用时 2238 s。
+
+| 做法 | 排队 | 挂单 / 成交 | 费用后净财富（USDC，含收盘） | 相对“不交易”每小时，95% 区间 |
+|---|---|---|---|---|
+| 发布包（按发布） | 两界 | 0 / 0 | 0 | 0 [0, 0] |
+| 发布包 + 假设的中断恢复合同 | 两界 | 0 / 0（86,653 次决策，全部“等待”） | 0 | 0 [0, 0] |
+| 固定价差挂一手 | 最前 | 5,075 / 2,587 | −0.0702 | −0.071 [−0.100, −0.050] |
+| 固定价差挂一手 | 最后 | 4,447 / 1,888 | −0.1332 | −0.135 [−0.175, −0.106] |
+
+- 发布包对固定价差：+0.071 [+0.050, +0.100]（最前）、+0.135 [+0.106, +0.175]（最后）每小时；靠的是不交易，不是赚钱。区间为循环块自助法，块长 1/5/10/20 取最宽。
+- 按发布的包 7.1 s 后遇到值函数支持域外的状态（edge 超出 [−4, 6]），包里没有中断恢复合同，模型故障锁存到结束。给它一个假设的恢复合同（预热 1 s、撤单 1 s，不是包的一部分），一小时内中断 105 次，其余时间都在决策，三项未知误差使门不新增风险，所以一次也没挂。
+- 同制品、同输入、同参数、同种子重跑，事件摘要（`event_digest`）和事件行（`--events`）逐字相同（在 60 万行切片上验证）。

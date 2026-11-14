@@ -292,6 +292,30 @@ enum Mode {
         output: PathBuf,
         #[arg(long)]
         report: PathBuf,
+        /// An error evidence file (`estimate-action-restriction`, ...):
+        /// its `term` is declared with its `bound_money`, the file's
+        /// sha256 as evidence. Repeatable.
+        #[arg(long)]
+        declared_error: Vec<PathBuf>,
+    },
+    /// Offline: the action restriction error of a two-sided quote-edge
+    /// release (`release_template::action_restriction`): the calibrated
+    /// model solved with posts also `--behind` ticks behind the touch,
+    /// against the released action set, on the release's grid. Writes the
+    /// evidence file `calibrate-edge-release --declared-error` reads.
+    EstimateActionRestriction {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        mark_dataset: PathBuf,
+        #[arg(long)]
+        estimate: PathBuf,
+        #[arg(long, default_value = "1")]
+        behind: Vec<i64>,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Offline: paired baselines on one record_l2.py recording (Kraken
     /// Futures `--l2`; Binance USD-M `--l2` bn and `--market` bnm):
@@ -359,6 +383,11 @@ enum Mode {
         /// Scratch directory (must not exist) for the replay kernels' journals.
         #[arg(long)]
         scratch: PathBuf,
+        /// New file: every run's commands, reports and decisions, one
+        /// line each (`run<TAB>queue<TAB>event`), to locate the first
+        /// divergence of two runs; sets `log_events`.
+        #[arg(long)]
+        events: Option<PathBuf>,
     },
     /// Offline: replay a public recording (an evidence WAL, or one
     /// record_l2.py source file as decompressed ndjson, `-` for stdin)
@@ -890,6 +919,30 @@ fn run() -> Result<()> {
                 }),
             )
         }
+        Mode::EstimateActionRestriction {
+            input,
+            dataset,
+            mark_dataset,
+            estimate,
+            behind,
+            output,
+        } => {
+            use exchange_connectors::release_template;
+            let input: release_template::TemplateInput =
+                serde_json::from_slice(&read_bounded(input, cli.maximum_bytes)?)
+                    .map_err(|e| e.to_string())?;
+            let read = |p: &PathBuf| std::fs::read(p).map_err(|e| e.to_string());
+            let mut evidence = release_template::action_restriction(
+                &input,
+                &read(dataset)?,
+                &read(mark_dataset)?,
+                &read(estimate)?,
+                behind,
+            )?;
+            evidence["command"] = serde_json::json!(std::env::args().collect::<Vec<_>>());
+            write_json(&mut create(output)?, &evidence)?;
+            write_json(&mut std::io::stdout().lock(), &evidence)
+        }
         Mode::CalibrateEdgeRelease {
             input,
             dataset,
@@ -897,12 +950,43 @@ fn run() -> Result<()> {
             estimate,
             output,
             report,
+            declared_error,
         } => {
             use exchange_connectors::release_template;
-            let input: release_template::TemplateInput =
+            let mut input: release_template::TemplateInput =
                 serde_json::from_slice(&read_bounded(input, cli.maximum_bytes)?)
                     .map_err(|e| e.to_string())?;
             let read = |p: &PathBuf| std::fs::read(p).map_err(|e| e.to_string());
+            for path in declared_error {
+                let bytes = read(path)?;
+                let evidence: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                let money = evidence["bound_money"]
+                    .as_f64()
+                    .ok_or("error evidence without bound_money")?;
+                let declared = mm_core::joint::compile::Estimate::Declared(
+                    mm_core::joint::compile::DeclaredBound {
+                        money,
+                        evidence_sha256: exchange_connectors::passive_replay::sha256_hex(&bytes),
+                        description: format!(
+                            "{}: {}",
+                            path.file_name()
+                                .map_or(String::new(), |n| n.to_string_lossy().into()),
+                            evidence["expansion"]
+                                .as_str()
+                                .or(evidence["description"].as_str())
+                                .unwrap_or("")
+                        ),
+                    },
+                );
+                let slot = match evidence["term"].as_str() {
+                    Some("action_restriction") => &mut input.errors.action_restriction,
+                    Some("belief_compression") => &mut input.errors.belief_compression,
+                    Some("structural") => &mut input.errors.structural,
+                    _ => return Err("error evidence names no declarable term".into()),
+                };
+                *slot = declared;
+            }
             let (build, fitted) = release_template::calibrate(
                 &input,
                 &read(dataset)?,
@@ -1052,6 +1136,7 @@ fn run() -> Result<()> {
             market,
             output,
             scratch,
+            events,
         } => {
             use exchange_connectors::{sim_replay, training_export as export};
             if cli.venue != Venue::Binance {
@@ -1067,9 +1152,10 @@ fn run() -> Result<()> {
             }
             let core: mm_core::engine::Config =
                 serde_json::from_value(service["core"].clone()).map_err(|e| e.to_string())?;
-            let options: sim_replay::Options =
+            let mut options: sim_replay::Options =
                 serde_json::from_slice(&read_bounded(options, cli.maximum_bytes)?)
                     .map_err(|e| e.to_string())?;
+            options.log_events |= events.is_some();
             let release_bytes = release
                 .as_ref()
                 .map(|p| std::fs::read(p).map_err(|e| e.to_string()))
@@ -1107,6 +1193,16 @@ fn run() -> Result<()> {
                 &cli.symbol,
                 scratch,
             )?;
+            if let Some(path) = events {
+                let mut out = std::io::BufWriter::new(create(path)?);
+                for run in &report.runs {
+                    for line in &run.events_log {
+                        writeln!(out, "{}\t{:?}\t{line}", run.strategy, run.queue)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                out.flush().map_err(|e| e.to_string())?;
+            }
             let inputs = vec![
                 public.finish(&l2.display().to_string()),
                 market_in.finish(&market.display().to_string()),
