@@ -1,7 +1,7 @@
 //! Kraken Futures `Authent` and challenge signing against the documentation
 //! (https://docs.kraken.com/api/docs/guides/futures-rest, "Authentication")
 //! and the one official known answer there is (kraken-cli's challenge test).
-//! See tests/fixtures/kraken/signing/README.md. There is no official Authent
+//! See archive/kraken/SOURCES.txt. There is no official Authent
 //! result value: the Authent vectors here are our own. Not verified against
 //! the real venue.
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,8 +17,8 @@ fn value(file: &str, name: &str) -> String {
         })
         .unwrap_or_else(|| panic!("fixture value {name}"))
 }
-const INPUTS: &str = include_str!("fixtures/kraken/signing/futures_rest_authent_inputs.txt");
-const CHALLENGE: &str = include_str!("fixtures/kraken/signing/kraken_cli_sign_challenge.txt");
+const INPUTS: &str = include_str!("../../../archive/kraken/protocol/signing/futures_rest_authent_inputs.txt");
+const CHALLENGE: &str = include_str!("../../../archive/kraken/protocol/signing/kraken_cli_sign_challenge.txt");
 
 /// Our own secret: base64 of the bytes 0..64.
 const SECRET: &[u8] =

@@ -56,7 +56,7 @@ fn service_config() -> crate::daemon::ConfigFile {
 }
 fn driver_config(dir: &std::path::Path) -> Config {
     let demo: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../examples/kraken-demo-execution.json"
+        "../../../../archive/kraken/examples/kraken-demo-execution.json"
     ))
     .unwrap();
     let mut config: Config = serde_json::from_value(demo["execution"].clone()).unwrap();

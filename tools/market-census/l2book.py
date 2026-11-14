@@ -1,22 +1,11 @@
 #!/usr/bin/env python3
 """Read record_l2.py output and rebuild books; conservative queue-position estimate.
 
-  python3 l2book.py report ~/Projects/kraken-census/l2/trial      # trial statistics (Markdown)
+  python3 l2book.py report ./data/l2
 
-Library use:
-
-  from l2book import iter_records, KFReplay, QueueEstimate, estimate_queue
-  rep = KFReplay(iter_records(root, "kf"), symbols={"PF_XBTUSD"})
-  for ev in rep:                       # time order of the recorded stream
-      if ev.kind == "delta" and rep.valid[ev.s]:
-          bids, asks = rep.books[ev.s].top(5)
-      elif ev.kind == "trade":
-          ...
-
-Kraken Futures book rebuild (docs: futures-websocket/book): ``book_snapshot`` holds the full
-book; each ``book`` message sets the ABSOLUTE quantity of one level (qty 0 removes it).
-``seq`` must rise by exactly 1 per product; after a jump, a reconnect or a resync the book
-is marked invalid and deltas are ignored until the next snapshot.
+For Binance snapshots and depth updates use BNReplay(iter_records(root, "bn")).
+The bm stream holds public trade and mark-price events. Replay preserves
+connection boundaries and invalidates the book on sequence gaps.
 
 Queue estimate assumptions (QueueEstimate) -- deliberately unfavourable to us:
   * Our order is hypothetical: it is not in the feed and does not change anyone's behaviour.
@@ -887,11 +876,11 @@ def _pct(v, qs=(0.01, 0.1, 0.5, 0.9, 0.99)):
     return ["%.1f" % v[min(len(v) - 1, int(q * len(v)))] for q in qs]
 
 
-LAG_KINDS = ("book", "trade", "heartbeat", "match")
+LAG_KINDS = ("depthUpdate", "aggTrade", "book", "trade", "heartbeat", "match")
 
 
 def report(root, out=sys.stdout, run=None):
-    srcs = [s for s in ("kf", "cb", "ks") if list_files(root, s, run)]
+    srcs = [s for s in ("bn", "bm", "kf", "cb", "ks") if list_files(root, s, run)]
     w = out.write
     w("# L2 trial report: %s%s\n\n" % (root, " (run %s)" % run if run else ""))
     w("| source | files | MB (gz) | messages | span s | msg/s | gaps | reconnects | lag reconnects | clock jumps | stalls | resyncs | rejected |\n")
@@ -920,7 +909,9 @@ def report(root, out=sys.stdout, run=None):
             w1 = rec["w"]
             msg = rec.get("r")
             if isinstance(msg, dict):
-                kinds[s][msg.get("feed") or msg.get("type") or msg.get("channel") or msg.get("event") or msg.get("method")] += 1
+                payload = msg.get("data")
+                kind = payload.get("e") if isinstance(payload, dict) else None
+                kinds[s][kind or msg.get("feed") or msg.get("type") or msg.get("channel") or msg.get("event") or msg.get("method")] += 1
                 for k, sym, ex in exchange_times(s, msg):
                     lat[s][k].append((rec["w"] - ex) / 1e6)
                     if k in LAG_KINDS:

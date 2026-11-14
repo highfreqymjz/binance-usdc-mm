@@ -293,7 +293,7 @@ mod tests {
     fn binding(venue: &str, fees: bool) -> Binding {
         let raw = match venue {
             "binance" => include_str!("../../../examples/binance-service.json"),
-            _ => include_str!("../../../examples/kraken-service.json"),
+            _ => include_str!("../../../archive/kraken/examples/kraken-service.json"),
         };
         let v: serde_json::Value = serde_json::from_str(raw).unwrap();
         let mut binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();

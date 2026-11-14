@@ -473,7 +473,7 @@ fn a_rotation_before_the_connection_is_ready_counts_against_the_budget() {
                 };
                 let frames = [
                     r#"{"event":"info","version":1}"#.to_owned(),
-                    include_str!("fixtures/kraken/book_subscribed.json")
+                    include_str!("../../../archive/kraken/protocol/book_subscribed.json")
                         .replace("PI_XBTUSD", "PF_XBTUSD"),
                 ];
                 for frame in frames {
@@ -481,7 +481,7 @@ fn a_rotation_before_the_connection_is_ready_counts_against_the_budget() {
                         return;
                     }
                 }
-                let heartbeat = include_str!("fixtures/kraken/heartbeat.json");
+                let heartbeat = include_str!("../../../archive/kraken/protocol/heartbeat.json");
                 for _ in 0..1000 {
                     if ws.write(Message::Text(heartbeat.into())).is_err() || ws.flush().is_err() {
                         return;

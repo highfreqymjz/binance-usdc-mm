@@ -160,7 +160,7 @@ mod tests {
         use mm_core::handoff::MonotonicClock;
         let t = tempfile::tempdir().unwrap();
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/kraken-demo-execution.json"))
+            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-demo-execution.json"))
                 .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();

@@ -13,7 +13,8 @@ fn root() -> std::path::PathBuf {
 }
 
 fn mkconfig(venue: &str, symbol: &str, instruments: &Path, out: &Path) -> daemon::ConfigFile {
-    let example = root().join(format!("examples/{venue}-shadow.json"));
+    let examples = if venue == "binance" { "examples" } else { "archive/kraken/examples" };
+    let example = root().join(examples).join(format!("{venue}-shadow.json"));
     let status = Command::new("python3")
         .arg("-I")
         .arg(root().join("deploy/bin/mm-mkconfig.py"))
@@ -36,7 +37,7 @@ fn mkconfig(venue: &str, symbol: &str, instruments: &Path, out: &Path) -> daemon
 #[test]
 fn kraken_configs_from_the_instruments_snapshot_pass_the_service_checks() {
     let t = tempfile::tempdir().unwrap();
-    let snapshot = root().join("deploy/tests/fixtures/kraken-instruments.json");
+    let snapshot = root().join("archive/kraken/deploy/kraken-instruments.json");
     let raw = std::fs::read(&snapshot).unwrap();
     for symbol in ["PF_XBTUSD", "PF_LINKUSD", "PF_ZECUSD"] {
         let config = mkconfig("kraken", symbol, &snapshot, &t.path().join(symbol));
@@ -79,7 +80,7 @@ fn ticks_that_are_not_powers_of_ten_give_the_grid_the_service_checks() {
     // the tick sets the price decimals and is a whole number of atoms.
     let t = tempfile::tempdir().unwrap();
     let snapshot: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(root().join("deploy/tests/fixtures/kraken-instruments.json")).unwrap(),
+        &std::fs::read(root().join("archive/kraken/deploy/kraken-instruments.json")).unwrap(),
     )
     .unwrap();
     for (tick, decimals, atoms) in [

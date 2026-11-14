@@ -19,7 +19,7 @@ fn binance_execution(dir: &Path) -> ConfigFile {
     let mut v: serde_json::Value =
         serde_json::from_str(include_str!("../../../../examples/binance-service.json")).unwrap();
     let demo: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../examples/kraken-demo-execution.json"
+        "../../../../archive/kraken/examples/kraken-demo-execution.json"
     ))
     .unwrap();
     // The Binance example runs no execution. Take from the Kraken

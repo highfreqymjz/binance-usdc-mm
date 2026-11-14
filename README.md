@@ -1,14 +1,16 @@
 # Binance USDC 永续做市系统
 
-生产目标：Binance USDⓈ-M、单个 USDC 永续交易对，一个做市主进程；无人值守真实资金还需要独立 watchdog。唯一规范是 [最终设计](docs/FINAL_SYSTEM_DESIGN.md)。Kraken 仅保留离线适配合同和公开参考行情用途。
+生产目标：Binance USDⓈ-M、单个 USDC 永续交易对，一个做市主进程；无人值守真实资金还需要独立 watchdog。唯一规范是 [最终设计](docs/FINAL_SYSTEM_DESIGN.md)。
 
 ## 当前边界
 
-生产路径：原生消息 → canonical 事实 → 观测与联合后验 → 固定继续价值下的有限动作比较 → Proposal → 风控、WAL、预算和 fencing → 执行 → 账户账务。
+目标生产路径：币安 adapter 将原生消息转换为 canonical 事实 → 观测与联合后验 → 固定继续价值下的有限动作比较 → Proposal → 风控、WAL、预算和 fencing → 执行 → 账户账务。
 
-已存在共享内核、两所协议实现、观测反应器、发布工具、恢复和保护路径。当前尚未完成全部工程、Binance 实网和经济验收；具体缺口只维护在 [实施状态](docs/IMPLEMENTATION_STATUS.md)。不将提交标题、合成示例或历史 CI 结果视为当前系统完成证据。
+已存在共享内核、币安协议实现、观测反应器、发布工具、恢复和保护路径。当前尚未完成全部工程、Binance 实网和经济验收；具体缺口只维护在 [实施状态](docs/IMPLEMENTATION_STATUS.md)。不将提交标题、合成示例或历史 CI 结果视为当前系统完成证据。
 
-## 工作区
+模型诊断只读消费实时、录制或模拟事件，比较预测与随后可见的结果。完整模拟接受录制与生成订单流，通过虚拟执行驱动同一生产策略。这两条目标路径的接线缺口见实施状态。
+
+## 当前工作区
 
 | 目录 | 保留职责 |
 |---|---|
@@ -32,18 +34,9 @@ cargo run -p exchange-connectors -- --venue binance --symbol BTCUSDC serve --con
 
 BTCUSDC 是示例，不是最终选币结果。服务示例使用合成规则、交易能力关闭，不能改一个开关直接实盘。公开工具不需要账户凭据。
 
-## 文档
+## 使用入口
 
-| 文档 | 唯一职责 |
-|---|---|
-| [最终设计](docs/FINAL_SYSTEM_DESIGN.md) | 目标行为、数学与交付合同 |
-| [实施状态](docs/IMPLEMENTATION_STATUS.md) | 当前源码能力和缺口 |
-| [任务协调](docs/AGENT_COORDINATION.md) | 待办、依赖与 GitHub 状态 |
-| [协作流程](docs/COLLABORATION.md) | 文件归属和审核规则 |
-| [连接指南](docs/EXCHANGE_CONNECTIONS.md) | 当前 CLI 和配置 |
-| [运行手册](docs/OPERATIONS.md) | 启动、保护、恢复与升级 |
-| [执行安全清单](docs/EXECUTION_SAFETY_ACCEPTANCE.md) | 需要验证的故障合同 |
-| [验证记录](docs/VALIDATION_LOG.md) | 有明确基准的检查记录 |
-| [架构图](docs/architecture.mmd) | 当前路径和离线边界 |
-
-历史评审、旧任务映射、旧调查和集成报告已从活动目录移除；需要溯源时使用 Git 历史。旧证据 schema 和 checkpoint 拒绝测试保留，用于避免错误读取历史账务数据。
+- [最终设计](docs/FINAL_SYSTEM_DESIGN.md)规定目标行为、模型和交付条件。[实施状态](docs/IMPLEMENTATION_STATUS.md)列出当前已有能力及阻断项。
+- [运行手册](docs/OPERATIONS.md)包含连接命令、配置、启停恢复和执行故障验收矩阵。[配置示例](examples/README.md)、[首次连接清单](examples/BINANCE_FIRST_CONNECT_CHECKLIST.md)和[公开采集部署](deploy/README.md)随部署工具分发。
+- [行情录制](tools/market-census/README.md)和[离线模拟](crates/mm-sim/README.md)说明各自工具的实际输入输出。
+- 任务认领、提交和审核规则见[协作要求](AGENTS.md)。

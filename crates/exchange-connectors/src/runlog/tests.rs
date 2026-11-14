@@ -591,7 +591,7 @@ impl crate::ExecutionAdapter for Flaky {
 #[test]
 fn daemon_reconnect_and_trip_produce_reason_coded_records() {
     let mut v: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../examples/kraken-service.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../archive/kraken/examples/kraken-service.json")).unwrap();
     let t = tempfile::tempdir().unwrap();
     let logs = t.path().join("runlog");
     v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
@@ -645,7 +645,7 @@ fn daemon_reconnect_and_trip_produce_reason_coded_records() {
 #[test]
 fn model_outage_is_a_named_gate_and_in_the_summary() {
     let raw: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../examples/kraken-service.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../archive/kraken/examples/kraken-service.json")).unwrap();
     let mut state =
         mm_core::engine::State::new(serde_json::from_value(raw["core"].clone()).unwrap()).unwrap();
     // A fresh state is reconciliation-halted; look past that for this check.

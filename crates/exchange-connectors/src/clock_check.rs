@@ -211,7 +211,7 @@ mod tests {
 
     fn engine(dir: &std::path::Path) -> Engine {
         let config: crate::daemon::ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
         Engine::create(&dir.join("core.wal"), config.core, 1 << 20).unwrap()
     }
     fn server_time(server_ms: u64, status: u16) -> Measured {

@@ -1,6 +1,6 @@
 # Binance 公开只读采集部署
 
-这里只交付 Binance 公开行情 shadow/census，不交付私有账户、模型报价或实盘 watchdog。Kraken 适配与示例保留在源码中用于离线合同或参考研究，不作为部署目标。
+这里只交付 Binance 公开行情 shadow/census，不交付私有账户、模型报价或实盘 watchdog。
 
 `mm-shadow-run` 要求 `private=false`，没有 execution/control_socket/model_release，交易能力关闭。合成示例必须根据 Binance 实际 exchangeInfo 生成规则；不能直接启用账户或交易。
 
@@ -19,7 +19,7 @@ sudo systemctl daemon-reload
 
 ## 首次 Binance 公开连接
 
-先完成 [Binance 首次连接清单](../examples/BINANCE_FIRST_CONNECT_CHECKLIST.md) 的公开只读部分，记录实际结果。本轮没有运行该清单，不能填写通过。
+先完成 [Binance 首次连接清单](../examples/BINANCE_FIRST_CONNECT_CHECKLIST.md) 的公开只读部分，记录实际结果。
 
 BTCUSDC 仅作路径示例；单交易对最终选择及规则必须明确记录。
 
@@ -34,17 +34,19 @@ sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC \
 
 `mm-mkconfig` 从原生合约规则精确生成 tick/lot/乘数/数量和预算维度；拒绝非 USDC 永续、错误状态或不能精确表示的规则。保留输入规则文件的 hash。已有配置默认拒绝覆盖；规则变更后不得强行沿用身份不一致的 WAL。
 
-在 `/etc/mm/binance-BTCUSDC.env` 设置 `VENUE=binance`、`SYMBOL=BTCUSDC`、`ENVIRONMENT=live`。确认规则、时钟、空间、留存和首次连接证据后，才可由操作者启用 `mm-shadow@binance-BTCUSDC`。本清理任务不启动任何服务。
+在 `/etc/mm/binance-BTCUSDC.env` 设置 `VENUE=binance`、`SYMBOL=BTCUSDC`、`ENVIRONMENT=live`。确认规则、时钟、空间、留存和首次连接证据后，才可由操作者启用 `mm-shadow@binance-BTCUSDC`。
 
 ## 运维工具
 
-- `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查；会运行检查，不是只读代码查看命令，本轮未执行。
+- `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查。
 - `mm-shadow-stop`：写停止标记并等待公开服务结束；不证明真实账户已撤单或清仓。
 - `mm-report.py`：整理运行状态与证据报告；不把合成或公开成交当账户收益。
 - `mm-census@binance`：公开 REST 采集；模型研究工具按需离线运行。
 
 ## 升级与数据
 
-先停止对应实例、保留原始配置与 WAL、记录旧新版本和 hash，再按 [运行手册](../docs/OPERATIONS.md) 处理状态版本和恢复。日志保留、轮换及空间预算必须按目标主机测量；旧 Kraken 吞吐或空间数字不能作为 Binance 容量证据。不得清空 WAL 来绕过恢复失败。
+部署包内的首次连接清单和配置说明在 `share/examples/`，运行手册、实施状态和最终设计在 `share/docs/`。
+
+先停止对应实例、保留原始配置与 WAL、记录旧新版本和 hash，再按 [运行手册](../docs/OPERATIONS.md) 处理状态版本和恢复。日志保留、轮换及空间预算必须按目标主机测量。不得清空 WAL 来绕过恢复失败。
 
 私有对账、实际费率、主服务与独立 watchdog 的配置/安装/接管/退出/回滚是尚待完成的交付，见 [实施状态](../docs/IMPLEMENTATION_STATUS.md)。

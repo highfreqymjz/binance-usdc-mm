@@ -1642,7 +1642,7 @@ mod tests {
     fn fixture(name: &str) -> (Binding, State) {
         let raw = match name {
             "binance" => include_str!("../../../examples/binance-service.json"),
-            _ => include_str!("../../../examples/kraken-service.json"),
+            _ => include_str!("../../../archive/kraken/examples/kraken-service.json"),
         };
         let v: Value = serde_json::from_str(raw).unwrap();
         let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
@@ -1808,7 +1808,7 @@ mod venue_close_tests {
 
     fn engine(dir: &std::path::Path, pending: Pending) -> (Binding, Engine) {
         let v: Value =
-            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
         let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
         let mut state = State::new(serde_json::from_value(v["core"].clone()).unwrap()).unwrap();
         let mut order = Order::new(1, 1000).unwrap();

@@ -32,7 +32,7 @@ const BASE_NS: u64 = 1_000_000_000;
 
 macro_rules! fixture {
     ($name:literal) => {
-        include_str!(concat!("fixtures/kraken/", $name, ".json"))
+        include_str!(concat!("../../../archive/kraken/protocol/", $name, ".json"))
     };
 }
 
@@ -252,7 +252,7 @@ fn burst_is_drained_in_bounded_time_and_startup_frames_do_not_restart() {
 
     // Fed to a session in order, no record meets the daemon's restart condition.
     let service: Value =
-        serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
     let binding: Binding = serde_json::from_value(service["binding"].clone()).unwrap();
     let config: Config = serde_json::from_value(service["core"].clone()).unwrap();
     let dir = tempfile::tempdir().unwrap();

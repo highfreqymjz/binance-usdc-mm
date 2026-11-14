@@ -2,7 +2,7 @@
 //! WAL (in place, sealed segments and `archive/`). The WALs here are built
 //! in the test with the journal writer; the frames are shaped like the
 //! service's own evidence records (`Initialize`, `Input`, `Fault`,
-//! `Stopped`) and like the venue messages in `tests/fixtures/{kraken,binance}`,
+//! `Stopped`) and like the venue messages in `tests/fixtures/binance and archive/kraken/protocol`,
 //! with values chosen by the test. Nothing here is live data.
 use exchange_connectors::{Venue, evidence_report};
 use mm_core::journal::Journal;

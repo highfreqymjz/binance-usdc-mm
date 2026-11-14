@@ -1,5 +1,5 @@
 //! Kraken private feeds driven with the official documentation examples
-//! (`tests/fixtures/kraken/private`, see its README) through the real
+//! (`archive/kraken/protocol/private`, see archive/kraken/SOURCES.txt) through the real
 //! `Session`. Documentation examples, not live or demo frames: these tests
 //! show how the code treats the documented shapes, and are not evidence that
 //! the live feed has them (not verified against a live or demo account).
@@ -21,13 +21,13 @@ use trading_types::Units;
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!(
-        "{}/tests/fixtures/kraken/private/{name}",
+        "{}/../../archive/kraken/protocol/private/{name}",
         env!("CARGO_MANIFEST_DIR")
     ))
     .unwrap()
 }
 
-/// Units of `examples/kraken-service.json` (PF_XBTUSD), on `instrument`.
+/// Units of `archive/kraken/examples/kraken-service.json` (PF_XBTUSD), on `instrument`.
 fn binding(instrument: &str) -> Binding {
     Binding {
         venue: Venue::Kraken,
@@ -507,7 +507,7 @@ fn only_a_provably_foreign_client_id_is_external() {
 fn rest_fixture(name: &str) -> serde_json::Value {
     serde_json::from_slice(
         &std::fs::read(format!(
-            "{}/tests/fixtures/kraken/rest/{name}",
+            "{}/../../archive/kraken/protocol/rest/{name}",
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap(),

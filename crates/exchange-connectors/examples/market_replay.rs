@@ -114,7 +114,7 @@ fn parse() -> Result<Args> {
 /// observation-only configuration shipped in `examples/`.
 fn configuration(a: &Args) -> Result<(Binding, Config)> {
     let text = match a.venue {
-        Venue::Kraken => include_str!("../../../examples/kraken-service.json"),
+        Venue::Kraken => include_str!("../../../archive/kraken/examples/kraken-service.json"),
         Venue::Binance => include_str!("../../../examples/binance-service.json"),
     };
     let mut fixture: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;

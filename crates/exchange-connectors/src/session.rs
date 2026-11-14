@@ -1114,9 +1114,9 @@ mod health_replay_tests {
     use super::*;
     use crate::daemon::ConfigFile;
 
-    const SNAPSHOT: &str = include_str!("../tests/fixtures/kraken/book_snapshot.json");
-    const TRADE: &str = include_str!("../tests/fixtures/kraken/trade.json");
-    const TICKER: &str = include_str!("../tests/fixtures/kraken/ticker.json");
+    const SNAPSHOT: &str = include_str!("../../../archive/kraken/protocol/book_snapshot.json");
+    const TRADE: &str = include_str!("../../../archive/kraken/protocol/trade.json");
+    const TICKER: &str = include_str!("../../../archive/kraken/protocol/ticker.json");
     const MS: u64 = 1_000_000;
 
     fn delta(i: u64) -> String {
@@ -1171,7 +1171,7 @@ mod health_replay_tests {
     #[test]
     fn health_logged_on_change_replays_to_the_per_frame_state() {
         let config: ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let run = |name: &str, kernel_health: bool| {
             let path = dir.path().join(name);
@@ -1237,7 +1237,7 @@ mod reconcile_clear_tests {
     #[test]
     fn the_clock_halt_is_cleared_only_where_the_driver_allows_it() {
         let config: ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::create(
             &dir.path().join("core.wal"),

@@ -66,7 +66,7 @@ fn a_missing_directory_or_empty_run_is_refused() {
 
 fn bench(dir: &std::path::Path, extra: &[&str]) -> (bool, serde_json::Value, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
-        .args(["--venue", "kraken", "--symbol", "PF_XBTUSD", "wal-bench"])
+        .args(["--venue", "binance", "--symbol", "BTCUSDC", "wal-bench"])
         .args(["--dir", dir.to_str().unwrap(), "--records", "500"])
         .args(extra)
         .env_clear()
@@ -108,7 +108,7 @@ fn the_cli_takes_group_commit_and_segment_sizes_from_a_service_config() {
     let t = tempfile::tempdir().unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut v: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("examples/kraken-shadow.json")).unwrap())
+        serde_json::from_slice(&std::fs::read(root.join("examples/binance-shadow.json")).unwrap())
             .unwrap();
     v["wal_group_commit"]["maximum_records"] = 64.into();
     v["wal_group_commit"]["maximum_age_ms"] = 50.into();

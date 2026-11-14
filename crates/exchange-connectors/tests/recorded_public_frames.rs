@@ -2,7 +2,7 @@
 //!
 //! The fixtures are verbatim excerpts of `tools/market-census/record_l2.py`
 //! recordings (Kraken Futures recorded on this machine, Binance USD-M on a
-//! server; see `fixtures/recorded/SOURCES.md`). Every message is fed as the
+//! server; see `fixtures/recorded/SOURCES.md` and `archive/kraken/SOURCES.txt`). Every message is fed as the
 //! raw bytes the venue sent to `Session::public_at` / `transport_at`, the
 //! calls the daemon makes for a public stream record. The committed kernel
 //! book is compared after every message with a deliberately naive rebuild
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 type Ladders = (Vec<(i64, i64)>, Vec<(i64, i64)>);
 
 const KRAKEN: &str =
-    include_str!("fixtures/recorded/kf-20261113-01-r1794533385-PF_XMRUSD-excerpt.ndjson");
+    include_str!("../../../archive/kraken/recorded/kf-20261113-01-r1794533385-PF_XMRUSD-excerpt.ndjson");
 const BINANCE: &str =
     include_str!("fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson");
 
@@ -113,7 +113,7 @@ impl Naive {
 #[test]
 fn recorded_kraken_book_matches_a_naive_rebuild_after_every_message() {
     let (_dir, mut engine, mut session) = setup(
-        include_str!("../../../examples/kraken-service.json"),
+        include_str!("../../../archive/kraken/examples/kraken-service.json"),
         "PF_XMRUSD",
         2,
         2,
@@ -299,7 +299,7 @@ fn validity(
 #[test]
 fn recorded_kraken_book_with_one_delta_removed_invalidates_at_the_next_delta() {
     let (_dir, mut engine, mut session) = setup(
-        include_str!("../../../examples/kraken-service.json"),
+        include_str!("../../../archive/kraken/examples/kraken-service.json"),
         "PF_XMRUSD",
         2,
         2,

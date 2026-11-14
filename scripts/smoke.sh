@@ -4,25 +4,21 @@ set -euo pipefail
 BIN="${1:-target/debug/exchange-connectors}"
 SMOKE_DIR="$(mktemp -d)"
 trap 'rm -rf "$SMOKE_DIR"' EXIT
-for venue in kraken binance; do
-  symbol=PF_XBTUSD
-  if [[ "$venue" == binance ]]; then symbol=BTCUSDC; fi
-  "$BIN" --venue "$venue" --symbol "$symbol" replay \
-    --input "examples/$venue-connection.ndjson" --binding "examples/$venue-connection.json" \
-    --output "$SMOKE_DIR/$venue.ndjson"
-  [[ $(wc -l < "$SMOKE_DIR/$venue.ndjson") -eq 2 ]]
-  if "$BIN" --venue "$venue" --symbol "$symbol" replay \
-    --input "examples/$venue-connection.ndjson" --binding "examples/$venue-connection.json" \
-    --output "$SMOKE_DIR/$venue.ndjson" 2>/dev/null; then
-    echo 'smoke: existing output was overwritten' >&2; exit 1
-  fi
-done
-"$BIN" --venue kraken --symbol PF_XBTUSD model --input examples/fit-observed-local.json --output "$SMOKE_DIR/model.json"
-"$BIN" --venue kraken --symbol PF_XBTUSD serve --help >/dev/null
-"$BIN" --venue kraken --symbol PF_XBTUSD wal-verify --help >/dev/null
-"$BIN" --venue kraken --symbol PF_XBTUSD wal-checkpoint --help >/dev/null
-"$BIN" --venue kraken --symbol PF_XBTUSD wal-bench --help >/dev/null
-"$BIN" --venue kraken --symbol PF_XBTUSD evidence-report --help >/dev/null
+"$BIN" --venue binance --symbol BTCUSDC replay \
+  --input "examples/binance-connection.ndjson" --binding "examples/binance-connection.json" \
+  --output "$SMOKE_DIR/binance.ndjson"
+[[ $(wc -l < "$SMOKE_DIR/binance.ndjson") -eq 2 ]]
+if "$BIN" --venue binance --symbol BTCUSDC replay \
+  --input "examples/binance-connection.ndjson" --binding "examples/binance-connection.json" \
+  --output "$SMOKE_DIR/binance.ndjson" 2>/dev/null; then
+  echo 'smoke: existing output was overwritten' >&2; exit 1
+fi
+"$BIN" --venue binance --symbol BTCUSDC model --input examples/fit-observed-local.json --output "$SMOKE_DIR/model.json"
+"$BIN" --venue binance --symbol BTCUSDC serve --help >/dev/null
+"$BIN" --venue binance --symbol BTCUSDC wal-verify --help >/dev/null
+"$BIN" --venue binance --symbol BTCUSDC wal-checkpoint --help >/dev/null
+"$BIN" --venue binance --symbol BTCUSDC wal-bench --help >/dev/null
+"$BIN" --venue binance --symbol BTCUSDC evidence-report --help >/dev/null
 ECON_BIN="$(dirname "$BIN")/account-economics"
 "$ECON_BIN" --input examples/account-economics-synthetic.json --output "$SMOKE_DIR/economics.json"
 # (1001-1000)/100 = 100 bp before the 0.2 operating cost, 80 bp after.
@@ -55,10 +51,24 @@ grep -q 'undeclared gap' "$SMOKE_DIR/economics-gap.err"
 # mm-report runs wal-verify and evidence-report on them, and the bundle it
 # packs holds no WAL bytes.
 DEPLOY="$SMOKE_DIR/deploy"
-python3 -I deploy/bin/mm-mkconfig.py --venue kraken --symbol PF_XBTUSD \
-  --instruments deploy/tests/fixtures/kraken-instruments.json \
-  --example examples/kraken-shadow.json --out "$DEPLOY/run" >/dev/null
-"$BIN" --venue kraken --environment live --symbol PF_XBTUSD serve \
+mkdir -p "$DEPLOY"
+# The Binance shadow's placeholder grid is rewritten from exchangeInfo (the
+# documentation sample, made USDC); the result stays public-only.
+python3 - crates/exchange-connectors/tests/fixtures/binance/exchangeInfo.json "$DEPLOY/info.json" <<'PY'
+import json, sys
+info = json.load(open(sys.argv[1]))
+info["symbols"][0].update(symbol="BTCUSDC", pair="BTCUSDC", quoteAsset="USDC", marginAsset="USDC")
+json.dump(info, open(sys.argv[2], "w"))
+PY
+python3 -I deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments "$DEPLOY/info.json" \
+  --example examples/binance-shadow.json --out "$DEPLOY/run" >/dev/null 2>&1
+python3 - "$DEPLOY/run/config.json" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+assert c["private"] is False and c.get("execution") is None and c.get("control_socket") is None
+assert c["binding"]["contract"]["limits"]["units"] == {"price_decimals": 4, "quantity_decimals": 0, "tick": 1, "lot": 1}
+PY
+"$BIN" --venue binance --environment live --symbol BTCUSDC serve \
   --config "$DEPLOY/run/config.json" --seconds 0 >"$DEPLOY/run/report.json"
 python3 -I deploy/bin/mm-report.py "$DEPLOY/run" --bin "$BIN" --out "$DEPLOY/report" --pack >/dev/null 2>&1
 python3 - "$DEPLOY/report" <<'PY'
@@ -72,23 +82,7 @@ assert e["exit_code"] == 0 and e["report"]["chain"]["verified"] and e["report"][
 names = tarfile.open(out + ".tar.gz").getnames()
 assert any(n.endswith("summary.md") for n in names) and not any(".wal" in n for n in names), names
 PY
-"$BIN" --venue kraken --symbol PF_XBTUSD wal-bench --dir "$DEPLOY" --records 2000 \
+"$BIN" --venue binance --symbol BTCUSDC wal-bench --dir "$DEPLOY" --records 2000 \
   --require-records-per-s 1 >/dev/null
 if ls "$DEPLOY" | grep -q wal-bench; then echo 'smoke: wal-bench left files behind' >&2; exit 1; fi
-# The Binance shadow's placeholder grid is rewritten from exchangeInfo (the
-# documentation sample, made USDC); the result stays public-only.
-python3 - crates/exchange-connectors/tests/fixtures/binance/exchangeInfo.json "$DEPLOY/info.json" <<'PY'
-import json, sys
-info = json.load(open(sys.argv[1]))
-info["symbols"][0].update(symbol="BTCUSDC", pair="BTCUSDC", quoteAsset="USDC", marginAsset="USDC")
-json.dump(info, open(sys.argv[2], "w"))
-PY
-python3 -I deploy/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments "$DEPLOY/info.json" \
-  --example examples/binance-shadow.json --out "$DEPLOY/binance" >/dev/null 2>&1
-python3 - "$DEPLOY/binance/config.json" <<'PY'
-import json, sys
-c = json.load(open(sys.argv[1]))
-assert c["private"] is False and c.get("execution") is None and c.get("control_socket") is None
-assert c["binding"]["contract"]["limits"]["units"] == {"price_decimals": 4, "quantity_decimals": 0, "tick": 1, "lot": 1}
-PY
 printf 'Unified entry smoke passed\n'

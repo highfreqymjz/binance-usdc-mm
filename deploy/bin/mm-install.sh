@@ -87,7 +87,7 @@ if ! id -u "$user" >/dev/null 2>&1; then
 fi
 
 mkdir_if_missing 0755 "$prefix"
-for d in bin share share/examples share/deploy census census/venues; do
+for d in bin share share/examples share/deploy share/docs census census/venues; do
   mkdir_if_missing 0755 "$prefix/$d"
 done
 put 0755 "$bin" "$prefix/bin/exchange-connectors"
@@ -98,11 +98,19 @@ for f in binance-shadow.json BINANCE_FIRST_CONNECT_CHECKLIST.md README.md; do
   put 0644 "$repo/examples/$f" "$prefix/share/examples/$f"
 done
 put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"
-for f in "$repo"/tools/market-census/*.py "$repo"/tools/market-census/README.md; do
+for f in OPERATIONS.md IMPLEMENTATION_STATUS.md FINAL_SYSTEM_DESIGN.md; do
+  put 0644 "$repo/docs/$f" "$prefix/share/docs/$f"
+done
+for f in "$repo"/tools/market-census/{collect,record_l2,l2book}.py "$repo"/tools/market-census/README.md; do
   put 0644 "$f" "$prefix/census/$(basename "$f")"
 done
-for f in "$repo"/tools/market-census/venues/*.py; do
+for f in "$repo"/tools/market-census/venues/{__init__,base,common,binance_usdm}.py; do
   put 0644 "$f" "$prefix/census/venues/$(basename "$f")"
+done
+
+# Retire files distributed by earlier installer versions on in-place upgrades.
+for old in census/venues/kraken_futures.py share/examples/kraken-shadow.json; do
+  if [[ -f "$prefix/$old" ]]; then run rm -f -- "$prefix/$old"; fi
 done
 
 mkdir_if_missing 0755 "$unit_dir"

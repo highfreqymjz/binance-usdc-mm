@@ -20,8 +20,8 @@ and holes trigger the backfill above.
 import time
 import urllib.parse
 
-from .base import Poller
-from .common import fnum, iso_to_epoch
+from venues.base import Poller
+from venues.common import fnum, iso_to_epoch
 
 BASE = "https://futures.kraken.com"
 WINDOW = 100

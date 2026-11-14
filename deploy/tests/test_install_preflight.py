@@ -58,8 +58,9 @@ class InstallTest(unittest.TestCase):
         d = self.dirs
         for f in ("bin/exchange-connectors", "bin/mm-shadow-run", "bin/mm-shadow-stop", "bin/mm-mkconfig.py",
                   "bin/mm-report.py", "bin/mm-preflight.sh", "share/examples/binance-shadow.json", "share/deploy/README.md", "census/collect.py",
-                  "census/venues/kraken_futures.py", "share/VERSION"):
+                  "census/venues/binance_usdm.py", "share/VERSION"):
             self.assertTrue(os.path.isfile(os.path.join(d["prefix"], f)), f)
+        self.assertFalse(os.path.exists(os.path.join(d["prefix"], "census/venues/kraken_futures.py")))
         with open(os.path.join(d["units"], "mm-shadow@.service")) as f:
             unit = f.read()
         self.assertIn("ExecStart=%s/bin/mm-shadow-run %%i" % d["prefix"], unit)
@@ -74,7 +75,7 @@ class InstallTest(unittest.TestCase):
         env = os.path.join(d["etc"], "shadow.env.example")
         with open(env, "w") as f:
             f.write("mine\n")
-        data = os.path.join(d["state"], "kraken-PF_XBTUSD")
+        data = os.path.join(d["state"], "binance-BTCUSDC")
         os.makedirs(data)
         with open(os.path.join(data, "core.wal"), "w") as f:
             f.write("wal")

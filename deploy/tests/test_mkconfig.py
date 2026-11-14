@@ -14,9 +14,9 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 TOOL = os.path.join(ROOT, "deploy", "bin", "mm-mkconfig.py")
-KRAKEN = os.path.join(HERE, "fixtures", "kraken-instruments.json")
+KRAKEN = os.path.join(ROOT, "archive", "kraken", "deploy", "kraken-instruments.json")
 BINANCE_DOC = os.path.join(ROOT, "crates", "exchange-connectors", "tests", "fixtures", "binance", "exchangeInfo.json")
-KRAKEN_EXAMPLE = os.path.join(ROOT, "examples", "kraken-shadow.json")
+KRAKEN_EXAMPLE = os.path.join(ROOT, "archive", "kraken", "examples", "kraken-shadow.json")
 BINANCE_EXAMPLE = os.path.join(ROOT, "examples", "binance-shadow.json")
 
 

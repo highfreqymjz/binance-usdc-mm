@@ -33,7 +33,7 @@ if [[ ! -f $config ]]; then
 fi
 if [[ -e $dir/compliance_halt.json ]]; then
   echo "mm-shadow-run: $dir/compliance_halt.json exists: the venue refused service; not starting." >&2
-  echo "mm-shadow-run: review it; see deploy/README.md (故障对照表)." >&2
+  echo "mm-shadow-run: review it; see the compliance_halt.json incident before restarting." >&2
   exit 3
 fi
 

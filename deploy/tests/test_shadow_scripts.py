@@ -18,7 +18,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BIN = os.path.join(ROOT, "deploy", "bin")
-KRAKEN = os.path.join(HERE, "fixtures", "kraken-instruments.json")
+BINANCE_DOC = os.path.join(ROOT, "crates", "exchange-connectors", "tests", "fixtures", "binance", "exchangeInfo.json")
 
 
 class Wrapper(unittest.TestCase):
@@ -26,10 +26,17 @@ class Wrapper(unittest.TestCase):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.root = t.name
-        self.run_dir = os.path.join(self.root, "kraken-PF_XBTUSD")
-        p = subprocess.run([sys.executable, "-I", os.path.join(BIN, "mm-mkconfig.py"), "--venue", "kraken",
-                            "--symbol", "PF_XBTUSD", "--instruments", KRAKEN,
-                            "--example", os.path.join(ROOT, "examples", "kraken-shadow.json"),
+        self.run_dir = os.path.join(self.root, "binance-BTCUSDC")
+        # Adapt the official example to a synthetic USDC contract for the wrapper.
+        with open(BINANCE_DOC) as f:
+            info = json.load(f)
+        info["symbols"][0].update(symbol="BTCUSDC", pair="BTCUSDC", quoteAsset="USDC", marginAsset="USDC")
+        instruments = os.path.join(self.root, "instruments.json")
+        with open(instruments, "w") as f:
+            json.dump(info, f)
+        p = subprocess.run([sys.executable, "-I", os.path.join(BIN, "mm-mkconfig.py"), "--venue", "binance",
+                            "--symbol", "BTCUSDC", "--instruments", instruments,
+                            "--example", os.path.join(ROOT, "examples", "binance-shadow.json"),
                             "--out", self.run_dir], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.fake = os.path.join(self.root, "fake-serve")
@@ -42,13 +49,13 @@ exit "${FAKE_RC:-0}"
         os.chmod(self.fake, os.stat(self.fake).st_mode | stat.S_IEXEC)
 
     def env(self, **kw):
-        e = {"PATH": os.environ["PATH"], "VENUE": "kraken", "SYMBOL": "PF_XBTUSD", "ENVIRONMENT": "live",
+        e = {"PATH": os.environ["PATH"], "VENUE": "binance", "SYMBOL": "BTCUSDC", "ENVIRONMENT": "live",
              "MM_BIN": self.fake, "MM_STATE_ROOT": self.root}
         e.update(kw)
         return e
 
     def start(self, **kw):
-        return subprocess.run(["bash", os.path.join(BIN, "mm-shadow-run"), "kraken-PF_XBTUSD"],
+        return subprocess.run(["bash", os.path.join(BIN, "mm-shadow-run"), "binance-BTCUSDC"],
                               env=self.env(**kw), capture_output=True, text=True)
 
     def argv(self):
@@ -59,7 +66,7 @@ exit "${FAKE_RC:-0}"
         p = self.start()
         self.assertEqual(p.returncode, 0, p.stderr)
         config = os.path.join(self.run_dir, "config.json")
-        self.assertEqual(self.argv()[-1], "--venue kraken --environment live --symbol PF_XBTUSD serve --config " + config)
+        self.assertEqual(self.argv()[-1], "--venue binance --environment live --symbol BTCUSDC serve --config " + config)
         with open(os.path.join(self.run_dir, "report.json")) as f:
             self.assertEqual(json.load(f)["records"], 5)
         # A core WAL and a leftover stop file: resume, and the stop file goes.
@@ -109,7 +116,7 @@ exit "${FAKE_RC:-0}"
             self.assertEqual(p.returncode, 78, p.stderr)
             self.assertFalse(os.path.exists(os.path.join(self.root, "argv.txt")))
         self.setUp()
-        p = self.start(SYMBOL="PF_ETHUSD")
+        p = self.start(SYMBOL="ETHUSDC")
         self.assertEqual(p.returncode, 78)
         self.assertIn("environment says", p.stderr)
 
@@ -131,14 +138,14 @@ exit "${FAKE_RC:-0}"
         reaper = threading.Thread(target=svc.wait)
         reaper.start()
         t = time.time()
-        p = subprocess.run(["bash", os.path.join(BIN, "mm-shadow-stop"), "kraken-PF_XBTUSD"],
+        p = subprocess.run(["bash", os.path.join(BIN, "mm-shadow-stop"), "binance-BTCUSDC"],
                            env=self.env(MAINPID=str(svc.pid), MM_STOP_WAIT_S="20"), capture_output=True, text=True)
         reaper.join()
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(os.path.exists(stop))
         self.assertGreater(time.time() - t, 0.4)
         # Nothing running: nothing to do.
-        p = subprocess.run(["bash", os.path.join(BIN, "mm-shadow-stop"), "kraken-PF_XBTUSD"],
+        p = subprocess.run(["bash", os.path.join(BIN, "mm-shadow-stop"), "binance-BTCUSDC"],
                            env=self.env(), capture_output=True, text=True)
         self.assertEqual(p.returncode, 0)
 
@@ -146,7 +153,7 @@ exit "${FAKE_RC:-0}"
         svc = subprocess.Popen(["sleep", "30"])
         self.addCleanup(svc.wait)
         self.addCleanup(svc.kill)
-        p = subprocess.run(["bash", os.path.join(BIN, "mm-shadow-stop"), "kraken-PF_XBTUSD"],
+        p = subprocess.run(["bash", os.path.join(BIN, "mm-shadow-stop"), "binance-BTCUSDC"],
                            env=self.env(MAINPID=str(svc.pid), MM_STOP_WAIT_S="1"), capture_output=True, text=True)
         self.assertEqual(p.returncode, 1)
         self.assertIn("unclean", p.stderr)

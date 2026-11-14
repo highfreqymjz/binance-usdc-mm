@@ -462,6 +462,7 @@ fn cli_replays_both_archives_and_preserves_raw_hashes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let t = tempfile::tempdir().unwrap();
     for (venue, symbol) in [("kraken", "PF_XBTUSD"), ("binance", "BTCUSDC")] {
+        let examples = if venue == "binance" { "examples" } else { "archive/kraken/examples" };
         let out = t.path().join(format!("{venue}.ndjson"));
         let run = || {
             std::process::Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
@@ -473,9 +474,9 @@ fn cli_replays_both_archives_and_preserves_raw_hashes() {
                     symbol,
                     "replay",
                     "--input",
-                    &format!("examples/{venue}-connection.ndjson"),
+                    &format!("{examples}/{venue}-connection.ndjson"),
                     "--binding",
-                    &format!("examples/{venue}-connection.json"),
+                    &format!("{examples}/{venue}-connection.json"),
                     "--output",
                 ])
                 .arg(&out)
@@ -490,7 +491,7 @@ fn cli_replays_both_archives_and_preserves_raw_hashes() {
             .collect();
         assert_eq!(frames.len(), 2);
         let input =
-            std::fs::read_to_string(root.join(format!("examples/{venue}-connection.ndjson")))
+            std::fs::read_to_string(root.join(format!("{examples}/{venue}-connection.ndjson")))
                 .unwrap();
         let first: serde_json::Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
         assert_eq!(
@@ -583,7 +584,7 @@ fn deadman_receipt_checks_scope_and_exact_duration() {
 fn documented_kraken_deadman_receipt_confirms_exactly_its_timeout() {
     let b = binding(Venue::Kraken);
     let doc: serde_json::Value = serde_json::from_str(include_str!(
-        "fixtures/kraken/rest/cancelallordersafter.json"
+        "../../../archive/kraken/protocol/rest/cancelallordersafter.json"
     ))
     .unwrap();
     service::validate_deadman_response(&b, 60_000, &response(doc.clone())).unwrap();
@@ -698,7 +699,7 @@ fn order_not_found_never_confirms_rejection() {
 fn service_stop_and_resume_keep_account_locked_without_network() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut c: daemon::ConfigFile =
-        serde_json::from_slice(&std::fs::read(root.join("examples/kraken-service.json")).unwrap())
+        serde_json::from_slice(&std::fs::read(root.join("archive/kraken/examples/kraken-service.json")).unwrap())
             .unwrap();
     let t = tempfile::tempdir().unwrap();
     c.core_wal = t.path().join("core.wal");

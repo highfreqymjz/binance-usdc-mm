@@ -5,7 +5,7 @@ name: Linux shadow smoke
 # rules, a few minutes of the public read-only shadow service and of the census
 # collector under their units, a clean stop, a resume, and the result bundle.
 #
-# Public market data only (futures.kraken.com). No credentials exist in this
+# Public market data only (fapi.binance.com). No credentials exist in this
 # job; the unit and its wrapper refuse any config that is not public read-only.
 # It talks to a live venue, so it does not run on every push: only when the
 # kit itself changes, or by hand.
@@ -13,13 +13,13 @@ on:
   pull_request:
     paths:
       - "deploy/**"
-      - "examples/kraken-shadow.json"
+      - "examples/binance-shadow.json"
       - ".github/workflows/linux-shadow.yml"
   workflow_dispatch:
     inputs:
       symbol:
-        description: Kraken Futures perpetual to shadow
-        default: PF_XBTUSD
+        description: Binance USDC perpetual to shadow
+        default: BTCUSDC
       seconds:
         description: Seconds to run the shadow service
         default: "240"
@@ -34,7 +34,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  SYMBOL: ${{ inputs.symbol || 'PF_XBTUSD' }}
+  SYMBOL: ${{ inputs.symbol || 'BTCUSDC' }}
   RUN_SECONDS: ${{ inputs.seconds || '240' }}
 
 jobs:
@@ -53,9 +53,9 @@ jobs:
 
       - name: Validate inputs
         run: |
-          [[ $SYMBOL =~ ^PF_[A-Z0-9]{2,12}USD$ ]] || { echo "::error::symbol must look like PF_XBTUSD"; exit 1; }
+          [[ $SYMBOL =~ ^[A-Z0-9]+USDC$ ]] || { echo "::error::symbol must look like BTCUSDC"; exit 1; }
           [[ $RUN_SECONDS =~ ^[0-9]{2,4}$ ]] && (( RUN_SECONDS >= 60 && RUN_SECONDS <= 1800 )) || { echo "::error::seconds must be 60..1800"; exit 1; }
-          echo "INSTANCE=kraken-$SYMBOL" >> "$GITHUB_ENV"
+          echo "INSTANCE=binance-$SYMBOL" >> "$GITHUB_ENV"
 
       - name: Build (as the runbook says, not as root)
         run: cargo build --locked --release --workspace
@@ -77,17 +77,17 @@ jobs:
       - name: Config from the venue's own contract rules
         run: |
           sudo -u mm mkdir -m 0750 "/var/lib/mm/$INSTANCE"
-          sudo -u mm /opt/mm/bin/exchange-connectors --venue kraken --environment live --symbol "$SYMBOL" \
-            query instruments --state-dir "/var/lib/mm/$INSTANCE" > /tmp/kraken-instruments.json
-          sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue kraken --symbol "$SYMBOL" \
-            --instruments /tmp/kraken-instruments.json \
-            --example /opt/mm/share/examples/kraken-shadow.json --out "/var/lib/mm/$INSTANCE"
-          printf 'VENUE=kraken\nSYMBOL=%s\nENVIRONMENT=live\n' "$SYMBOL" | sudo tee "/etc/mm/$INSTANCE.env"
+          sudo -u mm /opt/mm/bin/exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
+            query instruments --state-dir "/var/lib/mm/$INSTANCE" > /tmp/binance-instruments.json
+          sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol "$SYMBOL" \
+            --instruments /tmp/binance-instruments.json \
+            --example /opt/mm/share/examples/binance-shadow.json --out "/var/lib/mm/$INSTANCE"
+          printf 'VENUE=binance\nSYMBOL=%s\nENVIRONMENT=live\n' "$SYMBOL" | sudo tee "/etc/mm/$INSTANCE.env"
 
       - name: Verify the unit files
         run: |
           systemd --version | head -1
-          sudo systemd-analyze verify --recursive-errors=no "mm-shadow@$INSTANCE.service" mm-census@kraken.service 2>&1 | tee /tmp/unit-verify.txt
+          sudo systemd-analyze verify --recursive-errors=no "mm-shadow@$INSTANCE.service" mm-census@binance.service 2>&1 | tee /tmp/unit-verify.txt
           # Any complaint about our own units fails the job.
           if grep -E "mm-(shadow|census)@" /tmp/unit-verify.txt; then
             echo "::error::systemd-analyze verify complains about the kit's units"
@@ -124,14 +124,14 @@ jobs:
 
       - name: Census collector under systemd
         run: |
-          printf 'CENSUS_HOURS=1\nCENSUS_ARGS=--top 5\n' | sudo tee /etc/mm/census-kraken.env
-          sudo systemctl start mm-census@kraken
+          printf 'CENSUS_HOURS=1\nCENSUS_ARGS=--symbols %s\n' "$SYMBOL" | sudo tee /etc/mm/census-binance.env
+          sudo systemctl start mm-census@binance
           sleep 75
-          systemctl is-active mm-census@kraken
-          sudo systemctl stop mm-census@kraken
-          systemctl show mm-census@kraken -p Result -p ExecMainStatus | tee /tmp/census-run.txt
+          systemctl is-active mm-census@binance
+          sudo systemctl stop mm-census@binance
+          systemctl show mm-census@binance -p Result -p ExecMainStatus | tee /tmp/census-run.txt
           grep -qx "Result=success" /tmp/census-run.txt
-          sudo journalctl -u mm-census@kraken --no-pager > /tmp/census-journal.txt
+          sudo journalctl -u mm-census@binance --no-pager > /tmp/census-journal.txt
           sudo find /var/lib/mm/census -type f | sort | tee /tmp/census-files.txt
           grep -q "state.json" /tmp/census-files.txt
 
@@ -154,7 +154,7 @@ jobs:
       - name: What systemd saw (on failure)
         if: failure()
         run: |
-          for unit in "mm-shadow@$INSTANCE" mm-census@kraken; do
+          for unit in "mm-shadow@$INSTANCE" mm-census@binance; do
             systemctl status "$unit" --no-pager -l || true
             sudo journalctl -u "$unit" --no-pager -n 200 || true
           done

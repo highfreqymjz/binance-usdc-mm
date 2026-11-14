@@ -51,7 +51,7 @@ fn record() -> Record {
 }
 fn binding() -> (Binding, State) {
     let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/kraken-service.json")).unwrap();
+        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
     let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
     let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
     (binding, State::new(config).unwrap())

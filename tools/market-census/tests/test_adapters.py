@@ -16,14 +16,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 from venues import binance_usdm as bn  # noqa: E402
-from venues import kraken_futures as kr  # noqa: E402
+sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "archive", "kraken"))
+import kraken_futures as kr  # noqa: E402
 from venues.common import Backoff, HourlyWriter, Response, State, VenueBlocked, iter_ndjson_gz  # noqa: E402
 
 FX = os.path.join(HERE, "fixtures")
 
 
 def fx(*p):
-    with open(os.path.join(FX, *p)) as f:
+    root = FX
+    if p[0] in {"kraken"}:
+        root = os.path.join(HERE, "..", "..", "..", "archive", "kraken", "census")
+    with open(os.path.join(root, *p)) as f:
         return json.load(f)
 
 

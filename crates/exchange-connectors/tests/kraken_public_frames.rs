@@ -1,5 +1,5 @@
 //! Kraken futures public frames taken verbatim from the official documentation
-//! (see fixtures/kraken/README.md). Offline: no network, no credentials.
+//! (see archive/kraken/SOURCES.txt). Offline: no network, no credentials.
 use exchange_connectors::{Venue, execution::Binding, market::MarketAdapter, session::Session};
 use mm_core::{
     engine::{Config, Engine},
@@ -9,13 +9,13 @@ use serde_json::Value;
 
 macro_rules! fixture {
     ($name:literal) => {
-        include_bytes!(concat!("fixtures/kraken/", $name, ".json")).as_slice()
+        include_bytes!(concat!("../../../archive/kraken/protocol/", $name, ".json")).as_slice()
     };
 }
 
 fn service(venue: Venue) -> Value {
     serde_json::from_str(if venue == Venue::Kraken {
-        include_str!("../../../examples/kraken-service.json")
+        include_str!("../../../archive/kraken/examples/kraken-service.json")
     } else {
         include_str!("../../../examples/binance-service.json")
     })

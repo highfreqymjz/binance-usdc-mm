@@ -1,7 +1,7 @@
 """Binance USDⓈ-M futures public-market-data adapter (REST polling, no account, no keys).
 
 NOT VERIFIED AGAINST THE LIVE API. Written from the official documentation and tested only
-against the documentation's response examples (see tests/fixtures/binance/SOURCES.md).
+against the documentation's response examples (see tests/fixtures/SOURCES.md).
 
 Endpoints and request weights (USDⓈ-M Market Data REST API, developers.binance.com):
   GET /fapi/v1/exchangeInfo                weight 1

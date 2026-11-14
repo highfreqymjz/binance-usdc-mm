@@ -41,7 +41,7 @@ def write(path, text):
 
 
 def make_run(d, troubled=True):
-    with open(os.path.join(ROOT, "examples", "kraken-shadow.json")) as f:
+    with open(os.path.join(ROOT, "examples", "binance-shadow.json")) as f:
         config = json.load(f)
     config["core_wal"] = os.path.join(d, "core.wal")
     config["evidence_wal"] = os.path.join(d, "evidence.wal")
@@ -80,16 +80,16 @@ def make_run(d, troubled=True):
     write(os.path.join(d, "runlog", "incident-1794447100049-2-0000.json"), json.dumps({"format": "runlog-incident-v1"}))
     alerts = [
         {"seq": 0, "wall_ms": 1, "kind": "halt", "reason": "reconciliation_required", "wal_seq": 1, "initial": True,
-         "venue": "kraken", "symbol": "PF_XBTUSD"},
-        {"seq": 1, "wall_ms": 2, "kind": "halt", "reason": "shutdown_requested", "wal_seq": 9, "venue": "kraken",
-         "symbol": "PF_XBTUSD"},
+         "venue": "binance", "symbol": "BTCUSDC"},
+        {"seq": 1, "wall_ms": 2, "kind": "halt", "reason": "shutdown_requested", "wal_seq": 9, "venue": "binance",
+         "symbol": "BTCUSDC"},
     ]
     if troubled:
         alerts += [
-            {"seq": 2, "wall_ms": 3, "kind": "clock_jump", "reason": "skew", "venue": "kraken", "symbol": "PF_XBTUSD"},
-            {"seq": 3, "wall_ms": 4, "kind": "unclean_restart", "reason": "no stop record", "venue": "kraken",
-             "symbol": "PF_XBTUSD"},
-            {"seq": 4, "wall_ms": 5, "kind": "halt", "reason": "wal_budget", "venue": "kraken", "symbol": "PF_XBTUSD"},
+            {"seq": 2, "wall_ms": 3, "kind": "clock_jump", "reason": "skew", "venue": "binance", "symbol": "BTCUSDC"},
+            {"seq": 3, "wall_ms": 4, "kind": "unclean_restart", "reason": "no stop record", "venue": "binance",
+             "symbol": "BTCUSDC"},
+            {"seq": 4, "wall_ms": 5, "kind": "halt", "reason": "wal_budget", "venue": "binance", "symbol": "BTCUSDC"},
         ]
     write(os.path.join(d, "alerts.jsonl"), "".join(json.dumps(a) + "\n" for a in alerts))
     write(os.path.join(d, "report.json"), json.dumps({
@@ -125,7 +125,7 @@ class ReportTest(unittest.TestCase):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.tmp = t.name
-        self.dir = os.path.join(self.tmp, "kraken-PF_XBTUSD")
+        self.dir = os.path.join(self.tmp, "binance-BTCUSDC")
         self.out = os.path.join(self.tmp, "out")
 
     def summary(self, *extra):
@@ -140,8 +140,8 @@ class ReportTest(unittest.TestCase):
         make_run(self.dir)
         p, s, md = self.summary()
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(s["run"]["venue"], "kraken")
-        self.assertEqual(s["run"]["symbol"], "PF_XBTUSD")
+        self.assertEqual(s["run"]["venue"], "binance")
+        self.assertEqual(s["run"]["symbol"], "BTCUSDC")
         r = s["runlog"]
         self.assertEqual(r["processes"], 2)
         self.assertEqual(r["exits"], {"process_exit_clean": 1, "process_exit_error": 1})
@@ -188,8 +188,8 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(s["evidence_report"]["report"]["records"]["total"], 12)
         with open(os.path.join(self.tmp, "argv.txt")) as f:
             argv = f.read().splitlines()
-        self.assertIn("--venue kraken --environment live --symbol PF_XBTUSD wal-verify --wal %s/core.wal" % self.dir, argv)
-        self.assertIn("--venue kraken --environment live --symbol PF_XBTUSD evidence-report --wal %s/evidence.wal"
+        self.assertIn("--venue binance --environment live --symbol BTCUSDC wal-verify --wal %s/core.wal" % self.dir, argv)
+        self.assertIn("--venue binance --environment live --symbol BTCUSDC evidence-report --wal %s/evidence.wal"
                       % self.dir, argv)
         os.remove(os.path.join(self.tmp, "argv.txt"))
         p, s, _ = self.summary("--bin", fake_bin(self.tmp, verify_ok=False))

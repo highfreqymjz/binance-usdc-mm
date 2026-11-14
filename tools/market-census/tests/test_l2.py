@@ -18,12 +18,18 @@ sys.path.insert(0, os.path.dirname(HERE))
 import l2book as lb  # noqa: E402
 import record_l2 as rl  # noqa: E402
 
+sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "archive", "kraken"))
+import recording_sources as frozen  # noqa: E402
+
 FX = os.path.join(HERE, "fixtures", "l2")
 D = decimal.Decimal
 
 
 def raw(*p):
-    with open(os.path.join(FX, *p)) as f:
+    root = FX
+    if p[0] in {"kraken_futures", "kraken_spot"}:
+        root = os.path.join(HERE, "..", "..", "..", "archive", "kraken", "census", "l2")
+    with open(os.path.join(root, *p)) as f:
         return f.read()
 
 
@@ -100,7 +106,7 @@ class DocFixtures(unittest.TestCase):
                          [("heartbeat", None, 1534262350627 * 10 ** 6)])
 
     def test_kraken_futures_source_acks_and_errors(self):
-        s = rl.KrakenFutures(["PF_XBTUSD"])
+        s = frozen.KrakenFutures(["PF_XBTUSD"])
         s.subscribe_msgs()
         self.assertEqual(s.expected_acks, 4)
         s.on_connect()
@@ -115,7 +121,7 @@ class DocFixtures(unittest.TestCase):
                                     {"event": "subscribe", "feed": "book", "product_ids": ["PF_XBTUSD"]}])
 
     def test_coinbase_doc_examples(self):
-        s = rl.Coinbase(["BTC-USD"])
+        s = frozen.Coinbase(["BTC-USD"])
         s.on_connect()
         s.check(fx("coinbase", "subscriptions.json"), 0)
         self.assertEqual(s.acks, 1)
@@ -148,7 +154,7 @@ class DocFixtures(unittest.TestCase):
             shutil.rmtree(tmp)
 
     def test_kraken_spot_doc_examples(self):
-        s = rl.KrakenSpot(["MATIC/USD"])
+        s = frozen.KrakenSpot(["MATIC/USD"])
         s.subscribe_msgs()
         self.assertEqual(s.expected_acks, 3)
         s.on_connect()
@@ -197,7 +203,7 @@ class DocFixtures(unittest.TestCase):
             for lv in g["data"][0][side]:
                 text = text.replace('"price": "%s"' % lv["price"], '"price": %s' % lv["price"])
                 text = text.replace('"qty": "%s"' % lv["qty"], '"qty": %s' % lv["qty"])
-        s = rl.KrakenSpot(["BTC/USD"])
+        s = frozen.KrakenSpot(["BTC/USD"])
         s.on_connect()
         self.assertEqual(s.check(json.loads(text), 0, text), [])
         upd = '{"channel":"book","type":"update","data":[{"symbol":"BTC/USD","bids":[],"asks":[{"price":45285.2,"qty":0.00000000}],"checksum":1,"timestamp":"2023-10-06T17:35:55.440295Z"}]}'
@@ -491,7 +497,7 @@ class RecorderFake(unittest.TestCase):
                     break
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.05)
-        src = rl.KrakenFutures([S])
+        src = frozen.KrakenFutures([S])
         r, reason = self.run_rec([src], connect, until)
         self.assertEqual(reason, "test")
         recs = self.records("kf")
@@ -528,7 +534,7 @@ class RecorderFake(unittest.TestCase):
                     break
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.05)
-        r, _ = self.run_rec([rl.Coinbase(["BTC-USD"])], connect, until)
+        r, _ = self.run_rec([frozen.Coinbase(["BTC-USD"])], connect, until)
         recs = self.records("cb")
         jumps = [x for x in recs if x.get("mk") == "clock_jump"]
         self.assertEqual(len(jumps), 1)
@@ -552,7 +558,7 @@ class RecorderFake(unittest.TestCase):
                 if len(made) >= 2:
                     break
                 await asyncio.sleep(0.01)
-        self.run_rec([rl.Coinbase(["BTC-USD"])], connect, until, stale_s=0.1)
+        self.run_rec([frozen.Coinbase(["BTC-USD"])], connect, until, stale_s=0.1)
         marks = [x["mk"] for x in self.records("cb") if "mk" in x]
         self.assertIn("stale", marks)
 
@@ -565,7 +571,7 @@ class RecorderFake(unittest.TestCase):
 
         async def until(r, c):
             await asyncio.sleep(0.2)
-        r, reason = self.run_rec([rl.KrakenSpot(["BTC/USD"])], connect, until)
+        r, reason = self.run_rec([frozen.KrakenSpot(["BTC/USD"])], connect, until)
         self.assertEqual(len(calls), 1)
         self.assertEqual(reason, "all_rejected")
         marks = [x for x in self.records("ks") if "mk" in x]
@@ -584,7 +590,7 @@ class RecorderFake(unittest.TestCase):
                 if len(ws.sent) >= 6:
                     break
                 await asyncio.sleep(0.01)
-        self.run_rec([rl.KrakenFutures([S])], connect, until)
+        self.run_rec([frozen.KrakenFutures([S])], connect, until)
         self.assertEqual(ws.sent[4:6], [{"event": "unsubscribe", "feed": "book", "product_ids": [S]},
                                         {"event": "subscribe", "feed": "book", "product_ids": [S]}])
         marks = [x for x in self.records("kf") if x.get("mk") in ("gap", "resync")]
@@ -620,7 +626,7 @@ class RecorderFake(unittest.TestCase):
                         break
                     await asyncio.sleep(0.01)
                 await asyncio.sleep(0.05)
-            r, _ = self.run_rec([rl.KrakenFutures([])], connect, until, clocks=clocks, lag_s=5.0, lag_hold_s=0.05)
+            r, _ = self.run_rec([frozen.KrakenFutures([])], connect, until, clocks=clocks, lag_s=5.0, lag_hold_s=0.05)
         finally:
             FakeWS.recv = orig
         recs = self.records("kf")
@@ -648,7 +654,7 @@ class RecorderFake(unittest.TestCase):
             c.offset += 5 * 10 ** 9
             c.mono_extra += 5 * 10 ** 9
             await asyncio.sleep(0.1)
-        r, _ = self.run_rec([rl.Coinbase(["BTC-USD"])], connect, until, stall_s=1.0)
+        r, _ = self.run_rec([frozen.Coinbase(["BTC-USD"])], connect, until, stall_s=1.0)
         recs = self.records("cb")
         stalls = [x for x in recs if x.get("mk") == "stall"]
         self.assertEqual(len(stalls), 1)
@@ -669,7 +675,7 @@ class RecorderFake(unittest.TestCase):
         bad = BadWriter(self.tmp, "ks", "1")
         good = rl.RawWriter(self.tmp, "cb", "1")
         clocks = Clocks()
-        r = rl.Recorder([rl.KrakenSpot(["BTC/USD"]), rl.Coinbase(["BTC-USD"])], self.tmp, connect=connect,
+        r = rl.Recorder([frozen.KrakenSpot(["BTC/USD"]), frozen.Coinbase(["BTC-USD"])], self.tmp, connect=connect,
                         wall=clocks.wall, mono=clocks.mono, run_id="1", tick_s=0.01, log=logs.append,
                         backoff_factory=fast_backoff, min_free_gb=0, writers={"ks": bad, "cb": good})
 
@@ -726,7 +732,7 @@ class ReviewGaps(unittest.TestCase):
         self.assertEqual(sorted(b.asks), [D("100.5"), D("101")])
 
     def test_kraken_futures_trade_seq_gap_within_a_connection(self):
-        s = rl.KrakenFutures([S])
+        s = frozen.KrakenFutures([S])
         s.on_connect()
         self.assertEqual(s.check({"feed": "trade_snapshot", "product_id": S, "trades": [trade(S, 5, "buy", 1, 1, 1)]}, 0), [])
         self.assertEqual(s.check(trade(S, 6, "buy", 1, 1, 2), 0), [])
@@ -836,7 +842,7 @@ class BinanceSource(unittest.TestCase):
                 um.patch.object(rl, "BinanceFutures", side_effect=lambda s: seen.setdefault("bn", s) and None), \
                 um.patch.object(rl, "BinanceFuturesMarket", side_effect=lambda s: seen.setdefault("bm", s) and None):
             try:
-                rl.main(["--kf", "", "--cb", "", "--ks", "", "--bn", "BTCUSDC", "--out", tempfile.mkdtemp()])
+                rl.main(["--out", tempfile.mkdtemp()])
             except SystemExit:
                 pass
         self.assertEqual(seen, {"bn": ["BTCUSDC"], "bm": ["BTCUSDC"]})

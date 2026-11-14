@@ -7,7 +7,7 @@ use std::process::Command;
 fn service_wal(dir: &std::path::Path) -> std::path::PathBuf {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut v: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("examples/kraken-service.json")).unwrap())
+        serde_json::from_slice(&std::fs::read(root.join("examples/binance-service.json")).unwrap())
             .unwrap();
     v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
     v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
@@ -21,7 +21,7 @@ fn service_wal(dir: &std::path::Path) -> std::path::PathBuf {
 
 fn tool(args: &[&str]) -> (bool, serde_json::Value, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
-        .args(["--venue", "kraken", "--symbol", "PF_XBTUSD"])
+        .args(["--venue", "binance", "--symbol", "BTCUSDC"])
         .args(args)
         .env_clear()
         .output()
@@ -63,9 +63,9 @@ fn wal_checkpoint_then_wal_verify_agree_with_a_full_replay() {
     let out = Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
         .args([
             "--venue",
-            "kraken",
+            "binance",
             "--symbol",
-            "PF_ETHUSD",
+            "ETHUSDC",
             "wal-verify",
             "--wal",
             wal,
