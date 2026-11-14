@@ -53,8 +53,6 @@ pub mod wealth;
 
 pub mod queue_lift;
 
-pub mod execution_lift;
-
 pub mod compile;
 
 pub mod certificate;
