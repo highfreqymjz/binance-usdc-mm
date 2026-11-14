@@ -104,6 +104,9 @@ pub struct ReleaseRun {
     /// The engine ledger's trading wealth change at the last mark (USDC),
     /// before the close: the cross-check of the venue's account.
     pub engine_wealth_usdc: Option<f64>,
+    /// Exact pre-close wealth comparison at one Core official mark. Present
+    /// only for the generated L3 path, where both independent ledgers exist.
+    pub wealth_agreement: Option<WealthAgreement>,
     pub engine_position_lots: f64,
     pub halts: Vec<String>,
     pub model_fault: Option<String>,
@@ -119,6 +122,13 @@ pub struct ReleaseRun {
     /// Bounded evidence linking Core proposals to durable venue submissions.
     pub submission_trace: Vec<VirtualSubmission>,
     pub submission_trace_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WealthAgreement {
+    pub mark_price_atoms: i64,
+    pub core_wealth_atoms: i128,
+    pub virtual_wealth_atoms: i128,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct WalReplayEvidence {
@@ -985,7 +995,7 @@ fn reconcile_l3(
 fn verify_l3_wealth_agreement(
     state: &ReleaseState,
     execution: &crate::l3_execution::L3Execution,
-) -> Result<()> {
+) -> Result<WealthAgreement> {
     let core = state.engine.state();
     let mark = core
         .official_mark
@@ -1004,7 +1014,11 @@ fn verify_l3_wealth_agreement(
             "Core and L3 wealth disagree at the same mark: core={core_wealth}, venue={venue_wealth}"
         ));
     }
-    Ok(())
+    Ok(WealthAgreement {
+        mark_price_atoms: mark.price_atoms,
+        core_wealth_atoms: core_wealth,
+        virtual_wealth_atoms: venue_wealth,
+    })
 }
 
 fn deliver_fixed(
@@ -2417,7 +2431,7 @@ pub fn run_generated(
         start_ns,
     )?;
 
-    verify_l3_wealth_agreement(&state, &execution)?;
+    let wealth_agreement = verify_l3_wealth_agreement(&state, &execution)?;
 
     let end_position = execution.position();
     let before_close = execution.wealth(market.venue.mark)? - initial_cash;
@@ -2429,6 +2443,7 @@ pub fn run_generated(
     let state_snapshot = state.engine.state();
     let mut release_stats = state.stats.clone();
     release_stats.wal_replay = Some(wal_replay);
+    release_stats.wealth_agreement = Some(wealth_agreement);
     release_stats.engine_wealth_usdc = state_snapshot.official_mark.as_ref().and_then(|mark| {
         state_snapshot
             .ledger
