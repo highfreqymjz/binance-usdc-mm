@@ -978,6 +978,35 @@ fn reconcile_l3(
     state.session.recover(&mut state.engine, coverage, &orders)
 }
 
+/// Compare Core's marked ledger with the independent virtual account using
+/// the exact same mark. Cash/position reconciliation should imply equality;
+/// keep the wealth contract explicit so divergent fee residuals or notional
+/// scaling cannot be reported as a successful production replay.
+fn verify_l3_wealth_agreement(
+    state: &ReleaseState,
+    execution: &crate::l3_execution::L3Execution,
+) -> Result<()> {
+    let core = state.engine.state();
+    let mark = core
+        .official_mark
+        .as_ref()
+        .ok_or("generated replay has no Core official mark for wealth agreement")?;
+    let units = core.config.contract.units();
+    if units.tick <= 0 || mark.price_atoms <= 0 || mark.price_atoms % units.tick != 0 {
+        return Err("Core official mark is not aligned to the virtual contract tick".into());
+    }
+    let core_wealth = core
+        .ledger
+        .risk_wealth(mark.price_atoms, core.config.contract.money_decimals)?;
+    let venue_wealth = execution.wealth(mark.price_atoms / units.tick)?;
+    if core_wealth != venue_wealth {
+        return Err(format!(
+            "Core and L3 wealth disagree at the same mark: core={core_wealth}, venue={venue_wealth}"
+        ));
+    }
+    Ok(())
+}
+
 fn deliver_fixed(
     f: &mut Fixed,
     venue: &mut Venue,
@@ -2387,6 +2416,8 @@ pub fn run_generated(
         &mut market_records,
         start_ns,
     )?;
+
+    verify_l3_wealth_agreement(&state, &execution)?;
 
     let end_position = execution.position();
     let before_close = execution.wealth(market.venue.mark)? - initial_cash;
