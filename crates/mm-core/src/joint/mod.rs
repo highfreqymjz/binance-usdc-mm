@@ -4,11 +4,9 @@
 pub mod adverse_selection;
 pub mod control;
 pub mod hawkes;
-pub mod inference;
 pub mod latency;
 pub mod market;
 pub mod numeric;
-pub mod training;
 
 use serde::{Deserialize, Serialize};
 use trading_types::Result;
@@ -43,10 +41,7 @@ pub mod belief_qvi;
 
 pub mod qvi_runtime;
 
-
 pub mod wealth;
-
-pub mod queue_lift;
 
 pub mod execution_lift;
 

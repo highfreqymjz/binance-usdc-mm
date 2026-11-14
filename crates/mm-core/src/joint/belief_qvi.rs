@@ -27,9 +27,6 @@ pub enum Nonlinear {
         numerator: Box<Affine>,
         denominator: Box<Affine>,
     },
-    Queue {
-        probability: Box<super::queue_lift::QueueProbability>,
-    },
     Hazard {
         hazard: Box<super::latency::Hazard>,
         age_axis: usize,
@@ -88,7 +85,6 @@ impl Affine {
                         n / d
                     }
                 }
-                Nonlinear::Queue { probability } => probability.at(x)?,
                 Nonlinear::Hazard {
                     hazard,
                     age_axis,
@@ -1007,7 +1003,7 @@ impl Request {
 }
 
 /// Populate exponential memory decay and mark excitation using the same
-/// Parameters/Memory convention as inference, likelihood fitting and rollout.
+/// Parameters/Memory convention as the Hawkes likelihood fitting.
 /// The caller supplies the marked observable channel only after its observation
 /// mechanism has been identified; latent events cannot be passed off as public.
 pub fn attach_hawkes_memory(
