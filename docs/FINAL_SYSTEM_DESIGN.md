@@ -999,7 +999,7 @@ Replay 若有原命令、私有事件、账户初态与冻结 Release 才能核�
 | connector `account/history/history_facts/reconcile/execution/service` | 账户/订单/费用/历史及命令编码、证据归一化；活动单与历史完整性分离 |
 | connector `daemon/driver/session/stream/broker` | 进程生命周期、I/O 工作、时间源接线、公平 I/O 调度及生产连接；Core 单写者事件循环由 Core 拥有，外部写入经 Core 输入队列/接口串行化 |
 | connector `bootstrap/auto_recovery/watchdog/control` | 连接启动、真实账户/规则证据收集、将恢复证据送入 Core、外部独立保护接管/权限收敛/停机执行；不能自行恢复或改写 Core 账本/订单 FSM |
-| connector `observation_bridge` | 从 Core 已提交 canonical 事实映射联合标签与支持域；不拥有 Canonical Book |
+| connector `session` → Core `observation` / `contracts` | Session 直接调用 Core 唯一联合观测与发布合同；无 re-export 兼容层、不持有第二本 Book |
 | core `input/facts/engine/status` | 原子事实/游标/唯一状态提交、Core step及可检查状态 |
 | core `contracts/risk/orders/ledger/safety/actions` | 精确财富、硬风险、命令/订单FSM和独立应急；经济动作选择仍唯一 |
 | core `journal/request_budget/service/fencing/handoff/recovery` | 持久门、预算状态、独占发送许可、完整恢复和重放；不依赖具体交易所 |
