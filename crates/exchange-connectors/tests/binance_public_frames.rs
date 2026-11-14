@@ -308,7 +308,7 @@ fn documented_frames_through_the_session_keep_the_public_connection() {
     let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::create(&dir.path().join("wal"), config, 1 << 20).unwrap();
-    let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
     session
         .public(&mut engine, &bridged_snapshot(), SECOND)
         .unwrap();

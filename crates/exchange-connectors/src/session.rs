@@ -23,11 +23,8 @@ pub struct Session {
     last_private_transport_ns: u64,
     #[serde(default)]
     last_public_transport_ns: u64,
-    #[serde(default)]
-    private_snapshots: std::collections::BTreeSet<String>,
     market: MarketAdapter,
     fills: FillRegistry,
-    private_sequences: BTreeMap<String, u64>,
     #[serde(default)]
     model: Option<ModelIngress>,
     /// Let the kernel refresh derived health from each public frame, so
@@ -103,10 +100,9 @@ struct ModelIngress {
 }
 
 impl Session {
-    /// The support argument is retained for caller compatibility. Model ingestion
-    /// requires a versioned observation schema and complete Delivered payload;
-    /// this session currently commits canonical facts only (#55/#57).
-    pub fn new(binding: Binding, engine: &Engine, _support: SupportDomain) -> Result<Self> {
+    /// Create the Binance-to-Core session boundary. Model support belongs to
+    /// the installed release and is validated when that release is configured.
+    pub fn new(binding: Binding, engine: &Engine) -> Result<Self> {
         binding.check_state(engine.state())?;
         let identity = binding.contract.identity.clone();
         let mut market = MarketAdapter::new(
@@ -127,10 +123,8 @@ impl Session {
             binding,
             last_private_transport_ns: 0,
             last_public_transport_ns: 0,
-            private_snapshots: std::collections::BTreeSet::new(),
             market,
             fills: FillRegistry::default(),
-            private_sequences: BTreeMap::new(),
             model: None,
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
@@ -631,14 +625,6 @@ impl Session {
         let source = v["e"].as_str().ok_or("missing private event")?;
         let source = format!("private/{}", source.trim_end_matches("_snapshot"));
         let mut next = self.clone();
-        if v["feed"]
-            .as_str()
-            .is_some_and(|s| s.ends_with("_snapshot") || s == "open_positions")
-        {
-            // Binance ACCOUNT_UPDATE carries no snapshot identifier; treat
-            // the first full-account frame of a connection as the snapshot.
-            next.private_snapshots.insert(source.clone());
-        }
         let (facts, external) = next.fills.facts(&self.binding, engine.state(), &evidence)?;
         let sequence = engine
             .state()
@@ -712,8 +698,6 @@ impl Session {
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
         if private {
             self.last_private_transport_ns = 0;
-            self.private_sequences.clear();
-            self.private_snapshots.clear();
             engine.apply(Event::Trip {
                 reason: "private_connection_lost".into(),
             })?;
@@ -1196,8 +1180,7 @@ mod health_replay_tests {
             let mut engine =
                 Engine::create(&path, config.core.clone(), config.maximum_record_bytes).unwrap();
             config.binding.bind_engine(&mut engine).unwrap();
-            let mut session =
-                Session::new(config.binding.clone(), &engine, SupportDomain::default()).unwrap();
+            let mut session = Session::new(config.binding.clone(), &engine).unwrap();
             session.kernel_health = kernel_health;
             let mut states = Vec::new();
             for step in script() {
@@ -1264,8 +1247,7 @@ mod reconcile_clear_tests {
         )
         .unwrap();
         config.binding.bind_engine(&mut engine).unwrap();
-        let mut session =
-            Session::new(config.binding.clone(), &engine, SupportDomain::default()).unwrap();
+        let mut session = Session::new(config.binding.clone(), &engine).unwrap();
         let clock = crate::clock_check::SERVER_CLOCK_HALT;
         assert!(!session.reconcile_clears().contains(&clock));
         assert!(
@@ -1303,7 +1285,7 @@ mod binance_private_event_tests {
 
     fn session() -> (tempfile::TempDir, Engine, Session) {
         let (dir, engine, b) = attempted_bound(Venue::Binance, post);
-        let session = Session::new(b, &engine, Default::default()).unwrap();
+        let session = Session::new(b, &engine).unwrap();
         (dir, engine, session)
     }
 

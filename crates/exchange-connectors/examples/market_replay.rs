@@ -324,7 +324,7 @@ impl Replayer {
             maximum_bytes: 256 << 20,
             maximum_age: Duration::from_secs(60),
         }))?;
-        let session = Session::new(binding.clone(), &engine, SupportDomain::default())?;
+        let session = Session::new(binding.clone(), &engine)?;
         let mut mirror = MarketAdapter::new(
             binding.venue,
             binding.contract.identity.clone(),

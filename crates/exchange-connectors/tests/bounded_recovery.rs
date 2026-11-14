@@ -362,7 +362,7 @@ fn setup(dir: &TempDir) -> (Engine, Session) {
     let b = binding();
     let mut engine = Engine::create(&dir.path().join("core.wal"), config(&b), 1 << 22).unwrap();
     b.bind_engine(&mut engine).unwrap();
-    let session = Session::new(b, &engine, Default::default()).unwrap();
+    let session = Session::new(b, &engine).unwrap();
     (engine, session)
 }
 
@@ -498,7 +498,7 @@ fn watermark_survives_restart() {
         round(&mut engine, &mut session, &mut io, first_end).unwrap();
     }
     let mut engine = Engine::resume(&wal, 1 << 22).unwrap();
-    let mut session = Session::new(binding(), &engine, Default::default()).unwrap();
+    let mut session = Session::new(binding(), &engine).unwrap();
     let end = first_end + HOUR;
     let log = round(&mut engine, &mut session, &mut io, end).unwrap();
     let spans: Vec<_> = history(&log).into_iter().map(span).collect();

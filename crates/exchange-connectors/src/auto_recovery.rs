@@ -1862,7 +1862,7 @@ mod refresh_tests {
         state.clock_ns = completed_ns;
         let mut engine = Engine::from_state(&dir.join("core.wal"), state, 1 << 20).unwrap();
         binding.bind_engine(&mut engine).unwrap();
-        let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+        let mut session = Session::new(binding, &engine).unwrap();
         session.transport(&mut engine, true, completed_ns).unwrap();
         (engine, session)
     }

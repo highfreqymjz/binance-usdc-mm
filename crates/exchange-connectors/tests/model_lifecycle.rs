@@ -28,7 +28,7 @@ fn setup(dir: &std::path::Path) -> (Engine, Session) {
     binding.contract.capabilities.cancel = true;
     let config = support::config();
     let mut engine = Engine::create(&dir.join("wal"), config, 1 << 24).unwrap();
-    let session = Session::new(binding, &engine, Default::default()).unwrap();
+    let session = Session::new(binding, &engine).unwrap();
     engine
         .apply(Event::EvidenceFrame(Box::new(frame(&engine, 1, 0, vec![]))))
         .unwrap();

@@ -3,7 +3,6 @@
 use crate::{
     Result,
     execution::Binding,
-    observation_bridge::SupportDomain,
     session::Session,
     stream::{self, Record},
 };
@@ -1385,7 +1384,7 @@ pub(crate) fn run_stoppable(
     }
     // New connections always require new snapshots. An existing trading account
     // remains reconciliation-locked until historical evidence is restored.
-    let mut session = Session::new(config.binding.clone(), &engine, SupportDomain::default())?;
+    let mut session = Session::new(config.binding.clone(), &engine)?;
     if let Some(release) = config.model_release.clone() {
         session.configure_model(&mut engine, release)?;
     }
@@ -3294,8 +3293,7 @@ mod stop_tests {
             )
             .unwrap();
             config.binding.bind_engine(&mut engine).unwrap();
-            let mut session =
-                Session::new(config.binding.clone(), &engine, SupportDomain::default()).unwrap();
+            let mut session = Session::new(config.binding.clone(), &engine).unwrap();
             // As `resume_after_stop` leaves it after a clean stop.
             engine
                 .apply(Event::Trip {

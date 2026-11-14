@@ -68,7 +68,7 @@ fn engine_at(dir: &std::path::Path) -> (Engine, Session) {
 
 fn engine_with(dir: &std::path::Path, (binding, config): (Binding, Config)) -> (Engine, Session) {
     let mut engine = Engine::create(&dir.join("wal"), config, 1 << 20).unwrap();
-    let session = Session::new(binding, &engine, Default::default()).unwrap();
+    let session = Session::new(binding, &engine).unwrap();
     engine
         .apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
             run_id: "test".into(),
@@ -510,7 +510,7 @@ fn restart_rewarms_posterior_without_latching() {
             .contains("rewarm")
     );
     let (binding, _) = fixture();
-    let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
     let signatures = vec![mode_signature(engine.state()).unwrap()];
     let again = release(
         program(&engine, 1, conditioned(), &signatures),
@@ -552,7 +552,7 @@ fn legacy_release_without_recovery_contract_still_latches_after_restart() {
     }
     let mut engine = Engine::resume(&dir.path().join("wal"), 1 << 20).unwrap();
     let (binding, _) = fixture();
-    let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
     let signatures = vec![mode_signature(engine.state()).unwrap()];
     let again = release(program(&engine, 1, conditioned(), &signatures), None);
     session.configure_model(&mut engine, again).unwrap();
@@ -713,7 +713,7 @@ fn model_outage_withdraws_a_resting_quote_through_the_session() {
     drop(session);
     drop(engine);
     let mut engine = Engine::from_state(&dir.path().join("wal2"), state, 1 << 20).unwrap();
-    let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
     session.configure_model(&mut engine, release).unwrap();
     assert!(engine.state().commands.is_empty());
     // 130.0 is outside the released value axis: a recoverable outage.
@@ -810,7 +810,7 @@ fn resting_quote(dir: &std::path::Path, health_ttl_ms: u64) -> (Engine, Session)
     drop(session);
     drop(engine);
     let mut engine = Engine::from_state(&dir.join("wal2"), state, 1 << 20).unwrap();
-    let mut session = Session::new(binding, &engine, Default::default()).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
     session.configure_model(&mut engine, release).unwrap();
     assert!(engine.state().commands.is_empty());
     (engine, session)

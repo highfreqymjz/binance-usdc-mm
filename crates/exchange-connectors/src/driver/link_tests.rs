@@ -207,12 +207,7 @@ fn check_clock_admits_sends_books_and_judges_through_the_driver_unverified_live(
     )
     .unwrap();
     service.binding.bind_engine(&mut engine).unwrap();
-    let mut session = Session::new(
-        service.binding.clone(),
-        &engine,
-        crate::observation_bridge::SupportDomain::default(),
-    )
-    .unwrap();
+    let mut session = Session::new(service.binding.clone(), &engine).unwrap();
     // The bootstrap proof a first tick would commit, as if that tick had
     // run an hour ago: its windows and drain are over, so admission does not
     // wait for real time to pass.

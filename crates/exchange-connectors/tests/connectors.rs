@@ -384,7 +384,7 @@ fn session_private_gap_latches_recovery() {
     let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let mut e = Engine::create(&t.path().join("wal"), config(&b), 100000).unwrap();
-    let mut session = session::Session::new(b, &e, Default::default()).unwrap();
+    let mut session = session::Session::new(b, &e).unwrap();
     // An empty snapshot establishes no invented server cursor. A subsequent
     // unanchored delta must require overlapping recovery.
     let delta = br#"{"feed":"fills","fills":[{"instrument":"OTHER","seq":42}]}"#;
@@ -424,7 +424,7 @@ fn control_cannot_forge_transport_admission() {
     let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let mut engine = Engine::create(&t.path().join("wal"), config(&b), 100000).unwrap();
-    let session = session::Session::new(b, &engine, Default::default()).unwrap();
+    let session = session::Session::new(b, &engine).unwrap();
     let before = engine.state().sequence;
     assert!(
         control::apply(
@@ -697,7 +697,7 @@ fn model_projection_preserves_index_mark_and_canonical_book_identity() {
     let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let mut e = Engine::create(&t.path().join("wal"), config(&b), 1_000_000).unwrap();
-    let mut session = session::Session::new(b, &e, Default::default()).unwrap();
+    let mut session = session::Session::new(b, &e).unwrap();
     session
         .public(
             &mut e,

@@ -320,7 +320,7 @@ impl ReleaseState {
             maximum_bytes: 64 << 20,
             maximum_age: std::time::Duration::from_secs(3600),
         }))?;
-        let mut session = Session::new(binding, &engine, Default::default())?;
+        let mut session = Session::new(binding, &engine)?;
         session.configure_model(&mut engine, release)?;
         Ok(Self {
             engine,
@@ -1065,7 +1065,7 @@ pub fn run(
         maximum_bytes: 64 << 20,
         maximum_age: std::time::Duration::from_secs(3600),
     }))?;
-    let mut market_session = Session::new(binding.clone(), &market_engine, Default::default())?;
+    let mut market_session = Session::new(binding.clone(), &market_engine)?;
     let mut runs: Vec<Run> = vec![];
     for (i, &queue) in options.queues.iter().enumerate() {
         if let Some(r) = &release {

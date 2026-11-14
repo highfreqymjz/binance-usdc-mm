@@ -41,7 +41,7 @@ fn setup() -> (tempfile::TempDir, Engine, Session, ModelRelease) {
     config.safety_policy.health_ttl_ms = 1000;
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::create(&dir.path().join("wal"), config, 1 << 20).unwrap();
-    let session = Session::new(binding, &engine, Default::default()).unwrap();
+    let session = Session::new(binding, &engine).unwrap();
     let mut program: Program =
         serde_json::from_str(include_str!("../../../examples/observed-local-model.json")).unwrap();
     program.identity = engine.state().config.contract.identity.clone();

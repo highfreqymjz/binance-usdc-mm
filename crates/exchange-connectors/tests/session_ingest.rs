@@ -10,7 +10,7 @@ fn setup() -> (tempfile::TempDir, Engine, Session) {
     let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::create(&dir.path().join("wal"), config, 1 << 20).unwrap();
-    let session = Session::new(binding, &engine, Default::default()).unwrap();
+    let session = Session::new(binding, &engine).unwrap();
     (dir, engine, session)
 }
 

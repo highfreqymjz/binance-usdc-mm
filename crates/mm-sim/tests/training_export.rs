@@ -164,7 +164,7 @@ fn exported_labels_clock_and_features_match_the_live_session() {
     let dir = tempfile::tempdir().unwrap();
     // Online: the live session with the released model.
     let mut engine = Engine::create(&dir.path().join("wal"), config.clone(), 1 << 22).unwrap();
-    let mut session = Session::new(binding.clone(), &engine, Default::default()).unwrap();
+    let mut session = Session::new(binding.clone(), &engine).unwrap();
     let release = ReleaseBuild {
         program: program(&engine),
         initial: initial(),

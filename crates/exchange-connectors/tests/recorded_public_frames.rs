@@ -42,7 +42,7 @@ fn setup(
     let config: Config = serde_json::from_value(v["core"].clone()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::create(&dir.path().join("wal"), config, 16 << 20).unwrap();
-    let session = Session::new(binding, &engine, Default::default()).unwrap();
+    let session = Session::new(binding, &engine).unwrap();
     (dir, engine, session)
 }
 

@@ -170,7 +170,7 @@ impl Exporter {
             maximum_bytes: 64 << 20,
             maximum_age: std::time::Duration::from_secs(3600),
         }))?;
-        let mut session = Session::new(binding, &engine, SupportDomain::default())?;
+        let mut session = Session::new(binding, &engine)?;
         session.set_observation_tap(Some(ObservationTap {
             schema: spec.schema.clone(),
             batches: vec![],

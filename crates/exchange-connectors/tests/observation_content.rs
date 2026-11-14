@@ -53,7 +53,7 @@ fn setup(schema: Option<Schema>) -> (tempfile::TempDir, Engine, Session, ModelRe
     let config: Config = serde_json::from_value(example["core"].clone()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::create(&dir.path().join("wal"), config, 1 << 20).unwrap();
-    let session = Session::new(binding, &engine, Default::default()).unwrap();
+    let session = Session::new(binding, &engine).unwrap();
     let mut program: Program =
         serde_json::from_str(include_str!("../../../examples/observed-local-model.json")).unwrap();
     program.identity = engine.state().config.contract.identity.clone();
