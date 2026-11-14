@@ -994,6 +994,12 @@ fn exponential_weights(x: f64) -> (f64, f64, f64) {
     };
     (decay, e, p)
 }
+/// The generator rows of every flow by substep time (bits), with the
+/// model's flow order there (see `ValueFunction::hold_on`).
+#[derive(Default)]
+struct HoldRows {
+    at: std::collections::HashMap<u64, (std::collections::BTreeMap<String, Row>, Vec<String>)>,
+}
 /// Axes [`Domain::corners`] handles without allocating.
 const CORNER_AXES: usize = 12;
 /// The (node, weight) pairs of a rectangular stencil in `Domain::stencil`'s
@@ -2544,6 +2550,15 @@ impl ValueFunction {
         until: f64,
         split: bool,
     ) -> Result<Vec<(String, Option<f64>)>> {
+        let grid = self.hold_grid(time, until, split)?;
+        let mut rows = HoldRows::default();
+        let center = self.hold_center(version, state, until)?;
+        self.hold_on(model, version, state, &grid, &mut rows, center)
+    }
+    /// The substep times of `hold_values` over (time, until): `time`, the
+    /// slice times strictly inside, `until`; with `split`, every substep
+    /// halved at its midpoint.
+    fn hold_grid(&self, time: f64, until: f64, split: bool) -> Result<Vec<f64>> {
         if until.partial_cmp(&time) != Some(std::cmp::Ordering::Greater) {
             return Err("online QVI step underflow".into());
         }
@@ -2567,6 +2582,29 @@ impl ValueFunction {
             halved.push(until);
             grid = halved;
         }
+        Ok(grid)
+    }
+    /// V̂(until, state), `None` outside the released support.
+    fn hold_center(&self, version: &str, state: &State, until: f64) -> Result<Option<f64>> {
+        match self.value(until, state, version) {
+            Ok(v) => Ok(Some(v)),
+            Err(error) if error.contains("value support") => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    /// The hold values on `grid` (see `hold_values`), with the generator
+    /// rows of every flow at each substep's earlier end taken from `rows`
+    /// (computed there once per time, so that a coarse and a split grid
+    /// share the rows of their common times).
+    fn hold_on(
+        &self,
+        model: &impl InformationModel,
+        version: &str,
+        state: &State,
+        grid: &[f64],
+        rows: &mut HoldRows,
+        center: Option<f64>,
+    ) -> Result<Vec<(String, Option<f64>)>> {
         let supported = |value: Result<f64>| -> Result<Option<f64>> {
             match value {
                 Ok(v) => Ok(Some(v)),
@@ -2574,14 +2612,13 @@ impl ValueFunction {
                 Err(error) => Err(error),
             }
         };
-        // Generator rows of every flow at each substep's earlier end.
-        let mut rows: Vec<std::collections::BTreeMap<String, Row>> = Vec::new();
-        // Candidate order is the model's flow order at `time` (it breaks
-        // ties between non-baseline candidates).
-        let mut order = Vec::new();
         let truncated = truncation_mask(model, &self.domain)?;
         for &at in &grid[..grid.len() - 1] {
+            if rows.at.contains_key(&at.to_bits()) {
+                continue;
+            }
             let mut map = std::collections::BTreeMap::new();
+            let mut order = Vec::new();
             for flow in model.flows(at, state)? {
                 match row(
                     &self.domain,
@@ -2592,24 +2629,25 @@ impl ValueFunction {
                     false,
                 ) {
                     Ok(r) => {
-                        if rows.is_empty() {
-                            order.push(r.id.clone());
-                        }
+                        order.push(r.id.clone());
                         map.insert(r.id.clone(), r);
                     }
                     Err(error) if unsupported_operator(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
-            rows.push(map);
+            rows.at.insert(at.to_bits(), (map, order));
         }
-        let center = supported(self.value(until, state, version))?;
+        let row_at = |k: usize| &rows.at[&grid[k].to_bits()];
+        // Candidate order is the model's flow order at `time` (it breaks
+        // ties between non-baseline candidates).
+        let order = &row_at(0).1;
         let mut result = Vec::new();
-        for id in &order {
+        for id in order {
             let mut hold = center;
             for k in (0..grid.len() - 1).rev() {
                 let Some(h_next) = hold else { break };
-                let Some(r) = rows[k].get(id) else {
+                let Some(r) = row_at(k).0.get(id) else {
                     hold = None;
                     break;
                 };
@@ -2705,8 +2743,14 @@ impl ValueFunction {
                         Err(error) if error.contains("value support") => continue,
                         Err(error) => return Err(error),
                     }
-                    let coarse = self.hold_values(model, &version, time, state, until, false)?;
-                    let fine = self.hold_values(model, &version, time, state, until, true)?;
+                    // One row evaluation per substep time for both grids.
+                    let mut rows = HoldRows::default();
+                    let center = self.hold_center(&version, state, until)?;
+                    let coarse = self.hold_grid(time, until, false)?;
+                    let coarse =
+                        self.hold_on(model, &version, state, &coarse, &mut rows, center)?;
+                    let fine = self.hold_grid(time, until, true)?;
+                    let fine = self.hold_on(model, &version, state, &fine, &mut rows, center)?;
                     for ((_, a), (_, b)) in coarse.iter().zip(&fine) {
                         if let (Some(a), Some(b)) = (a, b) {
                             largest = largest.max(finite((a - b).abs())?);
