@@ -1,0 +1,55 @@
+//! Independent math review checks. Each fails under a mutation the rest of
+//! the default suite let through:
+//! - dropping the `g / (6 n)` term of Hall's transformation passed every
+//!   test that is not ignored (only the slow `size_table` measures it);
+//! - the runner's drawdown and implied-drift lines were not asserted, so
+//!   an output that printed no upper bound or no flag passed.
+
+use mm_sim::stats::{Conclusion, lower_bound, summarize, t_quantile};
+
+/// The lower bound is the `mu` solving `sqrt(n) T((mean - mu) / sd) =
+/// t_{1-alpha, n-1}` with Hall's `T(u) = u + g u^2 / 3 + g^2 u^3 / 27 +
+/// g / (6 n)`, `g` the sample skewness. `T` is written out here term by
+/// term, not through the closed inverse the code uses. One sample by
+/// hand: 1, 1, 1, 1, -4 has mean 0, sd sqrt(5), g = -12 / 5^1.5, and at
+/// 5% (t = 2.13185) the bound is -8.7195; without the `g / (6 n)` term it
+/// would be -8.034.
+#[test]
+fn the_bound_solves_halls_equation_term_by_term() {
+    let samples: [&[f64]; 5] = [
+        &[1.0, 1.0, 1.0, 1.0, -4.0],
+        &[0.3, 0.9, 1.1, 1.4, 0.2, -6.5, 0.8, 1.0],
+        &[-1.0, -1.0, -1.0, 5.0, -0.5, 0.2],
+        &[2.0, 2.5, 1.5, 2.2, 1.9, 2.1, 2.4, 1.6, 2.0, -3.0, 2.3, 1.8],
+        &[0.1, -0.2, 0.05, 0.3, -0.25, 0.0, 0.12],
+    ];
+    for x in samples {
+        for alpha in [0.05, 0.05 / 187.0] {
+            let s = summarize(x).unwrap();
+            let (n, sd, g) = (s.n as f64, s.sd.unwrap(), s.skewness.unwrap());
+            let q = t_quantile(1.0 - alpha, n as f64 - 1.0).unwrap();
+            let Conclusion::Bound {
+                lower,
+                quantile,
+                skewness,
+                ..
+            } = lower_bound(x, alpha).unwrap()
+            else {
+                panic!("no bound for {x:?}")
+            };
+            assert_eq!((quantile, skewness), (q, g));
+            let u = (s.mean - lower) / sd;
+            let t = u + g * u * u / 3.0 + g * g * u * u * u / 27.0 + g / (6.0 * n);
+            assert!(
+                (n.sqrt() * t - q).abs() < 1e-9 * q.max(1.0),
+                "{x:?} at {alpha}: sqrt(n) T(u) = {} vs t = {q}",
+                n.sqrt() * t
+            );
+        }
+    }
+    let Conclusion::Bound { lower, .. } = lower_bound(&[1.0, 1.0, 1.0, 1.0, -4.0], 0.05).unwrap()
+    else {
+        panic!()
+    };
+    assert!((lower + 8.7195).abs() < 2e-3, "{lower}");
+}

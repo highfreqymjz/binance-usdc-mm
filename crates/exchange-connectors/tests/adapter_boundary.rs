@@ -98,6 +98,31 @@ fn unsupported_venue_identity_is_rejected_before_configuration_side_effects() {
             "unsupported venue `{venue}` was accepted"
         );
     }
+
+    // Exercise the actual daemon config boundary with all side-effect paths
+    // pointed at a fresh temporary directory. An unsupported venue cannot
+    // reach `run_stoppable`, so none of its WALs or stop markers can appear.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("examples/binance-service.json")).unwrap())
+            .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let paths = ["core.wal", "evidence.wal", "stop"];
+    for (key, name) in [
+        ("core_wal", paths[0]),
+        ("evidence_wal", paths[1]),
+        ("stop_file", paths[2]),
+    ] {
+        config[key] = serde_json::json!(temp.path().join(name));
+    }
+    config["binding"]["venue"] = serde_json::json!("kraken");
+    assert!(serde_json::from_value::<exchange_connectors::daemon::ConfigFile>(config).is_err());
+    for path in paths {
+        assert!(
+            !temp.path().join(path).exists(),
+            "unexpected side effect: {path}"
+        );
+    }
 }
 #[test]
 fn fixture_backpressure_fault_and_identity_are_not_silently_dropped() {

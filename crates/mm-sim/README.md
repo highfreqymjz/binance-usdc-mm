@@ -24,8 +24,8 @@ release. The full order-lifecycle Event Replay contract is still being built.
 
 `markout-estimate` and `markout-validate` are opt-in, data-backed diagnostics.
 Any queue or fill estimate is counterfactual and cannot be counted as own fills
-or realized PnL. Synthetic market generation, L3 virtual execution, and the
-standalone simulated scenario runner have been removed from this crate.
+or realized PnL. Synthetic market generation, virtual venue execution, and
+paired simulated strategy/PnL comparisons have been removed from this crate.
 
 Small deterministic Core tests and event fault-injection checks remain code
 contract checks; they do not establish market-model accuracy or economic value.

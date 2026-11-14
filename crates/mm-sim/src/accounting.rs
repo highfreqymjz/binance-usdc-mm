@@ -1,4 +1,4 @@
-//! Path accounting in money atoms on mm-core's exact ledger.
+//! Independent exact-fee and settlement arithmetic for offline review.
 //!
 //! Cash, fees, funding and operating cost are integers of `10^-money_decimals`
 //! settlement currency. Fees are signed (positive a cost, negative a rebate)
@@ -8,9 +8,8 @@
 //! perpetual: maker rate 0 and the taker rate an explicit input.
 //!
 //! Final wealth values open inventory at the price it can actually be
-//! closed at: walking the external depth of the true book (own orders are
-//! cancelled at the session end), which charges the half spread and impact,
-//! minus the taker fee on that notional. Not enough depth is an error, not a
+//! closed at by walking the supplied external-depth snapshot, which charges
+//! spread and impact minus the taker fee on that notional. Not enough depth is an error, not a
 //! mid-price fallback. Drawdown points that exceed the depth are bounded,
 //! not valued, by [`DepthExtrapolation`] (an adverse curve beyond the
 //! window, for the upper bound on the drawdown only).
@@ -460,7 +459,7 @@ pub fn exit_range(
     })
 }
 
-/// The true account of one strategy on one path.
+/// Independent account arithmetic used by offline numerical checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub ledger: Ledger,
@@ -530,7 +529,7 @@ impl Account {
         liquidity: Liquidity,
     ) -> Result<(u64, i128, i128)> {
         if price <= 0 || lots <= 0 {
-            return Err("simulated fill requires positive price and lots".into());
+            return Err("fill requires positive price and lots".into());
         }
         let notional = self.contract.notional(price, lots)?;
         let rate = match liquidity {
@@ -621,7 +620,6 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SimTime, book::Owner};
 
     #[test]
     fn rate_amount_is_exact_and_signed() {
@@ -671,16 +669,11 @@ mod tests {
         let c = ContractSpec::usdc_linear();
         let fees = FeeRates::binance_usdc_perpetual(4_000);
         let mut b = Book::new();
-        b.submit_limit(1, Owner::External, Side::Bid, 99, 2, true, SimTime(0))
-            .unwrap();
-        b.submit_limit(2, Owner::External, Side::Bid, 97, 5, true, SimTime(0))
-            .unwrap();
-        b.submit_limit(3, Owner::Own, Side::Bid, 98, 9, true, SimTime(0))
-            .unwrap();
-        b.submit_limit(4, Owner::External, Side::Ask, 101, 5, true, SimTime(0))
-            .unwrap();
+        b.add_external(Side::Bid, 99, 2).unwrap();
+        b.add_external(Side::Bid, 97, 5).unwrap();
+        b.add_external(Side::Ask, 101, 5).unwrap();
         let e = exit_value(&b, &c, &fees, 4).unwrap();
-        // 2 at 99 and 2 at 97 (own lots at 98 are not exit liquidity).
+        // 2 at 99 and 2 at 97.
         assert_eq!(
             e.proceeds_atoms,
             c.notional(99, 2).unwrap() + c.notional(97, 2).unwrap()
@@ -702,14 +695,9 @@ mod tests {
         let c = ContractSpec::usdc_linear();
         let fees = FeeRates::binance_usdc_perpetual(4_000);
         let mut b = Book::new();
-        b.submit_limit(1, Owner::External, Side::Bid, 99, 2, true, SimTime(0))
-            .unwrap();
-        b.submit_limit(2, Owner::External, Side::Bid, 97, 5, true, SimTime(0))
-            .unwrap();
-        b.submit_limit(3, Owner::Own, Side::Bid, 98, 9, true, SimTime(0))
-            .unwrap();
-        b.submit_limit(4, Owner::External, Side::Ask, 101, 5, true, SimTime(0))
-            .unwrap();
+        b.add_external(Side::Bid, 99, 2).unwrap();
+        b.add_external(Side::Bid, 97, 5).unwrap();
+        b.add_external(Side::Ask, 101, 5).unwrap();
         // Window 3, half a lot per tick: two ticks per extrapolated lot.
         let x = DepthExtrapolation {
             window: 3,
@@ -796,23 +784,20 @@ mod tests {
             };
             let best = 5_000 + pick(100);
             let mut b = Book::new();
-            let mut id = 0;
-            let mut add = |b: &mut Book, owner, price, lots| {
-                id += 1;
-                b.submit_limit(id, owner, side, price, lots, true, SimTime(0))
-                    .unwrap();
+            let add = |b: &mut Book, price, lots| {
+                b.add_external(side, price, lots).unwrap();
             };
-            add(&mut b, Owner::External, best, 1 + pick(3));
+            add(&mut b, best, 1 + pick(3));
             let (mut visible, mut deepest) = (b.levels(side)[0].2, best);
             for k in 1..=x.window {
                 match pick(4) {
                     0 => {
                         let n = 1 + pick(3);
-                        add(&mut b, Owner::External, best + away * k, n);
+                        add(&mut b, best + away * k, n);
                         visible += n;
                         deepest = best + away * k;
                     }
-                    1 => add(&mut b, Owner::Own, best + away * k, 1 + pick(4)),
+                    1 => {}
                     _ => {}
                 }
             }
@@ -828,18 +813,13 @@ mod tests {
             let mut curve = b.clone();
             let mut open = b.clone();
             for j in 1..=extra {
-                add(
-                    &mut curve,
-                    Owner::External,
-                    start + away * x.offset(j).unwrap(),
-                    1,
-                );
+                add(&mut curve, start + away * x.offset(j).unwrap(), 1);
                 // Anywhere from one tick beyond the window to the curve.
                 let off = pick(x.offset(j).unwrap() + 1);
-                add(&mut open, Owner::External, start + away * off, 1);
+                add(&mut open, start + away * off, 1);
             }
             // More liquidity than the assumption needs changes nothing worse.
-            add(&mut open, Owner::External, start + away * 400, 9);
+            add(&mut open, start + away * 400, 9);
             let on_curve = exit_value(&curve, &c, &fees, position).unwrap();
             assert_eq!(on_curve, r.low, "case {case}");
             let real = exit_value(&open, &c, &fees, position).unwrap();

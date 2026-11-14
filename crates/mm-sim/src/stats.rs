@@ -1,4 +1,4 @@
-//! Small-sample statistics for path outcomes.
+//! Small-sample statistical calculations retained as an offline numerical oracle.
 //!
 //! Paths use independent seeds, so path outcomes are i.i.d. draws and the
 //! effective sample size is the number of paths. One-sided lower bounds use
@@ -11,7 +11,7 @@
 //! n = 10, 7.2% at n = 20 and 6.0% at n = 40 (4e6 samples each, standard
 //! error under 0.02 points; an earlier independent simulation gave the
 //! plain t bound 16%, 13%, 11%, 9%). The correction is weaker deeper in the
-//! tail: at the runner's per-bound Bonferroni level 0.05 / 187 (2.7e-4)
+//! tail: at a per-bound Bonferroni level 0.05 / 187 (2.7e-4)
 //! the rate is 3.43 times nominal at n = 40, 1.68 at n = 100 and 1.26 at
 //! n = 200 (standard errors 0.015, 0.013 and 0.013 at the 6e7, 4e7 and
 //! 3e7 samples of `size_table`; an independent simulation at 1.8e8
@@ -19,11 +19,11 @@
 //! samples 3.432, 1.678, 1.258, each +- 0.013 at most); at the earlier
 //! level 0.05 / 153 it is 3.25, 1.64 and 1.25 (standard errors 0.013,
 //! 0.011, 0.011; the two larger runs gave 3.255, 1.641, 1.250 and 3.249,
-//! 1.637, 1.242). At its default samples and fixed seeds `size_table`
+//! 1.637, 1.242). At the reference sample counts and fixed seeds `size_table`
 //! measures 3.405, 1.678, 1.281 and 3.223, 1.637, 1.258, each within 2.1
 //! standard errors of the larger runs quoted here. The test
 //! `size_table` (ignored by default) reproduces every number here. So the
-//! runner defaults to 200 paths and states the inflation it implies.
+//! a 200-sample reference set has the stated inflation.
 //!
 //! Not valid for rare large losses. Take a path that gains 1 with
 //! probability 0.95 and loses 19 with 0.05 (mean zero), n = 40. In the pure
@@ -35,8 +35,8 @@
 //! near zero: the correction does nothing, and they reject. The rate is
 //! then 12.87% at nominal 5% (2.57x) and 12.84% at nominal 5e-4 (257x;
 //! 1e7 samples each). Short simulated sessions rarely draw such tail
-//! events, so a positive lower bound says nothing about them: the worst
-//! path, the calibrated path loss limit and the stress scenarios do. With
+//! events, so a positive lower bound says nothing about them: a separate
+//! tail-loss bound is required. With
 //! fewer than two samples, or zero sample variance (which means duplicated
 //! paths, not certainty), no conclusion is drawn. Several bounds read together need a family-wise
 //! level (using the conservative correction chosen by the caller).
@@ -294,15 +294,6 @@ fn bound_from(s: Summary, quantile: f64) -> Result<Conclusion> {
     })
 }
 
-/// Paired differences `a[i] - b[i]` (same seeds), then [`lower_bound`].
-pub fn paired_lower_bound(a: &[f64], b: &[f64], alpha: f64) -> Result<Conclusion> {
-    if a.len() != b.len() {
-        return Err("paired samples need equal length".into());
-    }
-    let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
-    lower_bound(&d, alpha)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,13 +427,13 @@ mod tests {
         1.0 - rng.exponential(1.0).unwrap()
     }
 
-    /// The runner reads every bound at the Bonferroni level 0.05 / 187.
+    /// The reference calculation reads each bound at the Bonferroni level 0.05 / 187.
     /// At that tail level the skewness correction is not enough for few
     /// paths: under H0 with skewness -2 the rate at n = 40 is 3.43 +- 0.015
     /// times nominal (`size_table`, 6e7 samples), so 187 bounds could give
     /// up to about 17% family-wise, not 5%. At n = 200 it is 1.26 +- 0.013
-    /// (3e7 samples), about 6.3% family-wise. The runner's default path
-    /// count is 200.
+    /// (3e7 samples), about 6.3% family-wise. A 200-sample calculation is
+    /// still only a modest finite-sample guarantee.
     #[test]
     fn size_at_the_family_level_needs_many_paths() {
         let alpha = 0.05 / 187.0;
@@ -592,7 +583,7 @@ mod tests {
                 quoted,
             );
         }
-        // Skewness -2 at the runner's level 0.05 / 187 and at 0.05 / 153.
+        // Skewness -2 at the family-wise level 0.05 / 187 and at 0.05 / 153.
         for (level, quotes) in [(187.0, [3.43, 1.68, 1.26]), (153.0, [3.25, 1.64, 1.25])] {
             let alpha = 0.05 / level;
             for ((n, total), quoted) in [(40, 6e7), (100, 4e7), (200, 3e7)].into_iter().zip(quotes)
@@ -627,25 +618,5 @@ mod tests {
                 quoted,
             );
         }
-    }
-
-    #[test]
-    fn paired_differences() {
-        let a = [3.0, 4.0, 5.5, 6.0];
-        let b = [1.0, 2.5, 3.0, 4.0];
-        assert!(
-            paired_lower_bound(&a, &b, 0.05)
-                .unwrap()
-                .rejects_nonpositive()
-        );
-        assert!(matches!(
-            paired_lower_bound(&a, &a, 0.05).unwrap(),
-            Conclusion::Inconclusive { .. }
-        ));
-        assert!(
-            !paired_lower_bound(&a, &a, 0.05)
-                .unwrap()
-                .rejects_nonpositive()
-        );
     }
 }

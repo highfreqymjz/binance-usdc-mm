@@ -21,7 +21,7 @@
 | `deploy` | Binance 公开只读采集部署；实盘服务完整交付仍待完成 |
 | `examples` | 明确标注的合成配置与离线样例，不代表账户规则 |
 
-生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`mm-sim-replay` 和 `account-economics` 是离线工具，不是并行实盘策略入口。旧的固定价差/库存敏感 runner、生成市场、虚拟 L2/L3 执行、模拟 PnL CLI 和配套统计/参考模型已从源码移除；剩余 markout 队列估计仅用于真实录制上的数据诊断。
+生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`mm-sim-replay` 和 `account-economics` 是离线工具，不是并行实盘策略入口。旧的固定价差/库存敏感 runner、生成市场、虚拟 L2/L3 撮合 Venue、配对模拟收益路径和模拟策略统计入口已从源码移除；剩余 markout 队列估计仅用于真实录制上的反事实数据诊断，独立账务/统计数学只作为离线数值 Oracle，不代表模拟盈利证据。
 
 `mm-sim-replay calibrate-release` 只接受通用 `release_calibration::Plan`；Plan 可声明 diffusion、mean-reverting/OU、Hawkes、延迟、观测似然及 adverse-selection 拟合目标。原 quote-edge 专用 OU、MarkPrice diffusion 和 markout 的必要统计计算分别由 mean-reverting、diffusion 与 adverse-selection 目标承接，统一使用同一 Dataset、切分、hash、报告和 `ReleaseBuild`。显式要求拟合但数据无法识别的目标会使校准失败；未声明的参数仍沿用模板值，不能视为已校准。旧 quote-edge 构造器仅留在 `offline-tools + test` 的执行管线夹具，不进入普通库或生产 CLI。正式模型发布仍由 `exchange-offline build-release` 生成、由 `exchange-offline verify-release` 校验并可重建制品。设计 §16.3 要求的完整联合模型、动作条件财富/转移核、继续价值误差证据及时间外验证尚未全部接通或由目标数据证明，当前制品不得据此标为生产完成。
 
