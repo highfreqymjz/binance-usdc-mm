@@ -405,6 +405,23 @@ impl SupportDomain {
                 return Err(format!("release support {name} is unbounded"));
             }
         }
+        // A currently observed order can be inside support while a later
+        // released proposal exceeds it. The finite action catalog is part
+        // of the release contract too, so require its full order and
+        // inventory range to fit inside the declared observation support.
+        if let Some(catalog) = artifact
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.catalog.as_ref())
+            && (catalog
+                .order_lots
+                .iter()
+                .any(|lots| *lots > self.maximum_order_lots)
+                || catalog.minimum_inventory_lots < -self.maximum_inventory_lots
+                || catalog.maximum_inventory_lots > self.maximum_inventory_lots)
+        {
+            return Err("release support does not cover the execution catalog".into());
+        }
         if let Some(contract) = contract {
             let units = contract.units();
             if self
