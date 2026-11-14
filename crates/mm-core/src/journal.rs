@@ -32,7 +32,7 @@ impl Format {
 }
 /// Length prefix plus checksum.
 const FRAMING: u64 = 36;
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct Record {
     pub sequence: u64,
     /// Current wire format is a lowercase hex hash only.
@@ -444,7 +444,7 @@ impl FileReader {
     /// `format` is the journal's (from its segment 0); a continuation
     /// segment does not name it. It is used only to vet an incomplete final
     /// frame.
-    pub fn open(path: &Path, max_record: usize, format: Option<Format>) -> Result<Self> {
+    pub fn open(path: &Path, max_record: usize, _format: Option<Format>) -> Result<Self> {
         check_capacity(max_record)?;
         let mut file = File::open(path).map_err(err)?;
         let end = file.metadata().map_err(err)?.len();
