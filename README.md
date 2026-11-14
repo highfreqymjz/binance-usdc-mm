@@ -16,14 +16,14 @@
 |---|---|
 | `crates/exchange-connectors` | 主程序、协议适配、Session、调度、持久发送门、恢复和 watchdog |
 | `crates/mm-core` | 唯一事实内核、精确账务、订单状态机、风控、WAL、联合模型和 QVI |
-| `crates/mm-sim` | 显式启用的录制事件导出、训练数据、校准和 markout 诊断；不包含生成市场或虚拟执行 |
+| `crates/mm-sim` | 显式启用的录制数据导出、校准和数值 Oracle；不包含合成市场、虚拟成交或假设队列估计 |
 | `tools/market-census` | 公开行情录制、质量检查和离线研究 |
 | `deploy` | Binance 公开只读采集部署；实盘服务完整交付仍待完成 |
 | `examples` | 明确标注的合成配置与离线样例，不代表账户规则 |
 
-生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`mm-sim-replay` 和 `account-economics` 是离线工具，不是并行实盘策略入口。旧的固定价差/库存敏感 runner、生成市场、虚拟 L2/L3 撮合 Venue、配对模拟收益路径和模拟策略统计入口已从源码移除；剩余 markout 队列估计仅用于真实录制上的反事实数据诊断，独立账务/统计数学只作为离线数值 Oracle，不代表模拟盈利证据。
+生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`mm-sim-replay` 和 `account-economics` 是离线工具，不是并行实盘策略入口。旧的固定价差/库存敏感 runner、合成市场、虚拟 Venue、配对模拟收益以及从公开行情推断自有成交的队列/markout估计已从源码移除；独立账务、统计和有限时域 Oracle 只用于离线数值检查，不产生策略盈利证据。
 
-`mm-sim-replay calibrate-release` 只接受通用 `release_calibration::Plan`；Plan 可声明 diffusion、mean-reverting/OU、Hawkes、延迟、观测似然及 adverse-selection 拟合目标。原 quote-edge 专用 OU、MarkPrice diffusion 和 markout 的必要统计计算分别由 mean-reverting、diffusion 与 adverse-selection 目标承接，统一使用同一 Dataset、切分、hash、报告和 `ReleaseBuild`。显式要求拟合但数据无法识别的目标会使校准失败；未声明的参数仍沿用模板值，不能视为已校准。旧 quote-edge 构造器仅留在 `offline-tools + test` 的执行管线夹具，不进入普通库或生产 CLI。正式模型发布仍由 `exchange-offline build-release` 生成、由 `exchange-offline verify-release` 校验并可重建制品。设计 §16.3 要求的完整联合模型、动作条件财富/转移核、继续价值误差证据及时间外验证尚未全部接通或由目标数据证明，当前制品不得据此标为生产完成。
+`mm-sim-replay calibrate-release` 只接受通用 `release_calibration::Plan`；Plan 可声明 diffusion、mean-reverting/OU、Hawkes、延迟和观测似然拟合目标。它不读取假设队列成交，也不从公开行情生成 adverse-selection 校准值；发布模板中已有的 adverse-selection 参数不会被本命令拟合，不能声称已获真实自有成交数据支持。显式要求拟合但数据无法识别的目标会使校准失败；未声明的参数仍沿用模板值，不能视为已校准。旧 quote-edge 构造器仅留在 `offline-tools + test` 的执行管线夹具，不进入普通库或生产 CLI。正式模型发布仍由 `exchange-offline build-release` 生成、由 `exchange-offline verify-release` 校验并可重建制品。设计 §16.3 要求的完整联合模型、动作条件财富/转移核、继续价值误差证据及时间外验证尚未全部接通或由目标数据证明，当前制品不得据此标为生产完成。
 
 ## 公开只读入口
 
@@ -38,5 +38,5 @@ BTCUSDC 是示例，不是最终选币结果。服务示例使用合成规则、
 
 - [最终设计](docs/FINAL_SYSTEM_DESIGN.md)规定目标行为、模型和交付条件。[实施状态](docs/IMPLEMENTATION_STATUS.md)列出当前已有能力及阻断项。
 - [运行手册](docs/OPERATIONS.md)包含连接命令、配置、启停恢复和执行故障验收矩阵。[配置示例](examples/README.md)、[首次连接清单](examples/BINANCE_FIRST_CONNECT_CHECKLIST.md)和[公开采集部署](deploy/README.md)随部署工具分发。
-- [行情录制](tools/market-census/README.md)和[离线模拟](crates/mm-sim/README.md)说明各自工具的实际输入输出。
+- [行情录制](tools/market-census/README.md)和[离线工具](crates/mm-sim/README.md)说明各自工具的实际输入输出。
 - 任务认领、提交和审核规则见[协作要求](AGENTS.md)。

@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use exchange_connectors::execution::Binding;
 use mm_core::engine::Config;
 use mm_sim::{
-    passive_replay, release_calibration,
+    release_calibration,
     training_export::{self, Hashed},
 };
 use serde::Serialize;
@@ -23,32 +23,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Estimate counterfactual passive queue and markout evidence from Binance recordings.
-    MarkoutEstimate {
-        #[arg(long)]
-        plan: PathBuf,
-        #[arg(long)]
-        l2: PathBuf,
-        #[arg(long)]
-        market: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        gate: PathBuf,
-    },
-    /// Validate an estimate against a disjoint control recording estimate.
-    MarkoutValidate {
-        #[arg(long)]
-        estimate: PathBuf,
-        #[arg(long)]
-        control: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        maker_fee_millibp: i64,
-        #[arg(long, default_value_t = 100)]
-        margin_millibp: i64,
-        #[arg(long)]
-        output: PathBuf,
-    },
     /// Fit declared release parameters from a compatible exported dataset.
     CalibrateRelease {
         #[arg(long)]
@@ -59,8 +33,6 @@ enum Command {
         output: PathBuf,
         #[arg(long)]
         report: PathBuf,
-        #[arg(long)]
-        adverse_selection: Option<PathBuf>,
     },
     /// Replay recorded evidence through production Session and export observed feature sequences.
     ExportTraining {
@@ -122,116 +94,18 @@ fn write_new_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     file.sync_all().map_err(|e| e.to_string())
 }
 
-fn with_feed<T>(
-    symbol: &str,
-    units: Option<&mm_core::Units>,
-    l2: &Path,
-    market: &Path,
-    inputs: &mut Vec<training_export::Input>,
-    f: impl FnOnce(&mut dyn passive_replay::Feed) -> Result<T, String>,
-) -> Result<T, String> {
-    let public_input: Box<dyn Read> = if l2.as_os_str() == "-" {
-        Box::new(std::io::stdin())
-    } else {
-        Box::new(File::open(l2).map_err(|e| format!("{}: {e}", l2.display()))?)
-    };
-    let mut public = Hashed::new(public_input);
-    let mut other =
-        Hashed::new(File::open(market).map_err(|e| format!("{}: {e}", market.display()))?);
-    let units = units.ok_or("Binance replay needs instrument units")?;
-    let mut feed = passive_replay::BinanceFeed::new(
-        BufReader::with_capacity(1 << 20, &mut public),
-        BufReader::with_capacity(1 << 20, &mut other),
-        symbol,
-        *units,
-    )
-    .map_err(|e| e.to_string())?;
-    let result = f(&mut feed)?;
-    inputs.push(other.finish(&market.display().to_string()));
-    inputs.insert(0, public.finish(&l2.display().to_string()));
-    Ok(result)
-}
-
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::MarkoutEstimate {
-            plan,
-            l2,
-            market,
-            output,
-            gate: gate_path,
-        } => {
-            let plan: passive_replay::EstimatePlan =
-                serde_json::from_slice(&read_bounded(&plan, cli.maximum_bytes)?)
-                    .map_err(|e| e.to_string())?;
-            let mut inputs = Vec::new();
-            let mut estimate = with_feed(
-                &plan.sampling.symbol,
-                plan.sampling.units.as_ref(),
-                &l2,
-                &market,
-                &mut inputs,
-                |feed| {
-                    passive_replay::estimate_feed(feed, &plan)
-                        .map(|x| x.0)
-                        .map_err(|e| e.to_string())
-                },
-            )?;
-            estimate.inputs = inputs;
-            let bytes = serde_json::to_vec_pretty(&estimate).map_err(|e| e.to_string())?;
-            let mut file = create(&output)?;
-            file.write_all(&bytes).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-            let table = passive_replay::gate_of(&bytes).map_err(|e| e.to_string())?;
-            write_new_json(&gate_path, &table)?;
-            println!(
-                "{}",
-                serde_json::to_string(&serde_json::json!({
-                    "estimate_sha256": table.estimate_sha256,
-                    "samples": estimate.sampling.samples,
-                    "gate_cells": table.cells.len(),
-                }))
-                .map_err(|e| e.to_string())?
-            );
-            Ok(())
-        }
-        Command::MarkoutValidate {
-            estimate,
-            control,
-            maker_fee_millibp,
-            margin_millibp,
-            output,
-        } => {
-            let estimate = read_bounded(&estimate, cli.maximum_bytes)?;
-            let control = read_bounded(&control, cli.maximum_bytes)?;
-            let report =
-                passive_replay::validate(&estimate, &control, maker_fee_millibp, margin_millibp)
-                    .map_err(|e| e.to_string())?;
-            write_new_json(&output, &report)?;
-            println!("{}", serde_json::to_string(&serde_json::json!({
-                "scenario_cells_with_bound": report.cells.len(),
-                "estimate_positive": report.estimate_positive,
-                "estimate_and_control_positive": report.estimate_and_control_positive,
-                "estimate_and_control_lower_positive": report.estimate_and_control_lower_positive,
-            })).map_err(|e| e.to_string())?);
-            Ok(())
-        }
         Command::CalibrateRelease {
             plan,
             dataset,
             output,
             report,
-            adverse_selection,
         } => {
             let plan: release_calibration::Plan = json(&plan, cli.maximum_bytes)?;
             let dataset = read_bounded(&dataset, cli.maximum_bytes)?;
-            let estimate = adverse_selection
-                .as_ref()
-                .map(|p| read_bounded(p, cli.maximum_bytes))
-                .transpose()?;
             let (build, fitted) =
-                release_calibration::calibrate_with(&plan, &dataset, estimate.as_deref())
-                    .map_err(|e| e.to_string())?;
+                release_calibration::calibrate(&plan, &dataset).map_err(|e| e.to_string())?;
             write_new_json(&output, &build)?;
             write_new_json(&report, &fitted)?;
             println!(

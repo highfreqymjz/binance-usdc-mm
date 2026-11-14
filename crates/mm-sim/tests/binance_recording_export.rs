@@ -1,29 +1,16 @@
 //! A Binance USD-M recording (real DOGEUSDC depth excerpt, see
-//! `fixtures/recorded/SOURCES.md`; mark prices and trades added here in the
-//! documented `/market` shape with made-up values) reaches both offline
-//! consumers through one reader: the training exporter (production session
-//! and kernel) and the passive replay (production decoder). Both see the
-//! same book. Offline only; not verified against a live venue.
+//! `fixtures/recorded/SOURCES.md`) passes through the production Session and
+//! kernel training exporter. The `/market` records in this test are fixtures
+//! and do not represent actual strategy fills or economic evidence.
 use exchange_connectors::execution::Binding;
 use mm_core::engine::Config;
-use mm_sim::{
-    passive_replay::{BinanceFeed, Feed},
-    training_export::{Exporter, Spec, replay_binance},
-};
+use mm_sim::training_export::{Exporter, Spec, replay_binance};
 use serde_json::{Value, json};
 
 const DOGE: &str = include_str!(
     "../../exchange-connectors/tests/fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson"
 );
 
-fn units() -> mm_core::Units {
-    mm_core::Units {
-        price_decimals: 6,
-        quantity_decimals: 0,
-        tick: 10,
-        lot: 1,
-    }
-}
 fn service() -> (Binding, Config) {
     let mut c: Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
@@ -97,7 +84,7 @@ fn market() -> String {
 }
 
 #[test]
-fn the_exporter_and_the_passive_replay_read_one_binance_recording_alike() {
+fn recorded_binance_messages_reach_the_production_exporter() {
     let (binding, core) = service();
     let dir = tempfile::tempdir().unwrap();
     let mut exporter = Exporter::new(binding, core, spec(), &dir.path().join("scratch")).unwrap();
@@ -135,33 +122,4 @@ fn the_exporter_and_the_passive_replay_read_one_binance_recording_alike() {
     assert!(records.len() > 20, "{}", records.len());
     // Receive times strictly increase (no shared physical timestamp).
     assert!(records.windows(2).all(|w| w[0].end < w[1].end));
-
-    let mut feed = BinanceFeed::new(
-        std::io::Cursor::new(DOGE),
-        std::io::Cursor::new(market()),
-        "DOGEUSDC",
-        units(),
-    )
-    .unwrap();
-    let mut trades = 0;
-    while let Some(events) = feed.next_events().unwrap() {
-        trades += events
-            .iter()
-            .filter(|e| matches!(e.event, mm_sim::passive_replay::Event::Trade { .. }))
-            .count();
-    }
-    assert!(trades >= 3, "{trades}");
-    // The last exported best bid (a feature in ticks) is the replay's
-    // final best bid.
-    let bid_atoms = feed
-        .canonical()
-        .bids
-        .last_key_value()
-        .map(|(p, _)| *p)
-        .unwrap();
-    assert_eq!(
-        records.last().unwrap().features[0],
-        Some((bid_atoms / 10) as f64)
-    );
-    assert_eq!(feed.book().best_bid().unwrap().0 * 10, bid_atoms);
 }

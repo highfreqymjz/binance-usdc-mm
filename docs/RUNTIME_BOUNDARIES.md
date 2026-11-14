@@ -31,13 +31,13 @@ remain on the live path. They are not removed or feature-gated.
 
 The connector `offline-tools` feature exposes Binance recording decoding,
 evidence inspection, WAL benchmarking, and release artifact verification.
-Recorded event export and offline diagnostics live behind the explicit
-`mm-sim/offline-replay` feature. Synthetic market generation, virtual L3
-execution, and simulated PnL workflows have been removed.
+Recorded event export and model calibration live behind the explicit
+`mm-sim/offline-replay` feature. Synthetic market generation, virtual venues,
+hypothetical own-fill/queue estimation, and simulated PnL workflows have been
+removed.
 
 | Entry/module | Callers and purpose | Classification |
 | --- | --- | --- |
-| `mm-sim-replay markout-estimate/markout-validate` → `mm_sim::passive_replay` | Data-backed queue/markout diagnostics on recorded feeds | OPT_IN_OFFLINE; estimates are not own fills or PnL |
 | `mm-sim-replay calibrate-release` → `mm_sim::release_calibration` | Fit canonical `ReleaseBuild` inputs from exported records | KEEP_OFFLINE in `mm-sim`; shared mathematics remains in Core |
 | `mm-sim-replay export-training` → `mm_sim::training_export` + connector `Session` / `binance_recording` | Replay through production Session and export observed batches | KEEP_OFFLINE in `mm-sim`; recording decoder remains in connector |
 | `WalVerify`, `WalCheckpoint`, `EvidenceReport`, `WalBench` | Offline WAL validation/checkpointing, evidence inspection, and storage benchmark | KEEP_OFFLINE |
@@ -46,16 +46,14 @@ execution, and simulated PnL workflows have been removed.
 | `core-model` binary | `mm-core/src/bin/core-model.rs`; requires `mm-core/offline-model-tools`, used for offline model compilation diagnostics and research jobs | KEEP_OFFLINE |
 | `core-kernel` binary | `mm-core/src/bin/core-kernel.rs`; requires `mm-core/offline-model-tools`, normalized-frame/WAL command-line harness | KEEP_OFFLINE |
 | `mm-core::joint::{fitting,observed_training,observable,smdp,job}` and QVI solve/release build APIs | gated by `offline-model-tools`; no live connector caller | KEEP_OFFLINE |
-| `mm-sim-replay` binary | Recorded event export, markout, and calibration; `offline-replay` feature | OPT_IN_OFFLINE |
-| `mm_sim::passive_replay::BinanceFeed` | Hypothetical queue and markout analysis over the shared Binance recording reader and production market adapter | KEEP_OFFLINE in `mm-sim`; retain connector decoder and adapter |
+| `mm-sim-replay` binary | Recorded observation export and model calibration; `offline-replay` feature | OPT_IN_OFFLINE |
 | `market_replay` example | Capture-format per-event Session/observation diagnostics; public-only live mode is short-duration and read-only | KEEP_OFFLINE_DIAGNOSTIC |
 | `tools/market-census/l2book.py` | Standalone recording quality/rebuild tool used by `record_l2.py` and `replay_check.py` | KEEP_OFFLINE |
 
-The passive replay book is a research view over canonical session-decoded
-events, expressed in ticks and floating quantities for queue and markout
-diagnostics. It is not the authoritative production book and cannot be
-imported in a default live build. It no longer includes a virtual exchange,
-order matching, or simulated account/PnL path.
+Rust recorded-data processing has no second replay book or hypothetical
+execution model. Binance recordings use the shared connector reader and
+production Session/MarketAdapter; the kernel numerical oracles are separate
+offline calculations and do not model queue position or own fills.
 
 ## Shared implementation
 
@@ -68,12 +66,11 @@ order matching, or simulated account/PnL path.
 ## Independent validation implementations
 
 `tools/market-census/l2book.py` remains a Python recording-quality and book
-rebuild tool used by `record_l2.py` and `replay_check.py`. The Rust passive
-replay no longer has its own raw-record parser: it consumes the shared
-`binance_recording::Reader` and production `MarketAdapter`, then keeps a
-floating-point tick/quantity view only for hypothetical queue and markout
-calculations. This view is not a second canonical book. Golden coverage for
-the shared Binance recording path is in `tests/binance_recording_export.rs`.
+rebuild tool used by `record_l2.py` and `replay_check.py`. Rust recorded-data
+export consumes the shared `binance_recording::Reader` and production
+`MarketAdapter` through Session; it has no hypothetical order or queue model.
+Golden coverage for the shared Binance recording path is in
+`tests/binance_recording_export.rs`.
 The retained `export-training` path replays captured Binance public messages
 or a recorded evidence WAL through production `Session` and `Engine`, then
 exports the observations available to the model. Public-only data cannot
@@ -85,8 +82,9 @@ remains an implementation gap.
 
 ### Replay scope and explicit limits
 
-The old virtual L2/L3 execution loop and generated market path have been
-removed. `export-training` is the remaining recorded event-processing entry:
+The old virtual execution loops, generated market path, and public-data
+assumed-fill estimator have been removed. `export-training` is the remaining
+recorded event-processing entry:
 it drives the production Session/Engine with the supplied recording or
 evidence WAL and exports observed batches. It does not create fills, infer
 cancel confirmations, or calculate simulated PnL. The current public Binance
@@ -99,19 +97,15 @@ acceptance remain open work.
 
 ## Source-size accounting
 
-At cleanup commit `fd7644d`, the current working source inventory contains
-209 Rust/Python/Shell/TOML files and 106,403 physical lines: 179 Rust files /
-100,670 lines (including tests and fixtures), 22 Python files / 5,124 lines,
-3 Shell files / 481 lines, and 5 TOML files / 128 lines. The three crates
-contain 47,847 Rust lines in `mm-core`, 45,550 in `exchange-connectors`, and
-7,273 in `mm-sim` (6,403 under `mm-sim/src`, 870 under `mm-sim/tests`). These
-counts include comments and blank lines; they exclude Markdown, JSON/YAML,
-lockfiles, generated build output, and Git metadata. This is a physical source
-inventory, not executable-instruction count.
+The source inventory at the next cleanup commit is recorded here after the
+code changes are committed. Counts use physical lines (including comments,
+blank lines, tests, and fixtures) in Rust, Python, Shell, and TOML files;
+Markdown, JSON/YAML, lockfiles, generated build output, and Git metadata are
+excluded.
 
 At baseline `efcc513`, `exchange-connectors` had a normal dependency on
 `mm-sim`. At the 2026-11-14 working-tree snapshot, `mm-sim/src` contains the
-offline event-export, training, calibration, and markout modules; none
+offline event-export, training, calibration, and numerical-oracle modules; none
 are in the default connector dependency graph. The three connector modules
 behind `offline-tools` contain 1,918 physical Rust lines. These are separate
 directory counts, not a claim that they account for every source line excluded
@@ -148,9 +142,9 @@ graph. Verify with `cargo tree -p exchange-connectors -e normal,features` (no
 
 The shared definitions do not treat different sampling units as interchangeable.
 `mm-core::joint::adverse_selection::block_standard_error` estimates uncertainty
-across time blocks of event-level fills; passive replay uses that same function
-for its per-cell error and its single circular block bootstrap for temporal
-comparisons. `mm-core::joint::statistics::estimate` is for
+across time blocks of event-level fills; it remains a reusable statistical
+primitive, with no current public-data assumed-fill caller.
+`mm-core::joint::statistics::estimate` is for
 independent replicate values used by fitting/economic evidence, while
 `time_rescaling` is a point-process residual diagnostic. Reports name their
 unit, window, and dependence assumption; they are not interchangeable P&L

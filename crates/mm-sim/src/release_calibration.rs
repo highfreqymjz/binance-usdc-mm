@@ -197,38 +197,6 @@ pub struct Plan {
     pub latency: Vec<LatencyPlan>,
     #[serde(default)]
     pub observed: Option<ObservedPlan>,
-    /// Own-fill labels whose fill is valued against the mark displaced by
-    /// the adverse selection estimate (`markout-estimate`).
-    #[serde(default)]
-    pub adverse_selection: Option<AdverseSelectionPlan>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AdverseSelectionTarget {
-    pub mode: usize,
-    pub flow: String,
-    pub label: String,
-    /// Side of the own fill: 1 our bid, -1 our ask.
-    pub side: i8,
-    /// Price of the order against its own touch when it was posted.
-    pub level_ticks: i64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AdverseSelectionPlan {
-    pub resets: Vec<AdverseSelectionTarget>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdverseSelectionApplied {
-    pub label: String,
-    pub side: i8,
-    pub level_ticks: i64,
-    /// Gate-resolution from-fill cells of that side and level.
-    pub cells: usize,
-    /// Of those, without a lower bound (too few blocks): ignored.
-    pub cells_without_bound: usize,
-    /// The most adverse lower bound over those cells and every horizon.
-    pub displacement_bp: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarkQuantity {
@@ -254,11 +222,6 @@ pub struct Report {
     pub hawkes_marks: Vec<MarkQuantity>,
     pub latency: Vec<(String, LatencyFit)>,
     pub observed: Option<ProgramFitSummary>,
-    /// sha256 of the adverse selection estimate file, when one was used.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adverse_selection_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub adverse_selection: Vec<AdverseSelectionApplied>,
     /// Every parameter kept at the template value for lack of data.
     pub no_data: Vec<String>,
     pub caveats: Vec<String>,
@@ -471,67 +434,6 @@ pub fn label_mark_quantities(
         .collect()
 }
 
-/// The model's adverse selection from an estimate file (`bytes` as
-/// written by `markout-estimate`): for each target, the most adverse
-/// worst-horizon lower bound of the estimate's from-fill cells of its side
-/// and level (every spread, imbalance and trade size pooled by taking the
-/// minimum; a cell without a bound is skipped, no bounded cell refuses).
-/// Conservative by construction: the release values a fill at the worst
-/// bounded cell it could come from.
-pub fn adverse_selection_resets(
-    plan: &AdverseSelectionPlan,
-    bytes: &[u8],
-) -> Result<(
-    mm_core::joint::compile::AdverseSelection,
-    Vec<AdverseSelectionApplied>,
-)> {
-    use mm_core::joint::compile::{AdverseSelection, AdverseSelectionReset};
-    let estimate: crate::passive_replay::Estimate =
-        serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    if estimate.format != crate::passive_replay::ESTIMATE_FORMAT {
-        return Err("not an adverse selection estimate".into());
-    }
-    let mut resets = Vec::new();
-    let mut applied = Vec::new();
-    for t in &plan.resets {
-        let cells: Vec<_> = estimate
-            .from_fill
-            .gate_cells
-            .iter()
-            .filter(|c| c.key.side == t.side && c.key.level_ticks == t.level_ticks)
-            .collect();
-        let bounded: Vec<f64> = cells.iter().filter_map(|c| c.worst_lower_bp()).collect();
-        let displacement_bp = bounded.iter().copied().reduce(f64::min).ok_or_else(|| {
-            format!(
-                "adverse selection estimate has no bounded cell for side {} level {}",
-                t.side, t.level_ticks
-            )
-        })?;
-        resets.push(AdverseSelectionReset {
-            mode: t.mode,
-            flow: t.flow.clone(),
-            label: t.label.clone(),
-            side: t.side,
-            displacement_bp,
-        });
-        applied.push(AdverseSelectionApplied {
-            label: t.label.clone(),
-            side: t.side,
-            level_ticks: t.level_ticks,
-            cells: cells.len(),
-            cells_without_bound: cells.len() - bounded.len(),
-            displacement_bp,
-        });
-    }
-    Ok((
-        AdverseSelection {
-            estimate_sha256: exchange_connectors::hash(bytes),
-            resets,
-        },
-        applied,
-    ))
-}
-
 /// The calibration's time split: the `holdout_fraction` quantile of every
 /// record's end time over all sequences (`None` without records).
 pub fn split_time(dataset: &Dataset, holdout_fraction: f64) -> Result<Option<f64>> {
@@ -570,18 +472,8 @@ fn feature_series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
         .collect()
 }
 
-/// Runs the plan on the dataset (`dataset_bytes` are the dataset file's
-/// bytes, which identify it). Returns the build request and the report.
+/// Runs the plan on the recorded dataset and returns a ReleaseBuild and report.
 pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Report)> {
-    calibrate_with(plan, dataset_bytes, None)
-}
-/// As [`calibrate`], with the adverse selection estimate file the plan's
-/// `adverse_selection` targets read (required exactly when it has some).
-pub fn calibrate_with(
-    plan: &Plan,
-    dataset_bytes: &[u8],
-    adverse_selection: Option<&[u8]>,
-) -> Result<(ReleaseBuild, Report)> {
     let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
     if dataset.format != crate::training_export::FORMAT {
         return Err("unknown training dataset format".into());
@@ -781,21 +673,6 @@ pub fn calibrate_with(
         caveats.push("no delay hazard was declared for fitting".into());
     }
 
-    let (adverse_selection_sha256, adverse_applied) =
-        match (&plan.adverse_selection, adverse_selection) {
-            (Some(p), Some(bytes)) => {
-                let (a, applied) = adverse_selection_resets(p, bytes)?;
-                let sha = a.estimate_sha256.clone();
-                build.program.adverse_selection = Some(a);
-                (Some(sha), applied)
-            }
-            (None, None) => (None, vec![]),
-            _ => {
-                return Err(
-                    "the plan's adverse selection targets and the estimate file go together".into(),
-                );
-            }
-        };
     if !no_data.is_empty() {
         return Err(format!(
             "calibration has requested targets without data; refusing to emit a ReleaseBuild: {}",
@@ -804,8 +681,6 @@ pub fn calibrate_with(
     }
     let mut report = Report {
         split_time,
-        adverse_selection_sha256,
-        adverse_selection: adverse_applied,
         dataset_sha256: dataset_sha256.clone(),
         plan_sha256,
         calibration_version: String::new(),
@@ -833,105 +708,9 @@ pub fn calibrate_with(
         &report.plan_sha256[..16],
         &report_sha256[..16]
     );
-    if let Some(a) = &report.adverse_selection_sha256 {
-        report
-            .calibration_version
-            .push_str(&format!(":as={}", &a[..16]));
-    }
     build.program.calibration_version = report.calibration_version.clone();
     build.prior_evidence_hash = dataset_sha256;
     Ok((build, report))
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use mm_core::joint::adverse_selection::{self as a, CellKey, Measure, Sample};
-
-    pub(crate) fn estimate(samples: &[Sample]) -> Vec<u8> {
-        let options = a::Options {
-            horizons_s: vec![1.0, 5.0],
-            block_ns: 100,
-            z: 1.645,
-            prior_mean_bp: -3.0,
-            prior_samples: 10.0,
-            minimum_blocks: 3,
-            interval: (0.1, 0.9),
-            holdout_fraction: 0.3,
-        };
-        let e = crate::passive_replay::Estimate {
-            format: crate::passive_replay::ESTIMATE_FORMAT.into(),
-            inputs: vec![],
-            plan_sha256: "0".repeat(64),
-            plan: serde_json::from_value(serde_json::json!({
-                "sampling": {"symbol": "X", "tick": 1.0, "lot": 1.0, "order_lots": 1.0,
-                    "interval_ms": 1, "maximum_rest_ms": 1, "levels": [0], "match_ms": 1,
-                    "latency_ms": 0, "horizons_s": [1.0, 5.0],
-                    "bins": {"imbalance_permille": [], "spread_cap": 2, "volume_lots": [1.0]}},
-                "options": options,
-            }))
-            .unwrap(),
-            sampling: Default::default(),
-            from_placement: a::table(samples, Measure::FromPlacement, &options).unwrap(),
-            from_fill: a::table(samples, Measure::FromFill, &options).unwrap(),
-            from_price: None,
-            calibration_from_placement: a::calibrate(samples, Measure::FromPlacement, &options)
-                .unwrap(),
-            calibration_from_fill: a::calibrate(samples, Measure::FromFill, &options).unwrap(),
-            caveats: vec![],
-        };
-        serde_json::to_vec(&e).unwrap()
-    }
-    pub(crate) fn sample(spread: i64, t: u64, v: f64) -> Sample {
-        Sample {
-            key: CellKey {
-                side: 1,
-                level_ticks: 0,
-                spread_ticks: spread,
-                imbalance_bin: 0,
-                volume_bin: Some(0),
-                reference_bin: None,
-                hidden: None,
-                since_change_bin: None,
-            },
-            time_ns: t,
-            from_placement_bp: vec![v, v],
-            from_fill_bp: vec![v - 1.0, v - 2.0],
-            from_price_bp: vec![],
-        }
-    }
-
-    // Audit C3 / A3: the model's fill displacement comes from the estimate
-    // file (its sha256 bound), as the most adverse bounded cell.
-    #[test]
-    fn the_fill_displacement_is_read_from_the_estimate_not_typed() {
-        let mut samples: Vec<Sample> = (0..300).map(|i| sample(1, i * 50, 1.0)).collect();
-        samples.extend((0..300).map(|i| sample(2, i * 50, -2.0)));
-        // A third cell with too few blocks has no bound and is ignored.
-        samples.push(sample(3, 0, 50.0));
-        let bytes = estimate(&samples);
-        let plan = AdverseSelectionPlan {
-            resets: vec![AdverseSelectionTarget {
-                mode: 0,
-                flow: "keep".into(),
-                label: "fill".into(),
-                side: 1,
-                level_ticks: 0,
-            }],
-        };
-        let (adverse, applied) = adverse_selection_resets(&plan, &bytes).unwrap();
-        assert_eq!(adverse.estimate_sha256, exchange_connectors::hash(&bytes));
-        assert_eq!(applied[0].cells, 3);
-        assert_eq!(applied[0].cells_without_bound, 1);
-        // Spread-2 cell, 5 s horizon: -4 bp shrunk a little toward -3,
-        // minus its error: below -4 and above -4.5.
-        let d = adverse.resets[0].displacement_bp;
-        assert!(d < -3.9 && d > -4.5, "{d}");
-        // A side without any bounded cell is refused.
-        let mut other = plan.clone();
-        other.resets[0].side = -1;
-        assert!(adverse_selection_resets(&other, &bytes).is_err());
-    }
 }
 
 #[cfg(test)]
