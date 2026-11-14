@@ -293,10 +293,14 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
     fn clock(&mut self, _w: u64, m: u64) -> u64 {
         m
     }
-    fn stamp(&mut self, at: u64) -> u64 {
-        let t = at.max(self.last_receive_ns + 1);
+    fn stamp(&mut self, at: u64) -> Result<u64> {
+        let next = self
+            .last_receive_ns
+            .checked_add(1)
+            .ok_or("recorded receive timestamp overflow")?;
+        let t = at.max(next);
         self.last_receive_ns = t;
-        t
+        Ok(t)
     }
     fn count_marker(&mut self, source: Source, name: &str) {
         let s = match source {
@@ -347,7 +351,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
         }
         if self.flushing && !self.awaiting {
             if let Some((raw, at)) = self.held.pop_front() {
-                let receive_ns = self.stamp(at);
+                let receive_ns = self.stamp(at)?;
                 return Ok(Some(Record::Public {
                     source: Source::Public,
                     raw,
@@ -394,7 +398,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
             *previous = Some(raw.c);
         }
         if changed {
-            let r = self.lost(source, at, "connection_changed");
+            let r = self.lost(source, at, "connection_changed")?;
             self.pending.push_back(r);
             match source {
                 Source::Public => self.public_connection = Some(raw.c),
@@ -406,7 +410,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
             self.count_marker(source, &name);
             match (source, name.as_str()) {
                 (_, "disconnect" | "crashed" | "clock_jump") => {
-                    let r = self.lost(source, at, &name);
+                    let r = self.lost(source, at, &name)?;
                     self.pending.push_back(r);
                 }
                 (Source::Public, "snapshot") => {
@@ -421,7 +425,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
                     self.report.snapshots_used += 1;
                     self.awaiting = false;
                     self.flushing = true;
-                    let receive_ns = self.stamp(fetched);
+                    let receive_ns = self.stamp(fetched)?;
                     self.pending.push_back(Record::Public {
                         source,
                         raw: body.as_bytes().to_vec(),
@@ -450,13 +454,15 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
             Source::Public => {}
             Source::Market => {
                 if let Some(id) = aggregate_id(&data) {
-                    let gap = self.last_aggregate_id.is_some_and(|l| id != l + 1);
+                    let gap = self
+                        .last_aggregate_id
+                        .is_some_and(|l| l.checked_add(1) != Some(id));
                     if self.last_aggregate_id.is_none_or(|l| id > l) {
                         self.last_aggregate_id = Some(id);
                     }
                     if gap {
                         self.report.market_gaps += 1;
-                        let receive_ns = self.stamp(at);
+                        let receive_ns = self.stamp(at)?;
                         self.pending.push_back(Record::MarketGap {
                             receive_ns,
                             reason: "aggregate_trade_id_gap".into(),
@@ -465,7 +471,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
                 }
             }
         }
-        let receive_ns = self.stamp(at);
+        let receive_ns = self.stamp(at)?;
         self.pending.push_back(Record::Public {
             source,
             raw: data,
@@ -473,8 +479,8 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
         });
         Ok(())
     }
-    fn lost(&mut self, source: Source, at: u64, reason: &str) -> Record {
-        let receive_ns = self.stamp(at);
+    fn lost(&mut self, source: Source, at: u64, reason: &str) -> Result<Record> {
+        let receive_ns = self.stamp(at)?;
         match source {
             Source::Public => {
                 self.awaiting = true;
@@ -482,17 +488,17 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
                 self.held.clear();
                 self.public_connection = None;
                 self.report.disconnects += 1;
-                Record::Disconnect { receive_ns }
+                Ok(Record::Disconnect { receive_ns })
             }
             Source::Market => {
                 self.report.market_gaps += 1;
                 // Ids restart being checked on the new connection.
                 self.last_aggregate_id = None;
                 self.market_connection = None;
-                Record::MarketGap {
+                Ok(Record::MarketGap {
                     receive_ns,
                     reason: reason.into(),
-                }
+                })
             }
         }
     }

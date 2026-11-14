@@ -127,13 +127,16 @@ fn wire_levels(
     .collect()
 }
 
-fn wrapped(stream: &str, data: Value, now_ns: u64) -> Value {
-    json!({
+fn wrapped(stream: &str, data: Value, now_ns: u64) -> Result<Value> {
+    let wall_ns = 1_800_000_000_000_000_000u64
+        .checked_add(now_ns)
+        .ok_or("generated Binance wall timestamp overflow")?;
+    Ok(json!({
         "c": 1,
-        "w": 1_800_000_000_000_000_000u64.saturating_add(now_ns),
+        "w": wall_ns,
         "m": now_ns,
         "r": {"stream": stream, "data": data}
-    })
+    }))
 }
 
 fn write_snapshot(
@@ -153,15 +156,18 @@ fn write_snapshot(
         "asks": asks,
     }))
     .map_err(|e| e.to_string())?;
+    let wall_ns = 1_800_000_000_000_000_000u64
+        .checked_add(venue.time.0)
+        .ok_or("generated Binance snapshot timestamp overflow")?;
     encode_line(
         out,
         &json!({
             "c": 1,
-            "w": 1_800_000_000_000_000_000u64.saturating_add(venue.time.0),
+            "w": wall_ns,
             "m": venue.time.0,
             "mk": "snapshot",
             "s": symbol,
-            "sw": 1_800_000_000_000_000_000u64.saturating_add(venue.time.0),
+            "sw": wall_ns,
             "sm": venue.time.0,
             "body": body,
         }),
@@ -207,7 +213,7 @@ fn trade_frames(
                 &format!("{}@aggTrade", symbol.to_ascii_lowercase()),
                 data,
                 now,
-            ),
+            )?,
         )?;
         count += 1;
     }
@@ -247,7 +253,7 @@ fn mark_frame(
             &format!("{}@markPrice@1s", symbol.to_ascii_lowercase()),
             data,
             now,
-        ),
+        )?,
     )
 }
 
@@ -457,7 +463,7 @@ impl GeneratedMarket {
                 &format!("{}@depth@100ms", self.symbol.to_ascii_lowercase()),
                 depth,
                 now,
-            ),
+            )?,
         )?;
         self.previous_bid = bid;
         self.previous_ask = ask;
