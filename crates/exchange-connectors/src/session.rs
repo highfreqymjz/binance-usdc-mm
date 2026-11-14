@@ -139,7 +139,6 @@ impl Session {
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
     pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
         release.validate()?;
-        self.binding.bind_engine(engine)?;
         if release.artifact.contract_hash.as_ref()
             != Some(&mm_core::joint::controller::fingerprint(
                 &engine.state().config.contract,
@@ -154,7 +153,9 @@ impl Session {
             if mm_core::joint::controller::fingerprint(active)? != release.artifact_hash {
                 return Err("resume release differs from WAL model".into());
             }
-        } else {
+        }
+        self.binding.bind_engine(engine)?;
+        if engine.state().continuous.is_none() {
             engine.install_continuous(release.artifact, release.risk_resources)?;
         }
         self.model = Some(ModelIngress {
@@ -724,10 +725,10 @@ impl Session {
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
         self.binding.bind_engine(engine)?;
         if private {
-            self.last_private_transport_ns = 0;
             engine.apply(Event::Trip {
                 reason: "private_connection_lost".into(),
             })?;
+            self.last_private_transport_ns = 0;
         } else {
             self.disconnect_public(engine, "public_connection_lost")?;
         }
@@ -737,11 +738,11 @@ impl Session {
     /// a fresh snapshot, for `reason`.
     pub fn disconnect_public(&mut self, engine: &mut Engine, reason: &str) -> Result<()> {
         self.binding.bind_engine(engine)?;
-        self.last_public_transport_ns = 0;
-        self.market.disconnect();
         engine.apply(Event::BookInvalid {
             reason: reason.into(),
         })?;
+        self.last_public_transport_ns = 0;
+        self.market.disconnect();
         Ok(())
     }
     pub fn transport_deadlines(&self, ttl_ns: u64) -> Option<(u64, u64)> {
