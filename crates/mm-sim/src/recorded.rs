@@ -63,7 +63,7 @@ impl Options {
         if !(self.place_latency_ms >= 0.0
             && self.cancel_latency_ms >= 0.0
             && self.report_latency_ms >= 0.0)
-            || self.taker_fee_millibp < 0
+            || !(0..=10_000_000).contains(&self.taker_fee_millibp)
             || self.fixed_lots <= 0
             || self.fixed_maximum_inventory_lots < self.fixed_lots
             || self.block_ms == 0
@@ -561,6 +561,13 @@ pub fn liquidation(
     position: i64,
     taker: i64,
 ) -> Result<Option<i128>> {
+    if contract.tick_atoms <= 0 || contract.lot_atoms <= 0 {
+        return Err("simulated contract tick and lot must be positive".into());
+    }
+    contract.multiplier()?;
+    if !(0..=10_000_000).contains(&taker) {
+        return Err("simulated taker fee is outside the supported domain".into());
+    }
     if position == 0 {
         return Ok(Some(0));
     }
