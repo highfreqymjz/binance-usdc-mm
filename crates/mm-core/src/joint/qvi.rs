@@ -1615,10 +1615,13 @@ fn truncation_mask(model: &impl InformationModel, domain: &Domain) -> Result<Vec
 /// on a bounded mesh, with physical-time CFL subdivision and same-time impulse
 /// closure in strictly increasing resource rank. No artificial discount.
 ///
-/// If `fixed_times` is `Some`, only those slice times (in decreasing order,
-/// all within `[start, end]`) are produced instead of CFL-subdividing.
-/// This lets the restricted no-new-risk model share the released model's exact
-/// time grid, so `restricted_value` passes the "same mesh" validation.
+/// If `fixed_times` is `Some`, the solve still runs over the whole horizon
+/// `[start, end]` from the terminal law at `end`, with the same CFL
+/// subdivision, landing exactly on every fixed time; only the slices at the
+/// fixed times are kept. This lets the restricted no-new-risk model share
+/// the released model's exact slice times (`restricted_value` passes the
+/// "same mesh" validation) with the released horizon, even when the
+/// released value keeps only an early window of its slices.
 pub fn solve(
     model: &(impl InformationModel + Sync),
     domain: &Domain,
@@ -1689,25 +1692,22 @@ fn solve_recording(
     // instead of three times (time grid, CFL check, Bellman step).
     let mut cache: Option<Generators> = None;
 
-    // Slice times. Fixed: those times (sorted, deduplicated). Otherwise the
-    // physical-time CFL subdivision from `options.end` down to
-    // `options.start`, landing on every required time, produced one step
-    // at a time as the backward solve consumes it: the same times, and the
-    // same removal of consecutive times closer than ε, as computing them
-    // all first.
+    // Slice times: the physical-time CFL subdivision from `options.end`
+    // down to `options.start`, landing on every required time (and every
+    // fixed time), produced one step at a time as the backward solve
+    // consumes it; consecutive times closer than ε are one time.
     let fixed: Option<Vec<f64>> = match fixed_times {
         Some(times) => {
             let mut t: Vec<f64> = times.to_vec();
-            t.sort_by(|a, b| b.partial_cmp(a).unwrap());
+            if t.iter().any(|x| !x.is_finite()) {
+                return Err("fixed solve times must be finite".into());
+            }
+            t.sort_by(|a, b| b.total_cmp(a));
             if t.is_empty() || t[0] > options.end {
                 return Err("fixed solve times must not exceed options.end".into());
             }
             if t.last().is_none() || t.last().unwrap() < &options.start {
                 return Err("fixed solve times must not precede options.start".into());
-            }
-            // All fixed times must lie within [start, end].
-            if t.iter().any(|&tt| tt < options.start || tt > options.end) {
-                return Err("fixed solve times must lie within [start, end]".into());
             }
             t.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON);
             if t.len() < 2 {
@@ -1717,142 +1717,136 @@ fn solve_recording(
         }
         None => None,
     };
-    let mut required = Vec::new();
-    if fixed.is_none() {
-        required = model.required_times()?;
-        required.retain(|t| *t > options.start && *t < options.end);
-        required.sort_by(|a, b| b.total_cmp(a));
+    let mut required = model.required_times()?;
+    if let Some(times) = &fixed {
+        required.extend(times.iter().copied());
     }
-    // CFL generation: the last generated time and the last kept one.
+    required.retain(|t| *t > options.start && *t < options.end);
+    required.sort_by(|a, b| b.total_cmp(a));
+    // The last generated time and the last kept one.
     let mut generated = options.end;
     let mut kept = options.end;
-    let mut times_kept = 1usize;
+    // Every Bellman step (CFL substeps included), against maximum_steps.
+    let mut steps = 0usize;
 
-    // Solve backward through each time slice. With fixed_times, each fixed
-    // interval is subdivided by CFL internally; only the fixed boundaries are
-    // emitted as slices so restricted and released models share one mesh.
-    // The index of the last slice pushed: the next step's previous values.
-    let mut previous_slice: Option<usize> = None;
-    let mut interval = 0usize;
+    // The terminal slice at options.end.
+    let terminal_support = states
+        .iter()
+        .map(|s| model.viable(options.end, s, true))
+        .collect::<Result<Vec<_>>>()?;
+    let terminal = states
+        .iter()
+        .zip(&terminal_support)
+        .map(|(s, valid)| {
+            if *valid {
+                finite(model.terminal(options.end, s)?)
+            } else {
+                Ok(0.0)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    output.slices.push(Slice {
+        time: options.end,
+        value: terminal,
+        supported: terminal_support,
+        policy: if record_policy {
+            vec![Choice::Terminal; n]
+        } else {
+            Vec::new()
+        },
+    });
     loop {
-        let (end_time, start_time) = match &fixed {
-            Some(times) => {
-                if interval + 1 >= times.len() {
-                    break;
-                }
-                (times[interval], times[interval + 1])
+        let mut next = None;
+        while generated > options.start {
+            // The next required time below `generated`, landed on exactly.
+            let target = required
+                .iter()
+                .copied()
+                .find(|t| *t < generated)
+                .unwrap_or(f64::NEG_INFINITY);
+            let dt = options
+                .time_step
+                .min(generated - options.start)
+                .min(generated - target);
+            let (_, at) = mesh.cfl_step(model, &mut cache, generated, target, dt)?;
+            generated = at;
+            if (at - kept).abs() < f64::EPSILON {
+                continue;
             }
-            None => {
-                let mut next = None;
-                while generated > options.start {
-                    // The next required time below `generated`, landed on
-                    // exactly.
-                    let target = required
-                        .iter()
-                        .copied()
-                        .find(|t| *t < generated)
-                        .unwrap_or(f64::NEG_INFINITY);
-                    let dt = options
-                        .time_step
-                        .min(generated - options.start)
-                        .min(generated - target);
-                    let (_, at) = mesh.cfl_step(model, &mut cache, generated, target, dt)?;
-                    generated = at;
-                    if (at - kept).abs() < f64::EPSILON {
-                        continue;
-                    }
-                    next = Some(at);
-                    break;
-                }
-                let Some(at) = next else {
-                    if times_kept < 2 {
-                        return Err("solve needs at least two time slices".into());
-                    }
-                    break;
-                };
-                times_kept += 1;
-                let pair = (kept, at);
-                kept = at;
-                pair
-            }
+            next = Some(at);
+            break;
+        }
+        let Some(start_time) = next else {
+            break;
         };
-        let first_interval = interval == 0;
-        interval += 1;
-        let dt_fixed = end_time - start_time;
-        if dt_fixed <= 0.0 || !dt_fixed.is_finite() {
-            continue;
-        }
-        if output.slices.len() > options.maximum_steps {
-            return Err("HJB-QVI time capacity exceeded".into());
-        }
-
-        // Terminal slice only at options.end (the first interval's end).
-        // Later intervals use the slice computed at the previous interval's
-        // end as their "previous" values.
-        if first_interval {
-            let terminal_support = states
-                .iter()
-                .map(|s| model.viable(end_time, s, true))
-                .collect::<Result<Vec<_>>>()?;
-            let terminal = states
-                .iter()
-                .zip(&terminal_support)
-                .map(|(s, valid)| {
-                    if *valid {
-                        finite(model.terminal(end_time, s)?)
-                    } else {
-                        Ok(0.0)
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            output.slices.push(Slice {
-                time: end_time,
-                value: terminal,
-                supported: terminal_support,
-                policy: if record_policy {
-                    vec![Choice::Terminal; n]
-                } else {
-                    Vec::new()
-                },
-            });
-            previous_slice = Some(output.slices.len() - 1);
-        }
-
-        // Backward Bellman steps from end_time down to start_time, with CFL
-        // sub-steps inside each fixed interval.
+        let end_time = kept;
+        kept = start_time;
+        // Backward Bellman steps from end_time down to start_time. The grid
+        // step passes the CFL test at start_time, so this is one step except
+        // where rounding of end_time − start_time fails it; then each
+        // substep starts from the previous substep's values.
         let mut time = end_time;
+        let mut substep: Option<Slice> = None;
         while time > start_time {
-            let remaining = time - start_time;
-            if output.slices.len() > options.maximum_steps {
+            steps += 1;
+            if steps > options.maximum_steps {
                 return Err("HJB-QVI time capacity exceeded".into());
             }
+            let remaining = time - start_time;
             let dt = options.time_step.min(remaining);
-            // CFL subdivision inside this fixed interval.
             let (dt, at) = mesh.cfl_step(model, &mut cache, time, start_time, dt)?;
             let generators = cache.as_ref().ok_or("missing generator evaluation")?;
-            let previous_slice_ref =
-                &output.slices[previous_slice.ok_or("missing terminal slice")?];
+            output.largest_exit_rate = output.largest_exit_rate.max(generators.largest_exit);
+            let previous = match &substep {
+                Some(slice) => slice,
+                None => output.slices.last().ok_or("missing terminal slice")?,
+            };
             let (values, supported, policy) = mesh.bellman(
                 model,
                 &output,
                 generators,
-                previous_slice_ref,
+                previous,
                 &ranks,
                 &closure_order,
                 at,
                 dt,
             )?;
             time = at;
+            let slice = Slice {
+                time,
+                value: values,
+                supported,
+                policy,
+            };
             if (time - start_time).abs() < f64::EPSILON {
-                output.slices.push(Slice {
-                    time,
-                    value: values,
-                    supported,
-                    policy,
-                });
-                previous_slice = Some(output.slices.len() - 1);
+                output.slices.push(slice);
+                substep = None;
+            } else {
+                substep = Some(slice);
             }
         }
+    }
+    if output.slices.len() < 2 {
+        return Err("solve needs at least two time slices".into());
+    }
+    if let Some(times) = &fixed {
+        // Keep the slices at the fixed times, each of which the grid landed
+        // on (a fixed time at options.end is the terminal slice).
+        let mut slices = Vec::with_capacity(times.len());
+        let mut found = std::mem::take(&mut output.slices).into_iter().peekable();
+        for &t in times {
+            loop {
+                match found.next() {
+                    Some(slice) if (slice.time - t).abs() < f64::EPSILON => {
+                        slices.push(slice);
+                        break;
+                    }
+                    Some(slice) if slice.time > t => continue,
+                    _ => return Err("fixed solve time not on the solved grid".into()),
+                }
+            }
+        }
+        output.slices = slices;
     }
 
     Ok(output)
@@ -1887,6 +1881,8 @@ struct Generators {
     at: u64,
     nodes: Vec<NodeGenerator>,
     maximum: f64,
+    /// The largest total rate of moves out through a truncated end.
+    largest_exit: f64,
     minimum_batch: f64,
 }
 impl Mesh<'_> {
@@ -1896,6 +1892,7 @@ impl Mesh<'_> {
         let parts = split_range(self.states.len(), PARALLEL_NODES, &|range| {
             let mut nodes = Vec::with_capacity(range.len());
             let mut maximum: f64 = 0.0;
+            let mut largest_exit: f64 = 0.0;
             let mut minimum_batch = f64::INFINITY;
             for state in &self.states[range] {
                 if !model.viable(at, state, false)? {
@@ -1910,15 +1907,24 @@ impl Mesh<'_> {
                 let count = flows.len();
                 let mut rows = Vec::with_capacity(count);
                 for flow in flows {
-                    let row = row(
+                    // A flow whose generator is not supported here (for
+                    // example outward motion at an untruncated end) is not
+                    // an action at this node, in the step-size rule as in
+                    // the Bellman step.
+                    let row = match row(
                         self.domain,
                         state,
                         flow,
                         self.options.maximum_branches,
                         self.truncated,
                         true,
-                    )?;
+                    ) {
+                        Ok(row) => row,
+                        Err(error) if unsupported_operator(&error) => continue,
+                        Err(error) => return Err(error),
+                    };
                     maximum = maximum.max(row.rate);
+                    largest_exit = largest_exit.max(row.exits.iter().map(|(r, _)| r).sum());
                     rows.push(row);
                 }
                 let batches = model.batches(at, state)?;
@@ -1931,21 +1937,24 @@ impl Mesh<'_> {
                     batches,
                 });
             }
-            Ok((nodes, maximum, minimum_batch))
+            Ok((nodes, maximum, largest_exit, minimum_batch))
         })?;
         // max and min are exact, so the split does not change them.
         let mut nodes = Vec::with_capacity(self.states.len());
         let mut maximum: f64 = 0.0;
+        let mut largest_exit: f64 = 0.0;
         let mut minimum_batch = f64::INFINITY;
-        for (part, part_maximum, part_minimum) in parts {
+        for (part, part_maximum, part_exit, part_minimum) in parts {
             nodes.extend(part);
             maximum = maximum.max(part_maximum);
+            largest_exit = largest_exit.max(part_exit);
             minimum_batch = minimum_batch.min(part_minimum);
         }
         Ok(Generators {
             at: at.to_bits(),
             nodes,
             maximum,
+            largest_exit,
             minimum_batch,
         })
     }

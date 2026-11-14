@@ -3,10 +3,11 @@
 //! A release of the synthetic example program is built and every number
 //! the build produces is hashed bit for bit: the value V̂, the no-new-risk
 //! value Ŵ and the gated value Û (every slice's values, support and
-//! policy) and every error term of their budgets. The digest was recorded
-//! with the solver before the speed work (one evaluation of each node's
-//! generator per step, the stencil cache, the parallel re-solves and
-//! threads): the optimized solver gives the same bits, single-threaded and
+//! policy) and every error term of their budgets, and compared with digests
+//! recorded with the solver before the speed work (one evaluation of each
+//! node's generator per step, the stencil cache, the parallel re-solves and
+//! threads) or, where a correction changed the numbers, after it (see
+//! `BEFORE`); the same bits come out single-threaded and
 //! multi-threaded. Synthetic example model only; nothing here is evidence
 //! about a market.
 use mm_core::{
@@ -69,9 +70,14 @@ fn digest(build: ReleaseBuild) -> String {
     format!("{:x}", hash.finalize())
 }
 
-/// Recorded with the solver before the speed work (integration d550f9a):
-/// (posterior cells, horizon seconds, digest). The 300-cell mesh is large
-/// enough for the solver to split its nodes across threads.
+/// (posterior cells, horizon seconds, digest). The first two were recorded
+/// with the solver before the speed work (integration d550f9a) and are
+/// unchanged by it. The 300-cell mesh is large enough for the solver to
+/// split its nodes across threads; its digest is the corrected solver's: on
+/// it 20 grid steps fail the CFL test by rounding of their own length and
+/// are split into substeps, which the old solver started each from the
+/// interval's first values instead of the previous substep's (digest
+/// e4e5d7c7… before the correction).
 const BEFORE: [(usize, f64, &str); 3] = [
     (
         2,
@@ -86,7 +92,7 @@ const BEFORE: [(usize, f64, &str); 3] = [
     (
         300,
         0.05,
-        "e4e5d7c71344cc58b5dae8155a76fb08f4c317171b14c771b5584beba3430ca9",
+        "2aeeb2c7bb0d68d74262318531686938ea3bec4ba61027fee72c695f3cd87b0c",
     ),
 ];
 
