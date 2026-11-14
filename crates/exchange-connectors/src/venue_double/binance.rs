@@ -1384,12 +1384,11 @@ fn route(state: &Arc<Mutex<State>>, path: &str) -> Option<Box<dyn ws::Connection
     }))
 }
 
-/// A combined market stream. Depth every 50 ms; the book ticker, the
-/// aggregate trade and the mark once a second. Each ticker, trade and mark
-/// ends the kernel's account health (`Engine` clears `health` on them), so
-/// the double sends them at the documented mark rate (`@markPrice@1s`),
-/// far below the live ticker and trade rates: see the known-defect test
-/// in `driver_e2e_tests`.
+/// A combined market stream. Depth arrives every 50 ms; the book ticker,
+/// aggregate trade and mark arrive once a second to keep the loopback feed
+/// deterministic and bounded. Core treats these as market evidence; they do
+/// not clear account health. This fixture cadence is not a claim about live
+/// ticker or trade rates.
 struct Market {
     state: Arc<Mutex<State>>,
     public: bool,

@@ -11,8 +11,9 @@
 //! numbers are synthetic (`test_release_fixture::tests::fitted`), the three
 //! error terms public data cannot estimate are declared test-only bounds,
 //! and the adverse selection is set favourable (test-only) so that the
-//! model posts at all. The daemon-level loopback scenario stays blocked
-//! (`driver_e2e_tests`: market frames clear account health).
+//! model posts at all. The separate daemon-level loopback scenario lives in
+//! `exchange_connectors::driver_e2e_tests`; this file exercises the shared
+//! Core/Session decision path with a compact synthetic venue.
 use crate::test_release_fixture::{self, tests as template};
 use mm_core::{
     contracts::{ModelRelease, delivered},
