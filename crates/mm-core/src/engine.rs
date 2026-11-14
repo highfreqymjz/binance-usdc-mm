@@ -102,9 +102,14 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `binding.mode_signatures` no longer match the authoritative state).
 ///   The edge accounting's terminal close is a per-size table
 ///   (`compile::CloseCost`) instead of one `exit_ticks`.
-/// - 14: `State::continuous_residual`, the session's residual ledger, which
-///   an applied `ContinuousDecision` adds its decision's residual to.
-pub const STATE_VERSION: u32 = 14;
+/// - 14 (two lines, merged at 15): an installed release artifact is
+///   checkpointed as its hash (`qvi_runtime::by_hash`), its body loaded from
+///   the release file, and installs are logged as `Event::InstallRelease`
+///   (identity only); separately, `State::continuous_residual`, the
+///   session's residual ledger, which an applied `ContinuousDecision` adds
+///   its decision's residual to.
+/// - 15: both version-14 changes together.
+pub const STATE_VERSION: u32 = 15;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -311,6 +316,12 @@ pub enum Event {
     ReferencePrice(crate::facts::OfficialMark),
     PublicTrade(crate::facts::PublicTrade),
     Ticker(crate::facts::Ticker),
+    /// The reference instrument's quote; only `State::external_quote`.
+    ExternalQuote(crate::facts::ExternalQuote),
+    /// The reference stream is gone: `State::external_quote` is cleared.
+    ExternalQuoteLost {
+        reason: String,
+    },
     ReplaceObservedModel {
         artifact: Box<crate::joint::qvi_runtime::Artifact>,
         initial: Box<crate::joint::qvi::State>,
@@ -402,8 +413,17 @@ pub enum Event {
     BookInvalid {
         reason: String,
     },
+    /// Legacy: the whole artifact in the record. Still replayed; new
+    /// installs write `InstallRelease`.
     InstallContinuous {
         artifact: Box<crate::joint::qvi_runtime::Artifact>,
+        risk_resources: Vec<f64>,
+    },
+    /// Install the release artifact of `artifact_sha256`, which must be
+    /// registered in this process (loaded from its release file): the WAL
+    /// keeps the identity only, never the artifact.
+    InstallRelease {
+        artifact_sha256: String,
         risk_resources: Vec<f64>,
     },
     ContinuousEvidence {
@@ -603,6 +623,11 @@ pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 pub struct State {
     #[serde(default)]
     pub reference_price: Option<crate::facts::OfficialMark>,
+    /// Latest quote of the read-only reference instrument
+    /// (`ServiceConfig::reference_symbol`), None until one arrives and after
+    /// its stream is lost. Feeds only the `xdev` observation token.
+    #[serde(default)]
+    pub external_quote: Option<crate::facts::ExternalQuote>,
     #[serde(default)]
     pub official_mark: Option<crate::facts::OfficialMark>,
     #[serde(default)]
@@ -630,6 +655,10 @@ pub struct State {
     pub health: Option<AccountHealth>,
     #[serde(default)]
     pub system_health: Option<crate::health::SystemHealth>,
+    /// The installed release artifact. Serialized (checkpoints) as its hash
+    /// only and read back from the process's release registry
+    /// (`qvi_runtime::register_release_artifact`).
+    #[serde(with = "crate::joint::qvi_runtime::by_hash")]
     pub continuous: Option<std::sync::Arc<crate::joint::qvi_runtime::Artifact>>,
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
     pub continuous_resources: Vec<f64>,
@@ -723,6 +752,7 @@ impl State {
         Ok(Self {
             official_mark: None,
             reference_price: None,
+            external_quote: None,
             model_fault: None,
             model_unavailable: None,
             model_outages: 0,
@@ -1160,6 +1190,42 @@ impl State {
                 }
             }
         }
+        Ok(())
+    }
+    /// Installs a validated release artifact (`InstallContinuous`,
+    /// `InstallRelease`): no artifact or open order before, resources in
+    /// the released risk budgets; the posterior starts afresh.
+    fn install_artifact(
+        &mut self,
+        artifact: std::sync::Arc<crate::joint::qvi_runtime::Artifact>,
+        risk_resources: &[f64],
+    ) -> Result<()> {
+        artifact.validate()?;
+        self.check_adverse_selection_estimate(&artifact)?;
+        if !artifact
+            .model
+            .identity
+            .same_market_rules(&self.config.contract.identity)
+            || self.continuous.is_some()
+            || self.orders.values().any(|o| !o.order.terminal)
+        {
+            return Err("continuous artifact changes active session or account".into());
+        }
+        if risk_resources.len() != artifact.model.risk_budgets.len()
+            || risk_resources
+                .iter()
+                .zip(&artifact.model.risk_budgets)
+                .any(|(r, b)| !r.is_finite() || *r < b.minimum || *r > b.maximum)
+        {
+            return Err("continuous path-risk resource dimension/domain mismatch".into());
+        }
+        self.continuous_resources = risk_resources.to_vec();
+        self.continuous = Some(artifact);
+        self.continuous_state = None;
+        self.continuous_time = None;
+        self.continuous_batch_time = None;
+        self.continuous_since_ns = None;
+        self.model_unavailable = None;
         Ok(())
     }
     /// A model that books adverse selection must book the estimate the fee
@@ -1849,6 +1915,41 @@ impl State {
         }
     }
     fn apply_inner(&mut self, event: &Event) -> Result<()> {
+        self.apply_event(event)?;
+        // The model feed of the derived health is a pure function of the
+        // posterior the model events leave (`health::model`): refreshed here
+        // at the event's clock, as the session derives it, so a posterior
+        // update logs no `HealthSystem` record of its own (design 15.4).
+        let now_ns = match event {
+            Event::ContinuousEvidence {
+                now_ns, received, ..
+            } => match now_ns {
+                Some(now) => Some(*now),
+                None => Some(seconds_ns(received.time)?),
+            },
+            Event::ObservedPrior { now_ns, .. } | Event::ModelUnavailable { now_ns, .. } => {
+                Some(*now_ns)
+            }
+            Event::ModelFault { .. } => Some(self.clock_ns),
+            _ => None,
+        };
+        if let Some(now_ns) = now_ns
+            && self.system_health.is_some()
+        {
+            let ttl = self
+                .config
+                .safety_policy
+                .health_ttl_ms
+                .checked_mul(1_000_000)
+                .ok_or("health ttl overflow")?;
+            let model = crate::health::model(self, ttl, now_ns)?;
+            if let Some(health) = &mut self.system_health {
+                health.model = model;
+            }
+        }
+        Ok(())
+    }
+    fn apply_event(&mut self, event: &Event) -> Result<()> {
         match event {
             Event::Initialize(_) => return Err("duplicate core initialization".into()),
             Event::RequestExclusiveWindows {
@@ -2255,6 +2356,15 @@ impl State {
                             }
                             Event::Ticker(ticker.clone())
                         }
+                        Fact::ExternalQuote(quote) => {
+                            if quote.receive_ns != frame.receive_ns {
+                                return Err("external quote frame clock mismatch".into());
+                            }
+                            Event::ExternalQuote(quote.clone())
+                        }
+                        Fact::ExternalQuoteLost(reason) => Event::ExternalQuoteLost {
+                            reason: reason.clone(),
+                        },
                         Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
                         Fact::BookDelta(d) => Event::BookDelta(d.clone()),
                         Fact::BookInvalid(reason) => Event::BookInvalid {
@@ -2415,6 +2525,24 @@ impl State {
                 }
                 // Top-of-book evidence only: account health is unaffected.
                 self.last_ticker = Some(ticker.clone());
+            }
+            Event::ExternalQuote(quote) => {
+                self.clock(quote.receive_ns)?;
+                if quote.bid <= 0 || quote.ask <= 0 || quote.bid > quote.ask {
+                    return Err("crossed or invalid external quote".into());
+                }
+                if self
+                    .external_quote
+                    .as_ref()
+                    .is_some_and(|q| q.symbol != quote.symbol || quote.receive_ns <= q.receive_ns)
+                {
+                    return Err("external quote symbol change or timestamp regression".into());
+                }
+                // Another market's quote: no book, account or health effect.
+                self.external_quote = Some(quote.clone());
+            }
+            Event::ExternalQuoteLost { .. } => {
+                self.external_quote = None;
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
@@ -2581,32 +2709,18 @@ impl State {
                 artifact,
                 risk_resources,
             } => {
-                artifact.validate()?;
-                self.check_adverse_selection_estimate(artifact)?;
-                if !artifact
-                    .model
-                    .identity
-                    .same_market_rules(&self.config.contract.identity)
-                    || self.continuous.is_some()
-                    || self.orders.values().any(|o| !o.order.terminal)
-                {
-                    return Err("continuous artifact changes active session or account".into());
+                self.install_artifact(std::sync::Arc::new((**artifact).clone()), risk_resources)?
+            }
+            Event::InstallRelease {
+                artifact_sha256,
+                risk_resources,
+            } => {
+                let artifact =
+                    crate::joint::qvi_runtime::registered_release_artifact(artifact_sha256)?;
+                if artifact.identity()?.0 != *artifact_sha256 {
+                    return Err("registered release artifact differs from its hash".into());
                 }
-                if risk_resources.len() != artifact.model.risk_budgets.len()
-                    || risk_resources
-                        .iter()
-                        .zip(&artifact.model.risk_budgets)
-                        .any(|(r, b)| !r.is_finite() || *r < b.minimum || *r > b.maximum)
-                {
-                    return Err("continuous path-risk resource dimension/domain mismatch".into());
-                }
-                self.continuous_resources = risk_resources.clone();
-                self.continuous = Some(std::sync::Arc::new((**artifact).clone()));
-                self.continuous_state = None;
-                self.continuous_time = None;
-                self.continuous_batch_time = None;
-                self.continuous_since_ns = None;
-                self.model_unavailable = None;
+                self.install_artifact(artifact, risk_resources)?
             }
             Event::ContinuousEvidence {
                 flow_id,
@@ -3623,7 +3737,128 @@ pub struct ChainReport {
 /// already says: the identity (always the configured one, or the event is
 /// refused), absent options, and receive times equal to the frame's.
 /// `unwire` restores each from the same state, so replay sees the event.
+/// The observation a model event carries (`ContinuousEvidence.received`,
+/// `ObservedPrior.received`, `ContinuousDecision.delivered`), in its JSON.
+fn delivered_mut(payload: &mut serde_json::Value) -> Option<&mut Object> {
+    let object = payload.as_object_mut()?;
+    if object.len() != 1 {
+        return None;
+    }
+    let (tag, body) = object.iter_mut().next()?;
+    let key = match tag.as_str() {
+        "ContinuousEvidence" | "ObservedPrior" => "received",
+        "ContinuousDecision" => "delivered",
+        _ => return None,
+    };
+    body.get_mut(key)?.as_object_mut()
+}
+/// The canonical book as a model observation carries it: every level, in
+/// ticks and lots (`contracts::delivered`).
+fn delivered_book(state: &State) -> Result<(serde_json::Value, serde_json::Value)> {
+    let units = state.config.contract.units();
+    let side = |levels: &crate::facts::Levels| -> Result<serde_json::Value> {
+        let map: BTreeMap<i64, i64> = levels
+            .iter()
+            .map(|(p, q)| {
+                if p % units.tick != 0 || q % units.lot != 0 {
+                    return Err("nonintegral canonical model units".to_string());
+                }
+                Ok((p / units.tick, q / units.lot))
+            })
+            .collect::<Result<_>>()?;
+        serde_json::to_value(map).map_err(|e| e.to_string())
+    };
+    Ok((side(&state.book.bids)?, side(&state.book.asks)?))
+}
+/// Marker of a model observation whose depth is the canonical book of the
+/// state it was applied to (journal V2): the levels are left out and
+/// rebuilt from that state on replay (design 15.4: what the facts already
+/// determine is not written again).
+const CANONICAL_BOOK: &str = "book_from_state";
+/// Whether `delivered`'s depth is exactly the canonical book of `state` in
+/// model units (what `delivered_book` would write), compared on the typed
+/// maps: no JSON is built for the thousand levels of a depth book.
+fn is_canonical_book(state: &State, delivered: &Delivered) -> bool {
+    let units = state.config.contract.units();
+    let same = |levels: &crate::facts::Levels, model: &BTreeMap<i64, i64>| {
+        levels.len() == model.len()
+            && levels.iter().zip(model).all(|((p, q), (mp, mq))| {
+                p % units.tick == 0
+                    && q % units.lot == 0
+                    && p / units.tick == *mp
+                    && q / units.lot == *mq
+            })
+    };
+    same(&state.book.bids, &delivered.bids) && same(&state.book.asks, &delivered.asks)
+}
+/// `event` with its model observation's depth left out, when that depth is
+/// the canonical book of `state` (see `CANONICAL_BOOK`).
+fn without_canonical_book(state: &State, event: &Event) -> Option<Event> {
+    let strip = |d: &Delivered| Delivered {
+        time: d.time,
+        bids: BTreeMap::new(),
+        asks: BTreeMap::new(),
+        reference: d.reference,
+        inventory: d.inventory,
+        cash: d.cash,
+        remaining: d.remaining.clone(),
+        acknowledged: d.acknowledged.clone(),
+        cumulative_fills: d.cumulative_fills.clone(),
+        order_generations: d.order_generations.clone(),
+        terminal_orders: d.terminal_orders.clone(),
+        market_source_time: d.market_source_time,
+    };
+    match event {
+        Event::ContinuousEvidence {
+            flow_id,
+            label,
+            received,
+            options,
+            now_ns,
+            log_likelihood,
+        } if is_canonical_book(state, received) => Some(Event::ContinuousEvidence {
+            flow_id: flow_id.clone(),
+            label: label.clone(),
+            received: strip(received),
+            options: options.clone(),
+            now_ns: *now_ns,
+            log_likelihood: *log_likelihood,
+        }),
+        Event::ContinuousDecision {
+            proposal,
+            delivered,
+        } if is_canonical_book(state, delivered) => Some(Event::ContinuousDecision {
+            proposal: proposal.clone(),
+            delivered: strip(delivered),
+        }),
+        Event::ObservedPrior {
+            initial,
+            received,
+            model_hash,
+            evidence_hash,
+            now_ns,
+        } if is_canonical_book(state, received) => Some(Event::ObservedPrior {
+            initial: initial.clone(),
+            received: Box::new(strip(received)),
+            model_hash: model_hash.clone(),
+            evidence_hash: evidence_hash.clone(),
+            now_ns: *now_ns,
+        }),
+        _ => None,
+    }
+}
 fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_json::Value> {
+    if format == Format::V2
+        && let Some(state) = state
+        && let Some(stripped) = without_canonical_book(state, event)
+    {
+        let mut payload = serde_json::to_value(&stripped).map_err(|e| e.to_string())?;
+        let delivered = delivered_mut(&mut payload).ok_or("model observation missing")?;
+        delivered.remove("bids");
+        delivered.remove("asks");
+        delivered.insert(CANONICAL_BOOK.into(), true.into());
+        return Ok(payload);
+    }
     let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
     let configured = match (state, event) {
         (Some(state), Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) => {
@@ -3661,6 +3896,24 @@ fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_js
 }
 /// Inverse of `wire`, given the state the event was applied to.
 fn unwire(state: Option<&State>, format: Format, payload: &serde_json::Value) -> Result<Event> {
+    if format == Format::V2
+        && payload
+            .as_object()
+            .and_then(|o| o.values().next())
+            .and_then(|body| body.get("received").or_else(|| body.get("delivered")))
+            .is_some_and(|d| d.get(CANONICAL_BOOK).is_some())
+    {
+        let mut payload = payload.clone();
+        let state = state.ok_or("core journal missing initialization")?;
+        let (bids, asks) = delivered_book(state)?;
+        let delivered = delivered_mut(&mut payload).ok_or("model observation missing")?;
+        if delivered.remove(CANONICAL_BOOK) != Some(true.into()) {
+            return Err("invalid canonical book marker".into());
+        }
+        delivered.insert("bids".into(), bids);
+        delivered.insert("asks".into(), asks);
+        return serde_json::from_value(payload).map_err(|e| e.to_string());
+    }
     if format == Format::V2 && frame_ref(payload).is_some() {
         let mut payload = payload.clone();
         let frame = frame_mut(&mut payload).ok_or("evidence frame missing")?;
@@ -4239,6 +4492,11 @@ impl Engine {
     pub fn set_journal_barrier(&mut self, barrier: crate::journal::Barrier) {
         self.journal.set_barrier(barrier);
     }
+    /// See `Journal::hold_age`: the age bound of group commit is not
+    /// checked at appends while held.
+    pub fn hold_group_age(&mut self, held: bool) {
+        self.journal.hold_age(held);
+    }
     /// Make every accepted record durable.
     pub fn commit_pending(&mut self) -> Result<()> {
         self.journal.commit()
@@ -4253,6 +4511,10 @@ impl Engine {
     }
     pub fn pending_records(&self) -> usize {
         self.journal.pending_records()
+    }
+    /// Age of the oldest core record not yet durable (`Journal::pending_age`).
+    pub fn pending_age(&self) -> Option<std::time::Duration> {
+        self.journal.pending_age()
     }
     /// Batch fsyncs of the core journal since it was opened (`Journal::fsyncs`).
     pub fn journal_fsyncs(&self) -> u64 {
@@ -4274,6 +4536,8 @@ impl Engine {
                 | Event::ReferencePrice(_)
                 | Event::PublicTrade(_)
                 | Event::Ticker(_)
+                | Event::ExternalQuote(_)
+                | Event::ExternalQuoteLost { .. }
                 | Event::BookSnapshot(_)
                 | Event::BookDelta(_)
                 | Event::HealthSystem { .. }
@@ -4309,6 +4573,8 @@ impl Engine {
                             | Fact::ReferencePrice(_)
                             | Fact::PublicTrade(_)
                             | Fact::Ticker(_)
+                            | Fact::ExternalQuote(_)
+                            | Fact::ExternalQuoteLost(_)
                             | Fact::BookSnapshot(_)
                             | Fact::BookDelta(_)
                     )
@@ -4328,6 +4594,7 @@ impl Engine {
             }
             Event::ContinuousDecision { .. }
             | Event::InstallContinuous { .. }
+            | Event::InstallRelease { .. }
             | Event::ReplaceObservedModel { .. }
             | Event::ObservedPrior { .. } => Class::Risk,
             Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
@@ -4338,6 +4605,8 @@ impl Engine {
             | Event::ReferencePrice(_)
             | Event::PublicTrade(_)
             | Event::Ticker(_)
+            | Event::ExternalQuote(_)
+            | Event::ExternalQuoteLost { .. }
             | Event::BookSnapshot(_)
             | Event::BookDelta(_)
             | Event::ContinuousEvidence { .. } => Class::Routine,
@@ -4422,11 +4691,13 @@ impl Engine {
     }
     pub fn install_continuous(
         &mut self,
-        artifact: crate::joint::qvi_runtime::Artifact,
+        artifact: impl Into<std::sync::Arc<crate::joint::qvi_runtime::Artifact>>,
         risk_resources: Vec<f64>,
     ) -> Result<u64> {
-        self.apply(Event::InstallContinuous {
-            artifact: Box::new(artifact),
+        let artifact_sha256 =
+            crate::joint::qvi_runtime::register_release_artifact(artifact.into())?;
+        self.apply(Event::InstallRelease {
+            artifact_sha256,
             risk_resources,
         })
     }
@@ -5154,6 +5425,98 @@ mod wire_tests {
     }
     fn same(a: &Event, b: &Event) -> bool {
         serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
+    }
+
+    /// A model observation's depth is the canonical book of the state it is
+    /// applied to: the V2 record leaves the levels out (`book_from_state`)
+    /// and replay rebuilds them from that state. With 1 000 levels a side
+    /// (a Binance depth book) the evidence record falls from about 26 KB to
+    /// a few hundred bytes. A depth that is not the canonical book is kept.
+    #[test]
+    fn v2_model_observations_leave_out_the_canonical_book() {
+        let mut state = state();
+        let units = state.config.contract.units().clone();
+        for i in 1..=1_000i64 {
+            state
+                .book
+                .bids
+                .insert((100_000 - i) * units.tick, (i % 7 + 1) * units.lot);
+            state
+                .book
+                .asks
+                .insert((100_000 + i) * units.tick, (i % 5 + 1) * units.lot);
+        }
+        let side = |levels: &facts::Levels| -> BTreeMap<i64, i64> {
+            levels
+                .iter()
+                .map(|(p, q)| (p / units.tick, q / units.lot))
+                .collect()
+        };
+        let received = Delivered {
+            time: 1.0,
+            bids: side(&state.book.bids),
+            asks: side(&state.book.asks),
+            reference: 100.0,
+            inventory: 0,
+            cash: 0.0,
+            remaining: BTreeMap::new(),
+            acknowledged: BTreeSet::new(),
+            cumulative_fills: BTreeMap::new(),
+            order_generations: BTreeMap::new(),
+            terminal_orders: BTreeSet::new(),
+            market_source_time: 1.0,
+        };
+        let event = Event::ContinuousEvidence {
+            flow_id: "keep".into(),
+            label: Some("market".into()),
+            received: received.clone(),
+            options: crate::joint::belief_qvi::Propagation {
+                maximum_step: 0.01,
+                maximum_steps: 100,
+                tolerance: 1e-6,
+            },
+            now_ns: Some(1_000_000_000),
+            log_likelihood: Some(-0.5),
+        };
+        let full = serde_json::to_vec(&event).unwrap().len();
+        let compact = wire(Some(&state), Format::V2, &event).unwrap();
+        let bytes = serde_json::to_vec(&compact).unwrap().len();
+        assert!(full > 20_000 && bytes < 1_000, "{full} -> {bytes}");
+        assert!(compact.to_string().contains(CANONICAL_BOOK));
+        let back = unwire(Some(&state), Format::V2, &compact).unwrap();
+        assert!(same(&back, &event));
+        // A decision's observation too.
+        let decision = serde_json::json!({"ContinuousDecision": {"proposal": null,
+            "delivered": serde_json::to_value(&received).unwrap()}});
+        let mut payload = decision.clone();
+        let (bids, asks) = delivered_book(&state).unwrap();
+        let d = delivered_mut(&mut payload).unwrap();
+        assert_eq!(d.get("bids"), Some(&bids));
+        assert_eq!(d.get("asks"), Some(&asks));
+        // A depth other than the canonical book is written in full.
+        let mut partial = received;
+        partial.bids.pop_first();
+        let event = Event::ContinuousEvidence {
+            flow_id: "keep".into(),
+            label: None,
+            received: partial,
+            options: crate::joint::belief_qvi::Propagation {
+                maximum_step: 0.01,
+                maximum_steps: 100,
+                tolerance: 1e-6,
+            },
+            now_ns: Some(1_000_000_000),
+            log_likelihood: None,
+        };
+        let kept = wire(Some(&state), Format::V2, &event).unwrap();
+        assert!(!kept.to_string().contains(CANONICAL_BOOK));
+        assert!(same(
+            &unwire(Some(&state), Format::V2, &kept).unwrap(),
+            &event
+        ));
+        // V1 journals keep the full form.
+        let v1 = wire(Some(&state), Format::V1, &event).unwrap();
+        assert_eq!(v1, serde_json::to_value(&event).unwrap());
     }
 
     #[test]

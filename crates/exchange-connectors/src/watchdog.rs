@@ -105,6 +105,11 @@ fn run_until(
         std::thread::sleep(Duration::from_millis(100));
     };
     let mut last_renew = Instant::now();
+    // The core WAL names its installed release by hash only: register the
+    // config's release (loaded and hash-checked by `daemon::load`) first.
+    if let Some(release) = &config.model_release {
+        mm_core::joint::qvi_runtime::register_release_artifact(release.artifact.clone())?;
+    }
     let (mut engine, source_torn_tail) = Engine::fork_recovery_with_policy(
         &config.core_wal,
         &emergency_wal,

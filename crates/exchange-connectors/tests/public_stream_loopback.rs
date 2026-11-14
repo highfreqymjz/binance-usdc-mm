@@ -115,6 +115,7 @@ fn run(
         duration: Some(Duration::from_secs(10)),
         reconnects: 0,
         private: false,
+        reference: false,
         origin,
         base_ns: BASE_NS,
         restart: Default::default(),

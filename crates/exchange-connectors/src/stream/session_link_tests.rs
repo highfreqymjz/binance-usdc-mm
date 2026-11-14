@@ -20,6 +20,7 @@ fn options(venue: Venue, private: bool, stop: Arc<AtomicBool>) -> Options {
         duration: None,
         reconnects: 0,
         private,
+        reference: false,
         origin: Instant::now(),
         base_ns: 1,
         restart: Restart::default(),

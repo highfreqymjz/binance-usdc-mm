@@ -2385,8 +2385,18 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 14;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v14.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 15;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v15.ckpt");
+/// The checkpoint pinned for version 14 (the release-by-hash line's; the
+/// residual-ledger line's version 14 was never released), kept to show it
+/// is refused as another structure.
+const STATE_FIXTURE_V14: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v14.ckpt");
+/// The checkpoint pinned for version 13 (before an installed artifact was
+/// checkpointed as its hash only), kept to show it is refused as another
+/// structure.
+const STATE_FIXTURE_V13: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v13.ckpt");
 /// The checkpoint pinned for version 12 (before a held post carried its
 /// size in the execution signature), kept to show it is refused as another
 /// structure.
@@ -2451,6 +2461,10 @@ fn write_state_fixture() {
 /// damaged) and a new fixture pinned.
 #[test]
 fn the_pinned_state_checkpoint_decodes_or_the_state_version_was_bumped() {
+    // The checkpoint names the fixture's artifact by hash: building the
+    // fixture registers that artifact in this process, as loading the
+    // release file does in the service.
+    let _ = exercised("ckpt-pinned-decode");
     let bytes = std::fs::read(STATE_FIXTURE).unwrap();
     match mm_core::checkpoint::decode_checked(&bytes) {
         Ok((header, _)) => {
@@ -2526,6 +2540,8 @@ fn a_version_3_to_7_checkpoint_is_refused_as_incompatible_not_as_damaged() {
     refused_as_incompatible(STATE_FIXTURE_V10, 10);
     refused_as_incompatible(STATE_FIXTURE_V11, 11);
     refused_as_incompatible(STATE_FIXTURE_V12, 12);
+    refused_as_incompatible(STATE_FIXTURE_V13, 13);
+    refused_as_incompatible(STATE_FIXTURE_V14, 14);
 }
 fn refused_as_incompatible(path: &str, version: u32) {
     let bytes = std::fs::read(path).unwrap();

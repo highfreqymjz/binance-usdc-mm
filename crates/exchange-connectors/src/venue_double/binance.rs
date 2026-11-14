@@ -254,6 +254,15 @@ pub(crate) struct State {
     pub order_count_10s: Option<u64>,
     /// Interval of the book ticker, aggregate trade and mark frames.
     pub ticker_every_ms: u64,
+    /// The reference instrument's stream (`/public/stream?streams=<other
+    /// symbol>@bookTicker`): its quote is the double's book shifted by this
+    /// many price atoms, every 100 ms; `reference_down` ends every reference
+    /// connection and refuses new ones.
+    pub reference_offset: i64,
+    pub reference_down: bool,
+    /// Depth snapshots still to answer stale: `lastUpdateId` five updates
+    /// behind the stream, as a lagging REST cache would.
+    pub stale_snapshots: u32,
     /// Interval of the depth frames (50 ms unless a test sets another).
     pub depth_every_ms: u64,
     /// Wall ms at which each depth frame was written.
@@ -328,6 +337,9 @@ impl Binance {
             private_generation: 0,
             depth_sequence: 1_000,
             ticker_every_ms: 1_000,
+            reference_offset: 20,
+            reference_down: false,
+            stale_snapshots: 0,
             depth_every_ms: 50,
             depth_sent_ms: vec![],
             depth_schedule: None,
@@ -1017,7 +1029,13 @@ fn answer(s: &mut State, request: &Request, p: &BTreeMap<String, String>, push: 
         }
         ("GET", "/fapi/v1/depth") => {
             let mut v = template(fixture!("depthSnapshot"));
-            v["lastUpdateId"] = json!(s.depth_sequence);
+            let stale = if s.stale_snapshots > 0 {
+                s.stale_snapshots -= 1;
+                5
+            } else {
+                0
+            };
+            v["lastUpdateId"] = json!(s.depth_sequence - stale);
             v["E"] = json!(now);
             v["T"] = json!(now);
             v["bids"] = json!([[decimal(s.bid.into(), PRICE_DECIMALS), "1.000"]]);
@@ -1362,6 +1380,21 @@ fn route(state: &Arc<Mutex<State>>, path: &str) -> Option<Box<dyn ws::Connection
     if state.lock().unwrap().partitioned {
         return None;
     }
+    if let Some(symbol) = path
+        .strip_prefix("/public/stream?streams=")
+        .and_then(|s| s.strip_suffix("@bookTicker"))
+        .filter(|s| !s.contains('/') && !s.eq_ignore_ascii_case(SYMBOL))
+    {
+        if state.lock().unwrap().reference_down {
+            return None;
+        }
+        return Some(Box::new(Reference {
+            state: state.clone(),
+            symbol: symbol.to_ascii_uppercase(),
+            last: None,
+            update: 0,
+        }));
+    }
     if path.starts_with("/public/stream?streams=") || path.starts_with("/market/stream?streams=") {
         return Some(Box::new(Market {
             state: state.clone(),
@@ -1382,6 +1415,37 @@ fn route(state: &Arc<Mutex<State>>, path: &str) -> Option<Box<dyn ws::Connection
         frames: rx,
         generation: s.private_generation,
     }))
+}
+
+/// The reference instrument's book ticker (another symbol), every 100 ms.
+struct Reference {
+    state: Arc<Mutex<State>>,
+    symbol: String,
+    last: Option<std::time::Instant>,
+    update: u64,
+}
+impl ws::Connection for Reference {
+    fn poll(&mut self) -> Option<Vec<String>> {
+        let s = self.state.lock().unwrap();
+        if s.partitioned || s.reference_down {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last
+            .is_some_and(|l| now.duration_since(l) < Duration::from_millis(100))
+        {
+            return Some(vec![]);
+        }
+        self.last = Some(now);
+        self.update += 1;
+        let bid = decimal((s.bid + s.reference_offset).into(), PRICE_DECIMALS);
+        let ask = decimal((s.ask + s.reference_offset).into(), PRICE_DECIMALS);
+        let stream = format!("{}@bookTicker", self.symbol.to_ascii_lowercase());
+        let data = json!({"e": "bookTicker", "u": self.update, "s": self.symbol,
+            "b": bid, "B": "1.000", "a": ask, "A": "1.000", "T": s.now_ms(), "E": s.now_ms()});
+        Some(vec![json!({"stream": stream, "data": data}).to_string()])
+    }
 }
 
 /// A combined market stream. Depth every 50 ms; the book ticker, the

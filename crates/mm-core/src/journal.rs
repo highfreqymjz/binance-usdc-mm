@@ -941,6 +941,9 @@ pub struct Journal {
     pending_records: usize,
     pending_since: Option<Instant>,
     group: GroupCommit,
+    /// While set, the age bound is not checked at appends (`hold_age`):
+    /// the records of one ingress batch share the batch's closing commit.
+    age_held: bool,
     barrier: Option<Barrier>,
     /// Commits that wrote and fsynced a pending batch, since open.
     fsyncs: u64,
@@ -1088,6 +1091,7 @@ impl Journal {
             pending_records: 0,
             pending_since: None,
             group: GroupCommit::default(),
+            age_held: false,
             fsyncs: 0,
             barrier: None,
             durable: (next, hash, bytes, active_bytes),
@@ -1488,6 +1492,10 @@ impl Journal {
     pub fn set_barrier(&mut self, barrier: Barrier) {
         self.barrier = Some(barrier);
     }
+    /// Age of the oldest record accepted but not yet durable.
+    pub fn pending_age(&self) -> Option<Duration> {
+        self.pending_since.map(|t| t.elapsed())
+    }
     /// Records accepted but not yet durable.
     pub fn pending_records(&self) -> usize {
         self.pending_records
@@ -1499,7 +1507,15 @@ impl Journal {
                 || self.pending.len() >= self.group.maximum_bytes
                 || self
                     .pending_since
-                    .is_some_and(|t| t.elapsed() >= self.group.maximum_age))
+                    .is_some_and(|t| !self.age_held && t.elapsed() >= self.group.maximum_age))
+    }
+    /// Holds (true) or releases (false) the age bound of group commit. The
+    /// record and byte bounds still apply, and a durable append still
+    /// commits everything pending first; the caller commits when it
+    /// releases the hold (the service: at the end of each ingress batch, so
+    /// one batch is one fsync).
+    pub fn hold_age(&mut self, held: bool) {
+        self.age_held = held;
     }
     /// Write every pending frame with one `write_all` and one fsync, after the
     /// barrier. A failure poisons the writer and leaves the durable chain head.
@@ -2485,5 +2501,50 @@ mod fsync_count_tests {
         assert_eq!(journal.fsyncs(), 2);
         journal.commit().unwrap();
         assert_eq!(journal.fsyncs(), 2);
+    }
+
+    /// A held age bound: deferred records past the age wait for the
+    /// holder's commit (one batch, one fsync); the record bound still
+    /// commits, a durable append still commits all before it, and the bound
+    /// is back once released.
+    #[test]
+    fn a_held_age_bound_leaves_the_commit_to_the_holder() {
+        let t = tempfile::tempdir().unwrap();
+        let mut journal = Journal::create(&t.path().join("wal"), 1 << 16).unwrap();
+        journal
+            .set_group_commit(GroupCommit {
+                maximum_records: 5,
+                maximum_bytes: 1 << 20,
+                maximum_age: Duration::ZERO,
+            })
+            .unwrap();
+        journal.hold_age(true);
+        for i in 0..4 {
+            journal
+                .append_deferred(&serde_json::json!({"b": i}), Class::Routine)
+                .unwrap();
+        }
+        assert_eq!((journal.fsyncs(), journal.pending_records()), (0, 4));
+        // The record bound is not held.
+        journal
+            .append_deferred(&serde_json::json!({"b": 4}), Class::Routine)
+            .unwrap();
+        assert_eq!((journal.fsyncs(), journal.pending_records()), (1, 0));
+        journal
+            .append_deferred(&serde_json::json!({"b": 5}), Class::Routine)
+            .unwrap();
+        // A durable record commits what is pending with it.
+        journal.append(&serde_json::json!({"a": 1})).unwrap();
+        assert_eq!((journal.fsyncs(), journal.pending_records()), (2, 0));
+        journal
+            .append_deferred(&serde_json::json!({"b": 6}), Class::Routine)
+            .unwrap();
+        assert_eq!(journal.pending_records(), 1);
+        journal.hold_age(false);
+        assert!(journal.commit_due());
+        journal
+            .append_deferred(&serde_json::json!({"b": 7}), Class::Routine)
+            .unwrap();
+        assert_eq!((journal.fsyncs(), journal.pending_records()), (3, 0));
     }
 }

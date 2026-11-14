@@ -56,7 +56,7 @@ fn the_release_path_gives_every_error_term_a_value_and_a_source() {
         assert!(term.money > 0.0);
     }
     // The budget is part of the artifact identity.
-    let mut changed = release.artifact.clone();
+    let mut changed = (*release.artifact).clone();
     changed.value.error.statistical.as_mut().unwrap().money += 1.0;
     assert_ne!(
         mm_core::joint::identity::fingerprint(&changed).unwrap(),
@@ -121,7 +121,7 @@ fn a_computed_term_rewritten_as_declared_is_refused() {
                 description: "forged".into(),
             },
         });
-        let error = &mut forged.artifact.value.error;
+        let error = &mut std::sync::Arc::make_mut(&mut forged.artifact).value.error;
         match term {
             "interpolation" => error.interpolation = declared,
             "time_discretization" => error.time_discretization = declared,
@@ -143,7 +143,12 @@ fn a_forged_measured_change_fails_the_rebuild() {
     let release = build(example()).unwrap();
     release.verify_rebuild().unwrap();
     let mut forged = release.clone();
-    let term = forged.artifact.value.error.interpolation.as_mut().unwrap();
+    let term = std::sync::Arc::make_mut(&mut forged.artifact)
+        .value
+        .error
+        .interpolation
+        .as_mut()
+        .unwrap();
     if let ErrorSource::GridRefinement {
         observed_change, ..
     } = &mut term.source
@@ -157,8 +162,7 @@ fn a_forged_measured_change_fails_the_rebuild() {
     assert!(refused.contains("rebuild"), "{refused}");
     // A declared term rewritten (another amount) is refused structurally.
     let mut declared = release.clone();
-    declared
-        .artifact
+    std::sync::Arc::make_mut(&mut declared.artifact)
         .value
         .error
         .structural

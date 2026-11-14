@@ -60,6 +60,11 @@ pub struct Record {
     #[serde(default)]
     pub raw: Option<String>,
 }
+/// Snapshots a Binance public connection may take again when its depth
+/// snapshot is older than the stream (`U > lastUpdateId`), and the wait
+/// before each.
+const SNAPSHOT_REFETCHES: u32 = 5;
+const SNAPSHOT_REFETCH_WAIT: Duration = Duration::from_millis(100);
 pub struct Options {
     pub broker: Option<Arc<crate::broker::Broker>>,
     pub gate: Option<Arc<AtomicBool>>,
@@ -71,6 +76,11 @@ pub struct Options {
     pub duration: Option<Duration>,
     pub reconnects: u32,
     pub private: bool,
+    /// A read-only reference stream (`ConfigFile::reference_symbol`): the
+    /// `bookTicker` of `symbol` only, no REST snapshot, ready at connect;
+    /// its records are `reference`, `reference_heartbeat` and
+    /// `reference_disconnect`. Never private.
+    pub reference: bool,
     pub origin: Instant,
     pub base_ns: u64,
     pub restart: Restart,
@@ -314,6 +324,10 @@ pub fn run_with_clock(
         .connection_lifetime
         .or(venue_connection_lifetime(options.venue));
     let private = options.private;
+    let reference = options.reference;
+    if reference && (private || options.venue != Venue::Binance) {
+        return Err("a reference stream is public and Binance only".into());
+    }
     if client.venue != options.venue || client.environment != options.environment {
         return Err("stream client does not match the session venue".into());
     }
@@ -354,10 +368,12 @@ pub fn run_with_clock(
             symbol: cli.symbol.clone(),
             connection,
             receive_ns,
-            kind: if kind == "disconnect" && private {
-                "private_disconnect"
-            } else {
-                kind
+            kind: match kind {
+                "disconnect" if private => "private_disconnect",
+                "disconnect" if reference => "reference_disconnect",
+                "public" if reference => "reference",
+                "public_heartbeat" if reference => "reference_heartbeat",
+                other => other,
             }
             .into(),
             payload,
@@ -427,6 +443,15 @@ pub fn run_with_clock(
                 } else {
                     vec![cli.venue.private_websocket_route(cli.environment, None)?]
                 }
+            } else if reference {
+                crate::validate_symbol(&cli.symbol)?;
+                vec![(
+                    cli.venue.websocket_host(cli.environment),
+                    format!(
+                        "/public/stream?streams={}@bookTicker",
+                        cli.symbol.to_ascii_lowercase()
+                    ),
+                )]
             } else {
                 cli.venue
                     .public_websocket_routes(cli.environment, &cli.symbol)?
@@ -486,7 +511,15 @@ pub fn run_with_clock(
                         &options.broker,
                     )?;
                 }
-            } else if !private {
+            } else if reference {
+                // Top of book only: nothing to bridge, ready at connect.
+                ready_at = Some(time.now());
+            }
+            // The Binance depth snapshot's lastUpdateId until the first
+            // depth update bridges it (`U <= lastUpdateId <= u`).
+            let mut bridge: Option<u64> = None;
+            let mut refetches = 0u32;
+            if !private && !reference && cli.venue == Venue::Binance {
                 // Sockets established before the REST snapshot: subsequent
                 // reads include the updates buffered since.
                 let ticket =
@@ -509,10 +542,13 @@ pub fn run_with_clock(
                     return Err("Binance snapshot unavailable".into());
                 }
                 ready_at = Some(time.now());
+                let body: serde_json::Value =
+                    serde_json::from_slice(&snapshot.body).map_err(|_| "invalid snapshot")?;
+                bridge = body["lastUpdateId"].as_u64();
                 emit(
                     attempt,
                     "public",
-                    serde_json::from_slice(&snapshot.body).map_err(|_| "invalid snapshot")?,
+                    body,
                     Some(String::from_utf8(snapshot.body).map_err(|_| "invalid snapshot UTF-8")?),
                     clock()?,
                 )?;
@@ -698,6 +734,64 @@ pub fn run_with_clock(
                                                 &options.broker,
                                             )?;
                                         }
+                                    }
+                                }
+                                // A snapshot older than the stream (the first
+                                // update not dropped starts after its
+                                // lastUpdateId, `U > lastUpdateId`) is taken
+                                // again while the socket buffers, as the venue
+                                // documents, instead of ending the connection:
+                                // REST depth can lag the stream. Bounded.
+                                if let Some(last) = bridge {
+                                    let data = v.get("data").unwrap_or(&v);
+                                    if data["e"] == "depthUpdate"
+                                        && let (Some(first), Some(final_id)) =
+                                            (data["U"].as_u64(), data["u"].as_u64())
+                                        && final_id >= last
+                                    {
+                                        let mut last = last;
+                                        while first > last && refetches < SNAPSHOT_REFETCHES {
+                                            refetches += 1;
+                                            std::thread::sleep(SNAPSHOT_REFETCH_WAIT);
+                                            let ticket = crate::broker::permit(
+                                                &options.broker,
+                                                mm_core::service::Kind::PublicRead,
+                                            )?;
+                                            let result = snapshot(&client, &cli.symbol);
+                                            crate::broker::finish(
+                                                ticket,
+                                                result.as_ref().is_ok_and(|r| r.complete),
+                                                result.as_ref().ok().map(|r| r.status),
+                                                result
+                                                    .as_ref()
+                                                    .ok()
+                                                    .and_then(|r| r.retry_after_seconds),
+                                            );
+                                            let fresh = result?;
+                                            if fresh.status != 200 || !fresh.complete {
+                                                return Err("Binance snapshot unavailable".into());
+                                            }
+                                            let body: serde_json::Value =
+                                                serde_json::from_slice(&fresh.body)
+                                                    .map_err(|_| "invalid snapshot")?;
+                                            last = body["lastUpdateId"]
+                                                .as_u64()
+                                                .ok_or("snapshot without lastUpdateId")?;
+                                            emit(
+                                                attempt,
+                                                "public",
+                                                body,
+                                                Some(
+                                                    String::from_utf8(fresh.body)
+                                                        .map_err(|_| "invalid snapshot UTF-8")?,
+                                                ),
+                                                clock()?,
+                                            )?;
+                                        }
+                                        // Bridged, or out of refetches (the
+                                        // adapter then refuses the gap and the
+                                        // connection is replaced, as before).
+                                        bridge = None;
                                     }
                                 }
                                 emit(
