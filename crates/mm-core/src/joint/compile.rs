@@ -199,7 +199,7 @@ impl EdgeAccounting {
             .iter()
             .find(|c| c.lots.unsigned_abs() == lots)
             .ok_or_else(|| format!("no close cost for an inventory of {lots} lots"))?;
-        Ok(lots as f64 * (c.ticks_per_lot + taker * self.maximum_mark_ticks))
+        Ok(lots as f64 * (c.ticks_per_lot + c.taker_share * taker * self.maximum_mark_ticks))
     }
     fn validate(&self) -> Result<()> {
         let (low, high) = (self.minimum_mark_ticks, self.maximum_mark_ticks);
@@ -217,10 +217,12 @@ impl EdgeAccounting {
         if !(low.is_finite() && high.is_finite() && low > 0.0 && high >= low)
             || !self.drift_bound_ticks_per_second.is_finite()
             || self.drift_bound_ticks_per_second < 0.0
-            || self
-                .close_ticks
-                .iter()
-                .any(|c| c.lots <= 0 || !c.ticks_per_lot.is_finite() || c.ticks_per_lot < 0.0)
+            || self.close_ticks.iter().any(|c| {
+                c.lots <= 0
+                    || !c.ticks_per_lot.is_finite()
+                    || c.ticks_per_lot < 0.0
+                    || !(0.0..=1.0).contains(&c.taker_share)
+            })
             || self
                 .close_ticks
                 .windows(2)
@@ -242,13 +244,20 @@ impl EdgeAccounting {
         Ok(())
     }
 }
-/// `ticks_per_lot` of sweeping `lots` from the mark (see
-/// [`EdgeAccounting`]).
+/// The close of `lots` against the mark (see [`EdgeAccounting`]):
+/// `ticks_per_lot` of price cost, and the share `taker_share` of the
+/// close paid at the taker fee (1 for a sweep; for a passive exit the
+/// probability that it times out and falls back to a sweep).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloseCost {
     pub lots: i64,
     pub ticks_per_lot: f64,
+    #[serde(default = "one")]
+    pub taker_share: f64,
+}
+fn one() -> f64 {
+    1.0
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -164,6 +164,12 @@ pub struct TemplateInput {
     /// `state_truncation` term (exit bound) charges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_coverage: Option<EdgeCoverage>,
+    /// Read the fills' adverse selection at this markout horizon (one of
+    /// the estimate's; the model's holding scale) as the sample-weighted
+    /// mean of the gate cells' lower bounds, instead of the most adverse
+    /// cell over every horizon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adverse_selection_horizon_s: Option<f64>,
     /// Further post prices, in ticks behind the side's best price (1: one
     /// tick behind), beside the touch. Empty for a release; the action
     /// restriction estimate ([`action_restriction`]) solves the same
@@ -909,6 +915,38 @@ pub(crate) fn close_table(
     let mut table: Vec<CloseCost> = Vec::new();
     for lots in 1..=input.maximum_inventory_lots {
         let quantity = lot_quantity(&input.contract, lots);
+        // The exit rule of the model (design 4.2, 7.1): a passive exit at
+        // the touch, swept after the rest limit, where the estimate probed
+        // it; its cost per lot is the conservative bound −(mean − z·se) of
+        // its value against the mark (floored at 0), the taker fee on the
+        // timed-out share only.
+        let plan_lot = sampling_lot(sampling);
+        if let Some(p) = sampling
+            .exit_probe
+            .iter()
+            .find(|p| plan_lot.is_some_and(|l| same_quantity(p.lots * l, quantity)))
+        {
+            let (Some(mean), Some(se)) = (p.mean_value_ticks, p.value_se_ticks) else {
+                return Err(format!(
+                    "the passive exit probe of {quantity} has no samples"
+                ));
+            };
+            let k = lots as f64;
+            let total = |c: &CloseCost| c.lots as f64 * c.ticks_per_lot;
+            let (e1, e2) = match table.len() {
+                0 => (0.0, 0.0),
+                1 => (total(&table[0]), 0.0),
+                n => (total(&table[n - 1]), total(&table[n - 2])),
+            };
+            let cost = (-(mean - EXIT_Z * se)).max(0.0);
+            let e = (k * cost).max(2.0 * e1 - e2).max(e1).max(0.0);
+            table.push(CloseCost {
+                lots,
+                ticks_per_lot: e / k,
+                taker_share: 1.0 - p.filled as f64 / p.samples.max(1) as f64,
+            });
+            continue;
+        }
         let sweep = sampling
             .close_sweep
             .iter()
@@ -944,9 +982,18 @@ pub(crate) fn close_table(
         table.push(CloseCost {
             lots,
             ticks_per_lot: e / k,
+            taker_share: 1.0,
         });
     }
     Ok(table)
+}
+/// z of the passive exit's conservative bound (one-sided 95 %).
+const EXIT_Z: f64 = 1.645;
+/// The estimate's lot (base units per sampling lot), from its sweeps'
+/// and probes' plan: `close_sweep` quantities are base units, probes are
+/// in sampling lots; the ratio is the plan's `lot`.
+fn sampling_lot(sampling: &crate::passive_replay::SamplingReport) -> Option<f64> {
+    sampling.lot
 }
 /// Base quantity of `lots` contract lots.
 fn lot_quantity(contract: &Contract, lots: i64) -> f64 {
@@ -1233,7 +1280,10 @@ pub fn calibrate(
         computed: ComputedTerm::HorizonDoubling,
     };
     let Built { mut build, targets } = program(&input, &fitted)?;
-    let plan = crate::release_calibration::AdverseSelectionPlan { resets: targets };
+    let plan = crate::release_calibration::AdverseSelectionPlan {
+        resets: targets,
+        horizon_s: input.adverse_selection_horizon_s,
+    };
     let (adverse, applied) =
         crate::release_calibration::adverse_selection_resets(&plan, estimate_bytes)?;
     let adverse: AdverseSelection = adverse;
@@ -1352,6 +1402,7 @@ pub(crate) mod tests {
                 .map(|lots| CloseCost {
                     lots,
                     ticks_per_lot: 1.5,
+                    taker_share: 1.0,
                 })
                 .collect(),
         }
@@ -1520,11 +1571,13 @@ pub(crate) mod tests {
             vec![
                 CloseCost {
                     lots: 1,
-                    ticks_per_lot: 2.0
+                    ticks_per_lot: 2.0,
+                    taker_share: 1.0
                 },
                 CloseCost {
                     lots: 2,
-                    ticks_per_lot: 2.0
+                    ticks_per_lot: 2.0,
+                    taker_share: 1.0
                 }
             ]
         );
