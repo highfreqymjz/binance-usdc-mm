@@ -1904,6 +1904,41 @@ impl State {
         }
     }
     fn apply_inner(&mut self, event: &Event) -> Result<()> {
+        self.apply_event(event)?;
+        // The model feed of the derived health is a pure function of the
+        // posterior the model events leave (`health::model`): refreshed here
+        // at the event's clock, as the session derives it, so a posterior
+        // update logs no `HealthSystem` record of its own (design 15.4).
+        let now_ns = match event {
+            Event::ContinuousEvidence {
+                now_ns, received, ..
+            } => match now_ns {
+                Some(now) => Some(*now),
+                None => Some(seconds_ns(received.time)?),
+            },
+            Event::ObservedPrior { now_ns, .. } | Event::ModelUnavailable { now_ns, .. } => {
+                Some(*now_ns)
+            }
+            Event::ModelFault { .. } => Some(self.clock_ns),
+            _ => None,
+        };
+        if let Some(now_ns) = now_ns
+            && self.system_health.is_some()
+        {
+            let ttl = self
+                .config
+                .safety_policy
+                .health_ttl_ms
+                .checked_mul(1_000_000)
+                .ok_or("health ttl overflow")?;
+            let model = crate::health::model(self, ttl, now_ns)?;
+            if let Some(health) = &mut self.system_health {
+                health.model = model;
+            }
+        }
+        Ok(())
+    }
+    fn apply_event(&mut self, event: &Event) -> Result<()> {
         match event {
             Event::Initialize(_) => return Err("duplicate core initialization".into()),
             Event::RequestExclusiveWindows {
@@ -4368,6 +4403,11 @@ impl Engine {
     /// Runs before every core fsync; see `Journal::set_barrier`.
     pub fn set_journal_barrier(&mut self, barrier: crate::journal::Barrier) {
         self.journal.set_barrier(barrier);
+    }
+    /// See `Journal::hold_age`: the age bound of group commit is not
+    /// checked at appends while held.
+    pub fn hold_group_age(&mut self, held: bool) {
+        self.journal.hold_age(held);
     }
     /// Make every accepted record durable.
     pub fn commit_pending(&mut self) -> Result<()> {

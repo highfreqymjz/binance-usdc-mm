@@ -3329,6 +3329,18 @@ fn e2e_decision_shadow_proposes_and_never_writes_unverified_live() {
         .filter_map(|r| r.payload.get("InstallRelease"))
         .collect();
     assert_eq!(installs.len(), 1);
+    // A posterior update logs no HealthSystem of its own (the kernel
+    // derives the model feed).
+    let count = |kind: &str| {
+        rows.iter()
+            .filter(|r| r.payload.get(kind).is_some())
+            .count()
+    };
+    let (health, evidence) = (count("HealthSystem"), count("ContinuousEvidence"));
+    assert!(
+        evidence >= 3 && health * 5 <= evidence,
+        "{health} HealthSystem for {evidence} ContinuousEvidence"
+    );
     let installs_hash = installs[0]["artifact_sha256"].as_str().unwrap().to_owned();
     assert!(
         rows.iter()
