@@ -288,7 +288,8 @@ pub fn paired(a: &StrategyResult, b: &StrategyResult, alpha: f64) -> Result<Pair
 /// What a scenario run supports.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Verdict {
-    /// Always false today: the production decision entry is not wired.
+    /// This standalone scenario report does not run the production
+    /// Session/Engine decision path; production replay is reported separately.
     pub production_policy_evaluated: bool,
     /// Every path of every strategy stayed within the scenario's loss limit
     /// (None when the scenario sets none).
