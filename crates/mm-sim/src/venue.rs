@@ -101,7 +101,7 @@ pub struct VenueConfig {
     /// price is outside the modelled window and removed.
     pub window: i64,
     /// Which external lots external cancellations remove (`Uniform` is the
-    /// G1 law; `Tail` is the pessimistic end for resting own orders).
+    /// Production model-consistent law; `Tail` is the pessimistic end for resting own orders).
     pub cancel_law: CancelLaw,
 }
 
@@ -280,7 +280,7 @@ impl Venue {
     /// side: the simulated world has no liquidity outside the book to fall
     /// back on, and own orders alone (which the strategy may cancel) must not
     /// be all that defines the touch. Cut lots are counted. This is not a
-    /// rare backstop everywhere: in G3 the snipes sweep whole levels and
+    /// rare backstop everywhere: in the adversarial stress world snipes sweep whole levels and
     /// the cut is 3-18% of the market-order lots (per-scenario amounts are
     /// reported and bounded, see `scenarios`).
     fn cut_to_keep_a_lot(&mut self, event: Exogenous) -> Exogenous {

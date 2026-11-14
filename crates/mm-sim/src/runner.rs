@@ -30,9 +30,9 @@ use mm_core::Result;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ProcessSpec {
-    /// G1: production QR-Hawkes law (model-consistent checks).
+    /// Production QR-Hawkes law for model-consistency checks.
     ModelConsistent(QrHawkesSpec),
-    /// G3: different model family (adversarial search).
+    /// Separate offline adversarial stress world; not a production model.
     Adversarial(AdversarialSpec),
 }
 

@@ -1,13 +1,13 @@
 //! Exogenous market processes that drive the simulated venue.
 //!
-//! - [`qr_hawkes`] (G1, *model-consistent*): samples mm-core's production
+//! - [`qr_hawkes`] (*model-consistent*): samples mm-core's production
 //!   queue-reactive marked Hawkes law against the simulated book. Use it to
 //!   check that the model's own machinery (filters, values, decisions) is
 //!   numerically right *inside the model's assumptions*. A strategy that does
 //!   well here has only shown it does well in the world the model assumes.
-//! - [`adversarial`] (G3, *adversarial*): a different model family (regime-
+//! - [`adversarial`] (*stress-only*): a different offline test world (regime-
 //!   switching compound Poisson flow with informed sniping after fundamental
-//!   jumps). Use it to look for losses when the model's assumptions fail.
+//!   jumps). It is not fitted, released or available as a production model.
 //!
 //! Both apply their events through [`Venue::apply`], so matching, queue
 //! priority and own-order exposure are the same mechanics in either world.

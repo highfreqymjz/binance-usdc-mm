@@ -324,7 +324,7 @@ fn scenario(id: &str, description: &str, path: PathSpec) -> Scenario {
 
 /// Cancellation-law sensitivity pairs `(base, tail variant)`. External
 /// cancellations are uniform over a level's external lots in every other
-/// scenario (G1's law has zero age and rank odds), which advances an own
+/// model-consistent scenario (its law has zero age and rank odds), which advances an own
 /// quote's queue position as often as a lot ahead of it is drawn; real
 /// cancellations concentrate at the back of the queue. Each tail variant
 /// is its base with cancellations taken from the back (lots behind own
@@ -381,12 +381,12 @@ fn base_matrix(seconds: u64) -> Vec<Scenario> {
     vec![
         scenario(
             "normal",
-            "G1 symmetric flow, one-tick spreads",
+            "Model-consistent symmetric flow, one-tick spreads",
             g1(d.clone(), seconds),
         ),
         scenario(
             "rally",
-            "G1 reference trending up; the book follows by depletion",
+            "Model-consistent reference trending up; the book follows by depletion",
             g1(
                 QrHawkesSpec {
                     reference_up_bias: 2.5,
@@ -397,7 +397,7 @@ fn base_matrix(seconds: u64) -> Vec<Scenario> {
         ),
         scenario(
             "decline",
-            "G1 reference trending down",
+            "Model-consistent reference trending down",
             g1(
                 QrHawkesSpec {
                     reference_up_bias: -2.5,
@@ -408,7 +408,7 @@ fn base_matrix(seconds: u64) -> Vec<Scenario> {
         ),
         scenario(
             "high_volatility",
-            "G1 faster reference moves, more and more clustered market orders",
+            "Model-consistent faster reference moves and clustered market orders",
             g1(
                 QrHawkesSpec {
                     reference_rate: 1.5,
@@ -421,7 +421,7 @@ fn base_matrix(seconds: u64) -> Vec<Scenario> {
         ),
         scenario(
             "order_flow_imbalance",
-            "G1 buy market orders outnumber sells at the same reference",
+            "Model-consistent buy market orders outnumber sells at the same reference",
             g1(
                 QrHawkesSpec {
                     market_buy_bias: 1.5,
@@ -432,7 +432,7 @@ fn base_matrix(seconds: u64) -> Vec<Scenario> {
         ),
         scenario(
             "liquidity_drought",
-            "G1 fewer adds and more cancellations: thin book",
+            "Model-consistent fewer adds and more cancellations: thin book",
             g1(
                 QrHawkesSpec {
                     add_cap: 15.0,
@@ -444,12 +444,12 @@ fn base_matrix(seconds: u64) -> Vec<Scenario> {
         ),
         scenario(
             "funding_window",
-            "G1 normal flow with a 1 bp funding settlement mid-session",
+            "Model-consistent normal flow with a 1 bp funding settlement mid-session",
             funding,
         ),
         scenario(
             "mark_divergence",
-            "G1 official mark premium drifts away from the book",
+            "Model-consistent official mark premium drifts away from the book",
             g1(
                 QrHawkesSpec {
                     mark_rate: 1.0,
@@ -461,7 +461,7 @@ fn base_matrix(seconds: u64) -> Vec<Scenario> {
         ),
         scenario(
             "adversarial",
-            "G3 regime switching, fundamental jumps and sniping of the stale touch",
+            "Adversarial stress: regime switching, fundamental jumps and sniping of the stale touch",
             timing(
                 ProcessSpec::Adversarial(AdversarialSpec::default()),
                 seconds,
@@ -469,7 +469,7 @@ fn base_matrix(seconds: u64) -> Vec<Scenario> {
         ),
         scenario(
             "adversarial_trend",
-            "G3 with mostly upward, more frequent jumps",
+            "Adversarial stress with mostly upward, more frequent jumps",
             timing(
                 ProcessSpec::Adversarial(AdversarialSpec {
                     up_probability: 0.8,
@@ -639,7 +639,7 @@ mod tests {
         assert!(gap(&runs(get("mark_divergence"), n, false)) > gap(&normal) + 5.0);
         let adv = runs(get("adversarial_trend"), n, false);
         assert!(drift(&adv) > drift(&normal) + 5.0);
-        // G3 without trend: snipes of the stale touch and the stressed
+        // Adversarial stress without trend: snipes of the stale touch and the stressed
         // regime widen the spread and raise the traded volume (measured:
         // 1.64 vs 1.11 ticks, 683 vs 320 lots per 20 s); the drift stays
         // small next to the trending variant.
@@ -758,7 +758,7 @@ mod tests {
     /// writing are in the comments; the limits leave about 1.5-2x room.
     /// Neither rule is rare in the trend scenarios: there the moving book
     /// leaves a third or more of the flow's size behind the window, and in
-    /// G3 the snipes are cut by the keep-a-lot rule.
+    /// In the adversarial stress world, snipes are cut by the keep-a-lot rule.
     fn closed_world_limits(id: &str) -> (f64, f64) {
         let id = id.strip_suffix("_tail_cancels").unwrap_or(id);
         match id {

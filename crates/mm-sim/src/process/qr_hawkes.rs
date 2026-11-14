@@ -1,5 +1,5 @@
-//! G1, model-consistent generator: mm-core's production queue-reactive
-//! marked Hawkes law, sampled against the simulated book.
+//! Model-consistent generator: mm-core's production queue-reactive marked
+//! Hawkes law, sampled against the simulated book.
 //!
 //! Every event is drawn by `mm_core::joint::market::next_event` (exact
 //! thinning) from `mm_core::joint::hawkes::Parameters` and `Memory`, with
@@ -20,7 +20,7 @@
 //! an add that would cross (the production model rejects it) is matched as
 //! a marketable limit, but the improving-add intensity is built to be
 //! negligible at a one-tick spread, where such an add would cross, and a
-//! test bounds crossing adds below 1% of aggressive events in every G1
+//! test bounds crossing adds below 1% of aggressive events in every
 //! scenario; a market order larger than the book fills what is
 //! there (IOC). External liquidity more than `window` ticks behind the touch
 //! is outside the modelled window and pruned (the production model is a
@@ -28,7 +28,7 @@
 //! Pruning is not rare: when the book trends it leaves liquidity behind, and
 //! in the rally and decline scenarios the pruned lots are 30-45% of the
 //! market-order lots. Those lots would still be on the production book and
-//! in its log-depth features, so G1 is the production law up to these
+//! in its log-depth features, so this is the production law up to these
 //! closed-world rules, whose amounts every result reports and a test bounds
 //! per scenario (`scenarios`).
 //! Cancellation odds by age and queue rank are zero here, for which the
@@ -526,7 +526,7 @@ impl QrHawkes {
 
 impl MarketProcess for QrHawkes {
     fn name(&self) -> &'static str {
-        "G1 model-consistent QR-Hawkes"
+        "model-consistent QR-Hawkes"
     }
 
     fn step(&mut self, venue: &mut Venue, end: SimTime) -> Result<Option<Applied>> {
@@ -654,7 +654,7 @@ pub(crate) mod tests {
         let max = *samples.iter().max().unwrap();
         let min = *samples.iter().min().unwrap();
         assert!(min > 10 && max < 2_000, "depth range {min}..{max}");
-        // In default G1 the keep-a-lot rule cuts well under 1% of the
+        // In the default model-consistent world the keep-a-lot rule cuts well under 1% of the
         // market-order flow (per-scenario bounds are in `scenarios`).
         assert!(
             (v.diagnostics.truncated_lots as f64) < 0.01 * market_lots as f64,
@@ -748,8 +748,8 @@ pub(crate) mod tests {
     }
 
     /// The production law has no crossing adds (mm-core rejects them as an
-    /// unsupported event), so G1 must give them negligible intensity: in
-    /// every G1 scenario, crossing external limits are under 1% of the
+    /// unsupported event), so the model-consistent generator must give them negligible intensity:
+    /// in every scenario, crossing external limits are under 1% of the
     /// aggressive events (market orders plus crossing limits), and at a
     /// one-tick spread the improving-add rate is negligible even with the
     /// reference five ticks away from the mid.

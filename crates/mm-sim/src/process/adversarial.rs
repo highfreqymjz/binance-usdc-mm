@@ -1,5 +1,5 @@
-//! G3, adversarial generator: a model family different from the production
-//! QR-Hawkes law, used to search for losses when that law is wrong.
+//! Adversarial stress generator: a world different from the production
+//! QR-Hawkes law, used offline to examine losses when that law is misspecified.
 //!
 //! A two-regime (calm/stressed) continuous-time Markov chain modulates
 //! compound Poisson flows. There is no self-excitation. A latent fundamental
@@ -7,7 +7,7 @@
 //! the touch is stale relative to it, informed traders snipe the stale side
 //! by sweeping the whole best level, own orders included (the venue keeps
 //! the last lot of a side, see `venue::Diagnostics::truncated_lots`; this cut
-//! is a regular part of G3, 3-18% of the market-order lots, not a rare
+//! is a regular part of this declared stress world, 3-18% of the market-order lots, not a rare
 //! backstop). Cancellations are
 //! per resting external lot (rate proportional to queue length), so depth
 //! has a stationary distribution. All rates are per second.
@@ -143,7 +143,7 @@ impl Adversarial {
 
 impl MarketProcess for Adversarial {
     fn name(&self) -> &'static str {
-        "G3 adversarial regime-switching flow"
+        "adversarial stress regime-switching flow"
     }
 
     fn step(&mut self, venue: &mut Venue, end: SimTime) -> Result<Option<Applied>> {
