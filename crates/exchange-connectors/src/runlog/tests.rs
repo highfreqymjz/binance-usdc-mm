@@ -678,3 +678,21 @@ fn overload_and_reduce_refusal_halts_have_codes() {
         Reason::HaltReduceRefusedRepeatedly
     );
 }
+
+#[test]
+fn decision_shadow_diagnostics_are_structured_and_bounded() {
+    let accepted = Event::new(Category::Model, Reason::DecisionShadowEvaluated)
+        .diagnostic(serde_json::json!({"send_authorized": false, "commands": []}));
+    assert_eq!(
+        accepted.diagnostic,
+        Some(serde_json::json!({"send_authorized": false, "commands": []}))
+    );
+
+    let oversized = Event::new(Category::Model, Reason::DecisionShadowEvaluated)
+        .diagnostic(serde_json::json!({"payload": "x".repeat(16 * 1024)}));
+    assert!(oversized.diagnostic.is_none());
+
+    let wrong_category = Event::new(Category::Book, Reason::DecisionShadowEvaluated)
+        .diagnostic(serde_json::json!({"send_authorized": false}));
+    assert!(wrong_category.diagnostic.is_none());
+}

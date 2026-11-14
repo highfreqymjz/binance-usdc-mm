@@ -5942,5 +5942,35 @@ mod operator_halt_clear_tests {
         assert_eq!(halted(&config), before);
     }
 }
+
+#[cfg(test)]
+mod decision_shadow_admission_tests {
+    use super::{ConfigFile, VenueIo, run_stoppable, wall_ns};
+    use std::sync::Arc;
+
+    #[test]
+    fn decision_shadow_refuses_recorder_config_without_release() {
+        let config: ConfigFile =
+            serde_json::from_str(include_str!("../../../examples/binance-shadow.json")).unwrap();
+        let error = run_stoppable(
+            config,
+            false,
+            None,
+            None,
+            Arc::new(crate::registry::AdapterRegistry::new()),
+            None,
+            &wall_ns,
+            None,
+            VenueIo::production(),
+            true,
+        )
+        .err()
+        .expect("missing ModelRelease must refuse Decision Shadow");
+        assert!(
+            error.contains("requires a complete calibrated ModelRelease"),
+            "{error}"
+        );
+    }
+}
 #[cfg(test)]
 mod venue_io_tests;

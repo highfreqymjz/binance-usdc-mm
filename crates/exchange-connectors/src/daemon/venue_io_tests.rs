@@ -111,6 +111,7 @@ fn the_service_driver_measures_the_clock_through_the_injected_io_unverified_live
         None,
         // Local clock 2.5 s behind the venue: offset 2459..2559 ms.
         loopback_io(double.clone(), &[SERVER_MS - 2_559, SERVER_MS - 2_459]),
+        false,
     )
     .err()
     .unwrap();
@@ -144,6 +145,7 @@ fn the_service_driver_starts_on_the_injected_io_unverified_live() {
         &wall_ns,
         None,
         loopback_io(double.clone(), &[SERVER_MS - 59, SERVER_MS + 41]),
+        false,
     );
     // No stream adapter is registered: the workers end at once.
     assert_eq!(

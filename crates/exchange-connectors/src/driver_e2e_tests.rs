@@ -384,6 +384,7 @@ impl Run {
                     &wall_ns,
                     Some(&stop),
                     io,
+                    false,
                 );
                 assert_eq!(
                     crate::auth::FROM_ENV_CALLS.with(std::cell::Cell::get),

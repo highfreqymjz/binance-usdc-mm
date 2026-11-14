@@ -555,6 +555,8 @@ pub fn build(program: Program) -> mm_core::Result<ModelRelease> {
             ("mark+reference".into(), Some(MARKET.into())),
             ("receipt".into(), Some(PRIVATE.into())),
             ("fill".into(), Some(PRIVATE.into())),
+            ("private/test+receipt".into(), Some(PRIVATE.into())),
+            ("private/test+fill".into(), Some(PRIVATE.into())),
             ("health".into(), None),
         ]),
         initial_flow: "keep".into(),

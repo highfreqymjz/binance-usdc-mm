@@ -58,7 +58,7 @@ class InstallTest(unittest.TestCase):
         p = self.install()
         self.assertEqual(p.returncode, 0, p.stderr)
         d = self.dirs
-        for f in ("bin/exchange-connectors", "bin/exchange-offline", "bin/mm-shadow-run", "bin/mm-shadow-stop", "bin/mm-mkconfig.py",
+        for f in ("bin/exchange-connectors", "bin/exchange-offline", "bin/mm-shadow-run", "bin/mm-decision-shadow-run", "bin/mm-shadow-stop", "bin/mm-mkconfig.py",
                   "bin/mm-report.py", "bin/mm-preflight.sh", "share/examples/binance-shadow.json", "share/deploy/README.md", "census/collect.py",
                   "census/venues/binance_usdm.py", "share/VERSION"):
             self.assertTrue(os.path.isfile(os.path.join(d["prefix"], f)), f)
@@ -69,6 +69,10 @@ class InstallTest(unittest.TestCase):
         self.assertIn("EnvironmentFile=%s/%%i.env" % d["etc"], unit)
         self.assertIn("User=%s\n" % user(), unit)
         self.assertNotIn("/opt/mm", unit.replace("file:///opt/mm", ""))
+        with open(os.path.join(d["units"], "mm-decision-shadow@.service")) as f:
+            decision_unit = f.read()
+        self.assertIn("ExecStart=%s/bin/mm-decision-shadow-run %%i" % d["prefix"], decision_unit)
+        self.assertIn("ReadWritePaths=%s/%%i" % d["state"], decision_unit)
         with open(os.path.join(d["units"], "mm-census.service")) as f:
             census_unit = f.read()
         self.assertIn("collect.py --symbols ${CENSUS_SYMBOLS} --hours ${CENSUS_HOURS} --out %s/census" % d["state"], census_unit)

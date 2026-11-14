@@ -155,7 +155,9 @@ fn arm(engine: &mut Engine, now: u64) {
 #[test]
 fn released_model_consumes_real_session_batches_and_no_message_survival() {
     let (dir, mut engine, mut session, release) = setup();
-    session.configure_model(&mut engine, release).unwrap();
+    session
+        .configure_model_for_test(&mut engine, release)
+        .unwrap();
     session.public_at(&mut engine, snapshot(), 1, 10).unwrap();
     session.public_at(&mut engine, mark(), 2, 20).unwrap();
     assert_eq!(engine.state().continuous_time, Some(20e-9));
@@ -216,7 +218,9 @@ fn released_model_consumes_real_session_batches_and_no_message_survival() {
 #[test]
 fn unsupported_batch_halts_model_but_preserves_canonical_fact_and_clock() {
     let (_dir, mut engine, mut session, release) = setup();
-    session.configure_model(&mut engine, release).unwrap();
+    session
+        .configure_model_for_test(&mut engine, release)
+        .unwrap();
     session.public_at(&mut engine, snapshot(), 1, 10).unwrap();
     session.public_at(&mut engine, mark(), 2, 20).unwrap();
     session
@@ -249,6 +253,14 @@ fn corrupt_or_incompatible_release_is_rejected_before_install() {
     let (_dir, mut engine, mut session, mut release) = setup();
     release.artifact_hash = "0".repeat(64);
     assert!(session.configure_model(&mut engine, release).is_err());
+    assert!(engine.state().continuous.is_none());
+}
+
+#[test]
+fn production_admission_refuses_the_synthetic_fixture_before_install() {
+    let (_dir, mut engine, mut session, release) = setup();
+    let error = session.configure_model(&mut engine, release).unwrap_err();
+    assert!(error.contains("program.memory is empty"), "{error}");
     assert!(engine.state().continuous.is_none());
 }
 
