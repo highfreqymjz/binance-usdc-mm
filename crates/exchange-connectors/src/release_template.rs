@@ -87,9 +87,14 @@ use std::collections::BTreeMap;
 pub const BID_EDGE: usize = 0;
 pub const ASK_EDGE: usize = 1;
 pub const RISK: usize = 2;
-const DIMENSION: usize = 3;
+/// Compressed trade-excitation memory (design 7.2): one axis.
+pub const MEMORY: usize = 3;
+const DIMENSION: usize = 4;
 pub const PRIVATE: &str = "private";
 pub const MARKET: &str = "market";
+/// Base label of public trade batches when the release carries the trade
+/// Hawkes memory ([`TradeHawkes`]); the other public batches stay `market`.
+pub const TRADE: &str = "trade";
 pub const FLOW: &str = "keep";
 const SIDES: [i8; 2] = [1, -1];
 
@@ -99,6 +104,10 @@ pub fn features() -> Vec<Feature> {
         Feature::QuoteEdge { side: 1 },
         Feature::QuoteEdge { side: -1 },
         Feature::RiskBudget { index: 0 },
+        Feature::ObservedMemory {
+            channel: 0,
+            basis: 0,
+        },
     ]
 }
 /// Their observation rules.
@@ -106,6 +115,7 @@ pub fn observation() -> Vec<FeatureObservation> {
     vec![
         FeatureObservation::Conditioned,
         FeatureObservation::Conditioned,
+        FeatureObservation::Predicted { tolerance: 0.0 },
         FeatureObservation::Predicted { tolerance: 0.0 },
     ]
 }
@@ -151,6 +161,25 @@ pub struct TemplateInput {
     /// order's life, not the sub-second jumps of a 1 s mark and a 100 ms
     /// touch, which a diffusion fitted increment by increment overstates.
     pub sampling_seconds: f64,
+    /// Fit the compressed trade Hawkes memory ([`TradeHawkes`]); absent: the
+    /// memory axis is the two nodes 0 and 1 with no dynamics (a mesh needs
+    /// two nodes per axis; the memory stays 0) and trades are `market`
+    /// batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hawkes: Option<HawkesInput>,
+    /// The release's rewarm contract (design 15.3 / 15.7), part of the
+    /// release and its hash: after a restart, or when the information state
+    /// leaves the value support, the kernel cancels, rewarms the belief for
+    /// `warmup_ns` of evidence and only then decides again; the
+    /// `maximum_rewarms + 1`-th outage of a WAL latches the model fault.
+    pub recovery: mm_core::contracts::ModelRecovery,
+    /// Derive `edge_axis` from the data in [`calibrate`]: `points` nodes
+    /// evenly spaced between the lower and upper `(1 − coverage) / 2`
+    /// quantiles of both empty-side edges sampled every `sampling_seconds`
+    /// (training part). Edges beyond the axis are the truncation the
+    /// `state_truncation` term (exit bound) charges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_coverage: Option<EdgeCoverage>,
     /// Further post prices, in ticks behind the side's best price (1: one
     /// tick behind), beside the touch. Empty for a release; the action
     /// restriction estimate ([`action_restriction`]) solves the same
@@ -159,6 +188,47 @@ pub struct TemplateInput {
     /// (`exp(-k (e - theta))`): the edge coordinate carries the price.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_behind_ticks: Vec<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeCoverage {
+    pub coverage: f64,
+    pub points: usize,
+}
+/// How [`calibrate`] fits the trade memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HawkesInput {
+    /// Quantiles of the training path of the memory that become the axis
+    /// nodes after 0 (3 to 5 nodes in all).
+    pub node_quantiles: Vec<f64>,
+    pub mark_edges: Vec<i64>,
+    pub cap_multiple: f64,
+    pub execution_latency_seconds: f64,
+    pub options: mm_core::joint::numeric::FitOptions,
+}
+/// One univariate marked Hawkes law of the public trades of both sides
+/// pooled (`hawkes::Parameters` with one channel and one decay, fitted by
+/// `fitting::fit_hawkes`): intensity `baseline + excitation · h`, memory h
+/// in 1/s decaying at `beta` and jumping by `beta · g(q)` at a trade of q
+/// lots, `g(q) = q / (q + mark_scale)`. The model carries h as one axis
+/// (design 7.2 compression: the two sides' and the book events' memories
+/// are not kept apart), jumps by `mean_jump = beta · E[g]` at a trade batch
+/// (the mark is not in the model), and scales every own fill intensity by
+/// `(baseline + excitation · h) / mean_rate` (fills follow the trade
+/// intensity; a structural assumption, left to the `structural` term).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradeHawkes {
+    pub baseline: f64,
+    pub excitation: f64,
+    pub beta: f64,
+    pub mark_scale: f64,
+    pub mean_jump: f64,
+    /// Training-part trades per second.
+    pub mean_rate: f64,
+    /// Memory axis nodes, 0 first.
+    pub axis: Vec<f64>,
+    pub fit: fitting::HawkesFit,
 }
 
 /// Fill intensity of a live order on one side: `join_rate * exp(-decay *
@@ -202,6 +272,8 @@ pub struct Fitted {
     pub fill: Vec<SizeFill>,
     /// Close cost per lot by inventory size (see `EdgeAccounting`).
     pub close_ticks: Vec<CloseCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hawkes: Option<TradeHawkes>,
 }
 
 fn c(v: f64) -> Affine {
@@ -335,17 +407,34 @@ fn side_successors(state: SideState, partial_share: f64) -> Vec<Step> {
 }
 
 /// Fill intensity of a live order of `side` as a field of the coordinates.
-fn fill_weight(law: &FillLaw, side: i8, share: f64) -> Affine {
+fn fill_weight(law: &FillLaw, side: i8, share: f64, hawkes: Option<&TradeHawkes>) -> Affine {
     let mut field = c(law.decay_per_tick * law.join_edge);
     field.coefficients[axis_of(side)] = -law.decay_per_tick;
-    Affine {
+    let base = Affine {
         intercept: 0.0,
         coefficients: vec![0.0; DIMENSION],
         nonlinear: vec![Nonlinear::Exponential {
             weight: law.join_rate * share,
             field: Box::new(field),
         }],
+    };
+    match hawkes {
+        None => base,
+        Some(h) => Affine {
+            intercept: 0.0,
+            coefficients: vec![0.0; DIMENSION],
+            nonlinear: vec![Nonlinear::Product {
+                left: Box::new(base),
+                right: Box::new(trade_intensity(h, 1.0 / h.mean_rate)),
+            }],
+        },
     }
+}
+/// `factor · (baseline + excitation · h)`.
+fn trade_intensity(h: &TradeHawkes, factor: f64) -> Affine {
+    let mut a = c(factor * h.baseline);
+    a.coefficients[MEMORY] = factor * h.excitation;
+    a
 }
 
 /// The program, its adverse selection targets and the catalog modes.
@@ -403,6 +492,11 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 variance[axis] = c(ou.variance);
             }
         }
+        if let Some(h) = &fitted.hawkes {
+            let mut d = c(0.0);
+            d.coefficients[MEMORY] = -h.beta;
+            drift[MEMORY] = d;
+        }
         let mut observations = vec![
             MarkedObservation {
                 label: MARKET.into(),
@@ -417,6 +511,16 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 reset: identity(m),
             },
         ];
+        if let Some(h) = &fitted.hawkes {
+            let mut reset = identity(m);
+            reset.shift[MEMORY] = h.mean_jump;
+            observations.push(MarkedObservation {
+                label: TRADE.into(),
+                kernel: vec![vec![trade_intensity(h, 1.0)]],
+                wealth: vec![vec![c(0.0)]],
+                reset,
+            });
+        }
         for (k, side) in SIDES.iter().enumerate() {
             let state = side_state(mode, *side);
             for step in side_successors(state, input.partial_fill_share) {
@@ -432,10 +536,10 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 let waiting = |x: SideState| matches!(x, SideState::Held { .. });
                 // A held post changes with the kernel's own checks, which
                 // can follow any batch or none: every base label.
-                let bases: &[&str] = if waiting(state) || waiting(step.next) {
-                    &[PRIVATE, MARKET, ""]
-                } else {
-                    &[PRIVATE]
+                let bases: &[&str] = match (waiting(state) || waiting(step.next), &fitted.hawkes) {
+                    (true, Some(_)) => &[PRIVATE, MARKET, TRADE, ""],
+                    (true, None) => &[PRIVATE, MARKET, ""],
+                    (false, _) => &[PRIVATE],
                 };
                 let mut reset = identity(destination);
                 // The order is gone: the edge is the book's again, reset to
@@ -449,6 +553,14 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                     let label = execution_label(base, &modes[destination].name);
                     if observations.iter().any(|o| o.label == label) {
                         continue;
+                    }
+                    // A trade batch that also moved the execution state
+                    // still excites the memory.
+                    let mut reset = reset.clone();
+                    if *base == TRADE
+                        && let Some(h) = &fitted.hawkes
+                    {
+                        reset.shift[MEMORY] += h.mean_jump;
                     }
                     let rate = if step.filled > 0 {
                         let SideState::Order {
@@ -472,7 +584,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                             paths: vec![EdgePath {
                                 source: 0,
                                 destination: 0,
-                                weight: fill_weight(law, *side, step.share),
+                                weight: fill_weight(law, *side, step.share, fitted.hawkes.as_ref()),
                                 fills: vec![EdgeFill {
                                     liquidity: Liquidity::Maker,
                                     side: *side,
@@ -693,6 +805,10 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
                 input.edge_axis.clone(),
                 input.edge_axis.clone(),
                 vec![0.0, 1.0],
+                fitted
+                    .hawkes
+                    .as_ref()
+                    .map_or_else(|| vec![0.0, 1.0], |h| h.axis.clone()),
             ],
             modes: n,
             simplex_prefix: 0,
@@ -751,7 +867,7 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
         batch_labels: input.batch_labels.clone(),
         initial_flow: FLOW.into(),
         maximum_market_age_ns: input.maximum_market_age_ns,
-        recovery: None,
+        recovery: Some(input.recovery.clone()),
         errors: input.errors.clone(),
         observation_schema: None,
     };
@@ -937,6 +1053,160 @@ fn lot_quantity(contract: &Contract, lots: i64) -> f64 {
 fn same_quantity(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
 }
+/// Fits the compressed trade memory on the dataset's public trades of both
+/// sides, pooled into one channel, training part only (`split`); the axis
+/// is 0 and the requested quantiles of the training memory path sampled
+/// every second (increasing, duplicates dropped).
+fn fit_trade_hawkes(
+    h: &HawkesInput,
+    dataset: &Dataset,
+    holdout_fraction: f64,
+    split: Option<f64>,
+) -> Result<TradeHawkes> {
+    use mm_core::joint::{fitting::EventWindow, hawkes::EventKind};
+    if h.node_quantiles.is_empty()
+        || h.node_quantiles.len() > 4
+        || h.node_quantiles.iter().any(|q| !(*q > 0.0 && *q < 1.0))
+        || h.node_quantiles.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err("hawkes node_quantiles: 1 to 4 increasing values in (0, 1)".into());
+    }
+    let windows: Vec<EventWindow> = dataset
+        .sequences
+        .iter()
+        .zip(&dataset.annotations)
+        .filter_map(|(s, notes)| {
+            let end = s.received.last()?.end;
+            let mut events = Vec::new();
+            for (r, n) in s.received.iter().zip(notes) {
+                let Some(content) = &n.content else { continue };
+                let lots: i64 = content.trades.iter().flatten().map(|t| t.lots).sum();
+                if lots > 0 {
+                    events.push((r.end, 0, lots));
+                }
+            }
+            Some(EventWindow {
+                start: s.start,
+                end,
+                events,
+                warmup: Vec::new(),
+            })
+        })
+        .collect();
+    let times: Vec<f64> = dataset
+        .sequences
+        .iter()
+        .flat_map(|s| std::iter::once(s.start).chain(s.received.iter().map(|r| r.end)))
+        .collect();
+    // `kinds` only names the channel: both aggressor sides are in it.
+    let request = fitting::HawkesRequest {
+        kinds: vec![EventKind::ConsumeBid],
+        windows: windows.clone(),
+        mark_edges: h.mark_edges.clone(),
+        cap_multiple: h.cap_multiple,
+        holdout_fraction,
+        options: h.options.clone(),
+        split_time: split,
+        time_resolution: crate::release_calibration::timestamp_resolution(&times)?,
+        execution_latency: h.execution_latency_seconds,
+    };
+    let fit = fitting::fit_hawkes(&request)?;
+    let p = fit
+        .parameters
+        .clone()
+        .ok_or_else(|| format!("no trade Hawkes fit: {}", fit.note))?;
+    let channel = &p.channels[0];
+    let baseline = p.baseline(&[1.0])?[0];
+    let (beta, excitation) = (p.beta[0], p.excitation[0][0][0]);
+    let g = |q: i64| q as f64 / (q as f64 + channel.mark_scale);
+    // Training-part path of the memory, sampled every second, its mean
+    // jump and the mean rate.
+    let train = |t: f64| split.is_none_or(|s| t <= s);
+    let (mut jumps, mut count, mut span) = (0.0, 0u64, 0.0);
+    let mut samples = Vec::new();
+    for w in &windows {
+        let mut memory = 0.0;
+        let mut at = w.start;
+        let mut next_sample = w.start + 1.0;
+        let end = split.map_or(w.end, |s| w.end.min(s));
+        if end > w.start {
+            span += end - w.start;
+        }
+        for (t, _, q) in &w.events {
+            if !train(*t) {
+                break;
+            }
+            while next_sample <= *t {
+                samples.push(memory * (-beta * (next_sample - at)).exp());
+                next_sample += 1.0;
+            }
+            memory = memory * (-beta * (t - at)).exp() + beta * g(*q);
+            at = *t;
+            jumps += g(*q);
+            count += 1;
+        }
+    }
+    if count == 0 || span <= 0.0 || samples.is_empty() {
+        return Err("no training trades for the trade Hawkes memory".into());
+    }
+    samples.sort_by(f64::total_cmp);
+    let mut axis = vec![0.0];
+    for q in &h.node_quantiles {
+        let v = samples[((samples.len() - 1) as f64 * q).round() as usize];
+        if v > *axis.last().unwrap_or(&0.0) {
+            axis.push(v);
+        }
+    }
+    if axis.len() < 2 {
+        return Err("the trade memory never left 0 at the requested quantiles".into());
+    }
+    Ok(TradeHawkes {
+        baseline,
+        excitation,
+        beta,
+        mark_scale: channel.mark_scale,
+        mean_jump: beta * jumps / count as f64,
+        mean_rate: count as f64 / span,
+        axis,
+        fit,
+    })
+}
+/// The edge axis covering `coverage` of the training-part empty-side
+/// edges (see [`TemplateInput::edge_coverage`]).
+fn edge_axis(
+    edge: &EdgeCoverage,
+    dataset: &Dataset,
+    split: Option<f64>,
+    step: f64,
+) -> Result<Vec<f64>> {
+    if !(edge.coverage > 0.0 && edge.coverage < 1.0) || !(3..=9).contains(&edge.points) {
+        return Err("edge_coverage: coverage in (0, 1), 3 to 9 points".into());
+    }
+    let mut values: Vec<f64> = Vec::new();
+    for feature in [BID_EDGE, ASK_EDGE] {
+        for s in fitting::resample(&series(dataset, feature), step)? {
+            values.extend(
+                s.iter()
+                    .filter(|(t, _)| split.is_none_or(|u| *t <= u))
+                    .map(|(_, x)| *x),
+            );
+        }
+    }
+    if values.len() < 100 {
+        return Err("too few edge samples for the edge axis".into());
+    }
+    values.sort_by(f64::total_cmp);
+    let q = |p: f64| values[((values.len() - 1) as f64 * p).round() as usize];
+    let tail = (1.0 - edge.coverage) / 2.0;
+    let (low, high) = (q(tail).floor(), q(1.0 - tail).ceil());
+    if high <= low {
+        return Err("degenerate edge range".into());
+    }
+    let n = edge.points - 1;
+    Ok((0..=n)
+        .map(|k| low + (high - low) * k as f64 / n as f64)
+        .collect())
+}
 fn series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
     dataset
         .sequences
@@ -1085,6 +1355,20 @@ pub fn calibrate(
         });
     }
     let close_ticks = close_table(input, sampling)?;
+    let hawkes = match &input.hawkes {
+        Some(h) => {
+            if input.batch_labels.get("trade") != Some(&Some(TRADE.to_owned())) {
+                return Err("the trade memory needs batch_labels trade -> \"trade\"".into());
+            }
+            Some(fit_trade_hawkes(
+                h,
+                &dataset,
+                input.holdout_fraction,
+                split,
+            )?)
+        }
+        None => None,
+    };
     let fitted = Fitted {
         empty_edge,
         mark,
@@ -1092,8 +1376,12 @@ pub fn calibrate(
         mark_drift_bound,
         fill,
         close_ticks,
+        hawkes,
     };
     let mut input = input.clone();
+    if let Some(edge) = &input.edge_coverage {
+        input.edge_axis = edge_axis(edge, &dataset, split, step)?;
+    }
     let fewest = fitted
         .fill
         .iter()
@@ -1243,6 +1531,7 @@ pub(crate) mod tests {
                     ticks_per_lot: 1.5,
                 })
                 .collect(),
+            hawkes: None,
         }
     }
     /// Test-only template input: tiny grid, short horizon, `order_lots`
@@ -1277,10 +1566,11 @@ pub(crate) mod tests {
                 "statistical": bound("test-only"),
                 "structural": bound("test-only"),
                 "event_tail": {"computed": "horizon_doubling"}},
-            "initial_coordinates": [0.5, 0.5, 1.0],
+            "initial_coordinates": [0.5, 0.5, 1.0, 0.0],
             "holdout_fraction": 0.3,
             "statistical_z": 2.0,
-            "sampling_seconds": 1.0
+            "sampling_seconds": 1.0,
+            "recovery": {"warmup_ns": 1_000_000_000u64, "maximum_rewarms": 10, "cancel_ttl_ns": 2_000_000_000u64}
         }))
         .unwrap()
     }
@@ -1338,6 +1628,52 @@ pub(crate) mod tests {
         assert!(slices.first().unwrap().time >= 0.1 && slices.first().unwrap().time < 0.2);
         // The rebuild from the release's own program gives the same artifact.
         release.verify_rebuild().unwrap();
+    }
+
+    // The compressed trade memory in the program: a `trade` label of
+    // intensity baseline + excitation · h with the memory jump on its reset,
+    // decay −β·h on the memory axis of every flow, and every own fill
+    // scaled by the trade intensity over its mean; the compiled model
+    // validates (synthetic parameters, not a fit).
+    #[test]
+    fn the_trade_memory_drives_trades_and_fills() {
+        let mut f = fitted(0.5);
+        f.hawkes = Some(TradeHawkes {
+            baseline: 2.0,
+            excitation: 0.5,
+            beta: 4.0,
+            mark_scale: 1.0,
+            mean_jump: 3.0,
+            mean_rate: 4.0,
+            axis: vec![0.0, 2.0, 6.0],
+            fit: serde_json::from_value(serde_json::json!({
+                "status": "fitted", "parameters": null, "fit": null, "train_events": 0,
+                "holdout_events": 0, "holdout_log_likelihood": null,
+                "holdout_poisson_log_likelihood": null, "holdout_calibration": null,
+                "note": "synthetic"}))
+            .unwrap(),
+        });
+        let built = with_adverse(program(&input(1), &f).unwrap(), -1.0);
+        let program = &built.program;
+        assert_eq!(program.domain.axes[MEMORY], vec![0.0, 2.0, 6.0]);
+        let model = program.model().unwrap();
+        model.validate().unwrap();
+        let x = |h: f64| vec![1.0, 1.0, 1.0, h];
+        for mode in &model.modes {
+            let flow = &mode.flows[0];
+            assert!((flow.drift[MEMORY].at(&x(2.0)).unwrap() + 8.0).abs() < 1e-12);
+            let trade = flow.observations.iter().find(|o| o.label == TRADE).unwrap();
+            assert!((trade.kernel[0][0].at(&x(2.0)).unwrap() - 3.0).abs() < 1e-12);
+            assert!((trade.reset.shift[MEMORY] - 3.0).abs() < 1e-12);
+        }
+        // A fill's intensity at h = 6 is (2 + 3) / (2 + 0) times that at 0.
+        let fill = program
+            .edge_wealth
+            .iter()
+            .find(|a| a.paths[0].fills[0].side == 1)
+            .unwrap();
+        let at = |h: f64| fill.paths[0].weight.at(&x(h)).unwrap();
+        assert!((at(6.0) / at(0.0) - 5.0 / 2.0).abs() < 1e-9);
     }
 
     // The terminal is the swept close against the mark: an inventory of k

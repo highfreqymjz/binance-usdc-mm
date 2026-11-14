@@ -1087,3 +1087,76 @@ impl Artifact {
         Ok(())
     }
 }
+
+/// Release artifacts loaded in this process, by artifact hash
+/// (`Artifact::identity`). The core WAL and its checkpoints record only an
+/// installed artifact's hash (`engine::Event::InstallRelease`); the body is
+/// loaded from its read-only release file (checked against its sha256) and
+/// registered here before the WAL is opened or resumed, so a restart
+/// replays against the same artifact or refuses to resume.
+static RELEASE_ARTIFACTS: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Arc<Artifact>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Registers `artifact` under its hash and returns the hash. Registering
+/// the same artifact again returns the registered copy's hash.
+pub fn register_release_artifact(artifact: std::sync::Arc<Artifact>) -> Result<String> {
+    let (hash, _) = artifact.identity()?;
+    RELEASE_ARTIFACTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(hash.clone())
+        .or_insert(artifact);
+    Ok(hash)
+}
+
+/// The registered artifact of `hash`.
+pub fn registered_release_artifact(hash: &str) -> Result<std::sync::Arc<Artifact>> {
+    RELEASE_ARTIFACTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(hash)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "release artifact {hash} is not loaded: load the release file it was installed from"
+            )
+        })
+}
+
+/// Serde form of an installed artifact in kernel state: its hash only
+/// (`{"artifact_sha256": ...}`), read back from the registry.
+pub mod by_hash {
+    use super::Artifact;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reference {
+        artifact_sha256: String,
+    }
+    pub fn serialize<S: Serializer>(
+        value: &Option<Arc<Artifact>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        value
+            .as_ref()
+            .map(|a| {
+                a.identity()
+                    .map(|(hash, _)| Reference {
+                        artifact_sha256: hash,
+                    })
+                    .map_err(serde::ser::Error::custom)
+            })
+            .transpose()?
+            .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<Arc<Artifact>>, D::Error> {
+        Option::<Reference>::deserialize(deserializer)?
+            .map(|r| super::registered_release_artifact(&r.artifact_sha256))
+            .transpose()
+            .map_err(serde::de::Error::custom)
+    }
+}

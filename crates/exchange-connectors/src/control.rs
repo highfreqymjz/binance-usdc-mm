@@ -140,6 +140,7 @@ pub fn apply(
             if !matches!(
                 &*event,
                 Event::InstallContinuous { .. }
+                    | Event::InstallRelease { .. }
                     | Event::ObservedPrior { .. }
                     | Event::ReplaceObservedModel { .. }
                     | Event::Health(_)

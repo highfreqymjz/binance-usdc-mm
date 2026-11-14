@@ -37,6 +37,7 @@ fn schema() -> Schema {
         queue_lots: vec![],
         imbalance: vec![],
         external_deviation_ticks: None,
+        external_maximum_age_ms: None,
     }
 }
 fn labels() -> BTreeMap<String, Option<String>> {
