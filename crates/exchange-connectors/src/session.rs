@@ -314,8 +314,44 @@ impl Session {
     }
     pub fn tick_model(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         self.refresh_health(engine, now_ns)?;
-        self.observe_model(engine, None, now_ns)?;
+        if self.tick_due(engine, now_ns) {
+            self.observe_model(engine, None, now_ns)?;
+        }
         self.refresh_health(engine, now_ns)
+    }
+    /// Whether a loop turn without market evidence propagates the posterior
+    /// to now (a no-arrival `ContinuousEvidence`): when a decision is due
+    /// (the kernel's last decision, or the shadow's, has reached its review;
+    /// no decision yet), when the posterior is not live, or when the release's
+    /// review bound has passed since the last update. Otherwise the next
+    /// market batch or due review propagates it over the whole interval at
+    /// once. Each such record was one per loop turn: with a fast loop about
+    /// 1 200 a second on the Tokyo server (1.25 GB an hour of core WAL), none
+    /// of them used by a decision.
+    fn tick_due(&self, engine: &Engine, now_ns: u64) -> bool {
+        let state = engine.state();
+        let (Some(artifact), Some(last), Some(_)) = (
+            state.continuous.as_ref(),
+            state.continuous_time,
+            state.continuous_state.as_ref(),
+        ) else {
+            return true;
+        };
+        let now = now_ns as f64 / 1e9;
+        if now - last >= artifact.maximum_review_seconds {
+            return true;
+        }
+        match &self.shadow {
+            Some(shadow) => shadow
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .next_review
+                .is_none_or(|review| now >= review),
+            None => state
+                .last_continuous
+                .as_ref()
+                .is_none_or(|p| now >= p.decision.next_review),
+        }
     }
     fn observe_model(
         &self,
