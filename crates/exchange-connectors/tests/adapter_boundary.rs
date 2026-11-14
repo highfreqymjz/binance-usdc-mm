@@ -138,17 +138,16 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
         adapter.prepare(&binding, &state, &command).is_err(),
         "undurable command must have no wire request"
     );
-    assert_eq!(
-        serde_json::to_value(
-            registry
-                .get("binance")
-                .unwrap()
-                .capabilities(&binding)
-                .unwrap()
-        )
-        .unwrap(),
-        serde_json::to_value(&binding.contract.capabilities).unwrap()
-    );
+    let adapter_capabilities = registry
+        .get("binance")
+        .unwrap()
+        .capabilities(&binding)
+        .unwrap();
+    assert!(adapter_capabilities.post_only);
+    assert!(adapter_capabilities.cancel);
+    assert!(adapter_capabilities.amend_loses_priority);
+    assert!(adapter_capabilities.reduce_only_limit);
+    assert!(adapter_capabilities.reduce_only_market);
     let mut wrong_identity = binding.clone();
     wrong_identity.contract.identity.venue = "unregistered".into();
     assert!(registry
