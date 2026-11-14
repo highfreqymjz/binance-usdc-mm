@@ -85,7 +85,7 @@
   5. 每条 `data` 里有 `"st": 1` 或者没有 `st`。出现其他值要报告。
   6. 快照衔接：第一条被采用的 depthUpdate 满足 `U ≤ lastUpdateId ≤ u`；更早的（`u < lastUpdateId`）被丢弃。之后每条的 `pu` 等于上一条的 `u`。
   7. bookTicker 的 `u` 可以和 depth 的 `u` 不同步。它不参与盘口衔接，也不能让盘口失效。
-- 离线判定：用逐事件 Session 诊断入口回放 Capture 记录。按实际网格单位执行：`cat pub.ndjson | cargo run --release --example market_replay -- replay --symbol BTCUSDC --price-decimals <价格小数> --quantity-decimals <数量小数> --tick <tick原子数> --lot <lot原子数> --wal /tmp/replay-check.wal --samples /tmp/replay-check-samples.ndjson --summary /tmp/replay-check-summary.json > /tmp/replay-check-events.ndjson`。逐条检查输出 `result` 与 `book` 状态；不得有非预期拒绝或 `BookInvalid`，深度增量数量应与有效 depthUpdate 一致。该入口逐事件经过生产 Session，不代表含虚拟成交的模拟闭环；完整录制闭环使用 `mm-sim-replay sim-replay`。
+- 离线判定：用逐事件 Session 诊断入口回放 Capture 记录。按实际网格单位执行：`cat pub.ndjson | cargo run --release --example market_replay -- replay --symbol BTCUSDC --price-decimals <价格小数> --quantity-decimals <数量小数> --tick <tick原子数> --lot <lot原子数> --wal /tmp/replay-check.wal --samples /tmp/replay-check-samples.ndjson --summary /tmp/replay-check-summary.json > /tmp/replay-check-events.ndjson`。逐条检查输出 `result` 与 `book` 状态；不得有非预期拒绝或 `BookInvalid`，深度增量数量应与有效 depthUpdate 一致。该入口逐事件经过生产 Session，但不加载模型 Release、不输出 QVI 决策，也不代表含订单生命周期的完整 Replay；后者尚未实现。
 - 同时检查：没有生成 `compliance_halt.json`。
 
 ### P6 心跳与安静期（至少 15 分钟）
