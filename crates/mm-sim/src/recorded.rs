@@ -177,7 +177,7 @@ impl Venue {
     pub fn fees_fine(&self) -> Result<i128> {
         self.account.fees_fine()
     }
-    pub fn next(&mut self) -> Result<u64> {
+    pub fn next_sequence(&mut self) -> Result<u64> {
         self.seq = self
             .seq
             .checked_add(1)
@@ -192,7 +192,7 @@ impl Venue {
         let k = (
             now.checked_add(delay)
                 .ok_or("command arrival time overflow")?,
-            self.next()?,
+            self.next_sequence()?,
         );
         self.arrivals.insert(k, arrival);
         Ok(())
@@ -201,7 +201,7 @@ impl Venue {
         let k = (
             at.checked_add(self.report_ns)
                 .ok_or("report delivery time overflow")?,
-            self.next()?,
+            self.next_sequence()?,
         );
         self.reports.insert(k, report);
         Ok(())

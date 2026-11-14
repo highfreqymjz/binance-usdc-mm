@@ -587,8 +587,7 @@ fn deliver_release(
     until: u64,
     commands: &mut BTreeMap<String, u64>,
 ) -> Result<()> {
-    loop {
-        let Some(t) = venue.next_event() else { break };
+    while let Some(t) = venue.next_event() {
         if t > until {
             break;
         }
@@ -637,8 +636,7 @@ fn deliver_fixed(
     book: &mm_core::facts::Book,
     until: u64,
 ) -> Result<()> {
-    loop {
-        let Some(t) = venue.next_event() else { break };
+    while let Some(t) = venue.next_event() {
         if t > until {
             break;
         }
@@ -778,7 +776,7 @@ pub fn run(
         config.fee_gate.adverse_selection = Some(g);
     }
     let contract = ContractSpec::from_contract(&config.contract)?;
-    let units = config.contract.units().clone();
+    let units = *config.contract.units();
     let lot = units.lot;
     let usdc = 10f64.powi(i32::from(config.contract.money_decimals));
     std::fs::create_dir(scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
@@ -1206,8 +1204,32 @@ mod tests {
         let service: serde_json::Value =
             serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let binding: Binding = serde_json::from_value(service["binding"].clone()).unwrap();
-        let config: Config = serde_json::from_value(service["core"].clone()).unwrap();
+        let mut config: Config = serde_json::from_value(service["core"].clone()).unwrap();
         let release = crate::test_release_fixture::tests::replay_release();
+        // The engineering release fixture books the synthetic estimate whose
+        // identity is `a…a`; production Engine requires the quote admission
+        // table to name the exact same estimate.
+        config.fee_gate.adverse_selection = Some(mm_core::joint::adverse_selection::GateTable {
+            estimate_sha256: "a".repeat(64),
+            bins: mm_core::joint::adverse_selection::GateBins {
+                imbalance_permille: vec![],
+                spread_cap: 10,
+            },
+            cells: [-1, 1]
+                .into_iter()
+                .flat_map(|side| {
+                    (1..=10).map(
+                        move |spread_ticks| mm_core::joint::adverse_selection::GateCell {
+                            side,
+                            level_ticks: 0,
+                            spread_ticks,
+                            imbalance_bin: 0,
+                            lower_millibp: 0,
+                        },
+                    )
+                })
+                .collect(),
+        });
         let spec = crate::recording::Spec {
             process: ProcessSpec::ModelConsistent(QrHawkesSpec::default()),
             venue: VenueConfig {
