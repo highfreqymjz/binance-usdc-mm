@@ -21,3 +21,8 @@ offline-model-tools = []
 name = "core-model"
 path = "src/bin/core-model.rs"
 required-features = ["offline-model-tools"]
+
+[[bin]]
+name = "core-kernel"
+path = "src/bin/core-kernel.rs"
+required-features = ["offline-model-tools"]

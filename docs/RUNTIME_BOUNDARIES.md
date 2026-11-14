@@ -45,6 +45,7 @@ in `mm-sim`; that crate reuses connector decoding and `Session` interfaces.
 | `exchange-offline` binary | `src/bin/offline.rs` delegates to the connector CLI with `offline-tools`; exposes gated release, WAL, evidence, and storage operations | KEEP_OFFLINE for connector operations |
 | `account-economics` binary | `scripts/account_economics.rs`; requires connector `offline-tools`, standalone bounded file-in/file-out accounting, with no connector dependency | KEEP_OFFLINE |
 | `core-model` binary | `mm-core/src/bin/core-model.rs`; requires `mm-core/offline-model-tools`, used for offline model compilation diagnostics and research jobs | KEEP_OFFLINE |
+| `core-kernel` binary | `mm-core/src/bin/core-kernel.rs`; requires `mm-core/offline-model-tools`, normalized-frame/WAL command-line harness | KEEP_OFFLINE |
 | `mm-core::joint::{fitting,observed_training,observable,smdp,job}` and QVI solve/release build APIs | gated by `offline-model-tools`; no live connector caller | KEEP_OFFLINE |
 | `mm-sim`, `mm-sim-replay` binaries | `mm-sim` simulation and shared production-kernel replay CLIs; `mm-sim` enables connector `offline-tools` | KEEP_OFFLINE |
 | `mm-sim::runner` and `mm-sim::strategy` | Standalone L3 baseline/reference experiments (`NoTrade`, fixed maker rules) with their own delivered-information view; not called by `production_replay` and not an alternate production Core/FSM | KEEP_OFFLINE_BASELINE |
@@ -123,7 +124,7 @@ physical Rust source lines are outside the default live compile graph,
 including comments and test code; this is a source count, not a count of
 machine instructions or non-test Rust statements. In this worktree snapshot,
 `crates/`, `scripts/`, `tools/`, and `deploy/` contain 229 `.rs`, `.py`, `.sh`,
-and `.toml` files with 121,103 physical lines (115,472 Rust lines); these
+and `.toml` files with 121,108 physical lines (115,472 Rust lines); these
 counts include tests and fixtures and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does
