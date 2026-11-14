@@ -92,6 +92,10 @@ pub struct RunReport {
 pub struct ReleaseRun {
     pub decisions: u64,
     pub choices: BTreeMap<String, u64>,
+    /// Counts decisions with a known versus unknown admitted-error bound.
+    pub gate: BTreeMap<String, u64>,
+    pub epsilon_min: Option<f64>,
+    pub epsilon_max: Option<f64>,
     /// The engine ledger's trading wealth change at the last mark (USDC),
     /// before the close: the cross-check of the venue's account.
     pub engine_wealth_usdc: Option<f64>,
@@ -478,6 +482,14 @@ impl ReleaseState {
     }
     fn note_decision(&mut self) {
         if let Some(last) = &self.engine.state().last_continuous {
+            match last.decision.epsilon_a {
+                None => count(&mut self.stats.gate, "epsilon_unknown"),
+                Some(e) => {
+                    count(&mut self.stats.gate, "epsilon_known");
+                    self.stats.epsilon_min = Some(self.stats.epsilon_min.map_or(e, |m| m.min(e)));
+                    self.stats.epsilon_max = Some(self.stats.epsilon_max.map_or(e, |m| m.max(e)));
+                }
+            }
             let key = format!("{:?}", last.decision.choice);
             let key = key.split('(').next().unwrap_or("").to_owned()
                 + match &last.decision.choice {
