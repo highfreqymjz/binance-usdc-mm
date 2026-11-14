@@ -226,6 +226,12 @@ pub(crate) fn quoting_config(dir: &Path, price: i64) -> ConfigFile {
         contract.capabilities.amend_loses_priority = true;
     }
     config.execution.as_mut().unwrap().emergency_only = false;
+    // The release is one core WAL record when it is installed: with its
+    // no-new-risk value its JSON is about 6.8 MB for one lot, more for two,
+    // above the example's 4 MiB record bound (refused as "record capacity
+    // exceeded"). Test configuration only; a deployed model config needs
+    // the same room.
+    config.maximum_record_bytes = 64 << 20;
     // The release's test-only adverse selection estimate, admitted at zero
     // displacement on both sides (invented).
     config.core.fee_gate.adverse_selection = Some(mm_core::joint::adverse_selection::GateTable {
