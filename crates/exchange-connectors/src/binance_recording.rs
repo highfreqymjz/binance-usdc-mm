@@ -67,6 +67,7 @@ pub enum Record {
     MarketGap { receive_ns: u64, reason: String },
 }
 
+#[derive(Clone)]
 struct Raw {
     c: u64,
     w: u64,
@@ -350,8 +351,9 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
             return Ok(Some(r));
         }
         if self.flushing && !self.awaiting {
-            if let Some((raw, at)) = self.held.pop_front() {
+            if let Some((raw, at)) = self.held.front().cloned() {
                 let receive_ns = self.stamp(at)?;
+                self.held.pop_front();
                 return Ok(Some(Record::Public {
                     source: Source::Public,
                     raw,
@@ -371,11 +373,21 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
                 (Some(p), Some(m)) => p.m <= m.m,
             };
             let (source, raw) = if take_public {
-                (Source::Public, self.public.peeked.take().expect("peeked"))
+                (
+                    Source::Public,
+                    self.public.peeked.as_ref().expect("peeked").clone(),
+                )
             } else {
-                (Source::Market, self.market.peeked.take().expect("peeked"))
+                (
+                    Source::Market,
+                    self.market.peeked.as_ref().expect("peeked").clone(),
+                )
             };
             self.line(source, raw)?;
+            match source {
+                Source::Public => self.public.peeked.take(),
+                Source::Market => self.market.peeked.take(),
+            };
             if let Some(r) = self.pending.pop_front() {
                 return Ok(Some(r));
             }
@@ -386,20 +398,19 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
         let at = self.clock(raw.w, raw.m);
         // A connection change without a disconnect marker ends the old one.
         let previous = match source {
-            Source::Public => &mut self.public_connection,
-            Source::Market => &mut self.market_connection,
+            Source::Public => self.public_connection,
+            Source::Market => self.market_connection,
         };
         // Only messages and snapshots name the live connection; markers
         // such as `reconnect_wait` still carry the old one.
         let names =
             raw.marker.is_none() || raw.marker.as_ref().is_some_and(|m| m["mk"] == "snapshot");
         let changed = names && raw.c != 0 && previous.is_some_and(|c| c != raw.c);
-        if names && raw.c != 0 {
-            *previous = Some(raw.c);
-        }
         if changed {
             let r = self.lost(source, at, "connection_changed")?;
             self.pending.push_back(r);
+        }
+        if names && raw.c != 0 {
             match source {
                 Source::Public => self.public_connection = Some(raw.c),
                 Source::Market => self.market_connection = Some(raw.c),
@@ -422,10 +433,10 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
                     let sm = marker["sm"].as_u64().unwrap_or(raw.m);
                     let sw = marker["sw"].as_u64().unwrap_or(raw.w);
                     let fetched = self.clock(sw, sm);
+                    let receive_ns = self.stamp(fetched)?;
                     self.report.snapshots_used += 1;
                     self.awaiting = false;
                     self.flushing = true;
-                    let receive_ns = self.stamp(fetched)?;
                     self.pending.push_back(Record::Public {
                         source,
                         raw: body.as_bytes().to_vec(),
@@ -457,12 +468,12 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
                     let gap = self
                         .last_aggregate_id
                         .is_some_and(|l| l.checked_add(1) != Some(id));
+                    let receive_ns = if gap { Some(self.stamp(at)?) } else { None };
                     if self.last_aggregate_id.is_none_or(|l| id > l) {
                         self.last_aggregate_id = Some(id);
                     }
-                    if gap {
+                    if let Some(receive_ns) = receive_ns {
                         self.report.market_gaps += 1;
-                        let receive_ns = self.stamp(at)?;
                         self.pending.push_back(Record::MarketGap {
                             receive_ns,
                             reason: "aggregate_trade_id_gap".into(),
