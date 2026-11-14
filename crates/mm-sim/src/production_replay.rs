@@ -556,7 +556,7 @@ impl CommandSink for crate::l3_execution::L3Execution {
             {
                 continue;
             }
-            let now = clock.at(clock.now);
+            let now = clock.at(clock.now)?;
             let raw = l3_private_fill(&state.session.binding, &report, now)?;
             state
                 .session
@@ -586,7 +586,7 @@ impl CommandSink for crate::l3_execution::L3Execution {
             let Some(status) = self.order_status(order_id)? else {
                 continue;
             };
-            let now = clock.at(clock.now);
+            let now = clock.at(clock.now)?;
             let units = state.engine.state().config.contract.units();
             let raw = serde_json::json!({
                 "symbol": state.session.binding.contract.identity.instrument,
@@ -604,7 +604,7 @@ impl CommandSink for crate::l3_execution::L3Execution {
                 .session
                 .confirm_order(&mut state.engine, command_id, &bytes, now, now)?;
         }
-        let now = clock.at(clock.now);
+        let now = clock.at(clock.now)?;
         let mut orders = self.account_orders(&state.session.binding, "")?;
         let evidence_hash = hash(
             serde_json::to_vec(&(self.cash()?, self.position(), &orders))
@@ -662,7 +662,7 @@ fn service<V: CommandSink>(
                 // the posterior at this exact receive time. Empty-account
                 // reconciliation is another private observation, so give it
                 // a distinct monotonic instant before entering Session.
-                clock.tick();
+                clock.tick()?;
                 now = clock.now;
                 r.bootstrap(now)?;
             } else {
@@ -761,7 +761,7 @@ fn service<V: CommandSink>(
                 count(commands, kind);
                 venue.submit_arrival(now, arrival)?;
                 r.record_virtual_submission(&trace_command, now)?;
-                clock.tick();
+                clock.tick()?;
             }
             Work::RefreshHealth => {
                 if r.engine
@@ -776,7 +776,7 @@ fn service<V: CommandSink>(
                     count(&mut r.stats.refused, &format!("health: {e}"));
                     return Ok(());
                 }
-                clock.tick();
+                clock.tick()?;
             }
             Work::RenewDeadman => {
                 if let Err(e) = r.engine.apply(Event::DeadmanRequested { now_ns: now }) {
@@ -796,7 +796,7 @@ fn service<V: CommandSink>(
                     generation,
                     countdown_ms,
                 })?;
-                clock.tick();
+                clock.tick()?;
             }
             Work::ExpireUnsent { at_ns } => {
                 r.engine.apply(Event::ExpireUnsent { now_ns: at_ns })?;
@@ -812,7 +812,9 @@ fn service<V: CommandSink>(
                     exit: exit.clone(),
                     plan: plan.clone(),
                     now_ns: now,
-                    expires_ns: now + 3_000_000_000,
+                    expires_ns: now
+                        .checked_add(3_000_000_000)
+                        .ok_or("simulated safe-exit deadline overflow")?,
                 })?;
             }
             Work::FinishSession => {
@@ -825,7 +827,7 @@ fn service<V: CommandSink>(
                 last_decide = true;
                 let before = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                 r.session.tick_model(&mut r.engine, now)?;
-                clock.tick();
+                clock.tick()?;
                 let after = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                 if before != after {
                     r.stats.decisions += 1;
@@ -834,7 +836,7 @@ fn service<V: CommandSink>(
             }
             Work::Reconcile => {
                 venue.reconcile_pending(r, clock)?;
-                clock.tick();
+                clock.tick()?;
             }
             // These tasks are driven by the outer market scheduler, which
             // supplies the next canonical frame or advances to the review
@@ -852,12 +854,20 @@ struct Clock {
     now: u64,
 }
 impl Clock {
-    fn at(&mut self, t: u64) -> u64 {
-        self.now = t.max(self.now + 1_000);
-        self.now
+    fn at(&mut self, t: u64) -> Result<u64> {
+        let next = self
+            .now
+            .checked_add(1_000)
+            .ok_or("simulated clock overflow")?;
+        self.now = t.max(next);
+        Ok(self.now)
     }
-    fn tick(&mut self) {
-        self.now += 1_000;
+    fn tick(&mut self) -> Result<()> {
+        self.now = self
+            .now
+            .checked_add(1_000)
+            .ok_or("simulated clock overflow")?;
+        Ok(())
     }
 }
 
@@ -873,15 +883,15 @@ fn deliver_release(
         if t > until {
             break;
         }
-        clock.at(t);
+        clock.at(t)?;
         let book = r.engine.state().book.clone();
         venue.arrive(t, &book)?;
         for (_, report) in venue.due(t) {
-            let now = clock.at(t);
+            let now = clock.at(t)?;
             let symbol = r.engine.state().config.contract.identity.instrument.clone();
             let fact = report_fact(symbol, report)?;
             r.private_frame(now, vec![fact])?;
-            clock.tick();
+            clock.tick()?;
             let decided = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
             service(r, venue, clock, commands)?;
             let _ = decided;
@@ -1219,15 +1229,15 @@ pub fn run(
                                 t.saturating_sub(1),
                                 &mut run.commands,
                             )?;
-                            let now = clock.at(t);
+                            let now = clock.at(t)?;
                             // The private connection's keepalive (the
                             // service's user-data stream stays open).
-                            if now >= r.private_transport_ns + 1_000_000_000 {
+                            if now >= r.private_transport_ns.saturating_add(1_000_000_000) {
                                 r.session.transport_at(&mut r.engine, true, now, now)?;
                                 r.private_transport_ns = now;
                             }
                             service(r, &mut run.venue, clock, &mut run.commands)?;
-                            let now = clock.at(now);
+                            let now = clock.at(now)?;
                             let before =
                                 r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                             if let Err(e) = r.session.public_at(&mut r.engine, &raw, now, now) {
@@ -1248,7 +1258,7 @@ pub fn run(
                                 run.venue.trade(now, taker, price, q)?;
                             }
                             run.venue.cross(now, &own_book)?;
-                            clock.tick();
+                            clock.tick()?;
                             service(r, &mut run.venue, clock, &mut run.commands)?;
                             tracker.observe(t, &run.venue, mid2(&own_book), lot, usdc)?;
                         }
@@ -1286,7 +1296,7 @@ pub fn run(
                     if let Kind::Release(r) = &mut run.kind
                         && r.engine.state().continuous_state.is_some()
                     {
-                        let now = clock.at(receive_ns);
+                        let now = clock.at(receive_ns)?;
                         r.engine.apply(Event::ModelUnavailable {
                             reason: format!("recorded_market_gap:{reason}"),
                             now_ns: now,
@@ -1505,7 +1515,7 @@ fn feed_generated_stream(
 ) -> Result<u64> {
     let mut delivered = 0;
     for (raw, receive_ns) in generated_payloads(bytes)? {
-        let now = clock.at(receive_ns);
+        let now = clock.at(receive_ns)?;
         let before = state
             .engine
             .state()
@@ -1557,7 +1567,7 @@ fn deliver_l3_reports(
         .instrument
         .clone();
     for (at, report) in execution.due(until) {
-        let now = clock.at(at);
+        let now = clock.at(at)?;
         match report {
             Report::L3Fill { .. } => {
                 if let Report::L3Fill { trade_id, .. } = &report
@@ -1616,7 +1626,7 @@ fn deliver_l3_reports(
                 state.private_frame(now, vec![report_fact(symbol.clone(), report)?])?;
             }
         }
-        clock.tick();
+        clock.tick()?;
         service(state, execution, clock, commands)?;
     }
     Ok(())
@@ -1667,7 +1677,7 @@ fn drain_generated_tail(
         };
 
         let at = next.max(clock.now).max(market.venue.time.0);
-        clock.at(at);
+        clock.at(at)?;
         let own_fills = execution.arrive(&mut market.venue, at)?;
         if let Some(depth) = market.capture_own_book_change(at)? {
             *public_records += feed_generated_stream(
