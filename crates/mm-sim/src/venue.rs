@@ -107,13 +107,16 @@ pub struct VenueConfig {
 
 impl VenueConfig {
     pub fn validate(&self) -> Result<()> {
+        let levels = i64::try_from(self.levels).map_err(|_| "venue level count overflow")?;
+        let deepest_offset = levels.checked_sub(1).ok_or("invalid venue level count")?;
         if self.best_bid <= 0
             || self.best_ask <= self.best_bid
             || self.reference <= 0
             || self.levels == 0
             || self.lots_per_level <= 0
-            || self.window < self.levels as i64
-            || self.best_bid <= self.levels as i64
+            || self.window < levels
+            || self.best_bid <= deepest_offset
+            || self.best_ask.checked_add(deepest_offset).is_none()
         {
             return Err("invalid venue configuration".into());
         }
@@ -148,9 +151,12 @@ impl Venue {
             next_own_id: 1,
             diagnostics: Diagnostics::default(),
         };
-        for i in 0..config.levels as i64 {
-            venue.seed(Side::Bid, config.best_bid - i, config.lots_per_level)?;
-            venue.seed(Side::Ask, config.best_ask + i, config.lots_per_level)?;
+        let levels = i64::try_from(config.levels).map_err(|_| "venue level count overflow")?;
+        for i in 0..levels {
+            let bid = config.best_bid.checked_sub(i).ok_or("venue bid price overflow")?;
+            let ask = config.best_ask.checked_add(i).ok_or("venue ask price overflow")?;
+            venue.seed(Side::Bid, bid, config.lots_per_level)?;
+            venue.seed(Side::Ask, ask, config.lots_per_level)?;
         }
         venue.book.check()?;
         Ok(venue)
