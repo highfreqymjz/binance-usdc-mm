@@ -45,6 +45,35 @@ pub struct Recording {
     pub report: Report,
 }
 
+/// Binance-wire events emitted by one incremental advance of a generated
+/// market. `applied` is the matching truth for this same event.
+#[derive(Debug, Clone)]
+pub struct GeneratedEvent {
+    pub applied: crate::venue::Applied,
+    pub public: Vec<u8>,
+    pub market: Vec<u8>,
+}
+
+/// Incremental generated market. Call `step_until` with the next external
+/// deadline (command arrival, private report, or session end) so the caller
+/// can interleave Core effects with market events in the same L3 world.
+pub struct GeneratedMarket {
+    pub venue: Venue,
+    process: Box<dyn crate::process::MarketProcess>,
+    symbol: String,
+    units: Units,
+    maximum_events: u64,
+    maximum_bytes: u64,
+    work_events: u64,
+    total_bytes: u64,
+    seq: u64,
+    previous_bid: BTreeMap<i64, i64>,
+    previous_ask: BTreeMap<i64, i64>,
+    trade_id: u64,
+    report: Report,
+    initial: Option<(Vec<u8>, Vec<u8>)>,
+}
+
 fn decimal(atoms: i128, scale: u8) -> Result<String> {
     if scale > 18 || atoms < 0 {
         return Err("generated Binance decimal outside the supported domain".into());
@@ -222,80 +251,126 @@ fn mark_frame(
     )
 }
 
-/// Produce a bounded deterministic Binance-format public recording. The
-/// caller passes these bytes to `mm_sim::production_replay::run`, so
-/// generated and captured markets share the exact production decode/session
-/// and decision/admission/execution path.
-pub fn generate(spec: &Spec, symbol: &str) -> Result<Recording> {
-    spec.venue.validate()?;
-    spec.units.validate()?;
-    if symbol.is_empty()
-        || symbol.len() > 64
-        || !symbol
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || spec.duration_ns == 0
-        || spec.maximum_events == 0
-        || spec.maximum_bytes == 0
-    {
-        return Err("invalid generated recording specification".into());
-    }
-    // Reserve enough output budget for the configured seed depth before
-    // allocating the L3 book. Warmup may prune levels, so this is a
-    // conservative resource preflight, not a lower bound on the final frame.
-    // Each minimal JSON pair `["1","1"]` is 9 bytes on each side.
-    let levels = u64::try_from(spec.venue.levels).map_err(|_| "generated level count overflow")?;
-    let minimum_snapshot_bytes = levels
-        .checked_mul(18)
-        .ok_or("generated snapshot size overflow")?;
-    if minimum_snapshot_bytes > spec.maximum_bytes {
-        return Err("configured venue seed exceeds maximum_bytes preflight".into());
-    }
-    let end_ns = spec
-        .warmup_ns
-        .checked_add(spec.duration_ns)
-        .ok_or("generated session time overflow")?;
-    let mut venue = Venue::new(&spec.venue)?;
-    let mut process = spec.process.build(spec.seed)?;
-    let mut work_events = 0u64;
-    while process.step(&mut venue, SimTime(spec.warmup_ns))?.is_some() {
-        work_events = work_events
-            .checked_add(1)
-            .ok_or("generated warmup event count overflow")?;
-        if work_events > spec.maximum_events {
-            return Err("generated warmup exceeded maximum_events".into());
+impl GeneratedMarket {
+    pub fn new(spec: &Spec, symbol: &str) -> Result<Self> {
+        spec.venue.validate()?;
+        spec.units.validate()?;
+        if symbol.is_empty()
+            || symbol.len() > 64
+            || !symbol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || spec.duration_ns == 0
+            || spec.maximum_events == 0
+            || spec.maximum_bytes == 0
+        {
+            return Err("invalid generated recording specification".into());
         }
-    }
-    venue.advance(SimTime(spec.warmup_ns))?;
+        // Reserve enough output budget for the configured seed depth before
+        // allocating the L3 book. Warmup may prune levels, so this is a
+        // conservative resource preflight, not a lower bound on the final frame.
+        // Each minimal JSON pair `["1","1"]` is 9 bytes on each side.
+        let levels =
+            u64::try_from(spec.venue.levels).map_err(|_| "generated level count overflow")?;
+        let minimum_snapshot_bytes = levels
+            .checked_mul(18)
+            .ok_or("generated snapshot size overflow")?;
+        if minimum_snapshot_bytes > spec.maximum_bytes {
+            return Err("configured venue seed exceeds maximum_bytes preflight".into());
+        }
+        let mut venue = Venue::new(&spec.venue)?;
+        let mut process = spec.process.build(spec.seed)?;
+        let mut work_events = 0u64;
+        while process.step(&mut venue, SimTime(spec.warmup_ns))?.is_some() {
+            work_events = work_events
+                .checked_add(1)
+                .ok_or("generated warmup event count overflow")?;
+            if work_events > spec.maximum_events {
+                return Err("generated warmup exceeded maximum_events".into());
+            }
+        }
+        venue.advance(SimTime(spec.warmup_ns))?;
 
-    let mut public = Vec::new();
-    let mut market = Vec::new();
-    let mut seq = 100u64;
-    write_snapshot(&mut public, symbol, &venue, spec.units, seq)?;
-    mark_frame(&mut market, symbol, &venue, spec.units, venue.time.0)?;
-    if public.len() as u64 + market.len() as u64 > spec.maximum_bytes {
-        return Err("generated recording exceeded maximum_bytes".into());
+        let mut public = Vec::new();
+        let mut market = Vec::new();
+        let seq = 100u64;
+        write_snapshot(&mut public, symbol, &venue, spec.units, seq)?;
+        mark_frame(&mut market, symbol, &venue, spec.units, venue.time.0)?;
+        let total_bytes = public.len() as u64 + market.len() as u64;
+        if total_bytes > spec.maximum_bytes {
+            return Err("generated recording exceeded maximum_bytes".into());
+        }
+        let previous_bid = level_map(&venue, crate::book::Side::Bid);
+        let previous_ask = level_map(&venue, crate::book::Side::Ask);
+        let final_bid_levels = previous_bid.len();
+        let final_ask_levels = previous_ask.len();
+        Ok(Self {
+            venue,
+            process,
+            symbol: symbol.to_owned(),
+            units: spec.units,
+            maximum_events: spec.maximum_events,
+            maximum_bytes: spec.maximum_bytes,
+            work_events,
+            total_bytes,
+            seq,
+            previous_bid,
+            previous_ask,
+            trade_id: 0,
+            report: Report {
+                process: spec.process_name().into(),
+                seed: spec.seed,
+                warmup_ns: spec.warmup_ns,
+                duration_ns: spec.duration_ns,
+                events: 0,
+                public_frames: 1,
+                market_frames: 1,
+                final_sequence: seq,
+                final_bid_levels,
+                final_ask_levels,
+            },
+            initial: Some((public, market)),
+        })
     }
-    let mut previous_bid = level_map(&venue, crate::book::Side::Bid);
-    let mut previous_ask = level_map(&venue, crate::book::Side::Ask);
-    let mut trade_id = 0u64;
-    let mut events = 0u64;
-    let mut public_frames = 1u64;
-    let mut market_frames = 1u64;
 
-    while let Some(applied) = process.step(&mut venue, SimTime(end_ns))? {
-        events = events
+    /// Return and clear the initial snapshot and mark frames.
+    pub fn take_initial(&mut self) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.initial.take()
+    }
+
+    pub fn end_ns(&self) -> Result<u64> {
+        self.report
+            .warmup_ns
+            .checked_add(self.report.duration_ns)
+            .ok_or_else(|| "generated session time overflow".into())
+    }
+
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+
+    /// Advance the exogenous process strictly before `end`. Market events
+    /// before the deadline are applied to the same venue book that carries
+    /// simulated own orders; a `None` result advances the process clock to
+    /// the deadline and leaves it there for command/report handling.
+    pub fn step_until(&mut self, end: u64) -> Result<Option<GeneratedEvent>> {
+        let end = end.min(self.end_ns()?);
+        if end < self.venue.time.0 {
+            return Err("generated market cannot step backwards".into());
+        }
+        let Some(applied) = self.process.step(&mut self.venue, SimTime(end))? else {
+            return Ok(None);
+        };
+        self.work_events = self
+            .work_events
             .checked_add(1)
             .ok_or("generated event count overflow")?;
-        work_events = work_events
-            .checked_add(1)
-            .ok_or("generated event count overflow")?;
-        if work_events > spec.maximum_events {
+        if self.work_events > self.maximum_events {
             return Err("generated market exceeded maximum_events".into());
         }
         let now = applied.time.0;
-        let bid = level_map(&venue, crate::book::Side::Bid);
-        let ask = level_map(&venue, crate::book::Side::Ask);
+        let bid = level_map(&self.venue, crate::book::Side::Bid);
+        let ask = level_map(&self.venue, crate::book::Side::Ask);
         let changes =
             |old: &BTreeMap<i64, i64>, new: &BTreeMap<i64, i64>| -> Result<Vec<[String; 2]>> {
                 let keys: std::collections::BTreeSet<_> =
@@ -308,40 +383,42 @@ pub fn generate(spec: &Spec, symbol: &str) -> Result<Recording> {
                     })
                     .map(|(price, quantity)| {
                         let p = i128::from(price)
-                            .checked_mul(i128::from(spec.units.tick))
+                            .checked_mul(i128::from(self.units.tick))
                             .ok_or("generated price overflow")?;
                         let q = i128::from(quantity)
-                            .checked_mul(i128::from(spec.units.lot))
+                            .checked_mul(i128::from(self.units.lot))
                             .ok_or("generated quantity overflow")?;
                         Ok([
-                            decimal(p, spec.units.price_decimals)?,
-                            decimal(q, spec.units.quantity_decimals)?,
+                            decimal(p, self.units.price_decimals)?,
+                            decimal(q, self.units.quantity_decimals)?,
                         ])
                     })
                     .collect()
             };
-        let bids = changes(&previous_bid, &bid)?;
-        let asks = changes(&previous_ask, &ask)?;
-        seq = seq
+        let bids = changes(&self.previous_bid, &bid)?;
+        let asks = changes(&self.previous_ask, &ask)?;
+        self.seq = self
+            .seq
             .checked_add(1)
             .ok_or("generated depth sequence overflow")?;
         let depth = json!({
             "e": "depthUpdate", "E": now / 1_000_000, "T": now / 1_000_000,
-            "s": symbol, "ps": symbol, "U": seq, "u": seq, "pu": seq - 1,
+            "s": self.symbol, "ps": self.symbol, "U": self.seq, "u": self.seq, "pu": self.seq - 1,
             "b": bids, "a": asks, "st": 1,
         });
+        let mut public = Vec::new();
         encode_line(
             &mut public,
             &wrapped(
-                &format!("{}@depth@100ms", symbol.to_ascii_lowercase()),
+                &format!("{}@depth@100ms", self.symbol.to_ascii_lowercase()),
                 depth,
                 now,
             ),
         )?;
-        public_frames += 1;
-        previous_bid = bid;
-        previous_ask = ask;
+        self.previous_bid = bid;
+        self.previous_ask = ask;
 
+        let mut market = Vec::new();
         if !applied.fills.is_empty() {
             let fills: Vec<_> = applied
                 .fills
@@ -353,35 +430,75 @@ pub fn generate(spec: &Spec, symbol: &str) -> Result<Recording> {
             {
                 return Err("generated trade aggressor differs from its market event".into());
             }
-            market_frames +=
-                trade_frames(&mut market, symbol, &fills, spec.units, now, &mut trade_id)?;
+            self.report.market_frames = self
+                .report
+                .market_frames
+                .checked_add(trade_frames(
+                    &mut market,
+                    &self.symbol,
+                    &fills,
+                    self.units,
+                    now,
+                    &mut self.trade_id,
+                )?)
+                .ok_or("generated market frame count overflow")?;
         }
         if matches!(
             applied.event,
             Exogenous::Mark { .. } | Exogenous::Reference { .. }
         ) {
-            mark_frame(&mut market, symbol, &venue, spec.units, now)?;
-            market_frames += 1;
+            mark_frame(&mut market, &self.symbol, &self.venue, self.units, now)?;
+            self.report.market_frames = self
+                .report
+                .market_frames
+                .checked_add(1)
+                .ok_or("generated market frame count overflow")?;
         }
-        if public.len() as u64 + market.len() as u64 > spec.maximum_bytes {
+        let event_bytes = public.len() as u64 + market.len() as u64;
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(event_bytes)
+            .ok_or("generated recording byte count overflow")?;
+        if self.total_bytes > self.maximum_bytes {
             return Err("generated recording exceeded maximum_bytes".into());
         }
+        self.report.events = self
+            .report
+            .events
+            .checked_add(1)
+            .ok_or("generated event count overflow")?;
+        self.report.public_frames = self
+            .report
+            .public_frames
+            .checked_add(1)
+            .ok_or("generated public frame count overflow")?;
+        self.report.final_sequence = self.seq;
+        self.report.final_bid_levels = self.previous_bid.len();
+        self.report.final_ask_levels = self.previous_ask.len();
+        Ok(Some(GeneratedEvent {
+            applied,
+            public,
+            market,
+        }))
+    }
+}
+
+/// Produce a bounded deterministic Binance-format public recording by
+/// draining the same incremental market interface used by closed-loop runs.
+pub fn generate(spec: &Spec, symbol: &str) -> Result<Recording> {
+    let mut generated = GeneratedMarket::new(spec, symbol)?;
+    let (mut public, mut market) = generated
+        .take_initial()
+        .ok_or("generated market initial frames missing")?;
+    let end_ns = generated.end_ns()?;
+    while let Some(event) = generated.step_until(end_ns)? {
+        public.extend_from_slice(&event.public);
+        market.extend_from_slice(&event.market);
     }
     Ok(Recording {
         public,
         market,
-        report: Report {
-            process: spec.process_name().into(),
-            seed: spec.seed,
-            warmup_ns: spec.warmup_ns,
-            duration_ns: spec.duration_ns,
-            events,
-            public_frames,
-            market_frames,
-            final_sequence: seq,
-            final_bid_levels: previous_bid.len(),
-            final_ask_levels: previous_ask.len(),
-        },
+        report: generated.report.clone(),
     })
 }
 
