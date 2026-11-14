@@ -660,7 +660,7 @@ impl Session {
                 // optionally overridden by `kinds` (e.g. a receipt derives its
                 // own label). No content needs to be computed.
                 match kinds {
-                    None => observation::batch_signature(before, facts, None),
+                    None => Ok(mm_core::contracts::batch_signature(facts)),
                     Some(k) => Ok(k.to_owned()),
                 }
             }
