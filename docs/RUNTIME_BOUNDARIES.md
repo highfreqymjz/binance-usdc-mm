@@ -99,7 +99,9 @@ Core ledger values are not used to manufacture those account observations.
 Accepted post/cancel/amend/reduce reports
 use the production order-status parser and `Session::confirm_order`. Known
 post-only and no-op amendment rejections pass through the same Binance outcome
-classifier as live writes. Outcomes that classifier marks uncertain time out
+classifier as live writes. The L3 report bridge rejects normalized L2 fills or
+rejection receipts, so a virtual execution cannot bypass the Binance private
+decoder or REST outcome classifier. Outcomes that classifier marks uncertain time out
 into the Core UNKNOWN state and retain their risk reservation. An optional
 deterministic fault setting drops every Nth accepted receipt; recovery backfills
 missing private fills from the virtual venue's exact fill history, confirms the
