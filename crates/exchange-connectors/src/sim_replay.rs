@@ -124,8 +124,8 @@ impl Money {
             - i32::from(u.price_decimals)
             - i32::from(u.quantity_decimals);
         let (mut num, mut den) = (
-            i128::from(contract.multiplier_numerator),
-            i128::from(contract.multiplier_denominator),
+            contract.multiplier_numerator,
+            contract.multiplier_denominator,
         );
         if e >= 0 {
             num *= 10i128.pow(e as u32);
@@ -1099,8 +1099,7 @@ fn deliver_release(
     until: u64,
     commands: &mut BTreeMap<String, u64>,
 ) -> Result<()> {
-    loop {
-        let Some(t) = venue.next_event() else { break };
+    while let Some(t) = venue.next_event() {
         if t > until {
             break;
         }
@@ -1145,8 +1144,7 @@ fn deliver_release(
 }
 
 fn deliver_fixed(f: &mut Fixed, venue: &mut Venue, book: &mm_core::facts::Book, until: u64) {
-    loop {
-        let Some(t) = venue.next_event() else { break };
+    while let Some(t) = venue.next_event() {
         if t > until {
             break;
         }
