@@ -4437,6 +4437,21 @@ impl Engine {
         })?;
         Ok(proposal)
     }
+    /// Compute a released-policy proposal from the current public information
+    /// state without applying an action or touching command/order state.
+    /// The returned plan is diagnostic only and is never journaled as a send.
+    pub fn observe_continuous(
+        &mut self,
+        delivered: Delivered,
+        now_ns: u64,
+    ) -> Result<crate::joint::qvi_runtime::Proposal> {
+        let state = self.state.clone();
+        self.state
+            .continuous
+            .as_mut()
+            .ok_or("continuous value artifact missing")?
+            .propose_observation(&state, &delivered, now_ns)
+    }
     /// The command part of [`State::exit_plan`] at the kernel clock; empty
     /// when no emergency is latched or nothing can be sent yet.
     pub fn emergency_plan(&self, first_command_id: u64) -> Result<Plan> {

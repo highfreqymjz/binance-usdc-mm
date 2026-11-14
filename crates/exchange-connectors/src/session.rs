@@ -17,7 +17,7 @@ use mm_core::{
     orders::Pending,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub binding: Binding,
@@ -29,6 +29,12 @@ pub struct Session {
     fills: FillRegistry,
     #[serde(default)]
     model: Option<ModelIngress>,
+    /// Set only by the dedicated daemon entry point, never by service JSON.
+    #[serde(skip)]
+    decision_shadow: bool,
+    /// Latest no-send proposal, consumed by the bounded diagnostic logger.
+    #[serde(skip)]
+    shadow_proposal: RefCell<Option<mm_core::joint::qvi_runtime::Proposal>>,
     /// Let the kernel refresh derived health from each public frame, so
     /// `HealthSystem` is logged only when the derivation here differs.
     #[serde(skip, default = "enabled")]
@@ -128,6 +134,8 @@ impl Session {
             market,
             fills: FillRegistry::default(),
             model: None,
+            decision_shadow: false,
+            shadow_proposal: RefCell::new(None),
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
@@ -135,6 +143,12 @@ impl Session {
             #[cfg(feature = "offline-tools")]
             tap: None,
         })
+    }
+    pub(crate) fn enable_decision_shadow(&mut self) {
+        self.decision_shadow = true;
+    }
+    pub(crate) fn take_shadow_proposal(&mut self) -> Option<mm_core::joint::qvi_runtime::Proposal> {
+        self.shadow_proposal.borrow_mut().take()
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
     pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
@@ -308,7 +322,11 @@ impl Session {
         }
         if self.fee_schedule_expired.is_some() {
             // No decision and no rewarm; resting quotes are withdrawn.
-            return Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns);
+            return if self.decision_shadow {
+                Ok(())
+            } else {
+                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+            };
         }
         if config.recovery.is_none()
             && let Some(reason) = engine.state().model_unavailable.clone()
@@ -328,7 +346,11 @@ impl Session {
         if !inputs {
             // Without them the model cannot be confirmed usable: a resting
             // quote is withdrawn whatever the model's own state.
-            return Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns);
+            return if self.decision_shadow {
+                Ok(())
+            } else {
+                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+            };
         }
         let result = (|| -> Result<()> {
             let received = observation_bridge::delivered(
@@ -404,12 +426,19 @@ impl Session {
                 .ok_or("command id overflow")?;
             // A scheduler that cannot plan (e.g. halted with a pending order) is
             // not model evidence; the driver surfaces it on its own call.
-            if matches!(
-                engine.next_work(now_ns, id),
-                Ok(Work::DecideContinuous { .. })
-            ) && Self::warm(engine, config, now_ns)
+            if Self::warm(engine, config, now_ns)
+                && (self.decision_shadow
+                    || matches!(
+                        engine.next_work(now_ns, id),
+                        Ok(Work::DecideContinuous { .. })
+                    ))
             {
-                engine.decide_continuous(received, now_ns)?;
+                if self.decision_shadow {
+                    *self.shadow_proposal.borrow_mut() =
+                        Some(engine.observe_continuous(received, now_ns)?);
+                } else {
+                    engine.decide_continuous(received, now_ns)?;
+                }
             }
             Ok(())
         })();
@@ -430,7 +459,8 @@ impl Session {
                 }
             }
         }
-        if let Some(policy) = &config.recovery
+        if !self.decision_shadow
+            && let Some(policy) = &config.recovery
             && !Self::warm(engine, config, now_ns)
         {
             Self::cancel_resting(engine, policy.cancel_ttl_ns, now_ns)?;

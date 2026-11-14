@@ -112,6 +112,7 @@ pub enum Category {
     Runlog,
     /// Core checkpoints, archiving and archive retention.
     Wal,
+    Model,
 }
 
 /// Stable reason codes. Renaming a variant breaks log consumers; add instead.
@@ -208,6 +209,8 @@ pub enum Reason {
     CheckpointRejected,
     ArchivePruned,
     ArchivePruneFailed,
+    /// A no-send QVI candidate evaluated from the currently visible evidence.
+    DecisionShadowEvaluated,
     // Added with the emergency exit before a fatal stop.
     StopExitSettled,
     StopExitTimedOut,
@@ -438,6 +441,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::CheckpointRejected, "checkpoint_rejected"),
     (Reason::ArchivePruned, "archive_pruned"),
     (Reason::ArchivePruneFailed, "archive_prune_failed"),
+    (Reason::DecisionShadowEvaluated, "decision_shadow_evaluated"),
     (Reason::StopExitSettled, "stop_exit_settled"),
     (Reason::StopExitTimedOut, "stop_exit_timed_out"),
     (Reason::StopExitFailed, "stop_exit_failed"),

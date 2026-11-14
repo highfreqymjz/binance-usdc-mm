@@ -162,7 +162,7 @@ fn run_until(
         drop(evidence);
     }
     let remaining = duration.map(|d| d.saturating_sub(started.elapsed()));
-    let report = crate::daemon::run_claimed(config, true, remaining, Some(term))?;
+    let report = crate::daemon::run_claimed(config, true, remaining, Some(term), false)?;
     Ok(Outcome {
         source_torn_tail,
         took_over: true,

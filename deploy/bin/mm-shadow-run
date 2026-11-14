@@ -88,7 +88,7 @@ fi
 report=$dir/report.json
 set +e
 "$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
-  serve --config "$config" ${args[@]+"${args[@]}"} >"$report.new"
+  shadow --config "$config" ${args[@]+"${args[@]}"} >"$report.new"
 rc=$?
 set -e
 if [[ -s $report.new ]]; then
@@ -102,5 +102,5 @@ if [[ -e $dir/compliance_halt.json ]]; then
   echo "mm-shadow-run: the venue refused service (compliance_halt.json); exit 3, not restarted" >&2
   exit 3
 fi
-echo "mm-shadow-run: serve exited with $rc"
+echo "mm-shadow-run: shadow exited with $rc"
 exit "$rc"

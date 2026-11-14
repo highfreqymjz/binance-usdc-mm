@@ -1066,13 +1066,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 /// Finite duration is useful for smoke tests. None runs until stop_file appears.
 pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
-    run_claimed(config, resume, duration, None)
+    run_claimed(config, resume, duration, None, false)
+}
+/// Run the explicit public-data decision diagnostic. The process is fenced
+/// from private feeds, command sockets and venue execution before startup.
+pub fn run_shadow(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
+    run_claimed(config, resume, duration, None, true)
 }
 pub(crate) fn run_claimed(
     config: ConfigFile,
     resume: bool,
     duration: Option<Duration>,
     claimed: Option<u64>,
+    decision_shadow: bool,
 ) -> Result<Report> {
     // Before anything else: a SIGTERM or SIGINT from here on stops the
     // service the way the stop file does (`signals`).
@@ -1087,6 +1093,7 @@ pub(crate) fn run_claimed(
         &wall_ns,
         Some(crate::signals::requested()),
         VenueIo::production(),
+        decision_shadow,
     )
 }
 /// How the execution driver reaches the venue: its REST client, account
@@ -1262,6 +1269,7 @@ pub(crate) fn run_with_clock(
         wall,
         None,
         VenueIo::production(),
+        false,
     )
 }
 /// `run_with_clock`, with a stop request besides the stop file and the
@@ -1278,9 +1286,17 @@ pub(crate) fn run_stoppable(
     wall: &dyn Fn() -> u64,
     stop_requested: Option<&AtomicBool>,
     io: VenueIo,
+    decision_shadow: bool,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
+    if decision_shadow
+        && (config.private || config.execution.is_some() || config.control_socket.is_some())
+    {
+        return Err(
+            "Decision Shadow requires private=false and no execution or control socket".into(),
+        );
+    }
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
     // checkpoint files, append Restart, create evidence WALs, or arm egress.
@@ -1392,6 +1408,9 @@ pub(crate) fn run_stoppable(
     // New connections always require new snapshots. An existing trading account
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine)?;
+    if decision_shadow {
+        session.enable_decision_shadow();
+    }
     if let Some(release) = config.model_release.clone() {
         session.configure_model(&mut engine, release)?;
     }
@@ -2371,6 +2390,33 @@ pub(crate) fn run_stoppable(
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
+            if let Some(proposal) = session.take_shadow_proposal() {
+                let choice = format!("{:?}", proposal.decision.choice);
+                let diagnostic = serde_json::json!({
+                    "artifact_hash": proposal.artifact_hash,
+                    "engine_sequence": proposal.engine_sequence,
+                    "information_sequence": proposal.information_sequence,
+                    "account_version": proposal.account_version,
+                    "evaluated_ns": proposal.now_ns,
+                    "expires_ns": proposal.expires_ns,
+                    "choice": choice,
+                    "value": proposal.decision.value,
+                    "continuation_value": proposal.decision.continuation_value,
+                    "advantage": proposal.decision.advantage,
+                    "epsilon_a": proposal.decision.epsilon_a,
+                    "residual": proposal.decision.residual,
+                    "candidate_plan": proposal.plan,
+                    "send_authorized": false,
+                });
+                if let Ok(detail) = serde_json::to_string(&diagnostic) {
+                    runlog.emit(
+                        Log::new(Category::Model, Reason::DecisionShadowEvaluated)
+                            .wal_seq(engine.state().sequence)
+                            .hash(&proposal.artifact_hash)
+                            .detail(&detail),
+                    );
+                }
+            }
             alert_watch.observe(&alerts, engine.state());
             latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);
             latency.flush_if_due(&runlog);
@@ -3835,6 +3881,7 @@ mod public_restart_tests {
                 &super::wall_ns,
                 Some(&SIGNALLED),
                 super::VenueIo::production(),
+                false,
             ));
         });
         let report = finished
@@ -3905,6 +3952,7 @@ mod public_restart_tests {
                 &super::wall_ns,
                 Some(&STARTUP_STOP),
                 io,
+                false,
             ));
         });
         let report = finished
