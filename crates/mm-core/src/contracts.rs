@@ -613,7 +613,10 @@ pub struct ModelRelease {
     /// hash, so a value function or error term written by hand is refused.
     pub program: crate::joint::compile::Program,
     pub errors: crate::joint::compile::ErrorEstimation,
-    pub artifact: Artifact,
+    /// Shared, never copied: the kernel's installed artifact and the
+    /// process registry (`qvi_runtime::register_release_artifact`) hold this
+    /// same allocation.
+    pub artifact: std::sync::Arc<Artifact>,
     pub artifact_hash: String,
     pub initial: qvi::State,
     pub prior_evidence_hash: String,
@@ -924,7 +927,7 @@ impl ReleaseBuild {
             program: self.program,
             errors: self.errors,
             artifact_hash: crate::joint::controller::fingerprint(&artifact)?,
-            artifact,
+            artifact: std::sync::Arc::new(artifact),
             initial: self.initial,
             prior_evidence_hash: self.prior_evidence_hash,
             risk_resources: self.risk_resources,

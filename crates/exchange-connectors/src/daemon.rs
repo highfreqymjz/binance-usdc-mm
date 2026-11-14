@@ -1327,9 +1327,7 @@ pub(crate) fn run_stoppable(
     // file (sha256 checked by `load`), is registered before the WAL is
     // resumed. A WAL installed from another release does not resume.
     if let Some(release) = &config.model_release {
-        mm_core::joint::qvi_runtime::register_release_artifact(std::sync::Arc::new(
-            release.artifact.clone(),
-        ))?;
+        mm_core::joint::qvi_runtime::register_release_artifact(release.artifact.clone())?;
     }
     let mut engine = if resume {
         let resumed = Engine::resume_report(
@@ -2880,11 +2878,70 @@ pub struct ReleaseFile {
     pub path: PathBuf,
     /// sha256 of the file's bytes (lower-case hex).
     pub sha256: String,
-    /// Byte bound of the file; at most [`MAXIMUM_RELEASE_FILE_BYTES`].
+    /// Byte bound of the file (default [`DEFAULT_RELEASE_FILE_BYTES`]).
+    #[serde(default = "default_release_file_bytes")]
     pub maximum_bytes: u64,
 }
-/// Largest release file a config may reference.
-pub const MAXIMUM_RELEASE_FILE_BYTES: u64 = 256 << 20;
+/// Default byte bound of a release file: 512 MiB (a calibrated release is
+/// expected at 30 to 50 MB; the 40 GB of ruling 3 is the build's memory).
+pub const DEFAULT_RELEASE_FILE_BYTES: u64 = 512 << 20;
+fn default_release_file_bytes() -> u64 {
+    DEFAULT_RELEASE_FILE_BYTES
+}
+/// Reads the release `file` names, streaming: the bytes are hashed as the
+/// JSON is parsed, never held whole beside the parsed release, and the
+/// release is refused unless the whole file is within its bound and has
+/// its sha256. Offline tools and the service load a release through here.
+pub fn load_release_file(file: &ReleaseFile) -> Result<crate::observation_bridge::ModelRelease> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    struct Hashing<R> {
+        inner: R,
+        hash: Sha256,
+        bytes: u64,
+    }
+    impl<R: Read> Read for Hashing<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.hash.update(&buf[..n]);
+            self.bytes += n as u64;
+            Ok(n)
+        }
+    }
+    let what = |e: &dyn std::fmt::Display| format!("model release file: {e}");
+    let opened = std::fs::File::open(&file.path).map_err(|e| what(&e))?;
+    let mut reader = Hashing {
+        inner: std::io::BufReader::new(opened).take(file.maximum_bytes + 1),
+        hash: Sha256::new(),
+        bytes: 0,
+    };
+    let parsed: std::result::Result<crate::observation_bridge::ModelRelease, String> = {
+        let mut de = serde_json::Deserializer::from_reader(&mut reader);
+        serde::Deserialize::deserialize(&mut de)
+            .and_then(|release| de.end().map(|()| release))
+            .map_err(|e| what(&e))
+    };
+    // The bound first: a parse cut off by it is a bound error.
+    if reader.bytes > file.maximum_bytes {
+        return Err("model release file exceeds its byte bound".into());
+    }
+    let release = parsed?;
+    std::io::copy(&mut reader, &mut std::io::sink()).map_err(|e| what(&e))?;
+    if reader.bytes > file.maximum_bytes {
+        return Err("model release file exceeds its byte bound".into());
+    }
+    let digest: String = reader
+        .hash
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if digest != file.sha256 {
+        return Err("model release file does not match its sha256".into());
+    }
+    release.validate()?;
+    Ok(release)
+}
 fn read_bounded_file(path: &Path, maximum_bytes: u64, what: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -2905,17 +2962,7 @@ pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
         if config.model_release.is_some() {
             return Err("model_release and model_release_file are exclusive".into());
         }
-        if file.maximum_bytes > MAXIMUM_RELEASE_FILE_BYTES {
-            return Err("model release file bound exceeds the largest allowed".into());
-        }
-        let release = read_bounded_file(&file.path, file.maximum_bytes, "model release file")?;
-        if crate::passive_replay::sha256_hex(&release) != file.sha256 {
-            return Err("model release file does not match its sha256".into());
-        }
-        let release: crate::observation_bridge::ModelRelease =
-            serde_json::from_slice(&release).map_err(|e| e.to_string())?;
-        release.validate()?;
-        config.model_release = Some(release);
+        config.model_release = Some(load_release_file(&file)?);
     }
     Ok(config)
 }

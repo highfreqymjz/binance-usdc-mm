@@ -681,7 +681,7 @@ fn by_release_file(config: &ConfigFile, dir: &Path) -> ConfigFile {
     value["model_release_file"] = serde_json::json!({
         "path": release_path,
         "sha256": crate::passive_replay::sha256_hex(&bytes),
-        "maximum_bytes": crate::daemon::MAXIMUM_RELEASE_FILE_BYTES,
+        "maximum_bytes": crate::daemon::DEFAULT_RELEASE_FILE_BYTES,
     });
     let config_path = dir.join("service.json");
     std::fs::write(&config_path, serde_json::to_vec(&value).unwrap()).unwrap();
