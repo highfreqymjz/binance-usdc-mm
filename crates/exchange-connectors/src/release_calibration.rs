@@ -1250,3 +1250,242 @@ mod queue_statistics_tests {
         assert!((h.log_rates[1] - r1.ln()).abs() < 1e-9);
     }
 }
+
+/// The terminal close of the edge release (`compile::EdgeAccounting`,
+/// `release_template::close_table`, `passive_replay::close_sweep`).
+#[cfg(test)]
+mod terminal_tests {
+    use crate::passive_replay::{Book, CloseSweep, SamplingReport, close_sweep};
+    use crate::release_template::{TemplateInput, close_table, program, tests as template};
+    use mm_core::joint::{
+        compile::{CloseCost, MarginCost},
+        parametric::SideState,
+    };
+
+    fn table(per_lot: &[f64]) -> Vec<CloseCost> {
+        per_lot
+            .iter()
+            .enumerate()
+            .map(|(i, c)| CloseCost {
+                lots: i as i64 + 1,
+                ticks_per_lot: *c,
+            })
+            .collect()
+    }
+    /// (inventory, has a live order that can fill, all sides empty,
+    /// terminal intercept) of every catalog mode.
+    fn terminals(input: &TemplateInput, close: &[CloseCost]) -> Vec<(i64, bool, bool, f64)> {
+        let mut fitted = template::fitted(0.5);
+        fitted.close_ticks = close.to_vec();
+        let built = program(input, &fitted).unwrap();
+        let program = &built.build.program;
+        let model = program.model().unwrap();
+        let lot = program.contract.as_ref().unwrap().units().lot;
+        let modes = program
+            .execution
+            .as_ref()
+            .unwrap()
+            .catalog
+            .as_ref()
+            .unwrap()
+            .modes(lot)
+            .unwrap();
+        modes
+            .iter()
+            .zip(&model.modes)
+            .map(|(c, m)| {
+                let live = c.sides.iter().any(|(_, s)| {
+                    matches!(s, SideState::Order { total_lots, filled_lots, .. } if total_lots > filled_lots)
+                });
+                let empty = c.sides.iter().all(|(_, s)| *s == SideState::Empty);
+                (c.inventory_lots, live, empty, m.terminal[0].intercept)
+            })
+            .collect()
+    }
+    fn flat(t: &[(i64, bool, bool, f64)], q: i64) -> f64 {
+        t.iter()
+            .find(|(i, _, empty, _)| *i == q && *empty)
+            .unwrap()
+            .3
+    }
+
+    // Thick → thin depth: the same inventory's terminal value falls, and
+    // the largest inventory whose every added lot still pays for itself at
+    // a fixed edge falls.
+    #[test]
+    fn thinner_depth_lowers_the_terminal_value_and_the_inventory_cap() {
+        let mut input = template::input(1);
+        input.maximum_inventory_lots = 4;
+        input.support.maximum_inventory_lots = 4;
+        // Thick: every lot at the touch (1 tick); thin: the k-th lot at
+        // level k (per lot (1 + ... + k) / k).
+        let thick = terminals(&input, &table(&[1.0, 1.0, 1.0, 1.0]));
+        let thin = terminals(&input, &table(&[1.0, 1.5, 2.0, 2.5]));
+        for q in [-4, -2, 2, 3, 4] {
+            assert!(flat(&thin, q) < flat(&thick, q), "{q}");
+        }
+        assert_eq!(flat(&thin, 1), flat(&thick, 1));
+        let unit = flat(&thick, 0) - flat(&thick, 1);
+        let cap = |t: &[(i64, bool, bool, f64)]| {
+            (1..=4)
+                .take_while(|k| flat(t, k - 1) - flat(t, *k) <= unit * 1.01)
+                .last()
+                .unwrap_or(0)
+        };
+        assert_eq!(cap(&thick), 4);
+        assert!(cap(&thin) < cap(&thick), "{}", cap(&thin));
+    }
+
+    // Doubling the taker fee lowers every terminal with a taker leg (an
+    // inventory to close, or a live order that can fill before the closing
+    // cancel is confirmed) and leaves the flat empty mode alone; a live
+    // order at zero inventory carries the expected fill.
+    #[test]
+    fn doubling_the_taker_fee_moves_every_terminal_with_a_taker_leg() {
+        let input = template::input(2);
+        let mut doubled = input.clone();
+        doubled
+            .contract
+            .fee_schedule
+            .as_mut()
+            .unwrap()
+            .taker_fee_millibp *= 2;
+        let close = table(&[1.0, 1.5, 2.0, 2.5]);
+        let (a, b) = (terminals(&input, &close), terminals(&doubled, &close));
+        let mut legs = 0;
+        for ((q, live, _, x), (_, _, _, y)) in a.iter().zip(&b) {
+            if *q != 0 || *live {
+                assert!(y < x, "q {q}: {x} -> {y}");
+                legs += 1;
+            } else {
+                assert_eq!(x, y, "q {q}");
+            }
+        }
+        assert!(legs > 0);
+        assert!(
+            a.iter()
+                .any(|(q, live, _, v)| *q == 0 && *live && *v < flat(&a, 0))
+        );
+    }
+
+    // No visible depth: the close is priced at the support edge, not at
+    // the mark, and the table accepts it only with a support containing
+    // the release's; the total close cost is raised to its convex
+    // majorant.
+    #[test]
+    fn empty_depth_closes_at_the_support_edge_and_the_table_is_convex() {
+        let mut book = Book::default();
+        book.asks.insert(201, 1.0);
+        // A long of 3 with no bids sells at the minimum mark 100.
+        assert_eq!(
+            close_sweep(&book, 1, 3.0, Some([100.0, 300.0])),
+            (Some(100.0), false)
+        );
+        assert_eq!(close_sweep(&book, 1, 3.0, None), (None, false));
+        // A short of 2 takes the one ask, the rest at the maximum.
+        assert_eq!(
+            close_sweep(&book, -1, 2.0, Some([100.0, 300.0])),
+            (Some(250.5), false)
+        );
+
+        let mut input = template::input(1);
+        input.maximum_inventory_lots = 3;
+        let tick = input.contract.units().tick as f64;
+        let support = [
+            input.support.minimum_official_mark as f64 / tick,
+            input.support.maximum_official_mark as f64 / tick,
+        ];
+        let units = input.contract.units();
+        let sweep = |lots: i64, q95: f64, uncovered: u64, support: Option<[f64; 2]>| CloseSweep {
+            quantity: (lots * units.lot) as f64 / 10f64.powi(i32::from(units.quantity_decimals)),
+            samples: 10,
+            uncovered,
+            support_ticks: support,
+            quantiles: Some((q95, q95, q95, q95)),
+            ..Default::default()
+        };
+        let mut sampling = SamplingReport {
+            close_sweep: vec![
+                sweep(1, 1.0, 0, None),
+                sweep(2, 3.0, 0, None),
+                sweep(3, 3.0, 4, Some(support)),
+            ],
+            ..Default::default()
+        };
+        let t = close_table(&input, &sampling).unwrap();
+        // Totals 1, 6, 9 are not convex; the majorant is 1, 6, 11.
+        let totals: Vec<f64> = t.iter().map(|c| c.lots as f64 * c.ticks_per_lot).collect();
+        assert!((totals[2] - 11.0).abs() < 1e-12, "{totals:?}");
+        assert_eq!(&totals[..2], &[1.0, 6.0]);
+        // A narrower support (or none) is refused.
+        sampling.close_sweep[2].support_ticks = Some([support[0] + 1.0, support[1]]);
+        assert!(close_table(&input, &sampling).is_err());
+        sampling.close_sweep[2].support_ticks = None;
+        assert!(close_table(&input, &sampling).is_err());
+    }
+
+    // Margin brackets: holding inventory costs the capital rate of its
+    // maintenance margin (higher bracket, higher rate), and an inventory
+    // domain whose maintenance exceeds the collateral is refused.
+    #[test]
+    fn maintenance_brackets_enter_the_value_and_bound_the_inventory() {
+        use mm_core::risk::Bracket;
+        let mut input = template::input(1);
+        input.maximum_inventory_lots = 2;
+        input.support.maximum_inventory_lots = 2;
+        let built = program(&input, &template::fitted(0.5)).unwrap();
+        let mut program = built.build.program.clone();
+        let contract = program.contract.clone().unwrap();
+        let accounting = program.edge_accounting.clone().unwrap();
+        let price = accounting.maximum_mark_ticks.ceil() as i64 * contract.units().tick;
+        let one = contract.notional(price, contract.units().lot).unwrap();
+        // 1 lot in the first bracket (1 %), 2 lots in the second (5 %).
+        let brackets = vec![
+            Bracket {
+                floor: 0,
+                cap: one + 1,
+                rate_numerator: 1,
+                rate_denominator: 100,
+                cumulative: 0,
+            },
+            Bracket {
+                floor: one + 1,
+                cap: i128::MAX / 4,
+                rate_numerator: 5,
+                rate_denominator: 100,
+                cumulative: (one + 1) * 4 / 100,
+            },
+        ];
+        let modes = program
+            .execution
+            .as_ref()
+            .unwrap()
+            .catalog
+            .as_ref()
+            .unwrap()
+            .modes(contract.units().lot)
+            .unwrap();
+        let index = |q: i64| modes.iter().position(|c| c.inventory_lots == q).unwrap();
+        let rate = |m: &mm_core::joint::belief_qvi::Model, i: usize| {
+            m.modes[i].flows[0].wealth_rate[0].intercept
+        };
+        let base = program.model().unwrap();
+        let mut with = accounting.clone();
+        with.margin = Some(MarginCost {
+            brackets: brackets.clone(),
+            capital_rate_per_second: 1e-3,
+            collateral_atoms: i128::MAX / 4,
+        });
+        program.edge_accounting = Some(with.clone());
+        let charged = program.model().unwrap();
+        assert_eq!(rate(&base, index(0)), rate(&charged, index(0)));
+        let d1 = rate(&base, index(1)) - rate(&charged, index(1));
+        let d2 = rate(&base, index(2)) - rate(&charged, index(2));
+        assert!(d1 > 0.0 && d2 > 2.0 * d1, "{d1} {d2}");
+        with.margin.as_mut().unwrap().collateral_atoms =
+            mm_core::risk::maintenance(one, &brackets).unwrap();
+        program.edge_accounting = Some(with);
+        let refused = program.model().unwrap_err();
+        assert!(refused.contains("shrink the inventory domain"), "{refused}");
+    }
+}

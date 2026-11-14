@@ -1029,6 +1029,14 @@ pub struct SamplingOptions {
     /// ([`CloseSweep`]): the terminal close table of a release.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub close_quantities: Vec<f64>,
+    /// Official mark support `[minimum, maximum]` in ticks of the release
+    /// the close table is for. With it, the part of a close sweep the
+    /// visible depth does not take is priced at the support edge (a long
+    /// sells the rest at the minimum, a short buys it back at the maximum),
+    /// never at the mark or the last level seen; without it such a sweep
+    /// is only counted as uncovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_support_ticks: Option<[f64; 2]>,
     /// Further order sizes (lots) whose hypothetical orders are replayed
     /// beside the `order_lots` ones, for their fill intensity only
     /// ([`fill_intensity_of`]); their fills give no markout sample.
@@ -1041,15 +1049,19 @@ pub struct SamplingOptions {
 /// long into the bids costs `mark − average fill price`, buying back a
 /// short `average fill price − mark`. Both sides are pooled (the release
 /// does not know which side its inventory will be on). A sweep the visible
-/// depth does not cover is counted in `uncovered` and valued at the worst
-/// level reached for the rest (an underestimate, so such a table is
-/// refused by the release template).
+/// depth does not cover is counted in `uncovered`; with `support_ticks`
+/// its rest is priced at the support edge (the worst price inside the
+/// release's mark support), otherwise it gives no value and the release
+/// template refuses the table.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CloseSweep {
     /// Inventory closed, base units.
     pub quantity: f64,
     pub samples: u64,
     pub uncovered: u64,
+    /// The `close_support_ticks` uncovered sweeps were priced at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_ticks: Option<[f64; 2]>,
     /// 50 %, 95 %, 99 % quantiles and the largest cost, ticks per lot.
     pub quantiles: Option<(f64, f64, f64, f64)>,
     #[serde(skip)]
@@ -1231,6 +1243,7 @@ pub fn sample_feed(
         .iter()
         .map(|q| CloseSweep {
             quantity: *q,
+            support_ticks: options.close_support_ticks,
             ..Default::default()
         })
         .collect();
@@ -1438,10 +1451,11 @@ pub fn sample_feed(
                     for close in &mut report.close_sweep {
                         for side in [1i8, -1] {
                             // `side` is the inventory's sign: a long sells.
-                            if let Some((price, covered)) = sweep(feed.book(), side, close.quantity)
-                            {
-                                close.samples += 1;
-                                close.uncovered += u64::from(!covered);
+                            let (price, covered) =
+                                close_sweep(feed.book(), side, close.quantity, close.support_ticks);
+                            close.samples += 1;
+                            close.uncovered += u64::from(!covered);
+                            if let Some(price) = price {
                                 close.values.push(f64::from(side) * (mark - price));
                             }
                         }
@@ -2460,6 +2474,37 @@ pub fn circular_block_bootstrap_95(
 /// side opposite to `side` (a sell of a long: bids, descending), and
 /// whether the visible depth covered it (the rest is priced at the last
 /// level reached, one tick worse per further lot is not assumed).
+/// Average price of closing an inventory of sign `side` and size
+/// `quantity` by sweeping `book`, and whether the depth covered it. The
+/// uncovered rest is priced at the `support` edge (`[minimum, maximum]`
+/// ticks); without a support an uncovered sweep has no price.
+pub(crate) fn close_sweep(
+    book: &Book,
+    side: i8,
+    quantity: f64,
+    support: Option<[f64; 2]>,
+) -> (Option<f64>, bool) {
+    let levels: Box<dyn Iterator<Item = (&i64, &f64)>> = if side > 0 {
+        Box::new(book.bids.iter().rev())
+    } else {
+        Box::new(book.asks.iter())
+    };
+    let mut left = quantity;
+    let mut cost = 0.0;
+    for (p, q) in levels {
+        let take = left.min(*q);
+        cost += take * *p as f64;
+        left -= take;
+        if left <= EPS {
+            return (Some(cost / quantity), true);
+        }
+    }
+    let price = support.map(|[low, high]| {
+        let edge = if side > 0 { low } else { high };
+        (cost + left * edge) / quantity
+    });
+    (price, false)
+}
 fn sweep(book: &Book, side: i8, quantity: f64) -> Option<(f64, bool)> {
     let levels: Box<dyn Iterator<Item = (&i64, &f64)>> = if side > 0 {
         Box::new(book.bids.iter().rev())
@@ -3520,6 +3565,7 @@ mod tests {
             until_ms: None,
             reference_signal: None,
             close_quantities: vec![],
+            close_support_ticks: None,
             extra_order_lots: vec![],
         }
     }

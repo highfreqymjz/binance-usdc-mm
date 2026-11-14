@@ -56,7 +56,12 @@ pub(crate) fn posting(config: &Config, _side: i8, _price: i64, lots: i64) -> Mod
         c.ticks_per_lot = 0.0;
     }
     fitted.mark_drift_bound = 0.0;
-    let built = release_template::program(&input, &fitted).unwrap();
+    let mut built = release_template::program(&input, &fitted).unwrap();
+    // Test-only, like the zero close cost: no fill before the closing
+    // cancel's confirmation, so that posting is worth more than waiting.
+    if let Some(a) = built.build.program.edge_accounting.as_mut() {
+        a.pending.fill_rate_per_second = 0.0;
+    }
     let release = template::with_adverse(built, 5.0).build().unwrap();
     release.validate().unwrap();
     release

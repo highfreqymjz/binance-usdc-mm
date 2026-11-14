@@ -51,7 +51,12 @@ fn release() -> ModelRelease {
         "money": 1e-9, "evidence_sha256": "e".repeat(64),
         "description": "test-only: simulated-venue end-to-end"}))
     .unwrap();
-    let built = release_template::program(&input, &fitted).unwrap();
+    let mut built = release_template::program(&input, &fitted).unwrap();
+    // Test-only, like the zero close cost: no fill before the closing
+    // cancel's confirmation, so that posting is worth more than waiting.
+    if let Some(a) = built.build.program.edge_accounting.as_mut() {
+        a.pending.fill_rate_per_second = 0.0;
+    }
     template::with_adverse(built, 5.0).build().unwrap()
 }
 fn config(release: &ModelRelease) -> Config {

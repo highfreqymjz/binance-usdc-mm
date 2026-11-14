@@ -67,7 +67,8 @@ use mm_core::{
         },
         compile::{
             AdverseSelection, CloseCost, ComputedTerm, EdgeAccounting, EdgeFill, EdgePath,
-            EdgeWealthAttachment, ErrorEstimation, Estimate, ModeSpec, Perturbation, Program,
+            EdgeWealthAttachment, ErrorEstimation, Estimate, ModeSpec, PendingExposure,
+            Perturbation, Program,
         },
         control::Plan as ControlPlan,
         fitting::{self, DiffusionFit, DiffusionRequest, MeanRevertingFit},
@@ -692,6 +693,25 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
             maximum_mark_ticks: input.support.maximum_official_mark as f64 / tick,
             drift_bound_ticks_per_second: fitted.mark_drift_bound,
             close_ticks: fitted.close_ticks.clone(),
+            pending: PendingExposure {
+                // The fill law at the nearest edge of the axis bounds a
+                // live order's intensity.
+                fill_rate_per_second: fitted
+                    .fill
+                    .iter()
+                    .flat_map(|f| f.laws.iter())
+                    .map(|f| {
+                        let nearest = input
+                            .edge_axis
+                            .iter()
+                            .copied()
+                            .fold(f64::INFINITY, f64::min);
+                        f.join_rate * (f.decay_per_tick * (f.join_edge - nearest).max(0.0)).exp()
+                    })
+                    .fold(0.0, f64::max),
+                confirm_seconds: 1.0 / input.own_transition_prior_rate,
+            },
+            margin: None,
         }),
         edge_taper: vec![BID_EDGE, ASK_EDGE],
         clock: Some(Clock {
@@ -735,12 +755,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
     crate::passive_replay::sha256_hex(bytes)
 }
 /// The terminal close table from the estimate replay's book sweeps: for
-/// every reachable inventory of k orders, the 95 % quantile of the sweep
-/// cost per lot, raised to the cost of the next smaller size where it is
-/// lower (a larger sweep never costs less per lot on one book; across
-/// samples the quantiles can cross). Refused where the estimate did not
-/// measure a size, or the recorded depth did not cover every sweep of it.
-fn close_table(
+/// every reachable inventory of k lots, the 95 % quantile of the sweep
+/// cost per lot, then the total close cost E(k) = k·c(k) raised to its
+/// convex majorant through E(0) = 0, `E(k) = max(k·q95(k), 2E(k−1) −
+/// E(k−2), E(k−1))` (a larger sweep never costs less per lot on one book;
+/// across samples the quantiles can cross and lose convexity); a convex E
+/// with E(0) = 0 has a nondecreasing E(k)/k. Refused where the estimate did
+/// not measure a size. A sweep the recorded depth did not cover is
+/// accepted only when its rest was priced at the edge of a mark support
+/// containing the release's (`close_support_ticks`): the worst price the
+/// release is valid for, more conservative than the last level seen, and
+/// it does not make the release fail on a thin moment; otherwise refused.
+pub(crate) fn close_table(
     input: &TemplateInput,
     sampling: &crate::passive_replay::SamplingReport,
 ) -> Result<Vec<CloseCost>> {
@@ -754,19 +780,34 @@ fn close_table(
             .ok_or_else(|| {
                 format!("the estimate has no close sweep of {quantity} (close_quantities)")
             })?;
-        if sweep.uncovered > 0 {
+        let tick = input.contract.units().tick as f64;
+        let (low, high) = (
+            input.support.minimum_official_mark as f64 / tick,
+            input.support.maximum_official_mark as f64 / tick,
+        );
+        let edge_priced = sweep
+            .support_ticks
+            .is_some_and(|[l, h]| l <= low && h >= high);
+        if sweep.uncovered > 0 && !edge_priced {
             return Err(format!(
-                "the recorded depth did not cover {} of {} sweeps of {quantity}",
+                "the recorded depth did not cover {} of {} sweeps of {quantity}, and they were not priced at the mark support edge (close_support_ticks)",
                 sweep.uncovered, sweep.samples
             ));
         }
         let (_, q95, _, _) = sweep
             .quantiles
             .ok_or_else(|| format!("no close sweep sample of {quantity}"))?;
-        let floor = table.last().map_or(0.0, |c| c.ticks_per_lot);
+        let k = lots as f64;
+        let total = |c: &CloseCost| c.lots as f64 * c.ticks_per_lot;
+        let (e1, e2) = match table.len() {
+            0 => (0.0, 0.0),
+            1 => (total(&table[0]), 0.0),
+            n => (total(&table[n - 1]), total(&table[n - 2])),
+        };
+        let e = (k * q95).max(2.0 * e1 - e2).max(e1).max(0.0);
         table.push(CloseCost {
             lots,
-            ticks_per_lot: q95.max(floor).max(0.0),
+            ticks_per_lot: e / k,
         });
     }
     Ok(table)
@@ -1195,7 +1236,16 @@ pub(crate) mod tests {
             for c in &mut f.close_ticks {
                 c.ticks_per_lot = cost;
             }
-            let built = with_adverse(program(&input(2), &f).unwrap(), -1.0);
+            let mut built = with_adverse(program(&input(2), &f).unwrap(), -1.0);
+            // The close table alone: no fill before the closing cancel's
+            // confirmation (that term is tested in release_calibration).
+            built
+                .program
+                .edge_accounting
+                .as_mut()
+                .unwrap()
+                .pending
+                .fill_rate_per_second = 0.0;
             let model = built.program.model().unwrap();
             model
                 .modes
