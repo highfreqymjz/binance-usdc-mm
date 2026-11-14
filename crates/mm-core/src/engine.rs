@@ -102,7 +102,10 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   `binding.mode_signatures` no longer match the authoritative state).
 ///   The edge accounting's terminal close is a per-size table
 ///   (`compile::CloseCost`) instead of one `exit_ticks`.
-pub const STATE_VERSION: u32 = 13;
+///   Version 14: an installed release artifact is checkpointed as its hash
+///   (`qvi_runtime::by_hash`), its body loaded from the release file;
+///   installs are logged as `Event::InstallRelease` (identity only).
+pub const STATE_VERSION: u32 = 14;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -400,8 +403,17 @@ pub enum Event {
     BookInvalid {
         reason: String,
     },
+    /// Legacy: the whole artifact in the record. Still replayed; new
+    /// installs write `InstallRelease`.
     InstallContinuous {
         artifact: Box<crate::joint::qvi_runtime::Artifact>,
+        risk_resources: Vec<f64>,
+    },
+    /// Install the release artifact of `artifact_sha256`, which must be
+    /// registered in this process (loaded from its release file): the WAL
+    /// keeps the identity only, never the artifact.
+    InstallRelease {
+        artifact_sha256: String,
         risk_resources: Vec<f64>,
     },
     ContinuousEvidence {
@@ -628,6 +640,10 @@ pub struct State {
     pub health: Option<AccountHealth>,
     #[serde(default)]
     pub system_health: Option<crate::health::SystemHealth>,
+    /// The installed release artifact. Serialized (checkpoints) as its hash
+    /// only and read back from the process's release registry
+    /// (`qvi_runtime::register_release_artifact`).
+    #[serde(with = "crate::joint::qvi_runtime::by_hash")]
     pub continuous: Option<std::sync::Arc<crate::joint::qvi_runtime::Artifact>>,
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
     pub continuous_resources: Vec<f64>,
@@ -1151,6 +1167,42 @@ impl State {
                 }
             }
         }
+        Ok(())
+    }
+    /// Installs a validated release artifact (`InstallContinuous`,
+    /// `InstallRelease`): no artifact or open order before, resources in
+    /// the released risk budgets; the posterior starts afresh.
+    fn install_artifact(
+        &mut self,
+        artifact: std::sync::Arc<crate::joint::qvi_runtime::Artifact>,
+        risk_resources: &[f64],
+    ) -> Result<()> {
+        artifact.validate()?;
+        self.check_adverse_selection_estimate(&artifact)?;
+        if !artifact
+            .model
+            .identity
+            .same_market_rules(&self.config.contract.identity)
+            || self.continuous.is_some()
+            || self.orders.values().any(|o| !o.order.terminal)
+        {
+            return Err("continuous artifact changes active session or account".into());
+        }
+        if risk_resources.len() != artifact.model.risk_budgets.len()
+            || risk_resources
+                .iter()
+                .zip(&artifact.model.risk_budgets)
+                .any(|(r, b)| !r.is_finite() || *r < b.minimum || *r > b.maximum)
+        {
+            return Err("continuous path-risk resource dimension/domain mismatch".into());
+        }
+        self.continuous_resources = risk_resources.to_vec();
+        self.continuous = Some(artifact);
+        self.continuous_state = None;
+        self.continuous_time = None;
+        self.continuous_batch_time = None;
+        self.continuous_since_ns = None;
+        self.model_unavailable = None;
         Ok(())
     }
     /// A model that books adverse selection must book the estimate the fee
@@ -2572,32 +2624,18 @@ impl State {
                 artifact,
                 risk_resources,
             } => {
-                artifact.validate()?;
-                self.check_adverse_selection_estimate(artifact)?;
-                if !artifact
-                    .model
-                    .identity
-                    .same_market_rules(&self.config.contract.identity)
-                    || self.continuous.is_some()
-                    || self.orders.values().any(|o| !o.order.terminal)
-                {
-                    return Err("continuous artifact changes active session or account".into());
+                self.install_artifact(std::sync::Arc::new((**artifact).clone()), risk_resources)?
+            }
+            Event::InstallRelease {
+                artifact_sha256,
+                risk_resources,
+            } => {
+                let artifact =
+                    crate::joint::qvi_runtime::registered_release_artifact(artifact_sha256)?;
+                if artifact.identity()?.0 != *artifact_sha256 {
+                    return Err("registered release artifact differs from its hash".into());
                 }
-                if risk_resources.len() != artifact.model.risk_budgets.len()
-                    || risk_resources
-                        .iter()
-                        .zip(&artifact.model.risk_budgets)
-                        .any(|(r, b)| !r.is_finite() || *r < b.minimum || *r > b.maximum)
-                {
-                    return Err("continuous path-risk resource dimension/domain mismatch".into());
-                }
-                self.continuous_resources = risk_resources.clone();
-                self.continuous = Some(std::sync::Arc::new((**artifact).clone()));
-                self.continuous_state = None;
-                self.continuous_time = None;
-                self.continuous_batch_time = None;
-                self.continuous_since_ns = None;
-                self.model_unavailable = None;
+                self.install_artifact(artifact, risk_resources)?
             }
             Event::ContinuousEvidence {
                 flow_id,
@@ -4313,6 +4351,7 @@ impl Engine {
             }
             Event::ContinuousDecision { .. }
             | Event::InstallContinuous { .. }
+            | Event::InstallRelease { .. }
             | Event::ReplaceObservedModel { .. }
             | Event::ObservedPrior { .. } => Class::Risk,
             Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
@@ -4407,11 +4446,13 @@ impl Engine {
     }
     pub fn install_continuous(
         &mut self,
-        artifact: crate::joint::qvi_runtime::Artifact,
+        artifact: impl Into<std::sync::Arc<crate::joint::qvi_runtime::Artifact>>,
         risk_resources: Vec<f64>,
     ) -> Result<u64> {
-        self.apply(Event::InstallContinuous {
-            artifact: Box::new(artifact),
+        let artifact_sha256 =
+            crate::joint::qvi_runtime::register_release_artifact(artifact.into())?;
+        self.apply(Event::InstallRelease {
+            artifact_sha256,
             risk_resources,
         })
     }

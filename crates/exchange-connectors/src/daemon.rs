@@ -1322,6 +1322,15 @@ pub(crate) fn run_stoppable(
     let mut alert_watch = crate::alerts::Watch::default();
     let mut repaired_tails = Vec::new();
     let mut resumed_from = None;
+    // The core WAL and its checkpoints name an installed release by hash
+    // only (`Event::InstallRelease`): its artifact, loaded from the release
+    // file (sha256 checked by `load`), is registered before the WAL is
+    // resumed. A WAL installed from another release does not resume.
+    if let Some(release) = &config.model_release {
+        mm_core::joint::qvi_runtime::register_release_artifact(std::sync::Arc::new(
+            release.artifact.clone(),
+        ))?;
+    }
     let mut engine = if resume {
         let resumed = Engine::resume_report(
             &config.core_wal,
