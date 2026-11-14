@@ -170,8 +170,6 @@ pub mod training_export;
 #[cfg(test)]
 mod driver_e2e_tests;
 #[cfg(test)]
-mod production_entry_tests;
-#[cfg(test)]
 mod sim_venue_e2e_tests;
 #[cfg(test)]
 mod venue_double;

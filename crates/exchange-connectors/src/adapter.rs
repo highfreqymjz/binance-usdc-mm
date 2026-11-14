@@ -68,9 +68,10 @@ pub struct ProtocolBinding {
 }
 impl ProtocolBinding {
     pub fn validate(&self) -> Result<()> {
-        // 协议绑定的核心校验归 Binding（精确单位、规则、身份）；
-        // 这里只承担 registry key 与合约身份的一致性。
-        self.builtin()?.validate()
+        if self.adapter_key != "binance" {
+            return Err("binding requires its registered protocol implementation".into());
+        }
+        self.as_binding().validate()
     }
     pub fn check_state(&self, state: &State) -> Result<()> {
         self.builtin()?.check_state(state)
@@ -88,15 +89,16 @@ impl ProtocolBinding {
     /// registered protocol, never fall back to a built-in on an unknown key.
     pub fn builtin(&self) -> Result<Binding> {
         self.validate()?;
-        if self.adapter_key != "binance" {
-            return Err("binding requires its registered protocol implementation".into());
-        }
-        Ok(Binding {
+        Ok(self.as_binding())
+    }
+
+    fn as_binding(&self) -> Binding {
+        Binding {
             venue: crate::Venue::Binance,
             environment: self.environment,
             deployment: self.deployment.clone(),
             contract: self.contract.clone(),
-        })
+        }
     }
 }
 impl From<&Binding> for ProtocolBinding {

@@ -23,7 +23,7 @@ fn options() -> Options {
         gate: None,
         venue: Venue::Binance,
         environment: Environment::Demo,
-        symbol: "PF_XBTUSD".into(),
+        symbol: "BTCUSDC".into(),
         timeout_ms: 10,
         maximum_bytes: 4096,
         duration: None,
@@ -51,7 +51,7 @@ fn record() -> Record {
 }
 fn binding() -> (Binding, State) {
     let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
     let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
     let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
     (binding, State::new(config).unwrap())
@@ -234,7 +234,7 @@ fn active_snapshot_retains_partial_fill_and_rejects_unknown_scope() {
 }
 
 #[test]
-fn protocol_binding_reads_old_json_and_preserves_namespaces_without_venue_enum() {
+fn protocol_binding_preserves_binance_namespaces_and_rejects_unknown_adapter_keys() {
     use exchange_connectors::adapter::ProtocolBinding;
     let (legacy, _) = binding();
     let generic: ProtocolBinding =
@@ -250,12 +250,12 @@ fn protocol_binding_reads_old_json_and_preserves_namespaces_without_venue_enum()
     let mut third = generic;
     third.adapter_key = "third_protocol".into();
     third.contract.identity.venue = "third_protocol".into();
-    third.validate().unwrap();
+    assert!(third.validate().is_err());
     assert!(
         third.builtin().is_err(),
-        "custom protocol must not fall back to Kraken/Binance"
+        "unknown adapter keys must not fall back to a registered adapter"
     );
-    assert_ne!(third.client_id(42).unwrap(), legacy.client_id(42).unwrap());
+    assert!(third.client_id(42).is_err());
 }
 
 #[test]

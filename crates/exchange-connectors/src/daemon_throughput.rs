@@ -1,6 +1,6 @@
 //! Offline persistence throughput of the public-only service.
 //!
-//! A synthetic Kraken book stream (one snapshot, then minified deltas shaped
+//! A synthetic Binance book stream (one snapshot, then minified deltas shaped
 //! like live PF_XBTUSD traffic) is pushed through `daemon::run_with` as fast as
 //! the bounded ingress queue accepts it. Every record takes the production
 //! path: evidence WAL, `Session::public_at`, the core WAL and health. No
@@ -17,18 +17,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SNAPSHOT: &str = include_str!("../../../archive/kraken/protocol/book_snapshot.json");
+const SNAPSHOT: &str =
+    r#"{"lastUpdateId":1000,"bids":[["50000.0","1.000"]],"asks":[["50010.0","1.000"]]}"#;
 
 fn delta(i: u64) -> String {
     // Alternating levels on both sides, as live deltas do.
     let side = if i.is_multiple_of(2) { "buy" } else { "sell" };
-    let price = if i.is_multiple_of(2) {
-        34_892.5 - (i % 8) as f64
-    } else {
-        34_911.5 + (i % 8) as f64
-    };
-    serde_json::json!({"feed":"book","product_id":"PF_XBTUSD","side":side,
-        "seq":326_072_249u64 + i,"price":price,"qty":(i % 50) + 1,"timestamp":1612269825817u64 + i})
+    let price = if side == "buy" { "50000.0" } else { "50010.0" };
+    serde_json::json!({"e":"depthUpdate","s":"BTCUSDC","U":999+i,"u":1000+i,"pu":999+i,
+        "b":if side == "buy" { vec![[price, "1.000"]] } else { vec![] },
+        "a":if side == "sell" { vec![[price, "1.000"]] } else { vec![] },
+        "E":1612269825817u64 + i,"T":1612269825817u64 + i})
     .to_string()
 }
 
@@ -39,7 +38,7 @@ struct Flood {
 }
 impl crate::ExecutionAdapter for Flood {
     fn key(&self) -> &str {
-        "kraken"
+        "binance"
     }
     fn run_stream(
         &self,
@@ -146,7 +145,7 @@ fn wal_bytes(dir: &Path, name: &str) -> u64 {
 
 pub(crate) fn run(records: u64, edit: impl FnOnce(&mut serde_json::Value)) -> Measured {
     let mut v: serde_json::Value =
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
     let t = tempfile::tempdir().unwrap();
     v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
     v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
@@ -164,7 +163,7 @@ pub(crate) fn run(records: u64, edit: impl FnOnce(&mut serde_json::Value)) -> Me
     let first_ns = Arc::new(AtomicU64::new(0));
     let mut registry = crate::registry::AdapterRegistry::new();
     registry.register(
-        "kraken".into(),
+        "binance".into(),
         Box::new(Flood {
             records,
             first_ns: first_ns.clone(),
@@ -244,7 +243,7 @@ struct Recorded {
 }
 impl crate::ExecutionAdapter for Recorded {
     fn key(&self) -> &str {
-        "kraken"
+        "binance"
     }
     fn run_stream(
         &self,
@@ -360,7 +359,7 @@ fn throughput_recorded_frames() {
         v["wal_group_commit"] = serde_json::from_str(&group).unwrap();
     }
     let mut registry = crate::registry::AdapterRegistry::new();
-    registry.register("kraken".into(), Box::new(Recorded { frames }));
+    registry.register("binance".into(), Box::new(Recorded { frames }));
     let config: super::ConfigFile = serde_json::from_value(v).unwrap();
     let started = Instant::now();
     let report = super::run_with(config, false, None, None, Arc::new(registry)).unwrap();

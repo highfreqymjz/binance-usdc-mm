@@ -267,17 +267,17 @@ impl Strategy for Recorder {
     fn name(&self) -> &'static str {
         "recorder"
     }
-    fn review(&mut self, o: &Observed) -> Vec<Intent> {
+    fn review(&mut self, o: &Observed) -> mm_core::Result<Vec<Intent>> {
         self.orders = o.orders.clone();
         self.position = o.position;
         if o.now < self.stop {
             return self.inner.review(o);
         }
-        o.orders
+        Ok(o.orders
             .iter()
             .filter(|(_, x)| x.state == OrderState::Live)
             .map(|(id, _)| Intent::Cancel { client_id: *id })
-            .collect()
+            .collect())
     }
 }
 

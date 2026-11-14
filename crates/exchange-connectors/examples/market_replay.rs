@@ -15,10 +15,10 @@
 //! ```text
 //! # offline, from a record_l2.py recording (gzip -dc: no gzip crate is linked)
 //! gzip -dc kf-*.ndjson.gz | cargo run --release --example market_replay -- replay \
-//!     --venue kraken --symbol PF_XBTUSD --price-decimals 1 --quantity-decimals 4 --tick 10 \
+//!     --venue binance --symbol BTCUSDC --price-decimals 1 --quantity-decimals 4 --tick 10 \
 //!     --wal /tmp/x --samples samples.ndjson --every 500 --summary summary.json > events.ndjson
-//! # live, Kraken Futures public WebSocket only (no account, no keys)
-//! cargo run --release --example market_replay -- live --venue kraken --symbol PF_XBTUSD \
+//! # live, Binance public WebSocket only (no account, no keys)
+//! cargo run --release --example market_replay -- live --venue binance --symbol BTCUSDC \
 //!     --price-decimals 1 --quantity-decimals 4 --tick 10 --seconds 300 --wal /tmp/y \
 //!     --samples s.ndjson --every 500 --summary live.json > live-events.ndjson
 //! ```
@@ -112,10 +112,7 @@ fn parse() -> Result<Args> {
 /// substituted; everything else (mandate, safety policy) is the synthetic
 /// observation-only configuration shipped in `examples/`.
 fn configuration(a: &Args) -> Result<(Binding, Config)> {
-    let text = match a.venue {
-        Venue::Binance => include_str!("../../../archive/kraken/examples/kraken-service.json"),
-        Venue::Binance => include_str!("../../../examples/binance-service.json"),
-    };
+    let text = include_str!("../../../examples/binance-service.json");
     let mut fixture: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let units = json!({"price_decimals": a.price_decimals, "quantity_decimals": a.quantity_decimals,
         "tick": a.tick, "lot": a.lot});
@@ -654,7 +651,7 @@ fn split(line: &str) -> Option<Line> {
     })
 }
 
-/// How `stream.rs` classifies one Kraken public message of a connection
+/// How `stream.rs` classifies one Binance public message of a connection
 /// subscribed to `symbol` only. None: the venue would not have sent it to
 /// such a connection (another product of the multi-product recording).
 fn binance_kind(v: &Value, symbol: &str) -> Option<&'static str> {
@@ -812,10 +809,10 @@ fn replay(args: Args) -> Result<()> {
 
 /// Public-only live capture: the production stream worker (`stream::run`
 /// with `private: false`, which reads no credentials) feeding the same
-/// session calls. Only Kraken is allowed from this machine.
+/// session calls. Only Binance is allowed from this machine.
 fn live(args: Args) -> Result<()> {
     if args.venue != Venue::Binance {
-        return Err("live capture is restricted to Kraken Futures public data".into());
+        return Err("live capture is restricted to Binance public data".into());
     }
     let seconds = args.seconds;
     let symbol = args.symbol.clone();

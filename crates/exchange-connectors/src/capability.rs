@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 pub struct CapabilityManifest {
     /// HTTP method (GET, POST, PUT, DELETE).
     pub method: String,
-    /// REST path (e.g. `/derivatives/api/v3/sendorder`).
+    /// Binance USDⓈ-M REST path (e.g. `/fapi/v1/order`).
     pub path: String,
     /// Environment this manifest applies to.
     pub environment: Environment,
@@ -49,35 +49,12 @@ pub struct RequestCost {
 }
 
 impl CapabilityManifest {
-    /// Official Kraken request-pool cost, including request-dependent fills.
-    /// Unknown or multi-dimensional budgets cannot be represented as weight=1.
-    /// This evidence describes request cost, not account/product permission.
+    /// No request-cost evidence is retained for any venue path.
     pub fn request_cost(
         &self,
-        parameters: &std::collections::BTreeMap<String, String>,
+        _parameters: &std::collections::BTreeMap<String, String>,
     ) -> Option<RequestCost> {
-        let cost = match self.path.as_str() {
-            "/derivatives/api/v3/sendorder"
-            | "/derivatives/api/v3/editorder"
-            | "/derivatives/api/v3/cancelorder" => 10,
-            "/derivatives/api/v3/accounts"
-            | "/derivatives/api/v3/openpositions"
-            | "/derivatives/api/v3/openorders" => 2,
-            "/derivatives/api/v3/fills" => {
-                if parameters.contains_key("lastFillTime") {
-                    25
-                } else {
-                    2
-                }
-            }
-            "/derivatives/api/v3/orders/status" => 1,
-            "/derivatives/api/v3/cancelallordersafter" => 25,
-            "/derivatives/api/v3/instruments"
-            | "/derivatives/api/v3/orderbook"
-            | "/derivatives/api/v3/tickers" => 0,
-            _ => return None,
-        };
-        Some(RequestCost { scope: "kraken_derivatives".into(), cost, source: "https://support.kraken.com/articles/360022635612-request-limits-rest-api-derivatives".into() })
+        None
     }
 
     /// Look up a manifest by method, path, and environment.
@@ -92,311 +69,6 @@ impl CapabilityManifest {
             .find(|m| m.method == method && m.path == path && m.environment == environment)
     }
 }
-
-/// Kraken Derivatives capability manifests.
-///
-/// All fixture paths are synthetic (`synthetic://...`) and do not represent
-/// real account data or live venue responses.
-pub static KRAKEN_MANIFESTS: LazyLock<Vec<CapabilityManifest>> = LazyLock::new(|| {
-    vec![
-        CapabilityManifest {
-            method: "POST".into(),
-            path: "/derivatives/api/v3/sendorder".into(),
-            environment: Environment::Live,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec![
-                "cliOrdId".into(),
-                "orderType".into(),
-                "side".into(),
-                "size".into(),
-            ],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: Some("cliOrdId".into()),
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/sendorder.json".into(),
-        },
-        CapabilityManifest {
-            method: "POST".into(),
-            path: "/derivatives/api/v3/sendorder".into(),
-            environment: Environment::Demo,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec![
-                "cliOrdId".into(),
-                "orderType".into(),
-                "side".into(),
-                "size".into(),
-            ],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: Some("cliOrdId".into()),
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/sendorder.json".into(),
-        },
-        CapabilityManifest {
-            method: "POST".into(),
-            path: "/derivatives/api/v3/cancelorder".into(),
-            environment: Environment::Live,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec!["cliOrdId".into()],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: Some("cliOrdId".into()),
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/cancelorder.json".into(),
-        },
-        CapabilityManifest {
-            method: "POST".into(),
-            path: "/derivatives/api/v3/cancelorder".into(),
-            environment: Environment::Demo,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec!["cliOrdId".into()],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: Some("cliOrdId".into()),
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/cancelorder.json".into(),
-        },
-        CapabilityManifest {
-            method: "POST".into(),
-            path: "/derivatives/api/v3/editorder".into(),
-            environment: Environment::Live,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec!["cliOrdId".into(), "size".into(), "limitPrice".into()],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: Some("cliOrdId".into()),
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/editorder.json".into(),
-        },
-        CapabilityManifest {
-            method: "POST".into(),
-            path: "/derivatives/api/v3/editorder".into(),
-            environment: Environment::Demo,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec!["cliOrdId".into(), "size".into(), "limitPrice".into()],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: Some("cliOrdId".into()),
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/editorder.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/instruments".into(),
-            environment: Environment::Live,
-            signature: "none".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/instruments.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/instruments".into(),
-            environment: Environment::Demo,
-            signature: "none".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/instruments.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/orderbook".into(),
-            environment: Environment::Live,
-            signature: "none".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec!["symbol".into()],
-            response_errors: vec!["result=error".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/orderbook.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/orderbook".into(),
-            environment: Environment::Demo,
-            signature: "none".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec!["symbol".into()],
-            response_errors: vec!["result=error".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/orderbook.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/accounts".into(),
-            environment: Environment::Live,
-            signature: "HMAC-SHA512".into(),
-            units: "money_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/accounts.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/accounts".into(),
-            environment: Environment::Demo,
-            signature: "HMAC-SHA512".into(),
-            units: "money_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/accounts.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/openorders".into(),
-            environment: Environment::Live,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/openorders.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/openorders".into(),
-            environment: Environment::Demo,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/openorders.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/fills".into(),
-            environment: Environment::Live,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals,money_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/fills.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/fills".into(),
-            environment: Environment::Demo,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals,money_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/fills.json".into(),
-        },
-        CapabilityManifest {
-            method: "POST".into(),
-            path: "/derivatives/api/v3/orders/status".into(),
-            environment: Environment::Live,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec!["cliOrdIds".into()],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/order_status.json".into(),
-        },
-        CapabilityManifest {
-            method: "POST".into(),
-            path: "/derivatives/api/v3/orders/status".into(),
-            environment: Environment::Demo,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals".into(),
-            parameters_interclude: vec!["cliOrdIds".into()],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/order_status.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/openpositions".into(),
-            environment: Environment::Live,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals,money_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/openpositions.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/openpositions".into(),
-            environment: Environment::Demo,
-            signature: "HMAC-SHA512".into(),
-            units: "price_decimals,quantity_decimals,money_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into(), "errorMessage".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/openpositions.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/tickers".into(),
-            environment: Environment::Live,
-            signature: "none".into(),
-            units: "price_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/tickers.json".into(),
-        },
-        CapabilityManifest {
-            method: "GET".into(),
-            path: "/derivatives/api/v3/tickers".into(),
-            environment: Environment::Demo,
-            signature: "none".into(),
-            units: "price_decimals".into(),
-            parameters_interclude: vec![],
-            response_errors: vec!["result=error".into()],
-            idempotent_scope: None,
-            history_retention: None,
-            verified_at: None,
-            fixture: "synthetic://kraken/fixtures/tickers.json".into(),
-        },
-    ]
-});
 
 /// Binance USDⓈ-M capability manifests.
 ///
@@ -720,26 +392,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kraken_manifest_lookup() {
-        let m = CapabilityManifest::lookup(
-            &KRAKEN_MANIFESTS,
-            "POST",
-            "/derivatives/api/v3/sendorder",
-            Environment::Live,
-        )
-        .unwrap();
-        assert_eq!(m.signature, "HMAC-SHA512");
-        assert_eq!(
-            m.request_cost(&std::collections::BTreeMap::new())
-                .unwrap()
-                .cost,
-            10
-        );
-        assert!(m.idempotent_scope.is_some());
-        assert!(m.fixture.starts_with("synthetic://"));
-    }
-
-    #[test]
     fn binance_manifest_lookup() {
         let m = CapabilityManifest::lookup(
             &BINANCE_MANIFESTS,
@@ -755,8 +407,7 @@ mod tests {
 
     #[test]
     fn manifest_lookup_missing() {
-        let m =
-            CapabilityManifest::lookup(&KRAKEN_MANIFESTS, "GET", "/nonexistent", Environment::Live);
+        let m = CapabilityManifest::lookup(&BINANCE_MANIFESTS, "GET", "/nonexistent", Environment::Live);
         assert!(m.is_none());
     }
 
@@ -780,7 +431,7 @@ mod tests {
 
     #[test]
     fn all_fixtures_marked_synthetic() {
-        for m in KRAKEN_MANIFESTS.iter().chain(BINANCE_MANIFESTS.iter()) {
+        for m in BINANCE_MANIFESTS.iter() {
             assert!(
                 m.fixture.starts_with("synthetic://"),
                 "fixture {} not marked synthetic",
@@ -792,9 +443,9 @@ mod tests {
     #[test]
     fn manifest_serde_roundtrip() {
         let m = CapabilityManifest::lookup(
-            &KRAKEN_MANIFESTS,
+            &BINANCE_MANIFESTS,
             "POST",
-            "/derivatives/api/v3/sendorder",
+            "/fapi/v1/order",
             Environment::Live,
         )
         .unwrap()
@@ -802,41 +453,5 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         let back: CapabilityManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, m);
-    }
-}
-
-#[cfg(test)]
-mod budget_cost_tests {
-    use super::*;
-    use std::collections::BTreeMap;
-    #[test]
-    fn fills_cost_depends_on_cursor_and_public_does_not_spend_private_pool() {
-        let fills = CapabilityManifest::lookup(
-            &KRAKEN_MANIFESTS,
-            "GET",
-            "/derivatives/api/v3/fills",
-            Environment::Live,
-        )
-        .unwrap();
-        assert_eq!(fills.request_cost(&BTreeMap::new()).unwrap().cost, 2);
-        assert_eq!(
-            fills
-                .request_cost(&BTreeMap::from([("lastFillTime".into(), "1".into())]))
-                .unwrap()
-                .cost,
-            25
-        );
-        let instruments = CapabilityManifest::lookup(
-            &KRAKEN_MANIFESTS,
-            "GET",
-            "/derivatives/api/v3/instruments",
-            Environment::Live,
-        )
-        .unwrap();
-        assert_eq!(instruments.request_cost(&BTreeMap::new()).unwrap().cost, 0);
-        assert!(
-            fills.verified_at.is_none(),
-            "budget documentation is not full response conformance"
-        );
     }
 }

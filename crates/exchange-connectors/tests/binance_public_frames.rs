@@ -117,10 +117,10 @@ fn routes_follow_the_documented_public_market_split() {
         assert!(exchange_connectors::protocol::market::decode(&raw, SYMBOL, route).is_ok());
         assert!(exchange_connectors::protocol::market::decode(&raw, SYMBOL, other).is_err());
     }
-    // Kraken keeps its single connection.
+    // Binance public streams remain on their own connection.
     assert_eq!(
         Venue::Binance
-            .public_websocket_routes(Environment::Live, "PF_XBTUSD")
+            .public_websocket_routes(Environment::Live, "BTCUSDC")
             .unwrap(),
         vec![("fapi.binance.com", "/ws/v1".to_owned())]
     );

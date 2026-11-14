@@ -1,26 +1,18 @@
 //! Strategies under test and the information they are allowed to see.
 //!
 //! A strategy decides only from [`Observed`]: the messages the network has
-//! delivered by the review time (book snapshots, trades, mark, acks, fills,
-//! cancel results, funding) plus its own record of the commands it sent. It
-//! never reads the simulated book, queue positions or the true account.
 //!
-//! The production decision entry (`mm_core::engine::Engine::
-//! decide_continuous`) is not wired here. It needs (1) a calibrated
-//! `mm_core::joint::compile::Program` (observed-scale modes, local execution
-//! flows, interventions, terminal values, risk budgets, value artifact) fitted
-//! to the simulated world, which no tool in this repository produces yet;
-//! (2) a journaled `Engine` with a contract, fee schedule and WAL directory;
-//! (3) a translation of delivered messages into kernel `Fact`s and
-//! `control::Delivered`, and of `qvi_runtime::Proposal` plans into commands.
-//! Filling (1) with hand-picked numbers would make the comparison a test of
-//! those numbers, so the simulator runs three simulated baselines and the
-//! calibrated reference policy (`reference`) through the same command path
-//! instead, and reports no claim about the production policy.
+//! Strategies consume only delivered observations. The production wrapper
+//! requires a calibrated release and a faithful mapping into the core's
+//! committed facts, ledger, and command lifecycle; it must surface any missing
+//! release or unsupported command as an error rather than silently abstaining.
 
 use crate::{SimTime, book::Side, delivery::Message};
+use mm_core::Result;
+use mm_core::joint::control::{Action, Delivered};
+use mm_core::joint::market::OrderKey;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderState {
@@ -76,6 +68,9 @@ pub struct Observed {
     pub orders: BTreeMap<u64, OwnOrder>,
     /// Position, fees and funding from delivered messages only.
     pub position: i64,
+    /// Delivered account cash, in contract money atoms; never inferred from fees.
+    #[serde(default)]
+    pub cash_atoms: i128,
     pub fees_atoms: i128,
     pub funding_atoms: i128,
     pub delivered_fill_lots: i64,
@@ -83,8 +78,40 @@ pub struct Observed {
 }
 
 impl Observed {
-    pub fn apply(&mut self, message: &Message) {
-        self.messages += 1;
+    /// Apply a delivered message and its exact cash effect under the path's
+    /// contract. The runner uses this for every message reaching the strategy.
+    pub fn apply_with_contract(
+        &mut self,
+        message: &Message,
+        contract: &crate::accounting::ContractSpec,
+    ) -> Result<()> {
+        let cash_delta = match message {
+            Message::Fill {
+                side,
+                price,
+                quantity,
+                fee_atoms,
+                ..
+            } => i128::from(-side.sign())
+                .checked_mul(contract.notional(*price, *quantity)?)
+                .and_then(|cash| cash.checked_sub(*fee_atoms))
+                .ok_or("simulated delivered cash overflow")?,
+            Message::Funding { delta_atoms, .. } => *delta_atoms,
+            _ => 0,
+        };
+        self.apply(message)?;
+        self.cash_atoms = self
+            .cash_atoms
+            .checked_add(cash_delta)
+            .ok_or("simulated delivered cash overflow")?;
+        Ok(())
+    }
+
+    pub fn apply(&mut self, message: &Message) -> Result<()> {
+        self.messages = self
+            .messages
+            .checked_add(1)
+            .ok_or("simulated message count overflow")?;
         match message {
             Message::Book {
                 venue_time,
@@ -141,11 +168,23 @@ impl Observed {
                 ..
             } => {
                 let sign = i64::from(side.sign());
-                self.position += sign * quantity;
-                self.delivered_fill_lots += quantity;
-                self.fees_atoms += fee_atoms;
+                self.position = self
+                    .position
+                    .checked_add(sign.checked_mul(*quantity).ok_or("simulated position overflow")?)
+                    .ok_or("simulated position overflow")?;
+                self.delivered_fill_lots = self
+                    .delivered_fill_lots
+                    .checked_add(*quantity)
+                    .ok_or("simulated fill count overflow")?;
+                self.fees_atoms = self
+                    .fees_atoms
+                    .checked_add(*fee_atoms)
+                    .ok_or("simulated fee total overflow")?;
                 if let Some(o) = self.orders.get_mut(client_id) {
-                    o.filled += quantity;
+                    o.filled = o
+                        .filled
+                        .checked_add(*quantity)
+                        .ok_or("simulated order fill overflow")?;
                     // A fill may overtake the ack.
                     if o.state == OrderState::Pending {
                         o.state = OrderState::Live;
@@ -160,8 +199,14 @@ impl Observed {
                     o.state = OrderState::Done;
                 }
             }
-            Message::Funding { delta_atoms, .. } => self.funding_atoms += delta_atoms,
+            Message::Funding { delta_atoms, .. } => {
+                self.funding_atoms = self
+                    .funding_atoms
+                    .checked_add(*delta_atoms)
+                    .ok_or("simulated funding overflow")?;
+            }
         }
+        Ok(())
     }
 
     /// Lots that could still fill on one side (pending, live, cancel pending).
@@ -190,7 +235,7 @@ pub enum Intent {
 
 pub trait Strategy {
     fn name(&self) -> &'static str;
-    fn review(&mut self, observed: &Observed) -> Vec<Intent>;
+    fn review(&mut self, observed: &Observed) -> Result<Vec<Intent>>;
 }
 
 /// Never trades: wealth change is minus the operating cost.
@@ -201,20 +246,22 @@ impl Strategy for NoTrade {
     fn name(&self) -> &'static str {
         "no trade"
     }
-    fn review(&mut self, _: &Observed) -> Vec<Intent> {
-        Vec::new()
+    fn review(&mut self, _: &Observed) -> Result<Vec<Intent>> {
+        Ok(Vec::new())
     }
 }
 
-/// Production decision entry: runs `Engine::decide_continuous` against a
-/// journaled kernel with a frozen release artifact. The same decision path
-/// that runs live is exercised offline against independent G1/G2/G3 market
-/// generators. Calibrated release wiring is not yet complete, so `review`
-/// currently returns no intents (no trading) instead of panicking; wire the
-/// release artifact and decision translation before enabling real trading.
-#[derive(Debug)]
+/// Production decision entry: runs the frozen release through
+/// `Engine::decide_continuous`. This wrapper propagates all decision errors;
+/// it never converts a failed decision into a no-trade result.
 pub struct Production {
     pub engine: mm_core::engine::Engine,
+}
+
+impl std::fmt::Debug for Production {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Production").finish_non_exhaustive()
+    }
 }
 
 impl Production {
@@ -227,11 +274,101 @@ impl Strategy for Production {
     fn name(&self) -> &'static str {
         "production"
     }
-    fn review(&mut self, _observed: &Observed) -> Vec<Intent> {
-        // Calibrated release wiring is absent: refuse to trade rather than
-        // panic. Return no intents until `Engine::decide_continuous` is driven
-        // by a frozen release artifact here.
-        Vec::new()
+    fn review(&mut self, observed: &Observed) -> Result<Vec<Intent>> {
+        let money_decimals = self.engine.state().config.contract.money_decimals;
+        let delivered = build_delivered(observed, money_decimals)?;
+        let now_ns = observed.now.nanos();
+        let proposal = self.engine.decide_continuous(delivered, now_ns)?;
+        proposal
+            .plan
+            .commands
+            .iter()
+            .map(|c| action_to_intent(&c.action))
+            .collect()
+    }
+}
+
+/// Translates a delivered observation into the kernel's `Delivered` view.
+fn build_delivered(observed: &Observed, money_decimals: u8) -> Result<Delivered> {
+    let mut bids = BTreeMap::new();
+    let mut asks = BTreeMap::new();
+    if let Some(book) = &observed.book {
+        for (price, qty) in &book.bids {
+            bids.insert(*price, *qty);
+        }
+        for (price, qty) in &book.asks {
+            asks.insert(*price, *qty);
+        }
+    }
+
+    let mut remaining = BTreeMap::new();
+    let mut acknowledged = BTreeSet::new();
+    let mut cumulative_fills = BTreeMap::new();
+    let mut order_generations = BTreeMap::new();
+    let mut terminal_orders = BTreeSet::new();
+
+    for (id, order) in &observed.orders {
+        remaining.insert(*id, order.lots - order.filled);
+        cumulative_fills.insert(*id, order.filled);
+        order_generations.insert(*id, 0);
+        match order.state {
+            OrderState::Live => {
+                acknowledged.insert(*id);
+            }
+            OrderState::Done => {
+                terminal_orders.insert(OrderKey {
+                    id: *id,
+                    generation: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let reference = observed
+        .reference
+        .or(observed.mark)
+        .ok_or("simulated decision lacks delivered mark/reference evidence")?
+        as f64;
+    let cash = observed.cash_atoms as f64 / 10_f64.powi(i32::from(money_decimals));
+    if !cash.is_finite() {
+        return Err("simulated delivered cash projection is not finite".into());
+    }
+
+    Ok(Delivered {
+        time: observed.now.seconds(),
+        bids,
+        asks,
+        reference,
+        inventory: observed.position,
+        cash,
+        remaining,
+        acknowledged,
+        cumulative_fills,
+        order_generations,
+        terminal_orders,
+        market_source_time: observed.now.seconds(),
+    })
+}
+
+/// Translates a kernel action into a simulator intent. Amend and reduce are
+/// not directly expressible as simulator intents; they produce none.
+fn action_to_intent(action: &Action) -> Result<Intent> {
+    match action {
+        Action::Post {
+            side, price, lots, ..
+        } => Ok(Intent::Post {
+            side: if *side > 0 { Side::Bid } else { Side::Ask },
+            price: *price,
+            lots: *lots,
+        }),
+        Action::Cancel { key } => Ok(Intent::Cancel { client_id: key.id }),
+        Action::Amend { .. } => {
+            Err("simulator does not yet implement production amend commands".into())
+        }
+        Action::Reduce { .. } => {
+            Err("simulator does not yet implement production reduce commands".into())
+        }
     }
 }
 
@@ -291,13 +428,13 @@ impl Strategy for Maker {
     fn name(&self) -> &'static str {
         self.label
     }
-    fn review(&mut self, o: &Observed) -> Vec<Intent> {
+    fn review(&mut self, o: &Observed) -> Result<Vec<Intent>> {
         let mut out = Vec::new();
         for side in [Side::Bid, Side::Ask] {
             let desired = self.desired(o, side);
             quote_side(o, side, desired, self.lots, self.max_position, &mut out);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -397,7 +534,7 @@ mod tests {
     fn makers_join_the_touch_requote_and_respect_the_position_cap() {
         let mut m = Maker::fixed_spread(1, 2);
         let mut o = observed(99, 101);
-        let first = m.review(&o);
+        let first = m.review(&o).unwrap();
         assert_eq!(
             first,
             vec![
@@ -433,14 +570,14 @@ mod tests {
                 state: OrderState::Live,
             },
         );
-        assert!(m.review(&o).is_empty());
+        assert!(m.review(&o).unwrap().is_empty());
         // Touch moved: cancel and requote.
         o.apply(&Message::Book {
             venue_time: SimTime(5),
             bids: vec![(100, 5)],
             asks: vec![(102, 5)],
         });
-        let r = m.review(&o);
+        let r = m.review(&o).unwrap();
         assert!(r.contains(&Intent::Cancel { client_id: 1 }));
         assert!(r.contains(&Intent::Post {
             side: Side::Bid,
@@ -450,7 +587,7 @@ mod tests {
         // Long at the cap: no new bid.
         let mut capped = observed(99, 101);
         capped.position = 2;
-        let r = m.review(&capped);
+        let r = m.review(&capped).unwrap();
         assert_eq!(
             r,
             vec![Intent::Post {
@@ -466,7 +603,7 @@ mod tests {
         let mut m = Maker::inventory_sensitive(1, 5, 1.0);
         let mut o = observed(99, 101);
         o.position = 2;
-        let r = m.review(&o);
+        let r = m.review(&o).unwrap();
         assert!(r.contains(&Intent::Post {
             side: Side::Bid,
             price: 97,

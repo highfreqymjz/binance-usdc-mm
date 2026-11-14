@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[derive(Parser)]
-#[command(about = "Kraken Futures / Binance USD-M connections and deterministic replay")]
+#[command(about = "Binance USD-M connections and deterministic replay")]
 struct Cli {
     #[arg(long, value_enum)]
     venue: Venue,
@@ -217,9 +217,7 @@ enum Mode {
         adverse_selection: Option<PathBuf>,
     },
     /// Offline: adverse selection of hypothetical passive orders on a
-    /// record_l2.py recording (decompressed ndjson, `-` for stdin): Kraken
-    /// Futures (`--l2`), or Binance USD-M (`--l2` the `bn` file, `--market`
-    /// the `bnm` file, through the production decoder). Writes the
+    /// record_l2.py recording (decompressed ndjson, `-` for stdin): Binance USD-M
     /// estimate, and the kernel's fee gate table naming the estimate file's
     /// sha256. Never connects or authenticates.
     MarkoutEstimate {
@@ -273,8 +271,7 @@ enum Mode {
         #[arg(long)]
         report: PathBuf,
     },
-    /// Offline: paired baselines on one record_l2.py recording (Kraken
-    /// Futures `--l2`; Binance USD-M `--l2` bn and `--market` bnm):
+    /// Offline: paired baselines on one record_l2.py recording (Binance USD-M
     /// no-trade, fixed-spread, inventory-sensitive, the gated rule and the
     /// scenario-gated rule with one cost basis, under each queue model,
     /// with circular block bootstrap intervals of the paired differences.
@@ -984,44 +981,31 @@ fn run() -> Result<()> {
                     Box::new(std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?)
                 };
                 let mut hashed = export::Hashed::new(input);
-                if cli.venue == Venue::Binance {
-                    let other = market
-                        .as_ref()
-                        .ok_or("a Binance recording needs --market (the bnm file)")?;
-                    let mut market_hashed = export::Hashed::new(
-                        std::fs::File::open(other)
-                            .map_err(|e| format!("{}: {e}", other.display()))?,
-                    );
-                    let report = export::replay_binance(
-                        &mut exporter,
-                        std::io::BufReader::with_capacity(1 << 20, &mut hashed),
-                        std::io::BufReader::with_capacity(1 << 20, &mut market_hashed),
-                        &cli.symbol,
-                        *maximum_records,
-                    )?;
-                    eprintln!(
-                        "{}",
-                        serde_json::to_string(&report).map_err(|e| e.to_string())?
-                    );
-                    (
-                        "binance_l2_recording",
-                        vec![
-                            hashed.finish(&name),
-                            market_hashed.finish(&other.display().to_string()),
-                        ],
-                    )
-                } else {
-                    if market.is_some() {
-                        return Err("--market is a Binance input".into());
-                    }
-                    export::replay_l2(
-                        &mut exporter,
-                        std::io::BufReader::new(&mut hashed),
-                        &cli.symbol,
-                        *maximum_records,
-                    )?;
-                    ("l2_recording", vec![hashed.finish(&name)])
-                }
+                let other = market
+                    .as_ref()
+                    .ok_or("a Binance recording needs --market (the bnm file)")?;
+                let mut market_hashed = export::Hashed::new(
+                    std::fs::File::open(other)
+                        .map_err(|e| format!("{}: {e}", other.display()))?,
+                );
+                let report = export::replay_binance(
+                    &mut exporter,
+                    std::io::BufReader::with_capacity(1 << 20, &mut hashed),
+                    std::io::BufReader::with_capacity(1 << 20, &mut market_hashed),
+                    &cli.symbol,
+                    *maximum_records,
+                )?;
+                eprintln!(
+                    "{}",
+                    serde_json::to_string(&report).map_err(|e| e.to_string())?
+                );
+                (
+                    "binance_l2_recording",
+                    vec![
+                        hashed.finish(&name),
+                        market_hashed.finish(&other.display().to_string()),
+                    ],
+                )
             };
             let dataset = exporter.finish(kind, &cli.symbol, inputs)?;
             let bytes = serde_json::to_vec(&dataset).map_err(|e| e.to_string())?;

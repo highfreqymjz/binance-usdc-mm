@@ -205,7 +205,7 @@ fn the_reference_strategy_plays_the_solved_policy() {
     o.now = SimTime(start + 49 * interval);
     o.position = 2;
     assert_eq!(
-        maker.review(&o),
+        maker.review(&o).unwrap(),
         vec![Intent::Post {
             side: Side::Ask,
             price: 101,
@@ -214,7 +214,7 @@ fn the_reference_strategy_plays_the_solved_policy() {
     );
     o.position = -2;
     assert_eq!(
-        maker.review(&o),
+        maker.review(&o).unwrap(),
         vec![Intent::Post {
             side: Side::Bid,
             price: 99,
@@ -224,7 +224,7 @@ fn the_reference_strategy_plays_the_solved_policy() {
     o.now = SimTime(start);
     o.position = 0;
     assert_eq!(
-        maker.review(&o),
+        maker.review(&o).unwrap(),
         vec![
             Intent::Post {
                 side: Side::Bid,

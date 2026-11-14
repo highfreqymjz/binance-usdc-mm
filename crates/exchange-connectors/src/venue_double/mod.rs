@@ -297,9 +297,8 @@ fn read_request(stream: &mut impl Read) -> Option<Request> {
 }
 
 /// Fresh random fake credentials (never read from the environment). The
-/// Kraken secret is base64 of random bytes, as its signing decodes it.
+/// Secret bytes are deterministic random test material.
 pub(crate) fn fake_credentials(venue: Venue) -> Credentials {
-    use base64::Engine as _;
     use sha2::{Digest, Sha512};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -312,12 +311,8 @@ pub(crate) fn fake_credentials(venue: Venue) -> Credentials {
     let digest = Sha512::digest(seed.as_bytes());
     let key: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     let raw = digest[16..].to_vec();
-    let secret = match venue {
-        Venue::Binance => raw,
-        Venue::Binance => base64::engine::general_purpose::STANDARD
-            .encode(&raw)
-            .into_bytes(),
-    };
+    let _ = venue;
+    let secret = raw;
     Credentials::new(format!("fake-{key}"), secret).unwrap()
 }
 

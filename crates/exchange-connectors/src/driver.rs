@@ -206,23 +206,16 @@ impl Driver {
         // within server_uncertainty_ms of the venue's. Measure it once before
         // any signed request, and refuse to start when it is not, or when
         // signed requests would fall outside recvWindow.
-        let clock_check = if binding.venue == crate::Venue::Binance {
-            let offset = client.binance_clock_offset_with(&|| probe.wall_ms())?;
-            crate::rest::check_binance_clock(offset, config.server_uncertainty_ms)?;
-            // upper - lower = received - sent: the measured round trip.
-            let round_trip = u64::try_from(offset.1 - offset.0).map_err(|_| "round trip sign")?;
-            crate::rest::check_delivery_budget(delivery_budget_ms, round_trip)?;
-            Some(crate::clock_check::ClockCheck::new(
-                config.clock_check_interval_ms,
-                config.server_uncertainty_ms,
-                Instant::now(),
-            )?)
-        } else {
-            if config.clock_check_interval_ms == 0 {
-                return Err("execution.clock_check_interval_ms must be positive".into());
-            }
-            None
-        };
+        let offset = client.binance_clock_offset_with(&|| probe.wall_ms())?;
+        crate::rest::check_binance_clock(offset, config.server_uncertainty_ms)?;
+        // upper - lower = received - sent: the measured round trip.
+        let round_trip = u64::try_from(offset.1 - offset.0).map_err(|_| "round trip sign")?;
+        crate::rest::check_delivery_budget(delivery_budget_ms, round_trip)?;
+        let clock_check = Some(crate::clock_check::ClockCheck::new(
+            config.clock_check_interval_ms,
+            config.server_uncertainty_ms,
+            Instant::now(),
+        )?);
         let mut clock = Clock {
             origin,
             base_ns,
@@ -1703,7 +1696,7 @@ mod readiness_tests {
     #[test]
     fn explicit_missing_expired_or_invalid_feed_cannot_use_old_valid_book() {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let mut state = mm_core::engine::State::new(config).unwrap();
         state.book.invalid = None;

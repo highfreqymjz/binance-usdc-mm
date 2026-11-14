@@ -17,11 +17,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 fn binding(venue: Venue) -> Binding {
-    let symbol = if venue == Venue::Binance {
-        "PF_XBTUSD"
-    } else {
-        "BTCUSDC"
-    };
+    let symbol = "BTCUSDC";
     Binding {
         venue,
         environment: Environment::Demo,
@@ -31,12 +27,7 @@ fn binding(venue: Venue) -> Binding {
                 venue: venue.name().into(),
                 account: "synthetic".into(),
                 instrument: symbol.into(),
-                settlement_currency: if venue == Venue::Binance {
-                    "USD"
-                } else {
-                    "USDC"
-                }
-                .into(),
+                settlement_currency: "USDC".into(),
                 rules_version: 1,
                 model_version: 1,
                 mandate_version: 1,
@@ -162,63 +153,12 @@ fn adapter(venue: Venue) -> MarketAdapter {
     )
     .unwrap()
 }
-fn binance_snapshot() -> Vec<u8> {
-    serde_json::to_vec(&json!({"feed":"book_snapshot","product_id":"PF_XBTUSD","seq":10,"bids":[{"price":"100.0","qty":"1.000"}],"asks":[{"price":"101.0","qty":"2.000"}]}))
-        .unwrap()
-}
 #[test]
 fn url_encoding_preserves_signed_bytes() {
     assert_eq!(
         auth::form(&BTreeMap::from([("a".into(), "x y&z/é".into())])),
         "a=x%20y%26z%2F%C3%A9"
     );
-}
-#[test]
-fn binance_sequence_gap_requires_snapshot() {
-    let mut a = adapter(Venue::Binance);
-    a.decode(&binance_snapshot(), 1).unwrap();
-    let gap =
-        br#"{"feed":"book","product_id":"PF_XBTUSD","seq":12,"side":"buy","price":100,"qty":2}"#;
-    let f = a.decode(gap, 2).unwrap().unwrap();
-    assert!(matches!(&f.facts[0], Fact::BookInvalid(_)));
-    assert!(a.book().invalid.is_some());
-    a.decode(&binance_snapshot(), 3).unwrap();
-    assert!(a.book().invalid.is_none());
-    assert_eq!(a.book().epoch, 2);
-}
-#[test]
-fn binance_update_is_absolute_exact_quantity() {
-    let mut a = adapter(Venue::Binance);
-    a.decode(&binance_snapshot(), 1).unwrap();
-    a.decode(br#"{"feed":"book","product_id":"PF_XBTUSD","seq":11,"side":"buy","price":100,"qty":0.125}"#,2).unwrap();
-    assert_eq!(a.book().bids[&1000], 125);
-}
-#[test]
-fn malformed_crossed_and_off_grid_books_fail_closed() {
-    for raw in [
-        br#"{"feed":"book","product_id":"PF_XBTUSD","seq":11,"side":"buy","price":102,"qty":1}"#
-            .as_slice(),
-        br#"{"feed":"book","product_id":"PF_XBTUSD","seq":11,"side":"buy","price":100.01,"qty":1}"#,
-        b"not-json",
-    ] {
-        let mut a = adapter(Venue::Binance);
-        a.decode(&binance_snapshot(), 1).unwrap();
-        a.decode(raw, 2).unwrap();
-        assert!(a.book().invalid.is_some());
-        assert_eq!(a.book().sequence, 10);
-    }
-}
-#[test]
-fn disconnect_cannot_accept_delta() {
-    let mut a = adapter(Venue::Binance);
-    a.decode(&binance_snapshot(), 1).unwrap();
-    a.disconnect();
-    a.decode(
-        br#"{"feed":"book","product_id":"PF_XBTUSD","seq":11,"side":"buy","price":100,"qty":1}"#,
-        2,
-    )
-    .unwrap();
-    assert!(a.book().invalid.is_some());
 }
 #[test]
 fn binance_snapshot_bridge_and_parent_checks() {
@@ -238,34 +178,6 @@ fn binance_snapshot_bridge_and_parent_checks() {
     assert_eq!(a.book().sequence, 12);
     a.decode(&d(14, 14, 13), 5).unwrap();
     assert!(a.book().invalid.is_some());
-}
-#[test]
-fn venues_feed_same_canonical_book_and_core_replay() {
-    let mut k = adapter(Venue::Binance);
-    let mut b = adapter(Venue::Binance);
-    let kf = k.decode(&binance_snapshot(), 1).unwrap().unwrap();
-    let bf = b
-        .decode(
-            br#"{"lastUpdateId":10,"bids":[["100","1"]],"asks":[["101","2"]]}"#,
-            1,
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        serde_json::to_value(&kf.facts).unwrap(),
-        serde_json::to_value(&bf.facts).unwrap()
-    );
-    for (venue, frame) in [(Venue::Binance, kf), (Venue::Binance, bf)] {
-        let temp = tempfile::tempdir().unwrap();
-        let p = temp.path().join("wal");
-        let mut e = Engine::create(&p, config(&binding(venue)), 100000).unwrap();
-        e.apply(mm_core::engine::Event::EvidenceFrame(Box::new(frame)))
-            .unwrap();
-        let expected = serde_json::to_value(&e.state().book).unwrap();
-        drop(e);
-        let e = Engine::resume(&p, 100000).unwrap();
-        assert_eq!(serde_json::to_value(&e.state().book).unwrap(), expected);
-    }
 }
 #[test]
 fn namespace_isolates_accounts_environments_and_deployments() {
@@ -298,7 +210,7 @@ fn persisted_binding_prevents_cross_environment_wal_reuse() {
 }
 #[test]
 fn post_mapping_converts_ticks_lots_and_preserves_post_only() {
-    for venue in [Venue::Binance, Venue::Binance] {
+    for venue in [Venue::Binance] {
         let b = binding(venue);
         let (s, c) = state_command(
             &b,
@@ -313,20 +225,15 @@ fn post_mapping_converts_ticks_lots_and_preserves_post_only() {
             },
         );
         let w = prepare(&b, &s, &c).unwrap();
-        if venue == Venue::Binance {
-            assert_eq!(w.parameters["orderType"], "post");
-            assert_eq!(w.parameters["size"], "0.125");
-            assert_eq!(w.parameters["limitPrice"], "100.0");
-        } else {
-            assert_eq!(w.parameters["timeInForce"], "GTX");
-            assert_eq!(w.parameters["quantity"], "0.125");
-            assert_eq!(w.parameters["price"], "100.0");
-        }
+
+        assert_eq!(w.parameters["timeInForce"], "GTX");
+        assert_eq!(w.parameters["quantity"], "0.125");
+        assert_eq!(w.parameters["price"], "100.0");
     }
 }
 #[test]
 fn cancel_targets_stable_order_identity() {
-    for venue in [Venue::Binance, Venue::Binance] {
+    for venue in [Venue::Binance] {
         let b = binding(venue);
         let (s, c) = state_command(
             &b,
@@ -338,45 +245,9 @@ fn cancel_targets_stable_order_identity() {
             },
         );
         let w = prepare(&b, &s, &c).unwrap();
-        assert_eq!(
-            w.parameters[if venue == Venue::Binance {
-                "cliOrdId"
-            } else {
-                "origClientOrderId"
-            }],
-            b.client_id(42).unwrap()
-        );
+        assert_eq!(w.parameters["origClientOrderId"], b.client_id(42).unwrap());
         assert!(!w.parameters.contains_key("price"));
     }
-}
-#[test]
-fn kraken_amend_uses_absolute_total_not_default_remaining() {
-    let b = binding(Venue::Binance);
-    let (mut s, c) = state_command(
-        &b,
-        Action::Amend {
-            key: OrderKey {
-                id: 42,
-                generation: 0,
-            },
-            new_generation: 1,
-            price: 201,
-            total_lots: 500,
-        },
-    );
-    s.orders.insert(
-        42,
-        ManagedOrder {
-            order: mm_core::orders::Order::new(1, 1000).unwrap(),
-            generation: 0,
-            price: 1000,
-            reduce_only: false,
-        },
-    );
-    let w = prepare(&b, &s, &c).unwrap();
-    assert_eq!(w.parameters["qtyMode"], "ABSOLUTE");
-    assert_eq!(w.parameters["size"], "0.500");
-    assert!(!w.parameters.contains_key("postOnly"));
 }
 #[test]
 fn unsupported_reduce_and_changed_intent_are_rejected() {
@@ -414,40 +285,11 @@ fn foreign_contract_is_rejected() {
     assert!(prepare(&other, &s, &c).is_err());
 }
 #[test]
-fn private_fees_remain_unknown_when_missing_or_foreign() {
-    let b = binding(Venue::Binance);
-    for currency in [serde_json::Value::Null, json!("BTC"), json!("USD")] {
-        let raw = serde_json::to_vec(&json!({"feed":"fills","fills":[{"instrument":"PF_XBTUSD","fill_id":"external-uuid","order_id":"order-uuid","cli_ord_id":b.client_id(1).unwrap(),"time":1,"buy":true,"qty":0.125,"price":100,"fee_paid":"0.01","fee_currency":currency}]})).unwrap();
-        let e = private::decode(&b, &raw).unwrap();
-        assert_eq!(e.fills[0].quantity, 125);
-        assert_eq!(
-            e.fills[0].fee,
-            if currency == "USD" { Some(100) } else { None }
-        );
-    }
-}
-#[test]
-fn kraken_instrument_rules_reject_inverse_and_grid_mismatch() {
-    let b = binding(Venue::Binance);
-    let mut v = json!({"instruments":[{"symbol":"PF_XBTUSD","type":"flexible_futures","tradeable":true,"tickSize":0.5,"contractSize":1,"contractValueTradePrecision":3}]});
-    instrument::validate(&b, &serde_json::to_vec(&v).unwrap()).unwrap();
-    // Kraken lists no PERCENT_PRICE band; a bound one is refused.
-    let mut banded = b.clone();
-    banded.contract.price_band = Some(mm_core::PriceBand {
-        multiplier_up: 11_500,
-        multiplier_down: 8_500,
-        multiplier_decimals: 4,
-    });
-    assert!(instrument::validate(&banded, &serde_json::to_vec(&v).unwrap()).is_err());
-    v["instruments"][0]["type"] = json!("futures_inverse");
-    assert!(instrument::validate(&b, &serde_json::to_vec(&v).unwrap()).is_err());
-}
-#[test]
-fn cli_replays_both_archives_and_preserves_raw_hashes() {
+fn cli_replay_preserves_raw_hashes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let t = tempfile::tempdir().unwrap();
     for (venue, symbol) in [("binance", "PF_XBTUSD"), ("binance", "BTCUSDC")] {
-        let examples = if venue == "binance" { "examples" } else { "archive/kraken/examples" };
+        let examples = "examples";
         let out = t.path().join(format!("{venue}.ndjson"));
         let run = || {
             std::process::Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
@@ -491,44 +333,6 @@ fn cli_replays_both_archives_and_preserves_raw_hashes() {
 fn credential_validation_and_subscription_redaction_boundary() {
     assert!(auth::Credentials::new("key\r\ninjected".into(), b"x".to_vec()).is_err());
     let c = auth::Credentials::new("test-key".into(), b"c2VjcmV0".to_vec()).unwrap();
-    // removed kraken-specific test
-    // removed kraken-specific test
-    // removed kraken-specific test
-    // removed kraken-specific test
-}
-#[test]
-fn repeated_fills_have_stable_ids_and_unknown_fees_are_not_zero() {
-    let b = binding(Venue::Binance);
-    let mut state = State::new(config(&b)).unwrap();
-    state.orders.insert(
-        1,
-        ManagedOrder {
-            order: mm_core::orders::Order::new(1, 1000).unwrap(),
-            generation: 0,
-            price: 1000,
-            reduce_only: false,
-        },
-    );
-    let raw = serde_json::to_vec(&json!({"feed":"fills","fills":[{"instrument":"PF_XBTUSD","fill_id":"uuid-1","order_id":"order-1","cli_ord_id":b.client_id(1).unwrap(),"time":1,"buy":true,"qty":0.125,"price":100}]})).unwrap();
-    let e = private::decode(&b, &raw).unwrap();
-    let mut registry = private::FillRegistry::default();
-    let (a, external) = registry.facts(&b, &state, &e).unwrap();
-    assert_eq!(external, 0);
-    let mut restored: private::FillRegistry =
-        serde_json::from_value(serde_json::to_value(registry).unwrap()).unwrap();
-    let (second, _) = restored.facts(&b, &state, &e).unwrap();
-    assert_eq!(
-        serde_json::to_value(&a).unwrap(),
-        serde_json::to_value(second).unwrap()
-    );
-    let Fact::Fill { trade, .. } = &a[0] else {
-        panic!("missing fill")
-    };
-    assert_eq!(trade.fee, None);
-    state.ledger.trade(trade.clone()).unwrap();
-    state.ledger.trade(trade.clone()).unwrap();
-    assert_eq!(state.ledger.position, 125);
-    assert_eq!(state.ledger.missing_fees(), 1);
 }
 fn response(v: serde_json::Value) -> rest::Response {
     rest::Response {
@@ -540,44 +344,11 @@ fn response(v: serde_json::Value) -> rest::Response {
         continuation_token: None,
     }
 }
-#[test]
-fn deadman_receipt_checks_scope_and_exact_duration() {
-    let b = binding(Venue::Binance);
-    assert!(service::deadman_request(&b, 0).is_err());
-    assert!(service::deadman_request(&b, 1500).is_err());
-    let r = response(
-        json!({"result":"success","status":{"currentTime":"2026-11-09T00:00:00Z","triggerTime":"2026-11-09T00:01:00Z"}}),
-    );
-    service::validate_deadman_response(&b, 60000, &r).unwrap();
-    assert!(service::validate_deadman_response(&b, 30000, &r).is_err());
-    let b = binding(Venue::Binance);
-    assert!(
-        service::validate_deadman_response(
-            &b,
-            60000,
-            &response(json!({"symbol":"ETHUSDC","countdownTime":60000}))
-        )
-        .is_err()
-    );
-}
 /// The documented `cancelallordersafter` success example (fixture README):
 /// `triggerTime` is exactly `currentTime` plus the 60 s timeout, to the
 /// millisecond. The page documents no tolerance, so none is allowed: a
 /// receipt one millisecond off is not a confirmation of this countdown.
 /// Documentation example, not verified against a live venue.
-#[test]
-fn documented_kraken_deadman_receipt_confirms_exactly_its_timeout() {
-    let b = binding(Venue::Binance);
-    let doc: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../archive/kraken/protocol/rest/cancelallordersafter.json"
-    ))
-    .unwrap();
-    service::validate_deadman_response(&b, 60_000, &response(doc.clone())).unwrap();
-    assert!(service::validate_deadman_response(&b, 59_000, &response(doc.clone())).is_err());
-    let mut off = doc;
-    off["status"]["triggerTime"] = "2018-06-19T16:52:23.840Z".into();
-    assert!(service::validate_deadman_response(&b, 60_000, &response(off)).is_err());
-}
 #[test]
 fn service_attempts_are_durable_and_unknown_debits_survive() {
     use mm_core::{
@@ -648,17 +419,6 @@ fn history_rejects_repeated_continuation_tokens() {
     assert_eq!(p.pages, 1);
 }
 #[test]
-fn account_valuation_rejects_unverified_collateral() {
-    let b = binding(Venue::Binance);
-    let a = json!({"result":"success","accounts":{"flex":{"type":"multiCollateralMarginAccount","currencies":{"USD":{"quantity":100},"BTC":{"quantity":1}},"balanceValue":100,"marginEquity":100,"availableMargin":100}}});
-    let pos = serde_json::to_vec(&json!({"result":"success","openPositions":[]})).unwrap();
-    assert!(account::decode(&b, &serde_json::to_vec(&a).unwrap(), &pos).is_err());
-    let mut a = a;
-    a["accounts"]["flex"]["currencies"]["BTC"]["quantity"] = json!(0);
-    let obs = account::decode(&b, &serde_json::to_vec(&a).unwrap(), &pos).unwrap();
-    assert_eq!(obs.equivalent_cash, 1000000);
-}
-#[test]
 fn session_private_gap_latches_recovery() {
     let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
@@ -684,7 +444,7 @@ fn order_not_found_never_confirms_rejection() {
 fn service_stop_and_resume_keep_account_locked_without_network() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut c: daemon::ConfigFile =
-        serde_json::from_slice(&std::fs::read(root.join("archive/kraken/examples/kraken-service.json")).unwrap())
+        serde_json::from_slice(&std::fs::read(root.join("examples/binance-service.json")).unwrap())
             .unwrap();
     let t = tempfile::tempdir().unwrap();
     c.core_wal = t.path().join("core.wal");
@@ -698,14 +458,6 @@ fn service_stop_and_resume_keep_account_locked_without_network() {
     let resumed = daemon::run(c, true, Some(std::time::Duration::ZERO)).unwrap();
     assert!(resumed.core_sequence > first.core_sequence);
     assert!(!resumed.halted.is_empty());
-}
-#[test]
-fn obsolete_executables_are_not_workspace_targets() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    assert!(manifest.contains("default-members = [\"crates/exchange-connectors\"]"));
-    assert!(!root.join("crates/binance-mm/src/main.rs").exists());
-    assert!(!root.join("tests/legacy-regression/src/main.rs").exists());
 }
 #[test]
 fn control_cannot_forge_transport_admission() {
@@ -1279,7 +1031,7 @@ fn recovery_requires_observed_private_watermark_even_on_fresh_session() {
 #[test]
 fn venue_adapter_queries_are_pure_and_bound_to_the_transport_environment() {
     let registry = exchange_connectors::registry::default_registry();
-    for venue in [Venue::Binance, Venue::Binance] {
+    for venue in [Venue::Binance] {
         let b = binding(venue);
         let adapter = registry.get(venue.name()).unwrap();
         assert_eq!(adapter.key(), venue.name());

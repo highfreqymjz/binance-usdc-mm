@@ -1114,18 +1114,14 @@ fn fee_gate_is_on_by_default_and_needs_an_eligible_schedule() {
 }
 
 // Audit C3: the fee gate also subtracts the conservative post-fill
-// displacement of the quote's cell. With the Kraken public baseline (a join
-// fill moves -2.43 bp against the order; a standard 2 bp maker fee) a join
-// on a 1-tick touch earns about 0.025 bp of half spread on BTC and must be
-// refused. On the fixture's 2-tick touch (101 bp half spread) the same
-// numbers scaled to the spread are used: a displacement that eats the half
-// spread net of the fee withholds the quote.
+// displacement of the quote's cell. This synthetic join-fill scenario
+// subtracts an explicit adverse-selection estimate and maker fee; when their
+// sum consumes the available half spread the quote must be refused.
 #[test]
 fn the_fee_gate_refuses_a_quote_whose_cell_loses_to_adverse_selection() {
     use mm_core::contracts::half_spread_covers_maker_fee;
-    // Kraken baseline on PF_XBTUSD-like units: tick 1 (atoms of 0.5 USD
-    // would only halve it), bid 100,000, 1-tick touch: fee 2 bp + margin
-    // 0.1 bp - (-2.43 bp) = 4.53 bp effective per leg.
+    // Synthetic units at a one-tick touch: fee 2 bp + margin 0.1 bp minus
+    // a 2.43 bp adverse-selection estimate = 4.53 bp effective per leg.
     let effective = 2_000 + 100 + 2_430;
     assert!(!half_spread_covers_maker_fee(effective, 1, 100_000, 1).unwrap());
     // Without the displacement the 1-tick spread already fails the 2 bp fee;
@@ -1520,12 +1516,12 @@ fn the_renewal_interval_must_survive_two_lost_renewals() {
     assert!(policy(Some(0)).validate().is_err());
     policy(None).validate().unwrap();
     assert_eq!(policy(None).renewal_interval_ms(), 3_300);
-    // Kraken's whole-second countdowns: 60 s with a 1 s budget.
-    let mut kraken = policy(None);
-    kraken.countdown_ms = 60_000;
-    kraken.delivery_budget_ms = 1_000;
-    assert_eq!(kraken.renewal_interval_ms(), 19_666);
-    kraken.validate().unwrap();
+    // A long configured countdown still reserves the same delivery budget.
+    let mut long_countdown = policy(None);
+    long_countdown.countdown_ms = 60_000;
+    long_countdown.delivery_budget_ms = 1_000;
+    assert_eq!(long_countdown.renewal_interval_ms(), 19_666);
+    long_countdown.validate().unwrap();
 }
 
 // ---- Venue price band (Binance PERCENT_PRICE) ---------------------------------
@@ -1704,7 +1700,7 @@ fn a_stale_official_mark_holds_the_quote_and_it_is_withdrawn() {
     );
 }
 
-// Without a band (Kraken) neither the mark's age nor its level holds a quote.
+// Without a band neither the mark's age nor its level holds a quote.
 #[test]
 fn a_contract_without_a_price_band_is_not_gated() {
     let mut f = aging("band-none", false);

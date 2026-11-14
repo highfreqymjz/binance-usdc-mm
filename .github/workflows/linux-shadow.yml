@@ -7,14 +7,8 @@ name: Linux shadow smoke
 #
 # Public market data only (fapi.binance.com). No credentials exist in this
 # job; the unit and its wrapper refuse any config that is not public read-only.
-# It talks to a live venue, so it does not run on every push: only when the
-# kit itself changes, or by hand.
+# Live public connectivity is checked only when explicitly dispatched.
 on:
-  pull_request:
-    paths:
-      - "deploy/**"
-      - "examples/binance-shadow.json"
-      - ".github/workflows/linux-shadow.yml"
   workflow_dispatch:
     inputs:
       symbol:

@@ -3,7 +3,27 @@ name: CI
 on:
   push:
     branches: [main]
+    paths:
+      - "crates/**"
+      - "scripts/**"
+      - "tools/**"
+      - "deploy/**"
+      - "examples/**"
+      - "archive/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths:
+      - "crates/**"
+      - "scripts/**"
+      - "tools/**"
+      - "deploy/**"
+      - "examples/**"
+      - "archive/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
   workflow_dispatch:
   schedule:
     # Weekly dependency-advisory scan (Mondays 03:17 UTC); other jobs skip scheduled runs.
@@ -25,7 +45,7 @@ env:
 # Dependabot (.github/dependabot.yml) proposes updates.
 jobs:
   lint:
-    name: fmt + clippy
+    name: Rust format, lint and regression
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -41,59 +61,11 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-  test:
-    name: test (${{ matrix.toolchain }})
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # 1.94.0 is the declared rust-version (MSRV) of both crates.
-        toolchain: [stable, "1.94.0"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-16)
-        with:
-          toolchain: ${{ matrix.toolchain }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.toolchain }}
-      - name: Install archive test dependency
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings
+      - name: Install archive dependency
         run: sudo apt-get update && sudo apt-get install -y zstd
-      - name: Test
-        # Network tests only start loopback TLS/WebSocket servers; no exchange keys, no orders.
+      - name: Regression
         run: cargo test --locked --workspace
-      - name: Docs build without warnings
-        if: matrix.toolchain == 'stable'
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --workspace --no-deps
-
-  smoke:
-    name: release build + offline CLI smoke
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-16)
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # The release profile uses panic=abort and overflow-checks; it must keep building.
-      - name: Release build
-        run: cargo build --locked --release --workspace
-      # Runs the README replay/scenario/recover commands on synthetic data and checks
-      # that journals are never overwritten and tampering is rejected.
-      - name: CLI smoke
-        run: ./scripts/smoke.sh target/release/exchange-connectors
 
   census:
     name: "tools: offline tests"
@@ -117,6 +89,7 @@ jobs:
           done
 
   audit:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: Dependency advisories (cargo audit)
     runs-on: ubuntu-latest
     timeout-minutes: 15

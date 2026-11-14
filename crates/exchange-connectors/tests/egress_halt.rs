@@ -179,7 +179,7 @@ fn compliance_signal_is_persisted_sticky_and_cleared_only_by_hash() {
             451,
         )
         .unwrap_err();
-    assert!(notice.starts_with("compliance halt: HTTP 451 from futures.kraken.com"));
+    assert!(notice.starts_with("compliance halt: HTTP 451 from fapi.binance.com"));
     assert!(notice.contains(file.to_str().unwrap()) && !notice.contains("SECRET"));
     let bytes = std::fs::read(&file).unwrap();
     let signal: HaltSignal = serde_json::from_slice(&bytes).unwrap();

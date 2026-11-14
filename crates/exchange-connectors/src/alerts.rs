@@ -431,7 +431,7 @@ mod tests {
     fn each_alert_is_one_redacted_json_line() {
         let t = tempfile::tempdir().unwrap();
         let config = config(t.path());
-        let (alerts, guard) = start(&config, "kraken", "PF_XBTUSD").unwrap();
+        let (alerts, guard) = start(&config, "binance", "BTCUSDC").unwrap();
         alerts.emit(Kind::Halt, "public_ingress_overload", Some(7));
         alerts.fault("private ingress overload: evidence lost");
         alerts.fault("signature=abcdef0123456789abcdef rejected");
@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(got[0].wal_seq, Some(7));
         assert_eq!(
             (got[0].venue.as_str(), got[0].symbol.as_str()),
-            ("kraken", "PF_XBTUSD")
+            ("binance", "BTCUSDC")
         );
         assert_eq!(got[1].kind, Kind::Overload);
         assert_eq!(got[2].kind, Kind::Fault);
@@ -462,7 +462,7 @@ mod tests {
         let copy = t.path().join("copy.jsonl");
         // tee writes stdin to its argument: argv, no shell.
         config.command = Some(vec!["/usr/bin/tee".into(), copy.to_str().unwrap().into()]);
-        let (alerts, guard) = start(&config, "kraken", "PF_XBTUSD").unwrap();
+        let (alerts, guard) = start(&config, "binance", "BTCUSDC").unwrap();
         alerts.emit(Kind::WalBudget, "wal_budget", None);
         let stats = guard.finish(Duration::from_secs(5)).unwrap();
         assert_eq!((stats.commands, stats.command_failures), (1, 0));
@@ -497,7 +497,7 @@ mod tests {
         let mut config = config(t.path());
         config.command = Some(vec!["/bin/sleep".into(), "30".into()]);
         config.command_timeout_ms = 200;
-        let (alerts, guard) = start(&config, "kraken", "PF_XBTUSD").unwrap();
+        let (alerts, guard) = start(&config, "binance", "BTCUSDC").unwrap();
         let started = Instant::now();
         for _ in 0..3 {
             alerts.emit(Kind::Halt, "operator", None);
@@ -525,7 +525,7 @@ mod tests {
         config.command = Some(vec!["/bin/sleep".into(), "30".into()]);
         config.command_timeout_ms = 300;
         config.queue_capacity = 1;
-        let (alerts, guard) = start(&config, "kraken", "PF_XBTUSD").unwrap();
+        let (alerts, guard) = start(&config, "binance", "BTCUSDC").unwrap();
         for _ in 0..10 {
             alerts.emit(Kind::Halt, "operator", None);
         }
@@ -553,16 +553,16 @@ mod tests {
         // Unwritable file: refused at start.
         let mut c = config(t.path());
         c.file = t.path().join("missing").join("alerts.jsonl");
-        assert!(start(&c, "kraken", "PF_XBTUSD").is_err());
+        assert!(start(&c, "binance", "BTCUSDC").is_err());
     }
 
     #[test]
     fn the_watch_alerts_new_halts_and_failed_reconciliations() {
         let t = tempfile::tempdir().unwrap();
         let config = config(t.path());
-        let (alerts, guard) = start(&config, "kraken", "PF_XBTUSD").unwrap();
+        let (alerts, guard) = start(&config, "binance", "BTCUSDC").unwrap();
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let core = serde_json::from_value(fixture["core"].clone()).unwrap();
         let mut state = mm_core::engine::State::new(core).unwrap();
         let mut watch = Watch::default();

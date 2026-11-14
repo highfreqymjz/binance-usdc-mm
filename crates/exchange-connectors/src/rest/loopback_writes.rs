@@ -6,7 +6,7 @@
 //! nothing here is verified against the live venues.
 use super::{
     egress_tests::edge,
-    wire_golden::{binance_hmac, cases, kraken_authent, random_credentials},
+    wire_golden::{binance_hmac, cases, random_credentials},
     *,
 };
 use std::sync::atomic::Ordering;
@@ -135,53 +135,4 @@ fn binance_signed_writes_reach_the_edge_and_verify() {
             .iter()
             .all(|m| methods.contains(m))
     );
-}
-
-#[test]
-fn kraken_signed_writes_reach_the_edge_and_verify() {
-    let edge = edge(Venue::Binance, 200, "");
-    let all = cases(Venue::Binance);
-    for (n, case) in all.iter().enumerate() {
-        let what = case.name;
-        let (credentials, secret) = random_credentials(Venue::Binance);
-        let response = edge
-            .client
-            .request(
-                &case.wire.method,
-                &case.wire.path,
-                &case.wire.parameters,
-                Some(&credentials),
-                0,
-            )
-            .unwrap();
-        assert_eq!(response.status, 200, "{what}");
-        assert_eq!(edge.requests.load(Ordering::SeqCst), n + 1, "{what}");
-        let r = parse(&edge.seen.lock().unwrap()[n]);
-        common(&r, what);
-        assert_eq!(r.method, case.method, "{what}");
-        assert_eq!(r.path, case.path, "{what}");
-        assert_eq!(r.query, case.encoded, "{what}");
-        assert_eq!(
-            r.headers.get("host").map(String::as_str),
-            Some("demo-fapi.binance.com")
-        );
-        assert_eq!(r.headers.get("apikey"), Some(&credentials.key), "{what}");
-        // No Nonce header: the nonce is optional and we sign with none.
-        assert!(!r.headers.contains_key("nonce"), "{what}");
-        // The edge recomputes Authent over the query bytes it received
-        // (postData) and the path without /derivatives (endpointPath).
-        let path = r.path.strip_prefix("/derivatives").unwrap_or(&r.path);
-        assert_eq!(
-            r.headers.get("authent"),
-            Some(&kraken_authent(&secret, &r.query, path)),
-            "{what}"
-        );
-        let (_, other) = random_credentials(Venue::Binance);
-        assert_ne!(
-            r.headers.get("authent"),
-            Some(&kraken_authent(&other, &r.query, path)),
-            "{what}"
-        );
-    }
-    assert!(all.iter().filter(|c| c.method == "POST").count() >= 6);
 }

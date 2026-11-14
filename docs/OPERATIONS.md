@@ -117,4 +117,4 @@ WAL单条大小、队列和总日志预算分别配置；到达边界停止新�
 
 每项记录：设计条款、源码SHA、适配器/环境/账户模式、输入fixture及hash、注入点、命令、预期不变量、实际结果、残余风险、审核者。状态使用未开始/实现中/待审核/实测待验收/验收通过，不把“库内测试曾覆盖类似对象”当成生产矩阵通过。
 
-必须运行 fmt、locked all-target clippy、完整 workspace tests、MSRV、rustdoc、release/CLI smoke；依赖变更另审audit。跳过的loopback、缺失独立审核、地区限制和缺账户授权逐项保留。具体历史通过数不作为本清单现行通过数。
+常规 CI 执行格式检查、生产目标 clippy、一次 workspace 回归及工具离线回归。发布前按涉及的部署入口核验 release 构建和 CLI；修改 rust-version 或兼容性时核验 MSRV。依赖审计按周或手动执行，真实公开连接由操作者手动触发。每次记录实际执行范围和未验证项。

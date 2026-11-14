@@ -1,6 +1,6 @@
 //! Private evidence preserves external identifiers and unknown fees. Normalization
 //! does not claim REST snapshots are atomic or historical pages are complete.
-use crate::{Result, Venue, decimal, execution::Binding, hash};
+use crate::{Result, decimal, execution::Binding, hash};
 use mm_core::{engine::State, input::Fact, ledger::Trade};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,7 +47,7 @@ pub struct Removal {
 pub struct PrivateEvidence {
     pub fills: Vec<Fill>,
     pub orders: Vec<Order>,
-    /// Kraken `open_orders` removal messages: an order left the book (`order`
+    /// `open_orders` removal messages: an order left the book (`order`
     /// absent, `is_cancel`), with the venue's `reason` (`cancelled_by_user`,
     /// `dead_man_switch`, `liquidation`, ...). They name the venue order id
     /// only, with neither instrument nor quantities, so they say nothing
@@ -240,9 +240,7 @@ pub struct FillRegistry {
 impl FillRegistry {
     /// Core facts for the fills of this system's orders, and how many fills
     /// are provably of other orders: no client order id (a manual order;
-    /// Kraken returns `cli_ord_id` "only if the order has a client order
-    /// id"), or one outside this deployment's namespace (another deployment
-    /// or tool). Those are not booked and not an evidence error, but the
+    /// id in this namespace (another deployment or tool). Those are not booked and not an evidence error, but the
     /// caller must treat the position as unconfirmed until reconciled. A
     /// fill with an id in this namespace for an order the kernel does not
     /// know is an error: it may be this system's own order.

@@ -19,11 +19,11 @@ fn binance_execution(dir: &Path) -> ConfigFile {
     let mut v: serde_json::Value =
         serde_json::from_str(include_str!("../../../../examples/binance-service.json")).unwrap();
     let demo: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../archive/kraken/examples/kraken-demo-execution.json"
+        "../../../../examples/binance-demo-execution.json"
     ))
     .unwrap();
-    // The Binance example runs no execution. Take from the Kraken
-    // execution example the exit capabilities it declares, and
+    // Add the demo execution capabilities and policy to the public-only
+    // service example.
     for contract in ["/binding/contract", "/core/contract"] {
         let capabilities = &mut v.pointer_mut(contract).unwrap()["capabilities"];
         capabilities["cancel"] = true.into();
@@ -33,8 +33,7 @@ fn binance_execution(dir: &Path) -> ConfigFile {
     // validation together.
     v["execution"] = demo["execution"].clone();
     v["execution"]["authority"] = dir.join("authority").to_str().unwrap().into();
-    // A Binance recovery cycle reads more than a Kraken one: fewer cycles
-    // fit the request budget, and shorter ones keep health_ttl_ms valid.
+    // The recovery window must fit both the request budget and health TTL.
     v["execution"]["recovery"]["refresh_ms"] = 1_400.into();
     v["execution"]["recovery"]["maximum_cycle_ms"] = 1_000.into();
     for key in [

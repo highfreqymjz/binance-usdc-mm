@@ -673,7 +673,7 @@ impl Run<'_> {
             }
             trace.push(step);
         }
-        for intent in strategy.review(&self.observed) {
+        for intent in strategy.review(&self.observed)? {
             let client_id = match &intent {
                 Intent::Post { side, price, lots } => {
                     self.out.posts += 1;
@@ -870,7 +870,10 @@ fn run_path_inner(
             account.fees,
             account.start_cash_atoms,
         )?,
-        observed: Observed::default(),
+        observed: Observed {
+            cash_atoms: account.start_cash_atoms,
+            ..Observed::default()
+        },
         queue: BTreeMap::new(),
         seq: 0,
         client_to_venue: BTreeMap::new(),
@@ -920,7 +923,9 @@ fn run_path_inner(
                 )?;
             }
             Item::Arrive { client_id, intent } => run.arrive(t, client_id, intent)?,
-            Item::Deliver(m) => run.observed.apply(&m),
+            Item::Deliver(m) => run
+                .observed
+                .apply_with_contract(&m, &run.account.contract)?,
             Item::End => break,
         }
     }
@@ -936,7 +941,7 @@ fn run_path_inner(
         if let Item::Deliver(m) = item
             && !m.is_public()
         {
-            run.observed.apply(m);
+            run.observed.apply_with_contract(m, &run.account.contract)?;
         }
     }
     let position = run.account.position_lots();
@@ -1533,19 +1538,19 @@ pub(crate) mod tests {
         fn name(&self) -> &'static str {
             "hold long"
         }
-        fn review(&mut self, o: &Observed) -> Vec<Intent> {
+        fn review(&mut self, o: &Observed) -> Result<Vec<Intent>> {
             let Some((bid, _)) = o.book.as_ref().and_then(|b| b.touch()) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             let open = o.open_lots(Side::Bid);
             if o.position + open < crate::scenarios::BASELINE_MAX_LOTS {
-                vec![Intent::Post {
+                Ok(vec![Intent::Post {
                     side: Side::Bid,
                     price: bid,
                     lots: 1,
-                }]
+                }])
             } else {
-                Vec::new()
+                Ok(Vec::new())
             }
         }
     }

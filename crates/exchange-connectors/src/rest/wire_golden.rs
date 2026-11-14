@@ -1,4 +1,4 @@
-//! Complete request goldens: for every account action on both venues, the
+//! Complete Binance request goldens: for every account action, the
 //! HTTP method, path, the full parameter set (nothing more, nothing less),
 //! each value's format and the exact encoded query string, checked against
 //! the official parameter tables named on each case (read 2026-11-12;
@@ -7,7 +7,7 @@
 //!
 //! Value formats in the tables: Binance prices and quantities are decimals
 //! ("number (float)"), booleans the strings `true`/`false` ("enum (string)"),
-//! timestamps integer milliseconds; Kraken sizes and prices are `number`,
+//! timestamps integer milliseconds; Binance sizes and prices are decimal strings,
 //! `reduceOnly` a boolean, history times integer milliseconds, the deadman
 //! timeout whole seconds. Our decimals carry the contract's fixed scale
 //! (price 1 dp, quantity 3 dp in this binding).
@@ -20,7 +20,6 @@ use crate::{
     history::{Kind as History, Pager},
     service::deadman_request,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use mm_core::{
     contracts::{Capabilities, Contract},
@@ -47,17 +46,13 @@ pub(super) struct Case {
     pub path: &'static str,
     pub parameters: BTreeMap<String, String>,
     /// Expected encoded query before authentication: for Binance without
-    /// `timestamp`/`recvWindow`/`signature`, for Kraken exactly as sent.
+    /// `timestamp`/`recvWindow`/`signature`, exactly as sent.
     pub encoded: String,
     pub private: bool,
 }
 
 pub(super) fn binding(venue: Venue) -> Binding {
-    let symbol = if venue == Venue::Binance {
-        "PF_XBTUSD"
-    } else {
-        "BTCUSDC"
-    };
+    let symbol = "BTCUSDC";
     Binding {
         venue,
         environment: Environment::Demo,
@@ -67,12 +62,7 @@ pub(super) fn binding(venue: Venue) -> Binding {
                 venue: venue.name().into(),
                 account: "synthetic".into(),
                 instrument: symbol.into(),
-                settlement_currency: if venue == Venue::Binance {
-                    "USD"
-                } else {
-                    "USDC"
-                }
-                .into(),
+                settlement_currency: "USDC".into(),
                 rules_version: 1,
                 model_version: 1,
                 mandate_version: 1,
@@ -247,8 +237,7 @@ pub(super) fn offline_client(venue: Venue) -> Client {
     .unwrap()
 }
 
-/// Fresh random fake credentials (never read from the environment). The
-/// Kraken secret is base64, as its signing requires.
+/// Fresh random fake credentials (never read from the environment).
 pub(super) fn random_credentials(venue: Venue) -> (Credentials, Vec<u8>) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -263,7 +252,6 @@ pub(super) fn random_credentials(venue: Venue) -> (Credentials, Vec<u8>) {
     let raw = a[16..].to_vec();
     let secret = match venue {
         Venue::Binance => raw.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        Venue::Binance => STANDARD.encode(&raw),
     }
     .into_bytes();
     (
@@ -282,14 +270,6 @@ pub(super) fn binance_hmac(secret: &[u8], payload: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-/// Kraken: the futures-rest guide's five steps, independent of `auth.rs`.
-pub(super) fn kraken_authent(secret_b64: &[u8], post_data: &str, path: &str) -> String {
-    let digest = Sha256::digest(format!("{post_data}{path}").as_bytes());
-    let mut mac = Hmac::<Sha512>::new_from_slice(&STANDARD.decode(secret_b64).unwrap()).unwrap();
-    mac.update(&digest);
-    STANDARD.encode(mac.finalize().into_bytes())
-}
-
 pub(super) fn cases(venue: Venue) -> Vec<Case> {
     let b = binding(venue);
     let id = |n: u64| b.client_id(n).unwrap();
@@ -519,185 +499,7 @@ pub(super) fn cases(venue: Venue) -> Vec<Case> {
                 &[],
             ),
         ],
-        Venue::Binance => vec![
-            // Send order: https://docs.kraken.com/api/docs/futures-api/trading/send-order
-            // (orderType post; symbol, side buy|sell, size number,
-            // limitPrice number, cliOrdId max 100).
-            case(
-                "post",
-                prepared(&b, post),
-                true,
-                "POST",
-                "/derivatives/api/v3/sendorder",
-                &[
-                    ("cliOrdId", &id1),
-                    ("limitPrice", "100.0"),
-                    ("orderType", "post"),
-                    ("side", "buy"),
-                    ("size", "0.125"),
-                    ("symbol", "PF_XBTUSD"),
-                ],
-            ),
-            // Cancel order: https://docs.kraken.com/api/docs/futures-api/trading/cancel-order (order_id or cliOrdId).
-            case(
-                "cancel",
-                prepared(&b, cancel),
-                true,
-                "POST",
-                "/derivatives/api/v3/cancelorder",
-                &[("cliOrdId", &id42)],
-            ),
-            // Edit order: https://docs.kraken.com/api/docs/futures-api/trading/edit-order-spring (qtyMode ABSOLUTE: "the
-            // total order size, including past fills, is set to size";
-            // default RELATIVE).
-            case(
-                "amend",
-                prepared(&b, amend),
-                true,
-                "POST",
-                "/derivatives/api/v3/editorder",
-                &[
-                    ("cliOrdId", &id42),
-                    ("limitPrice", "100.5"),
-                    ("qtyMode", "ABSOLUTE"),
-                    ("size", "0.500"),
-                ],
-            ),
-            // Send order, orderType ioc, reduceOnly boolean.
-            case(
-                "reduce_limit_ioc",
-                prepared(&b, reduce_ioc),
-                true,
-                "POST",
-                "/derivatives/api/v3/sendorder",
-                &[
-                    ("cliOrdId", &id77),
-                    ("limitPrice", "95.0"),
-                    ("orderType", "ioc"),
-                    ("reduceOnly", "true"),
-                    ("side", "sell"),
-                    ("size", "0.002"),
-                    ("symbol", "PF_XBTUSD"),
-                ],
-            ),
-            // Send order, orderType mkt: no limitPrice.
-            case(
-                "reduce_market",
-                prepared(&b, reduce_market),
-                true,
-                "POST",
-                "/derivatives/api/v3/sendorder",
-                &[
-                    ("cliOrdId", &id77),
-                    ("orderType", "mkt"),
-                    ("reduceOnly", "true"),
-                    ("side", "sell"),
-                    ("size", "0.002"),
-                    ("symbol", "PF_XBTUSD"),
-                ],
-            ),
-            // Dead man's switch: https://docs.kraken.com/api-reference/order-management/dead-mans-switch
-            // (timeout, uint32, "specified in seconds").
-            case(
-                "deadman",
-                deadman_request(&b, DEADMAN_MS).unwrap(),
-                true,
-                "POST",
-                "/derivatives/api/v3/cancelallordersafter",
-                &[("timeout", "10")],
-            ),
-            // Get specific orders' status: https://docs.kraken.com/api/docs/futures-api/trading/get-order-status
-            // (cliOrdIds: array of string in query; one element).
-            case(
-                "query_order",
-                query(Query::Order, Some(&id42)).0,
-                true,
-                "POST",
-                "/derivatives/api/v3/orders/status",
-                &[("cliOrdIds", &id42)],
-            ),
-            // Get open orders: https://docs.kraken.com/api/docs/futures-api/trading/get-open-orders (no parameters).
-            case(
-                "open_orders",
-                query(Query::OpenOrders, None).0,
-                true,
-                "GET",
-                "/derivatives/api/v3/openorders",
-                &[],
-            ),
-            // Get your fills: https://docs.kraken.com/api/docs/futures-api/trading/get-fills (lastFillTime optional).
-            case(
-                "fills",
-                query(Query::Fills, None).0,
-                true,
-                "GET",
-                "/derivatives/api/v3/fills",
-                &[],
-            ),
-            // Get execution events: https://docs.kraken.com/api-reference/account-history/get-execution-events
-            // (since/before ms, sort asc|desc, count max 1000, tradeable).
-            case(
-                "fill_history",
-                history(&b, History::Fills),
-                true,
-                "GET",
-                "/api/history/v3/executions",
-                &[
-                    ("before", &before),
-                    ("count", "1000"),
-                    ("since", &since),
-                    ("sort", "asc"),
-                    ("tradeable", "PF_XBTUSD"),
-                ],
-            ),
-            // Get order events: https://docs.kraken.com/api-reference/account-history/get-order-events
-            case(
-                "order_history",
-                history(&b, History::Orders),
-                true,
-                "GET",
-                "/api/history/v3/orders",
-                &[
-                    ("before", &before),
-                    ("count", "1000"),
-                    ("since", &since),
-                    ("sort", "asc"),
-                    ("tradeable", "PF_XBTUSD"),
-                ],
-            ),
-            // Get account log: https://docs.kraken.com/api-reference/account-history/get-account-log
-            case(
-                "cash_history",
-                history(&b, History::Cash),
-                true,
-                "GET",
-                "/api/history/v3/account-log",
-                &[
-                    ("before", &before),
-                    ("count", "1000"),
-                    ("since", &since),
-                    ("sort", "asc"),
-                ],
-            ),
-            // Get open positions: https://docs.kraken.com/api/docs/futures-api/trading/get-open-positions
-            case(
-                "positions",
-                query(Query::Positions, None).0,
-                true,
-                "GET",
-                "/derivatives/api/v3/openpositions",
-                &[],
-            ),
-            // Get wallets: https://docs.kraken.com/api-reference/account-information/get-wallets
-            case(
-                "account",
-                query(Query::Account, None).0,
-                true,
-                "GET",
-                "/derivatives/api/v3/accounts",
-                &[],
-            ),
-        ],
+
     }
 }
 
@@ -712,7 +514,7 @@ pub(super) fn binance_payload(case: &Case, timestamp: u64) -> String {
 
 #[test]
 fn every_action_sends_exactly_the_documented_request() {
-    for venue in [Venue::Binance, Venue::Binance] {
+    for venue in [Venue::Binance] {
         let client = offline_client(venue);
         let all = cases(venue);
         assert_eq!(all.len(), 14, "{venue:?}");
@@ -746,18 +548,7 @@ fn every_action_sends_exactly_the_documented_request() {
                         "{what}"
                     );
                 }
-                Venue::Binance => {
-                    assert_eq!(sent, case.encoded, "{what}");
-                    let path = case.path.strip_prefix("/derivatives").unwrap_or(case.path);
-                    assert_eq!(
-                        headers,
-                        vec![
-                            ("APIKey", credentials.key.clone()),
-                            ("Authent", kraken_authent(&secret, &sent, path)),
-                        ],
-                        "{what}"
-                    );
-                }
+
             }
         }
     }
@@ -781,16 +572,4 @@ fn encoded_strings_are_literal() {
         binance_payload(&binance[13], T),
         "recvWindow=5000&timestamp=1591702613943"
     );
-    let k = binding(Venue::Binance);
-    let kraken = cases(Venue::Binance);
-    assert_eq!(
-        kraken[3].encoded,
-        format!(
-            "cliOrdId={}&limitPrice=95.0&orderType=ioc&reduceOnly=true&side=sell\
-             &size=0.002&symbol=PF_XBTUSD",
-            k.client_id(77).unwrap()
-        )
-    );
-    assert_eq!(kraken[5].encoded, "timeout=10");
-    assert_eq!(kraken[7].encoded, "");
 }

@@ -50,8 +50,8 @@ use crate::{
     stats::{Summary, summarize, t_quantile},
     strategy::{Intent, Maker, Observed, Strategy, quote_side},
 };
-use serde::{Deserialize, Serialize};
 use mm_core::Result;
+use serde::{Deserialize, Serialize};
 
 /// What the calibration counted and the model it produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -365,7 +365,7 @@ impl Strategy for ReferenceMaker {
     fn name(&self) -> &'static str {
         "reference"
     }
-    fn review(&mut self, o: &Observed) -> Vec<Intent> {
+    fn review(&mut self, o: &Observed) -> mm_core::Result<Vec<Intent>> {
         let a = self.action(o.now.0, o.position);
         let touch = o.book.as_ref().and_then(|b| b.touch());
         let q_max = self.solution.model.max_inventory;
@@ -377,7 +377,7 @@ impl Strategy for ReferenceMaker {
             let desired = if on { price } else { None };
             quote_side(o, side, desired, 1, q_max, &mut out);
         }
-        out
+        Ok(out)
     }
 }
 

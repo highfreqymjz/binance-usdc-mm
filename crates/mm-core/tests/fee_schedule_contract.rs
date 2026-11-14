@@ -4,12 +4,12 @@ use serde_json::{Value, json};
 fn contract_json(fee_schedule: Value) -> Value {
     json!({
         "identity": {
-            "venue": "kraken", "account": "test", "instrument": "PF_XBTUSD",
-            "settlement_currency": "USD", "rules_version": 1, "model_version": 1,
+            "venue": "binance", "account": "test", "instrument": "BTCUSDC",
+            "settlement_currency": "USDC", "rules_version": 1, "model_version": 1,
             "mandate_version": 1
         },
         "limits": {
-            "symbol": "PF_XBTUSD", "version": 1,
+            "symbol": "BTCUSDC", "version": 1,
             "units": {"price_decimals": 1, "quantity_decimals": 4, "tick": 5, "lot": 1},
             "min_price": 5, "max_price": 0, "min_quantity": 1, "max_quantity": 100000,
             "min_notional_product_atoms": 0
@@ -30,12 +30,11 @@ fn contract_json(fee_schedule: Value) -> Value {
     })
 }
 
-/// Legacy whole-basis-point wire form, as written before fractional rates.
-fn legacy_schedule_json() -> Value {
+fn fee_schedule_json() -> Value {
     json!({
-        "venue": "kraken", "instrument": "PF_XBTUSD", "account": "test",
+        "venue": "binance", "instrument": "BTCUSDC", "account": "test",
         "source": "synthetic-only", "version": 1, "effective_ms": 1, "expires_ms": 100,
-        "maker_fee_bp": 2, "taker_fee_bp": 5, "fee_currency": "USD", "eligible": true,
+        "maker_fee_millibp": 0, "taker_fee_millibp": 5_000, "fee_currency": "USDC", "eligible": true,
         "rounding_scale": 8
     })
 }
@@ -47,18 +46,18 @@ fn contract(fee_schedule: Value) -> Contract {
 #[test]
 fn contract_accepts_matching_fee_schedule() {
     contract(Value::Null).validate().unwrap();
-    contract(legacy_schedule_json()).validate().unwrap();
+    contract(fee_schedule_json()).validate().unwrap();
 }
 
 #[test]
 fn contract_rejects_fee_schedule_for_another_product_or_account() {
     for (field, other) in [
-        ("venue", "binance"),
-        ("instrument", "PF_ETHUSD"),
+        ("venue", "synthetic"),
+        ("instrument", "ETHUSDC"),
         ("account", "other"),
         ("fee_currency", "BNB"),
     ] {
-        let mut schedule = legacy_schedule_json();
+        let mut schedule = fee_schedule_json();
         schedule[field] = json!(other);
         assert!(
             contract(schedule).validate().is_err(),
@@ -69,21 +68,22 @@ fn contract_rejects_fee_schedule_for_another_product_or_account() {
 
 #[test]
 fn contract_rejects_invalid_fee_schedule() {
-    let mut schedule = legacy_schedule_json();
+    let mut schedule = fee_schedule_json();
     schedule["version"] = json!(0);
     assert!(contract(schedule).validate().is_err());
 }
 
 #[test]
 fn fractional_and_negative_rates_are_representable() {
-    // Kraken Pro futures tiers: 0.0175%, 0.0125%, 0.0075%, -0.003%.
+    // Generic integer millibasis-point representations; production admission
+    // separately enforces the account's zero maker fee.
     for milli_bp in [1750, 1250, 750, -300] {
-        let mut schedule = legacy_schedule_json();
-        let fields = schedule.as_object_mut().unwrap();
-        fields.remove("maker_fee_bp");
-        fields.remove("taker_fee_bp");
-        fields.insert("maker_fee_millibp".into(), json!(milli_bp));
-        fields.insert("taker_fee_millibp".into(), json!(1750));
+        let mut schedule = fee_schedule_json();
+        schedule["maker_fee_millibp"] = json!(milli_bp);
+        schedule["taker_fee_millibp"] = json!(1750);
+        if milli_bp < 0 {
+            schedule["eligible"] = json!(false);
+        }
         let parsed: FeeSchedule = serde_json::from_value(schedule).unwrap();
         parsed.validate().unwrap();
     }

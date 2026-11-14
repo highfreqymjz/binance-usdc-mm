@@ -5,7 +5,7 @@
 //! named, never bridged silently; a compressed or renamed one is listed as
 //! not read). Over the records it reports: counts by record variant, source
 //! (`Input.kind`) and message type; connections and every disconnect
-//! reason; book sequence continuity (Kraken `seq` + 1; Binance snapshot
+//! reason; book sequence continuity (Binance `lastUpdateId` + 1; Binance snapshot
 //! bridge `U <= lastUpdateId <= u`, then `pu` = previous `u`); snapshots;
 //! whether the receive clock is monotonic; the exchange timestamp minus the
 //! receive time; per data category (book, top of book, trade, mark,
@@ -214,7 +214,6 @@ const CATEGORIES: [&str; 5] = ["book", "top_of_book", "trade", "mark", "referenc
 
 enum BookState {
     NeedSnapshot,
-    Kraken(u64),
     Binance { last: u64, bridged: bool },
 }
 
@@ -270,7 +269,6 @@ struct Message {
 }
 enum BookMessage {
     Snapshot(u64),
-    Kraken(u64),
     Binance { first: u64, last: u64, parent: u64 },
 }
 
@@ -285,89 +283,49 @@ fn classify(venue: Venue, v: &Value) -> Message {
         exchange_ms: None,
         book: None,
     };
-    match venue {
-        Venue::Binance => {
-            if let Some(event) = v.get("event").and_then(Value::as_str) {
-                m.kind = format!("event:{event}");
-                return m;
-            }
-            let feed = v.get("feed").and_then(Value::as_str).unwrap_or("unknown");
-            m.kind = feed.into();
-            match feed {
-                "book_snapshot" | "book" => {
-                    m.categories.push("book");
-                    m.exchange_ms = v["timestamp"].as_u64();
-                    m.book = v["seq"].as_u64().map(|s| {
-                        if feed == "book" {
-                            BookMessage::Kraken(s)
-                        } else {
-                            BookMessage::Snapshot(s)
-                        }
-                    });
-                }
-                "trade" => {
-                    m.categories.push("trade");
-                    m.exchange_ms = v["time"].as_u64();
-                }
-                "trade_snapshot" => m.categories.push("trade"),
-                "ticker" => {
-                    if present(&v["markPrice"]) {
-                        m.categories.push("mark");
-                    }
-                    if present(&v["index"]) {
-                        m.categories.push("reference");
-                    }
-                    m.exchange_ms = v["time"].as_u64();
-                }
-                _ => {}
-            }
-        }
-        Venue::Binance => {
-            let d = v.get("data").unwrap_or(v);
-            if let Some(id) = d.get("lastUpdateId").and_then(Value::as_u64) {
-                m.kind = "snapshot".into();
-                m.categories.push("book");
-                m.book = Some(BookMessage::Snapshot(id));
-                m.exchange_ms = d["E"].as_u64();
-                return m;
-            }
-            m.exchange_ms = d["E"].as_u64();
-            let event = d.get("e").and_then(Value::as_str);
-            match event {
-                Some("depthUpdate") => {
-                    m.categories.push("book");
-                    if let (Some(first), Some(last), Some(parent)) =
-                        (d["U"].as_u64(), d["u"].as_u64(), d["pu"].as_u64())
-                    {
-                        m.book = Some(BookMessage::Binance {
-                            first,
-                            last,
-                            parent,
-                        });
-                    }
-                }
-                Some("aggTrade") => m.categories.push("trade"),
-                Some("markPriceUpdate") => {
-                    if present(&d["p"]) {
-                        m.categories.push("mark");
-                    }
-                    if present(&d["i"]) {
-                        m.categories.push("reference");
-                    }
-                }
-                Some("bookTicker") => m.categories.push("top_of_book"),
-                None if d.get("u").is_some_and(Value::is_u64)
-                    && d.get("s").is_some_and(Value::is_string) =>
-                {
-                    m.categories.push("top_of_book");
-                    m.kind = "bookTicker".into();
-                    return m;
-                }
-                _ => {}
-            }
-            m.kind = event.unwrap_or("unknown").into();
-        }
+    let d = v.get("data").unwrap_or(v);
+    if let Some(id) = d.get("lastUpdateId").and_then(Value::as_u64) {
+        m.kind = "snapshot".into();
+        m.categories.push("book");
+        m.book = Some(BookMessage::Snapshot(id));
+        m.exchange_ms = d["E"].as_u64();
+        return m;
     }
+    m.exchange_ms = d["E"].as_u64();
+    let event = d.get("e").and_then(Value::as_str);
+    match event {
+        Some("depthUpdate") => {
+            m.categories.push("book");
+            if let (Some(first), Some(last), Some(parent)) =
+                (d["U"].as_u64(), d["u"].as_u64(), d["pu"].as_u64())
+            {
+                m.book = Some(BookMessage::Binance {
+                    first,
+                    last,
+                    parent,
+                });
+            }
+        }
+        Some("aggTrade") => m.categories.push("trade"),
+        Some("markPriceUpdate") => {
+            if present(&d["p"]) {
+                m.categories.push("mark");
+            }
+            if present(&d["i"]) {
+                m.categories.push("reference");
+            }
+        }
+        Some("bookTicker") => m.categories.push("top_of_book"),
+        None if d.get("u").is_some_and(Value::is_u64)
+            && d.get("s").is_some_and(Value::is_string) =>
+        {
+            m.categories.push("top_of_book");
+            m.kind = "bookTicker".into();
+            return m;
+        }
+        _ => {}
+    }
+    m.kind = event.unwrap_or("unknown").into();
     m
 }
 
@@ -540,25 +498,10 @@ impl Analysis {
         match b {
             BookMessage::Snapshot(s) => {
                 self.book.snapshots += 1;
-                self.book_state = match self.venue {
-                    Venue::Binance => BookState::Kraken(s),
-                    Venue::Binance => BookState::Binance {
-                        last: s,
-                        bridged: false,
-                    },
+                self.book_state = BookState::Binance {
+                    last: s,
+                    bridged: false,
                 };
-            }
-            BookMessage::Kraken(s) => {
-                self.book.deltas += 1;
-                match self.book_state {
-                    BookState::Kraken(previous) => {
-                        if previous.checked_add(1) != Some(s) {
-                            self.gap(sequence, connection, previous + 1, s);
-                        }
-                        self.book_state = BookState::Kraken(s);
-                    }
-                    _ => self.book.before_snapshot += 1,
-                }
             }
             BookMessage::Binance {
                 first,

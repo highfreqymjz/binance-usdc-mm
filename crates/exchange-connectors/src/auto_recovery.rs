@@ -171,16 +171,13 @@ pub fn minimum_queries_per_cycle(binding: &Binding) -> u64 {
 }
 /// `minimum_queries_per_cycle` without the commission read.
 pub fn full_queries_without_commission(binding: &Binding) -> u64 {
-    if binding.venue == Venue::Binance {
-        12
-    } else {
-        10
-    }
+    let _ = binding;
+    12
 }
 /// Whether full cycles read the account's commission rate (Binance with a
 /// bound fee schedule).
 pub fn reads_commission(binding: &Binding) -> bool {
-    binding.venue == Venue::Binance && binding.contract.fee_schedule.is_some()
+    binding.contract.fee_schedule.is_some()
 }
 /// The `query` requests one light refresh sends (`Refresh::step`): account,
 /// positions, open orders and the mark.
@@ -575,7 +572,6 @@ impl Recovery {
                 });
                 let mut fills = history_facts::fills(binding, &self.fill_rows, &clients)?;
                 attribute_known_trades(binding, engine.state(), &mut fills)?;
-                history_facts::enrich_fees(binding, &mut fills, &self.cash_rows)?;
                 let extra = history_facts::cash(binding, &self.cash_rows)?;
                 let bound = engine.state().config.maximum_frame_facts;
                 if bound == 0 {
@@ -748,16 +744,14 @@ impl Recovery {
                 if self.read_rules {
                     queries.push((Query::Instruments, None));
                 }
-                if binding.venue == Venue::Binance {
-                    if self.config_updates_at_proof.is_none() {
-                        self.config_updates_at_proof = Some(config_updates(engine.state()));
-                    }
-                    queries.push((Query::AccountConfig, None));
-                    queries.push((Query::SymbolConfig, None));
-                    // Without a schedule the fee gate already withholds quotes.
-                    if binding.contract.fee_schedule.is_some() && self.read_commission {
-                        queries.push((Query::Commission, None));
-                    }
+                if self.config_updates_at_proof.is_none() {
+                    self.config_updates_at_proof = Some(config_updates(engine.state()));
+                }
+                queries.push((Query::AccountConfig, None));
+                queries.push((Query::SymbolConfig, None));
+                // Without a schedule the fee gate already withholds quotes.
+                if binding.contract.fee_schedule.is_some() && self.read_commission {
+                    queries.push((Query::Commission, None));
                 }
                 if !read_wave(engine, binding, io, &queries, &mut self.proof, |_| false)? {
                     return Ok(());
@@ -773,29 +767,27 @@ impl Recovery {
                     self.hashes.push(crate::hash(&r.body));
                     at += 1;
                 }
-                if binding.venue == Venue::Binance {
-                    let account = answered(&self.proof, at)?;
-                    let symbol = answered(&self.proof, at + 1)?;
-                    self.hashes.extend(crate::account::binance_mode(
-                        binding,
-                        &account.body,
-                        &symbol.body,
-                    )?);
-                    self.account_config = Some(account.clone());
-                    at += 2;
-                    if binding.contract.fee_schedule.is_some() && self.read_commission {
-                        let r = answered(&self.proof, at)?;
-                        let schedule = binding
-                            .contract
-                            .fee_schedule
-                            .as_ref()
-                            .ok_or("fee schedule absent")?;
-                        crate::fees::check_schedule(
-                            schedule,
-                            crate::fees::binance_commission(binding, &r.body)?,
-                        )?;
-                        self.hashes.push(crate::hash(&r.body));
-                    }
+                let account = answered(&self.proof, at)?;
+                let symbol = answered(&self.proof, at + 1)?;
+                self.hashes.extend(crate::account::binance_mode(
+                    binding,
+                    &account.body,
+                    &symbol.body,
+                )?);
+                self.account_config = Some(account.clone());
+                at += 2;
+                if binding.contract.fee_schedule.is_some() && self.read_commission {
+                    let r = answered(&self.proof, at)?;
+                    let schedule = binding
+                        .contract
+                        .fee_schedule
+                        .as_ref()
+                        .ok_or("fee schedule absent")?;
+                    crate::fees::check_schedule(
+                        schedule,
+                        crate::fees::binance_commission(binding, &r.body)?,
+                    )?;
+                    self.hashes.push(crate::hash(&r.body));
                 }
                 self.stage = Stage::AccountBefore;
             }
@@ -1553,16 +1545,12 @@ const LOOKUP_REJECTED: &str = crate::service::QUERY_REJECTED;
 /// Binance history is filtered by order creation time, so a managed order
 /// created before the window is absent from it. Query such orders one by one
 /// when the core still needs their state: bounded by live/pending orders.
-/// Kraken order history is per event and already covers the window.
 fn lookup_candidates(
     binding: &Binding,
     state: &mm_core::engine::State,
     window: &[crate::private::Order],
     active: &[crate::private::Order],
 ) -> Result<Vec<String>> {
-    if binding.venue != Venue::Binance {
-        return Ok(vec![]);
-    }
     let seen: BTreeSet<_> = window
         .iter()
         .chain(active)
@@ -1628,7 +1616,7 @@ mod tests {
     fn fixture(name: &str) -> (Binding, State) {
         let raw = match name {
             "binance" => include_str!("../../../examples/binance-service.json"),
-            _ => include_str!("../../../archive/kraken/examples/kraken-service.json"),
+            _ => include_str!("../../../examples/binance-service.json"),
         };
         let v: Value = serde_json::from_str(raw).unwrap();
         let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
@@ -1680,10 +1668,10 @@ mod tests {
             got,
             vec![binding.client_id(3).unwrap(), binding.client_id(4).unwrap()]
         );
-        let (kraken, mut kstate) = fixture("kraken");
+        let (binance2, mut kstate) = fixture("binance");
         kstate.orders.insert(3, managed(false, Pending::None));
         assert!(
-            lookup_candidates(&kraken, &kstate, &[], &[])
+            lookup_candidates(&binance2, &kstate, &[], &[])
                 .unwrap()
                 .is_empty()
         );
@@ -1757,27 +1745,6 @@ mod tests {
         assert!(history_since(binding.venue, &policy, &state, 1_009 * day - OVERLAP_MS).is_err());
         let err = history_since(binding.venue, &policy, &state, 1_200 * day).unwrap_err();
         assert!(err.contains("retention gap"), "{err}");
-        // Kraken: no venue limit, but the operator retained bound still applies.
-        let (kraken, mut kstate) = fixture("kraken");
-        kstate
-            .source_sequences
-            .insert(CHECKPOINT_SOURCE.into(), (1_009 * day, crate::hash(b"c")));
-        assert!(history_since(kraken.venue, &policy, &kstate, 1_200 * day).is_ok());
-        let late = Policy {
-            retained_since_ms: 1_100 * day,
-            inception_ms: 1_100 * day,
-            ..policy.clone()
-        };
-        // A watermark older than a re-baselined inception clamps to inception.
-        assert_eq!(
-            history_since(kraken.venue, &late, &kstate, 1_200 * day).unwrap(),
-            1_100 * day
-        );
-        let strict = Policy {
-            retained_since_ms: 1_100 * day,
-            ..policy
-        };
-        assert!(history_since(kraken.venue, &strict, &kstate, 1_200 * day).is_err());
     }
 }
 
@@ -1794,7 +1761,7 @@ mod venue_close_tests {
 
     fn engine(dir: &std::path::Path, pending: Pending) -> (Binding, Engine) {
         let v: Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
         let mut state = State::new(serde_json::from_value(v["core"].clone()).unwrap()).unwrap();
         let mut order = Order::new(1, 1000).unwrap();

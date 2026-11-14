@@ -12,7 +12,7 @@
 //! - Binance error codes: <https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code>
 //! - Binance new/modify/cancel order: <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order>,
 //!   `.../Modify-Order`, `.../Cancel-Order`
-use crate::{Venue, decimal, execution::Binding, hash, private::Order, rest::Response};
+use crate::{execution::Binding, hash, private::Order, rest::Response};
 use mm_core::joint::control::Action;
 use serde_json::Value;
 
@@ -41,55 +41,6 @@ pub enum Verdict {
     /// Everything else. Never retried, never released.
     Unknown(String),
 }
-
-/// Kraken `sendStatus.status` values documented as "the order was not placed".
-/// `clientOrderIdAlreadyExist` is deliberately absent: the id may belong to an
-/// earlier delivery of this same command. Enum members the page lists without
-/// a description are absent as well.
-const KRAKEN_NOT_PLACED: &[&str] = &[
-    "invalidOrderType",
-    "invalidSide",
-    "invalidSize",
-    "invalidPrice",
-    "insufficientAvailableFunds",
-    "selfFill",
-    "tooManySmallOrders",
-    "maxPositionViolation",
-    "marketSuspended",
-    "marketInactive",
-    "clientOrderIdTooLong",
-    "clientOrderIdTooBig",
-    "outsidePriceCollar",
-    "postWouldExecute",
-    "iocWouldNotExecute",
-    "wouldCauseLiquidation",
-    "wouldNotReducePosition",
-    "makerProtectionOrderLimitExceeded",
-    "wouldProcessAfterSpecifiedTime",
-    "invalidDomainConfiguration",
-    "marketIsCancelOnly",
-];
-/// Kraken `editStatus.status` refusals that leave the order as it was.
-/// Absent on purpose: `filled` and `orderForEdit*` (the order is not what we
-/// think), `postWouldExecute` (the page says the order "is cancelled") and
-/// `iocWouldNotExecute` (the rest was "removed from the book").
-const KRAKEN_NOT_EDITED: &[&str] = &[
-    "invalidSize",
-    "invalidPrice",
-    "insufficientAvailableFunds",
-    "makerProtectionOrderLimitExceeded",
-    "selfFill",
-    "tooManySmallOrders",
-    "outsidePriceCollar",
-    "wouldNotReducePosition",
-    "editAlreadyHeld",
-    "marketIsCancelOnly",
-];
-/// Kraken top-level `error` values that refuse the request before any order
-/// processing. Only the rate limit is documented as such
-/// (<https://docs.kraken.com/api/docs/guides/futures-rate-limits>); the other
-/// enum members have no description and stay unknown.
-const KRAKEN_REQUEST_REFUSED: &[&str] = &["apiLimitExceeded"];
 
 /// Binance codes that mean "this request was refused", valid for any write.
 /// -1003/-1015 rate limits, -1021 timestamp outside recvWindow, -1102/-1111
@@ -124,11 +75,9 @@ const BINANCE_NOT_AMENDED: &[i64] = &[
 const BINANCE_THROTTLED: i64 = -1008;
 
 /// Refusals of a reduce-only order that say it would not reduce the venue's
-/// position: the venue's inventory is not the ledger's. Kraken
-/// `wouldNotReducePosition`; Binance -2022 ReduceOnly rejected, -2024 position
+/// position: the venue's inventory is not the ledger's. Binance -2022 ReduceOnly rejected, -2024 position
 /// not sufficient, -4118 reduce-only margin check failed.
 const NOT_REDUCING: &[&str] = &[
-    "kraken:sendStatus:wouldNotReducePosition",
     "binance:-2022",
     "binance:-2024",
     "binance:-4118",
@@ -192,6 +141,7 @@ mod tests {
     //! Bodies are the official examples (send/edit/cancel order pages, the
     //! Binance error-code and order pages) with our instrument, client id,
     //! price and quantity substituted.
+    use crate::Venue;
     use super::*;
     use crate::execution::outcome_tests::{POST, binding};
     use serde_json::json;
@@ -207,8 +157,7 @@ mod tests {
         let b = binding(venue);
         for (name, op, status, body, want) in cases {
             let response = Response {
-                continuation_token: None,
-                complete: true,
+                    complete: true,
                 status: *status,
                 body: serde_json::to_vec(body).unwrap(),
                 retry_after_seconds: None,

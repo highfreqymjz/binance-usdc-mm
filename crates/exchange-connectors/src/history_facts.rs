@@ -1,6 +1,6 @@
 //! Exact history-to-core facts. Unknown cash types/currencies remain gaps.
 use crate::{
-    Result, Venue, decimal,
+    Result, decimal,
     execution::Binding,
     hash,
     private::{Fill, Order, PrivateEvidence},
@@ -14,9 +14,6 @@ fn text(v: &Value) -> Result<String> {
         _ => Err("missing history identifier".into()),
     }
 }
-fn money(v: &Value, scale: u8) -> Result<i128> {
-    mm_core::wide_atoms(&text(v)?, scale)
-}
 pub fn fills(
     binding: &Binding,
     rows: &[Value],
@@ -27,7 +24,7 @@ pub fn fills(
     let raw = serde_json::to_vec(rows).map_err(|e| e.to_string())?;
     let evidence_hash = hash(&raw);
     for row in rows {
-        let fill = if binding.venue == Venue::Binance {
+        let fill = {
             if row["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
                 return Err("foreign historical trade".into());
             }
@@ -57,32 +54,6 @@ pub fn fills(
                 event_ms: row["time"].as_u64().ok_or("missing trade time")?,
                 evidence_hash: evidence_hash.clone(),
             }
-        } else {
-            let e = &row["event"]["execution"]["execution"];
-            let o = &e["order"];
-            if o["tradeable"].as_str() != Some(&binding.contract.identity.instrument) {
-                return Err("foreign Kraken execution".into());
-            }
-            // History lacks an explicit fee currency. Preserve unknown until
-            // matching private/account-log evidence proves the settlement unit.
-            Fill {
-                external_id: text(&e["uid"])?,
-                client_id: o["clientId"].as_str().map(str::to_owned),
-                exchange_order_id: text(&o["uid"])?,
-                symbol: binding.contract.identity.instrument.clone(),
-                side: match o["direction"].as_str() {
-                    Some("Buy") => 1,
-                    Some("Sell") => -1,
-                    _ => return Err("unknown historical direction".into()),
-                },
-                quantity: decimal(&e["quantity"], scale.quantity_decimals)?,
-                price: decimal(&e["price"], scale.price_decimals)?,
-                fee: None,
-                fee_residual: 0,
-                fee_currency: None,
-                event_ms: e["timestamp"].as_u64().ok_or("missing execution time")?,
-                evidence_hash: evidence_hash.clone(),
-            }
         };
         if fill.quantity <= 0 || fill.price <= 0 {
             return Err("invalid history trade amount".into());
@@ -99,99 +70,13 @@ pub fn fills(
 }
 pub fn orders(binding: &Binding, rows: &[Value]) -> Result<Vec<Order>> {
     let mut out = std::collections::BTreeMap::new();
-    // Kraken placements the venue refused. Kept apart so a refused duplicate
-    // never shadows the live order that owns the same client id.
-    let mut rejected = std::collections::BTreeMap::new();
     for row in rows {
-        if binding.venue == Venue::Binance {
-            let parsed = crate::reconcile::order_status(
-                binding,
-                &serde_json::to_vec(row).map_err(|e| e.to_string())?,
-            )?;
-            for o in parsed {
-                out.insert(o.exchange_order_id.clone(), o);
-            }
-        } else {
-            let event = row["event"]
-                .as_object()
-                .ok_or("missing history order event")?;
-            if event.len() != 1 {
-                return Err("ambiguous order history event".into());
-            }
-            let (kind, body) = event.iter().next().ok_or("empty order event")?;
-            // Variants per <https://docs.kraken.com/api-reference/account-history/get-order-events>.
-            let (o, terminal) = match kind.as_str() {
-                "OrderPlaced" | "OrderUpdated" | "OrderEdited" => {
-                    (body.get("newOrder").or_else(|| body.get("order")), false)
-                }
-                "OrderCancelled" | "OrderCanceled" | "OrderFilled" | "OrderFullyFilled" => {
-                    (body.get("newOrder").or_else(|| body.get("order")), true)
-                }
-                // Never on the book: terminal with whatever it filled.
-                "OrderRejected" => (body.get("order"), true),
-                // A refused edit changes nothing; later rows carry the order.
-                "OrderEditRejected" => {
-                    let old = body.get("oldOrder").ok_or("missing historical order")?;
-                    if old["tradeable"].as_str() != Some(&binding.contract.identity.instrument) {
-                        return Err("foreign historical order".into());
-                    }
-                    continue;
-                }
-                // A cancel or edit aimed at an id the venue did not hold. It
-                // carries no order and proves nothing about our orders.
-                "OrderNotFound" => {
-                    if body["orderId"].as_str().is_none_or(str::is_empty) {
-                        return Err("malformed order-not-found event".into());
-                    }
-                    continue;
-                }
-                _ => return Err(format!("unsupported historical order event:{kind}")),
-            };
-            let o = o.ok_or("missing historical order")?;
-            if o["tradeable"].as_str() != Some(&binding.contract.identity.instrument) {
-                return Err("foreign historical order".into());
-            }
-            let id = text(&o["uid"])?;
-            let order = Order {
-                client_id: o["clientId"].as_str().map(str::to_owned),
-                exchange_order_id: id.clone(),
-                symbol: binding.contract.identity.instrument.clone(),
-                price: if o["limitPrice"].is_null() {
-                    None
-                } else {
-                    Some(decimal(
-                        &o["limitPrice"],
-                        binding.contract.units().price_decimals,
-                    )?)
-                },
-                side: match o["direction"].as_str() {
-                    Some("Buy") => 1,
-                    Some("Sell") => -1,
-                    _ => return Err("invalid historical order side".into()),
-                },
-                total: decimal(&o["quantity"], binding.contract.units().quantity_decimals)?,
-                filled: decimal(&o["filled"], binding.contract.units().quantity_decimals)?,
-                terminal,
-                evidence_hash: hash(
-                    serde_json::to_string(row)
-                        .map_err(|e| e.to_string())?
-                        .as_bytes(),
-                ),
-            };
-            if kind == "OrderRejected" {
-                rejected.insert(id, order);
-            } else {
-                out.insert(id, order);
-            }
-        }
-    }
-    for (id, order) in rejected {
-        let shadowed = out.contains_key(&id)
-            || out
-                .values()
-                .any(|o: &Order| o.client_id.is_some() && o.client_id == order.client_id);
-        if !shadowed {
-            out.insert(id, order);
+        let parsed = crate::reconcile::order_status(
+            binding,
+            &serde_json::to_vec(row).map_err(|e| e.to_string())?,
+        )?;
+        for order in parsed {
+            out.insert(order.exchange_order_id.clone(), order);
         }
     }
     Ok(out.into_values().collect())
@@ -260,288 +145,31 @@ pub fn binance_income_class(kind: &str) -> Option<IncomeClass> {
 pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
     let mut out = Vec::new();
     for row in rows {
-        let (id, delta, residual, capital) = if binding.venue == Venue::Binance {
-            let kind = row["incomeType"].as_str().ok_or("missing cash type")?;
-            let class =
-                binance_income_class(kind).ok_or(format!("unsupported income type:{kind}"))?;
-            // Single-asset mode (proven by `account::binance_mode`): each
-            // asset has its own wallet, and only the settlement asset's is
-            // compared with the ledger. A row of another asset moves another
-            // wallet. (A conversion that moves this one, e.g. AUTO_EXCHANGE,
-            // has its own row in this asset.)
-            if row["asset"].as_str() != Some(&binding.contract.identity.settlement_currency) {
-                continue;
+        let kind = row["incomeType"].as_str().ok_or("missing cash type")?;
+        let class = binance_income_class(kind).ok_or(format!("unsupported income type:{kind}"))?;
+        if row["asset"].as_str() != Some(&binding.contract.identity.settlement_currency) {
+            continue;
+        }
+        let symbol = row["symbol"].as_str().unwrap_or("");
+        let ours = symbol.is_empty() || symbol == binding.contract.identity.instrument;
+        match class {
+            IncomeClass::FromTrades | IncomeClass::ContractCash if !ours => {
+                return Err(format!("{kind} of another symbol in a dedicated account"));
             }
-            let symbol = row["symbol"].as_str().unwrap_or("");
-            let ours = symbol.is_empty() || symbol == binding.contract.identity.instrument;
-            match class {
-                IncomeClass::FromTrades | IncomeClass::ContractCash if !ours => {
-                    return Err(format!("{kind} of another symbol in a dedicated account"));
-                }
-                IncomeClass::FromTrades => continue,
-                IncomeClass::ContractCash | IncomeClass::WalletCash | IncomeClass::Capital => {}
-            }
-            // Income is reported to 8 decimals; finer than the money unit it
-            // is booked rounded, with the exact residual kept.
-            let (delta, residual) = mm_core::rounded_atoms(
-                &text(&row["income"])?,
-                binding.contract.money_decimals,
-            )?;
-            (
-                format!("income:{kind}:{}", text(&row["tranId"])?),
-                delta,
-                residual,
-                class == IncomeClass::Capital,
-            )
-        } else {
-            if row["asset"].as_str() != Some(&binding.contract.identity.settlement_currency) {
-                return Err("nonsettlement account log currency".into());
-            }
-            let kind = row["info"].as_str().ok_or("missing account-log type")?;
-            if matches!(kind, "futures trade" | "funding rate change") {
-                let delta = money(&row["realized_funding"], binding.contract.money_decimals)?;
-                out.push(Fact::Cash {
-                    id: format!("kraken:account-log:{}:funding", text(&row["id"])?),
-                    delta,
-                    residual: 0,
-                    capital: false,
-                });
-                continue;
-            }
-            match kind {
-                "futures trade" => continue,
-                "deposit"
-                | "withdrawal"
-                | "transfer"
-                | "admin transfer"
-                | "subaccount transfer"
-                | "fee credit" => {}
-                _ => return Err(format!("unsupported account-log cash type:{kind}")),
-            }
-            (
-                format!("account-log:{}", text(&row["id"])?),
-                money(&row["new_balance"], binding.contract.money_decimals)?
-                    .checked_sub(money(&row["old_balance"], binding.contract.money_decimals)?)
-                    .ok_or("cash delta overflow")?,
-                0,
-                // Moves capital; a fee credit is a trading result.
-                kind != "fee credit",
-            )
-        };
+            IncomeClass::FromTrades => continue,
+            IncomeClass::ContractCash | IncomeClass::WalletCash | IncomeClass::Capital => {}
+        }
+        let (delta, residual) = mm_core::rounded_atoms(
+            &text(&row["income"])? ,
+            binding.contract.money_decimals,
+        )?;
+        let id = format!("income:{kind}:{}", text(&row["tranId"])?);
         out.push(Fact::Cash {
-            id: format!("{}:{id}", binding.venue.name()),
+            id: format!("{}:{id}", binding.contract.identity.venue),
             delta,
             residual,
-            capital,
+            capital: class == IncomeClass::Capital,
         });
     }
     Ok(out)
-}
-
-pub fn enrich_fees(
-    binding: &Binding,
-    evidence: &mut PrivateEvidence,
-    cash_rows: &[Value],
-) -> Result<()> {
-    if binding.venue != Venue::Binance {
-        return Ok(());
-    }
-    let mut fees = std::collections::BTreeMap::new();
-    for row in cash_rows {
-        if row["info"] == "futures trade"
-            && row["asset"].as_str() == Some(&binding.contract.identity.settlement_currency)
-            && !row["execution"].is_null()
-        {
-            if row["contract"]
-                .as_str()
-                .is_some_and(|s| s != binding.contract.identity.instrument)
-            {
-                return Err("foreign fee log contract".into());
-            }
-            let id = text(&row["execution"])?;
-            // Rounded like the private stream's fee, so both report the
-            // same booked fee and residual for one execution.
-            let fee = crate::private::fee(&row["fee"], binding.contract.money_decimals)?;
-            if fees.insert(id, fee).is_some() {
-                return Err("ambiguous duplicate fee log execution".into());
-            }
-        }
-    }
-    for fill in &mut evidence.fills {
-        if let Some((fee, residual)) = fees.get(&fill.external_id) {
-            fill.fee = *fee;
-            fill.fee_residual = *residual;
-            fill.fee_currency = Some(binding.contract.identity.settlement_currency.clone());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod order_event_tests {
-    //! Kraken order-history events, schema from
-    //! <https://docs.kraken.com/api-reference/account-history/get-order-events>.
-    //! `reason` and `orderError` are free strings there and are not interpreted.
-    use super::*;
-    use crate::execution::outcome_tests::{
-        POST, attempted, binding, needs_recovery, poll, post, status,
-    };
-    use mm_core::engine::{CommandStatus, Event};
-    use serde_json::json;
-
-    fn order(uid: &str, client: &str) -> Value {
-        json!({"uid":uid,"accountUid":"3c90c3cc-0d44-4b50-8888-8dd25736052a","tradeable":"PF_XBTUSD",
-            "direction":"Buy","quantity":"0.001","filled":"0","timestamp":1604937694000u64,
-            "limitPrice":"49.5","orderType":"Post","clientId":client,"reduceOnly":false,
-            "lastUpdateTimestamp":1604937694000u64})
-    }
-    fn row(event: Value) -> Value {
-        json!({"uid":"e1","timestamp":1604937694000u64,"event":event})
-    }
-
-    /// Review P10 (wealth): Kraken account-log transfers are capital, a
-    /// fee credit is a trading result.
-    #[test]
-    fn kraken_transfers_are_capital_and_fee_credits_are_not() {
-        let b = binding(Venue::Binance);
-        let currency = b.contract.identity.settlement_currency.clone();
-        for (info, capital) in [
-            ("deposit", true),
-            ("withdrawal", true),
-            ("transfer", true),
-            ("admin transfer", true),
-            ("subaccount transfer", true),
-            ("fee credit", false),
-        ] {
-            let row = json!({"id": 7, "info": info, "asset": currency,
-                "old_balance": "10", "new_balance": "12"});
-            match &cash(&b, &[row]).unwrap()[..] {
-                [Fact::Cash { capital: c, .. }] => assert_eq!(*c, capital, "{info}"),
-                other => panic!("{info}: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn rejected_placement_is_a_terminal_fact_not_a_recovery_error() {
-        let b = binding(Venue::Binance);
-        let client = b.client_id(POST).unwrap();
-        let rows = [row(
-            json!({"OrderRejected":{"order":order("u-rejected", &client),
-            "reason":"synthetic","orderError":"synthetic"}}),
-        )];
-        let orders = orders(&b, &rows).unwrap();
-        assert_eq!(orders.len(), 1);
-        assert_eq!(
-            (
-                orders[0].client_id.as_deref(),
-                orders[0].total,
-                orders[0].filled,
-                orders[0].terminal
-            ),
-            (Some(client.as_str()), 1, 0, true)
-        );
-    }
-
-    #[test]
-    fn rejected_placement_in_history_resolves_an_unknown_post() {
-        let (_dir, mut engine, b) = attempted(Venue::Binance, post);
-        poll(&mut engine, &b, Err("timed out".into()), true);
-        assert_eq!(status(&engine), CommandStatus::Unknown);
-        let rows = [row(
-            json!({"OrderRejected":{"order":order("u-rejected", &b.client_id(POST).unwrap()),
-            "reason":"synthetic","orderError":"synthetic"}}),
-        )];
-        let orders = orders(&b, &rows).unwrap();
-        let now = engine.state().clock_ns;
-        let receipt = crate::reconcile::receipt(&b, engine.state(), POST, &orders[0], now).unwrap();
-        engine.apply(Event::Receipt(receipt)).unwrap();
-        assert_eq!(engine.state().orders[&POST].order.remaining_bound(), 0);
-        let snapshot = crate::reconcile::snapshot(
-            &b,
-            engine.state(),
-            crate::reconcile::Coverage {
-                started_ns: now,
-                completed_ns: now,
-                private_watermarks: std::collections::BTreeMap::from([("private/test".into(), 1)]),
-                fills_complete: true,
-                cash_complete: true,
-                orders_complete: true,
-                equivalent_cash: engine.state().ledger.cash_product_atoms,
-                equivalent_cash_tolerance: 0,
-                position: 0,
-                evidence_hashes: vec!["a".repeat(64)],
-            },
-            &orders,
-        )
-        .unwrap();
-        engine
-            .apply(Event::Reconciliation(Box::new(snapshot)))
-            .unwrap();
-        assert_eq!(
-            engine.state().recovery.as_ref().unwrap().issues,
-            Vec::<String>::new()
-        );
-        assert!(!needs_recovery(&engine));
-    }
-
-    #[test]
-    fn not_found_and_rejected_edit_leave_the_order_as_last_reported() {
-        let b = binding(Venue::Binance);
-        let client = b.client_id(POST).unwrap();
-        let live = order("u-live", &client);
-        let mut attempted = live.clone();
-        attempted["limitPrice"] = json!("50.0");
-        let rows = [
-            row(
-                json!({"OrderPlaced":{"order":live,"reason":"new_placed_order_by_user","reducedQuantity":""}}),
-            ),
-            row(
-                json!({"OrderNotFound":{"accountUid":"3c90c3cc-0d44-4b50-8888-8dd25736052a",
-                "orderId":"Uuid(uuid=2ceb1d31-f619-457b-870c-fd4ddbb10d45)"}}),
-            ),
-            row(
-                json!({"OrderEditRejected":{"oldOrder":order("u-live", &client),
-                "attemptedOrder":attempted,"orderError":"synthetic"}}),
-            ),
-        ];
-        let orders = orders(&b, &rows).unwrap();
-        assert_eq!(orders.len(), 1);
-        assert_eq!(
-            (
-                orders[0].exchange_order_id.as_str(),
-                orders[0].price,
-                orders[0].terminal
-            ),
-            ("u-live", Some(495), false)
-        );
-    }
-
-    #[test]
-    fn rejected_duplicate_does_not_shadow_the_live_order_with_the_same_client_id() {
-        let b = binding(Venue::Binance);
-        let client = b.client_id(POST).unwrap();
-        let rows = [
-            row(
-                json!({"OrderPlaced":{"order":order("u-live", &client),"reason":"new_placed_order_by_user","reducedQuantity":""}}),
-            ),
-            row(
-                json!({"OrderRejected":{"order":order("u-duplicate", &client),
-                "reason":"synthetic","orderError":"synthetic"}}),
-            ),
-        ];
-        let orders = orders(&b, &rows).unwrap();
-        assert_eq!(orders.len(), 1);
-        assert_eq!(
-            (orders[0].exchange_order_id.as_str(), orders[0].terminal),
-            ("u-live", false)
-        );
-    }
-
-    #[test]
-    fn undocumented_event_still_stops_recovery() {
-        let b = binding(Venue::Binance);
-        let rows = [row(json!({"OrderTeleported":{"order":order("u", "c")}}))];
-        assert!(orders(&b, &rows).is_err());
-    }
 }

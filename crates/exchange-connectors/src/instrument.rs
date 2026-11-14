@@ -1,14 +1,12 @@
 //! Discovery verifies supplied exact contract rules; account margin/fee rules
 //! are deliberately not inferred from public instrument metadata.
-use crate::{Result, Venue, decimal, execution::Binding};
-use serde_json::Value;
+use crate::{Result, execution::Binding};
 /// `validate`, and the kernel's `maximum_orders` (concurrent nonterminal
 /// orders) within the venue's per-symbol open-order limit (Binance
-/// MAX_NUM_ORDERS; Kraken lists none). Recovery runs this at every start.
+/// MAX_NUM_ORDERS is none). Recovery runs this at every start.
 pub fn validate_orders(binding: &Binding, raw: &[u8], maximum_orders: usize) -> Result<()> {
     validate(binding, raw)?;
-    if binding.venue == Venue::Binance {
-        let c = &binding.contract;
+    let c = &binding.contract;
         let spec = crate::protocol::metadata::compile(
             raw,
             &c.identity.instrument,
@@ -21,14 +19,12 @@ pub fn validate_orders(binding: &Binding, raw: &[u8], maximum_orders: usize) -> 
                 "maximum_orders {maximum_orders} exceeds Binance MAX_NUM_ORDERS {limit}"
             ));
         }
-    }
     Ok(())
 }
 pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
     binding.validate()?;
     let c = &binding.contract;
-    if binding.venue == Venue::Binance {
-        let spec = crate::protocol::metadata::compile(
+    let spec = crate::protocol::metadata::compile(
             raw,
             &c.identity.instrument,
             c.identity.rules_version,
@@ -69,45 +65,5 @@ pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
         if spec.percent_price != c.price_band {
             return Err("Binance PERCENT_PRICE differs from the bound price band".into());
         }
-        return Ok(());
-    }
-    if c.price_band.is_some() {
-        return Err("Kraken contracts carry no price band".into());
-    }
-    let v: Value = serde_json::from_slice(raw).map_err(|_| "invalid instrument response")?;
-    let mut found = v["instruments"]
-        .as_array()
-        .ok_or("missing instruments")?
-        .iter()
-        .filter(|i| i["symbol"].as_str() == Some(&c.identity.instrument));
-    let i = found.next().ok_or("instrument not listed")?;
-    if found.next().is_some()
-        || i["tradeable"] != true
-        || i["type"] != "flexible_futures"
-        || i["isExpired"] == true
-        || i["suspended"] == true
-    {
-        return Err("unsupported or inactive Kraken linear perpetual".into());
-    }
-    if decimal(&i["tickSize"], c.units().price_decimals)? != c.units().tick {
-        return Err("Kraken tick differs from bound units".into());
-    }
-    let precision = i["contractValueTradePrecision"]
-        .as_u64()
-        .ok_or("missing Kraken trade precision")?;
-    let decimals = u64::from(c.units().quantity_decimals);
-    if precision > decimals
-        || decimals - precision > 18
-        || c.units().lot != 10i64.pow((decimals - precision) as u32)
-    {
-        return Err("Kraken quantity grid mismatch".into());
-    }
-    // Compare rational multiplier without float conversion or truncation.
-    let multiplier = decimal(&i["contractSize"], 18)?;
-    if i128::from(multiplier).checked_mul(c.multiplier_denominator)
-        != c.multiplier_numerator.checked_mul(10i128.pow(18))
-    {
-        return Err("Kraken contract multiplier mismatch".into());
-    }
     Ok(())
 }

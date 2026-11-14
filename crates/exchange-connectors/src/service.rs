@@ -1,6 +1,6 @@
 //! Budgeted reads and deadman writes share the order WAL and fencing authority.
 use crate::{
-    Result, Venue,
+    Result,
     auth::Credentials,
     execution::{Binding, DispatchOptions, WireRequest},
     hash,
@@ -625,7 +625,7 @@ mod async_tests {
     #[test]
     fn pending_read_poll_is_nonblocking_and_does_not_admit_again() {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -744,7 +744,7 @@ mod async_tests {
     #[test]
     fn a_staged_read_starts_only_after_its_attempt_is_on_disk() {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wal");
@@ -785,8 +785,7 @@ mod async_tests {
                     .unwrap()
                     .len();
                 let _ = sender.send(Ok(Response {
-                    continuation_token: None,
-                    complete: rows == durable_before + 1,
+                            complete: rows == durable_before + 1,
                     status: 200,
                     body: vec![],
                     retry_after_seconds: None,

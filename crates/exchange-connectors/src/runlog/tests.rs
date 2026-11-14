@@ -194,7 +194,7 @@ fn worker_disconnect_and_halt_reasons_map_to_codes() {
             Reason::SubscriptionRejected,
         ),
         ("Binance snapshot unavailable", Reason::SnapshotUnavailable),
-        ("Kraken book snapshot timeout", Reason::SnapshotUnavailable),
+        ("Binance book snapshot timeout", Reason::SnapshotUnavailable),
         (
             "public subscription withdrawn",
             Reason::SubscriptionRejected,
@@ -539,7 +539,7 @@ fn latency_windows_report_ingress_batches_and_wal_commits() {
 struct Flaky;
 impl crate::ExecutionAdapter for Flaky {
     fn key(&self) -> &str {
-        "kraken"
+        "binance"
     }
     fn run_stream(
         &self,
@@ -591,7 +591,7 @@ impl crate::ExecutionAdapter for Flaky {
 #[test]
 fn daemon_reconnect_and_trip_produce_reason_coded_records() {
     let mut v: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../examples/binance-service.json")).unwrap();
     let t = tempfile::tempdir().unwrap();
     let logs = t.path().join("runlog");
     v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
@@ -601,7 +601,7 @@ fn daemon_reconnect_and_trip_produce_reason_coded_records() {
     v["runlog"] = serde_json::json!({ "directory": logs });
     let config: crate::daemon::ConfigFile = serde_json::from_value(v).unwrap();
     let mut registry = crate::registry::AdapterRegistry::new();
-    registry.register("kraken".into(), Box::new(Flaky));
+    registry.register("binance".into(), Box::new(Flaky));
     let report = crate::daemon::run_with(config, false, None, None, Arc::new(registry)).unwrap();
     assert_eq!(report.records, 3);
 
@@ -645,7 +645,7 @@ fn daemon_reconnect_and_trip_produce_reason_coded_records() {
 #[test]
 fn model_outage_is_a_named_gate_and_in_the_summary() {
     let raw: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../archive/kraken/examples/kraken-service.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../examples/binance-service.json")).unwrap();
     let mut state =
         mm_core::engine::State::new(serde_json::from_value(raw["core"].clone()).unwrap()).unwrap();
     // A fresh state is reconciliation-halted; look past that for this check.

@@ -43,7 +43,7 @@ pub struct Contract {
     /// The venue's price band around the official mark (Binance
     /// `PERCENT_PRICE`), checked by the kernel before a post or amend is
     /// sent (`engine::PriceBandGate`). `None` where the venue has none
-    /// (Kraken); then it is not serialized, so contracts without it keep
+    /// a venue); then it is not serialized, so contracts without it keep
     /// their fingerprints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_band: Option<crate::rules::PriceBand>,
@@ -206,13 +206,12 @@ pub fn ratio_ceil(value: i128, numerator: i128, denominator: i128) -> Result<i12
 /// Fee rates are exact integers in units of 1/1000 bp: rate = value / 10^7.
 /// 1.75 bp is 1750, -0.3 bp is -300.
 pub const FEE_RATE_DENOMINATOR: i128 = 10_000_000;
-const MILLIBP_PER_BP: i64 = 1_000;
-const MAXIMUM_FEE_MILLIBP: i64 = 10_000 * MILLIBP_PER_BP;
+const MAXIMUM_FEE_MILLIBP: i64 = 10_000_000;
 
 /// 版本化交易所费率表，绑定产品/账户、来源、有效期与费用舍入。
 /// 到期/规则冲突时禁止据此新增风险，取消与安全退出继续可用。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "FeeScheduleWire")]
+#[serde(deny_unknown_fields)]
 pub struct FeeSchedule {
     /// 交易所标识。
     pub venue: String,
@@ -240,54 +239,6 @@ pub struct FeeSchedule {
     pub rounding_scale: u8,
 }
 
-/// Wire form. Each rate is given exactly once: `*_fee_millibp`, or the legacy
-/// whole-basis-point `*_fee_bp` written before fractional tiers were supported.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FeeScheduleWire {
-    venue: String,
-    instrument: String,
-    account: String,
-    source: String,
-    version: u64,
-    effective_ms: u64,
-    expires_ms: Option<u64>,
-    maker_fee_millibp: Option<i64>,
-    taker_fee_millibp: Option<i64>,
-    maker_fee_bp: Option<i64>,
-    taker_fee_bp: Option<i64>,
-    fee_currency: String,
-    eligible: bool,
-    rounding_scale: u8,
-}
-fn wire_rate(millibp: Option<i64>, legacy_bp: Option<i64>) -> Result<i64> {
-    match (millibp, legacy_bp) {
-        (Some(rate), None) => Ok(rate),
-        (None, Some(bp)) => bp
-            .checked_mul(MILLIBP_PER_BP)
-            .ok_or_else(|| "legacy basis-point fee rate overflow".into()),
-        _ => Err("fee rate must be given exactly once, in millibp or legacy bp".into()),
-    }
-}
-impl TryFrom<FeeScheduleWire> for FeeSchedule {
-    type Error = String;
-    fn try_from(wire: FeeScheduleWire) -> Result<Self> {
-        Ok(Self {
-            maker_fee_millibp: wire_rate(wire.maker_fee_millibp, wire.maker_fee_bp)?,
-            taker_fee_millibp: wire_rate(wire.taker_fee_millibp, wire.taker_fee_bp)?,
-            venue: wire.venue,
-            instrument: wire.instrument,
-            account: wire.account,
-            source: wire.source,
-            version: wire.version,
-            effective_ms: wire.effective_ms,
-            expires_ms: wire.expires_ms,
-            fee_currency: wire.fee_currency,
-            eligible: wire.eligible,
-            rounding_scale: wire.rounding_scale,
-        })
-    }
-}
 impl FeeSchedule {
     pub fn validate(&self) -> Result<()> {
         if self.venue.is_empty()

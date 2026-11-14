@@ -1214,8 +1214,8 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 
 | 当前代码区域 | 唯一目标职责 / 关键禁止项 |
 |---|---|
-| 当前 `trading-types`，connector 的 adapter 和绑定接口 | 精确单位归核心，币安协议与能力绑定归 adapter |
-| connector `auth/rest/network`，venue实现及 `binance-protocol` | 协议认证/传输/错误映射；不直接更新账本或自行重试不明变更 |
+| core `rules/decimal/contracts` 与 connector adapter/绑定接口 | 精确单位归核心，币安协议与能力绑定归 adapter |
+| connector `auth/rest/network`、Binance 协议解析与适配器 | 协议认证/传输/错误映射；不直接更新账本或自行重试不明变更 |
 | connector `instrument/market/private` | 合约校验和公共/私有协议事实；原文/时间/序列完整，不伪造统一全序 |
 | connector `account/history/history_facts/reconcile/execution/service` | 账户/订单/费用/历史及命令编码、证据归一化；活动单与历史完整性分离 |
 | connector `daemon/driver/session/stream/broker` | 单写者、异步工作、预算门、时间与期限、公平调度和生产接线 |

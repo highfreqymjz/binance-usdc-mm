@@ -118,7 +118,7 @@ fn a_session_refuses_missing_extra_or_mismatched_link_material() {
             never_snapshot,
             |_| Ok(()),
         ),
-        // A Binance client for a Kraken session.
+        // A Binance client for a Binance session.
         run_with_clock(
             options(Venue::Binance, true, stop()),
             Tuning::default(),

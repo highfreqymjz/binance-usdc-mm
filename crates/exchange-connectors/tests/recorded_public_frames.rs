@@ -1,8 +1,7 @@
 //! Real recorded public messages through the production session (T01).
 //!
 //! The fixtures are verbatim excerpts of `tools/market-census/record_l2.py`
-//! recordings (Kraken Futures recorded on this machine, Binance USD-M on a
-//! server; see `fixtures/recorded/SOURCES.md` and `archive/kraken/SOURCES.txt`). Every message is fed as the
+//! recordings (Binance USD-M; see `fixtures/recorded/SOURCES.md`). Every message is fed as the
 //! raw bytes the venue sent to `Session::public_at` / `transport_at`, the
 //! calls the daemon makes for a public stream record. The committed kernel
 //! book is compared after every message with a deliberately naive rebuild
@@ -17,8 +16,6 @@ use std::collections::BTreeMap;
 /// Bids and asks, ascending price.
 type Ladders = (Vec<(i64, i64)>, Vec<(i64, i64)>);
 
-const KRAKEN: &str =
-    include_str!("../../../archive/kraken/recorded/kf-20261113-01-r1794533385-PF_XMRUSD-excerpt.ndjson");
 const BINANCE: &str =
     include_str!("fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson");
 
@@ -108,76 +105,6 @@ impl Naive {
             )
         })
     }
-}
-
-#[test]
-fn recorded_kraken_book_matches_a_naive_rebuild_after_every_message() {
-    let (_dir, mut engine, mut session) = setup(
-        include_str!("../../../archive/kraken/examples/kraken-service.json"),
-        "PF_XMRUSD",
-        2,
-        2,
-    );
-    let (mut naive, mut last_seq) = (Naive::default(), 0u64);
-    let mut recv = 1_000u64;
-    let (mut compared, mut deltas, mut trades, mut marks) = (0, 0, 0, 0);
-    for line in KRAKEN.lines() {
-        let Some(raw) = message(line) else { continue };
-        let v: Value = serde_json::from_str(raw).unwrap();
-        recv += 1_000;
-        if v.get("event").is_some() || v["feed"] == "heartbeat" {
-            session
-                .transport_at(&mut engine, false, recv, recv)
-                .unwrap();
-            continue;
-        }
-        session
-            .public_at(&mut engine, raw.as_bytes(), recv, recv)
-            .unwrap();
-        // Kraken futures-websocket/book: the snapshot is the full book; every
-        // `book` message sets one level's absolute quantity; seq rises by 1.
-        match v["feed"].as_str() {
-            Some("book_snapshot") => {
-                naive = Naive::default();
-                for (key, bid) in [("bids", true), ("asks", false)] {
-                    for l in v[key].as_array().unwrap() {
-                        naive.set(
-                            bid,
-                            atoms(&text(&l["price"]), 2),
-                            atoms(&text(&l["qty"]), 2),
-                        );
-                    }
-                }
-                naive.valid = true;
-                last_seq = v["seq"].as_u64().unwrap();
-            }
-            Some("book") => {
-                let seq = v["seq"].as_u64().unwrap();
-                naive.valid &= seq == last_seq + 1;
-                last_seq = seq;
-                naive.set(
-                    v["side"] == "buy",
-                    atoms(&text(&v["price"]), 2),
-                    atoms(&text(&v["qty"]), 2),
-                );
-                deltas += 1;
-            }
-            Some("trade") => trades += 1,
-            Some("ticker") => marks += 1,
-            _ => {}
-        }
-        assert_eq!(committed(&engine), naive.view(), "after {line:.120}");
-        compared += usize::from(naive.valid);
-    }
-    // The excerpt holds one trade_snapshot (history, no fact) and no live trade.
-    assert_eq!((deltas, trades, marks), (299, 0, 4));
-    assert_eq!(
-        compared, 305,
-        "messages after the snapshot (incl. trade_snapshot)"
-    );
-    let state = engine.state();
-    assert!(state.official_mark.is_some() && state.reference_price.is_some());
-    assert!(state.last_public_trade.is_none());
 }
 
 #[test]
@@ -290,43 +217,6 @@ fn validity(
             (committed(engine).is_some(), error)
         })
         .collect()
-}
-
-/// The real Kraken excerpt with one `book` message removed: the first delta
-/// after the hole must invalidate the book (seq rises by exactly 1 per
-/// message), and not one message earlier. Reviewer addition: the excerpts
-/// above hold no gap, so they cannot catch a disabled continuity check.
-#[test]
-fn recorded_kraken_book_with_one_delta_removed_invalidates_at_the_next_delta() {
-    let (_dir, mut engine, mut session) = setup(
-        include_str!("../../../archive/kraken/examples/kraken-service.json"),
-        "PF_XMRUSD",
-        2,
-        2,
-    );
-    let mut messages: Vec<String> = KRAKEN
-        .lines()
-        .filter_map(message)
-        .map(str::to_owned)
-        .collect();
-    let deltas: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| serde_json::from_str::<Value>(m).unwrap()["feed"] == "book")
-        .map(|(i, _)| i)
-        .collect();
-    let removed = deltas[100];
-    messages.remove(removed);
-    // After removal the next delta sits at the removed index.
-    let next = removed;
-    let seen = validity(&mut engine, &mut session, &messages);
-    assert!(seen[next - 1].0, "book valid before the hole");
-    assert!(
-        !seen[next].0,
-        "book still valid after a missing seq: {:?}",
-        seen[next]
-    );
-    assert!(seen[..next].iter().all(|(_, e)| e.is_none()));
 }
 
 /// The real Binance excerpt with one bridged depthUpdate removed: the next

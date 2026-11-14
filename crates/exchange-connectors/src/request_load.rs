@@ -6,8 +6,7 @@
 //! request budget (`core.requests`), which charges every read the same
 //! `query` cost. Binance reports the used weight on every response
 //! (`X-MBX-USED-WEIGHT-1M`, raised into the local budget by
-//! `RequestBudget::observe`); Kraken does not, so its configured costs
-//! must be right on their own.
+//! `RequestBudget::observe`).
 //!
 //! Sources, read 2026-11-12 (official documentation sites only):
 //! - Binance USDⓈ-M futures, legacy docs under
@@ -24,15 +23,6 @@
 //!   `market-data/rest-api/Mark-Price` (1 with a symbol),
 //!   `trade/rest-api/Query-Order` (1),
 //!   `trade/rest-api/Auto-Cancel-All-Open-Orders` (10).
-//! - Kraken derivatives:
-//!   <https://docs.kraken.com/exchange/guides/futures/ratelimits.md>:
-//!   `/derivatives` endpoints 500 per 10 seconds (accounts 2,
-//!   openpositions 2, openorders 2, orders/status 1, cancelallordersafter
-//!   25; public endpoints cost nothing); `/history` endpoints a pool of up
-//!   to 100 tokens refilled at 100 per 10 minutes (historicalorders 1,
-//!   historicalexecutions 1, accountlog with count 51 to 1000: 3). The pool
-//!   is counted here as at most 100 per any 10-minute window, which is
-//!   stricter than the bucket.
 //!
 //! Each cycle is counted at its fewest reads: one history page per kind and
 //! no order lookups. Further pages and lookups come on top, inside the
@@ -53,16 +43,6 @@ pub const BINANCE_REQUEST_WEIGHT: Pool = Pool {
     capacity: 2400,
     window_ms: 60_000,
 };
-pub const KRAKEN_DERIVATIVES: Pool = Pool {
-    name: "kraken /derivatives",
-    capacity: 500,
-    window_ms: 10_000,
-};
-pub const KRAKEN_HISTORY: Pool = Pool {
-    name: "kraken /history",
-    capacity: 100,
-    window_ms: 600_000,
-};
 /// One documented read (or write) and its cost in one pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Read {
@@ -74,20 +54,6 @@ const fn binance(endpoint: &'static str, cost: u64) -> Read {
     Read {
         endpoint,
         pool: BINANCE_REQUEST_WEIGHT,
-        cost,
-    }
-}
-const fn kraken(endpoint: &'static str, cost: u64) -> Read {
-    Read {
-        endpoint,
-        pool: KRAKEN_DERIVATIVES,
-        cost,
-    }
-}
-const fn kraken_history(endpoint: &'static str, cost: u64) -> Read {
-    Read {
-        endpoint,
-        pool: KRAKEN_HISTORY,
         cost,
     }
 }
@@ -126,25 +92,6 @@ const BINANCE_FULL: &[Read] = &[
 ];
 const BINANCE_COMMISSION: &[Read] = &[binance("GET /fapi/v1/commissionRate", 20)];
 const BINANCE_DEADMAN: &[Read] = &[binance("POST /fapi/v1/countdownCancelAll", 10)];
-const KRAKEN_LIGHT: &[Read] = &[
-    kraken("GET accounts", 2),
-    kraken("GET openpositions", 2),
-    kraken("GET openorders", 2),
-    kraken("GET tickers (public)", 0),
-];
-const KRAKEN_FULL: &[Read] = &[
-    kraken("GET instruments (public)", 0),
-    kraken("GET accounts (before)", 2),
-    kraken("GET openpositions (before)", 2),
-    kraken("GET openorders", 2),
-    kraken_history("GET /api/history/v3/orders", 1),
-    kraken_history("GET /api/history/v3/executions", 1),
-    kraken_history("GET /api/history/v3/account-log (count 1000)", 3),
-    kraken("GET accounts (after)", 2),
-    kraken("GET openpositions (after)", 2),
-    kraken("GET tickers (public)", 0),
-];
-const KRAKEN_DEADMAN: &[Read] = &[kraken("POST cancelallordersafter", 25)];
 /// The documented reads of `work` on `venue`, at their fewest.
 pub fn reads(venue: Venue, work: Work) -> &'static [Read] {
     match (venue, work) {
@@ -286,10 +233,7 @@ mod tests {
     use crate::auto_recovery::LightPolicy;
 
     fn binding(venue: &str, fees: bool) -> Binding {
-        let raw = match venue {
-            "binance" => include_str!("../../../examples/binance-service.json"),
-            _ => include_str!("../../../archive/kraken/examples/kraken-service.json"),
-        };
+        let raw = include_str!("../../../examples/binance-service.json");
         let v: serde_json::Value = serde_json::from_str(raw).unwrap();
         let mut binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
         if !fees {
@@ -319,11 +263,6 @@ mod tests {
         assert_eq!(cost(Venue::Binance, Work::Full, w), 73);
         assert_eq!(cost(Venue::Binance, Work::Commission, w), 20);
         assert_eq!(cost(Venue::Binance, Work::Deadman, w), 10);
-        assert_eq!(cost(Venue::Binance, Work::Light, KRAKEN_DERIVATIVES), 6);
-        assert_eq!(cost(Venue::Binance, Work::Full, KRAKEN_DERIVATIVES), 10);
-        assert_eq!(cost(Venue::Binance, Work::Full, KRAKEN_HISTORY), 5);
-        assert_eq!(cost(Venue::Binance, Work::Light, KRAKEN_HISTORY), 0);
-        assert_eq!(cost(Venue::Binance, Work::Deadman, KRAKEN_DERIVATIVES), 25);
         // The reads a cycle sends, as `auto_recovery` counts them.
         let b = binding("binance", true);
         assert_eq!(
@@ -360,7 +299,7 @@ mod tests {
         assert!(error.contains("= 14243, allowed 1800"), "{error}");
         let error = check(&b, &policy(1_000, None), 3_100).unwrap_err();
         assert!(error.contains("61 Full × 73"), "{error}");
-        // Kraken: the derivatives pool fits, the history pool does not.
+        // Binance: the derivatives pool fits, the history pool does not.
         let k = binding("binance", false);
         let loads = loads(&k, &policy(400, None), 3_100);
         assert_eq!(loads[0].total, 26 * 10 + 4 * 25);
@@ -368,7 +307,7 @@ mod tests {
         assert_eq!(loads[1].total, 1_501 * 5);
         let error = check(&k, &policy(400, None), 3_100).unwrap_err();
         assert!(
-            error.contains("kraken /history (100 per 600000 ms)"),
+            error.contains("binance REQUEST_WEIGHT (100 per 600000 ms)"),
             "{error}"
         );
         assert!(error.contains("allowed 75"), "{error}");

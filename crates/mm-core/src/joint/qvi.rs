@@ -1563,11 +1563,15 @@ pub fn solve(
     if times.len() < 2 {
         return Err("solve needs at least two time slices".into());
     }
+    if times.len() - 1 > options.maximum_steps {
+        return Err("HJB-QVI time capacity exceeded".into());
+    }
 
     // Solve backward through each time slice. With fixed_times, each fixed
     // interval is subdivided by CFL internally; only the fixed boundaries are
     // emitted as slices so restricted and released models share one mesh.
     let mut previous_slice: Option<Slice> = None;
+    let mut computed_steps = 0usize;
     for k in 0..times.len() - 1 {
         let end_time = times[k];
         let start_time = times[k + 1];
@@ -1612,9 +1616,6 @@ pub fn solve(
         let mut time = end_time;
         while time > start_time {
             let remaining = time - start_time;
-            if output.slices.len() > options.maximum_steps {
-                return Err("HJB-QVI time capacity exceeded".into());
-            }
             let earlier = |dt: f64| {
                 if dt >= remaining {
                     start_time
@@ -1667,6 +1668,12 @@ pub fn solve(
                 }
             }
             let at = earlier(dt);
+            computed_steps = computed_steps
+                .checked_add(1)
+                .ok_or("HJB-QVI time capacity exceeded")?;
+            if computed_steps > options.maximum_steps {
+                return Err("HJB-QVI time capacity exceeded".into());
+            }
 
             let previous_slice_ref = previous_slice.as_ref().ok_or("missing terminal slice")?;
             let previous = &previous_slice_ref.value;

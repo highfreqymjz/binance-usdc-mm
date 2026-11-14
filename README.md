@@ -16,9 +16,7 @@
 |---|---|
 | `crates/exchange-connectors` | 主程序、协议适配、Session、调度、持久发送门、恢复和 watchdog |
 | `crates/mm-core` | 唯一事实内核、精确账务、订单状态机、风控、WAL、联合模型和 QVI |
-| `crates/trading-types` | 精确单位与中立规则 |
-| `crates/binance-protocol` | Binance 消息解码 |
-| `crates/mm-sim` | 离线撮合、基线和参考策略模拟；尚未评价生产决策器 |
+| `crates/mm-sim` | 离线撮合、基线和参考策略模拟；生产决策接线缺口见实施状态 |
 | `tools/market-census` | 公开行情录制、质量检查和离线研究 |
 | `deploy` | Binance 公开只读采集部署；实盘服务完整交付仍待完成 |
 | `examples` | 明确标注的合成配置与离线样例，不代表账户规则 |

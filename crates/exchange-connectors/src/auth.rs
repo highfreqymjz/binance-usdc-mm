@@ -1,8 +1,5 @@
 //! Authentication material is deliberately neither Debug nor Serialize.
 use crate::Result;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 pub struct Credentials {
     pub(crate) key: String,

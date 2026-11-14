@@ -3,7 +3,7 @@
 use mm_core::contracts::ReleaseBuild;
 
 fn example() -> serde_json::Value {
-    serde_json::from_str(include_str!("../../../archive/kraken/examples/release-build-kraken.json")).unwrap()
+    serde_json::from_str(include_str!("fixtures/synthetic-release-build.json")).unwrap()
 }
 fn build(json: serde_json::Value) -> mm_core::Result<mm_core::contracts::ModelRelease> {
     serde_json::from_value::<ReleaseBuild>(json)

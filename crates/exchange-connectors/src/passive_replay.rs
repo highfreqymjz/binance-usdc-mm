@@ -1,4 +1,4 @@
-//! Offline replay of a `tools/market-census/record_l2.py` Kraken Futures
+//! Offline replay of a `tools/market-census/record_l2.py` recording with
 //! recording with hypothetical passive orders (audits C3 and A7). Never
 //! connects, authenticates or sends.
 //!
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use mm_core::Units;
 
-/// Kraken book trades (block and termination trades do not execute
+/// Book trades (block and termination trades do not execute
 /// against the book).
 const BOOK_TRADE_TYPES: [&str; 2] = ["fill", "liquidation"];
 
@@ -408,8 +408,7 @@ impl Replay {
     }
 }
 
-/// A replayed event stream with the book it maintains: a Kraken Futures
-/// recording ([`KrakenFeed`]) or a Binance USD-M one ([`BinanceFeed`]).
+/// A replayed event stream with the book it maintains: a recording
 pub trait Feed {
     /// Events of the next input unit (a recording line or record); `None`
     /// at the end. The book already reflects them.
@@ -417,40 +416,6 @@ pub trait Feed {
     fn book(&self) -> &Book;
     fn valid(&self) -> bool;
     fn stats(&self) -> BTreeMap<String, u64>;
-}
-
-/// [`Replay`] over the lines of a Kraken Futures recording.
-pub struct KrakenFeed<R> {
-    lines: std::io::Lines<R>,
-    pub replay: Replay,
-}
-impl<R: std::io::BufRead> KrakenFeed<R> {
-    pub fn new(reader: R, symbol: &str, tick: f64) -> Result<Self> {
-        Ok(Self {
-            lines: reader.lines(),
-            replay: Replay::new(symbol, tick)?,
-        })
-    }
-}
-impl<R: std::io::BufRead> Feed for KrakenFeed<R> {
-    fn next_events(&mut self) -> Result<Option<Vec<Stamped>>> {
-        match self.lines.next() {
-            None => Ok(None),
-            Some(line) => {
-                let line = line.map_err(|e| e.to_string())?;
-                self.replay.line(&line).map(Some)
-            }
-        }
-    }
-    fn book(&self) -> &Book {
-        &self.replay.book
-    }
-    fn valid(&self) -> bool {
-        self.replay.valid
-    }
-    fn stats(&self) -> BTreeMap<String, u64> {
-        self.replay.stats.clone()
-    }
 }
 
 /// A Binance USD-M recording (`bn` and `bnm` files, see
@@ -976,7 +941,7 @@ impl Mids {
 #[serde(deny_unknown_fields)]
 pub struct SamplingOptions {
     pub symbol: String,
-    /// Price tick and lot size of the instrument (Kraken `tickSize`,
+    /// Price tick and lot size of the instrument
     /// `10^-contractValueTradePrecision`). For a Binance recording the tick
     /// is `units.tick` atoms (prices arrive in ticks) and `lot` is the
     /// quantity unit order sizes and trade-size bins are counted in.
@@ -1113,13 +1078,18 @@ pub fn fill_intensity(report: &SamplingReport, side: i8, level: i64) -> Option<f
     let ms = *report.rest_ms.get(&k)?;
     (ms > 0).then(|| *report.fills.get(&k).unwrap_or(&0) as f64 / (ms as f64 / 1_000.0))
 }
-/// Replays a Kraken Futures recording `reader` and emits one [`Sample`]
+/// Replays a recording `reader` (and market `market_reader`) and emits one [`Sample`]
 /// per filled hypothetical order whose every horizon could be marked.
 pub fn sample(
     reader: impl std::io::BufRead,
+    market: impl std::io::BufRead,
     options: &SamplingOptions,
 ) -> Result<(Vec<Sample>, SamplingReport)> {
-    let mut feed = KrakenFeed::new(reader, &options.symbol, options.tick)?;
+    let units = options
+        .units
+        .clone()
+        .ok_or("units required for Binance feed")?;
+    let mut feed = BinanceFeed::new(reader, market, &options.symbol, units)?;
     sample_feed(&mut feed, options)
 }
 /// [`sample`] on any [`Feed`].
@@ -1386,9 +1356,15 @@ pub const ESTIMATE_FORMAT: &str = "adverse-selection-v1";
 /// calibration. `input` describes the bytes read (path, size, sha256).
 pub fn estimate(
     reader: impl std::io::BufRead,
+    market: impl std::io::BufRead,
     plan: &EstimatePlan,
 ) -> Result<(Estimate, Vec<Sample>)> {
-    let mut feed = KrakenFeed::new(reader, &plan.sampling.symbol, plan.sampling.tick)?;
+    let units = plan
+        .sampling
+        .units
+        .clone()
+        .ok_or("units required for Binance feed")?;
+    let mut feed = BinanceFeed::new(reader, market, &plan.sampling.symbol, units)?;
     estimate_feed(&mut feed, plan)
 }
 /// [`estimate`] on any [`Feed`].
@@ -2334,16 +2310,21 @@ fn sweep(book: &Book, side: i8, quantity: f64) -> Option<(f64, bool)> {
     Some(((cost + left * p) / quantity, false))
 }
 
-/// Replays a Kraken Futures recording `reader` once and runs every
+/// Replays a recording `reader` (and market `market_reader`) once and runs every
 /// strategy on the same events, with one cost basis. `gate` is required
 /// for [`Strategy::Gated`], `scenario` for [`Strategy::ScenarioGated`].
 pub fn paired(
     reader: impl std::io::BufRead,
+    market: impl std::io::BufRead,
     options: &PairedOptions,
     strategies: &[Strategy],
     gate: Option<&mm_core::joint::adverse_selection::GateTable>,
 ) -> Result<PairedReport> {
-    let mut feed = KrakenFeed::new(reader, &options.symbol, options.tick)?;
+    let units = options
+        .units
+        .clone()
+        .ok_or("units required for Binance feed")?;
+    let mut feed = BinanceFeed::new(reader, market, &options.symbol, units)?;
     paired_feed(&mut feed, options, strategies, gate, None)
 }
 
@@ -3195,7 +3176,7 @@ mod tests {
     }
 
     // The same events for every strategy: the fixed-spread bid fills and
-    // the mid then drops (an adverse fill); the gated rule with the Kraken
+    // the mid then drops (an adverse fill); the gated rule with the Binance
     // baseline cell (-2.43 bp, fee 2 bp) never quotes and so never loses;
     // no-trade is flat.
     #[test]

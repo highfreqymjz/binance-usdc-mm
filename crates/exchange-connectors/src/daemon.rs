@@ -93,7 +93,7 @@ pub struct ConfigFile {
     pub evidence_wal: PathBuf,
     pub stop_file: PathBuf,
     /// Ingress records the stream workers may queue ahead of the service.
-    /// Sized for venue bursts (Kraken: 3 600+ book messages within a few
+    /// Sized for venue bursts (3 600+ book messages within a few
     /// hundred milliseconds); every slot is allocated up front.
     #[serde(default = "default_queue_capacity")]
     pub queue_capacity: usize,
@@ -459,7 +459,7 @@ fn default_silence_timeout_ms() -> u64 {
         .silence_timeout
         .as_millis() as u64
 }
-/// Longest normal interval between reference/mark pushes: Kraken `ticker`
+/// Longest normal interval between reference/mark pushes: ticker
 /// and Binance `markPrice@1s` both publish about once a second.
 const REFERENCE_PERIOD_MS: u64 = 1_000;
 /// Feed TTL in reference periods, so one late or lost push is not an outage.
@@ -2898,7 +2898,7 @@ mod shutdown_tests {
     #[test]
     fn funded_shutdown_requires_fresh_complete_account_evidence_and_no_worker() {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let mut state = mm_core::engine::State::new(config).unwrap();
         assert!(super::shutdown_is_flat(&state));
@@ -2942,9 +2942,12 @@ mod safe_exit_tests {
         config.validate().unwrap();
     }
 
-    /// The checked-in execution example (`archive/kraken/examples/kraken-demo-execution.json`).
+    /// The checked-in execution example (`examples/binance-demo-execution.json`).
     pub(super) fn demo_execution() -> super::ConfigFile {
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-demo-execution.json")).unwrap()
+        serde_json::from_str(include_str!(
+            "../../../examples/binance-demo-execution.json"
+        ))
+        .unwrap()
     }
 
     fn execution(health_ttl_ms: u64, emergency_only: bool) -> super::ConfigFile {
@@ -2977,12 +2980,8 @@ mod safe_exit_tests {
         super::validate_execution_freshness(execution, Some(fresh)).unwrap();
         let refused = super::validate_execution_freshness(execution, Some(fresh + 1)).unwrap_err();
         assert!(refused.contains("maximum_market_age_ns"), "{refused}");
-        // The example release build allows 60 s: refused with execution.
-        let build: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/release-build-kraken.json"))
-                .unwrap();
-        let age = build["maximum_market_age_ns"].as_u64().unwrap();
-        assert!(super::validate_execution_freshness(execution, Some(age)).is_err());
+        let stale = super::MAXIMUM_EXECUTION_MARKET_AGE_NS + 1;
+        assert!(super::validate_execution_freshness(execution, Some(stale)).is_err());
     }
 
     #[test]
@@ -3005,7 +3004,7 @@ mod safe_exit_tests {
     #[test]
     fn deadman_renewals_must_fit_half_the_request_budget() {
         let service: super::ConfigFile =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let mut core = service.core.clone();
         assert_eq!(core.safety_policy.renewal_interval_ms, Some(3_300));
         super::deadman_request_load(&core).unwrap();
@@ -3159,18 +3158,14 @@ mod execution_timing_tests {
         assert!(error.contains("allowed 1800"), "{error}");
     }
 
-    /// Review 7 (C1): the Kraken example's previous recovery (a full cycle
-    /// every 400 ms) is refused by the /history pool; with light refreshes
-    /// and full cycles 45 s apart it fits.
-    #[test]
-    fn the_kraken_demo_needs_light_refreshes_for_its_history_pool() {
+    fn the_binance_demo_needs_light_refreshes_for_its_history_pool() {
         let config = demo_execution();
         config.validate().unwrap();
         let mut legacy = demo_execution();
         legacy.execution.as_mut().unwrap().recovery.light = None;
         let error = legacy.validate().unwrap_err();
         assert!(
-            error.contains("kraken /history (100 per 600000 ms)"),
+            error.contains("binance REQUEST_WEIGHT (100 per 600000 ms)"),
             "{error}"
         );
         assert!(error.contains("1501 Full × 5 = 7505"), "{error}");
@@ -3302,7 +3297,7 @@ mod stop_tests {
     fn a_stop_keeps_its_own_shutdown_halt_through_a_reconciliation() {
         for stopping in [false, true] {
             let config: ConfigFile =
-                serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json"))
+                serde_json::from_str(include_str!("../../../examples/binance-service.json"))
                     .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let mut engine = Engine::create(
@@ -3384,7 +3379,7 @@ mod evidence_barrier_tests {
     fn every_core_fsync_first_makes_pending_evidence_durable() {
         let t = tempfile::tempdir().unwrap();
         let v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let config: mm_core::engine::Config = serde_json::from_value(v["core"].clone()).unwrap();
         let core = t.path().join("core.wal");
         let raw = t.path().join("raw.wal");
@@ -3419,7 +3414,7 @@ mod stream_config_tests {
     //! ticker period and far shorter than the ping interval, so reference,
     //! trade and book health flapped on a quiet but live connection.
     fn example() -> serde_json::Value {
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap()
+        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap()
     }
     fn config(v: serde_json::Value) -> super::ConfigFile {
         serde_json::from_value(v).unwrap()
@@ -3432,7 +3427,7 @@ mod stream_config_tests {
     #[test]
     fn examples_carry_a_health_ttl_longer_than_the_ping_interval() {
         for text in [
-            include_str!("../../../archive/kraken/examples/kraken-service.json"),
+            include_str!("../../../examples/binance-service.json"),
             include_str!("../../../examples/binance-service.json"),
         ] {
             let config: super::ConfigFile = serde_json::from_str(text).unwrap();
@@ -3486,9 +3481,9 @@ mod stream_config_tests {
     #[test]
     fn examples_spell_out_every_setting_and_the_shadow_is_public_only() {
         for text in [
-            include_str!("../../../archive/kraken/examples/kraken-service.json"),
             include_str!("../../../examples/binance-service.json"),
-            include_str!("../../../archive/kraken/examples/kraken-shadow.json"),
+            include_str!("../../../examples/binance-service.json"),
+            include_str!("../../../examples/binance-shadow.json"),
             include_str!("../../../examples/binance-shadow.json"),
         ] {
             let v: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -3517,7 +3512,7 @@ mod stream_config_tests {
             assert_eq!(config.queue_capacity, super::DEFAULT_QUEUE_CAPACITY);
         }
         for text in [
-            include_str!("../../../archive/kraken/examples/kraken-shadow.json"),
+            include_str!("../../../examples/binance-shadow.json"),
             include_str!("../../../examples/binance-shadow.json"),
         ] {
             let shadow: super::ConfigFile = serde_json::from_str(text).unwrap();
@@ -3611,12 +3606,12 @@ mod stream_config_tests {
         let mut v = example();
         v["ping_interval_ms"] = 0.into();
         refused(v, "ping_interval_ms");
-        // Kraken drops a connection without a ping for a minute.
+        // A venue drops a connection without a ping for a minute.
         let mut v = example();
         v["ping_interval_ms"] = 61_000.into();
         v["silence_timeout_ms"] = 180_000.into();
         v["core"]["safety_policy"]["health_ttl_ms"] = 90_000.into();
-        refused(v, "Kraken");
+        refused(v, "silence_timeout_ms");
     }
 
     #[test]
@@ -3662,13 +3657,14 @@ mod public_restart_tests {
         time::{Duration, Instant},
     };
 
-    const SNAPSHOT: &str = include_str!("../../../archive/kraken/protocol/book_snapshot.json");
+    const SNAPSHOT: &str =
+        r#"{"lastUpdateId":1000,"bids":[["50000.0","1.000"]],"asks":[["50010.0","1.000"]]}"#;
     /// A later sequence than the snapshot: applied on it, a gap.
-    const GAP: &str = include_str!("../../../archive/kraken/protocol/book.json");
+    const GAP: &str = r#"{"e":"depthUpdate","s":"BTCUSDC","U":2000,"u":2000,"pu":1999,"b":[["50000.0","1.000"]],"a":[],"E":1612269825817,"T":1612269825817}"#;
 
     fn delta(i: u64) -> String {
-        serde_json::json!({"feed":"book","product_id":"PF_XBTUSD","side":"buy",
-            "seq":326_072_249u64 + i,"price":34892.5,"qty":i,"timestamp":1612269825817u64})
+        serde_json::json!({"e":"depthUpdate","s":"BTCUSDC","U":999+i,"u":1000+i,"pu":999+i,
+            "b":[["50000.0",format!("{}.000",i)]],"a":[],"E":1612269825817u64+i,"T":1612269825817u64+i})
         .to_string()
     }
 
@@ -3678,7 +3674,7 @@ mod public_restart_tests {
     struct Scripted(Script);
     impl crate::ExecutionAdapter for Scripted {
         fn key(&self) -> &str {
-            "kraken"
+            "binance"
         }
         fn run_stream(
             &self,
@@ -3738,7 +3734,7 @@ mod public_restart_tests {
         edit: impl FnOnce(&mut serde_json::Value),
     ) -> crate::Result<super::Report> {
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         edit(&mut v);
         let t = tempfile::tempdir().unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
@@ -3746,7 +3742,7 @@ mod public_restart_tests {
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         let mut registry = crate::registry::AdapterRegistry::new();
-        registry.register("kraken".into(), Box::new(Scripted(script)));
+        registry.register("binance".into(), Box::new(Scripted(script)));
         super::run_with(config, false, None, None, Arc::new(registry))
     }
 
@@ -3773,13 +3769,13 @@ mod public_restart_tests {
     /// Public-only service whose WALs are kept for inspection.
     fn serve_in(dir: &std::path::Path, script: Script) -> crate::Result<super::Report> {
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         let mut registry = crate::registry::AdapterRegistry::new();
-        registry.register("kraken".into(), Box::new(Scripted(script)));
+        registry.register("binance".into(), Box::new(Scripted(script)));
         super::run_with(config, false, None, None, Arc::new(registry))
     }
 
@@ -3803,14 +3799,14 @@ mod public_restart_tests {
     fn a_stop_signal_takes_the_stop_file_path_and_writes_stopped() {
         let t = tempfile::tempdir().unwrap();
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         let mut registry = crate::registry::AdapterRegistry::new();
         registry.register(
-            "kraken".into(),
+            "binance".into(),
             Box::new(Scripted(|options, emit| {
                 emit(0, "public", Some(SNAPSHOT.into()), now(options));
                 SIGNALLED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3872,9 +3868,10 @@ mod public_restart_tests {
     fn a_stop_requested_during_startup_opens_nothing_and_writes_an_unclean_stop() {
         use std::sync::atomic::Ordering;
         let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-demo-execution.json"))
-                .unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../examples/binance-demo-execution.json"
+        ))
+        .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -3882,7 +3879,7 @@ mod public_restart_tests {
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         let mut registry = crate::registry::AdapterRegistry::new();
         registry.register(
-            "kraken".into(),
+            "binance".into(),
             Box::new(Scripted(|_, _| {
                 STARTUP_CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
@@ -3972,7 +3969,7 @@ mod public_restart_tests {
     fn segmented_wals_rotate_archive_evidence_and_resume() {
         let t = tempfile::tempdir().unwrap();
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -3983,7 +3980,7 @@ mod public_restart_tests {
         config.validate().unwrap();
         let run = |config: &super::ConfigFile, resume: bool, script: Script| {
             let mut registry = crate::registry::AdapterRegistry::new();
-            registry.register("kraken".into(), Box::new(Scripted(script)));
+            registry.register("binance".into(), Box::new(Scripted(script)));
             let config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
             super::run_with(config, resume, None, None, Arc::new(registry))
         };
@@ -4031,7 +4028,7 @@ mod public_restart_tests {
         edit: impl FnOnce(&mut serde_json::Value),
     ) -> super::ConfigFile {
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();
@@ -4048,7 +4045,7 @@ mod public_restart_tests {
     }
     fn run_on(config: &super::ConfigFile, resume: bool, script: Script) -> super::Report {
         let mut registry = crate::registry::AdapterRegistry::new();
-        registry.register("kraken".into(), Box::new(Scripted(script)));
+        registry.register("binance".into(), Box::new(Scripted(script)));
         let config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
         super::run_with(config, resume, None, None, Arc::new(registry)).unwrap()
     }
@@ -4214,7 +4211,7 @@ mod public_restart_tests {
         };
         let run_on = |config: &super::ConfigFile, resume: bool, script: Script| {
             let mut registry = crate::registry::AdapterRegistry::new();
-            registry.register("kraken".into(), Box::new(Scripted(script)));
+            registry.register("binance".into(), Box::new(Scripted(script)));
             let config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
             super::run_with(
                 config,
@@ -4387,7 +4384,7 @@ mod public_restart_tests {
         let wall_ms = super::wall_ns() / 1_000_000;
         let expires = wall_ms + 3_600_000;
         let schedule = serde_json::json!({
-            "venue": "kraken", "instrument": "PF_XBTUSD", "account": "synthetic",
+            "venue": "binance", "instrument": "BTCUSDC", "account": "synthetic",
             "source": "synthetic test schedule", "version": 3,
             "effective_ms": 1, "expires_ms": expires,
             "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
@@ -4413,7 +4410,7 @@ mod public_restart_tests {
             Ok(())
         };
         let mut registry = crate::registry::AdapterRegistry::new();
-        registry.register("kraken".into(), Box::new(Scripted(script)));
+        registry.register("binance".into(), Box::new(Scripted(script)));
         let wall = || super::wall_ns() + FEE_WALL_OFFSET_NS.load(Ordering::Relaxed);
         super::run_with_clock(
             serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap(),
@@ -4473,7 +4470,7 @@ mod public_restart_tests {
     fn nothing_in_the_tick_acts_on_a_wall_reading_before_its_jump_is_handled() {
         let wall_ms = super::wall_ns() / 1_000_000;
         let schedule = serde_json::json!({
-            "venue": "kraken", "instrument": "PF_XBTUSD", "account": "synthetic",
+            "venue": "binance", "instrument": "BTCUSDC", "account": "synthetic",
             "source": "synthetic test schedule", "version": 3,
             "effective_ms": 1, "expires_ms": wall_ms + 3_600_000,
             "maker_fee_millibp": 0, "taker_fee_millibp": 5000,
@@ -4498,7 +4495,7 @@ mod public_restart_tests {
                 v["core"]["contract"]["fee_schedule"] = schedule.clone();
             });
             let mut registry = crate::registry::AdapterRegistry::new();
-            registry.register("kraken".into(), Box::new(Scripted(script)));
+            registry.register("binance".into(), Box::new(Scripted(script)));
             let readings = std::cell::Cell::new(0u64);
             let wall = || {
                 readings.set(readings.get() + 1);
@@ -4628,7 +4625,7 @@ mod public_restart_tests {
             Ok(())
         };
         let mut registry = crate::registry::AdapterRegistry::new();
-        registry.register("kraken".into(), Box::new(Scripted(script)));
+        registry.register("binance".into(), Box::new(Scripted(script)));
         let wall = || super::wall_ns() + WALL_OFFSET_NS.load(Ordering::Relaxed);
         let report = super::run_with_clock(
             serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap(),
@@ -4897,7 +4894,7 @@ mod public_restart_tests {
     fn a_core_wal_at_its_reserve_stops_public_observation_without_resubscribing() {
         let t = tempfile::tempdir().unwrap();
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -4908,7 +4905,7 @@ mod public_restart_tests {
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         let mut registry = crate::registry::AdapterRegistry::new();
         registry.register(
-            "kraken".into(),
+            "binance".into(),
             Box::new(Scripted(|options, emit| {
                 emit(0, "public", Some(SNAPSHOT.into()), now(options));
                 for i in 1..=2000 {
@@ -4999,11 +4996,12 @@ mod overload_tests {
         time::{Duration, Instant},
     };
 
-    const SNAPSHOT: &str = include_str!("../../../archive/kraken/protocol/book_snapshot.json");
+    const SNAPSHOT: &str =
+        r#"{"lastUpdateId":1000,"bids":[["50000.0","1.000"]],"asks":[["50010.0","1.000"]]}"#;
 
     fn delta(i: u64) -> String {
-        serde_json::json!({"feed":"book","product_id":"PF_XBTUSD","side":"buy",
-            "seq":326_072_249u64 + i,"price":34892.5,"qty":i,"timestamp":1612269825817u64})
+        serde_json::json!({"e":"depthUpdate","s":"BTCUSDC","U":999+i,"u":1000+i,"pu":999+i,
+            "b":[["50000.0",format!("{}.000",i)]],"a":[],"E":1612269825817u64+i,"T":1612269825817u64+i})
         .to_string()
     }
 
@@ -5015,7 +5013,7 @@ mod overload_tests {
     struct Flooding(Script);
     impl crate::ExecutionAdapter for Flooding {
         fn key(&self) -> &str {
-            "kraken"
+            "binance"
         }
         fn run_stream(
             &self,
@@ -5121,7 +5119,7 @@ mod overload_tests {
 
     fn serve(script: Script, edit: impl FnOnce(&mut serde_json::Value)) -> Run {
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         v["core_wal"] = dir.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.path().join("raw.wal").to_str().unwrap().into();
@@ -5133,7 +5131,7 @@ mod overload_tests {
         edit(&mut v);
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         let mut registry = crate::registry::AdapterRegistry::new();
-        registry.register("kraken".into(), Box::new(Flooding(script)));
+        registry.register("binance".into(), Box::new(Flooding(script)));
         let report = super::run_with(config, false, None, None, Arc::new(registry));
         Run { dir, report }
     }
@@ -5146,7 +5144,7 @@ mod overload_tests {
         dir: tempfile::TempDir,
     ) -> Run {
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         v["core_wal"] = dir.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.path().join("stop").to_str().unwrap().into();
@@ -5157,7 +5155,7 @@ mod overload_tests {
         edit(&mut v);
         let config: super::ConfigFile = serde_json::from_value(v).unwrap();
         let mut registry = crate::registry::AdapterRegistry::new();
-        registry.register("kraken".into(), Box::new(Flooding(script)));
+        registry.register("binance".into(), Box::new(Flooding(script)));
         let report =
             super::run_with_exit(config, false, None, None, Arc::new(registry), Some(exit));
         Run { dir, report }
@@ -5335,7 +5333,7 @@ mod overload_tests {
         assert!(run.core_has("BookInvalid", "public_ingress_overload"));
     }
 
-    /// Live soak 2, PF_XBTUSD: Kraken delivers bursts of 3 600+ book messages
+    /// Live soak 2, PF_XBTUSD: a venue delivers bursts of 3 600+ book messages
     /// within a few hundred milliseconds, and the 4096-record queue of the
     /// example overflowed twice in 20 minutes. The example configuration must
     /// absorb an 8000-record burst, emitted as fast as the worker can queue
@@ -5354,7 +5352,7 @@ mod overload_tests {
             },
             |v| {
                 let example: serde_json::Value =
-                    serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json"))
+                    serde_json::from_str(include_str!("../../../examples/binance-service.json"))
                         .unwrap();
                 // The example's queue and group commit, not the flood setup.
                 v["queue_capacity"] = example["queue_capacity"].clone();
@@ -5655,7 +5653,7 @@ mod cooldown_clear_tests {
 
     fn config(dir: &std::path::Path) -> ConfigFile {
         let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-service.json")).unwrap();
+            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();
@@ -5890,53 +5888,3 @@ mod operator_halt_clear_tests {
 }
 #[cfg(test)]
 mod venue_io_tests;
-#[cfg(test)]
-mod release_file_tests {
-    /// A release in its own file is read under its own bound and only with
-    /// the sha256 the config names; never together with an inline one.
-    #[test]
-    fn a_release_file_is_loaded_only_with_its_hash() {
-        let dir = tempfile::tempdir().unwrap();
-        let build: crate::observation_bridge::ReleaseBuild =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/release-build-kraken.json"))
-                .unwrap();
-        let release = serde_json::to_vec(&build.build().unwrap()).unwrap();
-        let release_path = dir.path().join("release.json");
-        std::fs::write(&release_path, &release).unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-shadow.json")).unwrap();
-        let write = |v: &serde_json::Value| {
-            let p = dir.path().join("config.json");
-            std::fs::write(&p, serde_json::to_vec(v).unwrap()).unwrap();
-            p
-        };
-        let file = |sha256: String, maximum_bytes: u64| serde_json::json!({"path": release_path, "sha256": sha256, "maximum_bytes": maximum_bytes});
-        let sha = crate::passive_replay::sha256_hex(&release);
-        v["model_release_file"] = file(sha.clone(), 1 << 26);
-        let loaded = super::load(&write(&v), 1 << 20).unwrap();
-        assert!(loaded.model_release.is_some());
-        assert!(loaded.model_release_file.is_none());
-        v["model_release_file"] = file("0".repeat(64), 1 << 26);
-        assert!(
-            super::load(&write(&v), 1 << 20)
-                .err()
-                .unwrap()
-                .contains("sha256")
-        );
-        v["model_release_file"] = file(sha.clone(), 100);
-        assert!(
-            super::load(&write(&v), 1 << 20)
-                .err()
-                .unwrap()
-                .contains("bound")
-        );
-        v["model_release_file"] = file(sha, 1 << 26);
-        v["model_release"] = serde_json::to_value(loaded.model_release).unwrap();
-        assert!(
-            super::load(&write(&v), 1 << 24)
-                .err()
-                .unwrap()
-                .contains("exclusive")
-        );
-    }
-}

@@ -523,7 +523,6 @@ pub enum Event {
         evidence: String,
     },
     /// The venue refused a reduce-only order because it would not reduce its
-    /// position (Kraken `wouldNotReducePosition`, Binance -2022/-2024/-4118):
     /// venue and ledger disagree about inventory. Follows the refusal receipt.
     ReduceRefused {
         command_id: u64,
@@ -3423,8 +3422,7 @@ pub struct CheckpointPolicy {
     #[serde(default = "default_checkpoint_bytes")]
     pub maximum_bytes: u64,
 }
-/// Default bound of one checkpoint file. Live PF_XBTUSD checkpoints are
-/// about 42 KB.
+/// Default bound of one checkpoint file.
 pub const DEFAULT_CHECKPOINT_BYTES: u64 = 16 << 20;
 fn default_checkpoint_bytes() -> u64 {
     DEFAULT_CHECKPOINT_BYTES

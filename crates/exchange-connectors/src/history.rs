@@ -8,7 +8,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, clap::ValueEnum)]
 pub enum Kind {
     Fills,
@@ -23,12 +23,10 @@ pub const BINANCE_MAX_RANGE_MS: u64 = 7 * 86_400_000;
 pub const BINANCE_RETENTION_MS: u64 = 88 * 86_400_000;
 
 /// Earliest time the venue still serves for every history kind used by
-/// recovery. Kraken documents no retention limit; the operator bound applies.
+/// recovery.
 pub fn retention_floor(venue: Venue, now_ms: u64) -> u64 {
-    match venue {
-        Venue::Binance => now_ms.saturating_sub(BINANCE_RETENTION_MS),
-        Venue::Binance => 0,
-    }
+    let _ = venue;
+    now_ms.saturating_sub(BINANCE_RETENTION_MS)
 }
 
 /// Split [since, before) into contiguous ranges each accepted by `Pager::new`.
@@ -36,10 +34,8 @@ pub fn windows(venue: Venue, since_ms: u64, before_ms: u64) -> Result<Vec<(u64, 
     if since_ms >= before_ms {
         return Err("invalid bounded history interval".into());
     }
-    let step = match venue {
-        Venue::Binance => BINANCE_MAX_RANGE_MS,
-        Venue::Binance => return Ok(vec![(since_ms, before_ms)]),
-    };
+    let _ = venue;
+    let step = BINANCE_MAX_RANGE_MS;
     let mut out = Vec::new();
     let mut start = since_ms;
     while start < before_ms {
@@ -60,13 +56,10 @@ pub struct Pager {
     pub complete: bool,
     pub evidence_hashes: Vec<String>,
     next_id: Option<u64>,
-    next_token: Option<String>,
     /// Binance income: inclusive [startTime, endTime] ranges still to read,
     /// the next one last. The endpoint has no page cursor.
     cash_ranges: Vec<(u64, u64)>,
-    seen_tokens: BTreeSet<String>,
     seen: BTreeMap<String, String>,
-    account_uid: Option<String>,
 }
 impl Pager {
     pub fn new(
@@ -81,7 +74,7 @@ impl Pager {
             return Err("invalid bounded history interval".into());
         }
         // Binance userTrades supports at most seven days per time-range query.
-        if binding.venue == Venue::Binance && before_ms - since_ms > BINANCE_MAX_RANGE_MS {
+        if before_ms - since_ms > BINANCE_MAX_RANGE_MS {
             return Err("split Binance history into intervals of at most seven days".into());
         }
         Ok(Self {
@@ -94,11 +87,8 @@ impl Pager {
             complete: false,
             evidence_hashes: vec![],
             next_id: None,
-            next_token: None,
             cash_ranges: vec![(since_ms, before_ms - 1)],
-            seen_tokens: BTreeSet::new(),
             seen: BTreeMap::new(),
-            account_uid: None,
         })
     }
     pub fn request(&self) -> Result<WireRequest> {
@@ -106,36 +96,8 @@ impl Pager {
             return Err("history complete or page budget exhausted".into());
         }
         let mut p = BTreeMap::new();
-        let path = match (self.binding.venue, self.kind) {
-            (Venue::Binance, Kind::Fills | Kind::Orders) => {
-                p.insert("since".into(), self.since_ms.to_string());
-                p.insert("before".into(), self.before_ms.to_string());
-                p.insert("sort".into(), "asc".into());
-                p.insert("count".into(), "1000".into());
-                p.insert(
-                    "tradeable".into(),
-                    self.binding.contract.identity.instrument.clone(),
-                );
-                if let Some(token) = &self.next_token {
-                    p.insert("continuation_token".into(), token.clone());
-                }
-                if matches!(self.kind, Kind::Orders) {
-                    "/api/history/v3/orders"
-                } else {
-                    "/api/history/v3/executions"
-                }
-            }
-            (Venue::Binance, Kind::Cash) => {
-                p.insert("since".into(), self.since_ms.to_string());
-                p.insert("before".into(), self.before_ms.to_string());
-                p.insert("sort".into(), "asc".into());
-                p.insert("count".into(), "1000".into());
-                if let Some(id) = self.next_id {
-                    p.insert("from".into(), id.to_string());
-                }
-                "/api/history/v3/account-log"
-            }
-            (Venue::Binance, Kind::Fills) => {
+        let path = match self.kind {
+            Kind::Fills => {
                 p.insert(
                     "symbol".into(),
                     self.binding.contract.identity.instrument.clone(),
@@ -149,7 +111,7 @@ impl Pager {
                 }
                 "/fapi/v1/userTrades"
             }
-            (Venue::Binance, Kind::Orders) => {
+            Kind::Orders => {
                 p.insert(
                     "symbol".into(),
                     self.binding.contract.identity.instrument.clone(),
@@ -163,7 +125,7 @@ impl Pager {
                 }
                 "/fapi/v1/allOrders"
             }
-            (Venue::Binance, Kind::Cash) => {
+            Kind::Cash => {
                 // No `symbol`: the page does not say whether a symbol filter
                 // keeps rows without a symbol (TRANSFER has `"symbol": ""`
                 // in its example), and every row of the settlement asset
@@ -193,20 +155,8 @@ impl Pager {
         let v: Value =
             serde_json::from_slice(&response.body).map_err(|_| "invalid history JSON")?;
         let mut next = self.clone();
-        if self.binding.venue == Venue::Binance {
-            let account = v["accountUid"]
-                .as_str()
-                .ok_or("missing history account identity")?;
-            if next.account_uid.as_deref().is_some_and(|s| s != account) {
-                return Err("history account changed between pages".into());
-            }
-            next.account_uid = Some(account.into());
-        }
-        let rows = match (self.binding.venue, self.kind) {
-            (Venue::Binance, Kind::Fills | Kind::Orders) => v["elements"].as_array(),
-            (Venue::Binance, Kind::Cash) => v["logs"].as_array(),
-            _ => v.as_array(),
-        }
+        let rows = v
+            .as_array()
         .ok_or("missing history records")?;
         if rows.len() > 1000 {
             return Err("history page exceeds requested count".into());
@@ -215,31 +165,27 @@ impl Pager {
         let mut max_id = None;
         let mut reached_end = false;
         for row in rows {
-            let id = match (self.binding.venue, self.kind) {
-                (Venue::Binance, Kind::Fills | Kind::Orders) => row["uid"]
-                    .as_str()
-                    .ok_or("missing execution event id")?
-                    .to_string(),
-                (Venue::Binance, Kind::Cash) => format!(
+            let id = match self.kind {
+                Kind::Cash => format!(
                     "{}:{}",
                     row["incomeType"].as_str().ok_or("missing cash type")?,
                     row["tranId"].as_u64().ok_or("missing cash id")?
                 ),
-                _ => {
-                    let id = if matches!(self.kind, Kind::Orders) {
+                Kind::Orders | Kind::Fills => {
+                    let numeric = if matches!(self.kind, Kind::Orders) {
                         row["orderId"].as_u64()
                     } else {
                         row["id"].as_u64()
                     }
                     .ok_or("missing history id")?;
-                    if self.next_id.is_some_and(|n| id < n) {
+                    if self.next_id.is_some_and(|n| numeric < n) {
                         return Err("regressed history id".into());
                     }
-                    max_id = Some(max_id.map_or(id, |old: u64| old.max(id)));
-                    id.to_string()
+                    max_id = Some(max_id.map_or(numeric, |old: u64| old.max(numeric)));
+                    numeric.to_string()
                 }
             };
-            if self.binding.venue == Venue::Binance {
+            {
                 let t = row["time"].as_u64().ok_or("missing history time")?;
                 if matches!(self.kind, Kind::Cash) {
                     let (start, end) = *self.cash_ranges.last().ok_or("history complete")?;
@@ -251,9 +197,8 @@ impl Pager {
                     reached_end = true;
                     continue;
                 }
-                // allOrders documents a time range but not whether it filters
-                // on `time` (creation) or `updateTime`. An order created before
-                // a watermark window but updated inside it is valid evidence.
+                // allOrders may return an older order updated inside this
+                // window, so validate the latest timestamp as well.
                 let latest = match self.kind {
                     Kind::Orders => row["updateTime"].as_u64().map_or(t, |u| u.max(t)),
                     _ => t,
@@ -276,26 +221,8 @@ impl Pager {
                 out.push(row.clone());
             }
         }
-        match (self.binding.venue, self.kind) {
-            (Venue::Binance, Kind::Fills | Kind::Orders) => {
-                let body = v["continuationToken"].as_str().filter(|s| !s.is_empty());
-                let header = response
-                    .continuation_token
-                    .as_deref()
-                    .filter(|s| !s.is_empty());
-                if body.is_some() && header.is_some() && body != header {
-                    return Err("history continuation proofs disagree".into());
-                }
-                if let Some(token) = header.or(body) {
-                    if !next.seen_tokens.insert(token.into()) || token.len() > 8192 {
-                        return Err("history cursor stalled or oversized".into());
-                    }
-                    next.next_token = Some(token.into());
-                } else {
-                    next.complete = true;
-                }
-            }
-            (Venue::Binance, Kind::Cash) => {
+        match self.kind {
+            Kind::Cash => {
                 // Fewer rows than `limit`: this range is complete. A full
                 // page proves nothing about the rest of the range (the page
                 // documents no row order), so read both halves of it again;
@@ -313,7 +240,7 @@ impl Pager {
                 }
                 next.complete = next.cash_ranges.is_empty();
             }
-            _ => {
+            Kind::Fills | Kind::Orders => {
                 next.complete = rows.len() < 1000 || reached_end;
                 if !next.complete {
                     next.next_id = Some(
@@ -326,7 +253,7 @@ impl Pager {
             }
         }
         // Binance income progresses by narrowing its range, not by new rows.
-        let narrowing = self.binding.venue == Venue::Binance && matches!(self.kind, Kind::Cash);
+        let narrowing = matches!(self.kind, Kind::Cash);
         if !next.complete && out.is_empty() && !narrowing {
             return Err("history pagination made no progress".into());
         }
@@ -368,7 +295,6 @@ mod tests {
 
     fn page(rows: Value) -> Response {
         Response {
-            continuation_token: None,
             complete: true,
             status: 200,
             body: serde_json::to_vec(&rows).unwrap(),

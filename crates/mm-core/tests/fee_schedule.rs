@@ -5,8 +5,8 @@ use serde_json::json;
 
 fn schedule() -> FeeSchedule {
     FeeSchedule {
-        venue: "kraken".into(),
-        instrument: "PF_XBTUSD".into(),
+        venue: "binance".into(),
+        instrument: "BTCUSDC".into(),
         account: "test".into(),
         source: "synthetic-only".into(),
         version: 1,
@@ -14,7 +14,7 @@ fn schedule() -> FeeSchedule {
         expires_ms: Some(100),
         maker_fee_millibp: -300,
         taker_fee_millibp: 1750,
-        fee_currency: "USD".into(),
+        fee_currency: "USDC".into(),
         eligible: true,
         rounding_scale: 8,
     }
@@ -44,9 +44,9 @@ fn unsupported_or_overflowing_fee_rates_are_rejected() {
 
 fn wire(rates: serde_json::Value) -> serde_json::Result<FeeSchedule> {
     let mut value = json!({
-        "venue": "kraken", "instrument": "PF_XBTUSD", "account": "test",
+        "venue": "binance", "instrument": "BTCUSDC", "account": "test",
         "source": "synthetic-only", "version": 1, "effective_ms": 1, "expires_ms": 100,
-        "fee_currency": "USD", "eligible": true, "rounding_scale": 8
+        "fee_currency": "USDC", "eligible": true, "rounding_scale": 8
     });
     for (key, rate) in rates.as_object().unwrap() {
         value[key] = rate.clone();
@@ -55,24 +55,14 @@ fn wire(rates: serde_json::Value) -> serde_json::Result<FeeSchedule> {
 }
 
 #[test]
-fn legacy_whole_basis_point_json_still_reads_exactly() {
-    let legacy = wire(json!({"maker_fee_bp": -1, "taker_fee_bp": 5})).unwrap();
-    assert_eq!(legacy.maker_fee_millibp, -1_000);
-    assert_eq!(legacy.taker_fee_millibp, 5_000);
-    legacy.validate().unwrap();
-    // Written back in the new unit only, and stable across a round trip.
-    let written = serde_json::to_value(&legacy).unwrap();
-    assert_eq!(written["maker_fee_millibp"], json!(-1_000));
+fn fee_rates_require_the_canonical_millibp_unit() {
+    let canonical = wire(json!({"maker_fee_millibp": 0, "taker_fee_millibp": 5_000})).unwrap();
+    canonical.validate().unwrap();
+    let written = serde_json::to_value(&canonical).unwrap();
+    assert_eq!(written["maker_fee_millibp"], json!(0));
     assert!(written.get("maker_fee_bp").is_none());
-    assert_eq!(
-        serde_json::from_value::<FeeSchedule>(written).unwrap(),
-        legacy
-    );
-    // An absent expiry still means "no fixed expiry", as before the wire type.
-    let mut open_ended = serde_json::to_value(&legacy).unwrap();
-    open_ended.as_object_mut().unwrap().remove("expires_ms");
-    let open_ended: FeeSchedule = serde_json::from_value(open_ended).unwrap();
-    assert_eq!(open_ended.expires_ms, None);
+    assert_eq!(serde_json::from_value::<FeeSchedule>(written).unwrap(), canonical);
+    assert!(wire(json!({"maker_fee_bp": 0, "taker_fee_bp": 5})).is_err());
 }
 
 #[test]
@@ -88,15 +78,13 @@ fn fractional_tiers_are_exact_integers() {
 #[test]
 fn ambiguous_missing_or_inexact_rates_are_rejected() {
     for rates in [
-        json!({"maker_fee_bp": 2, "maker_fee_millibp": 2_000, "taker_fee_bp": 5}),
-        json!({"maker_fee_bp": 2, "taker_fee_bp": 5, "taker_fee_millibp": 5_000}),
-        json!({"taker_fee_bp": 5}),
+        json!({"maker_fee_bp": 2, "maker_fee_millibp": 2_000, "taker_fee_millibp": 5_000}),
+        json!({"maker_fee_millibp": 2_000}),
         json!({"maker_fee_millibp": 2_000}),
         // A float would silently round; fractional bp must use millibp.
-        json!({"maker_fee_bp": 1.75, "taker_fee_bp": 5}),
         json!({"maker_fee_millibp": 1750.5, "taker_fee_millibp": 5_000}),
-        json!({"maker_fee_bp": i64::MAX, "taker_fee_bp": 5}),
-        json!({"maker_fee_bp": 2, "taker_fee_bp": 5, "maker_fee": 2}),
+        json!({"maker_fee_millibp": i64::MAX, "taker_fee_millibp": 5_000}),
+        json!({"maker_fee_millibp": 2_000, "taker_fee_millibp": 5_000, "maker_fee": 2}),
     ] {
         assert!(wire(rates.clone()).is_err(), "accepted {rates}");
     }
@@ -112,7 +100,7 @@ fn round_trip_profit(fee: i64, tick: i64, bid: i64, spread: i64) -> i128 {
 
 #[test]
 fn minimum_profitable_spread_matches_exact_round_trip() {
-    // PF_XBTUSD-like: tick 0.5 at one price decimal, bid 100000.0.
+    // Synthetic exact-unit calculation for the canonical product identity.
     let (tick, bid) = (5, 1_000_000);
     // 2 bp per leg costs ~40.0 per unit; 81 ticks (40.5) is the first spread whose
     // gain exceeds the fee, which itself grows with the higher ask.

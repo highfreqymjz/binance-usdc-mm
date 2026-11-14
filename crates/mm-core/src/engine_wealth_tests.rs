@@ -195,7 +195,7 @@ fn post(side: i8, price: i64, lots: i64) -> Action {
 /// Review P10 (fee gate): a passive sell at the ask that reduces a long
 /// pays one maker fee, not a round trip, and beats exiting at the bid
 /// (half spread plus taker fee). Maker 0 (Binance USDC), a 2 bp maker
-/// (Kraken) and a rebate all admit it; the same sell opening a short does
+/// a signed maker fee and a rebate all admit it; the same sell opening a short does
 /// not pass the round-trip gate, nor one larger than the long.
 #[test]
 fn a_passive_reduce_pays_its_own_leg_not_a_round_trip() {

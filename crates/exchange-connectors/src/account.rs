@@ -45,10 +45,9 @@ fn resource_money(v: &Value, scale: u8) -> Result<i128> {
     Ok(if residual < 0 { atoms - 1 } else { atoms })
 }
 /// Relative bound on the venue's average entry price: `2^-AVERAGE_PRICE_BITS`
-/// of the notional. Both venues report the average as a JSON number
-/// (Kraken: `format: double`, "The average price at which the position was
-/// entered into"), so it is at best the double nearest the true average
-/// (2^-53 relative) and may carry the rounding of the venue's own averaging;
+/// of the notional. The venue reports the average as a JSON number,
+/// so it is at best the double nearest the true average (2^-53 relative)
+/// and may carry the rounding of the venue's own averaging;
 /// 2^-40 leaves room for 2^13 such roundings. An assumption, not documented.
 const AVERAGE_PRICE_BITS: u32 = 40;
 /// The entry notional `position * average entry * multiplier` in money atoms,
@@ -125,65 +124,6 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         serde_json::from_slice(positions_raw).map_err(|_| "invalid position JSON")?;
     let c = &binding.contract;
     let (position, entry, wallet, equity, free_margin, position_equity) = match binding.venue {
-        Venue::Binance => {
-            if account["result"] != "success"
-                || positions["result"] != "success"
-                || c.identity.settlement_currency != "USD"
-            {
-                return Err("unsupported Kraken account response/currency".into());
-            }
-            let flex = &account["accounts"]["flex"];
-            if flex["type"] != "multiCollateralMarginAccount" {
-                return Err("Kraken flex account missing".into());
-            }
-            let currencies = flex["currencies"]
-                .as_object()
-                .ok_or("Kraken collateral composition missing")?;
-            for (asset, row) in currencies {
-                if asset != "USD" && money(&row["quantity"], 18)? != 0 {
-                    return Err(
-                        "multi-collateral FX valuation not authorized by USD contract".into(),
-                    );
-                }
-            }
-            let mut position = 0;
-            let mut entry = Value::Null;
-            let mut seen = false;
-            for row in positions["openPositions"]
-                .as_array()
-                .ok_or("missing complete positions")?
-            {
-                let qty = decimal(&row["size"], c.units().quantity_decimals)?;
-                if row["symbol"].as_str() != Some(&c.identity.instrument) {
-                    if qty != 0 {
-                        return Err("external position in shared margin account".into());
-                    }
-                    continue;
-                }
-                if seen {
-                    return Err("duplicate Kraken position".into());
-                }
-                seen = true;
-                if row.get("pnlCurrency").is_some_and(|v| v != "USD") {
-                    return Err("non-USD pnl settlement".into());
-                }
-                position = match row["side"].as_str() {
-                    Some("long") => qty,
-                    Some("short") => qty.checked_neg().ok_or("position overflow")?,
-                    _ => return Err("unknown Kraken position side".into()),
-                };
-                entry = row["price"].clone();
-            }
-            (
-                position,
-                entry,
-                wallet_money(&flex["balanceValue"], c.money_decimals)?,
-                resource_money(&flex["marginEquity"], c.money_decimals)?,
-                resource_money(&flex["availableMargin"], c.money_decimals)?,
-                // Cross margin: the flex account's equity margins it.
-                None,
-            )
-        }
         Venue::Binance => {
             // `/fapi/v3/account` (Account-Information-V3) has no permission,
             // position-mode or margin-type fields; those are proven by
@@ -333,9 +273,6 @@ pub fn binance_mode(
     symbol_config_raw: &[u8],
 ) -> Result<Vec<String>> {
     binding.validate()?;
-    if binding.venue != Venue::Binance {
-        return Err("Binance account mode on another venue".into());
-    }
     let account: Value =
         serde_json::from_slice(account_config_raw).map_err(|_| "invalid account config JSON")?;
     if account["canTrade"] != true {

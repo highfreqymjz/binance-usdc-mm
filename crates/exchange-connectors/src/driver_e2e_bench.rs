@@ -11,12 +11,7 @@
 //!
 //! The offsets file lists one arrival offset (ns from the first frame) per
 //! line, lines starting with `#` ignored; it is extracted from a recorded
-//! Kraken Futures book feed (`kraken-census/l2`) by a script outside the
-//! repository. Each offset becomes one Binance depth frame of the double at
-//! that time after the start of the replay (open loop: the service's pace
-//! never delays the next frame). Only the arrival times are recorded; the
-//! frames' content is the double's fixed book. Without the variable the
-//! double's own 50 ms cadence is used, and the output says so.
+//! book feed by a script outside the repository.
 //!
 //! Printed (one JSON line): latency distributions (P50, P99, P99.9, max)
 //! of frame arrival to its application in the core WAL, frame arrival to

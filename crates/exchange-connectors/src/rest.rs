@@ -8,7 +8,6 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     #[serde(default)]
-    pub continuation_token: Option<String>,
     pub complete: bool,
     pub status: u16,
     pub body: Vec<u8>,
@@ -33,9 +32,9 @@ pub struct Throttle {
 const BINANCE_RATE_LIMIT_CODES: &[i64] = &[-1003, -1015];
 impl Response {
     /// Whether this response says a venue request limit was hit: HTTP 429
-    /// (limit) or 418 (IP ban after ignoring 429s), Kraken `apiLimitExceeded`,
-    /// or a Binance rate-limit error code. Every request path then applies
-    /// one cooldown before anything else may be sent.
+    /// (limit) or 418 (IP ban after ignoring 429s), or a Binance rate-limit
+    /// error code. Every request path then applies one cooldown before anything
+    /// else may be sent.
     pub fn rate_limited(&self) -> bool {
         if matches!(self.status, 418 | 429) {
             return true;
@@ -256,9 +255,6 @@ impl Client {
     }
     /// Session management only; never submits, changes or cancels orders.
     pub fn binance_listen_key(&self, c: &Credentials, existing: Option<&str>) -> Result<String> {
-        if self.venue != Venue::Binance {
-            return Err("wrong listen-key venue".into());
-        }
         self.egress.check()?;
         let host = self.venue.rest_host(self.environment);
         let url = format!("https://{host}/fapi/v1/listenKey");
@@ -330,9 +326,6 @@ impl Client {
         &self,
         wall: &dyn Fn() -> Result<u64>,
     ) -> Result<(Response, u64, u64)> {
-        if self.venue != Venue::Binance {
-            return Err("server time query is Binance only".into());
-        }
         let (wire, _) = self.query_wire(Query::ServerTime, "BTCUSDC", None)?;
         let sent = wall()?;
         let response = self.request(&wire.method, &wire.path, &wire.parameters, None, sent)?;
@@ -429,21 +422,9 @@ impl Client {
     /// headers. Every parameter travels in the URL query (the body is empty)
     /// and the signature is computed over this same encoded string: Binance
     /// appends `timestamp`, `recvWindow` and finally `signature`
-    /// (general-info, SIGNED endpoints); Kraken signs it as `postData` with
-    /// an empty nonce and the path without `/derivatives` (futures-rest
-    /// guide, Authentication).
-    ///
-    /// Kraken state-changing POSTs: the two official sources disagree on
-    /// where the parameters go, and we keep them in the query. The endpoint
-    /// specifications (send-order, edit-order, cancel-order, get-order-status,
-    /// dead man's switch; read 2026-11-12) declare every parameter
-    /// `in: query` and define no request body. The futures-rest guide, "Calls
-    /// and Returns", says state-changing calls go as POST or PUT "with request
-    /// parameters submitted in the request body". Kraken's own clients on
-    /// GitHub (krakenfx/kraken-cli `futures/mod.rs`, krakenfx/api-go
-    /// `pkg/derivatives/rest.go`) send a POST's parameters as an
-    /// `application/x-www-form-urlencoded` body and sign that body. Which
-    /// placements the live venue accepts is unverified; only a demo or live
+    /// (general-info, SIGNED endpoints). The endpoint specifications declare
+    /// every parameter `in: query` and define no request body. Whether the
+    /// live venue accepts these placements is unverified; only a demo or live
     /// account can settle it.
     pub(crate) fn signed_parts(
         &self,
@@ -521,11 +502,6 @@ impl Client {
         let status = response.status().as_u16();
         // 451/403 becomes an error, so a mutation stays UNKNOWN, not rejected.
         self.egress.observe("rest", host, path, status)?;
-        let continuation_token = response
-            .headers()
-            .get("next-continuation-token")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
         let retry_after_seconds = response
             .headers()
             .get("retry-after")
@@ -547,7 +523,6 @@ impl Client {
             .read_to_vec();
         let complete = body.is_ok();
         Ok(Response {
-            continuation_token,
             complete,
             status,
             body: body.unwrap_or_default(),
@@ -721,16 +696,16 @@ mod egress_tests {
             let credentials = credentials();
             let again = [
                 edge.client
-                    .query(Query::Book, "PF_XBTUSD", None, 0, None)
+                    .query(Query::Book, "BTCUSDC", None, 0, None)
                     .unwrap_err(),
                 edge.client
                     .clone()
-                    .query(Query::Account, "PF_XBTUSD", Some(&credentials), 0, None)
+                    .query(Query::Account, "BTCUSDC", Some(&credentials), 0, None)
                     .unwrap_err(),
                 edge.client
                     .request(
                         "POST",
-                        "/derivatives/api/v3/cancelallorders",
+                        "/fapi/v1/order",
                         &BTreeMap::new(),
                         Some(&credentials),
                         0,
@@ -832,7 +807,6 @@ mod egress_tests {
 
     fn reply(status: u16, body: &str, retry: Option<u64>) -> Response {
         Response {
-            continuation_token: None,
             complete: true,
             status,
             body: body.as_bytes().to_vec(),

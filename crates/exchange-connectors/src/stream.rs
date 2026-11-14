@@ -89,8 +89,8 @@ pub struct Tuning {
     pub ping_interval: Duration,
     /// A connection is dead only after this long without any inbound frame
     /// (data, venue heartbeat, ping or pong). A quiet market is not silence.
-    /// It also bounds how long a Kraken public connection may wait for its
-    /// first book snapshot.
+    /// It also bounds how long a public connection may wait for its first
+    /// book snapshot.
     pub silence_timeout: Duration,
     /// Frames read per wake-up before timers and the stop flag are re-checked.
     pub read_batch: usize,
@@ -395,35 +395,31 @@ pub fn run_with_clock(
         let session = (|| -> Result<()> {
             let mut listen_key = None;
             let routes = if private {
-                if cli.venue == Venue::Binance {
-                    let ticket =
-                        crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
-                    let result = client.binance_listen_key(
-                        credentials.as_ref().ok_or("missing credentials")?,
-                        None,
-                    );
-                    let status = result
-                        .as_ref()
-                        .err()
-                        .and_then(|e| e.strip_prefix("listen-key HTTP "))
-                        .and_then(|e| e.split_whitespace().next())
-                        .and_then(|e| e.parse::<u16>().ok());
-                    crate::broker::finish(ticket, result.is_ok(), status, None);
-                    if let Some(status @ (418 | 429)) = status {
-                        failure = Some(network::ConnectError::Throttled {
-                            status,
-                            retry_after_seconds: None,
-                        });
-                    }
-                    let key = result?;
-                    let route = cli
-                        .venue
-                        .private_websocket_route(cli.environment, Some(&key))?;
-                    listen_key = Some(key);
-                    vec![route]
-                } else {
-                    vec![cli.venue.private_websocket_route(cli.environment, None)?]
+                let ticket =
+                    crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
+                let result = client.binance_listen_key(
+                    credentials.as_ref().ok_or("missing credentials")?,
+                    None,
+                );
+                let status = result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.strip_prefix("listen-key HTTP "))
+                    .and_then(|e| e.split_whitespace().next())
+                    .and_then(|e| e.parse::<u16>().ok());
+                crate::broker::finish(ticket, result.is_ok(), status, None);
+                if let Some(status @ (418 | 429)) = status {
+                    failure = Some(network::ConnectError::Throttled {
+                        status,
+                        retry_after_seconds: None,
+                    });
                 }
+                let key = result?;
+                let route = cli
+                    .venue
+                    .private_websocket_route(cli.environment, Some(&key))?;
+                listen_key = Some(key);
+                vec![route]
             } else {
                 cli.venue
                     .public_websocket_routes(cli.environment, &cli.symbol)?
@@ -496,7 +492,7 @@ pub fn run_with_clock(
                     clock()?,
                 )?;
             }
-            if private && cli.venue == Venue::Binance {
+            if private {
                 ready_at = Some(time.now());
                 emit(
                     attempt,
@@ -676,7 +672,7 @@ pub fn run_with_clock(
                 // so a snapshot that never comes must.
                 if !book_ready && now.saturating_duration_since(connected) > tuning.silence_timeout
                 {
-                    return Err("Kraken book snapshot timeout".into());
+                    return Err("book snapshot timeout".into());
                 }
                 for link in &mut links {
                     if now.saturating_duration_since(link.last_ping) > tuning.ping_interval {

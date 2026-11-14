@@ -20,8 +20,8 @@ use crate::{
     strategy::NoTrade,
     venue::VenueConfig,
 };
-use serde::{Deserialize, Serialize};
 use mm_core::Result;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scenario {
@@ -673,9 +673,12 @@ mod tests {
         fn name(&self) -> &'static str {
             "hold long"
         }
-        fn review(&mut self, o: &crate::strategy::Observed) -> Vec<crate::strategy::Intent> {
+        fn review(
+            &mut self,
+            o: &crate::strategy::Observed,
+        ) -> mm_core::Result<Vec<crate::strategy::Intent>> {
             let Some((bid, _)) = o.book.as_ref().and_then(|b| b.touch()) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             let open = o.open_lots(crate::book::Side::Bid);
             let mut out = Vec::new();
@@ -691,7 +694,7 @@ mod tests {
                     lots: 1,
                 });
             }
-            out
+            Ok(out)
         }
     }
 

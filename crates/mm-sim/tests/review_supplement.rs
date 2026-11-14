@@ -122,9 +122,9 @@ impl Strategy for TradeTape {
     fn name(&self) -> &'static str {
         "trade tape"
     }
-    fn review(&mut self, o: &Observed) -> Vec<Intent> {
+    fn review(&mut self, o: &Observed) -> mm_core::Result<Vec<Intent>> {
         self.seen.extend(o.trades.iter().copied());
-        Vec::new()
+        Ok(Vec::new())
     }
 }
 

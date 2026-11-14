@@ -33,7 +33,7 @@
 //!   during them are late by the stall).
 //!
 //! Receive times are the recorder's monotonic `m` (as `training_export`
-//! uses for Kraken; wall-clock nanoseconds would lose sub-microsecond
+//! Wall-clock nanoseconds would lose sub-microsecond
 //! resolution as `f64` model seconds), made strictly increasing (a held
 //! frame is delivered no earlier than the frame delivered before it).
 use crate::Result;

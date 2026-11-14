@@ -2,8 +2,8 @@
 //! The worker result is injected; no socket, account or credential is used.
 //! Bodies follow the official examples with our instrument, client id, price
 //! and quantity substituted:
-//! <https://docs.kraken.com/api-reference/order-management/send-order>,
-//! <https://docs.kraken.com/api-reference/order-management/cancel-order>,
+//! <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order>,
+//! <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Cancel-Order>,
 //! <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order>,
 //! <https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code>.
 use super::*;
@@ -376,7 +376,6 @@ fn reduce(state: &mut State) {
 }
 fn http(status: u16, body: Value) -> Result<Response> {
     Ok(Response {
-        continuation_token: None,
         complete: true,
         status,
         body: serde_json::to_vec(&body).unwrap(),
@@ -854,7 +853,7 @@ fn only_observation_records_are_deferred() {
     }));
 }
 
-// Integration finding: Kraken `wouldNotReducePosition` was a plain refusal,
+// Integration finding: `wouldNotReducePosition` is a plain refusal,
 // released at once, and the safe exit planned the same reduce next round.
 // The venue says its inventory is not ours: the position is unconfirmed and
 // must be reconciled before another reduce.

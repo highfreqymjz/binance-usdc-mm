@@ -2,7 +2,7 @@
 
 离线市场模拟器：独立盘口撮合、自有订单、延迟通知、故障场景、精确财富账务，以及三种基线和标定参考策略的配对比较。不认证、不向交易所发单。
 
-生产 `Engine::decide_continuous` 尚未接入，结果中的 `production_policy_evaluated` 为 false。参考策略不是生产策略，合成市场盈亏不能作为生产策略或真实盈利验收。
+`Production` wrapper 已调用 `Engine::decide_continuous`，但当前还不能作为生产策略闭环验收：虚拟事件尚未完整更新核心事实/账本和命令 FSM，Amend/Reduce 暂时显式报错。运行器会传播决策错误，不会把它伪装成无交易结果。只有相同生产制品、事实、命令生命周期与独立撮合都接通后，`production_policy_evaluated` 才能为 true。参考策略不是生产策略，合成市场盈亏不能作为生产策略或真实盈利验收。
 
 ## 输入与输出
 

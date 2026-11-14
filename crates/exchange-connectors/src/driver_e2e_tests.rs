@@ -127,7 +127,7 @@ fn wall_ns() -> u64 {
 }
 
 /// A Binance service configuration that passes the service's validation:
-/// the checked-in Binance example with the Kraken demo example's execution
+/// the checked-in Binance example with the demo execution
 /// timing (the same recipe as `daemon::venue_io_tests`), private evidence,
 /// the account's documented commission rates as its fee schedule, and the
 /// exit capabilities. `emergency_only` until a test installs a release.
@@ -135,7 +135,7 @@ pub(crate) fn config(dir: &Path) -> ConfigFile {
     let mut v: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
     let demo: serde_json::Value =
-        serde_json::from_str(include_str!("../../../archive/kraken/examples/kraken-demo-execution.json")).unwrap();
+        serde_json::from_str(include_str!("../../../examples/binance-demo-execution.json")).unwrap();
     for contract in ["/binding/contract", "/core/contract"] {
         let contract = v.pointer_mut(contract).unwrap();
         let capabilities = &mut contract["capabilities"];

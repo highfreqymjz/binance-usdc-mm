@@ -84,7 +84,7 @@ pub struct TokenState {
 pub const DOCUMENTED_MAXIMUM_BAN_MS: u64 = 3 * 24 * 3600 * 1000;
 /// Cooldown of a rate-limited response that names no end (`Retry-After`).
 ///
-/// A throttle (HTTP 429, Kraken `apiLimitExceeded`, Binance -1003/-1015)
+/// A throttle (HTTP 429 / IP ban)
 /// cools down until the longest budget window has passed plus `margin_ms`,
 /// doubled for each throttle since the last success after a cooldown, at
 /// most `maximum_ms`. An IP ban (HTTP 418) without `Retry-After` cools down

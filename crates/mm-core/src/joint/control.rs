@@ -1,5 +1,5 @@
 //! Shared order intents, delivered observations and physical execution semantics.
-use super::market::{Market, OrderKey, Owner};
+use super::market::{OrderKey, Owner};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use crate::Result;

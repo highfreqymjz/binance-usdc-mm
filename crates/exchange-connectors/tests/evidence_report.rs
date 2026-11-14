@@ -2,8 +2,8 @@
 //! WAL (in place, sealed segments and `archive/`). The WALs here are built
 //! in the test with the journal writer; the frames are shaped like the
 //! service's own evidence records (`Initialize`, `Input`, `Fault`,
-//! `Stopped`) and like the venue messages in `tests/fixtures/binance and archive/kraken/protocol`,
-//! with values chosen by the test. Nothing here is live data.
+//! `Stopped`) and Binance public messages, with values chosen by the test.
+//! Nothing here is live data.
 use exchange_connectors::{Venue, evidence_report};
 use mm_core::journal::Journal;
 use serde_json::{Value, json};
@@ -58,40 +58,40 @@ fn report(wal: &Path, venue: Venue, symbol: &str) -> Value {
     serde_json::to_value(r).unwrap()
 }
 
-fn kraken_book(seq: u64, ts: u64) -> Value {
-    json!({"feed":"book","product_id":"PF_XBTUSD","side":"sell","seq":seq,"price":100.5,"qty":1.0,"timestamp":ts})
+fn depth(seq: u64, parent: u64, ts: u64) -> Value {
+    json!({"e":"depthUpdate","s":"BTCUSDC","U":seq-1,"u":seq,"pu":parent,"b":[],"a":[],"E":ts,"T":ts})
 }
 
 /// Two connections, a book sequence gap, a disconnect, a fault and a clean
 /// stop, with sealed segments moved to `archive/`.
-fn kraken_wal(dir: &Path) -> std::path::PathBuf {
-    let mut w = Wal::new(dir, "binance", "PF_XBTUSD", Some(700));
+fn binance_wal(dir: &Path) -> std::path::PathBuf {
+    let mut w = Wal::new(dir, "binance", "BTCUSDC", Some(700));
     let t0 = 1_794_446_380_000u64; // exchange ms
     w.input(
         0,
         MS,
         "public_heartbeat",
-        json!({"event":"subscribed","feed":"book","product_ids":["PF_XBTUSD"]}),
+        json!({"e":"depthUpdate","s":"BTCUSDC","U":1,"u":1,"pu":0,"b":[],"a":[],"E":t0,"T":t0}),
         None,
     );
     w.public(
         0,
         2 * MS,
-        json!({"feed":"book_snapshot","product_id":"PF_XBTUSD","timestamp":t0,"seq":10,"bids":[],"asks":[]}),
+        json!({"lastUpdateId":10,"E":t0,"T":t0,"bids":[],"asks":[]}),
     );
     // Exchange time runs 1 ms per frame; receive lags it by 5, 5, 7, 5 ms.
-    w.public(0, 3 * MS, kraken_book(11, t0 + 1 - 2 + 5 - 5)); // offset as the snapshot
-    w.public(0, 4 * MS, kraken_book(12, t0 + 2));
-    w.public(0, 7 * MS, kraken_book(14, t0 + 3)); // 13 missing
+    w.public(0, 3 * MS, depth(11, 10, t0 + 1));
+    w.public(0, 4 * MS, depth(12, 11, t0 + 2));
+    w.public(0, 7 * MS, depth(14, 13, t0 + 3)); // parent 12 was expected
     w.public(
         0,
         8 * MS,
-        json!({"feed":"trade","product_id":"PF_XBTUSD","side":"buy","seq":5,"price":100.5,"qty":1.0,"time":t0+6}),
+        json!({"e":"aggTrade","s":"BTCUSDC","a":5,"p":"100.5","q":"1","T":t0+6,"E":t0+6,"m":true}),
     );
     w.public(
         0,
         1_500 * MS,
-        json!({"feed":"ticker","product_id":"PF_XBTUSD","time":t0+1498,"markPrice":100.4,"index":100.3,"bid":100.0,"ask":101.0}),
+        json!({"e":"markPriceUpdate","s":"BTCUSDC","E":t0+1498,"p":"100.4","i":"100.3","r":"0","T":0}),
     );
     w.input(
         0,
@@ -103,9 +103,9 @@ fn kraken_wal(dir: &Path) -> std::path::PathBuf {
     w.public(
         1,
         1_700 * MS,
-        json!({"feed":"book_snapshot","product_id":"PF_XBTUSD","timestamp":t0+1698,"seq":100,"bids":[],"asks":[]}),
+        json!({"lastUpdateId":100,"E":t0+1698,"T":t0+1698,"bids":[],"asks":[]}),
     );
-    w.public(1, 1_701 * MS, kraken_book(101, t0 + 1699));
+    w.public(1, 1_701 * MS, depth(101, 100, t0 + 1699));
     w.other(json!({"Fault": {"private": false, "reason": "public overload"}}));
     w.input(
         1,
@@ -121,10 +121,10 @@ fn kraken_wal(dir: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn a_kraken_wal_reports_counts_gaps_connections_silence_and_faults() {
+fn a_binance_wal_reports_counts_gaps_connections_silence_and_faults() {
     let t = tempfile::tempdir().unwrap();
-    let wal = kraken_wal(t.path());
-    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
+    let wal = binance_wal(t.path());
+    let r = report(&wal, Venue::Binance, "BTCUSDC");
     assert_eq!(r["chain"]["verified"], true, "{}", r["chain"]);
     assert_eq!(r["chain"]["complete"], true);
     assert_eq!(r["chain"]["records"], 14);
@@ -141,15 +141,15 @@ fn a_kraken_wal_reports_counts_gaps_connections_silence_and_faults() {
     assert_eq!(r["records"]["by_variant"]["Fault"], 1);
     assert_eq!(r["records"]["by_source"]["public"], 8);
     assert_eq!(r["records"]["by_source"]["disconnect"], 1);
-    assert_eq!(r["records"]["by_type"]["book"], 4);
-    assert_eq!(r["records"]["by_type"]["book_snapshot"], 2);
-    // Book continuity: one gap (13), found at the frame carrying 14.
+    assert_eq!(r["records"]["by_type"]["depthUpdate"], 4);
+    assert_eq!(r["records"]["by_type"]["snapshot"], 2);
+    // Book continuity: the parent chain breaks at the fourth delta.
     assert_eq!(r["book"]["snapshots"], 2);
     assert_eq!(r["book"]["deltas"], 4);
     assert_eq!(r["book"]["gaps"], 1);
     let gap = &r["book"]["gap_list"][0];
-    assert_eq!(gap["expected"], 13);
-    assert_eq!(gap["got"], 14);
+    assert_eq!(gap["expected"], 12);
+    assert_eq!(gap["got"], 13);
     assert_eq!(gap["wal_sequence"], 6);
     // Connections: two sessions, one disconnect with its reason.
     assert_eq!(r["connections"]["sessions"], 2);
@@ -180,12 +180,12 @@ fn a_kraken_wal_reports_counts_gaps_connections_silence_and_faults() {
 #[test]
 fn exchange_minus_receive_is_reported_against_its_floor() {
     let t = tempfile::tempdir().unwrap();
-    let mut w = Wal::new(t.path(), "binance", "PF_XBTUSD", None);
+    let mut w = Wal::new(t.path(), "binance", "BTCUSDC", None);
     let t0 = 1_000_000u64;
     w.public(
         0,
         1_000 * MS,
-        json!({"feed":"book_snapshot","product_id":"PF_XBTUSD","timestamp":t0,"seq":1,"bids":[],"asks":[]}),
+        json!({"lastUpdateId":1,"E":t0,"T":t0,"bids":[],"asks":[]}),
     );
     // Latencies relative to the fastest frame: 0, 0, 3, 10 ms.
     for (i, extra) in [0u64, 3, 10].iter().enumerate() {
@@ -193,11 +193,11 @@ fn exchange_minus_receive_is_reported_against_its_floor() {
         w.public(
             0,
             (1_000 + i * 10 + extra) * MS,
-            kraken_book(i, t0 + i * 10),
+            depth(i, i-1, t0 + i * 10),
         );
     }
     drop(w);
-    let r = report(&t.path().join("evidence.wal"), Venue::Binance, "PF_XBTUSD");
+    let r = report(&t.path().join("evidence.wal"), Venue::Binance, "BTCUSDC");
     let lag = &r["exchange_time"]["latency_above_floor_ms"];
     assert_eq!(r["exchange_time"]["frames"], 4);
     assert_eq!(lag["p50"], 0.0);
@@ -272,12 +272,12 @@ fn a_bridge_that_does_not_cover_the_snapshot_is_counted() {
 #[test]
 fn a_receive_clock_that_runs_backwards_is_flagged() {
     let t = tempfile::tempdir().unwrap();
-    let mut w = Wal::new(t.path(), "binance", "PF_XBTUSD", None);
+    let mut w = Wal::new(t.path(), "binance", "BTCUSDC", None);
     w.input(0, 10 * MS, "public_heartbeat", json!({"alive": true}), None);
     w.input(0, 5 * MS, "public_heartbeat", json!({"alive": true}), None);
     w.input(0, 5 * MS, "public_heartbeat", json!({"alive": true}), None);
     drop(w);
-    let r = report(&t.path().join("evidence.wal"), Venue::Binance, "PF_XBTUSD");
+    let r = report(&t.path().join("evidence.wal"), Venue::Binance, "BTCUSDC");
     assert_eq!(r["receive_clock"]["monotonic"], false);
     assert_eq!(r["receive_clock"]["decreases"], 1);
     assert_eq!(r["receive_clock"]["equal"], 1);
@@ -296,13 +296,13 @@ fn archived(dir: &Path) -> Vec<std::path::PathBuf> {
 #[test]
 fn damage_in_an_archived_segment_fails_the_chain() {
     let t = tempfile::tempdir().unwrap();
-    let wal = kraken_wal(t.path());
+    let wal = binance_wal(t.path());
     let victim = archived(t.path())[0].clone();
     let mut bytes = std::fs::read(&victim).unwrap();
     let last = bytes.len() - 40;
     bytes[last] ^= 1;
     std::fs::write(&victim, bytes).unwrap();
-    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
+    let r = report(&wal, Venue::Binance, "BTCUSDC");
     assert_eq!(r["chain"]["verified"], false);
     assert!(
         r["chain"]["error"].as_str().unwrap().contains("checksum"),
@@ -314,14 +314,14 @@ fn damage_in_an_archived_segment_fails_the_chain() {
 #[test]
 fn deleted_or_compressed_archive_segments_are_named_not_hidden() {
     let t = tempfile::tempdir().unwrap();
-    let wal = kraken_wal(t.path());
+    let wal = binance_wal(t.path());
     let files = archived(t.path());
     assert!(files.len() >= 2, "{files:?}");
     std::fs::remove_file(&files[0]).unwrap();
     let mut gz = files[1].clone().into_os_string();
     gz.push(".gz");
     std::fs::rename(&files[1], &gz).unwrap();
-    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
+    let r = report(&wal, Venue::Binance, "BTCUSDC");
     // What is readable still verifies; the report says what it could not read.
     assert_eq!(r["chain"]["verified"], true, "{}", r["chain"]);
     assert_eq!(r["chain"]["complete"], false);
@@ -358,7 +358,7 @@ fn cli(wal: &Path, venue: &str, symbol: &str) -> (bool, Value, String) {
 #[test]
 fn the_cli_is_read_only_and_refuses_a_foreign_wal_or_a_broken_chain() {
     let t = tempfile::tempdir().unwrap();
-    let wal = kraken_wal(t.path());
+    let wal = binance_wal(t.path());
     let before: Vec<_> = archived(t.path())
         .into_iter()
         .chain([wal.clone()])
@@ -369,7 +369,7 @@ fn the_cli_is_read_only_and_refuses_a_foreign_wal_or_a_broken_chain() {
             )
         })
         .collect();
-    let (ok, r, err) = cli(&wal, "binance", "PF_XBTUSD");
+    let (ok, r, err) = cli(&wal, "binance", "BTCUSDC");
     assert!(ok, "{err}");
     assert_eq!(r["records"]["total"], 14);
     // The human summary goes to stderr as well.
@@ -393,7 +393,7 @@ fn the_cli_is_read_only_and_refuses_a_foreign_wal_or_a_broken_chain() {
     let last = bytes.len() - 40;
     bytes[last] ^= 1;
     std::fs::write(&victim, bytes).unwrap();
-    let (ok, r, _) = cli(&wal, "binance", "PF_XBTUSD");
+    let (ok, r, _) = cli(&wal, "binance", "BTCUSDC");
     assert!(!ok);
     assert_eq!(r["chain"]["verified"], false);
 }
@@ -401,7 +401,7 @@ fn the_cli_is_read_only_and_refuses_a_foreign_wal_or_a_broken_chain() {
 #[test]
 fn a_torn_final_frame_is_reported_but_one_inside_a_sealed_segment_is_damage() {
     let t = tempfile::tempdir().unwrap();
-    let wal = kraken_wal(t.path());
+    let wal = binance_wal(t.path());
     // The newest in-place file holds the chain head.
     let mut in_place: Vec<_> = std::fs::read_dir(t.path())
         .unwrap()
@@ -417,7 +417,7 @@ fn a_torn_final_frame_is_reported_but_one_inside_a_sealed_segment_is_damage() {
         .unwrap()
         .set_len(len - 10)
         .unwrap();
-    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
+    let r = report(&wal, Venue::Binance, "BTCUSDC");
     assert_eq!(r["chain"]["verified"], true, "{}", r["chain"]);
     assert!(r["chain"]["torn_tail"]["bytes"].as_u64().unwrap() > 10);
     assert_eq!(r["chain"]["records"], 13);
@@ -430,7 +430,7 @@ fn a_torn_final_frame_is_reported_but_one_inside_a_sealed_segment_is_damage() {
         .unwrap()
         .set_len(len - 10)
         .unwrap();
-    let r = report(&wal, Venue::Binance, "PF_XBTUSD");
+    let r = report(&wal, Venue::Binance, "BTCUSDC");
     assert_eq!(r["chain"]["verified"], false);
     assert!(
         r["chain"]["error"]

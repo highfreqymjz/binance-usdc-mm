@@ -9,6 +9,12 @@
 //! side's best price while it has none; plus one path-risk budget. Neither
 //! the bid nor the mark is an absolute axis: the old 3-point absolute
 //! bid × mark grid was what made the interpolation error 1.41 USD.
+//! The model is a *joint* Hawkes/QVI model over a finite belief mesh:
+//! inventory `q ∈ [-Q, Q]` lots, bid side `s_b ∈ {empty, resting, pending}` and
+//! ask side `s_a ∈ {empty, resting, pending}`. A mode is `(q, s_b, s_a)`; the
+//! contact between a post and an order on the same side is represented by
+//! queued / resting / pending sub-states, so a same-side post never sees an
+//! already-live order as empty.
 //!
 //! Where every number comes from ([`calibrate`]):
 //! - edge of a side without a live order (it follows the book and the
@@ -44,6 +50,12 @@
 //! - one order per side, `order_lots` per order; a partial fill (orders of
 //!   two lots and more) has the declared share `partial_fill_share` of the
 //!   fill intensity, no data;
+//! - multiple queue depths per side: `order_lots` may contain several lot
+//!   sizes; each is modeled as its own mode family so the QVI can choose the
+//!   best depth per side independently;
+//! - price depth: `price_depth` ticks per side beyond the touch; the model
+//!   posts at touch, one tick inside, two ticks inside, etc. on each side,
+//!   so a single release can compare depth / queue-position trade-offs;
 //! - the five non-numerical error terms: `statistical` is re-solved at the
 //!   fitted parameters' confidence bounds, `event_tail` by doubling the
 //!   horizon; the other three keep whatever the input says, and a public
@@ -82,6 +94,10 @@ pub const PRIVATE: &str = "private";
 pub const MARKET: &str = "market";
 pub const FLOW: &str = "keep";
 const SIDES: [i8; 2] = [1, -1];
+
+/// Number of price depths per side beyond the touch the release models.
+/// depth 0 = at the touch, depth 1 = one tick inside, etc.
+pub const PRICE_DEPTH: usize = 3;
 
 /// The release's bound features, in axis order.
 pub fn features() -> Vec<Feature> {
