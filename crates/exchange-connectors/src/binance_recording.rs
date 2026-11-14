@@ -87,7 +87,22 @@ struct Lines<R> {
     lines: u64,
     foreign: u64,
     unparsable: u64,
+    /// Re-time aggregate trades to their exchange trade time plus this
+    /// lag (ns), through a reorder buffer ([`RETIME_WINDOW_NS`]).
+    retime_ns: Option<u64>,
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64)>>,
+    store: std::collections::HashMap<u64, Raw>,
+    seq: u64,
+    read_max_m: u64,
+    eof: bool,
+    /// Re-timed receive time of the last aggregate trade: trades keep
+    /// their order (a later trade is never dated before an earlier one).
+    last_trade_m: u64,
+    pub retimed: u64,
 }
+
+/// Largest re-timing shift, and the reorder buffer's span.
+pub const RETIME_WINDOW_NS: u64 = 2_000_000_000;
 
 fn number_after(line: &str, key: &str) -> Option<u64> {
     let at = line.find(key)? + key.len();
@@ -110,6 +125,54 @@ impl<R: std::io::BufRead> Lines<R> {
             lines: 0,
             foreign: 0,
             unparsable: 0,
+            retime_ns: None,
+            heap: Default::default(),
+            store: Default::default(),
+            seq: 0,
+            read_max_m: 0,
+            eof: false,
+            last_trade_m: 0,
+            retimed: 0,
+        }
+    }
+    /// The next line in (re-timed) receive order.
+    fn next_raw(&mut self) -> Result<Option<Raw>> {
+        let Some(lag) = self.retime_ns else {
+            return self.parse();
+        };
+        loop {
+            let head = self.heap.peek().map(|r| r.0.0);
+            if self.eof || head.is_some_and(|h| self.read_max_m >= h + RETIME_WINDOW_NS) {
+                let Some(std::cmp::Reverse((_, seq))) = self.heap.pop() else {
+                    return Ok(None);
+                };
+                return Ok(self.store.remove(&seq));
+            }
+            match self.parse()? {
+                None => self.eof = true,
+                Some(mut raw) => {
+                    self.read_max_m = self.read_max_m.max(raw.m);
+                    if let Some(data) = &raw.data
+                        && let Ok(text) = std::str::from_utf8(data)
+                        && text.contains("\"e\":\"aggTrade\"")
+                        && let Some(t_ms) = number_after(text, "\"T\":")
+                    {
+                        let due = t_ms.saturating_mul(1_000_000).saturating_add(lag);
+                        let shift = raw.w.saturating_sub(due).min(RETIME_WINDOW_NS);
+                        let m = raw
+                            .m
+                            .saturating_sub(shift)
+                            .max(self.last_trade_m)
+                            .min(raw.m);
+                        self.retimed += u64::from(m < raw.m);
+                        raw.m = m;
+                        self.last_trade_m = m;
+                    }
+                    self.seq += 1;
+                    self.heap.push(std::cmp::Reverse((raw.m, self.seq)));
+                    self.store.insert(self.seq, raw);
+                }
+            }
         }
     }
     fn parse(&mut self) -> Result<Option<Raw>> {
@@ -192,7 +255,7 @@ impl<R: std::io::BufRead> Lines<R> {
     }
     fn peek(&mut self) -> Result<Option<&Raw>> {
         if self.peeked.is_none() && !self.done {
-            self.peeked = self.parse()?;
+            self.peeked = self.next_raw()?;
             if self.peeked.is_none() {
                 self.done = true;
             }
@@ -247,6 +310,18 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
             report: ReaderReport::default(),
         }
     }
+    /// Re-time the `/market` aggregate trades to their exchange trade time
+    /// (`T`) plus `lag_ns` on the recorder clock, instead of their receive
+    /// time (offline research: the trade stream arrives ~150 ms after the
+    /// book ticker of the same trade). Shifts are at most
+    /// [`RETIME_WINDOW_NS`]; nothing is ever moved later.
+    pub fn with_market_retime(mut self, lag_ns: u64) -> Self {
+        self.market.retime_ns = Some(lag_ns);
+        self
+    }
+    pub fn market_retimed(&self) -> u64 {
+        self.market.retimed
+    }
     fn clock(&mut self, _w: u64, m: u64) -> u64 {
         m
     }
@@ -290,6 +365,11 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
                 .lines
                 .insert(format!("{name}:other_symbols"), l.1);
             self.report.lines.insert(format!("{name}:unparsable"), l.2);
+        }
+        if self.market.retime_ns.is_some() {
+            self.report
+                .lines
+                .insert("bm:retimed_trades".into(), self.market.retimed);
         }
     }
     /// The next record. `book_invalid`: whether the caller's book is

@@ -130,6 +130,19 @@ pub struct Options {
     /// Only the point-estimate diagnostic (no release-as-released runs).
     #[serde(default)]
     pub point_estimate_only: bool,
+    /// Baseline, not part of any release: also run `fixed_spread_ticker`,
+    /// the fixed-spread rule on the instrument's real-time `bookTicker`
+    /// touch instead of the `depth@100ms` book's (still one passive order
+    /// per side; an order no longer at the ticker touch is cancelled and
+    /// re-posted there). Matching stays on the depth book and trades.
+    #[serde(default)]
+    pub fixed_ticker: bool,
+    /// Offline research: deliver the aggregate trades at their exchange
+    /// trade time plus this lag (ms) instead of their receive time
+    /// ([`crate::binance_recording::Reader::with_market_retime`]), so that
+    /// a fill is not dated after a faster stream already showed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_retime_lag_ms: Option<f64>,
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
@@ -958,6 +971,8 @@ impl Tracker {
 /// One fixed-spread baseline's own view (from delivered reports).
 #[derive(Default)]
 struct Fixed {
+    /// Touch from the real-time book ticker (`fixed_spread_ticker`).
+    ticker: bool,
     position: i64,
     /// side index 0 bid, 1 ask: (order id, price, live at venue as far as known, cancel sent)
     side: [Option<(u64, i64, bool)>; 2],
@@ -1909,6 +1924,7 @@ fn fixed_rule(
     f: &mut Fixed,
     venue: &mut Venue,
     book: &mm_core::facts::Book,
+    ticker: Option<(i64, i64)>,
     now: u64,
     lots: i64,
     max_inventory: i64,
@@ -1921,6 +1937,14 @@ fn fixed_rule(
         (book.bids.last_key_value(), book.asks.first_key_value())
     else {
         return;
+    };
+    let (bid, ask) = if f.ticker {
+        match ticker {
+            Some(t) => t,
+            None => return,
+        }
+    } else {
+        (bid, ask)
     };
     // Fills not yet reported cannot be known; the venue's resting set is not read.
     for (i, side) in [(0usize, 1i8), (1, -1)] {
@@ -2097,10 +2121,25 @@ pub fn run(
             tracker: None,
             commands: BTreeMap::new(),
         });
+        if options.fixed_ticker {
+            runs.push(Run {
+                name: "fixed_spread_ticker".into(),
+                venue: Venue::new(queue, money, &options),
+                kind: Kind::Fixed(Fixed {
+                    ticker: true,
+                    ..Fixed::default()
+                }),
+                tracker: None,
+                commands: BTreeMap::new(),
+            });
+        }
     }
     let fixed_lots = options.fixed_lots * lot;
     let fixed_max = options.fixed_maximum_inventory_lots * lot;
     let mut reader = Reader::new(public, market, symbol);
+    if let Some(lag) = options.market_retime_lag_ms {
+        reader = reader.with_market_retime((lag * 1e6).round() as u64);
+    }
     let mut clocks: Vec<Clock> = runs.iter().map(|_| Clock { now: 0 }).collect();
     let mut market_refused = BTreeMap::new();
     let mut last_valid_book: Option<mm_core::facts::Book> = None;
@@ -2126,6 +2165,13 @@ pub fn run(
                     count(&mut market_refused, &e);
                 }
                 let book = market_engine.state().book.clone();
+                // The latest book ticker, unless older than a second.
+                let ticker = market_engine
+                    .state()
+                    .last_ticker
+                    .as_ref()
+                    .filter(|k| t.saturating_sub(k.receive_ns) <= 1_000_000_000)
+                    .map(|k| (k.bid, k.ask));
                 if book.invalid.is_none() && book.coverage.is_some() {
                     last_valid_book = Some(book.clone());
                 }
@@ -2284,6 +2330,7 @@ pub fn run(
                                 f,
                                 &mut run.venue,
                                 &book,
+                                ticker,
                                 t,
                                 fixed_lots,
                                 fixed_max,
@@ -2414,6 +2461,8 @@ pub fn run(
             ("release_with_recovery", "no_trade"),
             ("release_with_recovery", "fixed_spread"),
             ("fixed_spread", "no_trade"),
+            ("fixed_spread_ticker", "no_trade"),
+            ("fixed_spread_ticker", "fixed_spread"),
         ];
         for (a, b) in pairs {
             let (Some(ra), Some(rb)) = (find(a), find(b)) else {
@@ -2520,6 +2569,8 @@ mod tests {
             point_estimate_diagnostic: false,
             point_estimate_recovery: None,
             point_estimate_only: false,
+            fixed_ticker: false,
+            market_retime_lag_ms: None,
         }
     }
     fn venue(queue: QueueBound) -> Venue {

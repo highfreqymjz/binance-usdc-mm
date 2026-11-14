@@ -67,6 +67,12 @@ pub struct CellKey {
     /// quoting, but not a kernel gate dimension: the gate pools it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_change_bin: Option<usize>,
+    /// A local pre-quote condition of the instrument itself (own-side
+    /// touch quantity change, recent taker flow; the estimate's plan
+    /// names which), binned by `Bins::signal_edges`. Offline research
+    /// resolution: the gate pools it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_bin: Option<usize>,
 }
 impl CellKey {
     /// The admission gate's cell: unknowable dimensions pooled, and the
@@ -77,6 +83,7 @@ impl CellKey {
             reference_bin: None,
             hidden: None,
             since_change_bin: None,
+            signal_bin: None,
             ..self.clone()
         }
     }
@@ -113,6 +120,11 @@ pub struct Bins {
     /// positive (none: `since_change_bin` stays `None`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub since_change_ms: Vec<u64>,
+    /// Edges of the local signal, increasing (none: `signal_bin` stays
+    /// `None`). A NaN signal (its own condition, e.g. the touch price
+    /// moved) takes the bin after the last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signal_edges: Vec<f64>,
 }
 impl Bins {
     pub fn validate(&self) -> Result<()> {
@@ -130,6 +142,7 @@ impl Bins {
             || !increasing_f(&self.reference_bp)
             || !self.since_change_ms.windows(2).all(|w| w[0] < w[1])
             || self.since_change_ms.first() == Some(&0)
+            || !increasing_f(&self.signal_edges)
         {
             return Err("invalid adverse selection bins".into());
         }
@@ -158,6 +171,19 @@ impl Bins {
     }
     pub fn reference_bin(&self, deviation_bp: Option<f64>) -> Option<usize> {
         deviation_bp.map(|d| self.reference_bp.iter().filter(|e| d >= **e).count())
+    }
+    /// `None` without edges or without a known signal.
+    pub fn signal_bin(&self, signal: Option<f64>) -> Option<usize> {
+        if self.signal_edges.is_empty() {
+            return None;
+        }
+        signal.map(|v| {
+            if v.is_nan() {
+                self.signal_edges.len() + 1
+            } else {
+                self.signal_edges.iter().filter(|e| v >= **e).count()
+            }
+        })
     }
     /// `None` without edges or without a known last change.
     pub fn since_change_bin(&self, since_ms: Option<u64>) -> Option<usize> {
@@ -583,6 +609,7 @@ impl GateTable {
             volume_lots: vec![],
             reference_bp: vec![],
             since_change_ms: vec![],
+            signal_edges: vec![],
         };
         bins.validate()?;
         let hex = self.estimate_sha256.len() == 64
@@ -631,6 +658,7 @@ impl GateTable {
             volume_lots: vec![],
             reference_bp: vec![],
             since_change_ms: vec![],
+            signal_edges: vec![],
         };
         let imbalance = bins.imbalance_bin(bid.1 as f64, ask.1 as f64)?;
         let spread = bins.spread_bin(spread);
@@ -752,6 +780,7 @@ mod tests {
             reference_bin: None,
             hidden: None,
             since_change_bin: None,
+            signal_bin: None,
         }
     }
     fn sample(side: i8, volume: usize, t: u64, v: f64) -> Sample {
@@ -818,6 +847,7 @@ mod tests {
             volume_lots: vec![1.0, 10.0],
             reference_bp: vec![],
             since_change_ms: vec![],
+            signal_edges: vec![],
         };
         let sha = "ab".repeat(32);
         let gate = gate_table(&t, &bins, &sha).unwrap();
@@ -844,6 +874,7 @@ mod tests {
             volume_lots: vec![1.0],
             reference_bp: vec![],
             since_change_ms: vec![],
+            signal_edges: vec![],
         };
         // (6 - 4) / 10 = 200 permille: at the edge counts as above it.
         assert_eq!(bins.imbalance_bin(6.0, 4.0), Some(2));
