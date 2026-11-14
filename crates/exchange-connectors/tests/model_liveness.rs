@@ -2,7 +2,7 @@
 //! recoverable unavailability, rewarm and restart. Synthetic loopback only.
 use exchange_connectors::{
     execution::Binding,
-    observation_bridge::{ModelRelease, ReleaseBuild, SupportDomain},
+    mm_core::contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     session::Session,
 };
 use mm_core::{
@@ -624,7 +624,7 @@ fn command_state_change_rewarms_into_registered_mode() {
     let artifact = engine.state().continuous.clone().unwrap();
     let state = with_command(engine.state(), CommandStatus::Attempted);
     let delivered =
-        exchange_connectors::observation_bridge::delivered(&state, 20, &support, 100_000_000)
+        mm_core::contracts::delivered(&state, 20, &support, 100_000_000)
             .unwrap();
     let error = artifact
         .check_received(&state, &posterior, &delivered)
