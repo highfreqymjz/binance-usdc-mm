@@ -1319,6 +1319,84 @@ fn deliver_l3_reports(
     Ok(())
 }
 
+/// Stop admitting risk at the generated-market horizon, then settle every
+/// command through Core and the virtual venue before valuing the final
+/// position. The simulator must not silently erase Core-owned orders.
+#[allow(clippy::too_many_arguments)]
+fn drain_generated_tail(
+    state: &mut ReleaseState,
+    execution: &mut crate::l3_execution::L3Execution,
+    market: &mut crate::recording::GeneratedMarket,
+    clock: &mut Clock,
+    commands: &mut BTreeMap<String, u64>,
+    refused: &mut BTreeMap<String, u64>,
+    public_records: &mut u64,
+    market_records: &mut u64,
+    start_ns: u64,
+) -> Result<()> {
+    state.engine.apply(Event::Trip {
+        reason: mm_core::engine::SHUTDOWN_HALT.into(),
+    })?;
+    service(state, execution, clock, commands)?;
+
+    // The bound protects offline runs from a simulator/controller livelock;
+    // reaching it is a failed replay, never a successful close.
+    for _ in 0..100_000 {
+        let Some(next) = execution.next_event() else {
+            service(state, execution, clock, commands)?;
+            let core = state.engine.state();
+            let unresolved = core.commands.values().any(|intent| {
+                matches!(
+                    intent.status,
+                    CommandStatus::Prepared
+                        | CommandStatus::Waiting
+                        | CommandStatus::Attempted
+                        | CommandStatus::Unknown
+                )
+            });
+            if unresolved
+                || core.orders.values().any(|order| !order.order.terminal)
+                || !market.venue.book.own_orders().is_empty()
+            {
+                return Err("generated replay ended with unsettled Core or L3 orders".into());
+            }
+            return Ok(());
+        };
+
+        let at = next.max(clock.now).max(market.venue.time.0);
+        clock.at(at);
+        let own_fills = execution.arrive(&mut market.venue, at)?;
+        if let Some(depth) = market.capture_own_book_change(at)? {
+            *public_records += feed_generated_stream(
+                state,
+                execution,
+                clock,
+                commands,
+                refused,
+                &depth,
+                "public_shutdown",
+                start_ns,
+            )?;
+        }
+        let own_trades = market.capture_own_fills(at, &own_fills)?;
+        if !own_trades.is_empty() {
+            *market_records += feed_generated_stream(
+                state,
+                execution,
+                clock,
+                commands,
+                refused,
+                &own_trades,
+                "market_shutdown",
+                start_ns,
+            )?;
+        }
+        deliver_l3_reports(state, execution, &market.venue, clock, commands, at)?;
+        service(state, execution, clock, commands)?;
+    }
+    Err("generated replay did not settle within the shutdown event bound".into())
+}
+
 fn confirmable_l3_receipt(
     state: &mut ReleaseState,
     command_id: u64,
@@ -1708,10 +1786,23 @@ pub fn run_generated(
         }
     }
 
+    drain_generated_tail(
+        &mut state,
+        &mut execution,
+        &mut market,
+        &mut clock,
+        &mut commands,
+        &mut refused,
+        &mut public_records,
+        &mut market_records,
+        start_ns,
+    )?;
+
     let end_position = execution.position();
     let before_close = execution.wealth(market.venue.mark)? - initial_cash;
+    let close_ns = end_ns.max(clock.now).max(market.venue.time.0);
     let net = execution
-        .close(&mut market.venue, end_ns)?
+        .close(&mut market.venue, close_ns)?
         .ok_or("generated L3 world lacks enough external depth to close position")?;
     let state_snapshot = state.engine.state();
     let mut release_stats = state.stats.clone();
@@ -1760,6 +1851,7 @@ pub fn run_generated(
             "generated market and own orders share one L3 price-time matching book; public L2 is delivered through the production Session and Core".into(),
             "private receipts and fills are scheduled after configured report latency and enter Core through Session::canonical".into(),
             "maker and taker fees use the explicit replay fee inputs; the closing sweep uses actual external L3 depth and fails if it cannot flatten".into(),
+            "at the market horizon Core stops new risk, issues required cancels, and the replay drains delayed execution evidence before closing; unsettled commands fail the run".into(),
             "L3 queue priority is simulator truth under the selected generated process; it is not calibrated evidence of Binance hidden liquidity".into(),
         ],
     };

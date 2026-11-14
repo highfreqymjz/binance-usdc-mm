@@ -88,10 +88,9 @@ impl L3Execution {
     /// Cancel own resting orders and close only against actual external depth.
     /// `None` means the world lacked enough executable quantity to flatten.
     pub fn close(&mut self, world: &mut Venue, now: u64) -> Result<Option<i128>> {
-        for order in world.book.own_orders() {
-            world.book.cancel(order.id);
+        if !world.book.own_orders().is_empty() || !self.orders.is_empty() {
+            return Err("Core must settle every own order before L3 close".into());
         }
-        self.orders.clear();
         if now < world.time.0 {
             return Err("L3 close time moved backwards".into());
         }
