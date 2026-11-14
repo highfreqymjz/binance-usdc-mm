@@ -532,6 +532,20 @@ pub struct ErrorEstimation {
     pub statistical: Estimate,
     pub structural: Estimate,
     pub event_tail: Estimate,
+    /// States whose released decision is not identified (design 6.4): the
+    /// optimal action differs between the queue-position bounds (Front and
+    /// Back solves of the same grid). Online, a state whose interpolation
+    /// stencil touches one of them takes no new risk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification: Option<Identification>,
+}
+/// Unidentified mesh nodes (`Domain` node index) and the evidence file
+/// they come from (`compare-queue-bounds`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identification {
+    pub unidentified_nodes: Vec<usize>,
+    pub evidence_sha256: String,
 }
 /// Largest |base − other| over `points` at every slice time of `base`:
 /// [`qvi::largest_value_change`] without the same-model requirement, for a
@@ -1708,6 +1722,7 @@ impl Program {
             statistical: simple(&estimation.statistical),
             structural: simple(&estimation.structural),
             event_tail: simple(&estimation.event_tail),
+            identification: estimation.identification.clone(),
         };
         let program_hash = compiled.program_hash.clone();
         let named = [
@@ -1885,6 +1900,9 @@ impl Program {
                 .ok_or("gated value vanished")?
                 .value
                 .error = error;
+        }
+        if let Some(identification) = &estimation.identification {
+            compiled.artifact.unidentified = identification.unidentified_nodes.clone();
         }
         compiled.artifact.validate()?;
         Ok(compiled)
@@ -2311,6 +2329,7 @@ impl Program {
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             clock: self.clock.clone(),
+            unidentified: Vec::new(),
             identity_cache: std::sync::OnceLock::new(),
             model_hash_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),

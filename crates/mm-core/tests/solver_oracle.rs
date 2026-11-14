@@ -150,6 +150,7 @@ fn release_declaring(program: &Program, money: f64) -> Released {
             statistical: Estimate::Declared(declared()),
             structural: Estimate::Declared(declared()),
             event_tail: Estimate::Declared(declared()),
+            identification: None,
         },
     )
     .unwrap();

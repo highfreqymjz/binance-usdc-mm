@@ -1171,6 +1171,59 @@ fn fit_trade_hawkes(
         fit,
     })
 }
+/// The queue-position bound (coordinator ruling: Front/Back solves; design
+/// 6.4 identifiability): `front` and `back` are releases of the same grid
+/// calibrated on the Front and the Back queue estimates. Over every slice
+/// both release and every node supported in both, the largest
+/// |V_front − V_back| is the `belief_compression` bound of the queue
+/// position (the execution hidden states are not in the model yet; their
+/// factorization error is not in this bound). Nodes of the decision slice
+/// (the last) whose released policies differ are unidentified.
+pub fn compare_queue_bounds(
+    front: &mm_core::contracts::ModelRelease,
+    back: &mm_core::contracts::ModelRelease,
+) -> Result<serde_json::Value> {
+    let (f, b) = (&front.artifact.value, &back.artifact.value);
+    if f.domain.axes != b.domain.axes
+        || f.domain.modes != b.domain.modes
+        || f.slices.len() != b.slices.len()
+        || f.slices
+            .iter()
+            .zip(&b.slices)
+            .any(|(x, y)| x.time != y.time)
+    {
+        return Err("the two releases are not of the same grid".into());
+    }
+    let (mut bound, mut at, mut compared) = (0.0_f64, None, 0usize);
+    for (x, y) in f.slices.iter().zip(&b.slices) {
+        for i in 0..x.value.len() {
+            if x.supported[i] && y.supported[i] {
+                let d = (x.value[i] - y.value[i]).abs();
+                compared += 1;
+                if d > bound {
+                    bound = d;
+                    at = Some((x.time, i));
+                }
+            }
+        }
+    }
+    let (x, y) = (
+        f.slices.last().ok_or("empty value")?,
+        b.slices.last().ok_or("empty value")?,
+    );
+    let unidentified: Vec<usize> = (0..x.policy.len())
+        .filter(|i| x.supported[*i] && y.supported[*i] && x.policy[*i] != y.policy[*i])
+        .collect();
+    Ok(serde_json::json!({
+        "term": "belief_compression",
+        "bound_money": bound,
+        "compared": compared,
+        "largest_at": at.map(|(t, i)| serde_json::json!({"time": t, "node": i})),
+        "unidentified_nodes": unidentified,
+        "decision_nodes": x.policy.len(),
+        "description": "queue position: largest |V_front - V_back| over the released slices of two releases of one grid calibrated on the Front and Back queue estimates; nodes whose decision-slice policies differ are unidentified (no new risk online). The execution hidden states are not in the model yet: their factorization error is not in this bound."
+    }))
+}
 /// The edge axis covering `coverage` of the training-part empty-side
 /// edges (see [`TemplateInput::edge_coverage`]).
 fn edge_axis(

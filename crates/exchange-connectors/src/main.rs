@@ -75,6 +75,20 @@ enum Mode {
         #[arg(long)]
         structural_only: bool,
     },
+    /// Offline: the queue-position bound of a two-sided quote-edge release
+    /// (`release_template::compare_queue_bounds`): two releases of the same
+    /// grid calibrated on the Front and the Back queue estimates. Writes the
+    /// `belief_compression` evidence file (largest |V_front − V_back| over
+    /// the released slices, and the nodes whose decisions differ) that
+    /// `calibrate-edge-release --declared-error` reads.
+    CompareQueueBounds {
+        #[arg(long)]
+        front: PathBuf,
+        #[arg(long)]
+        back: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Independently fence and recover a failed owner into separate emergency WALs.
     Watchdog {
         #[arg(long)]
@@ -612,6 +626,27 @@ fn run() -> Result<()> {
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             write_json(&mut create(output)?, &request.build()?)
         }
+        Mode::CompareQueueBounds {
+            front,
+            back,
+            output,
+        } => {
+            let load =
+                |p: &PathBuf| -> Result<exchange_connectors::observation_bridge::ModelRelease> {
+                    serde_json::from_slice(&read_bounded(p, cli.maximum_bytes)?)
+                        .map_err(|e| e.to_string())
+                };
+            let (f, b) = (load(front)?, load(back)?);
+            let mut evidence = exchange_connectors::release_template::compare_queue_bounds(&f, &b)?;
+            evidence["front_release"] = f.artifact_hash.clone().into();
+            evidence["back_release"] = b.artifact_hash.clone().into();
+            write_json(&mut create(output)?, &evidence)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({"bound_money": evidence["bound_money"],
+                    "unidentified": evidence["unidentified_nodes"].as_array().map_or(0, Vec::len)}),
+            )
+        }
         Mode::VerifyRelease {
             input,
             structural_only,
@@ -979,6 +1014,15 @@ fn run() -> Result<()> {
                         ),
                     },
                 );
+                if let Some(nodes) = evidence["unidentified_nodes"].as_array() {
+                    input.errors.identification = Some(mm_core::joint::compile::Identification {
+                        unidentified_nodes: nodes
+                            .iter()
+                            .map(|n| n.as_u64().map(|n| n as usize).ok_or("bad node index"))
+                            .collect::<std::result::Result<_, _>>()?,
+                        evidence_sha256: exchange_connectors::passive_replay::sha256_hex(&bytes),
+                    });
+                }
                 let slot = match evidence["term"].as_str() {
                     Some("action_restriction") => &mut input.errors.action_restriction,
                     Some("belief_compression") => &mut input.errors.belief_compression,
