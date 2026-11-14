@@ -64,7 +64,7 @@ sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC \
    ```
 
    文件属主 root、权限 0600；systemd 在降到 `mm` 用户之前读取。
-5. 在实例配置的 `account_check.key` 里写下你的核实结论（USDⓈ-M 接口读不到密钥权限，只能由你声明）：`{"withdrawals_disabled": true, "ip_restricted_to": ["<东京服务器公网 IP>"], "checked": "<日期 你的名字>"}`。
+5. 可选：在实例配置的 `account_check.key` 里写下你的核实记录：`{"withdrawals_disabled": true, "ip_restricted_to": ["<东京服务器公网 IP>"], "checked": "<日期 你的名字>"}`。它只写进核验结果的说明里，不作为合格依据；密钥权限由 `account-check` 从币安读取。
 
 **我们这边的命令：**
 
@@ -75,7 +75,7 @@ sudo -u mm /opt/mm/bin/exchange-connectors --venue binance --environment live --
   query instruments --state-dir /var/lib/mm/binance-SOLUSDC-private > /tmp/binance-instruments.json
 sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol SOLUSDC --instruments /tmp/binance-instruments.json \
   --example /opt/mm/share/examples/binance-private-readonly.json --out /var/lib/mm/binance-SOLUSDC-private
-# 启动前账户核验：只读，四个读请求，退出码 0 才算合格；结果另写进实例 runlog
+# 启动前账户核验：只读，五个读请求，退出码 0 才算合格；结果另写进实例 runlog
 sudo systemd-run --quiet --pipe --wait --uid=mm --gid=mm \
   --property=EnvironmentFile=/etc/mm/binance-SOLUSDC-private.env \
   /opt/mm/bin/exchange-connectors --venue binance --environment live --symbol SOLUSDC \
@@ -87,7 +87,7 @@ grep '"account_check_' /var/lib/mm/binance-SOLUSDC-private/runlog/runlog-*.ndjso
 sudo systemctl stop mm-readonly@binance-SOLUSDC-private
 ```
 
-`account-check` 的每一项（`account_check_item`，`detail` 为 `<项> <pass|fail|unknown|attested> <来源>: <说明>`，`hash` 为证据 sha256），最后一条 `account_check_summary`（`eligible`、`failed`、`unknown`）：
+`account-check` 的每一项（`account_check_item`，`detail` 为 `<项> <pass|fail|unknown> <来源>: <说明>`，`hash` 为证据 sha256），最后一条 `account_check_summary`（`eligible`、`failed`、`unknown`）：
 
 | 项 | 读取 | 合格条件 | 读不到 |
 |---|---|---|---|
@@ -97,7 +97,9 @@ sudo systemctl stop mm-readonly@binance-SOLUSDC-private
 | `single_asset` | 同上 | `multiAssetsMargin=false` | unknown |
 | `isolated` | `GET /fapi/v1/symbolConfig?symbol=` | `marginType=ISOLATED` | unknown |
 | `auto_add_margin_off` | 同上 | `isAutoAddMargin` 为 false（布尔或文档示例中的字符串 `"false"`） | unknown |
-| `api_key_no_withdrawal` | USDⓈ-M 接口读不到（只有现货 SAPI `GET /sapi/v1/account/apiRestrictions`，不在本服务出站白名单内） | 负责人声明（attested） | unknown |
+| `api_key_no_withdrawal` | `GET /sapi/v1/account/apiRestrictions`（`api.binance.com`，签名） | `enableWithdrawals=false`、`enableInternalTransfer=false`、`enableReading=true`、`ipRestrict=true`；`enableFutures` 只读部署为 false、交易部署为 true；说明里逐项写 `字段=值 ok/bad/missing` | unknown（接口不可达或返回错误；负责人记录不能替代） |
+
+出站白名单：Binance 只放行 `fapi.binance.com` 的 `/fapi/` 路径，加上实盘环境下对 `api.binance.com` 的这一个签名 `GET /sapi/v1/account/apiRestrictions`；其他任何 SAPI/现货路径、方法或 demo 环境在解析域名之前就被拒绝（`rest::egress_tests::the_egress_allowlist_admits_only_the_api_restrictions_read`）。
 
 任何一项 fail 或 unknown，账户不合格：只读运行照常，但以后的交易部署不得新增风险。撤销：负责人在币安删除该密钥，并在服务器上 `sudo shred -u /etc/mm/binance-SOLUSDC-private.env`。
 

@@ -143,6 +143,9 @@ fn reason_and_category_codes_are_stable() {
         // (appended: earlier codes keep their positions and spellings).
         "shadow_proposal",
         "shadow_proposal_failed",
+        // The startup account check (appended).
+        "account_check_item",
+        "account_check_summary",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);

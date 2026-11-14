@@ -12,12 +12,13 @@
 //! | `single_asset` | same | `multiAssetsMargin` is false |
 //! | `isolated` | `GET /fapi/v1/symbolConfig?symbol=` (signed) | `marginType` is `ISOLATED` |
 //! | `auto_add_margin_off` | same | `isAutoAddMargin` is false (bool, or the documented string `"false"`) |
-//! | `api_key_no_withdrawal` | none on the USDⓈ-M API | the owner's attestation in the config (`Attested`); the key restrictions are only readable on the spot SAPI host (`GET /sapi/v1/account/apiRestrictions`, `enableWithdrawals`), outside this service's egress allowlist |
+//! | `api_key_no_withdrawal` | `GET /sapi/v1/account/apiRestrictions` (signed, `api.binance.com`; the one SAPI path the egress allowlist admits, `rest::rest_destination`) | `enableWithdrawals` and `enableInternalTransfer` false, `enableReading` true, `ipRestrict` true, and `enableFutures` true for a trading deployment, false for a read-only one |
 //!
 //! A read that failed or a field that is missing makes its items `Unknown`.
-//! The account is eligible for new risk only when every item is `Pass`
-//! (`api_key_no_withdrawal`: `Pass` or `Attested`); otherwise the service
-//! adds no risk. A read-only deployment only reports.
+//! The account is eligible for new risk only when every item is `Pass`;
+//! otherwise the service adds no risk. A read-only deployment only reports.
+//! The owner's statement about the key (`account_check.key`) is recorded in
+//! the key item's detail and is never a basis for passing it.
 //!
 //! Sources: <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information>,
 //! `.../account/rest-api/User-Commission-Rate`, `.../account/rest-api/Account-Config`,
@@ -35,8 +36,6 @@ pub enum Status {
     Fail,
     /// The read failed or did not carry the field: not verified.
     Unknown,
-    /// Not readable here; stated by the account owner in the config.
-    Attested,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Item {
@@ -53,11 +52,12 @@ pub struct Item {
 pub struct Readiness {
     pub symbol: String,
     pub items: Vec<Item>,
-    /// Every item passes (the key item may be attested).
+    /// Every item passes.
     pub eligible_for_new_risk: bool,
 }
 /// The account owner's statement about the API key, recorded in the
-/// service config (the key's restrictions are not readable on USDⓈ-M).
+/// service config. Extra information only: the key item is decided from
+/// `GET /sapi/v1/account/apiRestrictions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyAttestation {
@@ -74,12 +74,14 @@ pub struct Inputs<'a> {
     pub commission: std::result::Result<&'a [u8], String>,
     pub account_config: std::result::Result<&'a [u8], String>,
     pub symbol_config: std::result::Result<&'a [u8], String>,
+    pub api_restrictions: std::result::Result<&'a [u8], String>,
 }
 
 const EXCHANGE_INFO: &str = "GET /fapi/v1/exchangeInfo";
 const COMMISSION: &str = "GET /fapi/v1/commissionRate";
 const ACCOUNT_CONFIG: &str = "GET /fapi/v1/accountConfig";
 const SYMBOL_CONFIG: &str = "GET /fapi/v1/symbolConfig";
+const API_RESTRICTIONS: &str = "GET /sapi/v1/account/apiRestrictions";
 
 fn item(name: &str, status: Status, source: &str, detail: String, raw: Option<&[u8]>) -> Item {
     Item {
@@ -108,10 +110,13 @@ fn is_false(value: &Value) -> Option<bool> {
     }
 }
 
-/// The verdict on `inputs` for the bound symbol.
+/// The verdict on `inputs` for the bound symbol. `futures_trading` is
+/// whether the deployment places orders: the key must then carry the
+/// futures trading permission, and a read-only deployment's key must not.
 pub fn evaluate(
     binding: &Binding,
     inputs: &Inputs<'_>,
+    futures_trading: bool,
     attestation: Option<&KeyAttestation>,
 ) -> Result<Readiness> {
     binding.validate()?;
@@ -307,44 +312,62 @@ pub fn evaluate(
     });
 
     // API key.
-    items.push(match attestation {
-        Some(a)
-            if a.withdrawals_disabled
-                && !a.ip_restricted_to.is_empty()
-                && !a.checked.is_empty() =>
-        {
-            item(
-                "api_key_no_withdrawal",
-                Status::Attested,
-                "owner attestation (config account_check.key)",
-                format!(
-                    "withdrawals disabled, IP restricted to {}; checked {}",
-                    a.ip_restricted_to.join(","),
-                    a.checked
-                ),
-                None,
+    let stated = attestation.map_or_else(
+        || "; no owner statement".to_string(),
+        |a| {
+            format!(
+                "; owner states withdrawals_disabled={}, IP {}, checked {}",
+                a.withdrawals_disabled,
+                a.ip_restricted_to.join(","),
+                a.checked
             )
-        }
-        Some(_) => item(
-            "api_key_no_withdrawal",
-            Status::Fail,
-            "owner attestation (config account_check.key)",
-            "attestation does not state withdrawals disabled with an IP restriction".into(),
-            None,
-        ),
-        None => item(
+        },
+    );
+    items.push(match parse(&inputs.api_restrictions) {
+        Err(e) => item(
             "api_key_no_withdrawal",
             Status::Unknown,
-            "not readable on USDⓈ-M (spot SAPI GET /sapi/v1/account/apiRestrictions)",
-            "no owner attestation".into(),
+            API_RESTRICTIONS,
+            format!("{e}{stated}"),
             None,
         ),
+        Ok((v, raw)) => {
+            let wanted = [
+                ("enableWithdrawals", false),
+                ("enableInternalTransfer", false),
+                ("enableReading", true),
+                ("ipRestrict", true),
+                ("enableFutures", futures_trading),
+            ];
+            let mut status = Status::Pass;
+            let mut fields = Vec::new();
+            for (field, want) in wanted {
+                let verdict = match v[field].as_bool() {
+                    None => {
+                        if status == Status::Pass {
+                            status = Status::Unknown;
+                        }
+                        "missing"
+                    }
+                    Some(got) if got == want => "ok",
+                    Some(_) => {
+                        status = Status::Fail;
+                        "bad"
+                    }
+                };
+                fields.push(format!("{field}={} {verdict}", v[field]));
+            }
+            item(
+                "api_key_no_withdrawal",
+                status,
+                API_RESTRICTIONS,
+                format!("{}{stated}", fields.join(",")),
+                Some(raw),
+            )
+        }
     });
 
-    let eligible_for_new_risk = items.iter().all(|i| {
-        i.status == Status::Pass
-            || (i.item == "api_key_no_withdrawal" && i.status == Status::Attested)
-    });
+    let eligible_for_new_risk = items.iter().all(|i| i.status == Status::Pass);
     Ok(Readiness {
         symbol,
         items,
@@ -354,7 +377,7 @@ pub fn evaluate(
 
 /// The verdict in the run log: one `account_check_item` per item
 /// (category `gate`; detail `<item> <status> <source>: <detail>`, value
-/// `pass` 1 for Pass or Attested, else 0, `hash` the evidence sha256), then
+/// `pass` 1 for Pass, else 0, `hash` the evidence sha256), then
 /// one `account_check_summary` (value `eligible` 1 or 0, `failed`,
 /// `unknown`).
 pub fn log(runlog: &crate::runlog::RunLog, readiness: &Readiness) {
@@ -364,13 +387,9 @@ pub fn log(runlog: &crate::runlog::RunLog, readiness: &Readiness) {
             Status::Pass => "pass",
             Status::Fail => "fail",
             Status::Unknown => "unknown",
-            Status::Attested => "attested",
         };
         let mut event = Event::new(Category::Gate, Reason::AccountCheckItem)
-            .value(
-                "pass",
-                i128::from(matches!(i.status, Status::Pass | Status::Attested)),
-            )
+            .value("pass", i128::from(i.status == Status::Pass))
             .detail(&format!("{} {status} {}: {}", i.item, i.source, i.detail));
         if let Some(h) = &i.evidence_sha256 {
             event = event.hash(h);
@@ -428,6 +447,25 @@ mod tests {
         )
         .unwrap()
     }
+    // The documentation's response example with this deployment's
+    // permissions: reading only, IP restricted, no withdrawals or transfers.
+    fn restrictions(edit: &[(&str, Value)]) -> Vec<u8> {
+        let mut v = serde_json::json!({"ipRestrict": true, "createTime": 1698645219000u64,
+            "enableReading": true, "enableWithdrawals": false,
+            "enableInternalTransfer": false, "enableMargin": false,
+            "enableFutures": false, "permitsUniversalTransfer": false,
+            "enableVanillaOptions": false, "enableFixApiTrade": false,
+            "enableFixReadOnly": false, "enableSpotAndMarginTrading": false,
+            "enablePortfolioMarginTrading": false});
+        for (k, x) in edit {
+            if x.is_null() {
+                v.as_object_mut().unwrap().remove(*k);
+            } else {
+                v[*k] = x.clone();
+            }
+        }
+        serde_json::to_vec(&v).unwrap()
+    }
     fn key() -> KeyAttestation {
         KeyAttestation {
             withdrawals_disabled: true,
@@ -450,15 +488,10 @@ mod tests {
             account_config(false, false),
             symbol_config("ISOLATED", Value::Bool(false)),
         );
-        let ok = Inputs {
-            exchange_info: Ok(&info),
-            commission: Ok(&fee),
-            account_config: Ok(&acct),
-            symbol_config: Ok(&sym),
-        };
-        let r = evaluate(&b, &ok, Some(&key())).unwrap();
+        let ok = ok_inputs(&info, &fee, &acct, &sym);
+        let r = evaluate(&b, &ok, false, Some(&key())).unwrap();
         assert!(r.eligible_for_new_risk, "{r:?}");
-        assert_eq!(status(&r, "api_key_no_withdrawal"), Status::Attested);
+        assert_eq!(status(&r, "api_key_no_withdrawal"), Status::Pass);
         // The documentation's string form of isAutoAddMargin.
         let sym_string = symbol_config("ISOLATED", Value::String("false".into()));
         let r = evaluate(
@@ -467,6 +500,7 @@ mod tests {
                 symbol_config: Ok(&sym_string),
                 ..ok_inputs(&info, &fee, &acct, &sym)
             },
+            false,
             Some(&key()),
         )
         .unwrap();
@@ -494,7 +528,7 @@ mod tests {
                 2 => inputs.account_config = Ok(body),
                 _ => inputs.symbol_config = Ok(body),
             }
-            let r = evaluate(&b, &inputs, Some(&key())).unwrap();
+            let r = evaluate(&b, &inputs, false, Some(&key())).unwrap();
             assert_eq!(status(&r, name), Status::Fail, "{name}: {r:?}");
             assert!(!r.eligible_for_new_risk, "{name}");
         }
@@ -506,6 +540,7 @@ mod tests {
                 commission: Ok(&rebate),
                 ..ok_inputs(&info, &fee, &acct, &sym)
             },
+            false,
             Some(&key()),
         )
         .unwrap();
@@ -517,12 +552,129 @@ mod tests {
             commission: Ok(fee),
             account_config: Ok(acct),
             symbol_config: Ok(sym),
+            api_restrictions: Ok(READ_ONLY_KEY.get_or_init(|| restrictions(&[]))),
         }
+    }
+    static READ_ONLY_KEY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+    // The key item is decided from apiRestrictions alone: each wrong
+    // permission fails it, a missing field or a failed read is unknown,
+    // and the owner's statement never passes it.
+    #[test]
+    fn the_key_item_is_read_from_api_restrictions() {
+        let b = binding();
+        let (info, fee, acct, sym) = (
+            exchange_info("PERPETUAL", "USDC"),
+            commission("0"),
+            account_config(false, false),
+            symbol_config("ISOLATED", Value::Bool(false)),
+        );
+        let base = || ok_inputs(&info, &fee, &acct, &sym);
+        let r = evaluate(&b, &base(), false, None).unwrap();
+        assert!(r.eligible_for_new_risk, "{r:?}");
+        let detail = &r
+            .items
+            .iter()
+            .find(|i| i.item == "api_key_no_withdrawal")
+            .unwrap();
+        assert_eq!(detail.source, "GET /sapi/v1/account/apiRestrictions");
+        for field in [
+            "enableWithdrawals=false ok",
+            "enableInternalTransfer=false ok",
+            "enableReading=true ok",
+            "ipRestrict=true ok",
+            "enableFutures=false ok",
+        ] {
+            assert!(detail.detail.contains(field), "{}", detail.detail);
+        }
+        assert!(detail.evidence_sha256.is_some());
+        // The same read-only key under a trading deployment lacks futures
+        // trading; a trading key is refused for a read-only deployment.
+        let r = evaluate(&b, &base(), true, None).unwrap();
+        assert_eq!(status(&r, "api_key_no_withdrawal"), Status::Fail);
+        let trading = restrictions(&[("enableFutures", true.into())]);
+        let with = |body: &'static [u8]| Inputs {
+            api_restrictions: Ok(body),
+            ..base()
+        };
+        let trading: &'static [u8] = trading.leak();
+        assert!(
+            evaluate(&b, &with(trading), true, None)
+                .unwrap()
+                .eligible_for_new_risk
+        );
+        assert_eq!(
+            status(
+                &evaluate(&b, &with(trading), false, None).unwrap(),
+                "api_key_no_withdrawal"
+            ),
+            Status::Fail
+        );
+        for (field, value) in [
+            ("enableWithdrawals", Value::Bool(true)),
+            ("enableInternalTransfer", Value::Bool(true)),
+            ("enableReading", Value::Bool(false)),
+            ("ipRestrict", Value::Bool(false)),
+        ] {
+            let body: &'static [u8] = restrictions(&[(field, value)]).leak();
+            let r = evaluate(&b, &with(body), false, Some(&key())).unwrap();
+            let i = r
+                .items
+                .iter()
+                .find(|i| i.item == "api_key_no_withdrawal")
+                .unwrap();
+            assert_eq!(i.status, Status::Fail, "{field}");
+            assert!(i.detail.contains(&format!("{field}=")) && i.detail.contains(" bad"));
+            assert!(!r.eligible_for_new_risk);
+        }
+        // A missing field is unknown; a wrong one still fails beside it.
+        let missing: &'static [u8] = restrictions(&[("enableWithdrawals", Value::Null)]).leak();
+        let r = evaluate(&b, &with(missing), false, Some(&key())).unwrap();
+        assert_eq!(status(&r, "api_key_no_withdrawal"), Status::Unknown);
+        let both: &'static [u8] = restrictions(&[
+            ("enableWithdrawals", Value::Null),
+            ("ipRestrict", false.into()),
+        ])
+        .leak();
+        let r = evaluate(&b, &with(both), false, None).unwrap();
+        assert_eq!(status(&r, "api_key_no_withdrawal"), Status::Fail);
+        // Unreachable or an error answer: unknown, whatever the owner states.
+        for failed in [
+            "HTTP 451".to_string(),
+            "HTTP 401".into(),
+            "response is not JSON".into(),
+        ] {
+            let r = evaluate(
+                &b,
+                &Inputs {
+                    api_restrictions: Err(failed.clone()),
+                    ..base()
+                },
+                false,
+                Some(&key()),
+            )
+            .unwrap();
+            let i = r
+                .items
+                .iter()
+                .find(|i| i.item == "api_key_no_withdrawal")
+                .unwrap();
+            assert_eq!(i.status, Status::Unknown, "{failed}");
+            assert!(i.detail.starts_with(&failed) && i.detail.contains("owner states"));
+            assert!(!r.eligible_for_new_risk);
+        }
+        let html: &'static [u8] = b"<html>";
+        assert_eq!(
+            status(
+                &evaluate(&b, &with(html), false, None).unwrap(),
+                "api_key_no_withdrawal"
+            ),
+            Status::Unknown
+        );
     }
 
     // A failed read or a missing field is not a pass: unknown, and the
-    // account adds no risk; without the owner's attestation the key item
-    // is unknown too.
+    // account adds no risk.
     #[test]
     fn an_unreadable_or_incomplete_answer_is_unknown_and_not_eligible() {
         let b = binding();
@@ -532,15 +684,15 @@ mod tests {
             account_config(false, false),
             symbol_config("ISOLATED", Value::Bool(false)),
         );
-        let r = evaluate(&b, &ok_inputs(&info, &fee, &acct, &sym), None).unwrap();
-        assert_eq!(status(&r, "api_key_no_withdrawal"), Status::Unknown);
-        assert!(!r.eligible_for_new_risk);
+        let r = evaluate(&b, &ok_inputs(&info, &fee, &acct, &sym), false, None).unwrap();
+        assert!(r.eligible_for_new_risk);
         let r = evaluate(
             &b,
             &Inputs {
                 account_config: Err("HTTP 401".into()),
                 ..ok_inputs(&info, &fee, &acct, &sym)
             },
+            false,
             Some(&key()),
         )
         .unwrap();
@@ -554,16 +706,11 @@ mod tests {
                 account_config: Ok(&empty),
                 ..ok_inputs(&info, &fee, &acct, &sym)
             },
+            false,
             Some(&key()),
         )
         .unwrap();
         assert_eq!(status(&r, "one_way"), Status::Unknown);
-        let partial = KeyAttestation {
-            ip_restricted_to: vec![],
-            ..key()
-        };
-        let r = evaluate(&b, &ok_inputs(&info, &fee, &acct, &sym), Some(&partial)).unwrap();
-        assert_eq!(status(&r, "api_key_no_withdrawal"), Status::Fail);
     }
 
     // The private read-only example validates, and the read-only flag

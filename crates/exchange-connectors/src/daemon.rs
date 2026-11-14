@@ -100,8 +100,9 @@ pub struct ConfigFile {
     /// or the decision shadow, so no write can be built or sent. Default off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
-    /// Inputs of the startup account check (`account_check`) the reads
-    /// cannot give: the owner's attestation about the API key.
+    /// Startup account check (`account_check`) extras: the owner's record
+    /// about the API key, logged beside the key item but never a basis for
+    /// passing it (the item is read from apiRestrictions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_check: Option<AccountCheckConfig>,
     #[serde(default)]

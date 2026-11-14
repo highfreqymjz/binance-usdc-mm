@@ -133,9 +133,10 @@ enum Mode {
     },
     /// Read-only startup account check of a Binance USDⓈ-M account against a
     /// service config (`account_check`): product, maker fee exactly 0,
-    /// one-way, single-asset, isolated, auto-add margin off, and the
-    /// owner's API-key attestation. Four reads (exchangeInfo public;
-    /// commissionRate, accountConfig, symbolConfig signed with the key from
+    /// one-way, single-asset, isolated, auto-add margin off, and the API
+    /// key's permissions. Five reads (exchangeInfo public; commissionRate,
+    /// accountConfig, symbolConfig and the spot-host
+    /// /sapi/v1/account/apiRestrictions signed with the key from
     /// BINANCE_API_KEY / BINANCE_API_SECRET); never writes. Prints the
     /// verdict as JSON, writes `account_check` run log events into the
     /// config's run log, and exits non-zero unless the account is eligible
@@ -810,11 +811,12 @@ fn run() -> Result<()> {
                     Err(format!("HTTP {}", r.status))
                 }
             };
-            let (info, commission, account, symbol) = (
+            let (info, commission, account, symbol, key) = (
                 read(Query::Instruments),
                 read(Query::Commission),
                 read(Query::AccountConfig),
                 read(Query::SymbolConfig),
+                read(Query::ApiRestrictions),
             );
             let readiness = exchange_connectors::account_check::evaluate(
                 &config.binding,
@@ -823,7 +825,9 @@ fn run() -> Result<()> {
                     commission: commission.as_deref().map_err(String::clone),
                     account_config: account.as_deref().map_err(String::clone),
                     symbol_config: symbol.as_deref().map_err(String::clone),
+                    api_restrictions: key.as_deref().map_err(String::clone),
                 },
+                config.execution.is_some(),
                 config.account_check.as_ref().and_then(|c| c.key.as_ref()),
             )?;
             let (runlog, guard) = exchange_connectors::runlog::open(
