@@ -52,7 +52,7 @@ pub(crate) fn posting(config: &Config, _side: i8, _price: i64, lots: i64) -> Mod
     for e in &mut fitted.empty_edge {
         e.theta = 1.5;
     }
-    fitted.exit_ticks = 0.0;
+    fitted.exit_cost_ticks.iter_mut().for_each(|e| *e = 0.0);
     fitted.mark_drift_bound = 0.0;
     let built = release_template::program(&input, &fitted).unwrap();
     let release = template::with_adverse(built, 5.0).build().unwrap();

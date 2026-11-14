@@ -40,7 +40,7 @@ fn release() -> ModelRelease {
     for f in &mut fitted.fill {
         f.join_edge = 1.5;
     }
-    fitted.exit_ticks = 0.0;
+    fitted.exit_cost_ticks.iter_mut().for_each(|e| *e = 0.0);
     fitted.mark_drift_bound = 0.0;
     let mut input = template::input(LOTS);
     // Test-only: the 0.4 s horizon's doubling error is of the order of the

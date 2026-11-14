@@ -125,10 +125,27 @@ pub struct EdgeWealthAttachment {
 /// - Every flow of every mode loses `|q| * drift_bound * tick_lot` per
 ///   second: the official mark drift is not known in sign, so its bound is
 ///   charged against whatever the position is.
-/// - Every terminal value loses `|q| * tick_lot * (exit_ticks + taker
-///   rate * maximum_mark_ticks)`: the position is closed at the horizon by
-///   crossing `exit_ticks` from the mark and paying the contract's taker
-///   fee.
+/// - Every terminal value is `u(T,q) = X_close(q) - q m` (design 4.2):
+///   it loses `tick_lot * (E(|q|) + taker rate * maximum_mark_ticks *
+///   |q|)`, with `E(k) = exit_cost_ticks[k - 1]` the conservative cost of
+///   sweeping `k` lots through the opposite book relative to the mark
+///   (tick·lots, taker fee excluded: the contract's fee is charged here
+///   on the mark bound), `E(0) = 0`. The table is convex and
+///   nondecreasing (checked); it is not extrapolated past its end.
+/// - A mode with a live order whose remainder can still fill also loses
+///   `pending.fill_rate_per_second * pending.confirm_seconds * tick_lot *
+///   max(0, E'(|q + side|) - E'(|q|))` per such order, `E'(k) = E(k) +
+///   taker * maximum_mark_ticks * k`: the order can fill before the
+///   cancel that closes the session is confirmed, adding one lot whose
+///   exit is the marginal cost of the table (design 4.2: resolve
+///   residual orders first). The passive edge of that fill is not
+///   credited (conservative).
+/// - With `margin`, every flow of a mode with `q != 0` loses the capital
+///   cost `capital_rate_per_second * maintenance(notional(|q|))` (the
+///   exchange's bracket schedule, `risk::maintenance`, at the upper mark
+///   bound), and a mode whose maintenance exceeds `collateral_atoms` is
+///   refused: the inventory domain (the action set reaching it) must
+///   shrink below that bracket.
 /// - `[minimum_mark_ticks, maximum_mark_ticks]` must cover the release's
 ///   official mark support (checked at build), so the fee and adverse
 ///   selection bounds hold online.
@@ -138,7 +155,77 @@ pub struct EdgeAccounting {
     pub minimum_mark_ticks: f64,
     pub maximum_mark_ticks: f64,
     pub drift_bound_ticks_per_second: f64,
-    pub exit_ticks: f64,
+    /// `exit_cost_ticks[k - 1]`: total cost (tick·lots, relative to the
+    /// mark, fee excluded) of closing `k` lots. Covers every catalog
+    /// inventory.
+    pub exit_cost_ticks: Vec<f64>,
+    pub pending: PendingExposure,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<MarginCost>,
+}
+/// Fills of a live order before the closing cancel is confirmed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingExposure {
+    /// Upper bound of a live order's fill intensity, per second.
+    pub fill_rate_per_second: f64,
+    /// Time from the closing cancel to its confirmation, seconds.
+    pub confirm_seconds: f64,
+}
+/// Exchange maintenance margin brackets (notional and amounts in money
+/// atoms of the contract) and the capital cost of the margin held.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarginCost {
+    pub brackets: Vec<crate::risk::Bracket>,
+    /// Money per money of maintenance margin per second.
+    pub capital_rate_per_second: f64,
+    /// Collateral available for maintenance, money atoms.
+    pub collateral_atoms: i128,
+}
+impl EdgeAccounting {
+    /// `E'(k)`: exit cost of `k` lots including the taker fee on the mark
+    /// bound, tick·lots.
+    pub fn exit_with_fee(&self, lots: u64, taker: f64) -> Result<f64> {
+        let slip = match lots {
+            0 => 0.0,
+            k => *self
+                .exit_cost_ticks
+                .get((k - 1) as usize)
+                .ok_or("inventory beyond the exit cost table")?,
+        };
+        Ok(slip + taker * self.maximum_mark_ticks * lots as f64)
+    }
+    fn validate(&self) -> Result<()> {
+        let (low, high) = (self.minimum_mark_ticks, self.maximum_mark_ticks);
+        let mut previous = (0.0, 0.0);
+        for e in &self.exit_cost_ticks {
+            let step = e - previous.0;
+            if !e.is_finite() || step < -1e-9 || step < previous.1 - 1e-9 * (1.0 + e.abs()) {
+                return Err("exit cost table must be finite, nondecreasing and convex".into());
+            }
+            previous = (*e, step);
+        }
+        let p = &self.pending;
+        if !(low.is_finite() && high.is_finite() && low > 0.0 && high >= low)
+            || !self.drift_bound_ticks_per_second.is_finite()
+            || self.drift_bound_ticks_per_second < 0.0
+            || self.exit_cost_ticks.is_empty()
+            || !(p.fill_rate_per_second.is_finite() && p.fill_rate_per_second >= 0.0)
+            || !(p.confirm_seconds.is_finite() && p.confirm_seconds >= 0.0)
+        {
+            return Err("invalid edge accounting".into());
+        }
+        if let Some(m) = &self.margin {
+            if !(m.capital_rate_per_second.is_finite() && m.capital_rate_per_second >= 0.0)
+                || m.collateral_atoms < 0
+            {
+                return Err("invalid margin cost".into());
+            }
+            crate::risk::maintenance(0, &m.brackets)?;
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1053,15 +1140,8 @@ impl Program {
             .edge_accounting
             .as_ref()
             .ok_or("edge wealth requires edge_accounting")?;
+        accounting.validate()?;
         let (low, high) = (accounting.minimum_mark_ticks, accounting.maximum_mark_ticks);
-        if !(low.is_finite() && high.is_finite() && low > 0.0 && high >= low)
-            || !accounting.drift_bound_ticks_per_second.is_finite()
-            || accounting.drift_bound_ticks_per_second < 0.0
-            || !accounting.exit_ticks.is_finite()
-            || accounting.exit_ticks < 0.0
-        {
-            return Err("invalid edge accounting".into());
-        }
         let contract = self
             .contract
             .as_ref()
@@ -1192,18 +1272,88 @@ impl Program {
         }
         // Drift bound and the terminal close, on every mode.
         let taker = rate(super::wealth::Liquidity::Taker).max(0.0);
+        let money = 10_f64.powi(i32::from(contract.money_decimals));
+        let reach = self
+            .execution
+            .as_ref()
+            .and_then(|e| e.catalog.as_ref())
+            .map(|c| (c.minimum_inventory_lots, c.maximum_inventory_lots))
+            .ok_or("edge wealth requires the execution catalog")?;
         for (m, mode) in model.modes.iter_mut().enumerate() {
-            let q = modes[m].inventory_lots.unsigned_abs() as f64;
+            let inventory = modes[m].inventory_lots;
+            let q = inventory.unsigned_abs() as f64;
+            let terminal = Self::terminal_cost(accounting, &modes[m], reach, taker)?;
+            let capital = match &accounting.margin {
+                Some(margin) if inventory != 0 => {
+                    let units = contract.units();
+                    let price = (high.ceil() as i64)
+                        .checked_mul(units.tick)
+                        .ok_or("margin price overflow")?;
+                    let lots = inventory
+                        .checked_abs()
+                        .and_then(|l| l.checked_mul(units.lot))
+                        .ok_or("margin quantity overflow")?;
+                    let notional = contract.notional(price, lots)?;
+                    let maintenance = crate::risk::maintenance(notional, &margin.brackets)?;
+                    if maintenance > margin.collateral_atoms {
+                        return Err(format!(
+                            "inventory {inventory} lots needs maintenance margin {maintenance} atoms beyond the collateral {}: shrink the inventory domain",
+                            margin.collateral_atoms
+                        ));
+                    }
+                    maintenance as f64 / money * margin.capital_rate_per_second
+                }
+                _ => 0.0,
+            };
             for flow in &mut mode.flows {
                 for w in &mut flow.wealth_rate {
-                    w.intercept -= q * accounting.drift_bound_ticks_per_second * tick_lot;
+                    w.intercept -= q * accounting.drift_bound_ticks_per_second * tick_lot + capital;
                 }
             }
             for t in &mut mode.terminal {
-                t.intercept -= q * tick_lot * (accounting.exit_ticks + taker * high);
+                t.intercept -= tick_lot * terminal;
             }
         }
         Ok(())
+    }
+    /// Terminal loss of a catalog mode in tick·lots (see
+    /// [`EdgeAccounting`]): the exit of its inventory and the expected
+    /// marginal exit of fills of its live orders before the closing cancel
+    /// is confirmed. A live order at the edge of the catalog inventory
+    /// `reach` whose fill would leave it is not reachable (every post
+    /// template's complete fill stays inside the catalog) and adds nothing.
+    pub fn terminal_cost(
+        accounting: &EdgeAccounting,
+        mode: &super::parametric::CatalogMode,
+        reach: (i64, i64),
+        taker: f64,
+    ) -> Result<f64> {
+        let q = mode.inventory_lots;
+        let base = accounting.exit_with_fee(q.unsigned_abs(), taker)?;
+        let mut cost = base;
+        for (side, state) in &mode.sides {
+            if let super::parametric::SideState::Order {
+                total_lots,
+                filled_lots,
+                ..
+            } = state
+            {
+                if total_lots > filled_lots {
+                    let next = q
+                        .checked_add(i64::from(*side))
+                        .ok_or("inventory overflow")?;
+                    if next < reach.0 || next > reach.1 {
+                        continue;
+                    }
+                    let marginal =
+                        (accounting.exit_with_fee(next.unsigned_abs(), taker)? - base).max(0.0);
+                    cost += accounting.pending.fill_rate_per_second
+                        * accounting.pending.confirm_seconds
+                        * marginal;
+                }
+            }
+        }
+        Ok(cost)
     }
     /// Mark factor `1 + side * displacement_bp / 10^4` of each adverse
     /// selection reset, keyed by (mode, flow, label). The label must exist

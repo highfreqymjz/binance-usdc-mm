@@ -58,7 +58,8 @@ use mm_core::{
         },
         compile::{
             AdverseSelection, ComputedTerm, EdgeAccounting, EdgeFill, EdgePath,
-            EdgeWealthAttachment, ErrorEstimation, Estimate, ModeSpec, Perturbation, Program,
+            EdgeWealthAttachment, ErrorEstimation, Estimate, ModeSpec, PendingExposure,
+            Perturbation, Program,
         },
         control::Plan as ControlPlan,
         fitting::{self, DiffusionFit, DiffusionRequest, MeanRevertingFit},
@@ -141,6 +142,11 @@ pub struct TemplateInput {
     /// order's life, not the sub-second jumps of a 1 s mark and a 100 ms
     /// touch, which a diffusion fitted increment by increment overstates.
     pub sampling_seconds: f64,
+    /// Convex exit cost table from the recorded depth
+    /// (`release_calibration::exit_cost_table`), `[k - 1]` for `k` lots.
+    /// Absent: `k` times the 95% train quantile of the empty edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_cost_ticks: Option<Vec<f64>>,
 }
 
 /// Fill intensity of a live order on one side: `join_rate * exp(-decay *
@@ -162,7 +168,9 @@ pub struct Fitted {
     pub mark_drift_se: f64,
     pub mark_drift_bound: f64,
     pub fill: [FillLaw; 2],
-    pub exit_ticks: f64,
+    /// `exit_cost_ticks[k - 1]`: cost of closing `k` lots (see
+    /// `compile::EdgeAccounting`).
+    pub exit_cost_ticks: Vec<f64>,
 }
 
 fn c(v: f64) -> Affine {
@@ -645,7 +653,25 @@ pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
             minimum_mark_ticks: input.support.minimum_official_mark as f64 / tick,
             maximum_mark_ticks: input.support.maximum_official_mark as f64 / tick,
             drift_bound_ticks_per_second: fitted.mark_drift_bound,
-            exit_ticks: fitted.exit_ticks,
+            exit_cost_ticks: fitted.exit_cost_ticks.clone(),
+            pending: PendingExposure {
+                // The fill law at the nearest edge of the axis bounds a
+                // live order's intensity.
+                fill_rate_per_second: fitted
+                    .fill
+                    .iter()
+                    .map(|f| {
+                        let nearest = input
+                            .edge_axis
+                            .iter()
+                            .copied()
+                            .fold(f64::INFINITY, f64::min);
+                        f.join_rate * (f.decay_per_tick * (f.join_edge - nearest).max(0.0)).exp()
+                    })
+                    .fold(0.0, f64::max),
+                confirm_seconds: 1.0 / input.own_transition_prior_rate,
+            },
+            margin: None,
         }),
         edge_taper: vec![BID_EDGE, ASK_EDGE],
         clock: Some(Clock {
@@ -802,18 +828,26 @@ pub fn calibrate(
         })
     };
     let fill = [law(1, 0)?, law(-1, 1)?];
-    let exit_ticks = empty_edge
-        .iter()
-        .filter_map(|f| f.train_quantiles.map(|q| q.2))
-        .fold(0.0_f64, f64::max)
-        .max(0.0);
+    let exit_cost_ticks = match &input.exit_cost_ticks {
+        Some(table) => table.clone(),
+        None => {
+            let exit_ticks = empty_edge
+                .iter()
+                .filter_map(|f| f.train_quantiles.map(|q| q.2))
+                .fold(0.0_f64, f64::max)
+                .max(0.0);
+            (1..=input.maximum_inventory_lots.max(1))
+                .map(|k| k as f64 * exit_ticks)
+                .collect()
+        }
+    };
     let fitted = Fitted {
         empty_edge,
         mark,
         mark_drift_se,
         mark_drift_bound,
         fill,
-        exit_ticks,
+        exit_cost_ticks,
     };
     let mut input = input.clone();
     let fewest = fitted
@@ -952,7 +986,7 @@ pub(crate) mod tests {
             mark_drift_se: 0.01,
             mark_drift_bound: 0.02,
             fill: [law(0.5), law(0.5)],
-            exit_ticks: 1.5,
+            exit_cost_ticks: (1..=4).map(|k| 1.5 * k as f64).collect(),
         }
     }
     /// Test-only template input: tiny grid, short horizon, `order_lots`

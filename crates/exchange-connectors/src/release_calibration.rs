@@ -834,3 +834,507 @@ mod timestamp_tests {
         assert_eq!(grid(1.0), 1.0);
     }
 }
+
+/// Inputs of [`exit_cost_table`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitTableRequest {
+    /// Table rows `|q| = 1..=maximum_lots` (contract lots).
+    pub maximum_lots: i64,
+    /// Taker fee rate (fraction of notional), explicit: the account's rate
+    /// is not in public data.
+    pub taker_fee_rate: f64,
+    /// Conservative quantile of the per-sample cost, e.g. 0.95.
+    pub quantile: f64,
+    /// Official mark support in ticks: lots the visible book cannot take
+    /// are closed at the support edge (sell at the minimum, buy at the
+    /// maximum), never at the mark.
+    pub minimum_mark_ticks: f64,
+    pub maximum_mark_ticks: f64,
+    /// One sample per this many exchange seconds of a valid book.
+    pub sample_seconds: f64,
+}
+/// Exit cost table of `|q| = 1..=maximum_lots`, tick·lots relative to the
+/// book mid, the worse of closing a long and a short.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitTable {
+    pub request: ExitTableRequest,
+    pub samples: usize,
+    /// Samples (per row) where the visible depth (within the decoder's
+    /// coverage) could not take the row's lots on at least one side.
+    pub short_depth_samples: Vec<usize>,
+    /// Empirical quantile of the cost excluding / including the taker
+    /// fee, before the convex majorant.
+    pub empirical_slippage_ticks: Vec<f64>,
+    pub empirical_cost_ticks: Vec<f64>,
+    /// Convex nondecreasing majorant of the empirical slippage: what
+    /// `compile::EdgeAccounting::exit_cost_ticks` takes (the contract fee
+    /// is charged there).
+    pub slippage_ticks: Vec<f64>,
+    /// Convex majorant of the cost including the taker fee (reported).
+    pub cost_ticks: Vec<f64>,
+}
+/// Smallest-step convex nondecreasing majorant through `(0, 0)`:
+/// `f(k) = max(c_k, 2 f(k-1) - f(k-2), f(k-1))`.
+fn convex_majorant(c: &[f64]) -> Vec<f64> {
+    let mut f: Vec<f64> = Vec::with_capacity(c.len());
+    for (k, v) in c.iter().enumerate() {
+        let (a, b) = match k {
+            0 => (0.0, 0.0),
+            1 => (f[0], 0.0),
+            _ => (f[k - 1], f[k - 2]),
+        };
+        f.push(v.max(2.0 * a - b).max(a).max(0.0));
+    }
+    f
+}
+fn quantile_of(values: &mut [f64], q: f64) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let i = ((q * values.len() as f64).ceil() as usize).clamp(1, values.len()) - 1;
+    values[i]
+}
+/// Per-sample exit costs `(slippage, cost with fee)` of closing `lots`
+/// lots, tick·lots, on side `side` (1: buy back a short from the asks,
+/// -1: sell a long to the bids), and whether the depth was short.
+fn sweep_cost(
+    book: &mm_core::facts::Book,
+    side: i8,
+    lots: i64,
+    mid_ticks: f64,
+    request: &ExitTableRequest,
+) -> Result<(f64, f64, bool)> {
+    let units = &book.units;
+    let quantity = lots
+        .checked_mul(units.lot)
+        .ok_or("exit quantity overflow")?;
+    let sweep = book.sweep(side, quantity)?;
+    let unit = (units.tick as f64) * (units.lot as f64);
+    let missing = (quantity - sweep.filled) as f64 / units.lot as f64;
+    let edge = if side > 0 {
+        request.maximum_mark_ticks
+    } else {
+        request.minimum_mark_ticks
+    };
+    let cash = sweep.gross_product_atoms as f64 / unit + missing * edge;
+    let slip = if side > 0 {
+        cash - lots as f64 * mid_ticks
+    } else {
+        lots as f64 * mid_ticks - cash
+    };
+    Ok((slip, slip + request.taker_fee_rate * cash, sweep.uncovered))
+}
+/// Exit cost table (design 4.2, `u(T,q,D) = X_close(q,D) - q m`) from a
+/// sequence of canonical books (`mm_core::facts::Book`, as the production
+/// decoder holds them): at each book every row sweeps the opposite side
+/// level by level, pays the taker fee on the swept cash, and the lots the
+/// covered depth cannot take are closed at the support edge. Each row
+/// takes the `quantile` of the worse side, then the convex majorant.
+pub fn exit_cost_table<'a>(
+    books: impl IntoIterator<Item = &'a mm_core::facts::Book>,
+    request: &ExitTableRequest,
+) -> Result<ExitTable> {
+    let r = request;
+    if r.maximum_lots <= 0
+        || r.maximum_lots > 100_000
+        || !(r.taker_fee_rate.is_finite() && r.taker_fee_rate >= 0.0)
+        || !(r.quantile > 0.0 && r.quantile <= 1.0)
+        || !(r.minimum_mark_ticks.is_finite()
+            && r.minimum_mark_ticks > 0.0
+            && r.maximum_mark_ticks >= r.minimum_mark_ticks
+            && r.maximum_mark_ticks.is_finite())
+    {
+        return Err("invalid exit table request".into());
+    }
+    let rows = r.maximum_lots as usize;
+    let mut slips: Vec<[Vec<f64>; 2]> = vec![[vec![], vec![]]; rows];
+    let mut costs: Vec<[Vec<f64>; 2]> = vec![[vec![], vec![]]; rows];
+    let mut short = vec![0usize; rows];
+    let mut samples = 0;
+    for book in books {
+        if book.invalid.is_some() || book.coverage.is_none() {
+            continue;
+        }
+        let tick = book.units.tick as f64;
+        let bid = book.bids.iter().next_back().map(|(p, _)| *p as f64 / tick);
+        let ask = book.asks.iter().next().map(|(p, _)| *p as f64 / tick);
+        let mid = match (bid, ask) {
+            (Some(b), Some(a)) => (a + b) / 2.0,
+            (Some(x), None) | (None, Some(x)) => x,
+            (None, None) => continue,
+        };
+        samples += 1;
+        for k in 0..rows {
+            let mut thin = false;
+            for (i, side) in [1i8, -1].into_iter().enumerate() {
+                let (s, c, uncovered) = sweep_cost(book, side, k as i64 + 1, mid, r)?;
+                slips[k][i].push(s);
+                costs[k][i].push(c);
+                thin |= uncovered;
+            }
+            short[k] += usize::from(thin);
+        }
+    }
+    if samples == 0 {
+        return Err("no valid book to sample the exit cost".into());
+    }
+    let worst = |rows: &mut Vec<[Vec<f64>; 2]>| -> Vec<f64> {
+        rows.iter_mut()
+            .map(|[a, b]| quantile_of(a, r.quantile).max(quantile_of(b, r.quantile)))
+            .collect()
+    };
+    let empirical_slippage_ticks = worst(&mut slips);
+    let empirical_cost_ticks = worst(&mut costs);
+    Ok(ExitTable {
+        request: r.clone(),
+        samples,
+        short_depth_samples: short,
+        slippage_ticks: convex_majorant(&empirical_slippage_ticks),
+        cost_ticks: convex_majorant(&empirical_cost_ticks),
+        empirical_slippage_ticks,
+        empirical_cost_ticks,
+    })
+}
+/// [`exit_cost_table`] over a Binance recording (`bn` / `bnm` files,
+/// decoded as production decodes them by
+/// [`crate::passive_replay::BinanceFeed`]): one canonical book every
+/// `sample_seconds` of exchange time while the book is valid.
+pub fn binance_exit_cost_table<P: std::io::BufRead, M: std::io::BufRead>(
+    public: P,
+    market: M,
+    symbol: &str,
+    units: crate::Units,
+    request: &ExitTableRequest,
+) -> Result<ExitTable> {
+    use crate::passive_replay::Feed;
+    if !(request.sample_seconds.is_finite() && request.sample_seconds > 0.0) {
+        return Err("invalid exit table sampling".into());
+    }
+    let step_ms = (request.sample_seconds * 1000.0).ceil() as u64;
+    let mut feed = crate::passive_replay::BinanceFeed::new(public, market, symbol, units)?;
+    let mut books = Vec::new();
+    let mut next = 0u64;
+    while let Some(events) = feed.next_events()? {
+        let Some(t) = events.iter().map(|e| e.t).max() else {
+            continue;
+        };
+        if t >= next && feed.valid() {
+            books.push(feed.canonical().clone());
+            next = t + step_ms;
+        }
+    }
+    exit_cost_table(&books, request)
+}
+
+#[cfg(test)]
+mod exit_table_tests {
+    use super::*;
+    use crate::release_template::tests as template;
+    use mm_core::{
+        facts::{Book, Coverage},
+        joint::parametric::SideState,
+    };
+
+    fn units() -> crate::Units {
+        crate::Units {
+            price_decimals: 2,
+            quantity_decimals: 0,
+            tick: 1,
+            lot: 1,
+        }
+    }
+    /// Book around 200 ticks: bids 199, 198, ... and asks 201, 202, ...,
+    /// `depth[i]` lots at the i-th level of both sides.
+    fn book(bids: &[i64], asks: &[i64]) -> Book {
+        let mut b = Book::new(units(), 1000).unwrap();
+        b.invalid = None;
+        for (i, q) in bids.iter().enumerate() {
+            b.bids.insert(199 - i as i64, *q);
+        }
+        for (i, q) in asks.iter().enumerate() {
+            b.asks.insert(201 + i as i64, *q);
+        }
+        b.coverage = Some(Coverage {
+            bid_floor: 199 - bids.len().max(1) as i64 + 1,
+            ask_ceiling: 201 + asks.len().max(1) as i64 - 1,
+        });
+        b
+    }
+    fn request(lots: i64, taker: f64) -> ExitTableRequest {
+        ExitTableRequest {
+            maximum_lots: lots,
+            taker_fee_rate: taker,
+            quantile: 0.95,
+            minimum_mark_ticks: 100.0,
+            maximum_mark_ticks: 300.0,
+            sample_seconds: 1.0,
+        }
+    }
+    fn convex(t: &[f64]) -> bool {
+        let mut prev = (0.0, 0.0);
+        t.iter().all(|e| {
+            let step = e - prev.0;
+            let ok = step >= prev.1 - 1e-12 && step >= 0.0;
+            prev = (*e, step);
+            ok
+        })
+    }
+    /// Terminal intercept of the no-order mode of each inventory and of the
+    /// modes with a live order, of a release built with `table`.
+    fn terminals(
+        input: &crate::release_template::TemplateInput,
+        table: &[f64],
+    ) -> Vec<(i64, bool, bool, f64)> {
+        let mut fitted = template::fitted(0.5);
+        fitted.exit_cost_ticks = table.to_vec();
+        let built = crate::release_template::program(input, &fitted).unwrap();
+        let program = &built.build.program;
+        let model = program.model().unwrap();
+        let lot = program.contract.as_ref().unwrap().units().lot;
+        let modes = program
+            .execution
+            .as_ref()
+            .unwrap()
+            .catalog
+            .as_ref()
+            .unwrap()
+            .modes(lot)
+            .unwrap();
+        modes
+            .iter()
+            .zip(&model.modes)
+            .map(|(c, m)| {
+                let live = c
+                    .sides
+                    .iter()
+                    .any(|(_, s)| matches!(s, SideState::Order { total_lots, filled_lots, .. } if total_lots > filled_lots));
+                let empty = c.sides.iter().all(|(_, s)| *s == SideState::Empty);
+                (c.inventory_lots, live, empty, m.terminal[0].intercept)
+            })
+            .collect()
+    }
+    fn flat(t: &[(i64, bool, bool, f64)], q: i64) -> f64 {
+        t.iter()
+            .find(|(i, _, empty, _)| *i == q && *empty)
+            .unwrap()
+            .3
+    }
+    /// Largest inventory whose every added lot still pays for itself when
+    /// bought `edge` ticks through the mark: `u(k-1) - u(k) <= edge·tick_lot`.
+    fn cap(t: &[(i64, bool, bool, f64)], top: i64, edge_money: f64) -> i64 {
+        (1..=top)
+            .take_while(|k| flat(t, *k - 1) - flat(t, *k) <= edge_money)
+            .last()
+            .unwrap_or(0)
+    }
+
+    // Thick → thin depth: the table rises row by row and stays convex; the
+    // release's terminal value of the same inventory falls, and the largest
+    // inventory worth carrying at a fixed edge falls.
+    #[test]
+    fn thinner_depth_lowers_the_terminal_value_and_the_inventory_cap() {
+        let thick = exit_cost_table(&[book(&[5; 10], &[5; 10])], &request(4, 0.0)).unwrap();
+        let thin = exit_cost_table(&[book(&[1; 10], &[1; 10])], &request(4, 0.0)).unwrap();
+        // Thick: every lot at the touch, 1 tick from the mid.
+        assert_eq!(thick.slippage_ticks, vec![1.0, 2.0, 3.0, 4.0]);
+        // Thin: the k-th lot at level k, k ticks from the mid.
+        assert_eq!(thin.slippage_ticks, vec![1.0, 3.0, 6.0, 10.0]);
+        assert!(convex(&thin.slippage_ticks) && convex(&thick.slippage_ticks));
+        let mut input = template::input(1);
+        input.maximum_inventory_lots = 4;
+        input.support.maximum_inventory_lots = 4;
+        let (a, b) = (
+            terminals(&input, &thick.slippage_ticks),
+            terminals(&input, &thin.slippage_ticks),
+        );
+        for q in [-4, -2, 2, 3, 4] {
+            assert!(flat(&b, q) < flat(&a, q), "{q}");
+        }
+        assert_eq!(flat(&a, 1), flat(&b, 1));
+        assert_eq!(flat(&a, 0), flat(&b, 0));
+        // The marginal lot of the thick book costs 1 tick plus the fee, of
+        // the thin one k ticks plus the fee.
+        let unit = flat(&a, 0) - flat(&a, 1);
+        let (ca, cb) = (cap(&a, 4, unit * 1.01), cap(&b, 4, unit * 1.01));
+        println!("terminal cap thick {ca} thin {cb}, unit {unit}");
+        assert_eq!(ca, 4);
+        assert!(cb < ca, "{cb}");
+    }
+
+    // Doubling the taker fee changes every terminal with a taker leg (any
+    // inventory to close, or a live order that can fill before the closing
+    // cancel is confirmed) and only those; the table's fee-inclusive cost
+    // moves too.
+    #[test]
+    fn doubling_the_taker_fee_moves_every_terminal_with_a_taker_leg() {
+        let t = exit_cost_table(&[book(&[1; 10], &[1; 10])], &request(4, 0.0004)).unwrap();
+        let t2 = exit_cost_table(&[book(&[1; 10], &[1; 10])], &request(4, 0.0008)).unwrap();
+        assert_eq!(t.slippage_ticks, t2.slippage_ticks);
+        for (x, y) in t.cost_ticks.iter().zip(&t2.cost_ticks) {
+            assert!(y > x);
+        }
+        let input = template::input(2);
+        let mut doubled = input.clone();
+        let schedule = doubled.contract.fee_schedule.as_mut().unwrap();
+        schedule.taker_fee_millibp *= 2;
+        let (a, b) = (
+            terminals(&input, &t.slippage_ticks),
+            terminals(&doubled, &t.slippage_ticks),
+        );
+        let mut legs = 0;
+        for ((q, live, _, x), (_, _, _, y)) in a.iter().zip(&b) {
+            if *q != 0 || *live {
+                assert!(y < x, "q {q}: {x} -> {y}");
+                legs += 1;
+            } else {
+                assert_eq!(x, y, "q {q}");
+            }
+        }
+        assert!(legs > 0);
+        // A live order at q = 0 adds the expected fill before confirmation.
+        assert!(
+            a.iter()
+                .any(|(q, live, _, v)| *q == 0 && *live && *v < flat(&a, 0)),
+            "pending exposure missing"
+        );
+    }
+
+    // No depth on the side to cross: the lots close at the support edge,
+    // not at the mark; the row is counted as short depth.
+    #[test]
+    fn empty_depth_closes_at_the_support_edge_not_the_mark() {
+        let gone = exit_cost_table(&[book(&[], &[1; 10])], &request(3, 0.0)).unwrap();
+        // Mid is the remaining best ask (201): a long sells at 100.
+        assert_eq!(gone.empirical_slippage_ticks, vec![101.0, 202.0, 303.0]);
+        assert_eq!(gone.short_depth_samples, vec![1, 1, 1]);
+        // One lot of depth, then the edge.
+        let one = exit_cost_table(&[book(&[1], &[1])], &request(2, 0.0)).unwrap();
+        assert_eq!(one.empirical_slippage_ticks, vec![1.0, 1.0 + 100.0]);
+        assert_eq!(one.short_depth_samples, vec![0, 1]);
+        // A nonconvex empirical row is raised to the convex majorant.
+        assert!(convex(&one.slippage_ticks));
+        assert!(one.slippage_ticks[1] >= 101.0);
+    }
+
+    // Margin brackets: holding inventory costs the capital rate of its
+    // maintenance margin (higher bracket, higher rate), and an inventory
+    // domain whose maintenance exceeds the collateral is refused.
+    #[test]
+    fn maintenance_brackets_enter_the_value_and_bound_the_inventory() {
+        use mm_core::{joint::compile::MarginCost, risk::Bracket};
+        let mut input = template::input(1);
+        input.maximum_inventory_lots = 2;
+        input.support.maximum_inventory_lots = 2;
+        let mut fitted = template::fitted(0.5);
+        fitted.exit_cost_ticks = vec![1.0, 2.0];
+        let built = crate::release_template::program(&input, &fitted).unwrap();
+        let mut program = built.build.program.clone();
+        let contract = program.contract.clone().unwrap();
+        let accounting = program.edge_accounting.clone().unwrap();
+        let price = accounting.maximum_mark_ticks.ceil() as i64 * contract.units().tick;
+        let one = contract.notional(price, contract.units().lot).unwrap();
+        // 1 lot in the first bracket (1%), 2 lots in the second (5%).
+        let brackets = vec![
+            Bracket {
+                floor: 0,
+                cap: one + 1,
+                rate_numerator: 1,
+                rate_denominator: 100,
+                cumulative: 0,
+            },
+            Bracket {
+                floor: one + 1,
+                cap: i128::MAX / 4,
+                rate_numerator: 5,
+                rate_denominator: 100,
+                cumulative: (one + 1) * 4 / 100,
+            },
+        ];
+        let base = program.model().unwrap();
+        let rate = |m: &mm_core::joint::belief_qvi::Model, i: usize| {
+            m.modes[i].flows[0].wealth_rate[0].intercept
+        };
+        let modes = program
+            .execution
+            .as_ref()
+            .unwrap()
+            .catalog
+            .as_ref()
+            .unwrap()
+            .modes(contract.units().lot)
+            .unwrap();
+        let index = |q: i64| modes.iter().position(|c| c.inventory_lots == q).unwrap();
+        let mut with = accounting.clone();
+        with.margin = Some(MarginCost {
+            brackets: brackets.clone(),
+            capital_rate_per_second: 1e-3,
+            collateral_atoms: i128::MAX / 4,
+        });
+        program.edge_accounting = Some(with.clone());
+        let charged = program.model().unwrap();
+        assert_eq!(rate(&base, index(0)), rate(&charged, index(0)));
+        let d1 = rate(&base, index(1)) - rate(&charged, index(1));
+        let d2 = rate(&base, index(2)) - rate(&charged, index(2));
+        assert!(d1 > 0.0 && d2 > 2.0 * d1, "{d1} {d2}");
+        // Collateral covering one lot only: the two-lot domain is refused.
+        let one_lot = mm_core::risk::maintenance(one, &brackets).unwrap();
+        with.margin.as_mut().unwrap().collateral_atoms = one_lot;
+        program.edge_accounting = Some(with);
+        let refused = program.model().unwrap_err();
+        assert!(refused.contains("shrink the inventory domain"), "{refused}");
+    }
+
+    /// The SOLUSDC exit table of a recorded Binance hour. Run with
+    /// `EXIT_BN` / `EXIT_BNM` pointing at the decompressed `bn` / `bnm`
+    /// files (or fifos): `cargo test ... -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn solusdc_exit_table_from_the_recording() {
+        let (Ok(bn), Ok(bnm)) = (std::env::var("EXIT_BN"), std::env::var("EXIT_BNM")) else {
+            panic!("set EXIT_BN and EXIT_BNM");
+        };
+        let open =
+            |p: &str| std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(p).unwrap());
+        let units = crate::Units {
+            price_decimals: 4,
+            quantity_decimals: 2,
+            tick: 100,
+            lot: 1,
+        };
+        let lots: i64 = std::env::var("EXIT_LOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(500);
+        let taker: f64 = std::env::var("EXIT_TAKER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0004);
+        let table = binance_exit_cost_table(
+            open(&bn),
+            open(&bnm),
+            "SOLUSDC",
+            units,
+            &ExitTableRequest {
+                maximum_lots: lots,
+                taker_fee_rate: taker,
+                quantile: 0.95,
+                minimum_mark_ticks: 5000.0,
+                maximum_mark_ticks: 12000.0,
+                sample_seconds: 1.0,
+            },
+        )
+        .unwrap();
+        println!("samples {}", table.samples);
+        for k in [1usize, 2, 3, 4, 5, 10, 50, 100, 200, 300, 400, 500] {
+            if k <= table.slippage_ticks.len() {
+                println!(
+                    "lots {k}: empirical slip {:.3} cost {:.3} | convex slip {:.3} cost {:.3} | short {}",
+                    table.empirical_slippage_ticks[k - 1],
+                    table.empirical_cost_ticks[k - 1],
+                    table.slippage_ticks[k - 1],
+                    table.cost_ticks[k - 1],
+                    table.short_depth_samples[k - 1]
+                );
+            }
+        }
+    }
+}
