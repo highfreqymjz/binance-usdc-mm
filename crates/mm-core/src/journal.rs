@@ -4,12 +4,10 @@
 //! `write_all`. A crash can still leave a strict prefix of the final frame; the
 //! tail is then Torn. Anything else that fails validation is Corrupt.
 //!
-//! Two formats, chosen by the magic of segment 0 and kept for the life of
-//! the journal. `BMMWAL01` (V1): 8-byte header, chain starts at sequence 1,
-//! `previous_hash` is a JSON array of 32 integers. `BMMWAL02` (V2): 48-byte
-//! header naming the first sequence and previous hash (a chain may start
-//! after a checkpoint), `previous_hash` is 64 lowercase hex digits. V1
-//! journals are still read, resumed and appended to in V1.
+//! Current on-disk format only: `BMMWAL02`, a 48-byte first-segment
+//! header with the first sequence and previous hash. The chained record's
+//! `previous_hash` is 64 lowercase hex digits. Older/unknown formats are
+//! refused without import, conversion or fallback.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,21 +18,16 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-const MAGIC: &[u8; 8] = b"BMMWAL01";
 const MAGIC_V2: &[u8; 8] = b"BMMWAL02";
 /// On-disk record format of one journal (see the module documentation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
-    V1,
     V2,
 }
 impl Format {
     /// Bytes before the first frame of segment 0.
     fn head(self) -> u64 {
-        match self {
-            Format::V1 => 8,
-            Format::V2 => SEGMENT_HEADER,
-        }
+        SEGMENT_HEADER
     }
 }
 /// Length prefix plus checksum.
@@ -42,27 +35,16 @@ const FRAMING: u64 = 36;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
     pub sequence: u64,
-    /// Read from either format; serialized here in V1 form.
-    #[serde(deserialize_with = "either_hash")]
+    /// Current wire format is a lowercase hex hash only.
+    #[serde(deserialize_with = "deserialize_hex_hash")]
     pub previous_hash: [u8; 32],
     pub payload: serde_json::Value,
 }
-/// V1 integer array or V2 hex string.
-fn either_hash<'de, D: serde::Deserializer<'de>>(
+fn deserialize_hex_hash<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<[u8; 32], D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Either {
-        Bytes([u8; 32]),
-        Hex(String),
-    }
-    match Either::deserialize(deserializer)? {
-        Either::Bytes(bytes) => Ok(bytes),
-        Either::Hex(text) => {
-            parse_hex(&text).ok_or_else(|| serde::de::Error::custom("invalid hex hash"))
-        }
-    }
+    let text = String::deserialize(deserializer)?;
+    parse_hex(&text).ok_or_else(|| serde::de::Error::custom("invalid hex hash"))
 }
 /// 64 lowercase hex digits.
 pub fn parse_hex(text: &str) -> Option<[u8; 32]> {
@@ -82,25 +64,18 @@ struct WireV2<'a, T: Serialize> {
     previous_hash: &'a str,
     payload: &'a T,
 }
-/// The record bytes `format` writes.
+/// Encode the one current journal record format.
 fn encode<T: Serialize>(
-    format: Format,
+    _format: Format,
     sequence: u64,
     previous: [u8; 32],
     payload: &T,
 ) -> Result<Vec<u8>> {
-    match format {
-        Format::V1 => serde_json::to_vec(&Record {
-            sequence,
-            previous_hash: previous,
-            payload: serde_json::to_value(payload).map_err(err)?,
-        }),
-        Format::V2 => serde_json::to_vec(&WireV2 {
-            sequence,
-            previous_hash: &hex(&previous),
-            payload,
-        }),
-    }
+    serde_json::to_vec(&WireV2 {
+        sequence,
+        previous_hash: &hex(&previous),
+        payload,
+    })
     .map_err(err)
 }
 /// What a resume may do with an incomplete final frame. Damage anywhere else
@@ -475,17 +450,7 @@ impl FileReader {
         let end = file.metadata().map_err(err)?.len();
         let mut magic = [0; 8];
         file.read_exact(&mut magic).map_err(err)?;
-        let (format, header, offset) = if &magic == MAGIC {
-            (
-                Format::V1,
-                FileHeader {
-                    first_file: true,
-                    first_sequence: 1,
-                    previous_hash: [0; 32],
-                },
-                Format::V1.head(),
-            )
-        } else if &magic == MAGIC_V2 || &magic == SEGMENT_MAGIC {
+        let (format, header, offset) = if &magic == MAGIC_V2 || &magic == SEGMENT_MAGIC {
             if end < SEGMENT_HEADER {
                 return Err("journal header missing".into());
             }
@@ -493,11 +458,7 @@ impl FileReader {
             file.read_exact(&mut rest).map_err(err)?;
             let first_file = &magic == MAGIC_V2;
             (
-                if first_file {
-                    Format::V2
-                } else {
-                    format.unwrap_or(Format::V2)
-                },
+                Format::V2,
                 FileHeader {
                     first_file,
                     first_sequence: u64::from_le_bytes(rest[..8].try_into().map_err(err)?),
@@ -634,9 +595,7 @@ impl Scan {
         let end = file.metadata().map_err(err)?.len();
         let mut magic = [0; 8];
         file.read_exact(&mut magic).map_err(err)?;
-        let (format, next, hash) = if &magic == MAGIC {
-            (Format::V1, 1, [0; 32])
-        } else if &magic == MAGIC_V2 {
+        let (format, next, hash) = if &magic == MAGIC_V2 {
             if end < SEGMENT_HEADER {
                 return Err("journal header missing".into());
             }
@@ -2230,26 +2189,6 @@ pub(crate) mod format_tests {
 
     const MAX: usize = 1 << 16;
 
-    /// A journal as the V1 writer laid it out: 8-byte magic, integer-array
-    /// `previous_hash`.
-    pub(crate) fn write_v1(path: &Path, payloads: &[serde_json::Value]) {
-        let mut bytes = MAGIC.to_vec();
-        let mut previous = [0u8; 32];
-        for (i, payload) in payloads.iter().enumerate() {
-            let body = serde_json::to_vec(&Record {
-                sequence: i as u64 + 1,
-                previous_hash: previous,
-                payload: payload.clone(),
-            })
-            .unwrap();
-            assert!(body.starts_with(b"{\"sequence\":") && body.contains(&b'['));
-            bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&body);
-            previous = Sha256::digest(&body).into();
-            bytes.extend_from_slice(&previous);
-        }
-        std::fs::write(path, bytes).unwrap();
-    }
     fn bodies(path: &Path, head: usize) -> Vec<String> {
         let bytes = std::fs::read(path).unwrap();
         let mut offset = head;
@@ -2289,53 +2228,13 @@ pub(crate) mod format_tests {
     }
 
     #[test]
-    fn v1_journals_are_read_resumed_and_extended_in_v1() {
+    fn obsolete_v1_journal_is_rejected_without_conversion() {
         let t = tempdir();
-        let path = t.path().join("j.wal");
-        write_v1(
-            &path,
-            &[serde_json::json!("a"), serde_json::json!({"b": 2})],
-        );
-        assert_eq!(Journal::read(&path, MAX).unwrap().len(), 2);
-        let (mut journal, _) =
-            Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).unwrap();
-        assert_eq!(journal.format(), Format::V1);
-        assert_eq!(journal.head().0, 3);
-        journal.append(&"c").unwrap();
-        drop(journal);
-        let rows = bodies(&path, 8);
-        assert_eq!(rows.len(), 3);
-        assert!(
-            rows[2].starts_with("{\"sequence\":3,\"previous_hash\":["),
-            "{}",
-            rows[2]
-        );
-        let read = Journal::read(&path, MAX).unwrap();
-        assert_eq!(read[2].payload, serde_json::json!("c"));
-        // A torn V1 tail is still a torn tail, not corruption.
-        let length = std::fs::metadata(&path).unwrap().len();
-        for cut in [
-            1,
-            20,
-            40,
-            length - 8 - 2 * 36 - (rows[0].len() + rows[1].len()) as u64 - 1,
-        ] {
-            let copy = t.path().join(format!("cut{cut}.wal"));
-            std::fs::copy(&path, &copy).unwrap();
-            OpenOptions::new()
-                .write(true)
-                .open(&copy)
-                .unwrap()
-                .set_len(length - cut)
-                .unwrap();
-            assert!(
-                matches!(
-                    Journal::inspect_tail(&copy, MAX).unwrap(),
-                    Tail::Torn { .. }
-                ),
-                "cut={cut}"
-            );
-        }
+        let path = t.path().join("old.wal");
+        std::fs::write(&path, b"BMMWAL01").unwrap();
+        assert!(Journal::read(&path, MAX).is_err());
+        assert!(Journal::resume_with_policy(&path, MAX, TailPolicy::Strict, |_| Ok(())).is_err());
+        assert_eq!(&std::fs::read(&path).unwrap(), b"BMMWAL01");
     }
 
     #[test]
