@@ -132,13 +132,19 @@ impl L3Execution {
         let position = self.position() / units.lot;
         if position != 0 {
             let side = if position > 0 { Side::Ask } else { Side::Bid };
+            let close_lots = position
+                .checked_abs()
+                .ok_or("L3 close position magnitude overflow")?;
             let execution = world
                 .book
-                .market(Owner::Own, side, position.abs(), SimTime(now))?;
+                .market(Owner::Own, side, close_lots, SimTime(now))?;
             for fill in &execution.fills {
                 self.account
                     .fill(side, fill.price, fill.quantity, Liquidity::Taker)?;
-                self.taker_fills += 1;
+                self.taker_fills = self
+                    .taker_fills
+                    .checked_add(1)
+                    .ok_or("L3 taker fill count overflow")?;
                 self.volume_lots = self
                     .volume_lots
                     .checked_add(fill.quantity)
@@ -393,7 +399,10 @@ impl L3Execution {
                     SimTime(at),
                 )? {
                     Submission::Rejected(Reject::PostOnlyWouldCross) => {
-                        self.rejected_posts += 1;
+                        self.rejected_posts = self
+                            .rejected_posts
+                            .checked_add(1)
+                            .ok_or("L3 rejected post count overflow")?;
                         self.completed.insert(order_id, (total, 0));
                         self.response(
                             at,
@@ -673,8 +682,18 @@ impl L3Execution {
     ) -> Result<()> {
         let (trade_id, fee, fee_residual) = self.account.fill(side, price, lots, liquidity)?;
         match liquidity {
-            Liquidity::Maker => self.maker_fills += 1,
-            Liquidity::Taker => self.taker_fills += 1,
+            Liquidity::Maker => {
+                self.maker_fills = self
+                    .maker_fills
+                    .checked_add(1)
+                    .ok_or("L3 maker fill count overflow")?;
+            }
+            Liquidity::Taker => {
+                self.taker_fills = self
+                    .taker_fills
+                    .checked_add(1)
+                    .ok_or("L3 taker fill count overflow")?;
+            }
         }
         self.volume_lots = self
             .volume_lots
