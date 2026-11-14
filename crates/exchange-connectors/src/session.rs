@@ -58,7 +58,7 @@ pub struct Session {
 /// Signature and content of each batch the session committed, in order, as
 /// the model would have been handed them (audit A2). The schema is the one
 /// a release would declare; without one the signature is the legacy
-/// fact-type signature.
+/// batch signature.
 #[cfg(feature = "offline-tools")]
 #[derive(Clone, Debug, Default)]
 pub struct ObservationTap {
@@ -518,18 +518,32 @@ impl Session {
         // book its trades hit and the queue its fills came from.
         // A batch whose content cannot be quantized still reaches the core;
         // its signature is then outside every released schema (refused).
-        // `batch_with_content` computes content once and derives the
-        // signature from it, so the tap and the kernel see the same content.
+        // Compute content once from pre-batch canonical state. Private source
+        // names are part of the event kind because account/order user-stream
+        // events can carry no canonical market or fill facts; they must not
+        // collapse to the same empty signature.
         let schema = self
             .model
             .as_ref()
             .and_then(|m| m.observation_schema.as_ref());
         #[cfg(feature = "offline-tools")]
         let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
-        let (signature, _content) =
-            observation_bridge::batch_with_content(engine.state(), &frame.facts, schema)
-                .map(|(sig, content)| (sig, Some(content)))
-                .unwrap_or_else(|e| (format!("unquantized:{e}"), None));
+        let (signature, _content) = observation_bridge::content(engine.state(), &frame.facts)
+            .map(|mut content| {
+                if frame.source.starts_with("private/") {
+                    content.kinds = if content.kinds.is_empty() {
+                        frame.source.clone()
+                    } else {
+                        format!("{}+{}", frame.source, content.kinds)
+                    };
+                }
+                let signature = schema.map_or_else(
+                    || content.kinds.clone(),
+                    |schema| schema.signature(&content),
+                );
+                (signature, Some(content))
+            })
+            .unwrap_or_else(|e| (format!("unquantized:{e}"), None));
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
