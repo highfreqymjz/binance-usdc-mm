@@ -818,7 +818,8 @@ impl Artifact {
     /// B_V + B_W, the gate bound, when both budgets are known.
     fn gated_bound(&self) -> Option<f64> {
         let w = self.restricted_value.as_ref()?.error.total()?;
-        Some(self.value.error.total()? + w)
+        let paired = self.value.error.total()? + w;
+        paired.is_finite().then_some(paired)
     }
     /// The gated value Û (`qvi::Gated`) for the current budgets, solved on
     /// the released mesh with `options` (its own error budget B_U unknown
