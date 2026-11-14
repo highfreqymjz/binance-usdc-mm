@@ -429,8 +429,19 @@ impl Catalog {
             return Err("invalid catalog lot".into());
         }
         let states = self.side_states();
-        let count = (self.maximum_inventory_lots - self.minimum_inventory_lots + 1) as u128
-            * (states.len() as u128).pow(self.sides.len() as u32);
+        let inventory_modes = self
+            .maximum_inventory_lots
+            .checked_sub(self.minimum_inventory_lots)
+            .and_then(|span| span.checked_add(1))
+            .ok_or("execution inventory mode count overflow")? as u128;
+        let slot_count = u32::try_from(self.sides.len())
+            .map_err(|_| "execution slot count exceeds catalog limit")?;
+        let slot_modes = (states.len() as u128)
+            .checked_pow(slot_count)
+            .ok_or("execution slot mode count overflow")?;
+        let count = inventory_modes
+            .checked_mul(slot_modes)
+            .ok_or("execution mode count overflow")?;
         if count > MAXIMUM_CATALOG_MODES as u128 {
             return Err(format!(
                 "execution mode catalog of {count} modes exceeds {MAXIMUM_CATALOG_MODES}"
