@@ -325,10 +325,17 @@ fn a_tie_with_a_later_twin_also_keeps() {
 fn an_advantage_exactly_at_the_bound_keeps() {
     let probe = artifact(100.0, Some(errors(1e-9, 1e-9)));
     let advantage = decide(&probe).advantage.unwrap();
-    // Budget total = advantage / 2 exactly, so epsilon = advantage.
+    // B_V = B_W = advantage / 2 exactly (the value and the no-new-risk
+    // value carry the same test budget), so the gate bound
+    // epsilon = B_V + B_W equals the advantage.
     let at_bound = artifact(100.0, Some(errors(advantage / 2.0, 0.0)));
-    assert_eq!(at_bound.value.error.total(), Some(advantage));
+    assert_eq!(at_bound.value.error.total(), Some(advantage / 2.0));
+    assert_eq!(
+        at_bound.restricted_value.as_ref().unwrap().error.total(),
+        Some(advantage / 2.0)
+    );
     let decision = decide(&at_bound);
+    assert_eq!(decision.epsilon_a, Some(advantage));
     assert!(
         matches!(&decision.choice, Choice::Wait(id) if id == "keep"),
         "{decision:?}"
