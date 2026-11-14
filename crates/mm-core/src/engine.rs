@@ -18,82 +18,8 @@ use std::{
 
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
-/// Structure version of the serialized `State`, stored in every checkpoint.
-/// Bump it with any change to what `State` serializes (a field added,
-/// removed, renamed or retyped, anywhere inside it): a checkpoint of
-/// another version is refused as incompatible instead of failing its
-/// round-trip check. Pinned by `tests/fixtures/state-v<N>.ckpt`.
-///
-/// - 1: the state as first checkpointed.
-/// - 2: `joint::qvi::Decision` carries `advantage` and `epsilon_a`.
-/// - 3: `request_budget::RequestBudget` carries `throttle` and `throttle_streak`.
-/// - 4: `Config` carries `price_band_gate`; `Contract` may carry `price_band`.
-/// - 5: `ledger::Trade` may carry `fee_residual` (the exact rounding of a fee
-///   reported finer than the money unit).
-/// - 6: `safety::Safety` carries `confirmed`; `safety::Policy` may carry
-///   `renewal_interval_ms`.
-/// - 7: `ledger::Ledger` may carry `cash_residuals` (the exact rounding of a
-///   cash event reported finer than the money unit).
-/// - 8: `ledger::Ledger` may carry `capital_events` (the cash events that are
-///   transfers, conversions or bonuses, left out of the loss limit); a
-///   delivered time is matched to the clock in integer nanoseconds
-///   (`same_instant`), and `Event::ContinuousEvidence` may carry `now_ns`;
-///   the fee gate admits a quote that only reduces inventory on its own leg;
-///   `AccountHealth` may carry `position_equity` (an isolated position's own
-///   equity, held against maintenance plus the exit reserve).
-/// - 8: the same structure, three changes in what existing events do when
-///   applied, so a version 7 state replayed with this source could differ:
-///   the loss limit, consumed loss and admission wealth check use the exact
-///   cash (booked cash less the accumulated rounding residuals);
-///   `Event::Ticker`, `Event::PublicTrade` and `Event::OfficialMark` no
-///   longer clear the account health, and an official mark re-marks it
-///   (margin and loss judged at the latest mark, the safety interlock's
-///   view re-derived, consumed loss ratcheted); and reconciliation no
-///   longer reports a prepared placement never sent as
-///   `missing_known_order`.
-/// - 9: `qvi::ErrorBudget` carries an `event_tail` term and every term is an
-///   `ErrorTerm` with its source (no bare number); the continuous
-///   `Artifact` names its `baseline_action`, and a continuous decision is
-///   gated on the paired advantage over it; `State` carries
-///   `continuous_batch_time`, and `ContinuousEvidence` on a scheduled flow
-///   counts labelled batches from it within the law's declared receipt
-///   jitter (side evidence does not step the law). The continuous
-///   `Artifact`'s parametric `Execution` may carry a mode `catalog`; after
-///   an intervention `ContinuousEvidence` is conditioned on the baseline
-///   flow only; `State` carries `continuous_likelihood` and the journal
-///   record of `ContinuousEvidence` its audit `log_likelihood`.
-///   `Config::fee_gate` may carry an `adverse_selection` admission table
-///   and the continuous `Artifact` an `adverse_selection_sha256` (audit
-///   C3; the same batch, so the version stays 9).
-/// - 10: the continuous `Artifact` may carry a receding-horizon `clock`
-///   (decisions at a fixed value time, reviews mapped back onto the kernel
-///   clock); `qvi_runtime::Feature` has `QuoteEdge`; an execution catalog
-///   names the side of every unresolved command and has a `post-waiting`
-///   side state, so catalog mode signatures differ from version 9's.
-/// - 10: `qvi::ErrorBudget` carries an `online_step` term (source
-///   `OnlineStepHalving`) for the online hold step; the continuous
-///   `Artifact` may carry a `restricted_value` (the no-new-risk value the
-///   decision gate compares risk-increasing actions with), and
-///   `qvi::Decision::advantage`/`epsilon_a` are taken against it.
-/// - 11: the continuous `Artifact` may carry a `gated_value` (the gated
-///   value Û with the gate bound it was solved for, `qvi::Gated`): the
-///   continuation the online decision ranks every candidate with; without
-///   it no new risk is admitted.
-/// - 12: the gated value Û is solved with eroded admissions (a risk action
-///   counts at a node only where every node sharing a cell with it admits
-///   it, at the adjacent slice times too) on a time grid containing every
-///   slice time of the released value, and the online gate also requires
-///   the admission at every interpolation stencil node; a Û of version 11
-///   would count on admissions the online gate now refuses. In the same
-///   version (same branch): the gated value carries its own error budget;
-///   `belief_qvi::Model` may carry `truncated_axes` (derived from the
-///   binding's feature types) and a `TruncationExtension` error source an
-///   `exit` bound; a value solved before keeps dropping moves beyond a
-///   truncated end instead of valuing them as exits. Fifth solver review
-///   (same branch, still 12): the erosion also requires the admission at
-///   the centre of every cell around a node (`qvi::Gated`), so a Û solved
-///   before counts on admissions the online margin test refuses inside a
-///   cell.
+/// Current serialized State schema identity. Checkpoints with any other
+/// version fail closed; no historical-state migrations or fallback decoding.
 pub const STATE_VERSION: u32 = 12;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
@@ -3606,12 +3532,12 @@ pub struct ChainReport {
     /// at its own record where one was made.
     pub consistent: bool,
 }
-/// Payload form of `event` in a journal of `format`. V2 leaves out of an
-/// evidence frame what the state it is applied to or the frame itself
+/// Payload form of `event` in the current journal. The encoding omits
+/// from an evidence frame what the state it is applied to or the frame itself
 /// already says: the identity (always the configured one, or the event is
 /// refused), absent options, and receive times equal to the frame's.
 /// `unwire` restores each from the same state, so replay sees the event.
-fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_json::Value> {
+fn wire(state: Option<&State>, _format: Format, event: &Event) -> Result<serde_json::Value> {
     let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
     let configured = match (state, event) {
         (Some(state), Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) => {
@@ -3619,9 +3545,7 @@ fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_js
         }
         _ => false,
     };
-    if format == Format::V2
-        && let Some(frame) = frame_mut(&mut payload)
-    {
+    if let Some(frame) = frame_mut(&mut payload) {
         if configured {
             frame.remove("identity");
         }
@@ -3648,8 +3572,8 @@ fn wire(state: Option<&State>, format: Format, event: &Event) -> Result<serde_js
     Ok(payload)
 }
 /// Inverse of `wire`, given the state the event was applied to.
-fn unwire(state: Option<&State>, format: Format, payload: &serde_json::Value) -> Result<Event> {
-    if format == Format::V2 && frame_ref(payload).is_some() {
+fn unwire(state: Option<&State>, _format: Format, payload: &serde_json::Value) -> Result<Event> {
+    if frame_ref(payload).is_some() {
         let mut payload = payload.clone();
         let frame = frame_mut(&mut payload).ok_or("evidence frame missing")?;
         if !frame.contains_key("identity") {
@@ -3858,8 +3782,8 @@ impl Engine {
     /// checkpoint that continues the chain up to there, or from record 1.
     /// The journal is not modified and may be in use (the temporary file is
     /// locked while it is written); a resume verifies the checkpoint against
-    /// the chain like any other. Lets an existing (V1) journal, or one whose
-    /// segments were put back after an upgrade, be checkpointed and archived.
+    /// the chain like any other. Lets a current-format journal, or one whose
+    /// segments were put back after archival, be checkpointed and archived.
     pub fn write_checkpoint_offline_report(
         path: &Path,
         max_record: usize,
@@ -5239,19 +5163,6 @@ mod wire_tests {
             &unwire(Some(&state), Format::V2, &compact).unwrap(),
             &event
         ));
-        // V1 journals keep the full form.
-        let event = applied(frame(&state, 1_000, 1_000));
-        let full = wire(Some(&state), Format::V1, &event).unwrap();
-        assert_eq!(full, serde_json::to_value(&event).unwrap());
-        assert!(same(
-            &unwire(Some(&state), Format::V1, &full).unwrap(),
-            &event
-        ));
-        // A full (V1-shaped) frame is also read as itself under V2.
-        assert!(same(
-            &unwire(Some(&state), Format::V2, &full).unwrap(),
-            &event
-        ));
         // Without a state there is no identity to restore.
         assert!(
             unwire(
@@ -5263,50 +5174,7 @@ mod wire_tests {
         );
     }
 
-    #[test]
-    fn a_v1_core_journal_resumes_checkpoints_and_stays_v1() {
-        let dir = std::env::temp_dir().join(format!("engine-v1-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("core.wal");
-        let state = state();
-        let mut evidence = frame(&state, 1_000, 1_000);
-        evidence.facts.clear();
-        let events = [
-            Event::Initialize(Box::new(state.config.clone())),
-            Event::EvidenceFrame(Box::new(evidence)),
-            Event::Trip {
-                reason: "operator".into(),
-            },
-        ];
-        // As the V1 writer stored them: full frames, integer-array hashes.
-        let payloads: Vec<_> = events
-            .iter()
-            .map(|e| serde_json::to_value(e).unwrap())
-            .collect();
-        crate::journal::format_tests::write_v1(&path, &payloads);
-        let resumed = Engine::resume_report(&path, 1 << 20, TailPolicy::Strict).unwrap();
-        assert_eq!(resumed.origin.replayed, 3);
-        let mut engine = resumed.engine;
-        assert_eq!(engine.journal.format(), Format::V1);
-        assert!(engine.state().source_sequences.contains_key("public_book"));
-        let report = engine.checkpoint().unwrap();
-        assert_eq!(report.sequence, 4);
-        drop(engine);
-        let rows = crate::journal::Journal::read(&path, 1 << 20).unwrap();
-        assert_eq!(rows.len(), 4);
-        let again = Engine::resume_report(&path, 1 << 20, TailPolicy::Strict).unwrap();
-        assert_eq!(again.origin.checkpoint, Some(4));
-        assert_eq!(again.origin.replayed, 0);
-        drop(again);
-        // Appended records are V1 too: an older binary can still read them.
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[..8], b"BMMWAL01");
-        let text = String::from_utf8_lossy(&bytes);
-        assert_eq!(text.matches("\"previous_hash\":[").count(), 5);
-        assert!(text.contains("\"identity\""));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+
 }
 
 #[cfg(test)]
