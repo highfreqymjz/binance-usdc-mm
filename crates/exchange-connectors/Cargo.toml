@@ -9,11 +9,12 @@ default = ["live-orders"]
 live-orders = []
 # Offline recording, evidence and WAL interfaces stay outside the live
 # binary's default compile graph and are enabled only for offline consumers.
-offline-tools = []
+offline-tools = ["mm-core/offline-model-tools"]
 
 [[bin]]
 name = "account-economics"
 path = "../../scripts/account_economics.rs"
+required-features = ["offline-tools"]
 
 [[bin]]
 name = "exchange-offline"
@@ -21,7 +22,7 @@ path = "src/bin/offline.rs"
 required-features = ["offline-tools"]
 
 [dependencies]
-mm-core = { path = "../mm-core" }
+mm-core = { path = "../mm-core", default-features = false }
 hmac = "0.12"
 libc = "0.2"
 base64 = "0.22"
@@ -42,7 +43,7 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 tempfile = "3"
 # Generate TLS certificates for connector transport tests.
 rcgen = "0.14"
-mm-core = { path = "../mm-core", features = ["fault-injection"] }
+mm-core = { path = "../mm-core", features = ["fault-injection", "offline-model-tools"] }
 
 [[test]]
 name = "evidence_report"

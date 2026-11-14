@@ -43,8 +43,9 @@ in `mm-sim`; that crate reuses connector decoding and `Session` interfaces.
 | `mm-sim-replay` → `production_replay::run_generated` | Generated Binance public facts feed the production `Session` / `Engine`; commands reach an L3 venue whose public depth changes and delayed canonical reports return to Core | KEEP_OFFLINE |
 | `WalVerify`, `WalCheckpoint`, `EvidenceReport`, `WalBench` | Offline WAL validation/checkpointing, evidence inspection, and storage benchmark | KEEP_OFFLINE |
 | `exchange-offline` binary | `src/bin/offline.rs` delegates to the connector CLI with `offline-tools`; exposes gated release, WAL, evidence, and storage operations | KEEP_OFFLINE for connector operations |
-| `account-economics` binary | `scripts/account_economics.rs`; standalone bounded file-in/file-out accounting, with no connector dependency | KEEP_OFFLINE |
-| `core-model`, `core-kernel` binaries | `mm-core/src/bin`; offline model job dispatch and finite reference solver, not called by `exchange-connectors` | KEEP_OFFLINE |
+| `account-economics` binary | `scripts/account_economics.rs`; requires connector `offline-tools`, standalone bounded file-in/file-out accounting, with no connector dependency | KEEP_OFFLINE |
+| `core-model` binary | `mm-core/src/bin/core-model.rs`; requires `mm-core/offline-model-tools`, used for offline model compilation diagnostics and research jobs | KEEP_OFFLINE |
+| `mm-core::joint::{fitting,observed_training,observable,smdp,job}` and QVI solve/release build APIs | gated by `offline-model-tools`; no live connector caller | KEEP_OFFLINE |
 | `mm-sim`, `mm-sim-replay` binaries | `mm-sim` simulation and shared production-kernel replay CLIs; `mm-sim` enables connector `offline-tools` | KEEP_OFFLINE |
 | `mm-sim::runner` and `mm-sim::strategy` | Standalone L3 baseline/reference experiments (`NoTrade`, fixed maker rules) with their own delivered-information view; not called by `production_replay` and not an alternate production Core/FSM | KEEP_OFFLINE_BASELINE |
 | `mm_sim::passive_replay::BinanceFeed` | Hypothetical queue and markout analysis over the shared Binance recording reader and production market adapter | KEEP_OFFLINE in `mm-sim`; retain connector decoder and adapter |
@@ -122,7 +123,7 @@ physical Rust source lines are outside the default live compile graph,
 including comments and test code; this is a source count, not a count of
 machine instructions or non-test Rust statements. In this worktree snapshot,
 `crates/`, `scripts/`, `tools/`, and `deploy/` contain 229 `.rs`, `.py`, `.sh`,
-and `.toml` files with 121,084 physical lines (115,461 Rust lines); these
+and `.toml` files with 121,103 physical lines (115,472 Rust lines); these
 counts include tests and fixtures and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does
@@ -136,6 +137,17 @@ synchronous sender or asynchronous socket handoff; the shared dispatch
 contracts return an explicit disabled error in that build. The simulation
 dependency graph check is `cargo tree -p mm-sim -e features --no-default-features`;
 it should list `offline-tools` without `live-orders`.
+
+Offline model fitting, observed-training scoring, finite reference solvers,
+and research jobs use `mm-core/offline-model-tools`. The live connector depends
+on `mm-core` with default features disabled, and `exchange-connectors` only
+enables that feature through `offline-tools`; `mm-sim` explicitly enables it.
+The production `Engine` still contains the released runtime evaluator and
+artifact validator, while full QVI solving, release compilation/rebuild,
+fitting, and reference jobs are absent from the connector's normal dependency
+graph. Verify with `cargo tree -p exchange-connectors -e normal,features` (no
+`offline-model-tools`) and `cargo tree -p mm-sim -e normal,features` (contains
+`offline-model-tools`, omits `live-orders`).
 
 ## Statistical reports
 

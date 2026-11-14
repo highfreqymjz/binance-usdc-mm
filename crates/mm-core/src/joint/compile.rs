@@ -290,6 +290,7 @@ pub struct DeclaredBound {
     pub description: String,
 }
 impl DeclaredBound {
+    #[cfg(any(feature = "offline-model-tools", test))]
     fn term(&self) -> qvi::ErrorTerm {
         qvi::ErrorTerm {
             money: self.money,
@@ -382,6 +383,7 @@ impl From<DeclaredBound> for Estimate {
 }
 impl Estimate {
     /// The term when it needs no re-solve: declared, or unknown (None).
+    #[cfg(any(feature = "offline-model-tools", test))]
     fn simple(&self, name: &str) -> Result<Option<qvi::ErrorTerm>> {
         match self {
             Estimate::Declared(bound) => Ok(Some(bound.term())),
@@ -428,6 +430,7 @@ pub struct ErrorEstimation {
 /// [`qvi::largest_value_change`] without the same-model requirement, for a
 /// comparison model that differs from the base only where the comparison
 /// says (a moved edge taper, a longer horizon, perturbed parameters).
+#[cfg(any(feature = "offline-model-tools", test))]
 fn value_change(
     base: &qvi::ValueFunction,
     other: &qvi::ValueFunction,
@@ -465,6 +468,7 @@ fn value_change(
 /// online with review bound `maximum_review_seconds`): the numerical terms
 /// re-solve the same model, the online step term re-evaluates the online
 /// hold values with split substeps, the others are declared.
+#[cfg(any(feature = "offline-model-tools", test))]
 pub fn estimate_errors(
     model: &Model,
     value: &qvi::ValueFunction,
@@ -487,6 +491,7 @@ pub fn estimate_errors(
 /// (refined mesh, halved step, widened axes, split online substeps; the
 /// declared terms are the release's). What `Program::compile_release`
 /// attaches.
+#[cfg(any(feature = "offline-model-tools", test))]
 pub fn estimate_release_errors(
     artifact: &mut qvi_runtime::Artifact,
     options: &qvi::Options,
@@ -502,6 +507,7 @@ pub fn estimate_release_errors(
     )?;
     estimate_related_errors(artifact, options, estimation, None)
 }
+#[cfg(any(feature = "offline-model-tools", test))]
 fn estimate_related_errors(
     artifact: &mut qvi_runtime::Artifact,
     options: &qvi::Options,
@@ -608,6 +614,7 @@ fn estimate_related_errors(
 }
 /// Rebuild the physical model on numerical domains whose boundary may
 /// define coefficients (for example a tapered quote edge).
+#[cfg(any(feature = "offline-model-tools", test))]
 pub fn estimate_errors_with(
     model: &Model,
     rebuild: &dyn Fn(&qvi::Domain) -> Result<Model>,
@@ -627,6 +634,7 @@ pub fn estimate_errors_with(
         &|domain, numerical| qvi::solve(&rebuild(domain)?, domain, numerical, None),
     )
 }
+#[cfg(any(feature = "offline-model-tools", test))]
 fn estimate_model_errors(
     model: &impl qvi::InformationModel,
     risk_axes: &std::collections::BTreeSet<usize>,
@@ -1318,6 +1326,7 @@ impl Program {
     /// A release that can send commands books adverse selection for every
     /// maker fill: each joint wealth attachment with a maker leg needs a
     /// reset of its (mode, flow, label) on the side of its maker legs.
+    #[cfg(feature = "offline-model-tools")]
     fn check_adverse_selection_coverage(&self) -> Result<()> {
         if self.modes.iter().all(|m| m.interventions.is_empty()) {
             return Ok(());
@@ -1378,6 +1387,7 @@ impl Program {
     /// (`binding.observation`). The legacy default, an exact prediction with
     /// zero tolerance, halts on the first real book or mark update, so it is
     /// never implied for a release.
+    #[cfg(feature = "offline-model-tools")]
     pub fn compile_release(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
         let observed = self.binding.features.iter().any(|f| {
             !matches!(
@@ -1474,6 +1484,7 @@ impl Program {
     }
     /// Largest value change and its scale (largest |value|) over the
     /// released window, against `other`.
+    #[cfg(feature = "offline-model-tools")]
     fn window_change(
         value: &qvi::ValueFunction,
         other: &qvi::ValueFunction,
@@ -1494,11 +1505,13 @@ impl Program {
     /// A positive amount: `amount`, or the rounding level of the values
     /// when the measured change is exactly zero (a declared term must be
     /// positive; zero would read as an unknown written as zero).
+    #[cfg(feature = "offline-model-tools")]
     fn positive(amount: f64, scale: f64) -> f64 {
         amount.max(64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE))
     }
     /// `event_tail` of a receding-horizon program: re-solve on a horizon
     /// twice as long and compare on the released window.
+    #[cfg(feature = "offline-model-tools")]
     fn horizon_doubling(&self, compiled: &Compiled, program_hash: &str) -> Result<qvi::ErrorTerm> {
         if self.clock.is_none() {
             return Err("horizon doubling needs the receding-horizon clock".into());
@@ -1529,6 +1542,7 @@ impl Program {
     }
     /// `statistical`: re-solves at the fitted parameters moved by `z`
     /// standard errors (see [`Perturbation`]).
+    #[cfg(feature = "offline-model-tools")]
     fn parameter_perturbation(
         &self,
         compiled: &Compiled,
@@ -1636,6 +1650,7 @@ impl Program {
     }
     /// Compile with every error term unknown (an offline artifact that cannot
     /// add risk). Releases go through [`Program::compile_release`].
+    #[cfg(feature = "offline-model-tools")]
     pub fn compile(&self) -> Result<Compiled> {
         if let Some(execution) = &self.execution {
             execution.validate(self)?;

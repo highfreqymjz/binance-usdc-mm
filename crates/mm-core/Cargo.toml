@@ -13,4 +13,11 @@ imbl = { version = "7", features = ["serde"] }
 tempfile = "3"
 
 [features]
+default = ["offline-model-tools"]
 fault-injection = []
+offline-model-tools = []
+
+[[bin]]
+name = "core-model"
+path = "src/bin/core-model.rs"
+required-features = ["offline-model-tools"]

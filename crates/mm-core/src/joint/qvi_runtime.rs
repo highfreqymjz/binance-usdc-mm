@@ -283,7 +283,7 @@ fn best_price(state: &EngineState, bid: bool) -> Result<i64> {
 }
 /// The observation contract on its own (audit B3): online
 /// [`Artifact::condition`] and offline scoring and fitting
-/// ([`super::observed_training::score`]) both condition a propagated
+/// (the offline observed-training scorer) both condition a propagated
 /// posterior through this function, so training and inference read the same
 /// information. `observed[i]` is the received value of bound feature `i`
 /// (None: not observed); conditioned coordinates take it, predicted ones
@@ -825,6 +825,7 @@ impl Artifact {
     /// until estimated, and the gate admits no new risk until it is). `None`
     /// when either budget is unknown or there is no restricted value: the
     /// gate then admits no new risk.
+    #[cfg(feature = "offline-model-tools")]
     pub fn solve_gated(&self, options: &qvi::Options) -> Result<Option<GatedValue>> {
         let (Some(bound), Some(restricted)) = (self.gated_bound(), &self.restricted_value) else {
             return Ok(None);
@@ -888,6 +889,7 @@ impl Artifact {
     /// no-new-risk value Ŵ (its error budget unknown until estimated).
     /// Shares the released model's exact time grid via `fixed_times`, so
     /// `restricted_value` passes the "same mesh" validation.
+    #[cfg(feature = "offline-model-tools")]
     pub fn solve_restricted(&self, options: &qvi::Options) -> Result<qvi::ValueFunction> {
         let admits = |state: &qvi::State, id: &str| Ok(!self.adds_risk_offline(state.mode, id)?);
         // Use the released model's exact slice times, as-is. The clock may

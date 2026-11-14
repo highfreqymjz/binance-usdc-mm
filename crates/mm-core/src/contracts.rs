@@ -628,6 +628,7 @@ impl ModelRelease {
     /// Rebuilds the release from its own program and error inputs (every
     /// solve of the build, error re-solves included) and requires the same
     /// artifact hash. Offline (`verify-release`): as costly as the build.
+    #[cfg(feature = "offline-model-tools")]
     pub fn verify_rebuild(&self) -> Result<()> {
         self.validate()?;
         let rebuilt = self.build_request().build()?;
@@ -853,6 +854,7 @@ pub struct ReleaseBuild {
     pub observation_schema: Option<crate::observation::Schema>,
 }
 impl ReleaseBuild {
+    #[cfg(feature = "offline-model-tools")]
     pub fn build(self) -> Result<ModelRelease> {
         if self.program.contract.is_none() {
             return Err("release requires explicit contract and units".into());

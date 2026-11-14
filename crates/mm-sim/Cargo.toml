@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.94"
 
 [dependencies]
-mm-core = { path = "../mm-core" }
+mm-core = { path = "../mm-core", features = ["offline-model-tools"] }
 clap = { version = "4", features = ["derive"] }
 exchange-connectors = { path = "../exchange-connectors", default-features = false, features = ["offline-tools"] }
 serde = { version = "1", features = ["derive"] }

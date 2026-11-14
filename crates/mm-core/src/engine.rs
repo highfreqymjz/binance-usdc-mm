@@ -4381,6 +4381,7 @@ impl Engine {
         })?;
         Ok(self.state.commands[&command_id].command.clone())
     }
+    #[cfg(feature = "offline-model-tools")]
     pub fn compile_continuous(
         &mut self,
         program: &crate::joint::compile::Program,

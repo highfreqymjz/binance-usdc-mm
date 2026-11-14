@@ -1429,6 +1429,7 @@ fn truncation_mask(model: &impl InformationModel, domain: &Domain) -> Result<Vec
 /// all within `[start, end]`) are produced instead of CFL-subdividing.
 /// This lets the restricted no-new-risk model share the released model's exact
 /// time grid, so `restricted_value` passes the "same mesh" validation.
+#[cfg(any(feature = "offline-model-tools", test))]
 pub fn solve(
     model: &impl InformationModel,
     domain: &Domain,
@@ -3258,6 +3259,7 @@ pub struct AdaptiveValue {
 /// Nested monotone meshes retain the same generator, terminal, observation and
 /// intervention law. Refinement never changes model parameters to improve a
 /// numerical residual. Capacity limits remain explicit in the returned status.
+#[cfg(any(feature = "offline-model-tools", test))]
 pub fn solve_adaptive(
     model: &impl InformationModel,
     initial: &Domain,

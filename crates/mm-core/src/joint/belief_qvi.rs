@@ -997,6 +997,7 @@ pub struct Request {
     pub options: qvi::Options,
 }
 impl Request {
+    #[cfg(any(feature = "offline-model-tools", test))]
     pub fn solve(&self) -> Result<qvi::ValueFunction> {
         self.model.validate()?;
         if self.domain.modes != self.model.modes.len()
