@@ -263,11 +263,20 @@ impl Venue {
                 Liquidity::Taker
             },
         )?;
-        self.volume += quantity;
+        self.volume = self
+            .volume
+            .checked_add(quantity)
+            .ok_or("recorded replay volume overflow")?;
         if maker {
-            self.maker_fills += 1;
+            self.maker_fills = self
+                .maker_fills
+                .checked_add(1)
+                .ok_or("recorded maker fill count overflow")?;
         } else {
-            self.taker_fills += 1;
+            self.taker_fills = self
+                .taker_fills
+                .checked_add(1)
+                .ok_or("recorded taker fill count overflow")?;
         }
         self.report(
             at,
@@ -351,7 +360,10 @@ impl Venue {
                         best_bid.is_none_or(|b| price <= b)
                     };
                 if crosses {
-                    self.rejected_posts += 1;
+                    self.rejected_posts = self
+                        .rejected_posts
+                        .checked_add(1)
+                        .ok_or("recorded rejected post count overflow")?;
                     self.done.insert(order_id, (total, 0));
                     self.receipt(t, command_id, false, total, 0, true)?;
                     return Ok(());
@@ -421,7 +433,7 @@ impl Venue {
                 limit,
             } => {
                 let mut left = total;
-                let mut filled = 0;
+                let mut filled = 0i64;
                 if valid {
                     let levels: Vec<(i64, i64)> = if side > 0 {
                         book.asks.iter().map(|(p, q)| (*p, *q)).collect()
@@ -438,7 +450,9 @@ impl Venue {
                         let take = left.min(q);
                         self.book_fill(t, command_id, side, p, take, false)?;
                         left -= take;
-                        filled += take;
+                        filled = filled
+                            .checked_add(take)
+                            .ok_or("recorded taker fill quantity overflow")?;
                     }
                 }
                 self.receipt(t, command_id, true, total, filled, true)?;
@@ -467,18 +481,24 @@ impl Venue {
             } else {
                 price > r.price
             };
-            let remaining = r.total - r.filled;
+            let remaining = r
+                .total
+                .checked_sub(r.filled)
+                .ok_or("recorded resting order quantity underflow")?;
             let q = if through {
                 remaining
             } else if price == r.price {
-                let avail = (quantity - r.ahead).max(0);
-                r.ahead = (r.ahead - quantity).max(0);
+                let avail = quantity.saturating_sub(r.ahead);
+                r.ahead = r.ahead.saturating_sub(quantity);
                 avail.min(remaining)
             } else {
                 0
             };
             if q > 0 {
-                r.filled += q;
+                r.filled = r
+                    .filled
+                    .checked_add(q)
+                    .ok_or("recorded resting fill quantity overflow")?;
                 fills.push((r.order_id, r.side, r.price, q));
             }
         }

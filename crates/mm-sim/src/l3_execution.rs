@@ -570,7 +570,9 @@ impl L3Execution {
         let side = Side::from_sign(side)?;
         let position = self.position() / self.units.lot;
         let closable = if position.signum() == i64::from(side.sign()) {
-            position.abs()
+            position
+                .checked_abs()
+                .ok_or("L3 reduce position magnitude overflow")?
         } else {
             0
         };
