@@ -89,7 +89,6 @@ jobs:
           done
 
   audit:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: Dependency advisories (cargo audit)
     runs-on: ubuntu-latest
     timeout-minutes: 15
