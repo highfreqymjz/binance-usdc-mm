@@ -99,6 +99,16 @@ acceptance remain open work.
 
 ## Source-size accounting
 
+At cleanup commit `fd7644d`, the current working source inventory contains
+209 Rust/Python/Shell/TOML files and 106,403 physical lines: 179 Rust files /
+100,670 lines (including tests and fixtures), 22 Python files / 5,124 lines,
+3 Shell files / 481 lines, and 5 TOML files / 128 lines. The three crates
+contain 47,847 Rust lines in `mm-core`, 45,550 in `exchange-connectors`, and
+7,273 in `mm-sim` (6,403 under `mm-sim/src`, 870 under `mm-sim/tests`). These
+counts include comments and blank lines; they exclude Markdown, JSON/YAML,
+lockfiles, generated build output, and Git metadata. This is a physical source
+inventory, not executable-instruction count.
+
 At baseline `efcc513`, `exchange-connectors` had a normal dependency on
 `mm-sim`. At the 2026-11-14 working-tree snapshot, `mm-sim/src` contains the
 offline event-export, training, calibration, and markout modules; none
