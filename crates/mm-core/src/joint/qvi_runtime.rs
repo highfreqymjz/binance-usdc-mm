@@ -681,6 +681,27 @@ impl Artifact {
         delivered: &Delivered,
         now_ns: u64,
     ) -> Result<Proposal> {
+        self.propose_inner(state, delivered, now_ns, false)
+    }
+    /// Evaluate the same released QVI policy for public-data observation.
+    /// This yields a diagnostic proposal only; callers must not prepare or
+    /// apply its plan. Account synchronization is absent by design in this
+    /// mode, while model error and risk-budget admission remain in force.
+    pub fn propose_observation(
+        &mut self,
+        state: &EngineState,
+        delivered: &Delivered,
+        now_ns: u64,
+    ) -> Result<Proposal> {
+        self.propose_inner(state, delivered, now_ns, true)
+    }
+    fn propose_inner(
+        &mut self,
+        state: &EngineState,
+        delivered: &Delivered,
+        now_ns: u64,
+        observation_only: bool,
+    ) -> Result<Proposal> {
         if now_ns >= self.expires_ns || (now_ns as f64 / 1e9 - delivered.time).abs() > 1e-9 {
             return Err("expired continuous policy or clock mismatch".into());
         }
@@ -743,6 +764,7 @@ impl Artifact {
             );
         }
         if increases_risk
+            && !observation_only
             && !state
                 .official_mark
                 .as_ref()
@@ -751,16 +773,24 @@ impl Artifact {
         {
             return Err("model mark and account risk valuation are not synchronized".into());
         }
-        let health = state
-            .health
-            .as_ref()
-            .ok_or("account reconciliation missing")?;
+        let account_version = if observation_only {
+            state
+                .health
+                .as_ref()
+                .map_or(0, |health| health.facts_version)
+        } else {
+            state
+                .health
+                .as_ref()
+                .ok_or("account reconciliation missing")?
+                .facts_version
+        };
         Ok(Proposal {
             identity: self.model.identity.clone(),
             artifact_hash,
             engine_sequence: state.sequence,
             information_sequence: state.sequence,
-            account_version: health.facts_version,
+            account_version,
             now_ns,
             expires_ns: self.expires_ns,
             decision,
