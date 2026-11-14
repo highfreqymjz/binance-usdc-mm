@@ -17,7 +17,7 @@ use mm_core::{
     orders::Pending,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub binding: Binding,
@@ -29,6 +29,12 @@ pub struct Session {
     fills: FillRegistry,
     #[serde(default)]
     model: Option<ModelIngress>,
+    /// Set only by the dedicated daemon entry point, never by service JSON.
+    #[serde(skip)]
+    decision_shadow: bool,
+    /// Latest no-send proposal, consumed by the bounded diagnostic logger.
+    #[serde(skip)]
+    shadow_proposal: RefCell<Option<mm_core::joint::qvi_runtime::Proposal>>,
     /// Let the kernel refresh derived health from each public frame, so
     /// `HealthSystem` is logged only when the derivation here differs.
     #[serde(skip, default = "enabled")]
@@ -128,6 +134,8 @@ impl Session {
             market,
             fills: FillRegistry::default(),
             model: None,
+            decision_shadow: false,
+            shadow_proposal: RefCell::new(None),
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
@@ -136,9 +144,19 @@ impl Session {
             tap: None,
         })
     }
+    pub(crate) fn enable_decision_shadow(&mut self) {
+        self.decision_shadow = true;
+    }
+    pub(crate) fn take_shadow_proposal(&mut self) -> Option<mm_core::joint::qvi_runtime::Proposal> {
+        self.shadow_proposal.borrow_mut().take()
+    }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
     pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
         release.validate()?;
+        // Reject an incomplete release before it can ever gate a production
+        // decision. Startup fails closed; it does not silently install a
+        // reduced model or claim that a Recorder is a Decision Shadow.
+        Self::reject_incomplete_release(&release)?;
         if release.artifact.contract_hash.as_ref()
             != Some(&mm_core::joint::controller::fingerprint(
                 &engine.state().config.contract,
@@ -168,6 +186,69 @@ impl Session {
             recovery: release.recovery,
             observation_schema: release.observation_schema,
         });
+        Ok(())
+    }
+
+    /// Reject an incomplete release before installation. This is a structural
+    /// admission floor, not evidence that the release is empirically calibrated.
+    fn reject_incomplete_release(release: &ModelRelease) -> Result<()> {
+        let artifact = &release.artifact;
+        let model = &artifact.model;
+
+        // A single hidden state (hidden_states == 1) is the test-fixture
+        // shape: no posterior coordinates beyond the trivial mass, so it is
+        // not a usable joint belief model for production decisions.
+        if model.hidden_states == 1 {
+            return Err("refusing incomplete release: hidden_states == 1 is a test fixture, not a production belief model".into());
+        }
+
+        if release.program.memory.is_empty() {
+            return Err("refusing incomplete release: program.memory is empty; QR-Hawkes memory is required".into());
+        }
+        if release
+            .program
+            .execution
+            .as_ref()
+            .and_then(|e| e.catalog.as_ref())
+            .is_none()
+        {
+            return Err("refusing incomplete release: execution catalog is absent; order lifecycle belief is not represented".into());
+        }
+        if release.program.calibration_version.trim().is_empty()
+            || model.calibration_version.trim().is_empty()
+        {
+            return Err("refusing incomplete release: empty calibration_version".into());
+        }
+
+        // Numerical error terms that the solver cannot compute must all be
+        // declared (known) before a release admits decisions; unknown
+        // interpolation / time-discretization / truncation errors mean the
+        // decision gate has no bound and must not admit new risk.
+        let unknown = artifact.unknown_value_errors();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "refusing incomplete release: unknown value error terms {unknown:?}; the decision gate has no error bound"
+            ));
+        }
+
+        // A release that can increase risk needs a no-new-risk floor
+        // (restricted_value) and a gated value (gated_value) whose admission
+        // bound is finite; without them every risk-increasing action is
+        // unsupported and the model must not be installed.
+        if artifact.restricted_value.is_none() {
+            return Err("refusing incomplete release: no restricted (no-new-risk) value; every action is treated as risk-increasing".into());
+        }
+        if artifact.gated_value.is_none() {
+            return Err("refusing incomplete release: no gated value; risk-increasing actions cannot be admitted".into());
+        }
+        if let Some(gated) = &artifact.gated_value {
+            if !gated.admission_bound.is_finite() || gated.admission_bound < 0.0 {
+                return Err(
+                    "refusing incomplete release: gated value has no finite admission bound".into(),
+                );
+            }
+        }
+
         Ok(())
     }
     /// Binance: the private transport is up.
@@ -241,7 +322,11 @@ impl Session {
         }
         if self.fee_schedule_expired.is_some() {
             // No decision and no rewarm; resting quotes are withdrawn.
-            return Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns);
+            return if self.decision_shadow {
+                Ok(())
+            } else {
+                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+            };
         }
         if config.recovery.is_none()
             && let Some(reason) = engine.state().model_unavailable.clone()
@@ -261,7 +346,11 @@ impl Session {
         if !inputs {
             // Without them the model cannot be confirmed usable: a resting
             // quote is withdrawn whatever the model's own state.
-            return Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns);
+            return if self.decision_shadow {
+                Ok(())
+            } else {
+                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+            };
         }
         let result = (|| -> Result<()> {
             let received = observation_bridge::delivered(
@@ -337,12 +426,19 @@ impl Session {
                 .ok_or("command id overflow")?;
             // A scheduler that cannot plan (e.g. halted with a pending order) is
             // not model evidence; the driver surfaces it on its own call.
-            if matches!(
-                engine.next_work(now_ns, id),
-                Ok(Work::DecideContinuous { .. })
-            ) && Self::warm(engine, config, now_ns)
+            if Self::warm(engine, config, now_ns)
+                && (self.decision_shadow
+                    || matches!(
+                        engine.next_work(now_ns, id),
+                        Ok(Work::DecideContinuous { .. })
+                    ))
             {
-                engine.decide_continuous(received, now_ns)?;
+                if self.decision_shadow {
+                    *self.shadow_proposal.borrow_mut() =
+                        Some(engine.observe_continuous(received, now_ns)?);
+                } else {
+                    engine.decide_continuous(received, now_ns)?;
+                }
             }
             Ok(())
         })();
@@ -363,7 +459,8 @@ impl Session {
                 }
             }
         }
-        if let Some(policy) = &config.recovery
+        if !self.decision_shadow
+            && let Some(policy) = &config.recovery
             && !Self::warm(engine, config, now_ns)
         {
             Self::cancel_resting(engine, policy.cancel_ttl_ns, now_ns)?;
