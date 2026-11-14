@@ -104,7 +104,7 @@ physical Rust source lines from the default live compile graph, including
 comments and test code; this is a source count, not a count of machine
 instructions or non-test Rust statements. In this worktree snapshot,
 `crates/`, `scripts/`, `tools/`, and `deploy/` contain 228 `.rs`, `.py`, `.sh`,
-and `.toml` files with 118,970 physical lines (113,339 Rust lines); these
+and `.toml` files with 119,012 physical lines (113,381 Rust lines); these
 counts include tests and fixtures and exclude build output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does

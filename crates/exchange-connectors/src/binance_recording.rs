@@ -98,6 +98,47 @@ fn number_after(line: &str, key: &str) -> Option<u64> {
     rest[..end].parse().ok()
 }
 
+/// End offset of one JSON value. Recorded envelopes may serialize fields
+/// after `r`, so extracting the raw message cannot assume it reaches the
+/// end of the line. This preserves the exact bytes of the embedded Binance
+/// payload while handling nested objects, arrays and escaped strings.
+fn json_value_end(bytes: &[u8]) -> Option<usize> {
+    let first = *bytes.first()?;
+    if first != b'{' && first != b'[' {
+        return None;
+    }
+    let mut stack = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => quoted = true,
+            b'{' | b'[' => stack.push(byte),
+            b'}' | b']' => {
+                let open = stack.pop()?;
+                if !matches!((open, byte), (b'{', b'}') | (b'[', b']')) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl<R: std::io::BufRead> Lines<R> {
     fn new(reader: R, symbol: &str) -> Self {
         Self {
@@ -134,10 +175,12 @@ impl<R: std::io::BufRead> Lines<R> {
                 && !line[..at].contains("\"mk\"")
             {
                 let body = &line[at + 5..];
-                let Some(body) = body.strip_suffix('}') else {
+                let leading = body.len() - body.trim_start().len();
+                let Some(value_len) = json_value_end(&body.as_bytes()[leading..]) else {
                     self.unparsable += 1;
                     continue;
                 };
+                let body = &body[leading..leading + value_len];
                 let own = body.contains(&self.stream_prefix);
                 // Connection-level replies ({"result":null,"id":1}) carry no
                 // stream; the production session sees them too.
