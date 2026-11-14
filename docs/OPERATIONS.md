@@ -40,7 +40,7 @@ Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提�
 
 ## 离线工具
 
-- `wal-verify`、`wal-checkpoint`、`evidence-report`、`wal-bench`：证据与状态检查，由 `exchange-offline` 提供。Capture 格式的逐事件 Session 诊断由 `market_replay` 示例提供。
+- `wal-verify`、`wal-checkpoint`、`evidence-report`、`wal-bench`：证据与状态检查，由 `exchange-offline` 提供。真实公共事件由现有 Recorder 写 WAL，必要的离线观测由 `mm-sim-replay export-training` 复用生产 Session/Engine 导出；不再保留独立 `market_replay` 示例。
 - `export-training`：经生产 Session/内核重放录制行情或证据 WAL 并导出已观测批次；不能从公开行情推断自有订单成交，也不能重建未记录的私有回报、账户初态和 timer tick。
 - `mm-sim-replay calibrate-release`：唯一拟合编排入口，`--plan` 只接受通用 `release_calibration::Plan`，目标可包括 diffusion、mean-reverting/OU、Hawkes、延迟与观测似然，输出 `ReleaseBuild` 和拟合报告。
 - `core-model`、`core-kernel`、`mm-sim-replay` 与 `account-economics`：无账户网络权限的离线工具；经济评价二进制由 `mm-sim` 包构建。
