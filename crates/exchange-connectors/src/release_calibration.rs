@@ -34,13 +34,7 @@ use mm_core::{
     },
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    mm_core::journal::hex(&digest)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -429,7 +423,7 @@ pub fn adverse_selection_resets(
     }
     Ok((
         AdverseSelection {
-            estimate_sha256: crate::passive_replay::sha256_hex(bytes),
+            estimate_sha256: crate::hash(bytes),
             resets,
         },
         applied,
@@ -472,8 +466,8 @@ pub fn calibrate_with(
         return Err("unknown training dataset format".into());
     }
     check_contract(plan, &dataset)?;
-    let dataset_sha256 = sha256_hex(dataset_bytes);
-    let plan_sha256 = sha256_hex(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
+    let dataset_sha256 = crate::hash(dataset_bytes);
+    let plan_sha256 = crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
     let mut build = plan.template.clone();
     let offset = build.program.hidden_states - 1;
     // One time split for every fit and every statistic of this
@@ -652,7 +646,7 @@ pub fn calibrate_with(
         no_data,
         caveats,
     };
-    let report_sha256 = sha256_hex(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
+    let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     // fit-v3: the timestamp resolution is the decade times the common
     // divisor of the record times, so a non-decimal clock (4 ms) is no
     // longer read as the finer decade (`timestamp_resolution`).
@@ -753,10 +747,7 @@ pub(crate) mod tests {
             }],
         };
         let (adverse, applied) = adverse_selection_resets(&plan, &bytes).unwrap();
-        assert_eq!(
-            adverse.estimate_sha256,
-            crate::passive_replay::sha256_hex(&bytes)
-        );
+        assert_eq!(adverse.estimate_sha256, crate::hash(&bytes));
         assert_eq!(applied[0].cells, 3);
         assert_eq!(applied[0].cells_without_bound, 1);
         // Spread-2 cell, 5 s horizon: -4 bp shrunk a little toward -3,

@@ -326,13 +326,13 @@ fn fill_weight(law: &FillLaw, side: i8, share: f64) -> Affine {
 }
 
 /// The program, its adverse selection targets and the catalog modes.
-pub struct Built {
+pub(crate) struct Built {
     pub build: ReleaseBuild,
     pub targets: Vec<crate::release_calibration::AdverseSelectionTarget>,
 }
 /// Builds the release request from the fitted numbers. `adverse` is
 /// written afterwards from the estimate (see [`calibrate`]).
-pub fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
+pub(crate) fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     let lots = input.order_lots;
     if lots <= 0
         || input.maximum_inventory_lots < lots
@@ -701,9 +701,6 @@ pub struct Report {
     pub modes: usize,
     pub caveats: Vec<String>,
 }
-fn sha256_hex(bytes: &[u8]) -> String {
-    crate::passive_replay::sha256_hex(bytes)
-}
 fn series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
     dataset
         .sequences
@@ -727,7 +724,7 @@ fn series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
 /// own observation contract ([`features`]), `mark_dataset` from the same
 /// recording with the one feature `MarkPrice`, and `estimate` is the
 /// adverse selection estimate of the same span.
-pub fn calibrate(
+pub(crate) fn calibrate(
     input: &TemplateInput,
     dataset_bytes: &[u8],
     mark_dataset_bytes: &[u8],
@@ -755,10 +752,10 @@ pub fn calibrate(
     if !(input.statistical_z.is_finite() && input.statistical_z > 0.0) {
         return Err("invalid statistical z".into());
     }
-    let dataset_sha256 = sha256_hex(dataset_bytes);
-    let mark_dataset_sha256 = sha256_hex(mark_dataset_bytes);
-    let estimate_sha256 = sha256_hex(estimate_bytes);
-    let input_sha256 = sha256_hex(&serde_json::to_vec(input).map_err(|e| e.to_string())?);
+    let dataset_sha256 = crate::hash(dataset_bytes);
+    let mark_dataset_sha256 = crate::hash(mark_dataset_bytes);
+    let estimate_sha256 = crate::hash(estimate_bytes);
+    let input_sha256 = crate::hash(&serde_json::to_vec(input).map_err(|e| e.to_string())?);
     let split = crate::release_calibration::split_time(&dataset, input.holdout_fraction)?;
     let step = input.sampling_seconds;
     if !(step.is_finite() && step > 0.0) {

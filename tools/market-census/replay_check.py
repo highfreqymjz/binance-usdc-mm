@@ -2,18 +2,15 @@
 """Independent checks of the production replay (crates/exchange-connectors/examples/market_replay.rs).
 
   # book: production samples vs an independent rebuild of the same recording
-  python3 replay_check.py books --src kf --symbol PF_XBTUSD --samples s.ndjson REC.ndjson.gz [...]
   python3 replay_check.py books --src bn --symbol BTCUSDC  --samples s.ndjson REC.ndjson.gz
   # sequence semantics in the raw recording vs the gaps production reported
-  python3 replay_check.py sequences --src kf --symbol PF_XBTUSD --events events.ndjson.gz REC...
   # T02: same fact type, different size/side/depth -> is the observation different?
   python3 replay_check.py distinguish --events events.ndjson.gz
 
 The recording files must be given in the order they were piped into the replay
 (``gzip -dc a b | market_replay ...``): input line ``i`` is counted over that
-concatenation. The rebuilds are l2book.KFReplay (Kraken Futures) and
-l2book.BNReplay (Binance USD-M, the documented lastUpdateId/U/u/pu rules); neither
-shares code with the Rust connector. Output is one JSON document on stdout.
+concatenation. The independent rebuild uses l2book.BNReplay (Binance USD-M, the documented
+lastUpdateId/U/u/pu rules); it shares no code with the Rust connector. Output is one JSON document on stdout.
 """
 import argparse
 import collections
@@ -97,14 +94,9 @@ def books(a):
                 mismatches.append({"i": i, "why": "independent book invalid"})
             return
         bids, asks = top
-        if a.src == "kf":
-            want = ([(float(p), float(q)) for p, q in s["bids"][:n_levels]],
-                    [(float(p), float(q)) for p, q in s["asks"][:n_levels]])
-            got = ([(p, q) for p, q in bids], [(p, q) for p, q in asks])
-        else:
-            want = ([(D(p), D(q)) for p, q in s["bids"][:n_levels]],
-                    [(D(p), D(q)) for p, q in s["asks"][:n_levels]])
-            got = (list(bids), list(asks))
+        want = ([(D(p), D(q)) for p, q in s["bids"][:n_levels]],
+                [(D(p), D(q)) for p, q in s["asks"][:n_levels]])
+        got = (list(bids), list(asks))
         levels = len(want[0]) + len(want[1])
         result["levels_compared"] += levels
         if want == got:
@@ -116,10 +108,7 @@ def books(a):
         state["last"] = i
 
     records = indexed_records(a.recordings, compare)
-    if a.src == "kf":
-        rep = l2book.KFReplay(records, symbols={a.symbol})
-    else:
-        rep = l2book.BNReplay(records, symbols={a.symbol})
+    rep = l2book.BNReplay(records, symbols={a.symbol})
     for _ in rep:
         pass
     out = {"check": "books", "src": a.src, "symbol": a.symbol, "levels_per_side": n_levels,
@@ -140,61 +129,24 @@ def production_events(path):
 def sequences(a):
     """Raw sequence semantics of the recording vs the gaps production reported."""
     jumps = []
-    per_conn_first = collections.Counter()
     deltas = 0
     last = {}
-    if a.src == "kf":
-        for i, line in enumerate(raw_lines(a.recordings)):
-            if a.symbol not in line:
-                if '"mk":"connect"' in line:
-                    last = {}
-                continue
-            rec = json.loads(line)
-            if "mk" in rec:
-                if rec["mk"] in ("connect",):
-                    last = {}
-                continue
-            m = rec.get("r") or {}
-            if m.get("product_id") != a.symbol:
-                continue
-            feed = m.get("feed")
-            if feed == "book_snapshot":
-                last["book"] = m["seq"]
-                per_conn_first["snapshots"] += 1
-            elif feed == "book":
-                deltas += 1
-                prev = last.get("book")
-                if prev is None:
-                    per_conn_first["delta_before_snapshot"] += 1
-                elif m["seq"] != prev + 1:
-                    jumps.append({"i": i, "kind": "book", "expected": prev + 1, "got": m["seq"], "c": rec["c"]})
-                last["book"] = m["seq"]
-            elif feed == "trade":
-                prev = last.get("trade")
-                if prev is not None and m["seq"] != prev + 1:
-                    jumps.append({"i": i, "kind": "trade", "expected": prev + 1, "got": m["seq"], "c": rec["c"]})
-                last["trade"] = m["seq"]
-            elif feed == "trade_snapshot":
-                seqs = [t["seq"] for t in m.get("trades", []) if "seq" in t]
-                if seqs:
-                    last["trade"] = max(seqs)
-    else:
-        for i, line in enumerate(raw_lines(a.recordings)):
-            if a.symbol not in line and '"mk":"connect"' not in line:
-                continue
-            rec = json.loads(line)
-            if "mk" in rec:
-                if rec["mk"] == "connect":
-                    last = {}
-                continue
-            d = (rec.get("r") or {}).get("data") or {}
-            if d.get("s") != a.symbol or d.get("e") != "depthUpdate":
-                continue
-            deltas += 1
-            prev = last.get("u")
-            if prev is not None and d["pu"] != prev:
-                jumps.append({"i": i, "kind": "pu", "expected": prev, "got": d["pu"], "c": rec["c"]})
-            last["u"] = d["u"]
+    for i, line in enumerate(raw_lines(a.recordings)):
+        if a.symbol not in line and '"mk":"connect"' not in line:
+            continue
+        rec = json.loads(line)
+        if "mk" in rec:
+            if rec["mk"] == "connect":
+                last = {}
+            continue
+        d = (rec.get("r") or {}).get("data") or {}
+        if d.get("s") != a.symbol or d.get("e") != "depthUpdate":
+            continue
+        deltas += 1
+        prev = last.get("u")
+        if prev is not None and d["pu"] != prev:
+            jumps.append({"i": i, "kind": "pu", "expected": prev, "got": d["pu"], "c": rec["c"]})
+        last["u"] = d["u"]
     prod_gaps = []
     prod_reasons = collections.Counter()
     for e in production_events(a.events):
@@ -203,7 +155,7 @@ def sequences(a):
             prod_reasons[e["book"]["reason"]] += 1
     book_jumps = [j["i"] for j in jumps if j["kind"] in ("book", "pu")]
     out = {"check": "sequences", "src": a.src, "symbol": a.symbol, "book_deltas_in_recording": deltas,
-           "raw": dict(per_conn_first), "raw_jumps": jumps,
+           "raw_jumps": jumps,
            "production_gap_lines": prod_gaps, "production_gap_reasons": dict(prod_reasons),
            "raw_book_jumps_without_production_gap": sorted(set(book_jumps) - set(prod_gaps)),
            "production_gaps_without_raw_jump": sorted(set(prod_gaps) - set(book_jumps))}
@@ -296,13 +248,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("books")
-    b.add_argument("--src", choices=("kf", "bn"), required=True)
+    b.add_argument("--src", choices=("bn",), required=True)
     b.add_argument("--symbol", required=True)
     b.add_argument("--samples", required=True)
     b.add_argument("--levels", type=int, default=10)
     b.add_argument("recordings", nargs="+")
     s = sub.add_parser("sequences")
-    s.add_argument("--src", choices=("kf", "bn"), required=True)
+    s.add_argument("--src", choices=("bn",), required=True)
     s.add_argument("--symbol", required=True)
     s.add_argument("--events", required=True)
     s.add_argument("recordings", nargs="+")

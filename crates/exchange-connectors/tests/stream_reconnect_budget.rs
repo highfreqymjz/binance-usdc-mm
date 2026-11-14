@@ -413,25 +413,6 @@ fn the_reset_bound_must_be_positive() {
     assert_eq!(error, "invalid stream tuning");
 }
 
-/// Advances by a fixed step on every reading, so a connection that never
-/// becomes ready still reaches its planned rotation without real waiting.
-struct SteppingClock {
-    base: Instant,
-    offset_ns: AtomicU64,
-}
-impl Clock for SteppingClock {
-    fn now(&self) -> Instant {
-        let step = u64::try_from(Duration::from_millis(20).as_nanos()).unwrap();
-        self.base + Duration::from_nanos(self.offset_ns.fetch_add(step, Ordering::SeqCst))
-    }
-    fn wait(&self, duration: Duration) {
-        self.offset_ns.fetch_add(
-            u64::try_from(duration.as_nanos()).unwrap(),
-            Ordering::SeqCst,
-        );
-    }
-}
-
 /// The production REST client for a public session (never asked to send
 /// here: the tests' dialers and snapshots stand in for the venue).
 fn production_client(options: &stream::Options) -> exchange_connectors::rest::Client {

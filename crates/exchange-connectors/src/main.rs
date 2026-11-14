@@ -190,9 +190,8 @@ enum Mode {
         #[arg(long)]
         wal: PathBuf,
     },
-    /// Offline: fit a release template's parameters on an exported dataset
-    /// and write the `build-release` request (with a generated
-    /// calibration_version bound to the dataset hash) and the fit report.
+    /// Offline: fit the declared full-model parameter plan on an exported
+    /// dataset and write the canonical `ReleaseBuild` request and fit report.
     CalibrateRelease {
         #[arg(long)]
         plan: PathBuf,
@@ -205,7 +204,7 @@ enum Mode {
         #[arg(long)]
         report: PathBuf,
         /// Adverse selection estimate (`markout-estimate --output`) for the
-        /// plan's `adverse_selection` targets.
+        /// plan's declared targets.
         #[arg(long)]
         adverse_selection: Option<PathBuf>,
     },
@@ -263,13 +262,6 @@ enum Mode {
         /// Estimate (`markout-estimate --output`) for the scenario-gated rule.
         #[arg(long)]
         estimate: Option<PathBuf>,
-        /// A ModelRelease produced by the canonical `calibrate-release` and
-        /// `build-release` pipeline.
-        #[arg(long)]
-        release: Option<PathBuf>,
-        /// Least ms between two release decisions in one execution state.
-        #[arg(long, default_value_t = 100)]
-        release_interval_ms: u64,
         #[arg(long)]
         output: PathBuf,
     },
@@ -786,8 +778,6 @@ fn run() -> Result<()> {
             market,
             gate,
             estimate,
-            release,
-            release_interval_ms,
             output,
         } => {
             use exchange_connectors::passive_replay::{self, Strategy};
@@ -821,25 +811,6 @@ fn run() -> Result<()> {
             if scenario.is_some() {
                 strategies.push(Strategy::ScenarioGated);
             }
-            let release: Option<exchange_connectors::observation_bridge::ModelRelease> = release
-                .as_ref()
-                .map(|p| {
-                    serde_json::from_slice(&std::fs::read(p).map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())
-                })
-                .transpose()?;
-            if let Some(r) = &release {
-                r.validate()?;
-                strategies.extend([
-                    Strategy::Release,
-                    Strategy::ReleaseKnownTerms,
-                    Strategy::ReleaseNoMargin,
-                ]);
-            }
-            let decider = release
-                .as_ref()
-                .map(|r| passive_replay::ReleaseDecider::new(r, *release_interval_ms))
-                .transpose()?;
             let mut inputs = Vec::new();
             let report = with_feed(
                 cli.venue,
@@ -850,20 +821,18 @@ fn run() -> Result<()> {
                 market.as_ref(),
                 &mut inputs,
                 |feed| {
-                    passive_replay::paired_feed_with(
+                    passive_replay::paired_feed(
                         feed,
                         &options,
                         &strategies,
                         table.as_ref(),
                         scenario.as_ref(),
-                        decider.as_ref(),
                     )
                 },
             )?;
             write_json(
                 &mut create(output)?,
                 &serde_json::json!({"inputs": inputs, "report": report,
-                    "release_artifact_hash": release.as_ref().map(|r| r.artifact_hash.clone()),
                     "gate_sha256": table.as_ref().map(|t| t.estimate_sha256.clone()),
                     "scenario_estimate_sha256": scenario.as_ref().map(|s| s.estimate_sha256.clone())}),
             )?;

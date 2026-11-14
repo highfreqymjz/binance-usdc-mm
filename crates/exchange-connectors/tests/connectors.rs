@@ -5,8 +5,7 @@ use exchange_connectors::{
 };
 use mm_core::{
     contracts::{Capabilities, Contract},
-    engine::{CommandStatus, Config, Engine, Intent, ManagedOrder, State},
-    input::Fact,
+    engine::{CommandStatus, Config, Engine, Intent, State},
     joint::{
         control::{Action, Command},
         controller::Identity,
@@ -332,16 +331,6 @@ fn cli_replay_preserves_raw_hashes() {
 #[test]
 fn credential_validation_and_subscription_redaction_boundary() {
     assert!(auth::Credentials::new("key\r\ninjected".into(), b"x".to_vec()).is_err());
-    let c = auth::Credentials::new("test-key".into(), b"c2VjcmV0".to_vec()).unwrap();
-}
-fn response(v: serde_json::Value) -> rest::Response {
-    rest::Response {
-        complete: true,
-        status: 200,
-        body: serde_json::to_vec(&v).unwrap(),
-        retry_after_seconds: None,
-        counters: Default::default(),
-    }
 }
 /// The documented `cancelallordersafter` success example (fixture README):
 /// `triggerTime` is exactly `currentTime` plus the 60 s timeout, to the
@@ -950,8 +939,7 @@ fn complete_batch_signature_retains_multiplicity_without_mark_fallback() {
         receive_ns: 1,
     });
     let b = binding(Venue::Binance);
-    let mut state = State::new(config(&b)).unwrap();
-    let support = crate::observation_bridge::SupportDomain::default();
+    let state = State::new(config(&b)).unwrap();
     assert_eq!(
         observation_bridge::batch_signature(&state, &[mark.clone(), reference], None).unwrap(),
         "mark+reference"

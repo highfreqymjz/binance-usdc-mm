@@ -2849,7 +2849,7 @@ pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
             return Err("model release file bound exceeds the largest allowed".into());
         }
         let release = read_bounded_file(&file.path, file.maximum_bytes, "model release file")?;
-        if crate::passive_replay::sha256_hex(&release) != file.sha256 {
+        if crate::hash(&release) != file.sha256 {
             return Err("model release file does not match its sha256".into());
         }
         let release: crate::observation_bridge::ModelRelease =

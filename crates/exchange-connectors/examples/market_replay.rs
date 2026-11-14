@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! # offline, from a record_l2.py recording (gzip -dc: no gzip crate is linked)
-//! gzip -dc kf-*.ndjson.gz | cargo run --release --example market_replay -- replay \
+//! gzip -dc bn-*.ndjson.gz | cargo run --release --example market_replay -- replay \
 //!     --venue binance --symbol BTCUSDC --price-decimals 1 --quantity-decimals 4 --tick 10 \
 //!     --wal /tmp/x --samples samples.ndjson --every 500 --summary summary.json > events.ndjson
 //! # live, Binance public WebSocket only (no account, no keys)
@@ -773,32 +773,6 @@ fn replay(args: Args) -> Result<()> {
                     r.apply(index, l.conn, kind, raw, recv, None, Some(l.w))?;
                 }
             },
-            Venue::Binance => {
-                let data = v.get("data");
-                let own = data
-                    .and_then(|d| d.get("s"))
-                    .and_then(Value::as_str)
-                    .map(|s| s == symbol);
-                match own {
-                    Some(false) => skipped_other += 1,
-                    Some(true) => {
-                        if awaiting {
-                            held.push_back((index, l.conn, raw, recv, l.w));
-                        } else {
-                            r.apply(index, l.conn, "public", Some(&raw), recv, None, Some(l.w))?;
-                            if r.engine.state().book.invalid.is_some() {
-                                // A gap: production restarts the connection and
-                                // fetches a new snapshot; here the recorder's next
-                                // snapshot marker for the symbol plays that role.
-                                awaiting = true;
-                            }
-                        }
-                    }
-                    // Connection-level replies ({"result":null,"id":1}) reach
-                    // the session as public frames too.
-                    None => r.apply(index, l.conn, "public", Some(&raw), recv, None, Some(l.w))?,
-                }
-            }
         }
     }
     let extra = json!({"unparsed_lines": unparsed, "other_products_skipped": skipped_other,

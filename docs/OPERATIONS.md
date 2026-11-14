@@ -42,11 +42,11 @@ Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提�
 
 - `replay`、`sim-replay`、`sim-generate`、`wal-verify`、`wal-checkpoint`、`evidence-report`：证据回放、生产决策闭环模拟与状态检查。
 - `export-training`：经生产 Session/内核导出公开训练数据；不能重建未记录的 apply 时间、私有决策流和 timer tick。
-- `calibrate-release`：通过冻结 Plan/Program 和数据拟合、构建发布输入；不能从事实类别或特征轴凭空生成隐藏过程与执行模型。
+- `calibrate-release`：唯一拟合编排入口。`--plan` 接受通用拟合 Plan，或 quote-edge TemplateInput；后者还需要同录制的 `--mark-dataset` 与 `--adverse-selection`。不能从事实类别或特征轴凭空生成隐藏过程与执行模型。
 - `markout-estimate`、`paired-baseline`：离线参考和对照；真实后续公开行情不能证明自有成交。
 - `core-model`、`core-kernel`、`account-economics`、`mm-sim`：无账户网络权限的离线工具。
 
-主程序 `calibrate-release` 是唯一拟合编排入口：同一个数据集时间切分和冻结 `Plan` 驱动扩散、Hawkes、延迟及观测模型拟合，产出唯一 `ReleaseBuild` 请求与绑定数据/计划/报告 hash 的拟合报告。之后 `build-release` 独占正式编译，读取 `ReleaseBuild` 并调用 `ReleaseBuild::build()` / `Program::compile_release()` 产出 `ModelRelease`；`verify-release` 校验或完整重建该制品。`core-model job` 仅处理评分、验证、经济诊断和参考求解，`compile-diagnostic` 与 `Program::compile()` 只供非发布诊断。有限 Bayesian/SMDP 解是数学参考，禁止作为生产策略或 release artifact。主程序不提供第二个通用 `model` Job 分派。
+主程序 `calibrate-release` 是唯一拟合编排入口：通用 Plan 在同一时间切分下拟合扩散、Hawkes、延迟与观测目标；quote-edge TemplateInput 保留 OU edge、MarkPrice 和 markout 专用拟合，但经同一个校准入口、共享切分/哈希/markout 计算，并产出相同 `ReleaseBuild` 发布输入和对应报告。未声明或无数据参数显式保留输入值并列入报告。之后 `build-release` 独占正式编译，读取 `ReleaseBuild` 并调用 `ReleaseBuild::build()` / `Program::compile_release()` 产出 `ModelRelease`；`verify-release` 校验或完整重建该制品。有限 Bayesian/SMDP 解是数学参考，禁止作为生产策略或 release artifact。
 
 命令参数见 `crates/exchange-connectors/src/main.rs`。
 

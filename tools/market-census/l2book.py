@@ -17,7 +17,7 @@ Queue estimate assumptions (QueueEstimate) -- deliberately unfavourable to us:
     quantity ahead. (We cannot tell who cancelled; this is the worst case for us.)
   * Increases join behind us.
   * Only trades executed after we joined count (exchange time > placement time), and only
-    book trades (type fill/liquidation; block and termination trades are ignored).
+    executed Binance aggTrade records.
   * We are filled only by trade evidence: a trade at our price beyond the quantity ahead
     fills us (up to our size); a trade at a price through ours (e.g. a sell below our bid)
     fills us completely. A book that merely crosses our price without a trade does not.
@@ -86,95 +86,6 @@ def iter_records(root_or_files, src=None, parse_float=None):
             yield rec
 
 
-# --------------------------------------------------------------------------- Kraken spot book
-def _ck_fmt(d):
-    s = format(d, "f") if isinstance(d, decimal.Decimal) else str(d)
-    return s.replace(".", "").lstrip("0")
-
-
-class KrakenSpotBook(object):
-    """Kraken spot v2 book (docs: spot-websocket-v2/book, guides/websockets/book-checksum-v2).
-
-    Prices/quantities must be Decimals parsed from the verbatim text, otherwise trailing zeros
-    are lost and the CRC32 cannot match."""
-
-    def __init__(self, depth=10):
-        self.depth = depth
-        self.bids = {}
-        self.asks = {}
-
-    def apply(self, d, snapshot=False):
-        if snapshot:
-            self.bids, self.asks = {}, {}
-        for side, book in (("bids", self.bids), ("asks", self.asks)):
-            for lv in d.get(side, []):
-                p, q = lv["price"], lv["qty"]
-                if q == 0:
-                    book.pop(p, None)
-                else:
-                    book[p] = q
-        # levels that fall out of the subscribed depth are not deleted by the feed
-        if len(self.bids) > self.depth:
-            for p in sorted(self.bids)[:-self.depth]:
-                del self.bids[p]
-        if len(self.asks) > self.depth:
-            for p in sorted(self.asks)[self.depth:]:
-                del self.asks[p]
-
-    def top(self, n=10):
-        return (sorted(self.bids.items(), reverse=True)[:n], sorted(self.asks.items())[:n])
-
-    def checksum(self):
-        bids, asks = self.top(10)
-        s = "".join(_ck_fmt(p) + _ck_fmt(q) for p, q in asks) + "".join(_ck_fmt(p) + _ck_fmt(q) for p, q in bids)
-        return zlib.crc32(s.encode("ascii")) & 0xFFFFFFFF
-
-
-# --------------------------------------------------------------------------- Kraken Futures book
-class KFBook(object):
-    """Price-level book with sorted price arrays (best bid = bp[-1], best ask = ap[0])."""
-
-    def __init__(self):
-        self.bid, self.ask = {}, {}
-        self.bp, self.ap = [], []
-
-    def load(self, bids, asks):
-        self.bid = dict((float(x["price"]), float(x["qty"])) for x in bids if float(x["qty"]) > 0)
-        self.ask = dict((float(x["price"]), float(x["qty"])) for x in asks if float(x["qty"]) > 0)
-        self.bp = sorted(self.bid)
-        self.ap = sorted(self.ask)
-
-    def set(self, side, price, qty):
-        """Set absolute level quantity; returns the previous quantity (0 if absent)."""
-        d, arr = (self.bid, self.bp) if side == "buy" else (self.ask, self.ap)
-        old = d.get(price, 0.0)
-        if qty <= 0:
-            if price in d:
-                del d[price]
-                i = bisect.bisect_left(arr, price)
-                if i < len(arr) and arr[i] == price:
-                    arr.pop(i)
-        else:
-            if price not in d:
-                bisect.insort(arr, price)
-            d[price] = qty
-        return old
-
-    def qty(self, side, price):
-        return (self.bid if side == "buy" else self.ask).get(price, 0.0)
-
-    def best_bid(self):
-        return self.bp[-1] if self.bp else None
-
-    def best_ask(self):
-        return self.ap[0] if self.ap else None
-
-    def top(self, n=5):
-        bids = [(p, self.bid[p]) for p in reversed(self.bp[-n:])]
-        asks = [(p, self.ask[p]) for p in self.ap[:n]]
-        return bids, asks
-
-
 class Event(object):
     __slots__ = ("kind", "s", "w", "m", "c", "t", "d")
 
@@ -183,109 +94,6 @@ class Event(object):
 
     def __repr__(self):
         return "Event(%s %s t=%s %r)" % (self.kind, self.s, self.t, self.d)
-
-
-class KFReplay(object):
-    """Iterate Kraken Futures records as events, maintaining one book per product.
-
-    Event kinds and ``d`` payloads:
-      snapshot  None                                book reloaded (valid from here)
-      delta     (side, price, new_qty, old_qty)     applied to a valid book
-      trade     dict(price, qty, side=taker side, uid, seq, type, snap=bool)
-                snap=True: first seen inside a trade_snapshot (may predate the stream)
-      ticker    the raw ticker dict (bid, ask, bid_size, ask_size, markPrice, index,
-                funding_rate, relative_funding_rate, time, ...)
-      gap       dict(why, expected, got)            book invalid until next snapshot
-      marker    the marker record (connect, disconnect, clock_jump, resync, ...)
-    ``t`` is the exchange timestamp in ms; ``w``/``m`` local wall/monotonic ns.
-    """
-
-    def __init__(self, records, symbols=None, uid_memory=500000):
-        self.records = records
-        self.symbols = set(symbols) if symbols else None
-        self.books = collections.defaultdict(KFBook)
-        self.valid = collections.defaultdict(bool)
-        self.seq = {}
-        self.uids = set()
-        self.uid_q = collections.deque()
-        self.uid_memory = uid_memory
-        self.stats = collections.Counter()
-
-    def _new_uid(self, u):
-        if u is None:
-            return True
-        if u in self.uids:
-            return False
-        self.uids.add(u)
-        self.uid_q.append(u)
-        if len(self.uid_q) > self.uid_memory:
-            self.uids.discard(self.uid_q.popleft())
-        return True
-
-    def _invalidate_all(self):
-        for s in list(self.valid):
-            self.valid[s] = False
-        self.seq = {}
-
-    def __iter__(self):
-        want = self.symbols
-        for rec in self.records:
-            w, m, c = rec.get("w"), rec.get("m"), rec.get("c")
-            if "mk" in rec:
-                if rec["mk"] in ("connect", "disconnect", "clock_jump"):
-                    self._invalidate_all()
-                elif rec["mk"] == "resync" and rec.get("s") in self.valid:
-                    self.valid[rec["s"]] = False
-                yield Event("marker", rec.get("s"), w, m, c, None, rec)
-                continue
-            msg = rec.get("r")
-            if not isinstance(msg, dict) or "event" in msg:   # info / subscribed / error
-                continue
-            feed = msg.get("feed")
-            s = msg.get("product_id")
-            if want is not None and s not in want:
-                continue
-            if feed == "book":
-                self.stats["deltas"] += 1
-                sq = msg.get("seq")
-                if not self.valid[s]:
-                    self.stats["deltas_skipped"] += 1
-                    continue
-                if sq != self.seq.get(s, -2) + 1:
-                    self.valid[s] = False
-                    self.stats["gaps"] += 1
-                    yield Event("gap", s, w, m, c, msg.get("timestamp"),
-                                {"why": "seq", "expected": self.seq.get(s, -2) + 1, "got": sq})
-                    continue
-                self.seq[s] = sq
-                side, p, q = msg["side"], float(msg["price"]), float(msg["qty"])
-                old = self.books[s].set(side, p, q)
-                yield Event("delta", s, w, m, c, msg.get("timestamp"), (side, p, q, old))
-            elif feed == "book_snapshot":
-                self.stats["snapshots"] += 1
-                self.books[s].load(msg.get("bids", []), msg.get("asks", []))
-                self.valid[s] = True
-                self.seq[s] = msg.get("seq")
-                yield Event("snapshot", s, w, m, c, msg.get("timestamp"), None)
-            elif feed in ("trade", "trade_snapshot"):
-                rows = msg.get("trades", []) if feed == "trade_snapshot" else [msg]
-                if feed == "trade_snapshot":
-                    rows = sorted(rows, key=lambda x: (x.get("seq") or 0))
-                for x in rows:
-                    if not self._new_uid(x.get("uid")):
-                        self.stats["dup_trades"] += 1
-                        continue
-                    self.stats["trades"] += 1
-                    yield Event("trade", x.get("product_id", s), w, m, c, x.get("time"),
-                                {"price": float(x["price"]), "qty": float(x["qty"]), "side": x.get("side"),
-                                 "uid": x.get("uid"), "seq": x.get("seq"), "type": x.get("type"),
-                                 "snap": feed == "trade_snapshot"})
-            elif feed == "ticker":
-                self.stats["tickers"] += 1
-                yield Event("ticker", s, w, m, c, msg.get("time"), msg)
-
-    def top(self, s, n=5):
-        return self.books[s].top(n) if self.valid[s] else None
 
 
 # --------------------------------------------------------------------------- Binance USD-M book
@@ -455,85 +263,9 @@ class BNReplay(object):
         return self.books[s].top(n) if self.valid[s] else None
 
 
-# --------------------------------------------------------------------------- consistency
-class Consistency(object):
-    """Compare every Kraken Futures ticker's bid/ask with the rebuilt book.
-
-    * at_arrival: the book state at the point in the stream where the ticker arrived.
-    * window: any rebuilt top-of-book within +-``tol_ms`` (exchange time) of the ticker's
-      ``time`` (the ticker and book feeds are not published atomically).
-    Crossing is counted on settled states only (after the last delta with a given exchange
-    timestamp), because a single price move arrives as several per-level deltas.
-    """
-
-    def __init__(self, tol_ms=1000):
-        self.tol = tol_ms
-        self.hist = collections.defaultdict(collections.deque)   # s -> (t, bb, ba)
-        self.pending = collections.defaultdict(collections.deque)
-        self.last_t = {}
-        self.cur = {}
-        self.n = collections.Counter()
-
-    def feed(self, ev, rep):
-        s = ev.s
-        if ev.kind in ("delta", "snapshot"):
-            b = rep.books[s]
-            st = (ev.t, b.best_bid(), b.best_ask())
-            lt = self.last_t.get(s)
-            if lt is not None and ev.t != lt and s in self.cur:
-                self._settle(s, self.cur[s])
-            self.cur[s] = st
-            self.last_t[s] = ev.t
-            self._flush(s, ev.t)
-        elif ev.kind == "gap" or (ev.kind == "marker" and ev.d.get("mk") in ("connect", "disconnect", "clock_jump")):
-            for k in ([s] if s else list(self.cur)):
-                self.cur.pop(k, None)
-                self.last_t.pop(k, None)
-        elif ev.kind == "ticker":
-            d = ev.d
-            if d.get("bid") is None or d.get("ask") is None or not rep.valid[s]:
-                self.n["ticker_no_book"] += 1
-                return
-            self.n["tickers"] += 1
-            b = rep.books[s]
-            if b.best_bid() == float(d["bid"]) and b.best_ask() == float(d["ask"]):
-                self.n["at_arrival"] += 1
-            self.pending[s].append((ev.t, float(d["bid"]), float(d["ask"])))
-
-    def _settle(self, s, st):
-        t, bb, ba = st
-        self.n["settled"] += 1
-        if bb is not None and ba is not None and bb >= ba:
-            self.n["crossed"] += 1
-        self.hist[s].append(st)
-
-    def _flush(self, s, now, final=False):
-        pend, hist = self.pending[s], self.hist[s]
-        while pend and (final or now > pend[0][0] + self.tol):
-            t, bid, ask = pend.popleft()
-            ok = any(abs(ht - t) <= self.tol and hb == bid and ha == ask for ht, hb, ha in hist)
-            cur = self.cur.get(s)
-            if not ok and cur and abs(cur[0] - t) <= self.tol and cur[1] == bid and cur[2] == ask:
-                ok = True
-            self.n["window"] += ok
-        if final:
-            return
-        floor = (pend[0][0] if pend else now) - self.tol - 1
-        while hist and hist[0][0] < floor:
-            hist.popleft()
-
-    def finish(self):
-        for s in list(self.pending):
-            if s in self.cur:
-                self._settle(s, self.cur[s])
-            self._flush(s, None, final=True)
-        return dict(self.n)
-
-
 # --------------------------------------------------------------------------- queue estimate
-# Kraken Futures trade ``type`` (docs: futures-websocket/trade): fill, liquidation,
-# termination, block. Only fills and liquidations match against the order book.
-BOOK_TRADE_TYPES = frozenset([None, "fill", "liquidation"])
+# Binance aggTrade records represent executed trades.
+BOOK_TRADE_TYPES = frozenset([None])
 
 
 class QueueEstimate(object):
@@ -712,7 +444,7 @@ def estimate_queue(events, rep, s, side, price, qty, t0, horizon_ms=None, match_
 
 
 def estimate_many(rep, s, placements, horizon_ms, match_ms=2000, skip_snapshot_trades=True):
-    """One pass over ``rep`` (a fresh KFReplay) following many hypothetical orders on
+    """One pass over ``rep`` (a fresh BNReplay) following many hypothetical orders on
     symbol ``s``. placements: iterable of (t0_ms, side, price, qty), sorted by t0; price None =
     join the best price on our side at placement. Returns [(t0, side, price, QueueEstimate or
     None, status)] with the statuses of ``estimate_queue``."""
@@ -770,102 +502,14 @@ def estimate_many(rep, s, placements, horizon_ms, match_ms=2000, skip_snapshot_t
 
 
 # --------------------------------------------------------------------------- normalisers
-def iso_ns(s):
-    """'2026-11-13T00:17:06.008512Z' -> epoch ns (int, exact)."""
-    import calendar
-    s = s.rstrip("Z")
-    frac = "0"
-    if "." in s:
-        s, frac = s.split(".", 1)
-    sec = calendar.timegm((int(s[0:4]), int(s[5:7]), int(s[8:10]), int(s[11:13]),
-                           int(s[14:16]), int(s[17:19]), 0, 0, 0))
-    return sec * 10 ** 9 + int((frac + "000000000")[:9])
-
-
 def exchange_times(src, msg):
-    """[(kind, symbol, exchange time ns)] for one message, for latency/clock comparisons.
-    kf: integer ms fields (book ``timestamp``, trade/ticker/heartbeat ``time``);
-    cb: ISO-8601 microseconds ``time``; ks: ISO-8601 microseconds ``timestamp`` in each data row."""
-    out = []
-    if src == "kf":
-        f = msg.get("feed")
-        if f in ("book", "book_snapshot") and msg.get("timestamp") is not None:
-            out.append((f, msg.get("product_id"), int(msg["timestamp"]) * 10 ** 6))
-        elif f in ("trade", "ticker", "heartbeat") and msg.get("time") is not None:
-            out.append((f, msg.get("product_id"), int(msg["time"]) * 10 ** 6))
-    elif src == "cb":
-        t = msg.get("type")
-        if t in ("ticker", "match", "last_match", "heartbeat") and msg.get("time"):
-            out.append((t, msg.get("product_id"), iso_ns(msg["time"])))
-    elif src in ("bn", "bm"):
-        d = msg.get("data")
-        if isinstance(d, dict) and d.get("E") is not None:
-            out.append((d.get("e"), d.get("s"), int(d["E"]) * 10 ** 6))
-    elif src == "ks":
-        ch = msg.get("channel")
-        if ch in ("ticker", "trade", "book"):
-            k = ch + ("_snapshot" if msg.get("type") == "snapshot" else "")
-            for d in msg.get("data", []):
-                if d.get("timestamp"):
-                    out.append((k, d.get("symbol"), iso_ns(d["timestamp"])))
-    return out
-
-
-def iter_quotes_trades(root, src):
-    """Normalised top-of-book quotes and trades from cb/ks/kf records for lead-lag work:
-    yields (kind, symbol, exchange_ns, wall_ns, mono_ns, fields). kind "quote": bid, ask,
-    bq, aq; kind "trade": price, qty, side (TAKER side; Coinbase match.side is the maker side
-    and is flipped here). Trades are de-duplicated by trade id across reconnect snapshots."""
-    seen = set()
-    for rec in iter_records(root, src):
-        msg = rec.get("r")
-        if not isinstance(msg, dict):
-            continue
-        w, m = rec["w"], rec["m"]
-        if src == "cb":
-            t = msg.get("type")
-            if t == "ticker" and msg.get("best_bid"):
-                yield ("quote", msg["product_id"], iso_ns(msg["time"]), w, m,
-                       {"bid": float(msg["best_bid"]), "ask": float(msg["best_ask"]),
-                        "bq": float(msg.get("best_bid_size") or 0), "aq": float(msg.get("best_ask_size") or 0)})
-            elif t in ("match", "last_match"):
-                k = (msg["product_id"], msg["trade_id"])
-                if k in seen:
-                    continue
-                seen.add(k)
-                yield ("trade", msg["product_id"], iso_ns(msg["time"]), w, m,
-                       {"price": float(msg["price"]), "qty": float(msg["size"]),
-                        "side": "buy" if msg.get("side") == "sell" else "sell", "id": msg["trade_id"],
-                        "replayed": t == "last_match"})
-        elif src == "ks":
-            ch = msg.get("channel")
-            if ch == "ticker":
-                for d in msg.get("data", []):
-                    yield ("quote", d["symbol"], iso_ns(d["timestamp"]), w, m,
-                           {"bid": d["bid"], "ask": d["ask"], "bq": d.get("bid_qty"), "aq": d.get("ask_qty")})
-            elif ch == "trade":
-                for d in msg.get("data", []):
-                    k = (d["symbol"], d["trade_id"])
-                    if k in seen:
-                        continue
-                    seen.add(k)
-                    yield ("trade", d["symbol"], iso_ns(d["timestamp"]), w, m,
-                           {"price": d["price"], "qty": d["qty"], "side": d["side"], "id": d["trade_id"],
-                            "replayed": msg.get("type") == "snapshot"})
-        elif src == "kf":
-            f = msg.get("feed")
-            if f == "ticker" and msg.get("bid") is not None:
-                yield ("quote", msg["product_id"], int(msg["time"]) * 10 ** 6, w, m,
-                       {"bid": msg["bid"], "ask": msg["ask"], "bq": msg.get("bid_size"), "aq": msg.get("ask_size"),
-                        "mark": msg.get("markPrice"), "index": msg.get("index"),
-                        "funding": msg.get("relative_funding_rate")})
-            elif f == "trade":
-                k = msg.get("uid")
-                if k in seen:
-                    continue
-                seen.add(k)
-                yield ("trade", msg["product_id"], int(msg["time"]) * 10 ** 6, w, m,
-                       {"price": msg["price"], "qty": msg["qty"], "side": msg["side"], "id": msg.get("seq")})
+    """Return Binance event timestamps used by the recorder's latency report."""
+    if src not in ("bn", "bm"):
+        return []
+    data = msg.get("data")
+    if isinstance(data, dict) and data.get("E") is not None:
+        return [(data.get("e"), data.get("s"), int(data["E"]) * 10 ** 6)]
+    return []
 
 
 # --------------------------------------------------------------------------- trial report
@@ -880,7 +524,7 @@ LAG_KINDS = ("depthUpdate", "aggTrade", "book", "trade", "heartbeat", "match")
 
 
 def report(root, out=sys.stdout, run=None):
-    srcs = [s for s in ("bn", "bm", "kf", "cb", "ks") if list_files(root, s, run)]
+    srcs = [s for s in ("bn", "bm") if list_files(root, s, run)]
     w = out.write
     w("# L2 trial report: %s%s\n\n" % (root, " (run %s)" % run if run else ""))
     w("| source | files | MB (gz) | messages | span s | msg/s | gaps | reconnects | lag reconnects | clock jumps | stalls | resyncs | rejected |\n")
@@ -936,22 +580,6 @@ def report(root, out=sys.stdout, run=None):
         for (_, c), v in sorted(per_conn[s].items(), key=lambda kv: kv[0][1]):
             v.sort()
             w("| %s | %s | %d | %.1f | %.1f | %.1f |\n" % (s, c, len(v), v[len(v) // 2], v[int(0.99 * (len(v) - 1))], v[-1]))
-    if "kf" in srcs:
-        rep = KFReplay(iter_records(list_files(root, "kf", run)))
-        cons = Consistency(tol_ms=1000)
-        for ev in rep:
-            cons.feed(ev, rep)
-        n = cons.finish()
-        st = rep.stats
-        w("\n## Kraken Futures book rebuild\n\n")
-        w("- snapshots %d, deltas %d (skipped while invalid %d), seq gaps %d, trades %d (dup across snapshots %d), tickers %d\n" % (
-            st["snapshots"], st["deltas"], st["deltas_skipped"], st["gaps"], st["trades"], st["dup_trades"], st["tickers"]))
-        t = n.get("tickers", 0)
-        w("- settled book states %d, crossed %d\n" % (n.get("settled", 0), n.get("crossed", 0)))
-        if t:
-            w("- ticker bid/ask == rebuilt best bid/ask at arrival: %d / %d = %.2f %%\n" % (n.get("at_arrival", 0), t, 100.0 * n.get("at_arrival", 0) / t))
-            w("- ... within +-1000 ms exchange time: %d / %d = %.2f %%\n" % (n.get("window", 0), t, 100.0 * n.get("window", 0) / t))
-        w("- tickers without a valid book %d\n" % n.get("ticker_no_book", 0))
 
 
 def main(argv=None):

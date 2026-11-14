@@ -334,8 +334,7 @@ async def websockets_connect(url, ping_interval):
 
 class Backoff(object):
     """Exponential reconnect delay: base * 2^n with +-20 % jitter, capped; reset after a
-    connection stayed up for ``stable_s``. Kraken's Cloudflare front bans an IP for 10 min
-    after ~150 connection attempts per 10 min (docs), far above what this produces."""
+    connection stayed up for ``stable_s``. The cap bounds reconnect pressure after outages."""
 
     def __init__(self, base=1.0, cap=60.0, stable_s=60.0, rng=random.random):
         self.base, self.cap, self.stable_s, self.rng = base, cap, stable_s, rng
@@ -506,8 +505,7 @@ class Recorder(object):
                 continue
             for kind, f in src.check(msg, w, raw):
                 self.mark(src, kind, **f)
-            # Receive delay. A connection whose messages arrive ever later (seen live: Kraken
-            # Futures drifting to 30 s behind until the keepalive ping timed out) is useless
+            # Receive delay. A connection whose messages arrive ever later is useless
             # for lead-lag work; reconnect once it has been behind lag_s for lag_hold_s.
             # Tickers are excluded: their timestamps can be the last trade's time (seen up to
             # ~1 s old on liquid products, older on quiet ones).

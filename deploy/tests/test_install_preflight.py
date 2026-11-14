@@ -60,7 +60,6 @@ class InstallTest(unittest.TestCase):
                   "bin/mm-report.py", "bin/mm-preflight.sh", "share/examples/binance-shadow.json", "share/deploy/README.md", "census/collect.py",
                   "census/venues/binance_usdm.py", "share/VERSION"):
             self.assertTrue(os.path.isfile(os.path.join(d["prefix"], f)), f)
-        self.assertFalse(os.path.exists(os.path.join(d["prefix"], "census/venues/kraken_futures.py")))
         with open(os.path.join(d["units"], "mm-shadow@.service")) as f:
             unit = f.read()
         self.assertIn("ExecStart=%s/bin/mm-shadow-run %%i" % d["prefix"], unit)

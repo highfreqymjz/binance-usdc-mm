@@ -2,7 +2,7 @@
 # Binance USDC perpetual passive-order study: estimate on 04-05 h, control on 06 h.
 set -u
 S=<local>/bn
-D=$HOME/Projects/kraken-census/l2/server-bn
+D=${BINANCE_RECORD_DIR:-$HOME/market-data/binance/l2/server-bn}
 B=<local>/target-p8/release/exchange-connectors
 R=r1794542482
 O=$S/${OUT:-out}; mkdir -p $O; git -C $S/../wt-p8 rev-parse HEAD > $O/commit.txt

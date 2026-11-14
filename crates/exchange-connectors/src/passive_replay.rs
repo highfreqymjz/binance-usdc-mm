@@ -3,7 +3,7 @@
 //! connects, authenticates or sends.
 //!
 //! The book rebuild and the queue estimate are a line-by-line port of
-//! `tools/market-census/l2book.py` (`KFReplay`, `QueueEstimate`) with the
+//! `tools/market-census/l2book.py` (`BNReplay`, `QueueEstimate`) with the
 //! same deliberately unfavourable assumptions:
 //!
 //! - Our order is hypothetical: it is not in the feed and changes nobody's
@@ -155,7 +155,7 @@ impl Book {
     }
 }
 
-/// Rebuilds one symbol's book from recording lines (`KFReplay`).
+/// Rebuilds one symbol's book from Binance recording lines (`BNReplay`).
 pub struct Replay {
     symbol: String,
     tick: f64,

@@ -8,7 +8,7 @@
 
 已存在共享内核、币安协议实现、观测反应器、发布工具、恢复和保护路径。当前尚未完成全部工程、Binance 实网和经济验收；具体缺口只维护在 [实施状态](docs/IMPLEMENTATION_STATUS.md)。不将提交标题、合成示例或历史 CI 结果视为当前系统完成证据。
 
-模型诊断只读消费实时、录制或模拟事件，比较预测与随后可见的结果。完整模拟接受录制与生成订单流，通过虚拟执行驱动同一生产策略。这两条目标路径的接线缺口见实施状态。
+模型诊断只读消费实时、录制或模拟事件，比较预测与随后可见的结果。录制行情和生成行情都经 Binance decoder、Session、Engine、持久准入及 canonical 私有回报接入同一生产策略；虚拟执行与生成市场的假设、缺失证据见实施状态。
 
 ## 当前工作区
 
@@ -16,14 +16,14 @@
 |---|---|
 | `crates/exchange-connectors` | 主程序、协议适配、Session、调度、持久发送门、恢复和 watchdog |
 | `crates/mm-core` | 唯一事实内核、精确账务、订单状态机、风控、WAL、联合模型和 QVI |
-| `crates/mm-sim` | 离线撮合、基线和参考策略模拟；生产决策接线缺口见实施状态 |
+| `crates/mm-sim` | 生成市场真值、内部 L3 撮合与精确模拟账务；录制回放的虚拟延迟、队列估计与执行账户也由此 crate 拥有 |
 | `tools/market-census` | 公开行情录制、质量检查和离线研究 |
 | `deploy` | Binance 公开只读采集部署；实盘服务完整交付仍待完成 |
 | `examples` | 明确标注的合成配置与离线样例，不代表账户规则 |
 
 生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`account-economics` 和 `mm-sim` 是离线工具，不是并行实盘策略入口。
 
-主程序 `calibrate-release` 是唯一拟合编排入口：它读取同一数据集与 `Plan`，执行声明的扩散、Hawkes、延迟和观测模型校准，输出 `ReleaseBuild` 及对应拟合报告。正式模型发布只走 `build-release`，输入为该 `ReleaseBuild`，输出为带完整身份、支持域和误差来源的 `ModelRelease`；`verify-release` 校验并可完整重建。`core-model job` 只处理评分、验证、经济诊断和明确标记的参考求解；`compile-diagnostic` 仅供非发布诊断。`Program::compile()` 不能作为生产制品来源。
+主程序 `calibrate-release` 是唯一拟合编排入口：`--plan` 接受通用 `Plan`，或接受 quote-edge `TemplateInput`；后者还要求同录制的 `--mark-dataset` 与 `--adverse-selection`。两类拟合保留各自必要的计算，但统一经 `release_calibration` 入口产出 `ReleaseBuild` 和对应报告。正式模型发布只走 `build-release`，输入为该 `ReleaseBuild`，输出为带完整身份、支持域和误差来源的 `ModelRelease`；`verify-release` 校验并可完整重建。`core-model job` 只处理评分、验证、经济诊断和明确标记的参考求解；`compile-diagnostic` 仅供非发布诊断。`Program::compile()` 不能作为生产制品来源。
 
 ## 公开只读入口
 
