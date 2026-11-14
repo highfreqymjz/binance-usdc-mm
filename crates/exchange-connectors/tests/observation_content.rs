@@ -4,7 +4,7 @@
 //! against a live venue.
 use exchange_connectors::{
     execution::Binding,
-    observation_bridge::{ModelRelease, ReleaseBuild, SupportDomain},
+    mm_core::contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     session::Session,
 };
 use mm_core::{
