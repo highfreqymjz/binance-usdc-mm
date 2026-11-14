@@ -2,10 +2,11 @@
 //!
 //! Simulates own orders through a price-time book, delayed messages and
 //! exact accounting. Three independent baselines and a calibrated reference
-//! policy share the simulated command path. `Strategy::Production` is
-//! declared so the production decision path can be exercised offline against
-//! independent G1/G2/G3 market generators once calibrated release wiring is
-//! added; it currently returns no intents and does not trade.
+//! policy share the simulated command path. This crate does not wire the
+//! live `Engine::decide_continuous` into a strategy: the former placeholder
+//! returned no intents and could not validate any production policy.
+//! A production decision replay must use a frozen model release and the
+//! complete observed-facts -> Engine -> Proposal -> venue-report path.
 //!
 //! Results describe the declared simulated world. Real-market calibration,
 //! real order execution and economic acceptance require separate evidence.
