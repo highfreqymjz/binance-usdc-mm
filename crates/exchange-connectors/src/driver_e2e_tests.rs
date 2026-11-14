@@ -2320,6 +2320,59 @@ fn placement_timeout(executed: bool) -> Run {
     });
     run
 }
+/// A definite rejection of the first placement (the venue says it did not
+/// execute): its client order id never appears in a later request, and
+/// every later placement reached the venue only after the rejection was
+/// durable in the core WAL (the core WAL copy taken at that request's
+/// receipt already holds command 1 rejected). A new decision may post a new
+/// order after the rejection; the rejected intent is never resent. Returns
+/// the placements after the first.
+fn rejected_intent_never_resent(finished: &Finished) -> usize {
+    let posts: Vec<&(PathBuf, Logged)> = finished
+        .durable
+        .iter()
+        .filter(|(_, l)| l.method == "POST" && l.path == "/fapi/v1/order")
+        .collect();
+    let (_, first) = posts.first().expect("the first placement");
+    let rejected = first.parameters["newClientOrderId"].clone();
+    for request in finished
+        .venue
+        .log()
+        .iter()
+        .skip_while(|l| {
+            !(l.method == "POST"
+                && l.path == "/fapi/v1/order"
+                && l.parameters.get("newClientOrderId") == Some(&rejected))
+        })
+        .skip(1)
+    {
+        assert!(
+            !request.parameters.values().any(|v| *v == rejected),
+            "the rejected client order id {rejected} was sent again: {} {}\n{}",
+            request.method,
+            request.path,
+            finished.diagnostics
+        );
+    }
+    for (copy, later) in posts.iter().skip(1) {
+        let engine =
+            Engine::resume(&copy.join("core.wal"), finished.config.maximum_record_bytes).unwrap();
+        let status = engine.state().commands.get(&1).map(|c| c.status);
+        assert!(
+            matches!(
+                status,
+                Some(
+                    mm_core::engine::CommandStatus::Rejected
+                        | mm_core::engine::CommandStatus::DefinitivelyRejected
+                )
+            ),
+            "placement {} reached the venue before the rejection was durable ({status:?})\n{}",
+            later.parameters["newClientOrderId"],
+            finished.diagnostics
+        );
+    }
+    posts.len() - 1
+}
 fn never_placed_again(finished: &Finished) {
     assert_eq!(
         finished.venue.count("POST", "/fapi/v1/order"),
@@ -2437,8 +2490,12 @@ fn e2e_fault_placement_lost_before_execution_stays_unknown_not_resent_unverified
 }
 
 /// Fault -5022: the venue rejects the post-only bid (it would have
-/// crossed). Nothing rests, nothing is retried, no failure. Loopback, not
-/// verified against the live venue.
+/// crossed). -5022 is a definite rejection: the Binance error-code page lists
+/// it as "Due to the order could not be executed as maker, the Post Only
+/// order will be rejected" (outcome.rs `BINANCE_NOT_PLACED`, NotExecuted).
+/// The rejected intent is never resent (its client order id is never sent
+/// again) and no failure follows; a new decision may post a new bid once the
+/// rejection is durable. Loopback, not verified against the live venue.
 #[test]
 fn e2e_fault_post_only_rejected_5022_is_not_retried_unverified_live() {
     let mut run = quoting_run(
@@ -2463,23 +2520,28 @@ fn e2e_fault_post_only_rejected_5022_is_not_retried_unverified_live() {
     run.wait_runlog("recovery_completed", completed + 2);
     let finished = run.finish();
     assert_eq!(first(&finished, "POST", "/fapi/v1/order").status, 400);
-    assert!(venue_orders(&finished).is_empty());
     let engine = finished.engine();
     assert!(engine.state().orders[&1].order.terminal);
     assert_eq!(
         engine.state().commands[&1].status,
         mm_core::engine::CommandStatus::Rejected
     );
-    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
-    assert_eq!(finished.venue.count("DELETE", "/fapi/v1/order"), 0);
+    rejected_intent_never_resent(&finished);
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
 
 /// Fault 503 with -1008 (throttled by system-level protection) on the
-/// placement: nothing executed at the venue; the placement is not resent
-/// and the account stays flat. Loopback, not verified against the live
-/// venue.
+/// placement. Binance USDⓈ-M General Info separates HTTP 503 answers: one
+/// with "Unknown error, please check your request or try again later." has
+/// an UNKNOWN execution status (could have succeeded; outcome.rs keeps it
+/// Unknown and the kernel reconciles before any new risk,
+/// `e2e_fault_placement_lost_before_execution_stays_unknown_not_resent`),
+/// while -1008 on a new order is a failed operation (outcome.rs
+/// `BINANCE_THROTTLED`: "100% failure", NotExecuted). So this is a definite
+/// rejection: the intent is not resent (its client order id never sent
+/// again), nothing of it executed; a new decision may post a new bid once
+/// the rejection is durable. Loopback, not verified against the live venue.
 #[test]
 fn e2e_fault_placement_503_1008_is_not_resent_unverified_live() {
     let mut run = quoting_run(
@@ -2504,15 +2566,14 @@ fn e2e_fault_placement_503_1008_is_not_resent_unverified_live() {
     run.wait_runlog("recovery_completed", completed + 2);
     let finished = run.finish();
     assert_eq!(first(&finished, "POST", "/fapi/v1/order").status, 503);
-    assert!(venue_orders(&finished).is_empty());
     let engine = finished.engine();
     assert!(engine.state().orders[&1].order.terminal);
-    assert!(engine.state().commands.values().all(|c| !matches!(
-        c.status,
-        mm_core::engine::CommandStatus::Unknown | mm_core::engine::CommandStatus::Attempted
-    )));
-    assert_eq!(finished.venue.count("POST", "/fapi/v1/order"), 1);
-    assert_eq!(engine.state().ledger.position, 0);
+    assert!(matches!(
+        engine.state().commands[&1].status,
+        mm_core::engine::CommandStatus::Rejected
+            | mm_core::engine::CommandStatus::DefinitivelyRejected
+    ));
+    rejected_intent_never_resent(&finished);
     assert_no(&finished, &["halt_driver_failure"]);
     quoting_invariants(&finished);
 }
