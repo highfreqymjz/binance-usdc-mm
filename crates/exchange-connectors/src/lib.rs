@@ -174,6 +174,7 @@ pub mod wal_bench;
 pub mod binance_recording;
 pub mod evidence_report;
 pub mod passive_replay;
+pub mod sim_replay;
 pub mod release_calibration;
 pub mod release_template;
 pub mod training_export;

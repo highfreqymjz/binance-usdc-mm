@@ -368,6 +368,11 @@ pub struct Artifact {
     /// Ephemeral; never part of release identity or WAL semantics.
     #[serde(skip)]
     pub identity_cache: std::sync::OnceLock<(String, String)>,
+    /// `controller::fingerprint(&self.model)`, computed once: a model of
+    /// megabytes was serialized and hashed again on every prior and rewarm
+    /// attempt. Ephemeral; never part of release identity or WAL semantics.
+    #[serde(skip)]
+    pub model_hash_cache: std::sync::OnceLock<String>,
     /// The model the kernel propagates the information state with between
     /// evidence ([`Artifact::propagation_model`]); derived, ephemeral.
     #[serde(skip)]
@@ -459,6 +464,14 @@ impl qvi::InformationModel for Versioned<'_> {
 impl Artifact {
     /// The artifact's identity hash (without the ephemeral caches) and its
     /// model's version, computed once.
+    /// The fingerprint of the model (`controller::fingerprint`), cached.
+    pub fn model_hash(&self) -> Result<String> {
+        if let Some(cached) = self.model_hash_cache.get() {
+            return Ok(cached.clone());
+        }
+        let computed = controller::fingerprint(&self.model)?;
+        Ok(self.model_hash_cache.get_or_init(|| computed).clone())
+    }
     pub fn identity(&self) -> Result<(String, String)> {
         if let Some(cached) = self.identity_cache.get() {
             return Ok(cached.clone());
@@ -466,6 +479,7 @@ impl Artifact {
         let identity = Self {
             value_cache: None,
             identity_cache: std::sync::OnceLock::new(),
+            model_hash_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
             ..self.clone()
         };
@@ -681,7 +695,7 @@ impl Artifact {
         Ok(())
     }
     pub fn propose(
-        &mut self,
+        &self,
         state: &EngineState,
         delivered: &Delivered,
         now_ns: u64,

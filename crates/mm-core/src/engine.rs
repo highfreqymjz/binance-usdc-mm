@@ -628,7 +628,7 @@ pub struct State {
     pub health: Option<AccountHealth>,
     #[serde(default)]
     pub system_health: Option<crate::health::SystemHealth>,
-    pub continuous: Option<crate::joint::qvi_runtime::Artifact>,
+    pub continuous: Option<std::sync::Arc<crate::joint::qvi_runtime::Artifact>>,
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
     pub continuous_resources: Vec<f64>,
     pub continuous_state: Option<crate::joint::qvi::State>,
@@ -2509,7 +2509,7 @@ impl State {
                     .iter()
                     .map(|b| initial.coordinates[b.axis])
                     .collect();
-                self.continuous = Some((**artifact).clone());
+                self.continuous = Some(std::sync::Arc::new((**artifact).clone()));
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
                 self.continuous_batch_time = Some(received.time);
@@ -2536,7 +2536,7 @@ impl State {
                 }
                 self.check_delivered(received, *now_ns)?;
                 let artifact = self.continuous.as_ref().ok_or("observed model missing")?;
-                if model_hash != &crate::joint::controller::fingerprint(&artifact.model)?
+                if model_hash != &artifact.model_hash()?
                     || *now_ns >= artifact.expires_ns
                 {
                     return Err("observed prior model identity or expiry mismatch".into());
@@ -2594,7 +2594,7 @@ impl State {
                     return Err("continuous path-risk resource dimension/domain mismatch".into());
                 }
                 self.continuous_resources = risk_resources.clone();
-                self.continuous = Some((**artifact).clone());
+                self.continuous = Some(std::sync::Arc::new((**artifact).clone()));
                 self.continuous_state = None;
                 self.continuous_time = None;
                 self.continuous_batch_time = None;
@@ -2721,7 +2721,7 @@ impl State {
                 let state_snapshot = self.clone();
                 let artifact = self
                     .continuous
-                    .as_mut()
+                    .as_deref()
                     .ok_or("continuous value artifact missing")?;
                 let expected = artifact.propose(&state_snapshot, delivered, proposal.now_ns)?;
                 if crate::joint::controller::fingerprint(&expected)?
@@ -4426,7 +4426,7 @@ impl Engine {
         let artifact = self
             .state
             .continuous
-            .as_mut()
+            .as_deref()
             .ok_or("continuous value artifact missing")?;
         let proposal = artifact.propose(&state, &delivered, now_ns)?;
         self.apply(Event::ContinuousDecision {
