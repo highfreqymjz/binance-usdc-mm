@@ -9,7 +9,7 @@ use crate::{
 use mm_core::{
     engine::{Engine, Event},
     handoff::MonotonicClock,
-    joint::controller::fingerprint,
+    joint::identity::fingerprint,
     service::{Attempt, Kind},
 };
 use std::collections::BTreeMap;

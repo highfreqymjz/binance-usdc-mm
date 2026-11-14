@@ -2,7 +2,7 @@ use mm_core::joint::{
     belief_qvi::{Affine, FlowSpec, MarkedObservation, Propagation, Reset},
     compile::{ModeSpec, Program},
     control::Plan,
-    controller::Identity,
+    identity::Identity,
     qvi::{Domain, InformationModel, Options, State},
     qvi_runtime::Binding,
 };
@@ -287,7 +287,7 @@ fn survival_does_not_invent_an_unreceived_diffusion_path() {
 fn engine_initializes_local_belief_without_full_market_posterior_and_persists_evidence() {
     use mm_core::{
         engine::{Config, Engine, Event},
-        joint::{control::Delivered, controller::fingerprint, qvi_runtime::mode_signature},
+        joint::{control::Delivered, identity::fingerprint, qvi_runtime::mode_signature},
     };
     use std::collections::BTreeMap;
     let fixture: serde_json::Value =
@@ -347,31 +347,6 @@ fn engine_initializes_local_belief_without_full_market_posterior_and_persists_ev
     let mut p = program();
     p.identity = config.contract.identity;
     p.binding.mode_signatures = vec![mode_signature(engine.state()).unwrap()];
-    let domain = mm_core::joint::mpc::Domain {
-        rules: engine.state().config.contract.limits.clone(),
-        command_id_start: 1,
-        slots: vec![mm_core::joint::mpc::Slot {
-            side: 1,
-            existing: None,
-            replacement_id: 1,
-            minimum_price_tick: 99,
-            maximum_price_tick: 100,
-            maximum_lots: 1,
-        }],
-    };
-    let source_sequence = engine.state().sequence;
-    let binding =
-        mm_core::actions::bind(&mut p, 0, engine.state(), &domain, (0, 100_000_000), 100).unwrap();
-    assert_eq!(binding.legal.core_sequence, source_sequence);
-    assert_eq!(engine.state().sequence, source_sequence);
-    assert!(
-        binding
-            .legal
-            .candidates
-            .iter()
-            .all(|c| c.plan.commands.is_empty())
-    );
-    assert!(binding.attached.is_empty());
     let artifact = p.compile().unwrap().artifact;
     let model_hash = fingerprint(&artifact.model).unwrap();
     engine.install_continuous(artifact, vec![]).unwrap();

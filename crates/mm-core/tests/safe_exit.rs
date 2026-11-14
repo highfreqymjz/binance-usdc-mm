@@ -7,7 +7,7 @@ use mm_core::{
         belief_qvi::{Affine, InterventionSpec, Reset, RiskBudget},
         compile::Program,
         control::{Action, Command, Delivered, Plan},
-        controller::fingerprint,
+        identity::fingerprint,
         market::OrderKey,
         qvi::State,
         qvi_runtime::{Feature, mode_signature},

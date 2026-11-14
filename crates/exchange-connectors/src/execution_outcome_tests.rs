@@ -11,7 +11,7 @@ use crate::Environment;
 use mm_core::{
     contracts::{Capabilities, Contract},
     engine::{AccountHealth, CommandStatus, Config, Intent, ManagedOrder},
-    joint::{controller::Identity, market::OrderKey},
+    joint::{identity::Identity, market::OrderKey},
     orders::{Order, Pending},
     request_budget::CounterSnapshot,
 };

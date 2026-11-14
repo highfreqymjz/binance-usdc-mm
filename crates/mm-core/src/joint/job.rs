@@ -1,4 +1,4 @@
-//! Versioned jobs for the single observed joint model and economic diagnostics.
+//! Versioned jobs for the single observed joint model.
 //! The legacy latent-history, direct-policy and independent MPC dispatches have
 //! been removed. Jobs never authenticate or send orders.
 use crate::Result;
@@ -21,25 +21,6 @@ pub enum Job {
     },
     VerifyObservedArtifact {
         artifact: Box<super::qvi_runtime::Artifact>,
-    },
-    SolveFiniteBelief {
-        model: super::observable::FiniteModel,
-        risk_limit: f64,
-        maximum_policies: usize,
-    },
-    SolveObservableSmdp {
-        problem: super::smdp::Problem,
-    },
-    MarginalLots {
-        scenarios: Vec<super::evidence::LotScenario>,
-        maximum_lots: usize,
-    },
-    EconomicReport {
-        windows: Vec<super::evidence::Window>,
-    },
-    CalibrateOutcomes {
-        rows: Vec<super::evidence::FillCalibrationRow>,
-        seed: u64,
     },
     /// Drift/variance of one feature (audit A3).
     FitDiffusion {
@@ -66,16 +47,8 @@ impl Job {
             Self::CompileObservedCore { program } => serde_json::to_value(program.compile()?),
             Self::VerifyObservedArtifact { artifact } => {
                 artifact.validate()?;
-                Ok(serde_json::json!({"validated":true,"model_hash":super::controller::fingerprint(&artifact.model)?}))
+                Ok(serde_json::json!({"validated":true,"model_hash":super::identity::fingerprint(&artifact.model)?}))
             },
-            Self::SolveFiniteBelief { model, risk_limit, maximum_policies } => {
-                let problem = model.compile()?;
-                Ok(serde_json::json!({"solution":problem.solve_constrained(0,risk_limit,maximum_policies)?,"nodes":problem.nodes.len(),"semantics":"finite mathematical oracle; supplied dynamics require validation"}))
-            },
-            Self::SolveObservableSmdp { problem } => Ok(serde_json::json!({"solution":problem.solve()?,"semantics":"finite mathematical oracle; path risk diagnostic only"})),
-            Self::MarginalLots { scenarios, maximum_lots } => serde_json::to_value(super::evidence::marginal_lots(&scenarios, maximum_lots)?),
-            Self::EconomicReport { windows } => serde_json::to_value(super::evidence::report(&windows)?),
-            Self::CalibrateOutcomes { rows, seed } => serde_json::to_value(super::evidence::calibrate(&rows, seed)?),
             Self::FitDiffusion { request } => serde_json::to_value(super::fitting::fit_diffusion(&request)?),
             Self::FitHawkes { request } => serde_json::to_value(super::fitting::fit_hawkes(&request)?),
             Self::FitLatency { request } => serde_json::to_value(super::fitting::fit_latency(&request)?),

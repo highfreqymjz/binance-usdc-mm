@@ -2463,7 +2463,7 @@ impl State {
                 let previous = self.continuous.as_ref().ok_or("observed model missing")?;
                 if self.continuous_state.is_none()
                     || self.continuous_time != Some(received.time)
-                    || previous_artifact_hash != &crate::joint::controller::fingerprint(previous)?
+                    || previous_artifact_hash != &crate::joint::identity::fingerprint(previous)?
                     || evidence_hash.len() != 64
                     || !evidence_hash.bytes().all(|v| v.is_ascii_hexdigit())
                     || !artifact
@@ -2476,10 +2476,10 @@ impl State {
                     || artifact.model.observation_version != previous.model.observation_version
                     || artifact.model.dimension != previous.model.dimension
                     || artifact.model.hidden_states != previous.model.hidden_states
-                    || crate::joint::controller::fingerprint(&artifact.binding.features)?
-                        != crate::joint::controller::fingerprint(&previous.binding.features)?
-                    || crate::joint::controller::fingerprint(&artifact.model.risk_budgets)?
-                        != crate::joint::controller::fingerprint(&previous.model.risk_budgets)?
+                    || crate::joint::identity::fingerprint(&artifact.binding.features)?
+                        != crate::joint::identity::fingerprint(&previous.binding.features)?
+                    || crate::joint::identity::fingerprint(&artifact.model.risk_budgets)?
+                        != crate::joint::identity::fingerprint(&previous.model.risk_budgets)?
                     || artifact.value.slices.first().map(|s| s.time)
                         != previous.value.slices.first().map(|s| s.time)
                     || *now_ns >= artifact.expires_ns
@@ -2731,8 +2731,8 @@ impl State {
                     .as_deref()
                     .ok_or("continuous value artifact missing")?;
                 let expected = artifact.propose(&state_snapshot, delivered, proposal.now_ns)?;
-                if crate::joint::controller::fingerprint(&expected)?
-                    != crate::joint::controller::fingerprint(proposal.as_ref())?
+                if crate::joint::identity::fingerprint(&expected)?
+                    != crate::joint::identity::fingerprint(proposal.as_ref())?
                 {
                     return Err("continuous plan/value certificate mismatch".into());
                 }
@@ -2888,8 +2888,8 @@ impl State {
                     .exit_plan(*now_ns, first)?
                     .ok_or("no emergency is latched")?;
                 if expected != *exit
-                    || crate::joint::controller::fingerprint(&derived)?
-                        != crate::joint::controller::fingerprint(plan)?
+                    || crate::joint::identity::fingerprint(&derived)?
+                        != crate::joint::identity::fingerprint(plan)?
                 {
                     return Err("safe-exit plan differs from the kernel derivation".into());
                 }

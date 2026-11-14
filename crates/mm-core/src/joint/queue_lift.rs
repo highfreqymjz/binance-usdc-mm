@@ -36,7 +36,7 @@ pub fn topology_key(market: &Market) -> Result<String> {
             }
         }
     }
-    super::controller::fingerprint(&market)
+    super::identity::fingerprint(&market)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgeAxis {

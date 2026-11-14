@@ -2,10 +2,9 @@
 use mm_core::{
     engine::{AccountHealth, Config, Engine, Event, State as EngineState},
     joint::{
-        certificate::{Basis, Bound, Contract},
         compile::Program,
         control::{Action, Command, Delivered},
-        controller::fingerprint,
+        identity::fingerprint,
         market::OrderKey,
         qvi::{Choice, Domain, State},
         qvi_runtime::{Artifact, mode_signature},
@@ -310,42 +309,3 @@ fn continuous_engine_decision_and_wal_replay_ignore_ephemeral_cache() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-#[test]
-fn nonzero_tail_error_is_included_in_rigorous_certificate() {
-    let hash = "a".repeat(64);
-    let bound = |money| {
-        Some(Bound {
-            money,
-            basis: Basis::Analytic {
-                argument_hash: hash.clone(),
-            },
-        })
-    };
-    let contract = Contract {
-        information_hash: hash.clone(),
-        model_hash: hash.clone(),
-        observation_hash: hash.clone(),
-        domain_hash: hash.clone(),
-        action_mapping_hash: hash.clone(),
-        terminal_hash: hash.clone(),
-        risk_hash: hash.clone(),
-        expires_ns: 1,
-        terminal: bound(2.),
-        operators: vec![bound(3.)],
-        policy_suboptimality: bound(7.),
-        scope_gap: bound(11.),
-        event_tail: bound(100.),
-        path_error: bound(5.),
-        nonexpansive_argument: Some(hash.clone()),
-        implementable_policy_argument: Some(hash),
-        maximum_stages: Some(1),
-    };
-    let certificate = contract.certificate().unwrap();
-    assert!(certificate.rigorous);
-    assert_eq!(certificate.value_error, Some(110.));
-    assert_eq!(certificate.lifted_policy_regret, Some(238.));
-    let mut unknown = contract;
-    unknown.event_tail = None;
-    assert!(!unknown.certificate().unwrap().rigorous);
-    assert_eq!(unknown.certificate().unwrap().value_error, None);
-}

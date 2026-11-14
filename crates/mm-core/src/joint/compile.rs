@@ -2,7 +2,7 @@
 //! No full-market latent event or L3 queue reconstruction is accepted here.
 use super::{
     belief_qvi::{self, Affine, FlowSpec, Mode, Model, RiskBudget},
-    controller::Identity,
+    identity::Identity,
     hawkes::{Mark, Parameters},
     qvi, qvi_runtime, value_cache,
 };
@@ -1083,7 +1083,7 @@ impl Program {
             execution_hash: self
                 .execution
                 .as_ref()
-                .map(super::controller::fingerprint)
+                .map(super::identity::fingerprint)
                 .transpose()?,
             identity: self.identity.clone(),
             feature_version: self.feature_version.clone(),
@@ -2312,7 +2312,7 @@ impl Program {
             contract_hash: self
                 .contract
                 .as_ref()
-                .map(super::controller::fingerprint)
+                .map(super::identity::fingerprint)
                 .transpose()?,
             model,
             value,
@@ -2342,7 +2342,7 @@ impl Program {
         }
         artifact.validate()?;
         Ok(Compiled {
-            program_hash: super::controller::fingerprint(self)?,
+            program_hash: super::identity::fingerprint(self)?,
             artifact,
             refinement,
         })

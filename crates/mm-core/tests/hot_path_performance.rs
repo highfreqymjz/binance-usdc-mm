@@ -17,9 +17,9 @@ fn config() -> Config {
     serde_json::from_value(fixture["core"].clone()).unwrap()
 }
 
-fn test_identity() -> mm_core::joint::controller::Identity {
+fn test_identity() -> mm_core::joint::identity::Identity {
     // Must match the contract identity in examples/binance-service.json core config.
-    mm_core::joint::controller::Identity {
+    mm_core::joint::identity::Identity {
         venue: "binance".into(),
         account: "synthetic".into(),
         instrument: "BTCUSDC".into(),

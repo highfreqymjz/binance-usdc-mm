@@ -9,7 +9,7 @@ use mm_core::{
     engine::{AccountHealth, Config, Engine, Event},
     joint::{
         control::{Action, Command},
-        controller::fingerprint,
+        identity::fingerprint,
         qvi_runtime::mode_signature,
     },
 };

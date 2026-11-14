@@ -9,7 +9,7 @@ use mm_core::{
     input::Fact,
     joint::{
         control::{Action, Command},
-        controller::Identity,
+        identity::Identity,
         market::OrderKey,
     },
 };

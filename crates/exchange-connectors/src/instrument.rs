@@ -35,8 +35,8 @@ pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
         )?;
         if spec.status != "TRADING"
             || spec.margin_asset != c.identity.settlement_currency
-            || mm_core::joint::controller::fingerprint(&spec.rules)?
-                != mm_core::joint::controller::fingerprint(&c.limits)?
+            || mm_core::joint::identity::fingerprint(&spec.rules)?
+                != mm_core::joint::identity::fingerprint(&c.limits)?
             || c.multiplier_numerator != c.multiplier_denominator
         {
             return Err("Binance discovered rules differ from bound contract".into());
@@ -57,9 +57,9 @@ pub fn validate(binding: &Binding, raw: &[u8]) -> Result<()> {
             && spec
                 .market_rules
                 .as_ref()
-                .map(mm_core::joint::controller::fingerprint)
+                .map(mm_core::joint::identity::fingerprint)
                 .transpose()?
-                != Some(mm_core::joint::controller::fingerprint(market)?)
+                != Some(mm_core::joint::identity::fingerprint(market)?)
         {
             return Err("Binance MARKET_LOT_SIZE differs from bound market rules".into());
         }

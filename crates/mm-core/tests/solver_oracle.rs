@@ -54,7 +54,7 @@ use mm_core::joint::{
         DeclaredBound, ErrorEstimation, Estimate, ModeSpec, Program, estimate_release_errors,
     },
     control::{Action, Command, Plan},
-    controller::Identity,
+    identity::Identity,
     market::OrderKey,
     qvi::{self, Choice, Domain, ErrorBudget, Options, State},
     qvi_runtime::{Artifact, Binding, Feature, FeatureObservation},
@@ -2530,7 +2530,7 @@ fn gated_budget_case(name: &str, problem: &Finite, program: &Program, horizon: f
     );
     u.error.validate().unwrap();
     let b_u = u.error.total().unwrap();
-    let hash = mm_core::joint::controller::fingerprint(&r.artifact).unwrap();
+    let hash = mm_core::joint::identity::fingerprint(&r.artifact).unwrap();
     let mut other = r.artifact.clone();
     other
         .gated_value
@@ -2543,7 +2543,7 @@ fn gated_budget_case(name: &str, problem: &Finite, program: &Program, horizon: f
         .unwrap()
         .money += 1.0;
     assert_ne!(
-        mm_core::joint::controller::fingerprint(&other).unwrap(),
+        mm_core::joint::identity::fingerprint(&other).unwrap(),
         hash,
         "{name}: the gated budget is outside the artifact identity"
     );

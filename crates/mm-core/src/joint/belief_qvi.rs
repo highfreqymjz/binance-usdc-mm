@@ -3,7 +3,7 @@
 //! Posterior probabilities are continuous coordinates; a mark updates the entire joint law.
 use super::{
     control::Plan,
-    controller::Identity,
+    identity::Identity,
     qvi::{self, Flow, InformationModel, Intervention, Jump, State},
 };
 use crate::Result;
@@ -779,7 +779,7 @@ impl InformationModel for Model {
     }
     fn version(&self) -> Result<String> {
         self.validate()?;
-        super::controller::fingerprint(self)
+        super::identity::fingerprint(self)
     }
     fn truncated_axes(&self) -> Result<Vec<bool>> {
         if self.truncated_axes.is_empty() {

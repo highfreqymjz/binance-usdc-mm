@@ -2,7 +2,7 @@
 use super::{
     belief_qvi::Model,
     control::{Delivered, Plan},
-    controller::{self, Identity},
+    identity::{self, Identity},
     qvi::{self, InformationModel},
     value_cache,
 };
@@ -378,7 +378,7 @@ pub struct Artifact {
     /// Ephemeral; never part of release identity or WAL semantics.
     #[serde(skip)]
     pub identity_cache: std::sync::OnceLock<(String, String)>,
-    /// `controller::fingerprint(&self.model)`, computed once: a model of
+    /// `identity::fingerprint(&self.model)`, computed once: a model of
     /// megabytes was serialized and hashed again on every prior and rewarm
     /// attempt. Ephemeral; never part of release identity or WAL semantics.
     #[serde(skip)]
@@ -437,7 +437,7 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
         })
         .map(|(id, c)| (*id, c.status))
         .collect();
-    controller::fingerprint(&(state.ledger.position, orders, commands))
+    identity::fingerprint(&(state.ledger.position, orders, commands))
 }
 /// A model whose version is known: every operator is the model's, the
 /// version is the one computed once at the first decision.
@@ -483,12 +483,12 @@ impl qvi::InformationModel for Versioned<'_> {
 impl Artifact {
     /// The artifact's identity hash (without the ephemeral caches) and its
     /// model's version, computed once.
-    /// The fingerprint of the model (`controller::fingerprint`), cached.
+    /// The fingerprint of the model (`identity::fingerprint`), cached.
     pub fn model_hash(&self) -> Result<String> {
         if let Some(cached) = self.model_hash_cache.get() {
             return Ok(cached.clone());
         }
-        let computed = controller::fingerprint(&self.model)?;
+        let computed = identity::fingerprint(&self.model)?;
         Ok(self.model_hash_cache.get_or_init(|| computed).clone())
     }
     pub fn identity(&self) -> Result<(String, String)> {
@@ -503,7 +503,7 @@ impl Artifact {
             ..self.clone()
         };
         let computed = (
-            controller::fingerprint(&identity)?,
+            identity::fingerprint(&identity)?,
             qvi::InformationModel::version(&self.model)?,
         );
         Ok(self.identity_cache.get_or_init(|| computed).clone())
@@ -802,7 +802,7 @@ impl Artifact {
             && (self.model.risk_budgets.is_empty()
                 || self.has_unknown_value_error()
                 || self.contract_hash.as_ref()
-                    != Some(&controller::fingerprint(&state.config.contract)?))
+                    != Some(&identity::fingerprint(&state.config.contract)?))
         {
             return Err(
                 "new risk requires identified value errors and delegated path-risk state".into(),
@@ -1086,7 +1086,7 @@ impl Artifact {
             != self
                 .execution
                 .as_ref()
-                .map(controller::fingerprint)
+                .map(identity::fingerprint)
                 .transpose()?
         {
             return Err("execution template and continuation kernel identities differ".into());

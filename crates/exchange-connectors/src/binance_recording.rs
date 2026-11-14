@@ -469,8 +469,8 @@ fn aggregate_id(raw: &[u8]) -> Option<u64> {
 }
 
 /// The identity an offline replay decoder is built with (no account).
-pub fn identity(symbol: &str) -> mm_core::joint::controller::Identity {
-    mm_core::joint::controller::Identity {
+pub fn identity(symbol: &str) -> mm_core::joint::identity::Identity {
+    mm_core::joint::identity::Identity {
         venue: crate::Venue::Binance.name().into(),
         account: "offline-replay".into(),
         instrument: symbol.into(),
