@@ -2936,15 +2936,15 @@ impl ValueFunction {
         // a cycle pays and one where it does not: every turn loses). With
         // D = B_V + B_W, a review whose residual ρ = T(t, x) − Q̂_T(t, x, a)
         // stays within δ = D·dt/(end − start) keeps the session total
-        // within D. A review above δ is not certified: no new risk, and the
-        // safe exit, the no-new-risk intervention of the largest exit value
-        // Σ p·(reward + terminal(t, destination)) (the close-out law, no
-        // interpolated continuation); without one, the best no-new-risk
-        // candidate of T. The test is per review and stateless; a residual
-        // spread over states whose own reviews pass is not caught (the
-        // runtime would need a ledger of Σ ρ_k for that).
+        // within D. A review above δ is not certified: it adds no new risk
+        // (the best no-new-risk candidate of T). It is not forced into a
+        // close-out: that exit (the earlier fifth-review rule) closed the
+        // position at every uncertified review of problem b and lost the
+        // whole optimal value, which no budget covers. The test is per
+        // review and stateless; ρ is reported in the decision so that the
+        // runtime can keep the session ledger Σ ρ_k against D (a residual
+        // spread over states whose own reviews pass is caught only there).
         let mut residual = None;
-        let mut exit: Option<(Choice, f64, f64)> = None;
         if let (Some((_, found, _)), Some(d)) = (best, epsilon) {
             let start = self.slices.last().ok_or("empty QVI value")?.time;
             let at = match table.value(time, state, &version) {
@@ -2958,28 +2958,8 @@ impl ValueFunction {
                 let rho = at - found;
                 residual = Some(rho);
                 let allowance = d * dt / (end - start);
-                if rho > allowance {
-                    for action in model.interventions(time, state)? {
-                        if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
-                            continue;
-                        }
-                        let mut worth = 0.0;
-                        let mut closed = true;
-                        for (probability, destination, reward) in &action.outcomes {
-                            match model.terminal(time, destination) {
-                                Ok(close) if close.is_finite() => {
-                                    worth += probability * (reward + close)
-                                }
-                                _ => closed = false,
-                            }
-                        }
-                        if closed && exit.as_ref().is_none_or(|(_, v, _)| worth > *v) {
-                            exit = Some((Choice::Intervene(action.id), worth, time + dt));
-                        }
-                    }
-                    if exit.is_none() && best.is_some_and(|(_, _, risky)| risky) {
-                        best = select(&choice_set, &|_, _| false)?;
-                    }
+                if rho > allowance && best.is_some_and(|(_, _, risky)| risky) {
+                    best = select(&choice_set, &|_, _| false)?;
                 }
             }
         }
@@ -2990,14 +2970,7 @@ impl ValueFunction {
             .fold(f64::NEG_INFINITY, f64::max);
         let (index, value, _) = best.ok_or("no admissible online action")?;
         finite(value)?;
-        let (choice, value, next_review) = match exit {
-            Some(exit) => exit,
-            None => {
-                let (choice, _, next_review, _) = choice_set.swap_remove(index);
-                (choice, value, next_review)
-            }
-        };
-        finite(value)?;
+        let (choice, _, next_review, _) = choice_set.swap_remove(index);
         let chosen_is_baseline = id(&choice).as_deref() == Some(gate.baseline);
         // The advantage the gate measured: Q̂_V(choice) − Ŵ (the reported
         // `value` is that of the ranking continuation).
@@ -3401,8 +3374,10 @@ pub struct Gated<'a, M> {
     pub baseline: &'a str,
     /// Whether action `id` adds risk at `state` (offline rule).
     pub increases_risk: &'a (dyn Fn(&State, &str) -> Result<bool> + Sync),
-    /// The model version (a fingerprint of the whole model: computed once,
-    /// not at every admission).
+    /// The version of the tables V̂ and Ŵ the admissions read (their own,
+    /// not `model`'s: an error estimate solves this problem on a model
+    /// rebuilt for a refined or widened mesh, whose version differs, while
+    /// the gate it reproduces reads the released tables).
     version: String,
     /// The eroded admissions of the last (time, state) each solver thread
     /// asked: a thread asks flows and batches of a node in turn.
@@ -3450,7 +3425,7 @@ impl<'a, M: InformationModel> Gated<'a, M> {
             return Err("restricted value of another model or mesh".into());
         }
         Ok(Self {
-            version: model.version()?,
+            version: value.model_version.clone(),
             model,
             value,
             restricted,
