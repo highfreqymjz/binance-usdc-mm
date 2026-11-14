@@ -2849,7 +2849,7 @@ pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
             return Err("model release file bound exceeds the largest allowed".into());
         }
         let release = read_bounded_file(&file.path, file.maximum_bytes, "model release file")?;
-        if crate::passive_replay::sha256_hex(&release) != file.sha256 {
+        if crate::hash(&release) != file.sha256 {
             return Err("model release file does not match its sha256".into());
         }
         let release: crate::observation_bridge::ModelRelease =
@@ -5911,7 +5911,7 @@ mod release_file_tests {
             p
         };
         let file = |sha256: String, maximum_bytes: u64| serde_json::json!({"path": release_path, "sha256": sha256, "maximum_bytes": maximum_bytes});
-        let sha = crate::passive_replay::sha256_hex(&release);
+        let sha = crate::hash(&release);
         v["model_release_file"] = file(sha.clone(), 1 << 26);
         let loaded = super::load(&write(&v), 1 << 20).unwrap();
         assert!(loaded.model_release.is_some());
