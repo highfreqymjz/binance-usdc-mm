@@ -510,6 +510,7 @@ pub fn test_only_errors() -> mm_core::joint::compile::ErrorEstimation {
         "statistical": bound(),
         "structural": bound(),
         "event_tail": bound(),
+        "residual_reviews": 1000,
     }))
     .unwrap()
 }

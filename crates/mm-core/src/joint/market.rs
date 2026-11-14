@@ -641,16 +641,6 @@ pub fn mark_log_probability(
         None => Ok(law.log_probability(mark)),
     }
 }
-pub fn conditioned_rates(p: &Parameters, memory: &Memory, market: &Market) -> Result<Vec<f64>> {
-    let enabled = market.mark_context(p)?.enabled(p)?;
-    let mut rates = memory.rates(p, &market.features()?)?;
-    for (r, on) in rates.iter_mut().zip(enabled) {
-        if !on {
-            *r = 0.0;
-        }
-    }
-    Ok(rates)
-}
 /// Exact thinning for bounded QR baseline with decaying nonnegative excitation.
 /// Geometry remains constant between events. Command boundaries call this again.
 pub fn next_event(

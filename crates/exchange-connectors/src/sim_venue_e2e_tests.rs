@@ -224,7 +224,7 @@ impl Sim {
             .apply(Event::ObservedPrior {
                 initial: Box::new(initial),
                 received: Box::new(received),
-                model_hash: mm_core::joint::controller::fingerprint(&artifact.model).unwrap(),
+                model_hash: mm_core::joint::identity::fingerprint(&artifact.model).unwrap(),
                 evidence_hash: release.prior_evidence_hash.clone(),
                 now_ns: now,
             })

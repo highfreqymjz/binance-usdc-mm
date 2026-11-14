@@ -13,7 +13,7 @@ use mm_core::{
     contracts::{Capabilities, Contract},
     engine::{Config, Engine, Event},
     input::Frame,
-    joint::controller::Identity,
+    joint::identity::Identity,
     request_budget::{Limit, ManagedRequests},
     risk::RiskMandate,
     safety::Policy as SafetyPolicy,

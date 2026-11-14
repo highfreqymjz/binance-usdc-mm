@@ -139,6 +139,10 @@ fn reason_and_category_codes_are_stable() {
         "fee_schedule_expired",
         "deadman_renewal_lost",
         "operator_halt_cleared",
+        // Shadow decisions of the release a service runs alongside
+        // (appended: earlier codes keep their positions and spellings).
+        "shadow_proposal",
+        "shadow_proposal_failed",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);

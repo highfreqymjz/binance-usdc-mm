@@ -1,45 +1,24 @@
-//! Independent regressions for exact-state memoization and deterministic admission.
+//! Independent regressions for deterministic proposals and admission.
 use mm_core::{
     engine::{AccountHealth, Config, Engine, Event, State as EngineState},
     joint::{
-        certificate::{Basis, Bound, Contract},
         compile::Program,
         control::{Action, Command, Delivered},
-        controller::fingerprint,
+        identity::fingerprint,
         market::OrderKey,
-        qvi::{Choice, Domain, State},
+        qvi::{Choice, State},
         qvi_runtime::{Artifact, mode_signature},
-        value_cache::{CacheEntry, ValueCache},
     },
 };
 use std::collections::BTreeMap;
 
-fn domain() -> Domain {
-    Domain {
-        axes: vec![vec![0., 1.]],
-        modes: 2,
-        simplex_prefix: 0,
-        maximum_nodes: 4,
-    }
-}
 fn state(x: f64) -> State {
     State {
         mode: 0,
         coordinates: vec![x],
     }
 }
-fn entry() -> CacheEntry {
-    CacheEntry {
-        time: 0.,
-        mode: 0,
-        coordinates: vec![],
-        choice: Choice::Wait("keep".into()),
-        value: 1.,
-        continuation_value: 1.,
-        operator_error_money: None,
-        next_review: 0.1,
-    }
-}
+
 fn config() -> Config {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
@@ -132,81 +111,27 @@ fn fixture(increases_risk: bool) -> (Artifact, EngineState, Delivered) {
 }
 
 #[test]
-fn neighboring_continuous_states_do_not_reuse_actions() {
-    let mut cache = ValueCache::new(2).unwrap();
-    cache
-        .insert("h", 0, 0., &domain(), &state(0.1), entry())
-        .unwrap();
-    assert!(
-        cache
-            .lookup("h", 0, 0., &domain(), &state(0.4))
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        cache
-            .lookup("h", 0, 0., &domain(), &state(0.1))
-            .unwrap()
-            .is_some()
-    );
-    assert!(cache.lookup("h", 1, 0., &domain(), &state(0.1)).is_err());
-}
-
-#[test]
-fn repeated_insert_and_eviction_bound_both_map_and_fifo() {
-    let mut cache = ValueCache::new(2).unwrap();
-    for _ in 0..100 {
-        cache
-            .insert("h", 0, 0., &domain(), &state(0.1), entry())
-            .unwrap();
-    }
-    for t in 1..100 {
-        cache
-            .insert("h", 0, t as f64, &domain(), &state(0.1), entry())
-            .unwrap();
-    }
-    assert_eq!(cache.stats().entries, 2);
-    let serialized = serde_json::to_value(cache).unwrap();
-    assert_eq!(serialized["order"].as_array().unwrap().len(), 2);
-}
-
-#[test]
 fn hot_cold_disabled_and_deserialized_artifacts_have_identical_proposals() {
-    let (mut artifact, engine, delivered) = fixture(false);
+    let (artifact, engine, delivered) = fixture(false);
     let identity = fingerprint(&artifact).unwrap();
     let cold = artifact.propose(&engine, &delivered, 0).unwrap();
     let hot = artifact.propose(&engine, &delivered, 0).unwrap();
-    // Proposals no longer consult or fill the cache (the gate needs the
-    // paired advantage, which an entry does not carry).
-    assert!(!artifact.value_cache.as_ref().unwrap().is_hot());
     assert_eq!(fingerprint(&artifact).unwrap(), identity);
     assert_eq!(fingerprint(&cold).unwrap(), fingerprint(&hot).unwrap());
     let serialized = serde_json::to_value(&artifact).unwrap();
-    assert!(serialized.get("value_cache").is_none());
     let restored: Artifact = serde_json::from_value(serialized).unwrap();
-    assert!(restored.value_cache.is_none());
     assert_eq!(
         fingerprint(&restored.propose(&engine, &delivered, 0).unwrap()).unwrap(),
-        fingerprint(&cold).unwrap()
-    );
-    artifact.value_cache = None;
-    assert_eq!(
-        fingerprint(&artifact.propose(&engine, &delivered, 0).unwrap()).unwrap(),
         fingerprint(&cold).unwrap()
     );
 }
 
 #[test]
 fn hot_cache_does_not_bypass_missing_health_or_risk_contract() {
-    // Missing health is refused whatever the cache holds.
-    let (mut artifact, mut engine, delivered) = fixture(false);
+    // Missing health is refused, every time.
+    let (artifact, mut engine, delivered) = fixture(false);
     engine.health = None;
     let cold_error = artifact.propose(&engine, &delivered, 0).unwrap_err();
-    assert_eq!(
-        artifact.propose(&engine, &delivered, 0).unwrap_err(),
-        cold_error
-    );
-    artifact.value_cache = None;
     assert_eq!(
         artifact.propose(&engine, &delivered, 0).unwrap_err(),
         cold_error
@@ -308,44 +233,4 @@ fn continuous_engine_decision_and_wal_replay_ignore_ephemeral_cache() {
     assert_eq!(resumed.state().ledger.cash_product_atoms, cash);
     drop(resumed);
     std::fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
-fn nonzero_tail_error_is_included_in_rigorous_certificate() {
-    let hash = "a".repeat(64);
-    let bound = |money| {
-        Some(Bound {
-            money,
-            basis: Basis::Analytic {
-                argument_hash: hash.clone(),
-            },
-        })
-    };
-    let contract = Contract {
-        information_hash: hash.clone(),
-        model_hash: hash.clone(),
-        observation_hash: hash.clone(),
-        domain_hash: hash.clone(),
-        action_mapping_hash: hash.clone(),
-        terminal_hash: hash.clone(),
-        risk_hash: hash.clone(),
-        expires_ns: 1,
-        terminal: bound(2.),
-        operators: vec![bound(3.)],
-        policy_suboptimality: bound(7.),
-        scope_gap: bound(11.),
-        event_tail: bound(100.),
-        path_error: bound(5.),
-        nonexpansive_argument: Some(hash.clone()),
-        implementable_policy_argument: Some(hash),
-        maximum_stages: Some(1),
-    };
-    let certificate = contract.certificate().unwrap();
-    assert!(certificate.rigorous);
-    assert_eq!(certificate.value_error, Some(110.));
-    assert_eq!(certificate.lifted_policy_regret, Some(238.));
-    let mut unknown = contract;
-    unknown.event_tail = None;
-    assert!(!unknown.certificate().unwrap().rigorous);
-    assert_eq!(unknown.certificate().unwrap().value_error, None);
 }

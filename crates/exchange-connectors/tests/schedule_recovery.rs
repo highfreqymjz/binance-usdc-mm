@@ -7,7 +7,7 @@ use exchange_connectors::{
 use mm_core::{
     contracts::{Capabilities, Contract},
     engine::{Config, Engine, Event},
-    joint::controller::Identity,
+    joint::identity::Identity,
     request_budget::{Limit, ManagedRequests},
     risk::RiskMandate,
     safety::Policy,

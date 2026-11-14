@@ -19,7 +19,7 @@ pub struct OrderFact {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
-    pub identity: crate::joint::controller::Identity,
+    pub identity: crate::joint::identity::Identity,
     pub started_ns: u64,
     pub completed_ns: u64,
     /// Every normalized private source must be overlapped through this cursor.
@@ -190,7 +190,7 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
     issues.sort();
     issues.dedup();
     Ok(Report {
-        snapshot_hash: crate::joint::controller::fingerprint(snapshot)?,
+        snapshot_hash: crate::joint::identity::fingerprint(snapshot)?,
         completed_ns: snapshot.completed_ns,
         issues,
     })

@@ -7,7 +7,7 @@ use mm_core::{
         belief_qvi::{Affine, InterventionSpec, Reset, RiskBudget},
         compile::Program,
         control::{Action, Command, Delivered, Plan},
-        controller::fingerprint,
+        identity::fingerprint,
         market::OrderKey,
         qvi::State,
         qvi_runtime::{Feature, mode_signature},
@@ -192,6 +192,14 @@ fn decided(name: &str, config: Config) -> Fixture {
 /// As `decided`, with an official mark received at 0 before the account
 /// health (whose mark of 500 is otherwise taken as the official one).
 fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
+    let (mut f, delivered) = prepared_at_mark(name, config, mark);
+    let proposal = f.engine.decide_continuous(delivered, 0).unwrap();
+    assert_eq!(proposal.plan.commands.len(), 1);
+    f
+}
+/// As `decided_at_mark`, stopped before the decision: the fixture and the
+/// delivery it decides on.
+fn prepared_at_mark(name: &str, config: Config, mark: Option<i64>) -> (Fixture, Delivered) {
     let directory = std::env::temp_dir().join(format!(
         "safe-exit-{name}-{}-{}",
         std::process::id(),
@@ -336,6 +344,8 @@ fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
     if let Some(gated) = artifact.gated_value.as_mut() {
         gated.value.error = test_only_error_budget(1e-6);
     }
+    // A test-only session residual budget D (unknown, no new risk).
+    artifact.residual_budget = Some(1.0);
     let model_hash = fingerprint(&artifact.model).unwrap();
     engine.install_continuous(artifact, vec![1.]).unwrap();
     let delivered = Delivered {
@@ -364,9 +374,40 @@ fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
             now_ns: 0,
         })
         .unwrap();
-    let proposal = engine.decide_continuous(delivered, 0).unwrap();
-    assert_eq!(proposal.plan.commands.len(), 1);
-    Fixture { engine, directory }
+    (Fixture { engine, directory }, delivered)
+}
+
+/// Ruling B, the session residual ledger: the fixture's release posts with
+/// an empty ledger; once the ledger Σ ρ_k exceeds the release's budget D it
+/// adds no risk (the safe exit, here no post), and with D unknown it adds
+/// none either. Then an applied decision adds its residual to the ledger.
+#[test]
+fn a_residual_ledger_beyond_its_budget_or_an_unknown_budget_adds_no_risk() {
+    let (mut f, delivered) = prepared_at_mark("residual-ledger", config(true, true), None);
+    let posts = |plan: &mm_core::joint::control::Plan| {
+        plan.commands
+            .iter()
+            .any(|c| matches!(c.action, Action::Post { .. }))
+    };
+    let state = f.engine.state().clone();
+    let artifact = state.continuous.clone().unwrap();
+    assert_eq!(artifact.residual_budget, Some(1.0));
+    let open = artifact.propose(&state, &delivered, 0).unwrap();
+    assert!(posts(&open.plan), "{:?}", open.decision);
+    // Spent beyond D: no new risk.
+    let mut spent = state.clone();
+    spent.continuous_residual = 1.5;
+    let latched = artifact.propose(&spent, &delivered, 0).unwrap();
+    assert!(!posts(&latched.plan), "{:?}", latched.decision);
+    // D unknown: no new risk.
+    let mut unknown = (*artifact).clone();
+    unknown.residual_budget = None;
+    let refused = unknown.propose(&state, &delivered, 0).unwrap();
+    assert!(!posts(&refused.plan), "{:?}", refused.decision);
+    // The applied decision books its residual.
+    let proposal = f.engine.decide_continuous(delivered, 0).unwrap();
+    let rho = proposal.decision.residual.unwrap_or(0.0).max(0.0);
+    assert_eq!(f.engine.state().continuous_residual, rho);
 }
 /// As `posted`, with the bid admitted for sending.
 fn posted(name: &str, config: Config) -> Fixture {
@@ -2344,8 +2385,8 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 13;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v13.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 14;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v14.ckpt");
 /// The checkpoint pinned for version 12 (before a held post carried its
 /// size in the execution signature), kept to show it is refused as another
 /// structure.

@@ -3,7 +3,7 @@
 //! Posterior probabilities are continuous coordinates; a mark updates the entire joint law.
 use super::{
     control::Plan,
-    controller::Identity,
+    identity::Identity,
     qvi::{self, Flow, InformationModel, Intervention, Jump, State},
 };
 use crate::Result;
@@ -26,9 +26,6 @@ pub enum Nonlinear {
     Quotient {
         numerator: Box<Affine>,
         denominator: Box<Affine>,
-    },
-    Queue {
-        probability: Box<super::queue_lift::QueueProbability>,
     },
     Hazard {
         hazard: Box<super::latency::Hazard>,
@@ -88,7 +85,6 @@ impl Affine {
                         n / d
                     }
                 }
-                Nonlinear::Queue { probability } => probability.at(x)?,
                 Nonlinear::Hazard {
                     hazard,
                     age_axis,
@@ -779,7 +775,7 @@ impl InformationModel for Model {
     }
     fn version(&self) -> Result<String> {
         self.validate()?;
-        super::controller::fingerprint(self)
+        super::identity::fingerprint(self)
     }
     fn truncated_axes(&self) -> Result<Vec<bool>> {
         if self.truncated_axes.is_empty() {
@@ -1007,7 +1003,7 @@ impl Request {
 }
 
 /// Populate exponential memory decay and mark excitation using the same
-/// Parameters/Memory convention as inference, likelihood fitting and rollout.
+/// Parameters/Memory convention as the Hawkes likelihood fitting.
 /// The caller supplies the marked observable channel only after its observation
 /// mechanism has been identified; latent events cannot be passed off as public.
 pub fn attach_hawkes_memory(

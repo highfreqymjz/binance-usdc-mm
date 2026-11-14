@@ -27,7 +27,7 @@ use mm_core::{
     engine::{CommandStatus, Config, Intent, ManagedOrder, State},
     joint::{
         control::{Action, Command},
-        controller::Identity,
+        identity::Identity,
         market::OrderKey,
     },
 };

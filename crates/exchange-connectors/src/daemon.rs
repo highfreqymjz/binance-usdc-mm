@@ -998,8 +998,8 @@ impl ConfigFile {
             execution.recovery.validate()?;
             validate_execution_timing(self, execution)?;
         }
-        if mm_core::joint::controller::fingerprint(&self.core.contract)?
-            != mm_core::joint::controller::fingerprint(&self.binding.contract)?
+        if mm_core::joint::identity::fingerprint(&self.core.contract)?
+            != mm_core::joint::identity::fingerprint(&self.binding.contract)?
             || self.queue_capacity == 0
             || self.maximum_batch_records == 0
             || self.maximum_record_bytes == 0
@@ -1344,7 +1344,7 @@ pub(crate) fn run_stoppable(
     let (soft, reserved) = config.core_wal_reserves();
     engine.set_journal_reserves(soft, reserved)?;
     config.binding.bind_engine(&mut engine)?;
-    let hash = mm_core::joint::controller::fingerprint(&config.binding)?;
+    let hash = mm_core::joint::identity::fingerprint(&config.binding)?;
     // The final evidence record of the previous run: its stop record, when
     // it got as far as writing one.
     let mut last_stop: Option<(u64, bool)> = None;

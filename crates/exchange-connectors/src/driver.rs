@@ -377,7 +377,7 @@ impl Driver {
                 .bootstrap_proof
                 .as_ref()
                 .map_or(u64::MAX, |p| p.exclusive_since_ms),
-            proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
+            proof_hash: mm_core::joint::identity::fingerprint(&self.bootstrap_proof)?,
             reads: None,
         };
         let options = io.options()?;
@@ -389,7 +389,7 @@ impl Driver {
         engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
             time,
             exclusive_since_ms: proof.exclusive_since_ms,
-            proof_hash: mm_core::joint::controller::fingerprint(proof)?,
+            proof_hash: mm_core::joint::identity::fingerprint(proof)?,
         })?;
         let now = self.clock.now_ns()?;
         let sample = self.clock.fencing_sample()?;
@@ -923,14 +923,14 @@ impl Driver {
         let budget = &engine.state().requests.budget;
         let mut next_budget = budget.clone();
         next_budget.open_exclusive_windows(time, proof.exclusive_since_ms)?;
-        if mm_core::joint::controller::fingerprint(&next_budget.usage)?
-            != mm_core::joint::controller::fingerprint(&budget.usage)?
+        if mm_core::joint::identity::fingerprint(&next_budget.usage)?
+            != mm_core::joint::identity::fingerprint(&budget.usage)?
             || next_budget.ready != budget.ready
         {
             engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
                 time,
                 exclusive_since_ms: proof.exclusive_since_ms,
-                proof_hash: mm_core::joint::controller::fingerprint(proof)?,
+                proof_hash: mm_core::joint::identity::fingerprint(proof)?,
             })?;
         }
         if time.lower_ms < engine.state().requests.budget.blocked_until_ms {
@@ -1155,7 +1155,7 @@ impl Driver {
                         .as_ref()
                         .ok_or("bootstrap proof absent")?
                         .exclusive_since_ms,
-                    proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
+                    proof_hash: mm_core::joint::identity::fingerprint(&self.bootstrap_proof)?,
                     reads: Some(&mut self.reads),
                 };
                 if let Some(mut refresh) = self.refresh.take() {

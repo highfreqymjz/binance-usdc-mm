@@ -9,7 +9,7 @@ use mm_core::{
         belief_qvi::Propagation,
         compile::Program,
         control::Delivered,
-        controller::fingerprint,
+        identity::fingerprint,
         observed_training::{Received, Sequence, score},
         qvi::State,
         qvi_runtime::mode_signature,

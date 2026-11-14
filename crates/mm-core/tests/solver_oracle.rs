@@ -54,7 +54,7 @@ use mm_core::joint::{
         DeclaredBound, ErrorEstimation, Estimate, ModeSpec, Program, estimate_release_errors,
     },
     control::{Action, Command, Plan},
-    controller::Identity,
+    identity::Identity,
     market::OrderKey,
     qvi::{self, Choice, Domain, ErrorBudget, Options, State},
     qvi_runtime::{Artifact, Binding, Feature, FeatureObservation},
@@ -150,6 +150,7 @@ fn release_declaring(program: &Program, money: f64) -> Released {
             statistical: Estimate::Declared(declared()),
             structural: Estimate::Declared(declared()),
             event_tail: Estimate::Declared(declared()),
+            residual_reviews: None,
         },
     )
     .unwrap();
@@ -2529,7 +2530,7 @@ fn gated_budget_case(name: &str, problem: &Finite, program: &Program, horizon: f
     );
     u.error.validate().unwrap();
     let b_u = u.error.total().unwrap();
-    let hash = mm_core::joint::controller::fingerprint(&r.artifact).unwrap();
+    let hash = mm_core::joint::identity::fingerprint(&r.artifact).unwrap();
     let mut other = r.artifact.clone();
     other
         .gated_value
@@ -2542,7 +2543,7 @@ fn gated_budget_case(name: &str, problem: &Finite, program: &Program, horizon: f
         .unwrap()
         .money += 1.0;
     assert_ne!(
-        mm_core::joint::controller::fingerprint(&other).unwrap(),
+        mm_core::joint::identity::fingerprint(&other).unwrap(),
         hash,
         "{name}: the gated budget is outside the artifact identity"
     );
@@ -3235,10 +3236,14 @@ fn the_gated_policy_at_random_off_mesh_states_of_two_axis_problems_keeps_the_no_
 /// (−0.306) although a turn loses 0.2 − r(y) = 0.005 there: the policy
 /// turns for the whole session. The honest sup-norm error of Ŵ on the cell
 /// (measured below against the reference) is far smaller than the loss.
+///
+/// With the session residual ledger (ruling B) the claim is provable:
+/// every review adds its residual ρ_k to Σ ρ_k, and once the sum exceeds the
+/// session budget D the policy adds no risk and takes the safe exit
+/// (`decide_exit`), so J ≥ W − (B_W + B_U) − D − (exit shortfall). Without
+/// the ledger the greedy policy falls below W − (B_W + B_U) (printed); with
+/// it, a Monte Carlo evaluation of the same problem stays above the bound.
 #[test]
-#[ignore = "review of 6f191f4/b39e32f: the claimed bound J ≥ W − (B_W + B_U) does not hold; the \
-            policy greedy for an interpolated value loses its one-step residual at every review \
-            (here 1000 reviews), far more than the sup-norm error of the value"]
 fn the_released_policy_keeps_the_no_new_risk_value_within_the_honest_sup_norm_budgets() {
     let model = SlotOnTwoAxes {
         a: 0.8,
@@ -3316,63 +3321,151 @@ fn the_released_policy_keeps_the_no_new_risk_value_within_the_honest_sup_norm_bu
     .unwrap();
     let posts = |id: &str| -> mm_core::Result<bool> { Ok(id == "post_ask") };
     let y = 0.575;
-    let decide = |t: f64, mode: usize| {
-        chosen(
-            &value
-                .decide(
-                    &model,
-                    t,
-                    &State {
-                        mode,
-                        coordinates: vec![x, y],
-                    },
-                    E_REVIEW,
-                    &qvi::Gate {
-                        baseline: "keep",
-                        value_bound: Some(value_bound),
-                        restricted: Some((&restricted, restricted_bound)),
-                        gated: Some(&gated),
-                        increases_risk: &posts,
-                    },
-                )
-                .unwrap(),
-        )
+    let gate = qvi::Gate {
+        baseline: "keep",
+        value_bound: Some(value_bound),
+        restricted: Some((&restricted, restricted_bound)),
+        gated: Some(&gated),
+        increases_risk: &posts,
+    };
+    let at = |mode: usize| State {
+        mode,
+        coordinates: vec![x, y],
+    };
+    let decision =
+        |t: f64, mode: usize| value.decide(&model, t, &at(mode), E_REVIEW, &gate).unwrap();
+    let exit = |t: f64, mode: usize| {
+        value
+            .decide_exit(&model, t, &at(mode), E_REVIEW, &gate)
+            .unwrap()
     };
     let problem = problem_at(y);
+    let reference = problem.solve(E_HORIZON, steps);
     let no_risk_reference = without_post(&problem).solve(E_HORIZON, steps);
     let reviews = (E_HORIZON / E_REVIEW).round() as usize;
-    let table: Vec<Vec<Act>> = (0..reviews)
-        .map(|k| {
-            (0..4)
-                .map(|m| {
-                    let id = decide(k as f64 * E_REVIEW, m);
-                    if let Some(a) = problem.holds[m].iter().position(|h| h.id == id) {
-                        Act::Hold(a)
-                    } else {
-                        Act::Impulse(problem.impulses[m].iter().position(|i| i.id == id).unwrap())
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    let policy = |t: f64, m: usize| {
-        let k = ((t / E_REVIEW + 1e-9).floor() as usize).min(reviews - 1);
-        table[k][m]
+    let act = |m: usize, id: &str| {
+        if let Some(a) = problem.holds[m].iter().position(|h| h.id == id) {
+            Act::Hold(a)
+        } else {
+            Act::Impulse(problem.impulses[m].iter().position(|i| i.id == id).unwrap())
+        }
     };
-    let worth = problem.evaluate(E_HORIZON, steps, &policy).value(0.0, 1);
+    // (greedy action, its residual, exit action, exit shortfall) per
+    // review and mode.
+    let mut greedy = vec![vec![Act::Hold(0); 4]; reviews];
+    let mut residual = vec![vec![0.0_f64; 4]; reviews];
+    let mut leave = vec![vec![Act::Hold(0); 4]; reviews];
+    let mut shortfall: f64 = 0.0;
+    for k in 0..reviews {
+        let t = k as f64 * E_REVIEW;
+        for m in 0..4 {
+            let d = decision(t, m);
+            greedy[k][m] = act(m, &chosen(&d));
+            residual[k][m] = d.residual.unwrap_or(0.0).max(0.0);
+            let e = exit(t, m);
+            leave[k][m] = act(m, &chosen(&e));
+            // W at the latch less what the exit is worth (the close-out law).
+            shortfall = shortfall.max(no_risk_reference.value(t, m) - e.value);
+        }
+    }
+    let greedy_policy = |t: f64, m: usize| {
+        let k = ((t / E_REVIEW + 1e-9).floor() as usize).min(reviews - 1);
+        greedy[k][m]
+    };
+    let worth_greedy = problem
+        .evaluate(E_HORIZON, steps, &greedy_policy)
+        .value(0.0, 1);
+    // The session budget D (test-only): a tenth of the money the greedy
+    // policy loses here.
+    let budget = 0.1 * (no_risk_reference.value(0.0, 1) - worth_greedy).max(0.0);
+    // Monte Carlo of the ledger policy (deterministic xorshift): reviews at
+    // k·E_REVIEW, the review's decision applied at once (impulses chained,
+    // each a decision that adds its residual), exact exponential jumps
+    // between reviews, a jump re-deciding at once with the review's table
+    // (as `Finite::evaluate` does).
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut uniform = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let paths = 4000;
+    let (mut sum, mut square) = (0.0, 0.0);
+    for _ in 0..paths {
+        let (mut m, mut wealth, mut ledger) = (1usize, 0.0_f64, 0.0_f64);
+        for k in 0..reviews {
+            let (start, finish) = (k as f64 * E_REVIEW, (k + 1) as f64 * E_REVIEW);
+            let mut t = start;
+            loop {
+                // Decide (and chain impulses) at t in mode m.
+                let hold = loop {
+                    let a = if ledger > budget {
+                        leave[k][m]
+                    } else {
+                        ledger += residual[k][m];
+                        greedy[k][m]
+                    };
+                    match a {
+                        Act::Impulse(i) => {
+                            let i = &problem.impulses[m][i];
+                            wealth += i.reward;
+                            m = i.to;
+                        }
+                        Act::Hold(h) => break h,
+                    }
+                };
+                let hold = &problem.holds[m][hold];
+                let rate: f64 = hold.jumps.iter().map(|j| j.rate).sum();
+                let wait = if rate > 0.0 {
+                    -uniform().ln() / rate
+                } else {
+                    f64::INFINITY
+                };
+                if t + wait >= finish {
+                    wealth += hold.running * (finish - t);
+                    break;
+                }
+                wealth += hold.running * wait;
+                t += wait;
+                let mut pick = uniform() * rate;
+                let jump = hold
+                    .jumps
+                    .iter()
+                    .find(|j| {
+                        pick -= j.rate;
+                        pick <= 0.0
+                    })
+                    .unwrap_or(hold.jumps.last().unwrap());
+                wealth += jump.reward;
+                m = jump.to;
+            }
+        }
+        wealth += problem.terminal[m];
+        sum += wealth;
+        square += wealth * wealth;
+    }
+    let mean = sum / paths as f64;
+    let error = ((square / paths as f64 - mean * mean).max(0.0) / paths as f64).sqrt();
     // B_U ≤ the same sup-norm error here (Û = Ŵ: nothing is admitted).
     let floor = no_risk_reference.value(0.0, 1) - 2.0 * honest;
     println!(
         "greedy residual: honest sup-norm error {honest:.4}; decisions at t=0: open {} closed {}; \
-         policy from closed {worth:.4}; no-new-risk {:.4}; W − (B_W + B_U) {floor:.4}",
-        decide(0.0, 0),
-        decide(0.0, 1),
-        no_risk_reference.value(0.0, 1)
+         greedy policy from closed {worth_greedy:.4} (below W − (B_W + B_U) = {floor:.4}); \
+         ledger policy with D = {budget:.4}: {mean:.4} ± {error:.4} (Monte Carlo, {paths} \
+         paths); exit shortfall {shortfall:.4}; bound W − (B_W + B_U) − D − shortfall {:.4}; \
+         optimal {:.4}",
+        chosen(&decision(0.0, 0)),
+        chosen(&decision(0.0, 1)),
+        floor - budget - shortfall,
+        reference.value(0.0, 1)
     );
-    assert_ne!(decide(0.0, 0), "post_ask");
+    assert_ne!(chosen(&decision(0.0, 0)), "post_ask");
     assert!(
-        worth >= floor,
-        "the released policy at y = {y} is worth {worth}, below W − (B_W + B_U) = {floor}"
+        mean + 3.0 * error >= floor - budget - shortfall.max(0.0),
+        "the ledger policy at y = {y} is worth {mean} ± {error}, below W − (B_W + B_U) − D − \
+         shortfall = {}",
+        floor - budget - shortfall.max(0.0)
     );
 }
 

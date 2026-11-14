@@ -83,8 +83,8 @@ impl ProtocolBinding {
     }
     pub fn check_state(&self, state: &State) -> Result<()> {
         self.validate()?;
-        if mm_core::joint::controller::fingerprint(&self.contract)?
-            != mm_core::joint::controller::fingerprint(&state.config.contract)?
+        if mm_core::joint::identity::fingerprint(&self.contract)?
+            != mm_core::joint::identity::fingerprint(&state.config.contract)?
         {
             return Err("protocol/core contract mismatch".into());
         }
@@ -118,7 +118,7 @@ impl ProtocolBinding {
     }
     pub fn bind_engine(&self, engine: &mut mm_core::engine::Engine) -> Result<()> {
         self.check_state(engine.state())?;
-        let fingerprint = mm_core::joint::controller::fingerprint(&(
+        let fingerprint = mm_core::joint::identity::fingerprint(&(
             &self.adapter_key,
             self.environment,
             &self.deployment,

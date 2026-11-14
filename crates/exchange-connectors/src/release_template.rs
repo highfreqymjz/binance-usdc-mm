@@ -139,7 +139,10 @@ pub struct TemplateInput {
     pub batch_labels: BTreeMap<String, Option<String>>,
     pub maximum_market_age_ns: u64,
     /// Error inputs; `statistical` and `event_tail` are replaced by their
-    /// computed forms in [`calibrate`].
+    /// computed forms in [`calibrate`]. `residual_reviews`, the reviews a
+    /// session may make, sets the residual budget D (the largest measured
+    /// residual times it); absent, D is unknown and the release adds no
+    /// risk.
     pub errors: ErrorEstimation,
     /// Initial coordinates (bid edge, ask edge, risk) of the flat book.
     pub initial_coordinates: Vec<f64>,
@@ -1159,7 +1162,9 @@ pub(crate) mod tests {
                 "belief_compression": bound("test-only"),
                 "statistical": bound("test-only"),
                 "structural": bound("test-only"),
-                "event_tail": {"computed": "horizon_doubling"}},
+                "event_tail": {"computed": "horizon_doubling"},
+                // Test-only: a session of 1000 reviews (100 s at 0.1 s).
+                "residual_reviews": 1000},
             "initial_coordinates": [0.5, 0.5, 1.0],
             "holdout_fraction": 0.3,
             "statistical_z": 2.0,

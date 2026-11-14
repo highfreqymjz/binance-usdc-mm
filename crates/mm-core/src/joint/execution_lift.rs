@@ -995,7 +995,7 @@ mod tests {
     use crate::joint::{
         belief_qvi::{FlowSpec, Mode, Model, Propagation},
         control::Plan,
-        controller::Identity,
+        identity::Identity,
         parametric::Catalog,
         qvi::{InformationModel, State},
     };

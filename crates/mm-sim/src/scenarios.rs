@@ -865,11 +865,14 @@ mod tests {
         let normal = runs(get("normal"), 3, true);
         let age = |o: &[PathOutcome]| mean(o.iter().map(|x| x.mean_book_age_ns.unwrap()));
         assert!(age(&runs(get("latency_spike"), 3, true)) > age(&normal) + 10e6);
-        assert!(
-            runs(get("outage"), 3, true)
-                .iter()
-                .all(|o| o.network.held_by_outage > 0 && o.network.lost > 0)
-        );
+        // Every public message of the outage window is lost; private and
+        // request messages are held, and a path has some only if its maker
+        // sent a command or was filled inside the window (0 to 2 per path
+        // here: the maker re-quotes on public messages, which the outage
+        // drops), so the hold is asserted over the paths.
+        let outage = runs(get("outage"), 3, true);
+        assert!(outage.iter().all(|o| o.network.lost > 0));
+        assert!(outage.iter().any(|o| o.network.held_by_outage > 0));
         assert!(
             runs(get("public_loss"), 3, true)
                 .iter()

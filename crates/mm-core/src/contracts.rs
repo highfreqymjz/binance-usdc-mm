@@ -5,7 +5,7 @@ use crate::{
     engine::State,
     input::Fact,
     joint::{
-        belief_qvi::Propagation, compile::Program, control::Delivered, controller::Identity,
+        belief_qvi::Propagation, compile::Program, control::Delivered, identity::Identity,
         market::OrderKey, qvi, qvi_runtime::Artifact,
     },
     orders::Pending,
@@ -692,7 +692,7 @@ impl ModelRelease {
     /// domain and this time step.
     fn validate_provenance(&self) -> Result<()> {
         use crate::joint::compile::Estimate;
-        use crate::joint::controller::fingerprint;
+        use crate::joint::identity::fingerprint;
         use crate::joint::qvi::ErrorSource;
         let program = &self.program;
         let model = program.model()?;
@@ -806,7 +806,7 @@ impl ModelRelease {
         self.artifact.validate()?;
         self.support.validate_release(&self.artifact, None)?;
         if self.schema_version != RELEASE_SCHEMA_VERSION
-            || self.artifact_hash != crate::joint::controller::fingerprint(&self.artifact)?
+            || self.artifact_hash != crate::joint::identity::fingerprint(&self.artifact)?
             || self.artifact.contract_hash.is_none()
             || self.maximum_market_age_ns == 0
             || self.prior_evidence_hash.len() != 64
@@ -923,7 +923,7 @@ impl ReleaseBuild {
             schema_version: RELEASE_SCHEMA_VERSION,
             program: self.program,
             errors: self.errors,
-            artifact_hash: crate::joint::controller::fingerprint(&artifact)?,
+            artifact_hash: crate::joint::identity::fingerprint(&artifact)?,
             artifact,
             initial: self.initial,
             prior_evidence_hash: self.prior_evidence_hash,

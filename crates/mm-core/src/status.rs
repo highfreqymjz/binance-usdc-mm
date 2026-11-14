@@ -17,7 +17,7 @@ pub struct Status {
     pub official_mark: Option<crate::facts::OfficialMark>,
     pub sequence: u64,
     pub clock_ns: u64,
-    pub identity: crate::joint::controller::Identity,
+    pub identity: crate::joint::identity::Identity,
     pub position: i64,
     pub equivalent_cash: i128,
     pub marked_wealth: Option<i128>,

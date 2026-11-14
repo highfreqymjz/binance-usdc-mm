@@ -356,6 +356,10 @@ fn path_wealth_equals_an_independent_recomputation() {
                 // Everything was delivered before the last review: rebuild
                 // the account from the strategy's record alone.
                 let (mut position, mut cash, mut fees, mut lots) = (0i64, 0i128, 0i128, 0i64);
+                // Exact fee charges, in 1e-7 atoms: economic cash keeps the
+                // cumulative residual and rounds down once (f24c8f8); the
+                // booked fees are rounded per fill.
+                let mut exact_fees = 0i128;
                 for order in s.orders.values() {
                     assert_eq!(order.lots, 1);
                     let sign = i128::from(order.side.sign());
@@ -363,13 +367,19 @@ fn path_wealth_equals_an_independent_recomputation() {
                     position += i64::from(order.side.sign()) * order.filled;
                     cash -= sign * notional;
                     fees += fee(notional, i128::from(maker_rate));
+                    exact_fees += notional * i128::from(maker_rate);
                     lots += order.filled;
                 }
                 assert_eq!(position, s.position);
                 assert_eq!(o.end_position, position, "{}", scenario.id);
                 assert_eq!(o.filled_lots, lots, "{}", scenario.id);
                 assert_eq!(w.fees, fees, "{}", scenario.id);
-                assert_eq!(w.end_cash, w.start + cash - fees, "{}", scenario.id);
+                assert_eq!(
+                    w.end_cash,
+                    w.start + cash + (-exact_fees).div_euclid(10_000_000),
+                    "{}",
+                    scenario.id
+                );
                 checked_fills += lots;
             }
             let q = i128::from(o.exit_position);
@@ -396,8 +406,16 @@ fn path_wealth_equals_an_independent_recomputation() {
                 scenario.id
             );
             let exact_fee_times_1e7 = w.exit_proceeds.abs() * i128::from(taker_rate);
-            assert!(w.exit_taker_fee * 10_000_000 + q.abs() * 5_000_000 >= exact_fee_times_1e7);
-            assert!(w.exit_taker_fee * 10_000_000 <= exact_fee_times_1e7 + q.abs() * 10_000_000);
+            // The exit fee is the economic cash the closing fees take: the
+            // exact fee E (1e-7 atoms) carried in the cumulative residual and
+            // economic cash rounded down once, floor(C) - floor(C - E), which
+            // lies strictly within one atom of E (f24c8f8).
+            assert!(
+                (w.exit_taker_fee * 10_000_000 - exact_fee_times_1e7).abs() < 10_000_000,
+                "{}: exit fee {} for exact {exact_fee_times_1e7}e-7",
+                scenario.id,
+                w.exit_taker_fee
+            );
         }
     }
     assert!(checked_fills > 50, "{checked_fills} lots checked");
