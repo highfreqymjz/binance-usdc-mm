@@ -737,6 +737,7 @@ pub(crate) mod tests {
                 reference_bin: None,
                 hidden: None,
                 since_change_bin: None,
+                signal_bin: None,
             },
             time_ns: t,
             from_placement_bp: vec![v, v],

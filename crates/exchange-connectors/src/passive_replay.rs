@@ -1024,6 +1024,12 @@ pub struct SamplingOptions {
     /// `reference_bin` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_signal: Option<ReferenceSignal>,
+    /// A local condition of the replayed instrument (own-side touch
+    /// quantity change, recent taker flow) at each decision, by receive
+    /// time and only from events received before the decision, binned
+    /// into `signal_bin` (edges `bins.signal_edges`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_signal: Option<LocalSignal>,
     /// Inventories (base units) whose close by sweeping the recorded book
     /// is measured at every sampling decision with a known official mark
     /// ([`CloseSweep`]): the terminal close table of a release.
@@ -1136,6 +1142,7 @@ fn cell(
     bins: &Bins,
     since_change_ms: Option<u64>,
     reference: Option<f64>,
+    signal: Option<f64>,
 ) -> Option<(CellKey, i64)> {
     let (bid, bq) = book.best_bid()?;
     let (ask, aq) = book.best_ask()?;
@@ -1158,6 +1165,7 @@ fn cell(
             reference_bin: bins.reference_bin(reference),
             hidden: None,
             since_change_bin: bins.since_change_bin(since_change_ms),
+            signal_bin: bins.signal_bin(signal),
         },
         price,
     ))
@@ -1237,6 +1245,7 @@ pub fn sample_feed(
     let mut last_change: Option<u64> = None;
     let mut last_mid: Option<f64> = None;
     let mut track = ReferenceTrack::default();
+    let mut local = LocalTrack::default();
     let mut mark_ticks: Option<f64> = None;
     report.close_sweep = options
         .close_quantities
@@ -1393,6 +1402,20 @@ pub fn sample_feed(
             if mid.is_some() {
                 last_mid = mid;
             }
+            if let Event::Trade {
+                qty: q,
+                taker,
+                snapshot: false,
+                ..
+            } = e.event
+            {
+                local.trade(e.rx, taker, q);
+            }
+            if valid {
+                local.touch(e.rx, feed.book());
+            } else {
+                local.clear_touch();
+            }
             mids.push(e.t, mid);
             resolve(&mut markouts, &mids, e.t, &mut samples, &mut report, false);
             if !valid {
@@ -1462,10 +1485,19 @@ pub fn sample_feed(
                     }
                 }
                 for side in [1i8, -1] {
+                    let signal = options
+                        .local_signal
+                        .and_then(|s| local.signal(s, side, e.rx, qty));
                     for &level in &options.levels {
-                        if let Some((key, price)) =
-                            cell(feed.book(), side, level, &options.bins, since, reference)
-                        {
+                        if let Some((key, price)) = cell(
+                            feed.book(),
+                            side,
+                            level,
+                            &options.bins,
+                            since,
+                            reference,
+                            signal,
+                        ) {
                             for extra in std::iter::once(None)
                                 .chain(options.extra_order_lots.iter().map(|l| Some(*l)))
                             {
@@ -2184,7 +2216,8 @@ impl ScenarioTable {
         maker_fee_millibp: i64,
         margin_millibp: i64,
     ) -> bool {
-        let Some((key, _)) = cell(book, side, 0, &self.bins, since_change_ms, reference) else {
+        let Some((key, _)) = cell(book, side, 0, &self.bins, since_change_ms, reference, None)
+        else {
             return false;
         };
         self.cells
@@ -3224,6 +3257,89 @@ impl ReferenceTrack {
     }
 }
 
+/// A local pre-quote condition of the replayed instrument, from events
+/// received at or before the decision (receive clock, ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalSignal {
+    /// The order side's touch quantity now against `window_ms` ago,
+    /// `q_now / q_then − 1`; NaN (a bin of its own) when that touch price
+    /// changed in the window.
+    TouchQuantityChange { window_ms: u64 },
+    /// Taker volume of the last `window_ms` into the order's side (taker
+    /// sells for a bid, buys for an ask) less the volume the other way,
+    /// in order sizes: positive = flow hitting the order's side.
+    TakerFlow { window_ms: u64 },
+}
+/// History kept for [`LocalSignal`].
+const LOCAL_KEEP_MS: u64 = 5_000;
+/// Receive-time touch states and taker trades of the replayed instrument.
+#[derive(Debug, Clone, Default)]
+pub struct LocalTrack {
+    /// Per side (0 bid, 1 ask): (receive ms, touch price, touch quantity),
+    /// one entry per change.
+    touch: [VecDeque<(u64, i64, f64)>; 2],
+    /// (receive ms, taker side × quantity).
+    trades: VecDeque<(u64, f64)>,
+}
+impl LocalTrack {
+    pub fn trade(&mut self, rx: u64, taker: i8, qty: f64) {
+        self.trades.push_back((rx, f64::from(taker) * qty));
+        while self
+            .trades
+            .front()
+            .is_some_and(|t| rx.saturating_sub(t.0) > LOCAL_KEEP_MS)
+        {
+            self.trades.pop_front();
+        }
+    }
+    pub fn touch(&mut self, rx: u64, book: &Book) {
+        for (i, best) in [book.best_bid(), book.best_ask()].into_iter().enumerate() {
+            let h = &mut self.touch[i];
+            let Some((p, q)) = best else {
+                h.clear();
+                continue;
+            };
+            if h.back().is_none_or(|b| b.1 != p || b.2 != q) {
+                h.push_back((rx, p, q));
+            }
+            // Keep one state at or before the oldest window start.
+            while h.len() > 1 && rx.saturating_sub(h[1].0) > LOCAL_KEEP_MS {
+                h.pop_front();
+            }
+        }
+    }
+    pub fn clear_touch(&mut self) {
+        self.touch = Default::default();
+    }
+    pub fn signal(&self, s: LocalSignal, side: i8, rx: u64, order_qty: f64) -> Option<f64> {
+        match s {
+            LocalSignal::TouchQuantityChange { window_ms } => {
+                let h = &self.touch[usize::from(side < 0)];
+                let (_, p_now, q_now) = *h.back()?;
+                let then_at = rx.checked_sub(window_ms)?;
+                // The history must reach back to the window's start.
+                let i = h.partition_point(|x| x.0 <= then_at);
+                let (_, p_then, q_then) = *h.get(i.checked_sub(1)?)?;
+                if p_then != p_now {
+                    return Some(f64::NAN);
+                }
+                (q_then > 0.0).then(|| q_now / q_then - 1.0)
+            }
+            LocalSignal::TakerFlow { window_ms } => {
+                let from = rx.saturating_sub(window_ms);
+                let net: f64 = self
+                    .trades
+                    .iter()
+                    .filter(|t| t.0 > from && t.0 <= rx)
+                    .map(|t| t.1)
+                    .sum();
+                (order_qty > 0.0).then(|| -f64::from(side) * net / order_qty)
+            }
+        }
+    }
+}
+
 /// Smallest recent `receive − exchange` time of the replayed instrument's
 /// trades (ms, over the last 60 s of receive time): maps a receive time to
 /// the exchange time it was received at, up to the inbound latency.
@@ -3406,6 +3522,55 @@ mod tests {
 
     // The QueueEstimate cases of tools/market-census/tests/test_l2.py, on
     // the port (prices in ticks; rx = t unless stated).
+    // Local signals read only what was received at or before the decision.
+    #[test]
+    fn local_signals_use_the_past_window() {
+        let mut book = Book::default();
+        book.set(1, 100, 10.0);
+        book.set(-1, 101, 5.0);
+        let mut l = LocalTrack::default();
+        l.touch(1_000, &book);
+        book.set(1, 100, 4.0);
+        l.touch(1_300, &book);
+        l.trade(1_350, -1, 2.0);
+        l.trade(1_450, 1, 0.5);
+        let q = LocalSignal::TouchQuantityChange { window_ms: 400 };
+        // Bid at 1 400: 4 against 10 at 1 000.
+        assert!((l.signal(q, 1, 1_400, 1.0).unwrap() + 0.6).abs() < 1e-12);
+        // No history before the window start: unknown.
+        assert_eq!(
+            l.signal(
+                LocalSignal::TouchQuantityChange { window_ms: 2_000 },
+                1,
+                1_400,
+                1.0
+            ),
+            None
+        );
+        // Ask unchanged.
+        assert_eq!(l.signal(q, -1, 1_400, 1.0), Some(0.0));
+        // A moved touch is its own bin.
+        book.set(1, 100, 0.0);
+        book.set(1, 99, 3.0);
+        l.touch(1_500, &book);
+        assert!(l.signal(q, 1, 1_600, 1.0).unwrap().is_nan());
+        let b = Bins {
+            signal_edges: vec![-0.5, 0.5],
+            ..bins()
+        };
+        assert_eq!(b.signal_bin(Some(f64::NAN)), Some(3));
+        assert_eq!(b.signal_bin(Some(-0.6)), Some(0));
+        // Taker sells of 2 hit a bid; the buy of 0.5 (at 1 450) is after 1 400.
+        let f = LocalSignal::TakerFlow { window_ms: 100 };
+        assert_eq!(l.signal(f, 1, 1_400, 2.0), Some(1.0));
+        assert_eq!(l.signal(f, -1, 1_400, 2.0), Some(-1.0));
+        // Over 200 ms both trades count: −(−2 + 0.5) for a bid; over 100 ms
+        // the sell at 1 350 is out.
+        let f2 = LocalSignal::TakerFlow { window_ms: 200 };
+        assert_eq!(l.signal(f2, 1, 1_460, 1.0), Some(1.5));
+        assert_eq!(l.signal(f, 1, 1_460, 1.0), Some(-0.5));
+    }
+
     #[test]
     fn queue_matches_the_python_estimate() {
         let mut q = Queue::new(1, 100, 5.0, 0, 10.0, 2000);
@@ -3546,6 +3711,7 @@ mod tests {
             volume_lots: vec![5.0],
             reference_bp: vec![],
             since_change_ms: vec![],
+            signal_edges: vec![],
         }
     }
     fn sampling() -> SamplingOptions {
@@ -3566,6 +3732,7 @@ mod tests {
             from_ms: None,
             until_ms: None,
             reference_signal: None,
+            local_signal: None,
             close_quantities: vec![],
             close_support_ticks: None,
             extra_order_lots: vec![],
@@ -4121,6 +4288,7 @@ mod tests {
                     reference_bin: None,
                     hidden: None,
                     since_change_bin: Some(2),
+                    signal_bin: None,
                 },
                 time_ns: (start_ms + 500 * i as u64) * 1_000_000,
                 from_placement_bp: vec![*v, *v],
