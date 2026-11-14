@@ -532,6 +532,12 @@ pub struct ErrorEstimation {
     pub statistical: Estimate,
     pub structural: Estimate,
     pub event_tail: Estimate,
+    /// Reviews a session of the release may make (its length over the
+    /// review bound): the residual budget D is the largest greedy residual
+    /// the build measures times this (`Artifact::residual_budget`). Absent,
+    /// D is unknown and the release admits no new risk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_reviews: Option<u64>,
 }
 /// Largest |base − other| over `points` at every slice time of `base`:
 /// [`qvi::largest_value_change`] without the same-model requirement, for a
@@ -1708,6 +1714,7 @@ impl Program {
             statistical: simple(&estimation.statistical),
             structural: simple(&estimation.structural),
             event_tail: simple(&estimation.event_tail),
+            residual_reviews: estimation.residual_reviews,
         };
         let program_hash = compiled.program_hash.clone();
         let named = [
@@ -1886,6 +1893,15 @@ impl Program {
                 .value
                 .error = error;
         }
+        // D, the session residual budget: the largest greedy residual over
+        // the decision-time samples times the declared review count.
+        compiled.artifact.residual_budget = match estimation.residual_reviews {
+            Some(reviews) => compiled
+                .artifact
+                .largest_residual()?
+                .map(|rho| rho * reviews as f64),
+            None => None,
+        };
         compiled.artifact.validate()?;
         Ok(compiled)
     }
@@ -2311,6 +2327,7 @@ impl Program {
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             clock: self.clock.clone(),
+            residual_budget: None,
             identity_cache: std::sync::OnceLock::new(),
             model_hash_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),

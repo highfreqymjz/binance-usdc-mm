@@ -361,6 +361,16 @@ pub struct Artifact {
     /// time axis is the kernel clock in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<Clock>,
+    /// D, the session's budget for the greedy residuals of its reviews, in
+    /// money (ruling B): the engine adds every applied decision's residual
+    /// ρ_k = T(t_k, x_k) − Q̂_T(t_k, x_k, a_k) (`qvi::Decision::residual`,
+    /// positive part) and once Σ ρ_k exceeds D the session takes no new risk
+    /// and leaves by the safe exit (`qvi::ValueFunction::decide_exit`), so
+    /// J ≥ W − (B_W + B_U) − D − exit shortfall. Set by the release build as
+    /// the largest residual it measured times the declared review count;
+    /// `None` (unknown) admits no new risk. Part of the release identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_budget: Option<f64>,
     /// The artifact's identity hash and its model's version, computed once
     /// (an installed artifact is never mutated): every decision used to
     /// serialize and hash the whole artifact and model again, which for a
@@ -459,6 +469,15 @@ impl qvi::InformationModel for Versioned<'_> {
     }
     fn intervention_rank(&self, state: &qvi::State) -> Result<u64> {
         self.model.intervention_rank(state)
+    }
+    fn required_times(&self) -> Result<Vec<f64>> {
+        self.model.required_times()
+    }
+    fn truncated_axes(&self) -> Result<Vec<bool>> {
+        self.model.truncated_axes()
+    }
+    fn exit_value(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
+        self.model.exit_value(time, state)
     }
 }
 impl Artifact {
@@ -727,13 +746,37 @@ impl Artifact {
             .clock
             .as_ref()
             .map_or(delivered.time, |c| c.decision_time);
-        let mut decision = self.value.decide(
-            &model,
-            value_time,
-            &information,
-            self.maximum_review_seconds,
-            &self.gate(&increases_risk),
-        )?;
+        // The session residual ledger (ruling B): beyond D, no new risk and
+        // the safe exit; with D unknown, no new risk.
+        let gate = self.gate(&increases_risk);
+        let mut decision = match self.residual_budget {
+            Some(budget) if state.continuous_residual > budget => self.value.decide_exit(
+                &model,
+                value_time,
+                &information,
+                self.maximum_review_seconds,
+                &gate,
+            )?,
+            Some(_) => self.value.decide(
+                &model,
+                value_time,
+                &information,
+                self.maximum_review_seconds,
+                &gate,
+            )?,
+            None => self.value.decide(
+                &model,
+                value_time,
+                &information,
+                self.maximum_review_seconds,
+                &qvi::Gate {
+                    value_bound: None,
+                    restricted: None,
+                    gated: None,
+                    ..gate
+                },
+            )?,
+        };
         if self.clock.is_some() {
             // Back onto the kernel clock: the review is the same span after
             // the decision.
@@ -812,6 +855,93 @@ impl Artifact {
             },
             None => self.model.plan(mode, id),
         }
+    }
+    /// The largest greedy residual ρ = T − Q̂_T(chosen) the release's gate
+    /// leaves at its decision times (the clock's decision time, or up to
+    /// eight slice times), over every mesh node and every rectangular cell
+    /// centre (where interpolation over-states T most), with the offline
+    /// risk rule. `None` where no sample has a known gate bound. What the
+    /// release build multiplies by the review count into D.
+    pub fn largest_residual(&self) -> Result<Option<f64>> {
+        // The model's own version (not `identity`, which would cache the
+        // artifact identity before the build sets D).
+        let version = qvi::InformationModel::version(&self.model)?;
+        let model = Versioned {
+            model: &self.model,
+            version: &version,
+        };
+        let domain = &self.value.domain;
+        let times: Vec<f64> = match &self.clock {
+            Some(clock) => vec![clock.decision_time],
+            None => {
+                let times: Vec<f64> = self.value.slices[1..].iter().map(|s| s.time).collect();
+                let samples = 8.min(times.len());
+                (0..samples)
+                    .map(|j| {
+                        if samples == 1 {
+                            times[times.len() - 1]
+                        } else {
+                            times[j * (times.len() - 1) / (samples - 1)]
+                        }
+                    })
+                    .collect()
+            }
+        };
+        let mut points = domain.nodes()?;
+        if domain.simplex_prefix == 0 {
+            // Cell centres: every node not on an axis' upper end, moved half
+            // a cell up along every axis.
+            for node in domain.nodes()? {
+                let mut centre = node.clone();
+                let mut inside = true;
+                for (d, axis) in domain.axes.iter().enumerate() {
+                    let x = node.coordinates[d];
+                    match axis.iter().position(|v| *v == x) {
+                        Some(k) if k + 1 < axis.len() => {
+                            centre.coordinates[d] = x + (axis[k + 1] - x) / 2.0
+                        }
+                        _ => inside = false,
+                    }
+                }
+                if inside {
+                    points.push(centre);
+                }
+            }
+        }
+        let pairs = times.len() * points.len();
+        let parts = qvi::split_range(pairs, 128, &|range| {
+            let mut largest: Option<f64> = None;
+            for k in range {
+                let (time, state) = (times[k / points.len()], &points[k % points.len()]);
+                let risk = |id: &str| self.adds_risk_offline(state.mode, id);
+                let decision = match self.value.decide(
+                    &model,
+                    time,
+                    state,
+                    self.maximum_review_seconds,
+                    &self.gate(&risk),
+                ) {
+                    Ok(decision) => decision,
+                    Err(error)
+                        if error.contains("value support")
+                            || error.contains("terminal state")
+                            || error.contains("no admissible") =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(rho) = decision.residual {
+                    largest = Some(largest.map_or(rho, |l: f64| l.max(rho)));
+                }
+            }
+            Ok(largest)
+        })?;
+        Ok(parts
+            .into_iter()
+            .flatten()
+            .reduce(f64::max)
+            .map(|r| r.max(0.0)))
     }
     /// The release's decision gate (what `propose` decides with): the
     /// baseline action, the value budget total and the restricted value
@@ -946,6 +1076,12 @@ impl Artifact {
     }
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        if self
+            .residual_budget
+            .is_some_and(|d| !d.is_finite() || d < 0.0)
+        {
+            return Err("invalid session residual budget".into());
+        }
         if self.model.execution_hash
             != self
                 .execution

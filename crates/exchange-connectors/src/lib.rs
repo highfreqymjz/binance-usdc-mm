@@ -176,6 +176,8 @@ pub mod evidence_report;
 pub mod passive_replay;
 pub mod release_calibration;
 pub mod release_template;
+#[cfg(test)]
+mod perf_probe;
 pub mod sim_replay;
 pub mod training_export;
 
