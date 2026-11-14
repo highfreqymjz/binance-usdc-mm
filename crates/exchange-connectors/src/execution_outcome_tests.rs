@@ -16,7 +16,7 @@ use mm_core::{
     request_budget::CounterSnapshot,
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, atomic::AtomicU8};
 
 pub(crate) const POST: u64 = 7;
 const TIME: TimeRange = TimeRange {
@@ -396,9 +396,12 @@ pub(crate) fn poll(
         binding: b.clone(),
         upper_server_ms: TIME.upper_ms,
         maximum_response_bytes: 1 << 16,
-        permit: Arc::new(AtomicBool::new(false)),
+        handoff: Arc::new(AtomicU8::new(if started {
+            WRITE_STARTED
+        } else {
+            WRITE_PERMITTED
+        })),
         receiver,
-        started: Arc::new(AtomicBool::new(started)),
         finished: false,
         timeout_ns: 1_000_000_000,
     };
@@ -1043,9 +1046,8 @@ fn an_unsent_post_is_rechecked_on_the_latest_book_not_revoked_by_a_frame() {
         binding: b.clone(),
         upper_server_ms: TIME.upper_ms,
         maximum_response_bytes: 1 << 16,
-        permit: Arc::new(AtomicBool::new(true)),
+        handoff: Arc::new(AtomicU8::new(WRITE_PERMITTED)),
         receiver,
-        started: Arc::new(AtomicBool::new(false)),
         finished: false,
         timeout_ns: 1_000,
     };

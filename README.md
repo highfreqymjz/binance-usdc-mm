@@ -6,9 +6,9 @@
 
 目标生产路径：币安 adapter 将原生消息转换为 canonical 事实 → 观测与联合后验 → 固定继续价值下的有限动作比较 → Proposal → 风控、WAL、预算和 fencing → 执行 → 账户账务。
 
-已存在共享内核、币安协议实现、观测反应器、发布工具、恢复和保护路径。当前尚未完成全部工程、Binance 实网和经济验收；具体缺口只维护在 [实施状态](docs/IMPLEMENTATION_STATUS.md)。live `exchange-connectors`、feature-gated `exchange-offline` 和 `mm-sim-replay` 的边界见[运行边界图](docs/RUNTIME_BOUNDARIES.md)。不将提交标题、合成示例或历史 CI 结果视为当前系统完成证据。
+已存在共享内核、币安协议实现、观测反应器、发布工具、恢复和保护路径。默认运行方向是 Binance 真实公开行情上的只读 Shadow；它运行可用的生产状态路径但不提交订单，不能证明真实成交或盈利。当前尚未完成完整生产决策链、全部工程、Binance 实网和经济验收；具体缺口只维护在 [实施状态](docs/IMPLEMENTATION_STATUS.md)。live `exchange-connectors`、feature-gated `exchange-offline`、opt-in `mm-sim-replay` 与归档合成实验的边界见[运行边界图](docs/RUNTIME_BOUNDARIES.md)。不将合成示例或模拟 PnL 视为真实市场或盈利证据。
 
-模型诊断只读消费实时、录制或模拟事件，比较预测与随后可见的结果。录制行情和生成行情都经 Binance decoder、Session、Engine、持久准入及 canonical 私有回报接入同一生产策略；虚拟执行与生成市场的假设、缺失证据见实施状态。
+模型诊断只读消费实时行情或真实录制事件，比较预测与随后可见的结果。录制事件经 Binance decoder、Session 和 Engine 复核当时可见状态；仅公开录制无法重建私有订单生命周期或账户事实。
 
 ## 当前工作区
 
@@ -16,12 +16,12 @@
 |---|---|
 | `crates/exchange-connectors` | 主程序、协议适配、Session、调度、持久发送门、恢复和 watchdog |
 | `crates/mm-core` | 唯一事实内核、精确账务、订单状态机、风控、WAL、联合模型和 QVI |
-| `crates/mm-sim` | 生成市场真值、内部 L3 撮合与精确模拟账务；录制回放、虚拟延迟、队列估计、执行账户和离线经济评价也由此 crate 拥有 |
+| `crates/mm-sim` | 显式启用的真实事件回放、训练导出、校准和录制诊断；旧合成生成/虚拟执行为隔离的 legacy opt-in |
 | `tools/market-census` | 公开行情录制、质量检查和离线研究 |
 | `deploy` | Binance 公开只读采集部署；实盘服务完整交付仍待完成 |
 | `examples` | 明确标注的合成配置与离线样例，不代表账户规则 |
 
-生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`mm-sim`（含 `account-economics`）是离线工具，不是并行实盘策略入口。
+生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`mm-sim-replay` 和 `account-economics` 是离线工具，不是并行实盘策略入口。旧的 `mm-sim` 固定价差/库存敏感基线策略 CLI 已从构建目标移除；简化研究模型尚未全部从离线库和报告代码中清除。
 
 `mm-sim-replay calibrate-release` 只接受通用 `release_calibration::Plan`；Plan 可声明 diffusion、mean-reverting/OU、Hawkes、延迟、观测似然及 adverse-selection 拟合目标。原 quote-edge 专用 OU、MarkPrice diffusion 和 markout 的必要统计计算分别由 mean-reverting、diffusion 与 adverse-selection 目标承接，统一使用同一 Dataset、切分、hash、报告和 `ReleaseBuild`。显式要求拟合但数据无法识别的目标会使校准失败；未声明的参数仍沿用模板值，不能视为已校准。旧 quote-edge 构造器仅留在 `offline-tools + test` 的执行管线夹具，不进入普通库或生产 CLI。正式模型发布仍由 `exchange-offline build-release` 生成、由 `exchange-offline verify-release` 校验并可重建制品。设计 §16.3 要求的完整联合模型、动作条件财富/转移核、继续价值误差证据及时间外验证尚未全部接通或由目标数据证明，当前制品不得据此标为生产完成。
 

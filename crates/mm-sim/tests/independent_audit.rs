@@ -324,7 +324,7 @@ fn path_wealth_equals_an_independent_recomputation() {
         path.funding.clear();
         // Stop early on even scenarios (flat or small exit), late on odd ones.
         let stop_before = if k % 2 == 0 { 6 } else { 1 };
-        let end = path.session_end();
+        let end = path.session_end().unwrap();
         for seed in 0..2u64 {
             let mut s = Recorder {
                 inner: Maker::fixed_spread(1, 5),

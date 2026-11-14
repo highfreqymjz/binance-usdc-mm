@@ -3659,8 +3659,10 @@ mod tests {
         );
     }
 
-    /// Mode 0: no order, `post` (cost 0.01, adds risk) moves to mode 1,
-    /// where a fill at rate 2 earns 1 and returns to mode 0.
+    /// Mode 0: no order, `post` (a small test-only immediate credit, adds
+    /// risk) moves to mode 1, where a fill at rate 2 earns 1 and returns to
+    /// mode 0. The credit keeps `post` valuable even at the terminal layer,
+    /// so the eroded gate can admit it at every future review point.
     struct Post;
     impl InformationModel for Post {
         fn version(&self) -> Result<String> {
@@ -3704,7 +3706,7 @@ mod tests {
                             mode: 1,
                             coordinates: state.coordinates.clone(),
                         },
-                        -0.01,
+                        0.01,
                     )],
                 }]
             } else {
@@ -3721,6 +3723,27 @@ mod tests {
     /// the advantage it tests does not shrink with the review step. Fails
     /// if either bound is dropped (or the gate's ε set to 0), or if the
     /// baseline is "keep for one step" again.
+    fn certify_synthetic_value(value: &mut ValueFunction) {
+        let term = || ErrorTerm {
+            money: 1e-12,
+            source: ErrorSource::Declared {
+                evidence_sha256: "e".repeat(64),
+                description: "test-only synthetic QVI certificate".into(),
+            },
+        };
+        value.error = ErrorBudget {
+            interpolation: Some(term()),
+            time_discretization: Some(term()),
+            state_truncation: Some(term()),
+            action_restriction: Some(term()),
+            belief_compression: Some(term()),
+            statistical: Some(term()),
+            structural: Some(term()),
+            event_tail: Some(term()),
+            online_step: Some(term()),
+        };
+    }
+
     #[test]
     fn the_gate_admits_new_risk_only_beyond_both_error_bounds() {
         let domain = Domain {
@@ -3738,9 +3761,10 @@ mod tests {
             maximum_branches: 4,
             cfl: 0.5,
         };
-        let value = solve(&Post, &domain, &options, None).unwrap();
+        let mut value = solve(&Post, &domain, &options, None).unwrap();
+        certify_synthetic_value(&mut value);
         let admits = |_: &State, id: &str| Ok(id != "post");
-        let restricted = solve(
+        let mut restricted = solve(
             &Restricted {
                 model: &Post,
                 admits: &admits,
@@ -3750,6 +3774,7 @@ mod tests {
             None,
         )
         .unwrap();
+        certify_synthetic_value(&mut restricted);
         let s = State {
             mode: 0,
             coordinates: vec![0.5],
@@ -3758,7 +3783,7 @@ mod tests {
         let risk = |_: &State, id: &str| Ok(id == "post");
         let decide = |step: f64, value_bound: Option<f64>, restricted_bound: Option<f64>| {
             // The gated value is solved with the bound this gate uses.
-            let gated = value_bound
+            let mut gated = value_bound
                 .zip(restricted_bound)
                 .map(|(v, w)| {
                     let model = Gated::new(&Post, &value, &restricted, v + w, step, "keep", &risk)?;
@@ -3766,6 +3791,9 @@ mod tests {
                 })
                 .transpose()
                 .unwrap();
+            if let Some(gated) = gated.as_mut() {
+                certify_synthetic_value(gated);
+            }
             value
                 .decide(
                     &Post,

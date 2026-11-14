@@ -300,6 +300,7 @@ pub fn dispatch(
 /// This keeps model labels tied to pre-batch facts without moving policy into
 /// the transport layer.
 #[cfg(feature = "live-orders")]
+#[allow(clippy::too_many_arguments)] // observer is deliberately call-scoped around one venue receipt
 pub(crate) fn dispatch_with_observer(
     engine: &mut Engine,
     binding: &Binding,
@@ -411,6 +412,7 @@ pub fn dispatch(
 }
 
 #[cfg(not(feature = "live-orders"))]
+#[allow(clippy::too_many_arguments)] // keep the live and disabled transport signatures aligned
 pub(crate) fn dispatch_with_observer(
     engine: &mut Engine,
     binding: &Binding,

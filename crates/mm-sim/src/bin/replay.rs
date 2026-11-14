@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand};
 use exchange_connectors::{execution::Binding, observation_bridge::ModelRelease};
 use mm_core::{engine::Config, joint::adverse_selection::GateTable};
+#[cfg(feature = "legacy-synthetic")]
+use mm_sim::recording::Spec;
 use mm_sim::{
-    passive_replay, production_replay,
-    recording::Spec,
-    release_calibration,
+    passive_replay, production_replay, release_calibration,
     training_export::{self, Hashed},
 };
 use serde::Serialize;
@@ -47,6 +47,7 @@ enum Command {
         #[arg(long)]
         symbol: String,
     },
+    #[cfg(feature = "legacy-synthetic")]
     /// Generate Binance frames and feed them through the same production replay path.
     SimGenerate {
         #[arg(long)]
@@ -286,6 +287,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }),
             )
         }
+        #[cfg(feature = "legacy-synthetic")]
         Command::SimGenerate {
             service: service_path,
             release: release_path,

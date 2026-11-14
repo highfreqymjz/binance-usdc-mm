@@ -149,10 +149,10 @@ impl Session {
         release
             .support
             .validate_release(&release.artifact, Some(&engine.state().config.contract))?;
-        if let Some(active) = &engine.state().continuous {
-            if mm_core::joint::controller::fingerprint(active)? != release.artifact_hash {
-                return Err("resume release differs from WAL model".into());
-            }
+        if let Some(active) = &engine.state().continuous
+            && mm_core::joint::controller::fingerprint(active)? != release.artifact_hash
+        {
+            return Err("resume release differs from WAL model".into());
         }
         self.binding.bind_engine(engine)?;
         if engine.state().continuous.is_none() {
@@ -1250,7 +1250,7 @@ mod health_replay_tests {
 
     const SNAPSHOT: &str =
         r#"{"lastUpdateId":1000,"bids":[["50000.0","1.000"]],"asks":[["50010.0","1.000"]]}"#;
-    const TRADE: &str = r#"{"e":"aggTrade","s":"BTCUSDC","a":1,"p":"50000.0","q":"0.001","T":1612269825817,"m":false}"#;
+    const TRADE: &str = r#"{"e":"aggTrade","s":"BTCUSDC","a":1,"p":"50000.0","q":"0.001","f":1,"l":1,"T":1612269825817,"E":1612269825817,"m":false}"#;
     const TICKER: &str = r#"{"e":"markPriceUpdate","s":"BTCUSDC","p":"50005.0","i":"50005.0","r":"0.00010000","T":1612269825817,"E":1612269825817}"#;
     const MS: u64 = 1_000_000;
 

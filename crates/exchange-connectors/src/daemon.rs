@@ -3072,10 +3072,22 @@ mod execution_timing_tests {
     #[test]
     fn every_stream_request_kind_of_the_venue_needs_a_cost() {
         let dir = tempfile::tempdir().unwrap();
+        let mut e2e = crate::driver_e2e_tests::config(dir.path());
+        let light = e2e
+            .execution
+            .as_mut()
+            .unwrap()
+            .recovery
+            .light
+            .as_mut()
+            .unwrap();
+        light.full_refresh_ms = 9_000;
+        light.full_spacing_ms = 9_000;
+        light.full_valid_ms = 14_000;
         let cases = [
             (demo_execution(), vec!["ws_connect", "ws_message"]),
             (
-                crate::driver_e2e_tests::config(dir.path()),
+                e2e,
                 vec!["ws_connect", "ws_message", "public_read", "listen_key"],
             ),
         ];
@@ -3128,7 +3140,7 @@ mod execution_timing_tests {
         config.ping_interval_ms = 2_000;
         refused(
             &config,
-            &["maximum_cycle_ms (2000)", "ping_interval_ms (2000)"],
+            &["maximum_cycle_ms (1400)", "ping_interval_ms (2000)"],
         );
     }
 
@@ -3169,32 +3181,26 @@ mod execution_timing_tests {
         let mut config = demo_execution();
         config.execution.as_mut().unwrap().lease_ms = 3_000;
         refused(&config, &["lease_ms (3000)", "maximum_admission_ms (1000)"]);
-        // One more millisecond of refresh than the health period allows.
+        // One millisecond beyond the health budget after cycle, ping and
+        // two admission windows: 1101 + 1400 + 500 + 2000 = 5001 ms.
         let mut config = demo_execution();
-        config.execution.as_mut().unwrap().recovery.refresh_ms = 500;
+        config.execution.as_mut().unwrap().recovery.refresh_ms = 1_101;
         refused(
             &config,
             &[
                 "health_ttl_ms (5000)",
-                "refresh_ms (500)",
-                "maximum_cycle_ms (2000)",
+                "refresh_ms (1101)",
+                "maximum_cycle_ms (1400)",
                 "ping_interval_ms (500)",
                 "maximum_admission_ms (1000)",
-                "= 5000",
+                "= 5001",
             ],
         );
-        // The service example's synthetic budget (100 per minute) cannot
-        // carry a recovery cycle every 400 ms.
+        // The venue load budget cannot carry a full Binance recovery cycle
+        // every 400 ms.
         let mut config = demo_execution();
-        config
-            .core
-            .requests
-            .budget
-            .limits
-            .get_mut("account")
-            .unwrap()
-            .capacity = 100;
-        refused(&config, &["refresh_ms (400)", "account (100 per 60000 ms)"]);
+        config.execution.as_mut().unwrap().recovery.refresh_ms = 400;
+        refused(&config, &["binance REQUEST_WEIGHT", "2543, allowed 1800"]);
     }
 
     /// AccountHealth as `auto_recovery` commits it at `commit`: account and
@@ -3278,7 +3284,7 @@ mod execution_timing_tests {
 #[cfg(test)]
 mod stop_tests {
     use super::{ConfigFile, Event, Session};
-    use mm_core::{contracts::SupportDomain, engine::Engine};
+    use mm_core::engine::Engine;
     use std::collections::BTreeMap;
 
     /// Review: no test failed with the clearing flag left on at the start

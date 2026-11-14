@@ -85,6 +85,20 @@ fn fixture_adapter_uses_the_registry_worker_entry_without_network_fallback() {
     );
     assert!(registry.get("binance").is_some());
 }
+
+#[test]
+fn unsupported_venue_identity_is_rejected_before_configuration_side_effects() {
+    // The public venue type is the first boundary: legacy venue identities
+    // must fail deserialization before a daemon can construct a registry,
+    // arm networking, or create either WAL.
+    for venue in ["kraken", "coinbase", "third_protocol"] {
+        let raw = format!(r#"{{"venue":"{venue}"}}"#);
+        assert!(
+            serde_json::from_str::<Venue>(&raw).is_err(),
+            "unsupported venue `{venue}` was accepted"
+        );
+    }
+}
 #[test]
 fn fixture_backpressure_fault_and_identity_are_not_silently_dropped() {
     let mut registry = AdapterRegistry::new();

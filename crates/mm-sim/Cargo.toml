@@ -3,6 +3,14 @@ name = "mm-sim"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
+autobins = false
+
+[features]
+default = []
+# Opt-in real-recording replay and offline diagnostics; never a live dependency.
+offline-replay = []
+# Artificial market generation is retained only for explicit legacy experiments.
+legacy-synthetic = []
 
 [dependencies]
 mm-core = { path = "../mm-core", features = ["offline-model-tools"] }
@@ -18,12 +26,9 @@ rand_chacha = "0.3"
 tempfile = "3"
 
 [[bin]]
-name = "mm-sim"
-path = "src/main.rs"
-
-[[bin]]
 name = "mm-sim-replay"
 path = "src/bin/replay.rs"
+required-features = ["offline-replay"]
 
 [[bin]]
 name = "account-economics"

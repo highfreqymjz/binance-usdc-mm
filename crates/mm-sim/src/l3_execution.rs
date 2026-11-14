@@ -712,6 +712,7 @@ impl L3Execution {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)] // the parameters form one venue fill event
     fn book_fill(
         &mut self,
         at: u64,

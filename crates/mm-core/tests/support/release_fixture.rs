@@ -765,7 +765,9 @@ pub(crate) mod tests {
             evidence_sha256: "e".repeat(64),
             description: "synthetic replay fixture; not venue evidence".into(),
         });
-        with_adverse(program(&input, &fitted(0.5)).unwrap(), -1.0)
+        // A high but explicitly synthetic fill intensity makes at least one
+        // admitted post decision observable in the production replay loop.
+        with_adverse(program(&input, &fitted(100.0)).unwrap(), -1.0)
             .build()
             .unwrap()
     }

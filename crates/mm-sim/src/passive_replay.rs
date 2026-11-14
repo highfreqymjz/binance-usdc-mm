@@ -114,7 +114,7 @@ pub trait Feed {
 }
 
 /// A Binance USD-M recording (`bn` and `bnm` files, see
-/// [`crate::binance_recording`]) through the production decoder
+/// [`exchange_connectors::binance_recording`]) through the production decoder
 /// ([`exchange_connectors::market::MarketAdapter`]: `lastUpdateId`/`U`/`u`/`pu`
 /// continuity, canonical `mm_core::facts::Book`). The replay book is a
 /// copy of the canonical one in ticks (prices) and base units

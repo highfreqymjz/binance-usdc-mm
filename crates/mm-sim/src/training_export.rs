@@ -484,7 +484,7 @@ pub fn replay_l2(
 }
 
 /// Replays a Binance USD-M recording (the `bn` and `bnm` source files of
-/// one recorder run, decompressed) through [`crate::binance_recording`]:
+/// one recorder run, decompressed) through [`exchange_connectors::binance_recording`]:
 /// merged by receive clock, one symbol, depth held until a REST snapshot
 /// (production snapshot discipline), every message verbatim into the
 /// session. A `/public` disconnect is a session disconnect; missed trades

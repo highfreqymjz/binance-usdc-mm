@@ -39,7 +39,7 @@
 //! path, the calibrated path loss limit and the stress scenarios do. With
 //! fewer than two samples, or zero sample variance (which means duplicated
 //! paths, not certainty), no conclusion is drawn. Several bounds read together need a family-wise
-//! level (see `experiment::per_test_alpha`).
+//! level (using the conservative correction chosen by the caller).
 
 use mm_core::Result;
 use serde::{Deserialize, Serialize};
@@ -446,17 +446,12 @@ mod tests {
     #[test]
     fn size_at_the_family_level_needs_many_paths() {
         let alpha = 0.05 / 187.0;
+        const PATHS: usize = 200;
         let few = size(40, alpha, 120_000, 11, left_skewed);
         assert!(few > 2.0 * alpha, "n = 40: {few} vs {alpha}");
-        let many = size(
-            crate::experiment::DEFAULT_PATHS,
-            alpha,
-            300_000,
-            12,
-            left_skewed,
-        );
+        let many = size(PATHS, alpha, 300_000, 12, left_skewed);
         assert!(many < 1.6 * alpha, "n = 200: {many} vs {alpha}");
-        const { assert!(crate::experiment::DEFAULT_PATHS >= 200) };
+        const { assert!(PATHS >= 200) };
     }
 
     /// Rare large losses: each path gains 1 with probability 0.95 and

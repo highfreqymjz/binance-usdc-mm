@@ -29,29 +29,33 @@ remain on the live path. They are not removed or feature-gated.
 
 ## Explicit offline feature
 
-The connector `offline-tools` feature now exposes Binance recording
-decoding, evidence inspection, WAL benchmarking, and release artifact
-verification needed by offline consumers. Replay, markout, training-export, and calibration workflows live
-in `mm-sim`; that crate reuses connector decoding and `Session` interfaces.
+The connector `offline-tools` feature exposes Binance recording decoding,
+evidence inspection, WAL benchmarking, and release artifact verification.
+Recorded event replay and offline diagnostics live behind the explicit
+`mm-sim/offline-replay` feature. Artificial-market generation and the
+standalone simulated-market runner require the separate
+`mm-sim/legacy-synthetic` feature. Neither feature is part of the default
+workspace target or deployment package.
 
 | Entry/module | Callers and purpose | Classification |
 | --- | --- | --- |
-| `mm-sim-replay markout-estimate/markout-validate/paired-baseline` → `mm_sim::passive_replay` | Hypothetical passive-order fills, costs, and diagnostics on recorded feeds | KEEP_OFFLINE in `mm-sim` |
+| `mm-sim-replay markout-estimate/markout-validate/paired-baseline` → `mm_sim::passive_replay` | Counterfactual passive-order fills, costs, and diagnostics on recorded feeds | OPT_IN_OFFLINE; not execution or PnL evidence |
 | `mm-sim-replay calibrate-release` → `mm_sim::release_calibration` | Fit canonical `ReleaseBuild` inputs from exported records | KEEP_OFFLINE in `mm-sim`; shared mathematics remains in Core |
 | `mm-sim-replay export-training` → `mm_sim::training_export` + connector `Session` / `binance_recording` | Replay through production Session and export observed batches | KEEP_OFFLINE in `mm-sim`; recording decoder remains in connector |
-| `mm-sim-replay` → `production_replay::run` | Captured L2 data, production `Session` / `Engine`, and the bounded L2 counterfactual venue | KEEP_OFFLINE |
-| `mm-sim-replay` → `production_replay::run_generated` | Generated Binance public facts feed the production `Session` / `Engine`; commands reach an L3 venue whose public depth changes and delayed canonical reports return to Core | KEEP_OFFLINE |
+| `mm-sim-replay` → `production_replay::run` | Captured L2 data through production `Session` / `Engine`; virtual execution remains explicitly counterfactual | OPT_IN_OFFLINE replay/diagnostics |
+| `mm-sim-replay sim-generate` → `production_replay::run_generated` | Artificial Binance-shaped facts plus an L3 virtual venue | LEGACY_SYNTHETIC; explicit feature required |
 | `WalVerify`, `WalCheckpoint`, `EvidenceReport`, `WalBench` | Offline WAL validation/checkpointing, evidence inspection, and storage benchmark | KEEP_OFFLINE |
 | `exchange-offline` binary | `src/bin/offline.rs` delegates to the connector CLI with `offline-tools`; exposes gated release, WAL, evidence, and storage operations | KEEP_OFFLINE for connector operations |
 | `account-economics` binary | `mm-sim/src/bin/account_economics.rs`; bounded file-in/file-out economic evaluation, does not call connector APIs | KEEP_OFFLINE in `mm-sim` |
 | `core-model` binary | `mm-core/src/bin/core-model.rs`; requires `mm-core/offline-model-tools`, used for offline model compilation diagnostics and research jobs | KEEP_OFFLINE |
 | `core-kernel` binary | `mm-core/src/bin/core-kernel.rs`; requires `mm-core/offline-model-tools`, normalized-frame/WAL command-line harness | KEEP_OFFLINE |
 | `mm-core::joint::{fitting,observed_training,observable,smdp,job}` and QVI solve/release build APIs | gated by `offline-model-tools`; no live connector caller | KEEP_OFFLINE |
-| `mm-sim`, `mm-sim-replay` binaries | `mm-sim` simulation and shared production-kernel replay CLIs; `mm-sim` enables connector `offline-tools` | KEEP_OFFLINE |
-| `mm-sim::runner` and `mm-sim::strategy` | Standalone L3 baseline/reference experiments (`NoTrade`, fixed maker rules) with their own delivered-information view; not called by `production_replay` and not an alternate production Core/FSM | KEEP_OFFLINE_BASELINE |
+| `mm-sim` binary | Standalone artificial-market runner | LEGACY_SYNTHETIC; explicit feature required |
+| `mm-sim-replay` binary | Recorded-data replay and offline diagnostics; `offline-replay` feature | OPT_IN_OFFLINE |
+| `mm-sim::runner` and `mm-sim::strategy` | Standalone L3 baseline/reference experiments (`NoTrade`, fixed maker rules) | LEGACY_SYNTHETIC; not production or economic evidence |
 | `mm_sim::passive_replay::BinanceFeed` | Hypothetical queue and markout analysis over the shared Binance recording reader and production market adapter | KEEP_OFFLINE in `mm-sim`; retain connector decoder and adapter |
 | `market_replay` example | Capture-format per-event Session/observation diagnostics; public-only live mode is short-duration and read-only | KEEP_OFFLINE_DIAGNOSTIC |
-| `mm-sim::book` and `mm-sim::recorded` | Independent simulated world, matching, latency, and account oracle | KEEP_OFFLINE; intentionally independent |
+| `mm-sim::book` and `mm-sim::recorded` | Independent simulated matching, latency, and account oracle | LEGACY_SYNTHETIC; isolated from default runtime |
 | `tools/market-census/l2book.py` | Standalone recording quality/rebuild tool used by `record_l2.py` and `replay_check.py` | KEEP_OFFLINE |
 
 The passive replay book is a research view over canonical session-decoded
@@ -120,8 +124,8 @@ recovery snapshot is simulator evidence, not live account evidence.
 ## Source-size accounting
 
 At baseline `efcc513`, `exchange-connectors` had a normal dependency on
-`mm-sim`. At this snapshot, `mm-sim/src` contains 29 Rust files and
-20,320 physical lines, including tests and its standalone offline CLI targets; none
+`mm-sim`. At the 2026-11-14 working-tree snapshot, `mm-sim/src` contains 22 Rust files and
+19,365 physical lines, including tests and opt-in offline targets; none
 are in the default connector dependency graph. The three connector modules
 behind `offline-tools` contain 1,918 physical Rust lines. These are separate
 directory counts, not a claim that they account for every source line excluded
@@ -140,9 +144,9 @@ Order transport is additionally feature-gated. `exchange-connectors` enables
 `live-orders` by default for production builds. The `mm-sim` dependency sets
 `default-features = false`, so its connector instance does not compile the
 synchronous sender or asynchronous socket handoff; the shared dispatch
-contracts return an explicit disabled error in that build. The simulation
-dependency graph check is `cargo tree -p mm-sim -e features --no-default-features`;
-it should list `offline-tools` without `live-orders`.
+contracts return an explicit disabled error in that build. The recorded replay
+graph check is `cargo tree -p mm-sim --features offline-replay -e features`;
+generated replay additionally requires `--features offline-replay,legacy-synthetic`.
 
 Offline model fitting, observed-training scoring, finite reference solvers,
 and research jobs use `mm-core/offline-model-tools`. The live connector depends

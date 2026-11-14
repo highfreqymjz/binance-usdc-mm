@@ -200,7 +200,28 @@ fn post(side: i8, price: i64, lots: i64) -> Action {
 #[test]
 fn a_passive_reduce_pays_its_own_leg_not_a_round_trip() {
     for maker in [0, 2_000, -500] {
-        let s = gated(maker, 2);
+        let mut s = gated(maker, 2);
+        s.config.fee_gate.adverse_selection = Some(crate::joint::adverse_selection::GateTable {
+            estimate_sha256: "a".repeat(64),
+            bins: crate::joint::adverse_selection::GateBins {
+                imbalance_permille: vec![],
+                spread_cap: 10,
+            },
+            cells: [-1, 1]
+                .into_iter()
+                .flat_map(|side| {
+                    (1..=10).map(
+                        move |spread_ticks| crate::joint::adverse_selection::GateCell {
+                            side,
+                            level_ticks: 0,
+                            spread_ticks,
+                            imbalance_bin: 0,
+                            lower_millibp: 0,
+                        },
+                    )
+                })
+                .collect(),
+        });
         s.fee_gate(&post(-1, 200_001, 2))
             .unwrap_or_else(|e| panic!("maker {maker}: {e}"));
         // Bigger than the inventory: may open a short, round-trip gate,
