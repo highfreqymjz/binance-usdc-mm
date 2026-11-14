@@ -1849,14 +1849,6 @@ fn deliver_l3_reports(
     commands: &mut BTreeMap<String, u64>,
     until: u64,
 ) -> Result<()> {
-    let symbol = state
-        .engine
-        .state()
-        .config
-        .contract
-        .identity
-        .instrument
-        .clone();
     for (at, report) in execution.due(until) {
         let now = clock.at(at)?;
         match report {
@@ -1888,15 +1880,15 @@ fn deliver_l3_reports(
                 let Report::Receipt(receipt) = report else {
                     unreachable!()
                 };
-                let evidence_hash = hash(receipt.evidence.as_bytes());
-                if receipt.accepted
-                    && confirmable_l3_receipt(state, receipt.command_id, &receipt, now)?
-                {
-                    // The simulated venue answers the same production order
-                    // status query and parser used after an uncertain write.
-                } else {
-                    state.private_frame(now, vec![Fact::Receipt(receipt)])?;
+                if !receipt.accepted {
+                    return Err(
+                        "L3 command rejection must arrive as a Binance REST response".into(),
+                    );
                 }
+                let evidence_hash = hash(receipt.evidence.as_bytes());
+                // The simulated venue answers the same production order
+                // status query and parser used after an uncertain write.
+                confirmable_l3_receipt(state, receipt.command_id, &receipt, now)?;
                 reconcile_l3(state, execution, world, now, evidence_hash)?;
             }
             Report::Timeout { command_id } => {
@@ -1935,8 +1927,10 @@ fn deliver_l3_reports(
                     reconcile_l3(state, execution, world, now, evidence_hash)?;
                 }
             }
-            report @ Report::Fill { .. } => {
-                state.private_frame(now, vec![report_fact(symbol.clone(), report)?])?;
+            Report::Fill { .. } => {
+                return Err(
+                    "L3 execution returned an L2 fill without Binance private evidence".into(),
+                );
             }
         }
         clock.tick()?;
@@ -2033,7 +2027,7 @@ fn confirmable_l3_receipt(
     command_id: u64,
     receipt: &mm_core::engine::Receipt,
     now: u64,
-) -> Result<bool> {
+) -> Result<()> {
     let intent = state
         .engine
         .state()
@@ -2111,7 +2105,7 @@ fn confirmable_l3_receipt(
     state
         .session
         .confirm_order(&mut state.engine, command_id, &bytes, now, now)?;
-    Ok(true)
+    Ok(())
 }
 
 fn scaled_decimal(value: i128, decimals: u8) -> Result<String> {
