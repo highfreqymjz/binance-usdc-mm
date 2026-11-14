@@ -1279,7 +1279,11 @@ mod tests {
             &scratch,
         )
         .unwrap();
-        assert!(report.simulation.public_records > 1);
+        assert!(
+            report.generator.events > 1 && report.generator.public_frames > 1,
+            "generated recording must contain multiple exogenous market events: {:?}",
+            report.generator
+        );
         let live = report
             .simulation
             .runs
