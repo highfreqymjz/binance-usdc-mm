@@ -1134,6 +1134,24 @@ fn e2e_dense_market_frames_do_not_starve_deadman_renewals_unverified_live() {
 /// The bid of the synthetic release: 199 ticks of 0.5 = 99.5, the touch.
 const BID_TICKS: i64 = 199;
 
+/// The double for runs that must quote: its book and mark are set to a
+/// state where the synthetic posting release's gate admits the bid (test
+/// only, says nothing about a market). The release's quote edges are the
+/// distance of each touch from the mark; its gate admits a post only at
+/// the top of its three-point edge mesh, 4 ticks on both sides (2 of its
+/// 5400 states, `venue_double::release` tests). So the bid stays at 99.5
+/// (BID_TICKS), the mark is 4 ticks above it (101.5) and the ask 4 ticks
+/// above the mark (103.5). The gate and its bound are unchanged.
+pub(crate) fn posting_venue() -> Arc<Binance> {
+    let venue = Binance::start(INITIAL_WALLET);
+    {
+        let mut s = venue.state.lock().unwrap();
+        s.mark = s.bid + 20;
+        s.ask = s.mark + 20;
+    }
+    venue
+}
+
 /// `quoting_config` whose bid is `lots` lots.
 pub(crate) fn quoting_config_lots(dir: &Path, price: i64, lots: i64) -> ConfigFile {
     let mut config = quoting_config(dir, price);
@@ -2099,7 +2117,7 @@ fn quoting_run(
 ) -> Run {
     for attempt in 1..=4 {
         let dir = tempfile::tempdir().unwrap();
-        let venue = Binance::start(INITIAL_WALLET);
+        let venue = posting_venue();
         venue.quiet_bursts(200);
         setup(&venue);
         let mut config = quoting_config_lots(dir.path(), BID_TICKS, lots);
@@ -3127,7 +3145,7 @@ fn e2e_fault_listen_key_keepalive_failure_reconnects_with_a_new_key_unverified_l
 #[test]
 fn e2e_dense_frames_do_not_revoke_a_decided_bid_unverified_live() {
     let dir = tempfile::tempdir().unwrap();
-    let venue = Binance::start(INITIAL_WALLET);
+    let venue = posting_venue();
     let config = quoting_config(dir.path(), BID_TICKS);
     let mut run = Run::start(venue, dir, config);
     run.wait_with("the bid or its revocation", |run| {
@@ -3155,7 +3173,7 @@ fn e2e_dense_frames_do_not_revoke_a_decided_bid_unverified_live() {
 fn e2e_quotes_reach_the_venue_under_a_frame_every_10_ms_unverified_live() {
     for attempt in 1..=3 {
         let dir = tempfile::tempdir().unwrap();
-        let venue = Binance::start(INITIAL_WALLET);
+        let venue = posting_venue();
         venue.state.lock().unwrap().depth_every_ms = 10;
         let config = quoting_config(dir.path(), BID_TICKS);
         let mut run = Run::start(venue, dir, config);

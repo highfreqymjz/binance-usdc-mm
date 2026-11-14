@@ -82,7 +82,7 @@ fn bench_replay_recorded_arrivals_unverified_live() {
     };
     let span_ns = offsets.last().copied().unwrap_or(30_000_000_000);
     let dir = tempfile::tempdir().unwrap();
-    let venue = Binance::start(INITIAL_WALLET);
+    let venue = posting_venue();
     let config = quoting_config(dir.path(), BID_TICKS);
     let mut run = Run::start(venue, dir, config);
     run.wait_runlog("recovery_completed", 1);
