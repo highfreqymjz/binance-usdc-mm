@@ -742,8 +742,6 @@ fn complete_batch_signature_retains_multiplicity_without_mark_fallback() {
         price_atoms: 9,
         receive_ns: 1,
     });
-    let b = binding(Venue::Binance);
-    let state = State::new(config(&b)).unwrap();
     assert_eq!(
         mm_core::contracts::batch_signature(&[mark.clone(), reference]),
         "mark+reference"
