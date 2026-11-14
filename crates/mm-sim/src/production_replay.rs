@@ -766,8 +766,18 @@ pub struct Paired {
     pub by_block_length: BTreeMap<usize, Option<(f64, f64)>>,
 }
 
+/// Interpretation boundary for results; public-only queue simulations are
+/// never reported as reproductions of an account's original execution.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayProvenance {
+    RecordedPublicCounterfactual,
+    GeneratedSyntheticMarket,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report_ {
+    pub provenance: ReplayProvenance,
     pub options: Options,
     pub release_artifact_hash: Option<String>,
     pub seconds_replayed: f64,
@@ -1154,6 +1164,7 @@ pub fn run(
         }
     }
     Ok(Report_ {
+        provenance: ReplayProvenance::RecordedPublicCounterfactual,
         options,
         release_artifact_hash: release.as_ref().map(|r| r.artifact_hash.clone()),
         seconds_replayed: (last_t - start) as f64 * 1e-9,
@@ -1852,6 +1863,7 @@ pub fn run_generated(
         ..Default::default()
     };
     let simulation = Report_ {
+        provenance: ReplayProvenance::GeneratedSyntheticMarket,
         options: options.clone(),
         release_artifact_hash: Some(release_sha256),
         seconds_replayed: (end_ns - start_ns) as f64 * 1e-9,
