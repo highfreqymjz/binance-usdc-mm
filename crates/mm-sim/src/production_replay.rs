@@ -399,7 +399,10 @@ impl ReleaseState {
         Ok(())
     }
     fn private_frame(&mut self, now: u64, facts: Vec<Fact>) -> Result<u64> {
-        self.private_sequence += 1;
+        self.private_sequence = self
+            .private_sequence
+            .checked_add(1)
+            .ok_or("simulated private sequence overflow")?;
         let frame = Frame {
             run_id: self.session.binding.deployment.clone(),
             identity: self.session.binding.contract.identity.clone(),
@@ -422,7 +425,12 @@ impl ReleaseState {
     }
     fn health(&mut self, now: u64) -> Result<()> {
         let state = self.engine.state();
-        let ttl = state.config.safety_policy.health_ttl_ms * 1_000_000;
+        let ttl = state
+            .config
+            .safety_policy
+            .health_ttl_ms
+            .checked_mul(1_000_000)
+            .ok_or("simulated account health TTL overflow")?;
         let mark = state
             .official_mark
             .as_ref()
@@ -432,8 +440,13 @@ impl ReleaseState {
             .ledger
             .trading_wealth(mark, state.config.contract.money_decimals)?;
         let equity = wealth.max(0);
-        self.facts_version += 1;
-        let until = now + ttl;
+        self.facts_version = self
+            .facts_version
+            .checked_add(1)
+            .ok_or("simulated account facts version overflow")?;
+        let until = now
+            .checked_add(ttl)
+            .ok_or("simulated account health deadline overflow")?;
         let health = AccountHealth {
             observed_ns: now,
             valid_until_ns: until,
