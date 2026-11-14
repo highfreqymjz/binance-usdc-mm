@@ -573,7 +573,9 @@ pub fn liquidation(
     } else {
         book.bids.iter().rev().map(|(p, q)| (*p, *q)).collect()
     };
-    let mut left = position.abs();
+    let mut left = position
+        .checked_abs()
+        .ok_or("simulated position magnitude overflow")?;
     let mut cash = 0i128;
     for (p, q) in levels {
         let take = left.min(q);
@@ -585,7 +587,13 @@ pub fn liquidation(
         let notional = contract.notional(ticks, lots)?;
         let (fee, residual) = rate_amount(notional, taker, contract.money_decimals)?;
         let rounded_fee = if residual > 0 { fee + 1 } else { fee };
-        cash += -i128::from(side) * notional - rounded_fee;
+        let proceeds = i128::from(-side)
+            .checked_mul(notional)
+            .and_then(|value| value.checked_sub(rounded_fee))
+            .ok_or("simulated close proceeds overflow")?;
+        cash = cash
+            .checked_add(proceeds)
+            .ok_or("simulated close cash overflow")?;
         left -= take;
         if left == 0 {
             return Ok(Some(cash));
