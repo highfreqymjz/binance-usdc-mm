@@ -370,6 +370,11 @@ pub struct Artifact {
     /// `None` (unknown) admits no new risk. Part of the release identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual_budget: Option<f64>,
+    /// Mesh nodes whose decision is not identified (see
+    /// `compile::Identification`), increasing. A decision whose
+    /// interpolation stencil touches one adds no new risk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unidentified: Vec<usize>,
     /// The artifact's identity hash and its model's version, computed once
     /// (an installed artifact is never mutated): every decision used to
     /// serialize and hash the whole artifact and model again, which for a
@@ -743,7 +748,7 @@ impl Artifact {
             .map_or(delivered.time, |c| c.decision_time);
         // The session residual ledger (ruling B): beyond D, no new risk and
         // the safe exit; with D unknown, no new risk.
-        let gate = self.gate(&increases_risk);
+        let gate = self.decision_gate(&increases_risk, &information)?;
         let mut decision = match self.residual_budget {
             Some(budget) if state.continuous_residual > budget => self.value.decide_exit(
                 &model,
@@ -909,23 +914,22 @@ impl Artifact {
             for k in range {
                 let (time, state) = (times[k / points.len()], &points[k % points.len()]);
                 let risk = |id: &str| self.adds_risk_offline(state.mode, id);
-                let decision = match self.value.decide(
-                    &model,
-                    time,
-                    state,
-                    self.maximum_review_seconds,
-                    &self.gate(&risk),
-                ) {
-                    Ok(decision) => decision,
-                    Err(error)
-                        if error.contains("value support")
-                            || error.contains("terminal state")
-                            || error.contains("no admissible") =>
+                let gate = self.decision_gate(&risk, state)?;
+                let decision =
+                    match self
+                        .value
+                        .decide(&model, time, state, self.maximum_review_seconds, &gate)
                     {
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
+                        Ok(decision) => decision,
+                        Err(error)
+                            if error.contains("value support")
+                                || error.contains("terminal state")
+                                || error.contains("no admissible") =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                 if let Some(rho) = decision.residual {
                     largest = Some(largest.map_or(rho, |l: f64| l.max(rho)));
                 }
@@ -941,6 +945,28 @@ impl Artifact {
     /// The release's decision gate (what `propose` decides with): the
     /// baseline action, the value budget total and the restricted value
     /// with its budget total.
+    /// [`Artifact::gate`] at `information`: where an interpolation stencil
+    /// node of the state is unidentified (design 6.4: the queue-position
+    /// bounds disagree on the best action), the value bound is unknown, so
+    /// no new risk is admitted and the baseline is kept.
+    pub fn decision_gate<'a>(
+        &'a self,
+        increases_risk: &'a dyn Fn(&str) -> Result<bool>,
+        information: &qvi::State,
+    ) -> Result<qvi::Gate<'a>> {
+        let mut gate = self.gate(increases_risk);
+        if !self.unidentified.is_empty()
+            && self
+                .value
+                .domain
+                .weights(information)?
+                .iter()
+                .any(|(node, _)| self.unidentified.binary_search(node).is_ok())
+        {
+            gate.value_bound = None;
+        }
+        Ok(gate)
+    }
     pub fn gate<'a>(&'a self, increases_risk: &'a dyn Fn(&str) -> Result<bool>) -> qvi::Gate<'a> {
         let value_bound = self.value.error.total();
         let restricted = self
@@ -1092,6 +1118,14 @@ impl Artifact {
             .is_some_and(|h| h.len() != 64 || !h.bytes().all(|v| v.is_ascii_hexdigit()))
         {
             return Err("invalid artifact money-contract identity".into());
+        }
+        if self.unidentified.windows(2).any(|w| w[1] <= w[0])
+            || self
+                .unidentified
+                .last()
+                .is_some_and(|n| *n >= self.value.domain.size().unwrap_or(0))
+        {
+            return Err("unidentified nodes not increasing or outside the mesh".into());
         }
         // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
         self.value.error.validate()?;

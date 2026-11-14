@@ -151,6 +151,7 @@ fn release_declaring(program: &Program, money: f64) -> Released {
             structural: Estimate::Declared(declared()),
             event_tail: Estimate::Declared(declared()),
             residual_reviews: None,
+            identification: None,
         },
     )
     .unwrap();

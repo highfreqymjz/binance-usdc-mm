@@ -125,6 +125,12 @@ pub struct AdverseSelectionTarget {
 #[serde(deny_unknown_fields)]
 pub struct AdverseSelectionPlan {
     pub resets: Vec<AdverseSelectionTarget>,
+    /// The markout horizon (seconds, one of the estimate's) the
+    /// displacement is read at: the sample-weighted mean over the side's
+    /// gate cells of their lower bounds at that horizon. Absent: the
+    /// most adverse bounded cell over every horizon (the old rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_s: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdverseSelectionApplied {
@@ -416,7 +422,24 @@ pub fn adverse_selection_resets(
             .filter(|c| c.key.side == t.side && c.key.level_ticks == t.level_ticks)
             .collect();
         let bounded: Vec<f64> = cells.iter().filter_map(|c| c.worst_lower_bp()).collect();
-        let displacement_bp = bounded.iter().copied().reduce(f64::min).ok_or_else(|| {
+        let at = |c: &mm_core::joint::adverse_selection::CellEstimate, h: f64| {
+            c.horizons
+                .iter()
+                .find(|x| (x.horizon_s - h).abs() < 1e-9)
+                .and_then(|x| x.lower_bp)
+                .map(|l| (l, c.samples as f64))
+        };
+        let displacement_bp = match plan.horizon_s {
+            Some(h) => {
+                let (sum, weight) = cells
+                    .iter()
+                    .filter_map(|c| at(c, h))
+                    .fold((0.0, 0.0), |(s, w), (l, n)| (s + l * n, w + n));
+                (weight > 0.0).then(|| sum / weight)
+            }
+            None => bounded.iter().copied().reduce(f64::min),
+        }
+        .ok_or_else(|| {
             format!(
                 "adverse selection estimate has no bounded cell for side {} level {}",
                 t.side, t.level_ticks
@@ -762,6 +785,7 @@ pub(crate) mod tests {
                 side: 1,
                 level_ticks: 0,
             }],
+            horizon_s: None,
         };
         let (adverse, applied) = adverse_selection_resets(&plan, &bytes).unwrap();
         assert_eq!(
@@ -1269,6 +1293,7 @@ mod terminal_tests {
             .map(|(i, c)| CloseCost {
                 lots: i as i64 + 1,
                 ticks_per_lot: *c,
+                taker_share: 1.0,
             })
             .collect()
     }

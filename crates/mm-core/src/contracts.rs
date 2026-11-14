@@ -710,6 +710,12 @@ impl ModelRelease {
             || program.expires_ns != artifact.expires_ns
             || program.maximum_review_seconds != artifact.maximum_review_seconds
             || program.clock != artifact.clock
+            || artifact.unidentified
+                != self
+                    .errors
+                    .identification
+                    .as_ref()
+                    .map_or_else(Vec::new, |i| i.unidentified_nodes.clone())
             || program
                 .adverse_selection
                 .as_ref()

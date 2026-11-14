@@ -199,7 +199,7 @@ impl EdgeAccounting {
             .iter()
             .find(|c| c.lots.unsigned_abs() == lots)
             .ok_or_else(|| format!("no close cost for an inventory of {lots} lots"))?;
-        Ok(lots as f64 * (c.ticks_per_lot + taker * self.maximum_mark_ticks))
+        Ok(lots as f64 * (c.ticks_per_lot + c.taker_share * taker * self.maximum_mark_ticks))
     }
     fn validate(&self) -> Result<()> {
         let (low, high) = (self.minimum_mark_ticks, self.maximum_mark_ticks);
@@ -217,10 +217,12 @@ impl EdgeAccounting {
         if !(low.is_finite() && high.is_finite() && low > 0.0 && high >= low)
             || !self.drift_bound_ticks_per_second.is_finite()
             || self.drift_bound_ticks_per_second < 0.0
-            || self
-                .close_ticks
-                .iter()
-                .any(|c| c.lots <= 0 || !c.ticks_per_lot.is_finite() || c.ticks_per_lot < 0.0)
+            || self.close_ticks.iter().any(|c| {
+                c.lots <= 0
+                    || !c.ticks_per_lot.is_finite()
+                    || c.ticks_per_lot < 0.0
+                    || !(0.0..=1.0).contains(&c.taker_share)
+            })
             || self
                 .close_ticks
                 .windows(2)
@@ -242,13 +244,20 @@ impl EdgeAccounting {
         Ok(())
     }
 }
-/// `ticks_per_lot` of sweeping `lots` from the mark (see
-/// [`EdgeAccounting`]).
+/// The close of `lots` against the mark (see [`EdgeAccounting`]):
+/// `ticks_per_lot` of price cost, and the share `taker_share` of the
+/// close paid at the taker fee (1 for a sweep; for a passive exit the
+/// probability that it times out and falls back to a sweep).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloseCost {
     pub lots: i64,
     pub ticks_per_lot: f64,
+    #[serde(default = "one")]
+    pub taker_share: f64,
+}
+fn one() -> f64 {
+    1.0
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -538,6 +547,20 @@ pub struct ErrorEstimation {
     /// D is unknown and the release admits no new risk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual_reviews: Option<u64>,
+    /// States whose released decision is not identified (design 6.4): the
+    /// optimal action differs between the queue-position bounds (Front and
+    /// Back solves of the same grid). Online, a state whose interpolation
+    /// stencil touches one of them takes no new risk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification: Option<Identification>,
+}
+/// Unidentified mesh nodes (`Domain` node index) and the evidence file
+/// they come from (`compare-queue-bounds`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identification {
+    pub unidentified_nodes: Vec<usize>,
+    pub evidence_sha256: String,
 }
 /// Largest |base − other| over `points` at every slice time of `base`:
 /// [`qvi::largest_value_change`] without the same-model requirement, for a
@@ -1715,6 +1738,7 @@ impl Program {
             structural: simple(&estimation.structural),
             event_tail: simple(&estimation.event_tail),
             residual_reviews: estimation.residual_reviews,
+            identification: estimation.identification.clone(),
         };
         let program_hash = compiled.program_hash.clone();
         let named = [
@@ -1902,6 +1926,9 @@ impl Program {
                 .map(|rho| rho * reviews as f64),
             None => None,
         };
+        if let Some(identification) = &estimation.identification {
+            compiled.artifact.unidentified = identification.unidentified_nodes.clone();
+        }
         compiled.artifact.validate()?;
         Ok(compiled)
     }
@@ -2327,6 +2354,7 @@ impl Program {
             maximum_review_seconds: self.maximum_review_seconds,
             clock: self.clock.clone(),
             residual_budget: None,
+            unidentified: Vec::new(),
             identity_cache: std::sync::OnceLock::new(),
             model_hash_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
