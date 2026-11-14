@@ -35,6 +35,7 @@
 - `mm-sim::L3Execution` 的 maker/taker/rejected-post 计数和强制平仓仓位绝对值改用 checked arithmetic；无法表示时整次回放失败，不再溢出或 panic。只做格式、主机编译和 diff 检查，未运行测试。
 - L2 录制 venue 的成交量、成交数、拒绝数及挂单成交数量累计也改用 checked arithmetic；队列前置量扣减改为饱和减法，避免非法极值溢出。L3 Reduce 仓位绝对值同样改为 checked 运算。未运行测试。
 - `production_replay::Tracker` 的起始截止、分块/小时推进和持仓驻留时间使用 checked arithmetic；输入时间倒退、时长乘法或 deadline 溢出都会使回放失败。未运行测试。
+- 生产回放的调度/决策/逐类报告计数、生成输入记录数、基线仓位与订单 ID 改为 checked arithmetic；mark wealth 差值及驻留时间汇总也显式检查溢出。未运行测试。
 - `production_replay::service` 的 32 项即时 work 上限耗尽现在作为失败返回，不再把可能的调度循环/未完成周期报告为成功。编译、格式和 diff 检查通过，未运行测试。
 - 录制 L2 回放的平仓结算现在由 `recorded::liquidation` 在可见深度完整覆盖时返回现金；深度不足返回 `None`，不再按最后可见价外推；仓位绝对值和现金累加均使用 checked arithmetic，非法 tick/lot 与超域 taker fee 显式失败。生产回放在未解析时保留 mark-to-market 报告、将净结算和 close-adjusted 配对统计留空；只有两侧均完整平仓才发布配对结算统计。代码量快照重新计算为 229 个源文件、121,240 行（Rust 115,596 行）。仅做格式、主机编译与差异检查，未运行测试。
 - 同一 service 中 Core work 规划、持久命令准入、账户健康刷新和 deadman 请求失败现在传播为 replay 失败，不再只记拒绝计数后返回成功；这些属于内部调度/安全合同错误，不能与市场中的正常风险拒绝混为一谈。格式、bin 编译和 diff 检查通过，未运行测试。

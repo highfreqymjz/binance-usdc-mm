@@ -199,14 +199,20 @@ impl Tracker {
                 .ok_or("replay inventory time overflow")?;
             self.last_t = t;
             self.last_pos = venue.position();
+            let elapsed_from_start = t
+                .checked_sub(self.start)
+                .ok_or("replay tracker time precedes its start")?;
             self.path.push((
-                (t - self.start) as f64 * 1e-9,
+                elapsed_from_start as f64 * 1e-9,
                 venue.position() as f64 / lot as f64,
             ));
         }
         while t >= self.block_end {
             if let Some(w) = venue.wealth(mid2)? {
-                self.blocks.push((w - self.last_wealth) as f64 / usdc);
+                let delta = w
+                    .checked_sub(self.last_wealth)
+                    .ok_or("replay wealth delta overflow")?;
+                self.blocks.push(delta as f64 / usdc);
                 self.last_wealth = w;
             } else {
                 self.blocks.push(0.0);
@@ -292,8 +298,14 @@ fn verify_wal_replay(engine: &mut Engine, path: &std::path::Path) -> Result<WalR
     })
 }
 
-fn count(map: &mut BTreeMap<String, u64>, key: &str) {
-    *map.entry(key.to_owned()).or_default() += 1;
+fn count(map: &mut BTreeMap<String, u64>, key: &str) -> Result<()> {
+    let value = map.entry(key.to_owned()).or_default();
+    add_counter(value, 1, "replay report counter overflow")
+}
+
+fn add_counter(value: &mut u64, amount: u64, error: &'static str) -> Result<()> {
+    *value = value.checked_add(amount).ok_or(error)?;
+    Ok(())
 }
 
 impl ReleaseState {
@@ -510,12 +522,12 @@ impl ReleaseState {
             .checked_add(1)
             .ok_or_else(|| "simulated command id overflow".into())
     }
-    fn note_decision(&mut self) {
+    fn note_decision(&mut self) -> Result<()> {
         if let Some(last) = &self.engine.state().last_continuous {
             match last.decision.epsilon_a {
-                None => count(&mut self.stats.gate, "epsilon_unknown"),
+                None => count(&mut self.stats.gate, "epsilon_unknown")?,
                 Some(e) => {
-                    count(&mut self.stats.gate, "epsilon_known");
+                    count(&mut self.stats.gate, "epsilon_known")?;
                     self.stats.epsilon_min = Some(self.stats.epsilon_min.map_or(e, |m| m.min(e)));
                     self.stats.epsilon_max = Some(self.stats.epsilon_max.map_or(e, |m| m.max(e)));
                 }
@@ -534,8 +546,9 @@ impl ReleaseState {
                     }
                     _ => "",
                 };
-            count(&mut self.stats.choices, &key);
+            count(&mut self.stats.choices, &key)?;
         }
+        Ok(())
     }
 }
 
@@ -718,7 +731,7 @@ fn service<V: CommandSink>(
         count(
             &mut r.stats.work,
             name.split([' ', '{', '(']).next().unwrap_or(""),
-        );
+        )?;
         match work {
             Work::Submit { command_id } => {
                 let command = r
@@ -778,7 +791,7 @@ fn service<V: CommandSink>(
                     Arrival::Amend { .. } => "amend",
                     Arrival::Reduce { .. } => "reduce",
                 };
-                count(commands, kind);
+                count(commands, kind)?;
                 venue.submit_arrival(now, arrival)?;
                 r.record_virtual_submission(&trace_command, now)?;
                 clock.tick()?;
@@ -847,8 +860,12 @@ fn service<V: CommandSink>(
                 clock.tick()?;
                 let after = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                 if before != after {
-                    r.stats.decisions += 1;
-                    r.note_decision();
+                    r.stats.decisions = r
+                        .stats
+                        .decisions
+                        .checked_add(1)
+                        .ok_or("replay decision count overflow")?;
+                    r.note_decision()?;
                 }
             }
             Work::Reconcile => {
@@ -965,7 +982,13 @@ fn deliver_fixed(
         for (_, report) in venue.due(t) {
             match report {
                 Report::Fill { side, quantity, .. } | Report::L3Fill { side, quantity, .. } => {
-                    f.position += i64::from(side) * quantity
+                    let delta = i64::from(side)
+                        .checked_mul(quantity)
+                        .ok_or("fixed replay fill position overflow")?;
+                    f.position = f
+                        .position
+                        .checked_add(delta)
+                        .ok_or("fixed replay position overflow")?;
                 }
                 Report::Receipt(receipt) => {
                     if receipt.terminal || !receipt.accepted {
@@ -1013,9 +1036,21 @@ fn fixed_rule(
         let touch = if side > 0 { bid } else { ask };
         match f.side[i] {
             None => {
-                let after = f.position + i64::from(side) * lots;
-                if after.abs() <= max_inventory {
-                    f.next_id += 1;
+                let delta = i64::from(side)
+                    .checked_mul(lots)
+                    .ok_or("fixed replay proposed position overflow")?;
+                let after = f
+                    .position
+                    .checked_add(delta)
+                    .ok_or("fixed replay proposed position overflow")?;
+                let inventory = after
+                    .checked_abs()
+                    .ok_or("fixed replay position magnitude overflow")?;
+                if inventory <= max_inventory {
+                    f.next_id = f
+                        .next_id
+                        .checked_add(1)
+                        .ok_or("fixed replay order id overflow")?;
                     let id = f.next_id;
                     venue.submit(
                         now,
@@ -1027,7 +1062,7 @@ fn fixed_rule(
                             total: lots,
                         },
                     )?;
-                    count(commands, "post");
+                    count(commands, "post")?;
                     f.side[i] = Some((id, touch, false));
                 }
             }
@@ -1039,7 +1074,7 @@ fn fixed_rule(
                         order_id: id,
                     },
                 )?;
-                count(commands, "cancel");
+                count(commands, "cancel")?;
                 f.side[i] = Some((id, price, true));
             }
             _ => {}
@@ -1199,15 +1234,23 @@ pub fn run(
                 receive_ns,
             } => {
                 match source {
-                    Source::Public => public_records += 1,
-                    Source::Market => market_records += 1,
+                    Source::Public => {
+                        public_records = public_records
+                            .checked_add(1)
+                            .ok_or("public record count overflow")?;
+                    }
+                    Source::Market => {
+                        market_records = market_records
+                            .checked_add(1)
+                            .ok_or("market record count overflow")?;
+                    }
                 }
                 let t = receive_ns;
                 last_t = t;
                 let start_t = *start.get_or_insert(t);
                 // The production book for the baselines.
                 if let Err(e) = market_session.public_at(&mut market_engine, &raw, t, t) {
-                    count(&mut market_refused, &e);
+                    count(&mut market_refused, &e)?;
                 }
                 let book = market_engine.state().book.clone();
                 if book.invalid.is_none() && book.coverage.is_some() {
@@ -1268,12 +1311,16 @@ pub fn run(
                             let before =
                                 r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                             if let Err(e) = r.session.public_at(&mut r.engine, &raw, now, now) {
-                                count(&mut r.stats.refused, &format!("public: {e}"));
+                                count(&mut r.stats.refused, &format!("public: {e}"))?;
                             }
                             let after = r.engine.state().last_continuous.as_ref().map(|l| l.now_ns);
                             if before != after {
-                                r.stats.decisions += 1;
-                                r.note_decision();
+                                r.stats.decisions = r
+                                    .stats
+                                    .decisions
+                                    .checked_add(1)
+                                    .ok_or("replay decision count overflow")?;
+                                r.note_decision()?;
                             }
                             if r.stats.fault_after_s.is_none()
                                 && r.engine.state().model_fault.is_some()
@@ -1318,7 +1365,7 @@ pub fn run(
                 }
             }
             Record::MarketGap { receive_ns, reason } => {
-                count(&mut market_refused, &format!("market_gap_{reason}"));
+                count(&mut market_refused, &format!("market_gap_{reason}"))?;
                 for (run, clock) in runs.iter_mut().zip(clocks.iter_mut()) {
                     if let Kind::Release(r) = &mut run.kind
                         && r.engine.state().continuous_state.is_some()
@@ -1368,11 +1415,16 @@ pub fn run(
         let close_covered = close.is_some();
         let (resolved_close, net) = match close {
             Some(close) => {
-                let marked_close = close
-                    + contract.notional_atoms(
+                let mark_adjustment = contract
+                    .notional_atoms(
                         i128::from(m2.unwrap_or(0)),
                         i128::from(run.venue.position()),
-                    )? / -2;
+                    )?
+                    .checked_div(-2)
+                    .ok_or("simulated marked close overflow")?;
+                let marked_close = close
+                    .checked_add(mark_adjustment)
+                    .ok_or("simulated marked close overflow")?;
                 let net = run
                     .venue
                     .cash()?
@@ -1383,7 +1435,13 @@ pub fn run(
             None => (None, None),
         };
         let mut mark_blocks = tracker.blocks.clone();
-        let mark_tail = (before - tracker.last_wealth) as f64 / usdc;
+        let mark_delta = before
+            .checked_sub(tracker.last_wealth)
+            .ok_or("simulated mark wealth delta overflow")?;
+        let mark_tail = mark_delta as f64 / usdc;
+        if !mark_tail.is_finite() {
+            return Err("simulated mark wealth is not finite".into());
+        }
         if let Some(b) = mark_blocks.last_mut() {
             *b += mark_tail;
         } else {
@@ -1391,12 +1449,18 @@ pub fn run(
         }
         let mut blocks = mark_blocks.clone();
         let tail = mark_tail + resolved_close.unwrap_or(0) as f64 / usdc;
+        if !tail.is_finite() {
+            return Err("simulated close wealth is not finite".into());
+        }
         if let Some(b) = blocks.last_mut() {
             *b += tail;
         } else {
             blocks.push(tail);
         }
-        let total: u64 = tracker.time_at.values().sum();
+        let total = tracker.time_at.values().try_fold(0u64, |sum, value| {
+            sum.checked_add(*value)
+                .ok_or("replay inventory time total overflow")
+        })?;
         let release = match &mut run.kind {
             Kind::Release(r) => {
                 let wal_replay = verify_wal_replay(&mut r.engine, &r._dir.0.join("core.wal"))?;
@@ -1606,8 +1670,12 @@ fn feed_generated_stream(
             .as_ref()
             .map(|l| l.now_ns);
         if before != after {
-            state.stats.decisions += 1;
-            state.note_decision();
+            add_counter(
+                &mut state.stats.decisions,
+                1,
+                "replay decision count overflow",
+            )?;
+            state.note_decision()?;
         }
         if state.stats.fault_after_s.is_none() && state.engine.state().model_fault.is_some() {
             state.stats.fault_after_s = Some(now.saturating_sub(start_ns) as f64 * 1e-9);
@@ -1619,7 +1687,11 @@ fn feed_generated_stream(
             state.private_transport_ns = now;
         }
         service(state, execution, clock, commands)?;
-        delivered += 1;
+        add_counter(
+            &mut delivered,
+            1,
+            "generated delivered frame count overflow",
+        )?;
     }
     Ok(delivered)
 }
@@ -1753,26 +1825,34 @@ fn drain_generated_tail(
         clock.at(at)?;
         let own_fills = execution.arrive(&mut market.venue, at)?;
         if let Some(depth) = market.capture_own_book_change(at)? {
-            *public_records += feed_generated_stream(
-                state,
-                execution,
-                clock,
-                commands,
-                &depth,
-                "public_shutdown",
-                start_ns,
+            add_counter(
+                public_records,
+                feed_generated_stream(
+                    state,
+                    execution,
+                    clock,
+                    commands,
+                    &depth,
+                    "public_shutdown",
+                    start_ns,
+                )?,
+                "generated public record count overflow",
             )?;
         }
         let own_trades = market.capture_own_fills(at, &own_fills)?;
         if !own_trades.is_empty() {
-            *market_records += feed_generated_stream(
-                state,
-                execution,
-                clock,
-                commands,
-                &own_trades,
-                "market_shutdown",
-                start_ns,
+            add_counter(
+                market_records,
+                feed_generated_stream(
+                    state,
+                    execution,
+                    clock,
+                    commands,
+                    &own_trades,
+                    "market_shutdown",
+                    start_ns,
+                )?,
+                "generated market record count overflow",
             )?;
         }
         deliver_l3_reports(state, execution, &market.venue, clock, commands, at)?;
@@ -2095,23 +2175,31 @@ pub fn run_generated(
             execution.market_event(&event.applied)?;
             public_bytes.extend_from_slice(&event.public);
             market_bytes.extend_from_slice(&event.market);
-            public_records += feed_generated_stream(
-                &mut state,
-                &mut execution,
-                &mut clock,
-                &mut commands,
-                &event.public,
-                "public",
-                start_ns,
+            add_counter(
+                &mut public_records,
+                feed_generated_stream(
+                    &mut state,
+                    &mut execution,
+                    &mut clock,
+                    &mut commands,
+                    &event.public,
+                    "public",
+                    start_ns,
+                )?,
+                "generated public record count overflow",
             )?;
-            market_records += feed_generated_stream(
-                &mut state,
-                &mut execution,
-                &mut clock,
-                &mut commands,
-                &event.market,
-                "market",
-                start_ns,
+            add_counter(
+                &mut market_records,
+                feed_generated_stream(
+                    &mut state,
+                    &mut execution,
+                    &mut clock,
+                    &mut commands,
+                    &event.market,
+                    "market",
+                    start_ns,
+                )?,
+                "generated market record count overflow",
             )?;
             deliver_l3_reports(
                 &mut state,
@@ -2130,27 +2218,35 @@ pub fn run_generated(
         let own_fills = execution.arrive(&mut market.venue, deadline)?;
         if let Some(depth) = market.capture_own_book_change(deadline)? {
             public_bytes.extend_from_slice(&depth);
-            public_records += feed_generated_stream(
-                &mut state,
-                &mut execution,
-                &mut clock,
-                &mut commands,
-                &depth,
-                "public",
-                start_ns,
+            add_counter(
+                &mut public_records,
+                feed_generated_stream(
+                    &mut state,
+                    &mut execution,
+                    &mut clock,
+                    &mut commands,
+                    &depth,
+                    "public",
+                    start_ns,
+                )?,
+                "generated public record count overflow",
             )?;
         }
         let own_trades = market.capture_own_fills(deadline, &own_fills)?;
         if !own_trades.is_empty() {
             market_bytes.extend_from_slice(&own_trades);
-            market_records += feed_generated_stream(
-                &mut state,
-                &mut execution,
-                &mut clock,
-                &mut commands,
-                &own_trades,
-                "market",
-                start_ns,
+            add_counter(
+                &mut market_records,
+                feed_generated_stream(
+                    &mut state,
+                    &mut execution,
+                    &mut clock,
+                    &mut commands,
+                    &own_trades,
+                    "market",
+                    start_ns,
+                )?,
+                "generated market record count overflow",
             )?;
         }
         deliver_l3_reports(
