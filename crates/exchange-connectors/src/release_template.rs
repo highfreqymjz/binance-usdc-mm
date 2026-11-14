@@ -1021,7 +1021,7 @@ pub(crate) mod tests {
 
     /// Small synthetic release for closed-loop replay tests. This is an
     /// engineering fixture only; its estimates are not venue evidence.
-    pub(crate) fn replay_release() -> ModelRelease {
+    pub(crate) fn replay_release() -> mm_core::contracts::ModelRelease {
         with_adverse(program(&input(1), &fitted(0.5)).unwrap(), -1.0)
             .build()
             .unwrap()
