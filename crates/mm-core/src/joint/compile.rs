@@ -657,7 +657,7 @@ fn restricted_errors(
             estimation,
             &|domain, numerical| {
                 let rebuilt = rebuilt(domain)?;
-                qvi::solve(
+                qvi::solve_values(
                     &qvi::Restricted {
                         model: &rebuilt,
                         admits: &admits,
@@ -724,7 +724,7 @@ fn gated_errors(
                     &artifact.baseline_action,
                     &risk,
                 )?;
-                qvi::solve(&gated_model, domain, numerical, None)
+                qvi::solve_values(&gated_model, domain, numerical, None)
             },
         )
         .map_err(|e| format!("gated value: {e}"))?;
@@ -755,7 +755,7 @@ pub fn estimate_errors_with(
         options,
         maximum_review_seconds,
         estimation,
-        &|domain, numerical| qvi::solve(&rebuild(domain)?, domain, numerical, None),
+        &|domain, numerical| qvi::solve_values(&rebuild(domain)?, domain, numerical, None),
     )
 }
 /// The outcome of one of the independent estimates of
@@ -1799,7 +1799,7 @@ impl Program {
             .maximum_steps
             .checked_mul(2)
             .ok_or("doubled horizon capacity overflow")?;
-        let longer = qvi::solve(&compiled.artifact.model, &self.domain, &long, None)?;
+        let longer = qvi::solve_values(&compiled.artifact.model, &self.domain, &long, None)?;
         let (change, compared, scale) =
             Self::window_change(&compiled.artifact.value, &longer, "horizon doubling")?;
         Ok(qvi::ErrorTerm {
@@ -1886,7 +1886,7 @@ impl Program {
             .iter()
             .map(|(_, moved)| -> qvi::Task<'_, (f64, f64)> {
                 Box::new(move || {
-                    let (_, other, _) = moved.compile_value()?;
+                    let (_, other, _) = moved.compile_value(false)?;
                     let (c, _, s) =
                         Self::window_change(&compiled.artifact.value, &other, "statistical")?;
                     Ok((c, s))
@@ -1933,8 +1933,12 @@ impl Program {
     /// The checked model and its solved value (with the adaptive refinement
     /// report): what [`Program::compile`] releases, without the restricted
     /// value it adds for the gate. The statistical perturbation compares
-    /// values only, so it solves only this.
-    fn compile_value(&self) -> Result<(Model, qvi::ValueFunction, Option<RefinementReport>)> {
+    /// values only, so it solves only this, without the policy
+    /// (`record_policy` false: `qvi::solve_values`).
+    fn compile_value(
+        &self,
+        record_policy: bool,
+    ) -> Result<(Model, qvi::ValueFunction, Option<RefinementReport>)> {
         if let Some(execution) = &self.execution {
             execution.validate(self)?;
         }
@@ -2045,7 +2049,11 @@ impl Program {
             (result.value, Some(report))
         } else {
             (
-                qvi::solve(&model, &self.domain, &self.numerical, None)?,
+                if record_policy {
+                    qvi::solve(&model, &self.domain, &self.numerical, None)?
+                } else {
+                    qvi::solve_values(&model, &self.domain, &self.numerical, None)?
+                },
                 None,
             )
         };
@@ -2076,7 +2084,7 @@ impl Program {
     /// Compile with every error term unknown (an offline artifact that cannot
     /// add risk). Releases go through [`Program::compile_release`].
     pub fn compile(&self) -> Result<Compiled> {
-        let (model, value, refinement) = self.compile_value()?;
+        let (model, value, refinement) = self.compile_value(true)?;
         let cache_capacity = value.domain.size().unwrap_or(1).clamp(100, 10_000);
         let mut artifact = qvi_runtime::Artifact {
             execution: self.execution.clone(),

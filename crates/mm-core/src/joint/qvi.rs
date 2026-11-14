@@ -1598,6 +1598,27 @@ pub fn solve(
     options: &Options,
     fixed_times: Option<&[f64]>,
 ) -> Result<ValueFunction> {
+    solve_recording(model, domain, options, fixed_times, true)
+}
+/// [`solve`] without the policy: the same slice times, values and support,
+/// every slice's `policy` empty. For comparison re-solves (the error
+/// estimates read values only), which then neither build nor keep one
+/// action name per node and slice.
+pub fn solve_values(
+    model: &(impl InformationModel + Sync),
+    domain: &Domain,
+    options: &Options,
+    fixed_times: Option<&[f64]>,
+) -> Result<ValueFunction> {
+    solve_recording(model, domain, options, fixed_times, false)
+}
+fn solve_recording(
+    model: &(impl InformationModel + Sync),
+    domain: &Domain,
+    options: &Options,
+    fixed_times: Option<&[f64]>,
+    record_policy: bool,
+) -> Result<ValueFunction> {
     let n = domain.size()?;
     if !options.start.is_finite()
         || !options.end.is_finite()
@@ -1633,6 +1654,7 @@ pub fn solve(
         states: &states,
         options,
         truncated: &truncated,
+        record_policy,
     };
     // The generators of every node at the last coefficient time asked: the
     // step-size search and the Bellman step at the accepted time read the
@@ -1682,7 +1704,8 @@ pub fn solve(
     // Solve backward through each time slice. With fixed_times, each fixed
     // interval is subdivided by CFL internally; only the fixed boundaries are
     // emitted as slices so restricted and released models share one mesh.
-    let mut previous_slice: Option<Slice> = None;
+    // The index of the last slice pushed: the next step's previous values.
+    let mut previous_slice: Option<usize> = None;
     let mut interval = 0usize;
     loop {
         let (end_time, start_time) = match &fixed {
@@ -1759,9 +1782,13 @@ pub fn solve(
                 time: end_time,
                 value: terminal,
                 supported: terminal_support,
-                policy: vec![Choice::Terminal; n],
+                policy: if record_policy {
+                    vec![Choice::Terminal; n]
+                } else {
+                    Vec::new()
+                },
             });
-            previous_slice = Some(output.slices.last().unwrap().clone());
+            previous_slice = Some(output.slices.len() - 1);
         }
 
         // Backward Bellman steps from end_time down to start_time, with CFL
@@ -1776,7 +1803,8 @@ pub fn solve(
             // CFL subdivision inside this fixed interval.
             let (dt, at) = mesh.cfl_step(model, &mut cache, time, start_time, dt)?;
             let generators = cache.as_ref().ok_or("missing generator evaluation")?;
-            let previous_slice_ref = previous_slice.as_ref().ok_or("missing terminal slice")?;
+            let previous_slice_ref =
+                &output.slices[previous_slice.ok_or("missing terminal slice")?];
             let (values, supported, policy) = mesh.bellman(
                 model,
                 &output,
@@ -1795,7 +1823,7 @@ pub fn solve(
                     supported,
                     policy,
                 });
-                previous_slice = Some(output.slices.last().unwrap().clone());
+                previous_slice = Some(output.slices.len() - 1);
             }
         }
     }
@@ -1810,6 +1838,8 @@ struct Mesh<'a> {
     states: &'a [State],
     options: &'a Options,
     truncated: &'a [bool],
+    /// Whether slices carry the policy (see [`solve_values`]).
+    record_policy: bool,
 }
 /// One node's generator data at a coefficient time.
 enum NodeGenerator {
@@ -2040,14 +2070,14 @@ impl Mesh<'_> {
                     }
                     finite(value)?;
                     if value > best.0 {
-                        best = (value, true, Choice::Wait(row.id.clone()));
+                        best = (value, true, self.choice(|| Choice::Wait(row.id.clone())));
                     }
                 }
                 for batch in batches {
                     if let Some(value) = output.batch_value(model, at, batch)?
                         && (!best.1 || value > best.0)
                     {
-                        best = (value, true, Choice::Wait(batch.id.clone()));
+                        best = (value, true, self.choice(|| Choice::Wait(batch.id.clone())));
                     }
                 }
                 result.push(best);
@@ -2144,7 +2174,19 @@ impl Mesh<'_> {
                 finite(values[i])?;
             }
         }
+        if !self.record_policy {
+            policy = Vec::new();
+        }
         Ok((values, supported, policy))
+    }
+    /// The policy entry `make` builds, or a placeholder (never stored) when
+    /// the solve records no policy.
+    fn choice(&self, make: impl FnOnce() -> Choice) -> Choice {
+        if self.record_policy {
+            make()
+        } else {
+            Choice::Boundary
+        }
     }
 }
 impl ValueFunction {
