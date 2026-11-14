@@ -106,6 +106,30 @@ pub struct Options {
     /// the bound accumulates one review's residual over it.
     #[serde(default)]
     pub counterfactual_horizon_seconds: f64,
+    /// With the diagnostic: also follow one post candidate per side at
+    /// most every this many ms for `counterfactual_horizon_seconds`, and
+    /// report each as a row (`Counterfactual::windows`): the state it was
+    /// decided in, Q̂, and what the simulated order did over the horizon.
+    /// 0: no windows.
+    #[serde(default)]
+    pub counterfactual_window_every_ms: u64,
+    /// DIAGNOSTIC, NOT FOR PRODUCTION: also run `release_point_estimate`
+    /// under each queue bound: the same release and kernel feed, but its
+    /// orders are chosen in the replay, not by the kernel: at each release
+    /// review the action with the largest model value Q̂ at the strategy's
+    /// own execution state, a post only when its point estimate beats the
+    /// no-new-risk value (Q̂(a) − Ŵ > 0, no error bound). Its orders never
+    /// reach the kernel. Execution, latency, queue bounds and accounting as
+    /// for every strategy.
+    #[serde(default)]
+    pub point_estimate_diagnostic: bool,
+    /// Hypothetical outage contract for that run only (stated in its
+    /// report), when the release's own one runs out on the recording.
+    #[serde(default)]
+    pub point_estimate_recovery: Option<mm_core::contracts::ModelRecovery>,
+    /// Only the point-estimate diagnostic (no release-as-released runs).
+    #[serde(default)]
+    pub point_estimate_only: bool,
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
@@ -273,6 +297,35 @@ impl Venue {
     fn next(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+    /// An empty venue with the same queue, fees and latencies, holding the
+    /// arrivals already submitted (a window follows the same post).
+    fn clone_fresh(&self) -> Self {
+        Self {
+            queue: self.queue,
+            money: self.money,
+            maker_fee_millibp: self.maker_fee_millibp,
+            taker_fee_millibp: self.taker_fee_millibp,
+            place_ns: self.place_ns,
+            cancel_ns: self.cancel_ns,
+            report_ns: self.report_ns,
+            arrivals: self.arrivals.clone(),
+            reports: BTreeMap::new(),
+            resting: vec![],
+            done: BTreeMap::new(),
+            seq: self.seq,
+            trade_id: 0,
+            cash: 0,
+            position: 0,
+            fees: 0,
+            maker_fills: 0,
+            taker_fills: 0,
+            volume: 0,
+            rejected_posts: 0,
+            digest: Sha256::new(),
+            events: 0,
+            log: None,
+        }
     }
     fn record(&mut self, line: String) {
         self.digest.update(line.as_bytes());
@@ -592,6 +645,7 @@ fn counterfactual_summary(
         residuals: n,
         unsupported: diag.unsupported,
         horizon_seconds: horizon,
+        windows: diag.done_windows.clone(),
         ..Default::default()
     };
     if n == 0 {
@@ -641,6 +695,104 @@ fn counterfactual_summary(
         out.bound_money = Some(w * (horizon / out.mean_review_seconds).max(1.0));
     }
     out
+}
+
+impl Default for Point {
+    fn default() -> Self {
+        Self {
+            position: 0,
+            side: [None, None],
+            next_id: 0,
+            advantage: BTreeMap::new(),
+            markouts: vec![],
+            realized: vec![],
+            posts: 0,
+            cancels: 0,
+            unsupported: 0,
+            reviews: 0,
+            positive_reviews: 0,
+            max_post_minus_w: f64::NEG_INFINITY,
+            max_post_minus_v: f64::NEG_INFINITY,
+            post_minus_w: vec![],
+        }
+    }
+}
+impl Point {
+    fn on_report(&mut self, report: &Report, now: u64, horizon_ns: &u64) {
+        match report {
+            Report::Fill {
+                order_id,
+                side,
+                quantity,
+                price,
+                ..
+            } => {
+                self.position += i64::from(*side) * quantity;
+                let advantage = self.advantage.get(order_id).map_or(f64::NAN, |a| a.0);
+                self.markouts
+                    .push((now + horizon_ns, *side, *price, *quantity, advantage));
+                // One-lot orders: a fill completes the order.
+                for s in &mut self.side {
+                    if s.is_some_and(|(id, _, _)| id == *order_id) {
+                        *s = None;
+                    }
+                }
+            }
+            Report::Receipt(r) => {
+                for s in &mut self.side {
+                    if let Some((id, price, o)) = *s
+                        && id == r.command_id
+                    {
+                        *s = if !r.accepted || r.terminal {
+                            None
+                        } else if o == PointOrder::Pending {
+                            Some((id, price, PointOrder::Resting))
+                        } else {
+                            Some((id, price, o))
+                        };
+                    }
+                }
+            }
+        }
+    }
+    fn report(&self) -> PointReport {
+        let edges = [f64::NEG_INFINITY, 0.0, 1e-6, 1e-5, 1e-4, f64::INFINITY];
+        let by_advantage = edges
+            .windows(2)
+            .map(|w| {
+                let v: Vec<f64> = self
+                    .realized
+                    .iter()
+                    .filter(|(a, _)| *a > w[0] && *a <= w[1])
+                    .map(|(_, r)| *r)
+                    .collect();
+                serde_json::json!({"advantage_above": w[0], "advantage_at_most": w[1],
+                    "fills": v.len(),
+                    "mean_markout_usdc": if v.is_empty() { None } else { Some(v.iter().sum::<f64>() / v.len() as f64) }})
+            })
+            .collect();
+        PointReport {
+            label: "DIAGNOSTIC: no error gate, point estimate Q - W > 0; not usable in production"
+                .into(),
+            posts: self.posts,
+            cancels: self.cancels,
+            unsupported: self.unsupported,
+            reviews: self.reviews,
+            positive_reviews: self.positive_reviews,
+            max_post_minus_w: self.max_post_minus_w,
+            max_post_minus_v: self.max_post_minus_v,
+            post_minus_w_quantiles: {
+                let mut v = self.post_minus_w.clone();
+                v.sort_by(f64::total_cmp);
+                [0.01, 0.05, 0.5, 0.95, 0.99]
+                    .iter()
+                    .filter(|_| !v.is_empty())
+                    .map(|q| v[((v.len() - 1) as f64 * q).round() as usize])
+                    .collect()
+            },
+            by_advantage,
+        }
+    }
 }
 
 /// Twice the mid of a valid book.
@@ -735,6 +887,7 @@ pub struct ReleaseRun {
     pub model_outages: u64,
     pub recovery: Option<mm_core::contracts::ModelRecovery>,
     pub counterfactual: Option<Counterfactual>,
+    pub point_estimate: Option<PointReport>,
     pub refused: BTreeMap<String, u64>,
 }
 
@@ -816,6 +969,53 @@ struct ReleaseState {
     stats: ReleaseRun,
     private_transport_ns: u64,
     diagnostic: Option<Diagnostic>,
+    point: Option<Point>,
+    diagnostic_horizon_ns: u64,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum PointOrder {
+    Pending,
+    Resting,
+    Cancelling,
+}
+/// The point-estimate diagnostic strategy's own view of its orders.
+struct Point {
+    position: i64,
+    /// Bid, ask: (order id, price atoms, state).
+    side: [Option<(u64, i64, PointOrder)>; 2],
+    next_id: u64,
+    /// Order id -> (advantage Q̂ − Ŵ, side).
+    advantage: BTreeMap<u64, (f64, i8)>,
+    /// (due ns, side, fill price, lots atoms, advantage).
+    markouts: Vec<(u64, i8, i64, i64, f64)>,
+    /// (advantage, markout money at the horizon after the fill).
+    realized: Vec<(f64, f64)>,
+    posts: u64,
+    cancels: u64,
+    unsupported: u64,
+    reviews: u64,
+    /// Reviews where some post had Q̂ − Ŵ > 0, and the largest Q̂ − Ŵ and
+    /// Q̂ − V̂ of any post seen.
+    positive_reviews: u64,
+    max_post_minus_w: f64,
+    max_post_minus_v: f64,
+    /// Q̂ − Ŵ of the best post per review (all reviews with a post).
+    post_minus_w: Vec<f64>,
+}
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PointReport {
+    pub label: String,
+    pub posts: u64,
+    pub cancels: u64,
+    pub unsupported: u64,
+    pub reviews: u64,
+    pub positive_reviews: u64,
+    pub max_post_minus_w: f64,
+    pub max_post_minus_v: f64,
+    /// Quantiles 1/5/50/95/99 % of the best post's Q̂ − Ŵ per review.
+    pub post_minus_w_quantiles: Vec<f64>,
+    /// Fills by advantage bin (USDC): count, mean horizon markout.
+    pub by_advantage: Vec<serde_json::Value>,
 }
 /// One candidate simulated from one decision to the next.
 struct Branch {
@@ -833,6 +1033,16 @@ struct Diagnostic {
     /// (receive ns at the next decision, residual money, side, seconds).
     residuals: Vec<(u64, f64, i8, f64)>,
     unsupported: u64,
+    windows: Vec<Window>,
+    done_windows: Vec<serde_json::Value>,
+    last_window_ns: [u64; 2],
+}
+/// One post candidate followed over the value horizon.
+struct Window {
+    venue: Venue,
+    row: serde_json::Value,
+    opened_ns: u64,
+    fill: Option<(u64, i64, i64)>,
 }
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Counterfactual {
@@ -848,6 +1058,8 @@ pub struct Counterfactual {
     /// residual of one review accumulated over the value horizon.
     pub bound_money: Option<f64>,
     pub horizon_seconds: f64,
+    /// See `Options::counterfactual_window_every_ms`.
+    pub windows: Vec<serde_json::Value>,
 }
 mod tempdir {
     pub struct Dir(pub std::path::PathBuf);
@@ -899,6 +1111,8 @@ impl ReleaseState {
             stats: ReleaseRun::default(),
             private_transport_ns: 0,
             diagnostic: None,
+            point: None,
+            diagnostic_horizon_ns: 0,
         })
     }
     fn accounting(now: u64) -> TimeRange {
@@ -1169,12 +1383,203 @@ impl ReleaseState {
                     total: lot,
                 },
             );
+            let k = usize::from(side < 0);
+            let every = diag.options.counterfactual_window_every_ms * 1_000_000;
+            if every > 0 && now >= diag.last_window_ns[k] + every {
+                diag.last_window_ns[k] = now;
+                let level = |l: Option<(&i64, &i64)>| l.map(|(p, q)| (*p, *q));
+                let (bid, ask) = (
+                    level(state.book.bids.last_key_value()),
+                    level(state.book.asks.first_key_value()),
+                );
+                diag.windows.push(Window {
+                    venue: venue.clone_fresh(),
+                    row: serde_json::json!({
+                        "t_ns": now, "side": side, "q_hat": q_hat, "value": decision.value,
+                        "coordinates": actual.coordinates, "mode": actual.mode,
+                        "price": price, "mark0": mark.price_atoms,
+                        "bid": bid, "ask": ask, "tick": tick, "lot": lot,
+                    }),
+                    opened_ns: now,
+                    fill: None,
+                });
+            }
             diag.branches.push(Branch {
                 side,
                 venue,
                 q_hat,
                 opened_ns: now,
             });
+        }
+    }
+    /// DIAGNOSTIC strategy (`Options::point_estimate_diagnostic`).
+    fn point_decide(&mut self, now: u64, venue: &mut Venue) {
+        let Some(p) = &mut self.point else {
+            return;
+        };
+        let state = self.engine.state();
+        let (Some(artifact), Some(last), Some(mark)) = (
+            state.continuous.as_deref(),
+            state.last_continuous.as_ref(),
+            state.official_mark.as_ref(),
+        ) else {
+            return;
+        };
+        let units = state.config.contract.units();
+        let (lot, tick) = (units.lot, units.tick);
+        let usdc = 10f64.powi(i32::from(state.config.contract.money_decimals));
+        // Markouts due: side x (mark - fill price) x quantity.
+        let money = Money::of(&state.config.contract);
+        let mut keep = Vec::new();
+        for m in std::mem::take(&mut p.markouts) {
+            if now >= m.0 {
+                let pnl = i128::from(m.1) * money.notional(mark.price_atoms - m.2, m.3);
+                p.realized.push((m.4, pnl as f64 / usdc));
+            } else {
+                keep.push(m);
+            }
+        }
+        p.markouts = keep;
+        let decision = &last.decision;
+        let value_time = artifact
+            .clock
+            .as_ref()
+            .map_or(decision.time, |c| c.decision_time);
+        let version = &artifact.value.model_version;
+        let Some(modes) = artifact
+            .execution
+            .as_ref()
+            .and_then(|e| e.catalog.as_ref())
+            .and_then(|c| c.modes(lot).ok())
+        else {
+            return;
+        };
+        // The strategy's own execution state, the kernel's coordinates.
+        let mut coordinates = decision.state.coordinates.clone();
+        let mut sides = Vec::new();
+        for (k, side) in [(0usize, 1i8), (1, -1)] {
+            let st = match p.side[k] {
+                None => SideState::Empty,
+                Some((_, price, o)) => {
+                    let e = (mark.price_atoms - price) as f64 / tick as f64;
+                    coordinates[k] = if side > 0 { e } else { -e };
+                    SideState::Order {
+                        total_lots: 1,
+                        filled_lots: 0,
+                        pending: match o {
+                            PointOrder::Pending => {
+                                OrderPending::Place(mm_core::engine::CommandStatus::Attempted)
+                            }
+                            PointOrder::Resting => OrderPending::Resting,
+                            PointOrder::Cancelling => {
+                                OrderPending::Cancel(mm_core::engine::CommandStatus::Attempted)
+                            }
+                        },
+                    }
+                }
+            };
+            sides.push((side, st));
+        }
+        let Some(mode) = modes
+            .iter()
+            .position(|m| m.inventory_lots == p.position / lot && m.sides == sides)
+        else {
+            p.unsupported += 1;
+            return;
+        };
+        let own = mm_core::joint::qvi::State { mode, coordinates };
+        let (Ok(v), Some(Ok(w))) = (
+            artifact.value.value(value_time, &own, version),
+            artifact
+                .restricted_value
+                .as_ref()
+                .map(|r| r.value(value_time, &own, &r.model_version)),
+        ) else {
+            p.unsupported += 1;
+            return;
+        };
+        let Some(spec) = artifact.model.modes.get(mode) else {
+            return;
+        };
+        let tolerance = 1e-12 * (1.0 + v.abs());
+        let mut best: Option<(f64, &str)> = None;
+        p.reviews += 1;
+        let mut best_post: Option<f64> = None;
+        for i in &spec.interventions {
+            let coordinates = own
+                .coordinates
+                .iter()
+                .zip(&i.reset.scale)
+                .zip(&i.reset.shift)
+                .map(|((x, a), b)| x * a + b)
+                .collect();
+            let destination = mm_core::joint::qvi::State {
+                mode: i.reset.mode,
+                coordinates,
+            };
+            let Ok(q) = artifact.value.value(value_time, &destination, version) else {
+                continue;
+            };
+            if i.id.starts_with("post") {
+                best_post = Some(best_post.map_or(q, |b: f64| b.max(q)));
+                p.max_post_minus_v = p.max_post_minus_v.max(q - v);
+            }
+            if q < v - tolerance || (i.id.starts_with("post") && q - w <= 0.0) {
+                continue;
+            }
+            if best.is_none_or(|(b, _)| q > b) {
+                best = Some((q, &i.id));
+            }
+        }
+        if let Some(b) = best_post {
+            p.post_minus_w.push(b - w);
+            p.max_post_minus_w = p.max_post_minus_w.max(b - w);
+            if b - w > 0.0 {
+                p.positive_reviews += 1;
+            }
+        }
+        let Some((q, id)) = best else { return };
+        let side = if id.contains("bid") { 1i8 } else { -1 };
+        let k = usize::from(side < 0);
+        if id.starts_with("post") && p.side[k].is_none() {
+            let touch = if side > 0 {
+                state.book.bids.last_key_value()
+            } else {
+                state.book.asks.first_key_value()
+            };
+            let Some((&touch, _)) = touch else { return };
+            let behind = id
+                .rsplit_once("_behind")
+                .and_then(|(_, b)| b.parse::<i64>().ok())
+                .unwrap_or(0);
+            let price = touch - i64::from(side) * behind * tick;
+            p.next_id += 1;
+            let order_id = p.next_id;
+            venue.submit(
+                now,
+                Arrival::Post {
+                    command_id: order_id,
+                    order_id,
+                    side,
+                    price,
+                    total: lot,
+                },
+            );
+            p.side[k] = Some((order_id, price, PointOrder::Pending));
+            p.advantage.insert(order_id, (q - w, side));
+            p.posts += 1;
+        } else if id.starts_with("cancel")
+            && let Some((order_id, price, PointOrder::Resting)) = p.side[k]
+        {
+            venue.submit(
+                now,
+                Arrival::Cancel {
+                    command_id: order_id,
+                    order_id,
+                },
+            );
+            p.side[k] = Some((order_id, price, PointOrder::Cancelling));
+            p.cancels += 1;
         }
     }
     fn note_decision(&mut self) {
@@ -1367,6 +1772,7 @@ fn service(
                     r.stats.decisions += 1;
                     r.note_decision();
                     r.diagnose(now);
+                    r.point_decide(now, venue);
                     if let Some(l) = &r.engine.state().last_continuous {
                         venue.record(format!(
                             "{} decide {:?} value {:e}",
@@ -1412,6 +1818,10 @@ fn deliver_release(
         venue.arrive(t, &book);
         for (_, report) in venue.due(t) {
             let now = clock.at(t);
+            if let Some(p) = &mut r.point {
+                p.on_report(&report, now, &r.diagnostic_horizon_ns);
+                continue;
+            }
             let symbol = r.engine.state().config.contract.identity.instrument.clone();
             let fact = match report {
                 Report::Fill {
@@ -1606,12 +2016,20 @@ pub fn run(
     let mut runs: Vec<Run> = vec![];
     for (i, &queue) in options.queues.iter().enumerate() {
         if let Some(r) = &release {
-            let variants = std::iter::once(("release", None)).chain(
-                options
-                    .release_recovery
-                    .clone()
-                    .map(|c| ("release_with_recovery", Some(c))),
-            );
+            let variants = std::iter::once(("release", None))
+                .filter(|_| !options.point_estimate_only)
+                .chain(
+                    options
+                        .release_recovery
+                        .clone()
+                        .map(|c| ("release_with_recovery", Some(c))),
+                );
+            let variants = variants.chain(options.point_estimate_diagnostic.then(|| {
+                (
+                    "release_point_estimate",
+                    options.point_estimate_recovery.clone(),
+                )
+            }));
             for (j, (name, recovery)) in variants.enumerate() {
                 let mut r = r.clone();
                 if recovery.is_some() {
@@ -1624,6 +2042,10 @@ pub fn run(
                     &scratch.join(format!("release-{i}-{j}")),
                 )?;
                 state.stats.recovery = recovery;
+                state.diagnostic_horizon_ns = (options.counterfactual_horizon_seconds * 1e9) as u64;
+                if name == "release_point_estimate" {
+                    state.point = Some(Point::default());
+                }
                 if options.counterfactual_diagnostic {
                     state.diagnostic = Some(Diagnostic {
                         queue,
@@ -1632,6 +2054,9 @@ pub fn run(
                         branches: vec![],
                         residuals: vec![],
                         unsupported: 0,
+                        windows: vec![],
+                        done_windows: vec![],
+                        last_window_ns: [0, 0],
                     });
                 }
                 runs.push(Run {
@@ -1737,6 +2162,7 @@ pub fn run(
                                 r.stats.decisions += 1;
                                 r.note_decision();
                                 r.diagnose(now);
+                                r.point_decide(now, &mut run.venue);
                                 if let Some(l) = &r.engine.state().last_continuous {
                                     run.venue.record(format!(
                                         "{} decide {:?} value {:e}",
@@ -1755,6 +2181,65 @@ pub fn run(
                             }
                             run.venue.cross(now, &own_book);
                             if let Some(diag) = &mut r.diagnostic {
+                                let mark = r
+                                    .engine
+                                    .state()
+                                    .official_mark
+                                    .as_ref()
+                                    .map(|m| m.price_atoms);
+                                let horizon =
+                                    (diag.options.counterfactual_horizon_seconds * 1e9) as u64;
+                                let usdc = 10f64.powi(i32::from(
+                                    r.engine.state().config.contract.money_decimals,
+                                ));
+                                let mut open = Vec::new();
+                                for mut w in std::mem::take(&mut diag.windows) {
+                                    w.venue.arrive(now, &own_book);
+                                    if let Some((taker, price, q)) = trade {
+                                        w.venue.trade(now, taker, price, q);
+                                    }
+                                    w.venue.cross(now, &own_book);
+                                    if w.fill.is_none() && w.venue.position != 0 {
+                                        w.fill = Some((
+                                            now,
+                                            mark.unwrap_or(0),
+                                            mid2(&own_book).unwrap_or(0),
+                                        ));
+                                    }
+                                    if now >= w.opened_ns + horizon {
+                                        let m = mark.unwrap_or(0);
+                                        let row = w.row.as_object_mut().unwrap();
+                                        row.insert("t1_ns".into(), now.into());
+                                        row.insert("mark1".into(), m.into());
+                                        row.insert("mid2_1".into(), mid2(&own_book).into());
+                                        row.insert("position".into(), w.venue.position.into());
+                                        row.insert(
+                                            "arrived".into(),
+                                            w.venue.arrivals.is_empty().into(),
+                                        );
+                                        row.insert(
+                                            "rejected".into(),
+                                            (w.venue.rejected_posts > 0).into(),
+                                        );
+                                        row.insert(
+                                            "resting".into(),
+                                            (!w.venue.resting.is_empty()).into(),
+                                        );
+                                        row.insert("fill".into(), serde_json::json!(w.fill.map(|(t, m, mid)| serde_json::json!({"t_ns": t, "mark": m, "mid2": mid}))));
+                                        row.insert(
+                                            "wealth_marked_usdc".into(),
+                                            ((w.venue.cash
+                                                + diag.money.notional(m, w.venue.position))
+                                                as f64
+                                                / usdc)
+                                                .into(),
+                                        );
+                                        diag.done_windows.push(w.row);
+                                    } else {
+                                        open.push(w);
+                                    }
+                                }
+                                diag.windows = open;
                                 for b in &mut diag.branches {
                                     b.venue.arrive(now, &own_book);
                                     if let Some((taker, price, q)) = trade {
@@ -1844,6 +2329,7 @@ pub fn run(
                 stats.halts = state.halted.iter().cloned().collect();
                 stats.model_fault = state.model_fault.clone();
                 stats.model_outages = state.model_outages;
+                stats.point_estimate = r.point.as_ref().map(Point::report);
                 if let Some(diag) = &r.diagnostic {
                     let horizon = options.counterfactual_horizon_seconds;
                     stats.counterfactual =
@@ -1900,6 +2386,8 @@ pub fn run(
         let find = |s: &str| reports.iter().find(|r| r.strategy == s && r.queue == queue);
         let pairs = [
             ("release", "no_trade"),
+            ("release_point_estimate", "no_trade"),
+            ("release_point_estimate", "fixed_spread"),
             ("release", "fixed_spread"),
             ("release_with_recovery", "no_trade"),
             ("release_with_recovery", "fixed_spread"),
@@ -2006,6 +2494,10 @@ mod tests {
             log_events: false,
             counterfactual_diagnostic: false,
             counterfactual_horizon_seconds: 0.0,
+            counterfactual_window_every_ms: 0,
+            point_estimate_diagnostic: false,
+            point_estimate_recovery: None,
+            point_estimate_only: false,
         }
     }
     fn venue(queue: QueueBound) -> Venue {
