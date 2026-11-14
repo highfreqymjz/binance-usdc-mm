@@ -1,6 +1,6 @@
 # 当前实施状态（主干证据，不是设计目标）
 
-审查基准：2026-11-14 远端 `main@0e36d58cd7de1b6bd21d51c550e325038b855bf0`。设计目标以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准。本页刻意不复制过去数十次变更日志：旧证据、已删除模块及当时测试结果在 Git 历史与已归档 Issue 中保留，不视为当前验收。
+源码检查基准：2026-11-14 远端 `main@aac379482aece0358b8f2c25898cffc956c0afa1`。本次精简改动在独立 PR 合并之前不视为已部署。设计目标以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准。本页刻意不复制过去数十次变更日志：旧证据、已删除模块及当时测试结果在 Git 历史与已归档 Issue 中保留，不视为当前验收。
 
 ## 已确认的源码现状
 
@@ -12,7 +12,7 @@
 | 数学内核 | QR-Hawkes、局部联合队列/执行 Bayesian、财富、QVI/继续价值、误差门与离线编译/有限数值工具的结构和部分代码 | 未交付完整可识别的联合核、实际执行隐藏状态校准、动作条件财富模型、全误差证书和独立数学证明。数学模块存在不等于计算链完整 |
 | Release 与参数校准 | `mm-sim-replay export-training` 可从真实录制/WAL 导出观察；`calibrate-release` 按用户明确提供的 `Plan` + `Dataset` 执行；`exchange-offline build-release/verify-release` 为独立构建/验证入口 | **serve/shadow 启动时没有自动训练、没有后台 24/7 校准、没有首轮校准成功即自动发布或启动交易**。缺少标准的真实数据到完整联合 Release 的闭环 |
 | 真实交易与恢复 | Binance 执行入口、命令 FSM、WAL/fencing、账户/私有事件处理和 watchdog 的代码已经存在；执行需要发布包和私有证据 | 未完成目标账户上的真实费用/最小名义/撤改部分成交、UNKNOWN/WAL/恢复、看门狗及紧急退出验收；任何资金使用必须单独授权 |
-| 模拟回测清理 | 旧 synthetic market generation、虚拟 L2/L3 撮合、策略 runner、公开数据假设成交与模拟 PnL 计算主线已从当前活动源码移除 | 包名 `mm-sim` 和少数 `replay`/training_export 入口仍存在，它们现在是离线工具；数学 Oracle 与确定性故障向量仍必要，不能作为虚假交易收益 |
+| 模拟回测清理 | 旧 synthetic market generation、虚拟 L2/L3 撮合、策略 runner、公开数据假设成交与模拟 PnL 计算主线已从当前活动源码移除 | 本轮 cleanup PR 已提出删除 `mm-sim::oracle` 假设报价器、`mm-sim::stats` 路径收益样本统计、对应测试、假设日收益脚本与重复 `market_replay` 示例；`mm-core/tests/solver_oracle.rs` 等独立数学正确性工具保留。已合并前这些路径仍存在于 main |
 | CI 与运维 | Cargo workspace、独立 offline-tools feature、部署模板及 GitHub Actions | 2026-11-14 近期 Actions 含失败与取消，未有此 SHA 的完整绿色发布门；没有独立证明、最新全套测试结果或实盘收入证据 |
 
 ## 固定开发边界
@@ -29,6 +29,6 @@
 - [#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54)：执行、账务、撤单竞态、恢复与独立安全。
 - [#56](https://github.com/highfreqymjz/binance-usdc-mm/issues/56)：CI、独立数学与故障验收。
 - [#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58)：真实账户准入、费用、运行与经济证据。
-- [#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91)：文档/代码残留收敛和当前 PR 集成。
+- [#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91)：最新 main 可达性清理、单一真实 Recorder、两人轻量工作流。
 
 历史 PR #93、#100、#102 和 P12 Issue #101 已归档，不是待合并分支或实际获利证据。实际修改须注明最新 main 的 commit SHA，审核/CI/权限与运行证据不能凭本页文字推定完成。
