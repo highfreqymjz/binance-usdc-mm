@@ -12,23 +12,6 @@ Audited repository: `highfreqymjz/binance-usdc-mm`. GitHub reports the integrati
 
 **Priority 3: NOT STARTED / NOT AUTHORIZED.** No full Decision Shadow evidence or experiment runbook is accepted here. No account, credential, transfer, order, or live-trading permission is inferred.
 
-## Follow-up review: security and mathematical blockers
-
-Against the audited `main@0ede86467ae41c4219d54bcdc9da7f4728048360` baseline, the cleanup branch removed 25 files and 19,740 lines while adding 1,364, for a net reduction of 18,376 lines. Twenty-four deleted files were in `mm-sim`; the remaining deletion was the unconnected `mm-core::joint::execution_lift` prototype. The current Rust source under `crates/` totals 98,490 lines, including tests and offline tooling; this is a physical line count, not a measure of active production code.
-
-The follow-up review confirmed and addressed two concrete defects: `live-orders` is no longer a default Cargo feature, and the installer now requires the explicit `--with-live-orders` switch to build a sender-capable connector; fail-closed cancel planning/application errors now propagate to the caller rather than returning success; and fixed QVI solve times reject non-finite and duplicate values before using `total_cmp`, removing the NaN panic. The fixed-time regression and connector `model_liveness` target passed (1 and 17 tests respectively); `cargo fmt --all` and `git diff --check` passed. No error-path injection test yet forces the cancel planner/application itself to fail.
-
-The following remain open and must not be represented as solved:
-
-1. QVI's online residual allowance is still allocated per review and stateless. The source itself notes that residuals across states/reviews can accumulate beyond the total budget. A session ledger is not a safe patch until its discounted/stochastic-path interpretation and release contract are proved.
-2. Error provenance is validated for schema, hash shape, and consistency with recorded/recomputed inputs; empirical estimates and declared evidence are not independent proof. The release type still lacks an explicit Proven Bound / Empirical Bound / Unknown classification and independent acceptance policy.
-3. Conditioned observation propagation versus the offline value generator needs a mathematical consistency review where latent state and price innovations are dependent.
-4. Full joint-state release construction, resource/capacity limits, and online evaluation latency have not been demonstrated for the target deployment.
-5. The model language can express more actions than the standard complete production release/build path currently demonstrates. Generic template support is not evidence that every optimized action maps to a live-executable command.
-6. The minimal `mm-sim` inventory remains `accounting`, `book`, `oracle`, `release_calibration`, `stats`, `training_export`, and an opt-in recorded-data `replay` binary. `account-economics` is diagnostic; none of these provide a virtual matching engine or simulated strategy PnL. Full order-lifecycle incident Replay is still absent.
-
-These open items keep the complete Release-to-Decision-Shadow acceptance at FAIL. The edits in this follow-up do not establish model calibration, mathematical error guarantees, full action coverage, or live profitability.
-
 ## Current entry-point and ownership inventory
 
 | Entry or component | Callers and reachability | Calibration / evidence | Current owner → target owner | Decision |
