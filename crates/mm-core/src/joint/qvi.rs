@@ -2474,45 +2474,52 @@ impl ValueFunction {
             {
                 return Err("gated value of another model or mesh".into());
             }
-            // Online half of the erosion (third review, see `Gated`): a is
-            // admitted at x only if every stencil node u of x admits it at
-            // every admission layer τ of t, m(τ, u, a) > B, besides the
-            // margin test at x above. Every admission Û counts on near x
-            // then passes this test (the lemma at `Gated`).
-            let layers = admission_layers(self, time, false);
-            let nodes: Vec<State> = self
-                .domain
-                .weights(state)?
-                .into_iter()
-                .map(|(node, _)| self.domain.point(node))
-                .collect::<Result<_>>()?;
-            if layers.is_empty() {
-                admitted.clear();
-            }
-            'layers: for &layer in &layers {
-                for node in &nodes {
-                    if admitted.is_empty() {
-                        break 'layers;
-                    }
-                    let margins = gate_margins(
-                        self,
-                        w,
-                        model,
-                        &version,
-                        layer,
-                        node,
-                        maximum_step,
-                        gate.baseline,
-                        gate.increases_risk,
-                    )?;
-                    admitted.retain(|name| margins.get(name).is_some_and(|m| *m - e > 0.0));
+            // U is the continuation used to rank the admitted policy. Its
+            // own bound must be known and cover this state; otherwise a
+            // nominally known V-W advantage is insufficient to trust the
+            // policy ranking. Fall back to W below, which admits no risk.
+            if u.error.total().is_some() && u.error.covers(time, state) {
+                // Online half of the erosion (third review, see `Gated`): a is
+                // admitted at x only if every stencil node u of x admits it at
+                // every admission layer τ of t, m(τ, u, a) > B, besides the
+                // margin test at x above. Every admission Û counts on near x
+                // then passes this test (the lemma at `Gated`).
+                let layers = admission_layers(self, time, false);
+                let nodes: Vec<State> = self
+                    .domain
+                    .weights(state)?
+                    .into_iter()
+                    .map(|(node, _)| self.domain.point(node))
+                    .collect::<Result<_>>()?;
+                if layers.is_empty() {
+                    admitted.clear();
                 }
-            }
-            let ranked = u.candidates(model, &version, time, state, dt, maximum_step, &batches)?;
-            if let Some(found) = select(&ranked, &|name, _| admitted.contains(name))? {
-                choice_set = ranked;
-                best = Some(found);
-                table = u;
+                'layers: for &layer in &layers {
+                    for node in &nodes {
+                        if admitted.is_empty() {
+                            break 'layers;
+                        }
+                        let margins = gate_margins(
+                            self,
+                            w,
+                            model,
+                            &version,
+                            layer,
+                            node,
+                            maximum_step,
+                            gate.baseline,
+                            gate.increases_risk,
+                        )?;
+                        admitted.retain(|name| margins.get(name).is_some_and(|m| *m - e > 0.0));
+                    }
+                }
+                let ranked =
+                    u.candidates(model, &version, time, state, dt, maximum_step, &batches)?;
+                if let Some(found) = select(&ranked, &|name, _| admitted.contains(name))? {
+                    choice_set = ranked;
+                    best = Some(found);
+                    table = u;
+                }
             }
         }
         if best.is_none()
