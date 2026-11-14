@@ -4,7 +4,7 @@
 //! model and no decision it makes means anything about a market: it only
 //! lets the service send a quote through its real admission path. Not
 //! verified against the live venue.
-use crate::observation_bridge::ModelRelease;
+use mm_core::contracts::ModelRelease;
 use mm_core::engine::Config;
 use std::collections::BTreeMap;
 
