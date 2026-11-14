@@ -1,5 +1,4 @@
 //! Exact decimal parsing, never traversing binary floating point.
-//! Moved in from the retired `trading-types` crate (§17.1: 精确单位归核心).
 
 /// Scale of the rounding differences `rounded_atoms` reports: `10^-18`
 /// money units, the finest scale these decimals carry.

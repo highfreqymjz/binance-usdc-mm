@@ -1,5 +1,4 @@
 //! Exact order rules and price bands derived from exchange filters.
-//! Moved in from the retired `trading-types` crate (§17.1: 精确单位归核心).
 //! Filter precision comes from filter decimals, never from display precision.
 
 use super::decimal::scaled;
