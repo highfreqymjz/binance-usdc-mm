@@ -280,8 +280,8 @@ pub fn exit_value(
 /// when that is further) and continue outward at `lots` lots per
 /// `per_ticks` ticks, so the j-th extrapolated lot (j = 1, 2, ...) sits
 /// `ceil(j * per_ticks / lots) - 1` ticks beyond that start. The density is
-/// a low quantile of the external depth per tick observed on the
-/// scenario's calibration paths (see `scenarios::calibrate_exit_depth`).
+/// a low quantile of the external depth per tick observed on calibration
+/// paths.
 /// The taker fee is charged on the whole notional and rounded up.
 ///
 /// This is a bound under one assumption: that liquidity beyond the window is

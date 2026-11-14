@@ -1262,8 +1262,7 @@ Core step 按合同校验并提交事实、更新 Canonical 状态/WAL、推进 
 | core `input/facts/engine/status` | 原子事实/游标/唯一状态提交、Core step及可检查状态 |
 | core `contracts/risk/orders/ledger/safety/actions` | 精确财富、硬风险、命令/订单FSM和独立应急；经济动作选择仍唯一 |
 | core `journal/request_budget/service/fencing/handoff/recovery` | 持久门、预算状态、独占发送许可、完整恢复和重放；不依赖具体交易所 |
-| `mm-sim` | 独立市场真值、虚拟执行/账户/网络、时钟/故障和实验编排；所有 Core 决策与状态通过 Core 公共合同 |
-| `mm-sim::production_replay` | 历史/生成输入闭环调度；复用 connector reader、Adapter、Session 和 Core；不提供第二控制器 |
+| `mm-sim` | 真实录制事件导出、数据诊断、模型拟合/校准和发布制品编排；复用 Core 与 connector 的正式合同 |
 | core `joint::{observed_training, compile, qvi, numeric, evidence, job}`；`mm-sim` 的录制/训练/校准编排与离线 CLI | 一个离线拟合编排和正式发布链；共享数学与正式制品校验由 Core 提供；`core-model job` 负责评分/诊断/参考，不能在实盘反应器做全域求解；connector 不拥有研究/回放工作流 |
 | core `joint` 中过程/过滤、控制/继续价值/缓存/证书及engine决策路径 | 固定发布模型的增量信念和有限候选；统一奖励/误差/风控检查 |
 | tests、CI、依赖清单/lockfile、README/示例/状态 | 独立一致性/故障/模拟接口/工程检查 |

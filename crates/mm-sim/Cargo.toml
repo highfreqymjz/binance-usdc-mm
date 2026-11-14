@@ -9,8 +9,6 @@ autobins = false
 default = []
 # Opt-in real-recording replay and offline diagnostics; never a live dependency.
 offline-replay = []
-# Artificial market generation is retained only for explicit legacy experiments.
-legacy-synthetic = []
 
 [dependencies]
 mm-core = { path = "../mm-core", features = ["offline-model-tools"] }

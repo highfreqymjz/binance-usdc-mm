@@ -1,36 +1,31 @@
 # Offline evidence tools
 
 This crate is excluded from the live executable and deployment default. The
-live service consumes real Binance market data; its public read-only Shadow
-configuration is the default deployment mode. Shadow runs the available
-production state path without submitting orders. It cannot establish queue
-position, fills, cancel races, inventory effects, or profitability.
+default operating mode is a public-data Shadow service: it consumes real
+Binance market data and runs the available production state path without
+submitting orders. Shadow does not establish queue position, fills, cancel
+races, inventory changes, or profitability.
 
-## Recorded event replay
+## Recorded event processing
 
-The opt-in `mm-sim-replay` command accepts captured Binance public recordings
-and routes them through the production Session and Engine. It is useful for
-reproducing deterministic market-data processing and model decisions. Public
-recordings alone cannot reproduce the original private order lifecycle or
-account state, so any inferred execution is counterfactual and is not evidence
-of realized PnL. A valid order-race replay must include the original requests,
-private reports, account facts, receive-time ordering, gaps, initial state, and
-the exact model release.
-
-Build the recorded-data tool explicitly:
+Build the offline replay and diagnostics binary explicitly:
 
 ```sh
 cargo run --release -p mm-sim --features offline-replay --bin mm-sim-replay -- --help
 ```
 
-## Archived synthetic research
+`export-training` replays recorded Binance messages or an evidence WAL through
+the production Session and Engine to export observed batches. It can support
+deterministic input and state-processing checks. It does not synthesize fills
+or recreate original private order events from public market data. Reproducing
+an order/cancel race requires the recorded order requests, private reports,
+account facts, receive-time order, gaps, initial state, and exact model
+release. The full order-lifecycle Event Replay contract is still being built.
 
-Artificial order-flow generation and generated-world virtual execution are
-opt-in legacy research only. To expose the `sim-generate` replay subcommand,
-enable both `offline-replay,legacy-synthetic`. Results describe declared model
-assumptions and must not be used as evidence of real execution quality or
-profitability. They are not built by the default workspace target or installed
-by deployment tooling.
+`markout-estimate` and `markout-validate` are opt-in, data-backed diagnostics.
+Any queue or fill estimate is counterfactual and cannot be counted as own fills
+or realized PnL. Synthetic market generation, L3 virtual execution, and the
+standalone simulated scenario runner have been removed from this crate.
 
-Small deterministic unit and fault-injection checks remain useful for code
-contracts. They do not establish market-model accuracy or economic value.
+Small deterministic Core tests and event fault-injection checks remain code
+contract checks; they do not establish market-model accuracy or economic value.

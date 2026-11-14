@@ -1,38 +1,21 @@
-//! Offline market simulator for the market-making kernel.
+//! Offline evidence tools for the market-making kernel.
 //!
-//! Simulates own orders through a price-time book, delayed messages and
-//! exact accounting. Three independent baselines and a calibrated reference
-//! policy share the simulated command path. `recording::generate` serializes
-//! QR-Hawkes or adversarial market paths as Binance frames; `production_replay`
-//! sends them through the same production Session, Engine, admission, virtual
-//! execution and canonical private-reply path as captured recordings. The
-//! independent L3 simulator remains for counterfactual
-//! baselines and market-impact experiments.
-//!
-//! Results describe the declared simulated world. Real-market calibration,
-//! real order execution and economic acceptance require separate evidence.
-//! This offline tool never authenticates or sends orders to a real venue.
-//! Time is integer nanoseconds; rates are per second and converted once.
+//! Recorded Binance public frames go through the production Session and Engine;
+//! counterfactual passive orders and model decisions are evaluated without
+//! touching the exchange. Results describe the declared observed world.
+//! Real-market calibration, real order execution and economic acceptance
+//! require separate evidence. This offline tool never authenticates or sends
+//! orders to a real venue. Time is integer nanoseconds; rates are per second
+//! and converted once.
 
 pub mod accounting;
 pub mod book;
-pub mod delivery;
-pub mod l3_execution;
 pub mod passive_replay;
-pub mod process;
-pub mod production_replay;
 pub mod recorded;
-pub mod recording;
 pub mod release_calibration;
-pub mod runner;
-pub mod scenarios;
 pub mod stats;
-pub mod strategy;
 pub mod training_export;
-pub mod venue;
 
-#[cfg(test)]
-mod sim_venue_e2e_tests;
 #[cfg(test)]
 #[path = "../../mm-core/tests/support/release_fixture.rs"]
 pub(crate) mod test_release_fixture;

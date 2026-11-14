@@ -1,10 +1,8 @@
 use clap::{Parser, Subcommand};
-use exchange_connectors::{execution::Binding, observation_bridge::ModelRelease};
-use mm_core::{engine::Config, joint::adverse_selection::GateTable};
-#[cfg(feature = "legacy-synthetic")]
-use mm_sim::recording::Spec;
+use exchange_connectors::execution::Binding;
+use mm_core::engine::Config;
 use mm_sim::{
-    passive_replay, production_replay, release_calibration,
+    passive_replay, release_calibration,
     training_export::{self, Hashed},
 };
 use serde::Serialize;
@@ -12,11 +10,10 @@ use std::{
     fs::File,
     io::{BufReader, Read, Write},
     path::{Path, PathBuf},
-    time::Instant,
 };
 
 #[derive(Parser)]
-#[command(about = "Offline production-kernel replay with a virtual venue")]
+#[command(about = "Offline recorded-data diagnostics and event export")]
 struct Cli {
     #[arg(long, global = true, default_value_t = 64 << 20)]
     maximum_bytes: usize,
@@ -26,47 +23,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Replay recorded Binance public frames through the production Session and Engine.
-    SimReplay {
-        #[arg(long)]
-        service: PathBuf,
-        #[arg(long)]
-        release: PathBuf,
-        #[arg(long)]
-        gate: Option<PathBuf>,
-        #[arg(long)]
-        options: PathBuf,
-        #[arg(long)]
-        l2: PathBuf,
-        #[arg(long)]
-        market: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        scratch: PathBuf,
-        #[arg(long)]
-        symbol: String,
-    },
-    #[cfg(feature = "legacy-synthetic")]
-    /// Generate Binance frames and feed them through the same production replay path.
-    SimGenerate {
-        #[arg(long)]
-        service: PathBuf,
-        #[arg(long)]
-        release: PathBuf,
-        #[arg(long)]
-        gate: Option<PathBuf>,
-        #[arg(long)]
-        options: PathBuf,
-        #[arg(long)]
-        generator: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        scratch: PathBuf,
-        #[arg(long)]
-        symbol: String,
-    },
     /// Estimate counterfactual passive queue and markout evidence from Binance recordings.
     MarkoutEstimate {
         #[arg(long)]
@@ -90,21 +46,6 @@ enum Command {
         maker_fee_millibp: i64,
         #[arg(long, default_value_t = 100)]
         margin_millibp: i64,
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Compare paired baseline policies on the same recorded Binance feed.
-    PairedBaseline {
-        #[arg(long)]
-        options: PathBuf,
-        #[arg(long)]
-        l2: PathBuf,
-        #[arg(long)]
-        market: PathBuf,
-        #[arg(long)]
-        gate: Option<PathBuf>,
-        #[arg(long)]
-        estimate: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -164,36 +105,6 @@ fn json<T: serde::de::DeserializeOwned>(path: &Path, maximum: usize) -> Result<T
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn service(path: &Path, maximum: usize, symbol: &str) -> Result<(Binding, Config), String> {
-    let value: serde_json::Value = json(path, maximum)?;
-    let binding: Binding =
-        serde_json::from_value(value["binding"].clone()).map_err(|e| e.to_string())?;
-    if binding.contract.identity.instrument != symbol {
-        return Err("CLI symbol does not match service binding".into());
-    }
-    let config: Config =
-        serde_json::from_value(value["core"].clone()).map_err(|e| e.to_string())?;
-    Ok((binding, config))
-}
-
-fn release(path: &Path, maximum: usize) -> Result<(ModelRelease, String), String> {
-    let bytes = read_bounded(path, maximum)?;
-    let sha = exchange_connectors::hash(&bytes);
-    let value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    Ok((value, sha))
-}
-
-fn gate(path: Option<&Path>, maximum: usize) -> Result<Option<GateTable>, String> {
-    path.map(|p| json(p, maximum)).transpose()
-}
-
-fn write_report(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    let mut file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(&bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())
-}
-
 fn create(path: &Path) -> Result<File, String> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -243,89 +154,6 @@ fn with_feed<T>(
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::SimReplay {
-            service: service_path,
-            release: release_path,
-            gate: gate_path,
-            options,
-            l2,
-            market,
-            output,
-            scratch,
-            symbol,
-        } => {
-            let (binding, config) = service(&service_path, cli.maximum_bytes, &symbol)?;
-            let options = json(&options, cli.maximum_bytes)?;
-            let (release, release_sha256) = release(&release_path, cli.maximum_bytes)?;
-            let gate = gate(gate_path.as_deref(), cli.maximum_bytes)?;
-            let mut public =
-                Hashed::new(File::open(&l2).map_err(|e| format!("{}: {e}", l2.display()))?);
-            let mut market_input =
-                Hashed::new(File::open(&market).map_err(|e| format!("{}: {e}", market.display()))?);
-            let started = Instant::now();
-            let report = production_replay::run(
-                binding,
-                config,
-                Some(release),
-                gate,
-                options,
-                BufReader::with_capacity(1 << 20, &mut public),
-                BufReader::with_capacity(1 << 20, &mut market_input),
-                &symbol,
-                &scratch,
-            )
-            .map_err(|e| e.to_string())?;
-            let inputs = [
-                public.finish(&l2.display().to_string()),
-                market_input.finish(&market.display().to_string()),
-            ];
-            write_report(
-                &output,
-                &serde_json::json!({
-                    "inputs": inputs, "release_sha256": release_sha256,
-                    "elapsed_seconds": started.elapsed().as_secs_f64(), "report": report,
-                }),
-            )
-        }
-        #[cfg(feature = "legacy-synthetic")]
-        Command::SimGenerate {
-            service: service_path,
-            release: release_path,
-            gate: gate_path,
-            options,
-            generator,
-            output,
-            scratch,
-            symbol,
-        } => {
-            let (binding, config) = service(&service_path, cli.maximum_bytes, &symbol)?;
-            let options = json(&options, cli.maximum_bytes)?;
-            let generator_bytes = read_bounded(&generator, cli.maximum_bytes)?;
-            let generated: Spec =
-                serde_json::from_slice(&generator_bytes).map_err(|e| e.to_string())?;
-            let generator_sha256 = exchange_connectors::hash(&generator_bytes);
-            let (release, release_sha256) = release(&release_path, cli.maximum_bytes)?;
-            let gate = gate(gate_path.as_deref(), cli.maximum_bytes)?;
-            let started = Instant::now();
-            let report = production_replay::run_generated(
-                binding,
-                config,
-                Some(release),
-                gate,
-                options,
-                &generated,
-                &symbol,
-                &scratch,
-            )
-            .map_err(|e| e.to_string())?;
-            write_report(
-                &output,
-                &serde_json::json!({
-                    "generator_spec_sha256": generator_sha256, "release_sha256": release_sha256,
-                    "elapsed_seconds": started.elapsed().as_secs_f64(), "report": report,
-                }),
-            )
-        }
         Command::MarkoutEstimate {
             plan,
             l2,
@@ -387,65 +215,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 "estimate_and_control_lower_positive": report.estimate_and_control_lower_positive,
             })).map_err(|e| e.to_string())?);
             Ok(())
-        }
-        Command::PairedBaseline {
-            options,
-            l2,
-            market,
-            gate: gate_path,
-            estimate,
-            output,
-        } => {
-            let options: passive_replay::PairedOptions = json(&options, cli.maximum_bytes)?;
-            let table: Option<GateTable> = gate_path
-                .as_ref()
-                .map(|p| json(p, cli.maximum_bytes))
-                .transpose()?;
-            let scenario = estimate
-                .as_ref()
-                .map(|p| {
-                    let bytes = read_bounded(p, cli.maximum_bytes)?;
-                    passive_replay::ScenarioTable::of(&bytes).map_err(|e| e.to_string())
-                })
-                .transpose()?;
-            let mut strategies = vec![
-                passive_replay::Strategy::NoTrade,
-                passive_replay::Strategy::FixedSpread,
-                passive_replay::Strategy::InventorySensitive,
-            ];
-            if table.is_some() {
-                strategies.push(passive_replay::Strategy::Gated);
-            }
-            if scenario.is_some() {
-                strategies.push(passive_replay::Strategy::ScenarioGated);
-            }
-            let mut inputs = Vec::new();
-            let report = with_feed(
-                &options.symbol,
-                options.units.as_ref(),
-                &l2,
-                &market,
-                &mut inputs,
-                |feed| {
-                    passive_replay::paired_feed(
-                        feed,
-                        &options,
-                        &strategies,
-                        table.as_ref(),
-                        scenario.as_ref(),
-                    )
-                    .map_err(|e| e.to_string())
-                },
-            )?;
-            write_new_json(
-                &output,
-                &serde_json::json!({
-                    "inputs": inputs,
-                    "report": report,
-                    "gate_sha256": table.as_ref().map(|t| t.estimate_sha256.clone()),
-                    "scenario_estimate_sha256": scenario.as_ref().map(|s| s.estimate_sha256.clone()),
-                }),
-            )
         }
         Command::CalibrateRelease {
             plan,
