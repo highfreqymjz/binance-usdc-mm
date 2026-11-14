@@ -1,6 +1,6 @@
 # Binance USDC 永续做市系统：统一内核设计规范
 
-更新于 2026-11-13。本文规定系统的目标行为与验收条件。实现进度见[实施状态](IMPLEMENTATION_STATUS.md)。
+更新于 2026-11-14（v7）。本文规定系统的目标行为与验收条件。实现进度见[实施状态](IMPLEMENTATION_STATUS.md)。
 
 本文是活动项目唯一的架构、数学、风险、经济计量和交付规范，整体替代此前内容，不再采用“后续补充章节覆盖旧章节”的规则。实现进度及复核范围见[实施状态](IMPLEMENTATION_STATUS.md)。
 
@@ -71,14 +71,14 @@
 
 ### 1.4 部署范围
 
-首版在靠近 Binance 的执行主机部署一个做市进程，交易一个 USDⓈ-M USDC 保证金线性永续。使用币安实录比较可成交性、价差和成交后价格位移，选定产品后把身份与规则冻结到配置和发布包。其余候选只供离线研究。USDT 公开行情可作同所领先信号。扩大交易范围须满足 §12.4 的实测容量及 §16.4 的发布条件。
+首版在靠近 Binance 的执行主机部署一个做市进程，交易一个 USDⓈ-M USDC 保证金线性永续。使用币安实录比较可成交性、价差和成交后价格位移，选定产品后把身份与规则冻结到配置和发布包。其余候选只供离线研究。USDT 公开行情可作同所领先信号：服务配置 `reference_symbol`（例如同一标的的 USDT 永续）以独立只读连接读取其 `bookTicker`，按本地接收时间作为 `Fact::ExternalQuote` 进入内核，只供观测的 `xdev` 标记（相对交易品种的偏离，按发布包分箱）；参考报价比当前批次早于 `external_maximum_age_ms`（默认 1 s）或参考流断开时 `xdev=na`，从不改动交易品种盘口、健康或准入。扩大交易范围须满足 §12.4 的实测容量及 §16.4 的发布条件。
 
-账户实际 maker 费率必须恰为零。启动与运行中核验产品、账户费率、生效窗口及费用资产；费率未知、非零或到期时阻止新增风险。taker、funding、退出成本和实际费用按账户证据入账。
+账户实际 maker 费率必须恰为零（负费率也不算零）。启动前由 `account-check` 按 §15.7 逐项核验，运行中按费率表有效期复核；费率未知、非零或到期时阻止新增风险。taker、funding、退出成本和实际费用按账户证据入账。
 
 ## 2. 产品、资本与最优性的边界
 
 1. 唯一部署目标是 Binance USDⓈ-M USDC 线性永续（见 1.4），BTCUSDC/ETHUSDC 仅为候选，具体产品、合约规则、抵押/结算币及账户模式须经真实账户与官方规则核验。Binance 的公开行情采集、延迟测量和影子运行在与其同区域的服务器上进行。
-2. 专用账户或子账户按 One-way、Single-Asset、Isolated 和关闭自动追加保证金的目标配置核验。启动读取真实持仓、抵押和权限；缺少所需能力时阻止交易。
+2. 专用账户或子账户按 One-way、Single-Asset、Isolated 和关闭自动追加保证金的目标配置核验（`account-check`，五个只读请求与判据见 §15.7）。启动读取真实持仓、抵押和权限；任一项不合格或读不到时阻止新增风险。
 3. 既有讨论的 1,000–5,000 USDC 是规划规模，不代表当前余额、可用保证金或资金授权。钱包、逐仓资金、保护资金、风险预算分别记录。
 4. 普通 Maker 使用经核验的 post-only 限价语义；Binance 的 LIMIT+GTX 是其专属编码。目标动作包括 Keep、Post、Cancel、Amend、顺序/受限重叠 Replace、Wait、reduceOnly IOC/MARKET。每个动作单独验证能力与中间状态；未验证动作不进入生产可行域。
 5. 不固定 spread、金额档、资本使用率、订单寿命、层数或杠杆。有限计算域可以存在，但必须记录边界、未搜索部分和扩大域后的变化，不能把算力限制称作经济最优。
@@ -325,6 +325,8 @@ K_obs(dτ,dR,db',dz',dy | z,b,a)
 
 输出至少区分：unsupported（无支持/关键误差无界）、decision_unidentified（相容模型或可信误差允许排序翻转）、identified_improvement（相对指定基准的下界为正）、identified_best_in_domain（对所有域内替代动作的配对下界均非负，容差及平局规则已声明）。相对 Keep 为正不等于全局最优。数值界、统计区间和结构敏感性分别列示；只有具覆盖论证的界才能合并称证书。未识别不等于动作无价值，也不意味着 Keep 安全；由独立安全核选择当时可行的保护动作。
 
+**队列位置界（统筹裁决，已实现）**：同一网格分别按 Front（排最前）与 Back（排最后）两种队列估计校准并求解两个发布包（`compare-queue-bounds`）；释放切片上两者都有支持的节点的最大 |V_front − V_back| 作为 `belief_compression` 误差项写入发布包，决策切片上两边最优动作不同的节点记为 `unidentified`。线上插值模板触及任一 unidentified 节点的状态不新增风险。执行层隐状态尚未进入模型，它们的分解误差不在此界内。
+
 风险可行域要在候选模型间共同有效，或明确是哪种概率/鲁棒委托；不能先按有利模型放宽约束再比较收益。识别实验优先针对会翻转动作的分歧，而非只降低参数方差。只读 shadow 无法自动识别未执行动作；真实试验另受已有权限、执行门和试验预算约束。
 
 ### 6.5 Joint Path Risk Kernel（联合路径风险）
@@ -409,6 +411,8 @@ J*(s) − J^(lift π_hat)(s) ≤ 2δ + η
 
 固定物理时间 T 下事件数可能随机且无上界。应证明累积误差的期望/尾界，或截断 N 并界定余下概率及奖励/风险尾部；不能直接代入平均事件数而忽略条件误差和尾部。无可积或尾部控制时不签有限证书。折扣模型只有真实目标包含折扣时才可使用相应收缩界，不能人为折扣以方便证明。
 
+**已实现的门与会话残差账本（统筹裁决 B）**：新增风险的准入门使用 ε_A = B_V + B_W（V̂ 的误差预算加不新增风险值 Ŵ 的误差预算，货币单位），任一项未知则不准入新增风险；受门约束策略的值 Û 及其预算 B_U 未知时同样不新增风险。每次实际执行的连续决策把贪心残差 ρ_k = T(t_k,x_k) − max_b Q̂_T(t_k,x_k,b) 的正部累加进会话账本 Σρ_k（内核 `State::continuous_residual`）；超过发布包的残差预算 D 后本会话不再新增风险并走安全退出，于是 J ≥ W − (B_W + B_U) − D − 退出缺口。D = 构建时测得的最大残差 × 声明的复核次数 `residual_reviews`；未声明则 D 未知、不新增风险。
+
 离线证据包保存信息/核/观测/压缩/动作映射版本、支持域、继续策略、终端与风险合同、各误差及其来源、置信适用范围、scope gap和失效条件。线上Proposal只引用不可变发布证据ID，并携带当前事实版本、候选/误差摘要、期限与风险身份；不得逐次复制或验证完整证明。字段未知则明确approximate/unsupported；数值精度不替代数据识别或盈利证据。
 
 ### 7.5 最小 Fast Path 合同
@@ -423,7 +427,7 @@ lower_A(S,a) = A_hat(S,a) − epsilon_difference(S,a)
 
 共同 H、终端、风险资源与财富单位不变；候选价格、数量、层数和管理时机仍由价值比较决定，不改成固定 spread/TTL 策略。计算预算限制候选范围，必须承认域外最优性未知。误差优先直接界定配对动作差；否则保守使用两个 Q 误差之和。`lower_A>0` 只是相对 Keep 改善的条件证据，不是未来盈利保证，也不证明最优性。
 
-**新增风险的准入基准（统筹裁决 2026-11-14）**：上式的 `A_hat` 用于候选之间的排序。凡是会增加敞口或在途风险的候选，准入另以“不新增风险基线”比较：`lower_new(S,a) = Q_hat(S,a) − W_release(S) − epsilon_W(S,a)`，其中 `W_release` 是同一模型、终端、风险资源下只允许 Keep/Cancel/Reduce 等不新增风险动作时的继续价值，随发布包离线求解并带自身误差；`lower_new>0` 才准入。原因：`Q_hat(S,Keep)` 已含“下一复核再挂”的选择权，挂单相对 Keep 的优势只有复核步长量级，复核间隔变短时永远小于误差界，系统因而从不挂单（独立参考解对照已复现）。`W_release` 未知或其误差未知时不准入新增风险。
+**新增风险的准入基准（统筹裁决 2026-11-14）**：上式的 `A_hat` 用于候选之间的排序。凡是会增加敞口或在途风险的候选，准入另以“不新增风险基线”比较：`lower_new(S,a) = Q_hat(S,a) − W_release(S) − epsilon_W(S,a)`，其中 `W_release` 是同一模型、终端、风险资源下只允许 Keep/Cancel/Reduce 等不新增风险动作时的继续价值，随发布包离线求解并带自身误差；`lower_new>0` 才准入。原因：`Q_hat(S,Keep)` 已含“下一复核再挂”的选择权，挂单相对 Keep 的优势只有复核步长量级，复核间隔变短时永远小于误差界，系统因而从不挂单（独立参考解对照已复现）。`W_release` 未知或其误差未知时不准入新增风险。实现中 `epsilon_W` 取 ε_A = B_V + B_W（§7.4）。
 
 Keep 本身必须可行；Keep 不安全时不以它作为继续持单许可，交安全逻辑。所有普通动作经过同一支持域、风险和发送门。候选排序不明确时保留仍安全的可行策略或停止新增风险，不临时拉起研究求解器。超支持或无可行解时按已验证的撤单/对账/减仓计划处置，不默认市价退出一定成功。
 
@@ -1017,6 +1021,8 @@ Boot→Recovering→ReadOnlyReady→ModelReady→Trading。恢复先获取独占
 
 原始记录和 bootstrap 同时限制条数/serialized bytes，Book、dedup、线程队列各自有界。缺口不是无事件暴露；补数用于历史完整性，不触发过去的交易动作。原始→标准化→决策→发送→回报→账本可重放并有 hash/version。
 
+**WAL 写入（已实现）**：服务每轮先排空入站批次，再对整批做一次 fsync（组提交，默认 1024 条 / 5 ms；证据 WAL 与核心 WAL 共用屏障，证据先于核心）；任何发送前的记录（Attempt）仍立即持久。批次之间内核派生的记录（模型 tick、派生健康）不单独 fsync，随下一批、下一条持久记录或最迟 `DERIVED_COMMIT_BOUND`（1 s）一起提交，它们没有外部效果。核心记录不再逐条重复写盘口，盘口由 canonical 事实重放得到；模型 tick 只在发布包的复核到期时写入；健康由内核推导（§15.6.1）。东京影子实测（单交易对公开行情加决策影子）WAL 增长约 0.75 GB/h。
+
 封口 WAL 才可压缩；原 WAL、压缩对象、全量解压内容、大小/记录数和 canonical hash 核验。云归档需版本对象、完整性与独立恢复证明；验证前不删本地唯一证据，S3 ETag 不替代内容校验。敏感资料不入 Git。
 
 CapabilityManifest 记录方法/path/环境/签名/单位/参数互斥/响应与错误确定性/权重/幂等范围/历史保留/核验日期/fixture。规则、费率、Funding 间隔、连接路由与生命周期按当前文档及账户刷新，不硬编码示例。收入分页能力若无法保证同毫秒高密度记录完整，使用受支持导出并保持缺口，不声称补齐。
@@ -1041,7 +1047,7 @@ IP 权重、账户订单数、WS 连接消息与量化交易指标统一限流�
 
 #### 15.6.1 多维健康与事件驱动 I/O
 
-健康不再由单一 `Book.invalid` 标志决定，而是由六维独立维护：`book`、`trade`、`reference`、`private`、`account`、`model`。每个 feed 自身记录 `status`（Healthy/Stale/Invalid/Missing）、最后接收时刻与有效截止时刻；降级 feed 不自动使无关 feed 失效。各消费者按其依赖判断：`risk_usable()` 要求 book/private/account 可用；`all_healthy()` 要求全部健康。健康事实作为 `Fact::SystemHealth` 进入 canonical 帧，由单写者原子提交，不可被控制面手填跳过。
+健康不再由单一 `Book.invalid` 标志决定，而是由六维独立维护：`book`、`trade`、`reference`、`private`、`account`、`model`。每个 feed 自身记录 `status`（Healthy/Stale/Invalid/Missing）、最后接收时刻与有效截止时刻；降级 feed 不自动使无关 feed 失效。各消费者按其依赖判断：`risk_usable()` 要求 book/private/account 可用；`all_healthy()` 要求全部健康。健康由内核从已提交事实推导（纯函数，替代逐帧的 `HealthSystem` 记录）；Session 只在其自身推导与内核不同时记录 `HealthSystem`。健康不可被控制面手填跳过。
 
 `Book.invalid` 保留为 `Book` 结构体内部的深度一致性失效标记（快照/增量连续性、覆盖范围、价格/数量网格校验），系统层面的准入判断已全部迁移到 `SystemHealth`，不再直接读取 `book.invalid` 做准入决策。
 
@@ -1053,15 +1059,31 @@ WebSocket 与网关 I/O 采用事件驱动：通过 `mio::Poll` 阻塞等待可�
 
 首版生产控制面分为只读status、明确的停新增/停止请求及经授权的发布操作。原始frame/Event/测试计划注入是开发诊断能力，生产不得作为绕过来源验证、风险委托、模型发布或资金权限的后门。允许的操作、调用身份、版本前置条件及审计记录由发布配置显式限制。部署加载一个已验收模型包；生产不执行fit/compile、自动参数切换或研究任务。
 
-正常退出和受控信号必须进入同一停机状态：停止新增→撤风险订单/解析UNKNOWN→在已核实能力及净方向下退出或按委托保留仓位→最后账户/订单核对→记录clean/unclean、未决命令和残余敞口→封口。仅断连接、stop文件出现或进程返回0不能证明clean。退出超时保留unclean结果，独立watchdog继续按其权限减险。无人值守真实资金部署要求经演练的独立保护；否则仅能按明确的有人监管/受限实验权限运行。
+正常退出和受控信号必须进入同一停机状态：停止新增（锁存 `shutdown_requested`；内核立即撤回已准备但从未发出的报价 `Work::Withdraw`，这些报价在 `take_command` 记下 Attempted 之前不可能离开进程；应急 driver 只在内核未 halt 时拒绝 prepared 报价）→撤风险订单/解析UNKNOWN→在已核实能力及净方向下退出或按委托保留仓位→最后账户/订单核对→记录clean/unclean、未决命令和残余敞口→封口。仅断连接、stop文件出现或进程返回0不能证明clean。退出超时保留unclean结果，独立watchdog继续按其权限减险。无人值守真实资金部署要求经演练的独立保护；否则仅能按明确的有人监管/受限实验权限运行。
 
 交易所认证与传输还需显式验证TLS证书/主机名、固定环境host及重定向策略；环境代理不应悄悄改变签名请求路由，任何许可代理必须显式配置并审核。451/权限或账户资格限制锁定对应环境，不切域名、账户或通道规避。密钥仅授予必要交易/只读权限，缺少费用查询权限不得借机授予转账/提现；轮换不得把secret、签名URL或鉴权回显写入日志。#53/#56/#58分别负责实现、独立测试和运维说明。
+
+**启动账户核验（`account-check`，已实现）**：只读，五个请求；任何一项 fail 或 unknown 即账户不合格、不新增风险。结果逐项写入 runlog（`account_check_item`：detail 为 `<项> <pass|fail|unknown> <来源>: <说明>`，附证据 sha256；最后一条 `account_check_summary`）。
+
+| 项 | 读取 | 合格条件 |
+|---|---|---|
+| product | `GET /fapi/v1/exchangeInfo` | `PERPETUAL`、`TRADING`、`marginAsset=quoteAsset=USDC` |
+| maker_fee_zero | `GET /fapi/v1/commissionRate` | maker 恰为 0 |
+| one_way / single_asset | `GET /fapi/v1/accountConfig` | `dualSidePosition=false`、`multiAssetsMargin=false` |
+| isolated / auto_add_margin_off | `GET /fapi/v1/symbolConfig` | `marginType=ISOLATED`、`isAutoAddMargin=false` |
+| api_key_no_withdrawal | `GET /sapi/v1/account/apiRestrictions`（`api.binance.com`） | `enableWithdrawals=false`、`enableInternalTransfer=false`、`enableReading=true`、`ipRestrict=true`；`enableFutures` 交易部署为 true、只读部署为 false |
+
+出站白名单：Binance 请求只允许 `fapi.binance.com` 的 `/fapi/` 路径，唯一例外是实盘环境下这一个签名 `GET /sapi/v1/account/apiRestrictions`；其他 SAPI/现货路径、方法或 demo 环境在解析域名前拒绝（`rest::rest_destination`）。负责人在配置 `account_check.key` 中的密钥记录只作说明，不作合格依据。
+
+**私有只读部署**：`private=true` 且 `read_only=true`，没有 `execution`、`control_socket`、`decision_shadow`；配置校验拒绝任何下单能力。它用于真实账户私有流的观察与启动核验；没有对账读取，内核保持 `reconciliation_required`。公开只读的决策影子（`decision_shadow`）见运行手册。
 
 合约暂停/下架/结算、规则/费用或能力过期必须进入准入条件，停止不再合法的新增并保留撤单/退出处理。计划维护、宏观事件窗口及运营者在场要求只作为显式风险委托输入：启用时提供来源/时区/有效期与缺失处置，未启用不引入第二个研究/日历服务。#53提供产品状态，#54实施准入，#58记录部署策略和故障流程。
 
 ### 15.8 发布包、证据与升级恢复
 
 发布manifest绑定代码/配置schema、交易所环境/账户/产品、规则/费用/预算/能力版本、模型schema/参数/继续价值及终端边界hash、合法候选/执行模板、风险委托、支持域与有效期、时钟依据、资源上限及验证证据。不可变语义对象的hash排除cache、计数、运行游标和随机序列化顺序；缓存是可丢弃加速物，不是交易许可。
+
+**发布包加载（已实现）**：发布文件按路径和 sha256 加载（服务的 `model_release_file`，离线工具的 `--release`/`--release-sha256`），文件上限可配置（`maximum_bytes` / `--release-maximum-bytes`），默认 512 MiB；核心 WAL 只记已安装制品的哈希（`Event::InstallRelease`），checkpoint 也只存哈希，因此重放必须加载同一发布文件。中断恢复合同（`recovery`：预热、重新预热次数、撤单 TTL）在发布文件内，随文件 sha256 核验；没有它时任何中断都锁存模型故障。残差预算 D 与 `residual_reviews` 属于发布身份（§7.4）；缺 `residual_reviews` 时 D 未知，发布包不新增风险。
 
 WAL/checkpoint带schema与身份，保存来源epoch/游标、账务与成交/现金去重身份、订单及命令代际、UNKNOWN、预算占用、模型版本/重放信息和证据链。重启丢弃旧健康/租约许可，重新对账后解锁。恢复时间与保留范围有界；不足时报告缺口，不将初始余额或丢失历史补为零。具体checkpoint结构、兼容迁移及验证向量由实现PR冻结；没有已验证迁移则拒绝读取，而非猜旧schema。
 
@@ -1224,10 +1246,12 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 | connector `bootstrap/auto_recovery/watchdog/control` | 保守启动、恢复/独立接管/权限收敛/停机；不得制造未验证许可 |
 | connector `observation_bridge` | 从已提交canonical事实映射联合标签与支持域；不维护第二本盘口 |
 | core `input/facts/engine/status` | 原子事实/游标/状态提交及可检查状态 |
-| core `contracts/risk/orders/ledger/safety/actions` | 精确财富、硬风险、命令/订单FSM和独立应急；经济动作选择仍唯一 |
+| core `contracts/risk/orders/ledger/safety/health` | 精确财富、硬风险、命令/订单FSM、派生健康和独立应急；经济动作选择仍唯一 |
 | core `journal/request_budget/service/fencing/handoff/recovery` | 持久门、预算、独占发送、完整恢复和重放；不依赖具体交易所 |
-| core `joint::{observed_training, compile, qvi, numeric, evidence, job}` 与模型CLI | 离线拟合/编译/参考/诊断，不能在实盘反应器做全域求解 |
-| core `joint` 中过程/过滤、控制/继续价值/缓存/证书及engine决策路径 | 固定发布模型的增量信念和有限候选；统一奖励/误差/风控检查 |
+| core `joint::{fitting, observed_training, compile, qvi, numeric, job, identity}`，connector `release_calibration/release_template/training_export` 与离线 CLI | 离线拟合/编译/参考求解/误差估计（含 Front/Back 队列界与动作限制误差），不能在实盘反应器做全域求解 |
+| core `joint::{hawkes, market, belief_qvi, execution_lift, latency, adverse_selection, parametric, control, wealth}`、`joint::qvi_runtime` 与 engine 决策路径 | 固定发布模型的增量信念和有限候选；统一奖励/误差/门/残差账本/风控检查 |
+| connector `sim_replay/passive_replay` 与 `mm-sim` | 录制闭环回放（生产 Session 与内核加模拟撮合）与生成式模拟；无账户网络权限 |
+| connector `account_check/clock_check` | 启动账户核验与服务器时钟核验；只读 |
 | tests、CI、依赖清单/lockfile、README/示例/状态 | 独立一致性/故障/模拟接口/工程检查 |
 | 发布/运维脚本、manifest和离线账户经济工具 | 可安装运行、停止恢复、升级回滚和完整账户统计；按需运行 |
 
@@ -1320,7 +1344,7 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 | 热路径数据传递 | 单写者 + WAL 串行化；先固定队列语义与溢出失败（不静默覆盖），再按排队延迟评估 `rtrb` SPSC / Tokio bounded `mpsc` | 默认无界 MPMC；自建锁队列掩盖过载 | 生产 |
 | Order Book | `BTreeMap` 作参考；生产容器基准裁决 | 直接宣布 `Vec` 最优 | 生产 |
 | Hawkes 在线推断 | 自研指数核递推（`joint/hawkes.rs` `Memory::advance/excite/rates`） | 通用优化器在线重拟合 | 生产 |
-| Joint Bayesian Filter | 局部稀疏前向滤波 + 数值稳定归一化；CTMC 用 `ctmc::SparseGenerator` + Uniformization | 通用全状态粒子过滤作为默认；仅在稀疏状态空间不可接受时才采用 Rao–Blackwellized 粒子 | 生产 |
+| Joint Bayesian Filter | 局部稀疏前向滤波 + 数值稳定归一化（`joint/belief_qvi.rs` 连续后验动力学，`joint/market.rs` 队列/执行机制） | 通用全状态粒子过滤作为默认；仅在稀疏状态空间不可接受时才采用 Rao–Blackwellized 粒子 | 生产 |
 | 矩阵计算 | 小状态直接数组；离线 `faer` | 全部使用动态 `ndarray`；在线引入通用矩阵库 | 生产小数组 / 离线 `faer` |
 | 稀疏转移结构 | 离线 `sprs` 构造与交叉验证；在线专用 CSR，预分配内存，不重新构造 | 每事件重建 Sparse Matrix | 离线构造 / 生产专用 CSR |
 | 模型参数拟合 | 离线 `argmin` L-BFGS + 自定义联合观测似然；多初始点、时间外校准、可识别性说明 | 把 L-BFGS 当 Hawkes 非凸似然全局最优保证；在线训练 | 离线 |
@@ -1335,13 +1359,13 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 
 ### 19.3 三项优先算法优化
 
-#### 19.3.1 联合后验滤波的数值稳定性（`joint/ctmc.rs`、`joint/belief_qvi.rs`）
+#### 19.3.1 联合后验滤波的数值稳定性（`joint/belief_qvi.rs`、`joint/market.rs`）
 
 - 稀疏表示：只保留合法的状态转移；两个状态向量交替使用，矩阵稀疏结构在离线生成，在线不重新构造。
 - 数值稳定：对很小似然引入 log-domain 归一化或尺度因子，防止连续条件化后概率全部下溢；归一化因子同时用于累积观测似然。
-- CTMC Uniformization：`P(Δt) = e^(-νΔt) Σ (νΔt)^n/n! R^n`，`ν ≥ max_i(-Q_ii)`，用 Poisson 尾部控制截断误差。若生成矩阵在区间内随市场状态、Hawkes 记忆或动作变化，必须分段或扩展状态，**不能**用一份固定 `Q` 的矩阵指数代替真实过程。
-- 周期批次联合核：直接使用批次转移矩阵，禁止在同一区间重复乘上 CTMC 生存概率（设计 5.4）。
-- 必须上界：Poisson 尾部截断误差、`unsupported_mass`、`reward_error_bound`，分别报告，不静默下溢。
+- 区间内传播：生成元随市场状态、Hawkes 记忆或动作变化时必须分段或扩展状态，**不能**用一份固定生成矩阵的矩阵指数代替真实过程（独立的 CTMC/uniformization 模块已删除，传播在 `belief_qvi` 内完成）。
+- 周期批次联合核：直接使用批次转移，禁止在同一区间重复乘生存概率（设计 5.4）。
+- 必须上界：截断误差、`unsupported_mass`、`reward_error_bound`，分别报告，不静默下溢。
 
 #### 19.3.2 QVI 配对 Action Advantage 与误差上界（`joint/qvi_runtime.rs`、`joint/qvi.rs`）
 
@@ -1349,7 +1373,7 @@ G 按统一账户财富口径扣真实 fees/funding/退出和运行成本，处�
 - 这比单独把每个 Q 算精确更有效，且更直接服务于动作排序可信性。不得以此删掉终端库存价值或风险核；候选使用相同物理终点、相同条件信息和完整财富核。
 - 继续价值压缩：先使用具有明确节点的稀疏状态网格；连续变量局部线性或多线性插值；在动作排序可能翻转、退出成本折点、保证金约束边界附近增加分辨率；只在声明支持域内使用插值结果；将插值误差和状态压缩误差分别计算。
 
-#### 19.3.3 静态事件依赖执行计划预编译（`joint/market.rs`、`joint/connected.rs`）
+#### 19.3.3 静态事件依赖执行计划预编译（`joint/market.rs`、`joint/compile.rs`）
 
 - 离线构建：固定 Hawkes 核结构及参数；各事件类型对应的状态更新计划；局部联合转移图的稀疏索引；必要的数值积分常量；继续价值表示与插值结构；已验证的动作支持域、误差和发布身份。
 - 线上启动完成校验、预分配和初始化；此后每条行情只运行已确定的更新计划，不缓存动作本身（设计 7.6）。少量固定事件类型用 Rust `enum`、预构建事件计划和专用函数，不建立复杂动态 DSL。

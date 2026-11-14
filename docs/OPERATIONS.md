@@ -34,7 +34,11 @@ Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提�
 | `private` | 私有 worker；公开示例为 false |
 | `execution` | 可选执行 Driver；应急模式不具有正常报价权限 |
 | `control_socket` | 可选本地 owner 接口，不能替代正式发布和执行许可 |
-| `model_release` | 固定、版本化的模型发布包，需身份、支持域、时限和误差证据 |
+| `model_release` / `model_release_file` | 固定、版本化的模型发布包，需身份、支持域、时限和误差证据；文件形式按路径 + `sha256` 加载，`maximum_bytes` 默认 512 MiB，WAL 只记制品哈希 |
+| `reference_symbol` | 可选只读参考品种（如同一标的的 USDT 永续），只供观测 `xdev`；过期（默认 1 s）或断开时 `xdev=na`，不影响交易品种 |
+| `decision_shadow` | 公开只读决策影子：装发布包、只读公开行情，在发布包拷贝上算提议写进 runlog `shadow_proposal`；不能与私有流、execution、control_socket 同时出现 |
+| `read_only` | 私有只读：`private=true` 且没有 execution、control_socket、decision_shadow；配置校验拒绝任何下单能力 |
+| `account_check.key` | 负责人对 API 密钥的记录，只写进 `account-check` 的说明，不作合格依据 |
 
 `examples/binance-demo-execution.json` 是合成 demo 应急示例，`emergency_only=true`，不代表真实账户或完整报价配置。
 
@@ -44,17 +48,22 @@ Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提�
 - `export-training`：经生产 Session/内核导出公开训练数据；不能重建未记录的 apply 时间、私有决策流和 timer tick。
 - `calibrate-release`：通过冻结 Plan/Program 和数据拟合、构建发布输入；不能从事实类别或特征轴凭空生成隐藏过程与执行模型。
 - `markout-estimate`、`paired-baseline`：离线参考和对照；真实后续公开行情不能证明自有成交。
-- `core-model`、`core-kernel`、`account-economics`、`mm-sim`：无账户网络权限的离线工具。
+- `build-release`、`verify-release`：离线构建与核验发布包（`verify-release` 默认从包内 program 与误差输入完整重建并比对哈希）。
+- `calibrate-edge-release`、`compare-queue-bounds`、`estimate-action-restriction`、`markout-validate`：双边报价发布包的拟合；Front/Back 队列界（写 `belief_compression` 证据与 unidentified 节点）；动作限制误差；逆向选择估计在后续不相交回放上的复核。两个误差证据文件经 `calibrate-edge-release --declared-error` 读入。
+- `sim-replay`：离线闭环回放（设计 2.3、16.4）：币安录制（`--l2` bn、`--market` bnm，解压后）经生产 Session 与内核驱动 `--release`，命令由模拟撮合在重建盘口上执行，回报回到内核；同一财富账户比较发布包、不交易和固定价差，给配对块自助法区间。`--events` 写逐事件行以定位两次运行的首个分歧。不连网、不鉴权。
+- `account-check --config`：启动前账户核验（设计 15.7），只读五个请求，读 `BINANCE_API_KEY`/`BINANCE_API_SECRET`，结果打印 JSON 并写进配置的 runlog；账户不合格时退出码非零。
+- `model`、`account-economics`、`mm-sim`：无账户网络权限的离线工具。
+- 全局参数 `--release FILE --release-sha256 HEX [--release-maximum-bytes N]`：离线读取核心 WAL 的工具（`wal-verify`、`wal-checkpoint`、`replay --wal`）必须先加载 WAL 所装的同一发布文件，因为 WAL 只记它的哈希。
 
 命令参数见 `crates/exchange-connectors/src/main.rs`。
 
 ## 部署与凭据
 
-目标部署只有 Binance 单个 USDC 永续市场的做市主进程及真实资金无人值守所需的独立保护进程。当前 deploy 脚本只交付公开只读采集，不代表实盘主服务/watchdog 已交付。按设计，只读诊断可跟随实时事件或回放数据；正式评分和经济报告使用封口数据。训练、拟合与参考求解在交易进程外完成。主/应急进程使用独立证据与core WAL；authority和部署epoch须一致，owner不同。
+目标部署只有 Binance 单个 USDC 永续市场的做市主进程及真实资金无人值守所需的独立保护进程。当前 deploy 交付三类实例：公开录制影子与公开决策影子（`mm-shadow@`）、没有下单能力的私有只读实例（`mm-readonly@`，负责人步骤与命令见 [deploy/README.md](../deploy/README.md) 的“私有只读”）；不代表实盘主服务/watchdog 已交付。东京影子实测 WAL 增长约 0.75 GB/h（单交易对公开行情加决策影子），磁盘预算按 `mm-preflight.sh --config` 核算。按设计，只读诊断可跟随实时事件或回放数据；正式评分和经济报告使用封口数据。训练、拟合与参考求解在交易进程外完成。主/应急进程使用独立证据与core WAL；authority和部署epoch须一致，owner不同。
 
 生产 Binance 凭据使用 BINANCE_API_KEY/BINANCE_API_SECRET。仅授必要读取/交易权限，不授转账/提现。凭据通过环境注入，不写配置、Git、原始归档或日志。查询费用资格的独立权限不能扩大交易密钥权限。
 
-启动并允许新增风险前须验证账户实际 maker 费率恰为零且仍有效；当前自动检查的缺口见[实施状态](IMPLEMENTATION_STATUS.md)。启动前检查规则/账户/结算币/能力、请求成本与scope、独占预算依据、服务器时间误差、退出权限、发布包来源及有效期。真实资金配置必须由真实账户信息构建；公共service示例不能改一个开关就作为实盘或watchdog配置。
+启动并允许新增风险前须验证账户实际 maker 费率恰为零且仍有效：`account-check` 逐项核验产品、maker 费、One-way、Single-Asset、Isolated、自动追加保证金关闭和密钥权限（`GET /sapi/v1/account/apiRestrictions`，出站白名单唯一的 SAPI 例外），任一项 fail 或 unknown 即不合格。它尚未在真实账户上运行过，见[实施状态](IMPLEMENTATION_STATUS.md)。启动前检查规则/账户/结算币/能力、请求成本与scope、独占预算依据、服务器时间误差、退出权限、发布包来源及有效期。真实资金配置必须由真实账户信息构建；公共service示例不能改一个开关就作为实盘或watchdog配置。
 
 ## 启动和恢复
 
@@ -68,7 +77,7 @@ Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提�
 
 ## 停机和故障
 
-用配置stop_file或受支持管理操作进入受控退出。返回报告中的clean标记及未决/残仓才是退出结果；进程结束、断连接或触发stop都不单独证明已经撤单平仓。
+用配置stop_file或受支持管理操作进入受控退出。停止请求锁存 `shutdown_requested`，内核随即撤回已准备但从未发出的报价（不发送）。返回报告中的clean标记及未决/残仓才是退出结果；进程结束、断连接或触发stop都不单独证明已经撤单平仓。
 
 | 情况 | 必须检查的结果 |
 |---|---|
