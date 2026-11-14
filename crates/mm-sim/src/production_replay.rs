@@ -105,12 +105,33 @@ pub struct ReleaseRun {
     pub recovery: Option<mm_core::contracts::ModelRecovery>,
     pub refused: BTreeMap<String, u64>,
     pub wal_replay: Option<WalReplayEvidence>,
+    /// Number of durable commands successfully handed to the virtual venue.
+    pub virtual_submissions: u64,
+    /// Bounded evidence linking Core proposals to durable venue submissions.
+    pub submission_trace: Vec<VirtualSubmission>,
+    pub submission_trace_truncated: bool,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct WalReplayEvidence {
     pub head_sequence: u64,
     pub state_digest: String,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirtualSubmission {
+    pub submitted_at_ns: u64,
+    pub command_id: u64,
+    pub action: Action,
+    pub proposal_command_linked: bool,
+    pub proposal_engine_sequence: Option<u64>,
+    pub proposal_information_sequence: Option<u64>,
+    pub decision: Option<String>,
+    pub decision_value: Option<f64>,
+    pub decision_advantage: Option<f64>,
+    pub decision_error_bound: Option<f64>,
+}
+
+const MAX_SUBMISSION_TRACE: usize = 256;
 
 struct Tracker {
     start: u64,
@@ -245,6 +266,36 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
 }
 
 impl ReleaseState {
+    fn record_virtual_submission(&mut self, command: &mm_core::joint::control::Command, now: u64) {
+        self.stats.virtual_submissions = self.stats.virtual_submissions.saturating_add(1);
+        if self.stats.submission_trace.len() >= MAX_SUBMISSION_TRACE {
+            self.stats.submission_trace_truncated = true;
+            return;
+        }
+        let submitted_action = serde_json::to_value(&command.action).ok();
+        let proposal = self.engine.state().last_continuous.as_ref();
+        let linked = proposal.is_some_and(|proposal| {
+            proposal.plan.commands.iter().any(|planned| {
+                planned.id == command.id
+                    && submitted_action.as_ref()
+                        == serde_json::to_value(&planned.action).ok().as_ref()
+            })
+        });
+        let proposal = proposal.filter(|_| linked);
+        self.stats.submission_trace.push(VirtualSubmission {
+            submitted_at_ns: now,
+            command_id: command.id,
+            action: command.action.clone(),
+            proposal_command_linked: linked,
+            proposal_engine_sequence: proposal.map(|p| p.engine_sequence),
+            proposal_information_sequence: proposal.map(|p| p.information_sequence),
+            decision: proposal.map(|p| format!("{:?}", p.decision.choice)),
+            decision_value: proposal.map(|p| p.decision.value),
+            decision_advantage: proposal.and_then(|p| p.decision.advantage),
+            decision_error_bound: proposal.and_then(|p| p.decision.epsilon_a),
+        });
+    }
+
     fn new(
         binding: Binding,
         config: Config,
@@ -483,6 +534,7 @@ fn service<V: CommandSink>(
                     };
                 let lot = r.engine.state().config.contract.units().lot;
                 let tick = r.engine.state().config.contract.units().tick;
+                let trace_command = command.clone();
                 let scale_price = |price: i64| -> Result<i64> {
                     price
                         .checked_mul(tick)
@@ -535,6 +587,7 @@ fn service<V: CommandSink>(
                 };
                 count(commands, kind);
                 venue.submit_arrival(now, arrival)?;
+                r.record_virtual_submission(&trace_command, now);
                 clock.tick();
             }
             Work::RefreshHealth => {

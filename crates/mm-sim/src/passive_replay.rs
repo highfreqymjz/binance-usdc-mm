@@ -2762,7 +2762,7 @@ mod tests {
     #[test]
     fn the_binance_feed_mirrors_the_production_book() {
         const DOGE: &str = include_str!(
-            "../tests/fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson"
+            "../../exchange-connectors/tests/fixtures/recorded/bn-20261113-03-r1794538881-DOGEUSDC-excerpt.ndjson"
         );
         let units = Units {
             price_decimals: 6,
