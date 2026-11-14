@@ -11,6 +11,7 @@
 ```sh
 cargo build --locked --release -p exchange-connectors
 cargo build --locked --release -p exchange-connectors --no-default-features --features offline-tools --bin exchange-offline
+cargo build --locked --release -p mm-sim --bin account-economics
 sudo useradd --system --home-dir /var/lib/mm --shell /usr/sbin/nologin mm
 sudo deploy/bin/mm-install.sh --no-build
 sudo systemctl daemon-reload
@@ -39,7 +40,7 @@ sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC \
 
 ## 运维工具
 
-`exchange-connectors` 是 live 服务和只读查询入口。证据报告、WAL 检查/基准及发布制品校验由独立 `exchange-offline` 提供；该二进制以 `--no-default-features` 构建，不包含订单发送入口。录制分析、拟合/训练和完整生产 Core 模拟由 `mm-sim-replay` 提供，按需构建运行，不由部署包安装。手动运行连接器离线命令时使用 `--venue binance --symbol <symbol>` 前缀。安装器分别构建并安装 live 与运维二进制，systemd 服务始终指向 live 二进制。
+`exchange-connectors` 是 live 服务和只读查询入口。证据报告、WAL 检查/基准及发布制品校验由独立 `exchange-offline` 提供；该二进制以 `--no-default-features` 构建，不包含订单发送入口。录制分析、拟合/训练和完整生产 Core 模拟由 `mm-sim-replay` 提供，按需构建运行，不由部署包安装。只读账户经济评价工具 `account-economics` 归 `mm-sim` 包构建，由安装器作为离线运维工具安装。手动运行连接器离线命令时使用 `--venue binance --symbol <symbol>` 前缀。systemd 服务始终指向 live 二进制。
 
 - `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查。
 - `mm-shadow-stop`：写停止标记并等待公开服务结束；不证明真实账户已撤单或清仓。

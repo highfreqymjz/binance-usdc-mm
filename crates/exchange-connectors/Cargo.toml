@@ -12,11 +12,6 @@ live-orders = []
 offline-tools = ["mm-core/offline-model-tools"]
 
 [[bin]]
-name = "account-economics"
-path = "../../scripts/account_economics.rs"
-required-features = ["offline-tools"]
-
-[[bin]]
 name = "exchange-offline"
 path = "src/bin/offline.rs"
 required-features = ["offline-tools"]

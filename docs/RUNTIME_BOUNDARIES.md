@@ -43,7 +43,7 @@ in `mm-sim`; that crate reuses connector decoding and `Session` interfaces.
 | `mm-sim-replay` → `production_replay::run_generated` | Generated Binance public facts feed the production `Session` / `Engine`; commands reach an L3 venue whose public depth changes and delayed canonical reports return to Core | KEEP_OFFLINE |
 | `WalVerify`, `WalCheckpoint`, `EvidenceReport`, `WalBench` | Offline WAL validation/checkpointing, evidence inspection, and storage benchmark | KEEP_OFFLINE |
 | `exchange-offline` binary | `src/bin/offline.rs` delegates to the connector CLI with `offline-tools`; exposes gated release, WAL, evidence, and storage operations | KEEP_OFFLINE for connector operations |
-| `account-economics` binary | `scripts/account_economics.rs`; requires connector `offline-tools`, standalone bounded file-in/file-out accounting, with no connector dependency | KEEP_OFFLINE |
+| `account-economics` binary | `mm-sim/src/bin/account_economics.rs`; bounded file-in/file-out economic evaluation, does not call connector APIs | KEEP_OFFLINE in `mm-sim` |
 | `core-model` binary | `mm-core/src/bin/core-model.rs`; requires `mm-core/offline-model-tools`, used for offline model compilation diagnostics and research jobs | KEEP_OFFLINE |
 | `core-kernel` binary | `mm-core/src/bin/core-kernel.rs`; requires `mm-core/offline-model-tools`, normalized-frame/WAL command-line harness | KEEP_OFFLINE |
 | `mm-core::joint::{fitting,observed_training,observable,smdp,job}` and QVI solve/release build APIs | gated by `offline-model-tools`; no live connector caller | KEEP_OFFLINE |
@@ -116,15 +116,15 @@ recovery snapshot is simulator evidence, not live account evidence.
 ## Source-size accounting
 
 At baseline `efcc513`, `exchange-connectors` had a normal dependency on
-`mm-sim`. In this worktree snapshot, `mm-sim/src` contains 28 Rust files and
-19,565 physical lines, including tests and the standalone simulator CLI; none
+`mm-sim`. In this worktree snapshot, `mm-sim/src` contains 29 Rust files and
+20,306 physical lines, including tests and its standalone offline CLI targets; none
 are in the default connector dependency graph. The three connector modules
 behind `offline-tools` contain 1,918 physical Rust lines. These are separate
 directory counts, not a claim that they account for every source line excluded
 from the live build: feature-gated parts of shared files are not counted here.
 They include comments and test code, and are not machine-instruction counts.
 Across `crates/`, `scripts/`, `tools/`, and `deploy/`, this worktree snapshot
-contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,130 physical lines
+contains 229 `.rs`, `.py`, `.sh`, and `.toml` files with 121,138 physical lines
 (115,494 Rust lines); these counts include tests and fixtures and exclude build
 output and Git metadata.
 `cargo tree -p exchange-connectors -e normal --no-default-features` and

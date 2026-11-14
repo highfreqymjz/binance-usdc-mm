@@ -20,7 +20,7 @@
 
 - 删除了 `mm-sim` 中返回空意图的伪 `Production` 策略、重复且递归校验的 `ProtocolBinding` facade、依赖已删除归档样本的旧测试，以及非 Binance 行情回放分支。账户、历史、历史事实及请求成本模块改为明确的 Binance 所有者名称；旧直接 Engine 回放入口移除，由 `mm-sim-replay` 承接全闭环。
 - 录制与生成输入均进入 `mm-sim::production_replay`，共用 Core 决策和持久命令准入。生成输入在 L3 真值簿执行；L3 Fill 通过 Binance 私有事件 decoder。可选故障注入将已接受命令的回报丢失模拟为超时，先从独立 L3 成交历史补齐 Core 缺失成交，再查询订单状态并执行账户对账；任何证据不完整或不匹配均显式失败，不把余额差异当作成交事实。接受的 Post/Cancel/Amend/Reduce 使用 `confirm_order` 与订单状态 parser。模拟错误响应的逐端点 Binance 兼容性仍需审核。connector 不依赖 mm-sim；`mm-sim` 依赖 connector 的离线 Session/协议接口。
-- 离线实验所有权已按最终职责迁移：`passive_replay`、`release_calibration`、`training_export` 及 markout/paired/calibration/export 命令归 `mm-sim` / `mm-sim-replay`；Connector 保留 Binance `binance_recording` 解码、Session/Adapter、WAL/证据及发布制品接口。两个覆盖训练导出与录制分析的集成测试源码随所有者迁入 `mm-sim/tests`，本轮只编译二进制目标，未运行测试。
+- 离线实验所有权已按最终职责迁移：`passive_replay`、`release_calibration`、`training_export`、账户经济评价及 markout/paired/calibration/export 命令归 `mm-sim` / `mm-sim-replay`；Connector 保留 Binance `binance_recording` 解码、Session/Adapter、WAL/证据及发布制品接口。`account-economics` 作为 `mm-sim` 的独立离线二进制构建，部署工具不再由 `exchange-connectors` 包承载该目标。两个覆盖训练导出与录制分析的集成测试源码随所有者迁入 `mm-sim/tests`，本轮未执行测试。
 - `mm-core/offline-model-tools` 将 observed-training、参数拟合、有限状态参考求解、全局 QVI 求解、ReleaseBuild 编译/重建及研究 job 放在离线构建特性下。生产 `exchange-connectors` 依赖 Core 时关闭 Core 默认特性，仅由离线 `offline-tools` 显式启用；`mm-sim` 启用离线数学/编译能力并关闭 live order transport。静态 `cargo tree` 与分目标 `cargo check` 已核对这两个依赖图；未运行测试。
 - `wal-verify` / `wal-checkpoint` 已从 live CLI 移入 `exchange-offline`，报告工具和 CLI 用例同步；Binance census 移除无效单值 venue/source 参数，systemd 入口收为单一 `mm-census.service`。
 - 仅用于 adapter 边界/fault conformance 的 synthetic stream adapter 已从生产 connector 模块移到 integration-test support；默认 registry 只注册 Binance。

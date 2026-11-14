@@ -24,3 +24,7 @@ path = "src/main.rs"
 [[bin]]
 name = "mm-sim-replay"
 path = "src/bin/replay.rs"
+
+[[bin]]
+name = "account-economics"
+path = "src/bin/account_economics.rs"

@@ -20,8 +20,8 @@
 #   fds        hard open-file limit >= 4096 and fs.file-max >= 65536 (the unit sets
 #              LimitNOFILE=65536)
 #   python3    >= 3.9 (census, mm-mkconfig, mm-report, the wrappers)
-#   smoke      scripts/smoke.sh BIN OFFLINE_BIN in --repo (offline; needs account-economics beside BIN,
-#              as the cargo build leaves it)
+#   smoke      scripts/smoke.sh BIN OFFLINE_BIN in --repo (offline; build the mm-sim
+#              account-economics binary so it sits beside BIN)
 #   wal-bench  exchange-offline wal-bench on --state-root, the disk the WALs will use; it must
 #              reach --require-records-per-s (default 6400: twice the 3 200/s bursts
 #              historically observed on a different venue; remeasure for Binance) and it removes its files afterwards
