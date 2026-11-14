@@ -1977,6 +1977,17 @@ pub(crate) fn run_stoppable(
             // the safety/lease driver tick: the driver runs every loop iteration,
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
+            // One batch, one fsync: while it is drained the group-commit age
+            // bound is held in both journals, so its records (evidence,
+            // frames, derived health, posterior updates) wait for the
+            // closing commit below. Record and byte bounds still apply, and
+            // any durable record (a private input, a halt) still commits all
+            // before it; no write is sent from inside the batch.
+            engine.hold_group_age(true);
+            journal.with(|j| {
+                j.hold_age(true);
+                Ok(())
+            })?;
             // A due checkpoint ends the batch early, so checkpoints follow
             // the record count however the ingress is batched.
             let mut checkpoint_cut = false;
@@ -2353,6 +2364,11 @@ pub(crate) fn run_stoppable(
             let committing = Instant::now();
             commit(&journal, &mut engine)?;
             latency.record_since(Stage::WalCommit, committing);
+            engine.hold_group_age(false);
+            journal.with(|j| {
+                j.hold_age(false);
+                Ok(())
+            })?;
             // An order write not yet at its socket is checked once against
             // what this batch committed; a record alone never revokes it.
             if drained > 0
