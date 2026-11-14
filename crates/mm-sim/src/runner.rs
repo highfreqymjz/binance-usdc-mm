@@ -84,7 +84,7 @@ impl PathSpec {
         {
             return Err("invalid path timing".into());
         }
-        let end = self.session_end();
+        let end = self.session_end()?;
         if self
             .funding
             .iter()
@@ -100,8 +100,11 @@ impl PathSpec {
         }
         Ok(())
     }
-    pub fn session_end(&self) -> SimTime {
-        SimTime(self.warmup_ns + self.duration_ns)
+    pub fn session_end(&self) -> Result<SimTime> {
+        self.warmup_ns
+            .checked_add(self.duration_ns)
+            .map(SimTime)
+            .ok_or_else(|| "simulated session end overflow".into())
     }
 }
 
@@ -123,7 +126,10 @@ impl AccountSpec {
         if total < 0 {
             return Err("negative operating cost".into());
         }
-        Ok((total + 999_999_999) / 1_000_000_000)
+        total
+            .checked_add(999_999_999)
+            .map(|value| value / 1_000_000_000)
+            .ok_or_else(|| "operating cost rounding overflow".into())
     }
 }
 
@@ -243,18 +249,25 @@ impl PnlDecomposition {
     /// Everything else: fees, funding, exit, operating cost.
     pub fn other_atoms(&self) -> f64 {
         self.exit_half_atoms as f64 / 2.0
-            + (self.funding_atoms + self.cash_rounding_adjustment_atoms
-                - self.maker_fees_atoms
-                - self.operating_cost_atoms) as f64
+            + self.funding_atoms as f64
+            + self.cash_rounding_adjustment_atoms as f64
+            - self.maker_fees_atoms as f64
+            - self.operating_cost_atoms as f64
     }
     /// Twice the sum of the parts, half atoms.
-    pub fn twice_net(&self) -> i128 {
+    pub fn twice_net(&self) -> Result<i128> {
+        let other = self
+            .funding_atoms
+            .checked_add(self.cash_rounding_adjustment_atoms)
+            .and_then(|value| value.checked_sub(self.maker_fees_atoms))
+            .and_then(|value| value.checked_sub(self.operating_cost_atoms))
+            .and_then(|value| value.checked_mul(2))
+            .ok_or("P&L decomposition overflow")?;
         self.quoting_half_atoms
-            + self.directional_half_atoms
-            + self.exit_half_atoms
-            + 2 * (self.funding_atoms + self.cash_rounding_adjustment_atoms
-                - self.maker_fees_atoms
-                - self.operating_cost_atoms)
+            .checked_add(self.directional_half_atoms)
+            .and_then(|value| value.checked_add(self.exit_half_atoms))
+            .and_then(|value| value.checked_add(other))
+            .ok_or_else(|| "P&L decomposition overflow".into())
     }
 }
 
@@ -287,19 +300,42 @@ impl Drawdown {
             bounded: true,
         }
     }
-    pub fn observe(&mut self, wealth: i128) {
+    pub fn observe(&mut self, wealth: i128) -> Result<()> {
         self.peak = self.peak.max(wealth);
-        self.max = self.max.max(self.peak - wealth);
-        self.points += 1;
+        let drawdown = self
+            .peak
+            .checked_sub(wealth)
+            .ok_or("drawdown difference overflow")?;
+        self.max = self.max.max(drawdown);
+        self.points = self
+            .points
+            .checked_add(1)
+            .ok_or("drawdown point count overflow")?;
         self.bound_peak = self.bound_peak.max(wealth);
-        self.bound_max = self.bound_max.max(self.bound_peak - wealth);
+        let bound = self
+            .bound_peak
+            .checked_sub(wealth)
+            .ok_or("drawdown bound difference overflow")?;
+        self.bound_max = self.bound_max.max(bound);
+        Ok(())
     }
     /// A point known only to lie in `[low, high]`: the peak may have been as
     /// high as `high` and the trough as low as `low`.
-    pub fn observe_range(&mut self, low: i128, high: i128) {
+    pub fn observe_range(&mut self, low: i128, high: i128) -> Result<()> {
+        if low > high {
+            return Err("drawdown range has low above high".into());
+        }
         self.bound_peak = self.bound_peak.max(high);
-        self.bound_max = self.bound_max.max(self.bound_peak - low);
-        self.range_points += 1;
+        let bound = self
+            .bound_peak
+            .checked_sub(low)
+            .ok_or("drawdown range difference overflow")?;
+        self.bound_max = self.bound_max.max(bound);
+        self.range_points = self
+            .range_points
+            .checked_add(1)
+            .ok_or("drawdown range point count overflow")?;
+        Ok(())
     }
     /// The conservative bound, None when some point had no range.
     pub fn bound(&self) -> Option<i128> {
@@ -401,6 +437,7 @@ enum Item {
 
 struct Run<'a> {
     spec: &'a PathSpec,
+    end: SimTime,
     venue: Venue,
     network: Network,
     account: Account,
@@ -442,20 +479,24 @@ struct Counters {
 }
 
 impl Run<'_> {
-    fn schedule(&mut self, t: SimTime, item: Item) {
-        self.seq += 1;
+    fn schedule(&mut self, t: SimTime, item: Item) -> Result<()> {
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or("simulation event sequence overflow")?;
         self.queue.insert((t, self.seq), item);
+        Ok(())
     }
 
     fn send(&mut self, path: Path, sent: SimTime, message: Message) -> Result<()> {
         if let Some(at) = self.network.deliver_at(path, sent)? {
-            self.schedule(at, Item::Deliver(message));
+            self.schedule(at, Item::Deliver(message))?;
         }
         Ok(())
     }
 
     fn in_session(&self, t: SimTime) -> bool {
-        t.0 >= self.spec.warmup_ns && t < self.spec.session_end()
+        t.0 >= self.spec.warmup_ns && t < self.end
     }
 
     /// Value executable wealth now; false when the position is not
@@ -465,7 +506,7 @@ impl Run<'_> {
     fn value_wealth(&mut self) -> Result<bool> {
         if let Ok(w) = self.account.executable_wealth(&self.venue.book) {
             if let Some(d) = self.out.drawdown.as_mut() {
-                d.observe(w);
+                d.observe(w)?;
             }
             return Ok(true);
         }
@@ -477,8 +518,12 @@ impl Run<'_> {
         match &self.spec.exit_depth {
             Some(x) => {
                 let (low, high, lots) = self.account.wealth_range(&self.venue.book, x)?;
-                d.observe_range(low, high);
-                self.out.extrapolated_points += 1;
+                d.observe_range(low, high)?;
+                self.out.extrapolated_points = self
+                    .out
+                    .extrapolated_points
+                    .checked_add(1)
+                    .ok_or("extrapolated point count overflow")?;
                 self.out.max_extrapolated_lots = self.out.max_extrapolated_lots.max(lots);
             }
             None => d.bounded = false,
@@ -489,7 +534,9 @@ impl Run<'_> {
     fn external_mid_twice(&self) -> Result<i64> {
         let b = &self.venue.book;
         match (b.best_external(Side::Bid), b.best_external(Side::Ask)) {
-            (Some(bid), Some(ask)) => Ok(bid + ask),
+            (Some(bid), Some(ask)) => bid
+                .checked_add(ask)
+                .ok_or_else(|| "external mid overflow".into()),
             _ => Err("a side without external lots has no external mid".into()),
         }
     }
@@ -501,7 +548,14 @@ impl Run<'_> {
         let dt =
             t.0.checked_sub(self.out.inventory_time)
                 .ok_or("inventory integral ran backwards")?;
-        self.out.inventory_lot_ns += i128::from(self.account.position_lots()) * i128::from(dt);
+        let inventory_delta = i128::from(self.account.position_lots())
+            .checked_mul(i128::from(dt))
+            .ok_or("inventory integral multiplication overflow")?;
+        self.out.inventory_lot_ns = self
+            .out
+            .inventory_lot_ns
+            .checked_add(inventory_delta)
+            .ok_or("inventory integral overflow")?;
         self.out.inventory_time = t.0;
         Ok(())
     }
@@ -513,24 +567,61 @@ impl Run<'_> {
         let mut by_price: BTreeMap<i64, (Side, i64)> = BTreeMap::new();
         for f in &a.fills {
             let e = by_price.entry(f.price).or_insert((f.aggressor_side(), 0));
-            e.1 += f.quantity;
+            e.1 =
+                e.1.checked_add(f.quantity)
+                    .ok_or("same-price trade quantity overflow")?;
             if self.in_session(t) {
-                self.out.market.traded_lots += f.quantity;
+                self.out.market.traded_lots = self
+                    .out
+                    .market
+                    .traded_lots
+                    .checked_add(f.quantity)
+                    .ok_or("market traded-lot counter overflow")?;
                 if f.aggressor_side() == Side::Bid {
-                    self.out.market.buy_aggressor_lots += f.quantity;
+                    self.out.market.buy_aggressor_lots = self
+                        .out
+                        .market
+                        .buy_aggressor_lots
+                        .checked_add(f.quantity)
+                        .ok_or("buy-aggressor lot counter overflow")?;
                 }
             }
             if f.maker_owner == Owner::Own {
                 let sign = i128::from(f.maker_side.sign());
-                self.out.quoting_half_ticks += sign
-                    * i128::from(f.quantity)
-                    * i128::from(self.out.external_mid_twice - 2 * f.price);
+                let execution_mid = f
+                    .price
+                    .checked_mul(2)
+                    .ok_or("maker fill doubled price overflow")?;
+                let edge = self
+                    .out
+                    .external_mid_twice
+                    .checked_sub(execution_mid)
+                    .ok_or("maker fill edge overflow")?;
+                let quoting_delta = sign
+                    .checked_mul(i128::from(f.quantity))
+                    .and_then(|quantity| quantity.checked_mul(i128::from(edge)))
+                    .ok_or("quoting PnL overflow")?;
+                self.out.quoting_half_ticks = self
+                    .out
+                    .quoting_half_ticks
+                    .checked_add(quoting_delta)
+                    .ok_or("quoting PnL total overflow")?;
                 if self.in_session(t)
                     && let Some(step) = self.out.trace.as_mut().and_then(|v| v.last_mut())
                 {
                     match f.maker_side {
-                        Side::Bid => step.bought += f.quantity,
-                        Side::Ask => step.sold += f.quantity,
+                        Side::Bid => {
+                            step.bought = step
+                                .bought
+                                .checked_add(f.quantity)
+                                .ok_or("step bought quantity overflow")?;
+                        }
+                        Side::Ask => {
+                            step.sold = step
+                                .sold
+                                .checked_add(f.quantity)
+                                .ok_or("step sold quantity overflow")?;
+                        }
                     }
                 }
                 let (trade_id, fee, residual) =
@@ -581,11 +672,24 @@ impl Run<'_> {
         }
         // The position after this event carries the event's mid move.
         let mid = self.external_mid_twice()?;
-        self.out.directional_half_ticks += i128::from(self.account.position_lots())
-            * i128::from(mid - self.out.external_mid_twice);
+        let mid_delta = mid
+            .checked_sub(self.out.external_mid_twice)
+            .ok_or("external mid change overflow")?;
+        let directional_delta = i128::from(self.account.position_lots())
+            .checked_mul(i128::from(mid_delta))
+            .ok_or("directional PnL overflow")?;
+        self.out.directional_half_ticks = self
+            .out
+            .directional_half_ticks
+            .checked_add(directional_delta)
+            .ok_or("directional PnL total overflow")?;
         self.out.external_mid_twice = mid;
         if own_fill && !self.value_wealth()? {
-            self.out.unclosable_fill_points += 1;
+            self.out.unclosable_fill_points = self
+                .out
+                .unclosable_fill_points
+                .checked_add(1)
+                .ok_or("unclosable fill count overflow")?;
         }
         Ok(())
     }
@@ -611,7 +715,11 @@ impl Run<'_> {
                         }
                     }
                     Submission::Rejected(Reject::PostOnlyWouldCross) => {
-                        self.out.rejects += 1;
+                        self.out.rejects = self
+                            .out
+                            .rejects
+                            .checked_add(1)
+                            .ok_or("rejected order count overflow")?;
                         Message::Rejected {
                             venue_time: t,
                             client_id,
@@ -642,26 +750,51 @@ impl Run<'_> {
     }
 
     fn review(&mut self, t: SimTime, strategy: &mut dyn Strategy) -> Result<()> {
-        self.out.reviews += 1;
+        self.out.reviews = self
+            .out
+            .reviews
+            .checked_add(1)
+            .ok_or("review count overflow")?;
         self.observed.now = t;
         if let Some(b) = &self.observed.book {
-            self.out.book_age_sum += (t.0 - b.venue_time.0.min(t.0)) as f64;
-            self.out.book_age_n += 1;
+            self.out.book_age_sum += t.0.saturating_sub(b.venue_time.0) as f64;
+            if !self.out.book_age_sum.is_finite() {
+                return Err("book age total is not finite".into());
+            }
+            self.out.book_age_n = self
+                .out
+                .book_age_n
+                .checked_add(1)
+                .ok_or("book age sample count overflow")?;
         }
         self.sample_market()?;
         if !self.value_wealth()? {
-            self.out.unclosable_reviews += 1;
+            self.out.unclosable_reviews = self
+                .out
+                .unclosable_reviews
+                .checked_add(1)
+                .ok_or("unclosable review count overflow")?;
         }
         if self.out.trace.is_some() {
             let mid_twice = self.venue.mid_twice()?;
             let (bid, ask) = self.venue.book.touch()?;
             let own = self.venue.book.own_orders();
             let at = |side, price| own.iter().any(|o| o.side == side && o.price == price);
-            let external = |side| -> i64 { self.venue.book.levels(side).iter().map(|l| l.2).sum() };
+            let external = |side| -> Result<i64> {
+                Ok(self
+                    .venue
+                    .book
+                    .levels(side)
+                    .iter()
+                    .try_fold(0i64, |sum, level| {
+                        sum.checked_add(level.2)
+                            .ok_or("trace external depth overflow")
+                    })?)
+            };
             let step = StepRecord {
                 position: self.account.position_lots(),
-                bid_external_lots: external(Side::Bid),
-                ask_external_lots: external(Side::Ask),
+                bid_external_lots: external(Side::Bid)?,
+                ask_external_lots: external(Side::Ask)?,
                 bid_at_touch: at(Side::Bid, bid),
                 ask_at_touch: at(Side::Ask, ask),
                 bought: 0,
@@ -678,9 +811,12 @@ impl Run<'_> {
         for intent in strategy.review(&self.observed)? {
             let client_id = match &intent {
                 Intent::Post { side, price, lots } => {
-                    self.out.posts += 1;
+                    self.out.posts = self.out.posts.checked_add(1).ok_or("post count overflow")?;
                     let id = self.next_client_id;
-                    self.next_client_id += 1;
+                    self.next_client_id = self
+                        .next_client_id
+                        .checked_add(1)
+                        .ok_or("client order id overflow")?;
                     self.observed.orders.insert(
                         id,
                         OwnOrder {
@@ -701,36 +837,53 @@ impl Run<'_> {
                         continue;
                     }
                     o.state = OrderState::CancelPending;
-                    self.out.cancels += 1;
+                    self.out.cancels = self
+                        .out
+                        .cancels
+                        .checked_add(1)
+                        .ok_or("cancel count overflow")?;
                     *client_id
                 }
             };
             if let Some(at) = self.network.deliver_at(Path::Request, t)? {
-                self.schedule(at, Item::Arrive { client_id, intent });
+                self.schedule(at, Item::Arrive { client_id, intent })?;
             }
         }
-        let next = SimTime(t.0 + self.spec.review_interval_ns);
-        if next < self.spec.session_end() {
-            self.schedule(next, Item::Review);
+        let next = SimTime(
+            t.0.checked_add(self.spec.review_interval_ns)
+                .ok_or("review schedule time overflow")?,
+        );
+        if next < self.end {
+            self.schedule(next, Item::Review)?;
         }
         Ok(())
     }
 
     fn sample_market(&mut self) -> Result<()> {
         let (b, a) = self.venue.book.touch()?;
+        let mid_twice = b.checked_add(a).ok_or("market mid overflow")?;
+        let spread = a.checked_sub(b).ok_or("market spread overflow")?;
         let m = &mut self.out.market;
         if let Some(last) = self.out.last_mid_twice {
-            let d = (b + a - last) as f64 / 2.0;
+            let d = mid_twice
+                .checked_sub(last)
+                .ok_or("market mid change overflow")? as f64
+                / 2.0;
             m.realized_variance += d * d;
+            if !m.realized_variance.is_finite() {
+                return Err("realized variance is not finite".into());
+            }
         }
         if self.out.last_mid_twice.is_none() {
-            m.start_mid_twice = b + a;
+            m.start_mid_twice = mid_twice;
         }
-        m.end_mid_twice = b + a;
-        m.max_abs_excursion_twice = m
-            .max_abs_excursion_twice
-            .max((b + a - m.start_mid_twice).abs());
-        self.out.last_mid_twice = Some(b + a);
+        m.end_mid_twice = mid_twice;
+        let excursion = mid_twice
+            .checked_sub(m.start_mid_twice)
+            .and_then(i64::checked_abs)
+            .ok_or("market mid excursion overflow")?;
+        m.max_abs_excursion_twice = m.max_abs_excursion_twice.max(excursion);
+        self.out.last_mid_twice = Some(mid_twice);
         let n = self.out.samples as f64;
         let depth = self
             .venue
@@ -738,10 +891,29 @@ impl Run<'_> {
             .checked_add(self.venue.side_depth(Side::Ask)?)
             .ok_or("venue total depth overflow")? as f64;
         m.mean_depth = (m.mean_depth * n + depth) / (n + 1.0);
-        m.mean_spread = (m.mean_spread * n + (a - b) as f64) / (n + 1.0);
-        let gap = (2 * self.venue.mark - b - a).abs() as f64 / 2.0;
+        m.mean_spread = (m.mean_spread * n + spread as f64) / (n + 1.0);
+        let mark_twice = self
+            .venue
+            .mark
+            .checked_mul(2)
+            .ok_or("mark price doubled overflow")?;
+        let mark_gap = mark_twice
+            .checked_sub(mid_twice)
+            .and_then(i64::checked_abs)
+            .ok_or("mark gap overflow")?;
+        let gap = mark_gap as f64 / 2.0;
         m.mean_abs_mark_gap = (m.mean_abs_mark_gap * n + gap) / (n + 1.0);
-        self.out.samples += 1;
+        if !m.mean_depth.is_finite()
+            || !m.mean_spread.is_finite()
+            || !m.mean_abs_mark_gap.is_finite()
+        {
+            return Err("market summary is not finite".into());
+        }
+        self.out.samples = self
+            .out
+            .samples
+            .checked_add(1)
+            .ok_or("market sample count overflow")?;
         Ok(())
     }
 
@@ -805,8 +977,16 @@ impl Run<'_> {
             if steps >= RESOLUTION_STEPS {
                 return Err("position not closable within the resolution window".into());
             }
-            steps += 1;
-            let until = SimTime(self.venue.time.0 + 100_000_000);
+            steps = steps
+                .checked_add(1)
+                .ok_or("close resolution step count overflow")?;
+            let until = SimTime(
+                self.venue
+                    .time
+                    .0
+                    .checked_add(100_000_000)
+                    .ok_or("close resolution deadline overflow")?,
+            );
             while process.step(&mut self.venue, until)?.is_some() {}
         }
     }
@@ -828,9 +1008,12 @@ impl Run<'_> {
             asks: top(Side::Ask),
         };
         self.send(Path::Public, t, message)?;
-        let next = SimTime(t.0 + self.spec.book_interval_ns);
-        if next < self.spec.session_end() {
-            self.schedule(next, Item::Publish);
+        let next = SimTime(
+            t.0.checked_add(self.spec.book_interval_ns)
+                .ok_or("book publish time overflow")?,
+        );
+        if next < self.end {
+            self.schedule(next, Item::Publish)?;
         }
         Ok(())
     }
@@ -869,9 +1052,11 @@ fn run_path_inner(
     traced: bool,
 ) -> Result<(PathOutcome, Vec<StepRecord>)> {
     spec.validate()?;
+    let end = spec.session_end()?;
     let mut process = spec.process.build(market_seed)?;
     let mut run = Run {
         spec,
+        end,
         venue: Venue::new(&spec.venue)?,
         network: Network::new(spec.network.clone(), network_seed)?,
         account: Account::new(
@@ -895,14 +1080,13 @@ fn run_path_inner(
         },
     };
     run.out.external_mid_twice = run.external_mid_twice()?;
-    let end = spec.session_end();
-    run.schedule(SimTime(0), Item::Publish);
-    run.schedule(SimTime(spec.warmup_ns), Item::Review);
+    run.schedule(SimTime(0), Item::Publish)?;
+    run.schedule(SimTime(spec.warmup_ns), Item::Review)?;
     // `validate` rejects settlements outside [warmup, end).
     for (i, f) in spec.funding.iter().enumerate() {
-        run.schedule(f.at, Item::Funding(i));
+        run.schedule(f.at, Item::Funding(i))?;
     }
-    run.schedule(end, Item::End);
+    run.schedule(end, Item::End)?;
     loop {
         let (&(t, seq), _) = run.queue.first_key_value().ok_or("empty schedule")?;
         // One market event at a time: it may schedule deliveries earlier
@@ -967,38 +1151,91 @@ fn run_path_inner(
     run.hold_until(exit_started)?;
     let exit_position = run.account.position_lots();
     let exit_mid_twice = run.venue.mid_twice()?;
-    let exit_delay_fill_lots = run.account.filled_lots - session_fill_lots;
+    let exit_delay_fill_lots = run
+        .account
+        .filled_lots
+        .checked_sub(session_fill_lots)
+        .ok_or("exit-delay fill count underflow")?;
     let exit_start_cash = run.account.economic_cash()?;
     let exit_start_booked_cash = run.account.cash();
-    let cash_rounding_adjustment_atoms = exit_start_cash - exit_start_booked_cash;
+    let cash_rounding_adjustment_atoms = exit_start_cash
+        .checked_sub(exit_start_booked_cash)
+        .ok_or("exit cash rounding adjustment overflow")?;
     let fees_before_close = run.account.fees_atoms;
     let exit_external_mid_twice = run.out.external_mid_twice;
     let exit_steps = run.close_position(process.as_mut())?;
     let resolved = run.account.economic_cash()?;
-    let booked_exit_fee = run.account.fees_atoms - fees_before_close;
-    let exit_proceeds = run.account.cash() - exit_start_booked_cash + booked_exit_fee;
-    let exit_taker_fee = exit_proceeds - (resolved - exit_start_cash);
+    let booked_exit_fee = run
+        .account
+        .fees_atoms
+        .checked_sub(fees_before_close)
+        .ok_or("exit fee delta underflow")?;
+    let exit_proceeds = run
+        .account
+        .cash()
+        .checked_sub(exit_start_booked_cash)
+        .and_then(|value| value.checked_add(booked_exit_fee))
+        .ok_or("exit proceeds overflow")?;
+    let resolved_exit_delta = resolved
+        .checked_sub(exit_start_cash)
+        .ok_or("resolved exit cash delta overflow")?;
+    let exit_taker_fee = exit_proceeds
+        .checked_sub(resolved_exit_delta)
+        .ok_or("exit taker fee overflow")?;
     let operating_cost = account.operating_cost(spec.duration_ns)?;
     let start = account.start_cash_atoms;
     let mut drawdown = run.out.drawdown.ok_or("drawdown tracker missing")?;
-    drawdown.observe(resolved);
-    let unvalued = run.out.unclosable_reviews + run.out.unclosable_fill_points;
+    drawdown.observe(resolved)?;
+    let unvalued = run
+        .out
+        .unclosable_reviews
+        .checked_add(run.out.unclosable_fill_points)
+        .ok_or("unvalued point count overflow")?;
     let market = run.out.market.clone();
     let tick_lot = account.contract.notional(1, 1)?;
+    let quoting_half_atoms = run
+        .out
+        .quoting_half_ticks
+        .checked_mul(tick_lot)
+        .ok_or("quoting PnL conversion overflow")?;
+    let directional_half_atoms = run
+        .out
+        .directional_half_ticks
+        .checked_mul(tick_lot)
+        .ok_or("directional PnL conversion overflow")?;
+    let exit_inventory_value = i128::from(exit_position)
+        .checked_mul(i128::from(exit_external_mid_twice))
+        .and_then(|value| value.checked_mul(tick_lot))
+        .ok_or("exit inventory value overflow")?;
+    let exit_half_atoms = resolved_exit_delta
+        .checked_mul(2)
+        .and_then(|value| value.checked_sub(exit_inventory_value))
+        .ok_or("exit PnL decomposition overflow")?;
     let decomposition = PnlDecomposition {
-        quoting_half_atoms: run.out.quoting_half_ticks * tick_lot,
-        directional_half_atoms: run.out.directional_half_ticks * tick_lot,
+        quoting_half_atoms,
+        directional_half_atoms,
         maker_fees_atoms: fees_before_close,
         funding_atoms: run.account.funding_atoms,
         cash_rounding_adjustment_atoms,
-        exit_half_atoms: 2 * (resolved - exit_start_cash)
-            - i128::from(exit_position) * i128::from(exit_external_mid_twice) * tick_lot,
+        exit_half_atoms,
         operating_cost_atoms: operating_cost,
         inventory_lot_ns: run.out.inventory_lot_ns,
     };
-    if decomposition.twice_net() != 2 * (resolved - start - operating_cost) {
+    let wealth_twice_net = resolved
+        .checked_sub(start)
+        .and_then(|value| value.checked_sub(operating_cost))
+        .and_then(|value| value.checked_mul(2))
+        .ok_or("net wealth consistency overflow")?;
+    if decomposition.twice_net()? != wealth_twice_net {
         return Err("P&L decomposition does not add up to the net".into());
     }
+    let exit_delay_cash = exit_start_cash
+        .checked_sub(end_cash)
+        .ok_or("exit-delay cash delta overflow")?;
+    let net = resolved
+        .checked_sub(start)
+        .and_then(|value| value.checked_sub(operating_cost))
+        .ok_or("resolved net wealth overflow")?;
     let outcome = PathOutcome {
         strategy: strategy.name().into(),
         market_seed,
@@ -1006,12 +1243,12 @@ fn run_path_inner(
         wealth: Wealth {
             start,
             end_cash,
-            exit_delay_cash: exit_start_cash - end_cash,
+            exit_delay_cash,
             exit_proceeds,
             exit_taker_fee,
             operating_cost,
             resolved,
-            net: resolved - start - operating_cost,
+            net,
             fees: fees_before_exit,
             funding: run.account.funding_atoms,
             max_drawdown: (unvalued == 0).then_some(drawdown.max),
@@ -1243,7 +1480,7 @@ pub(crate) mod tests {
             network: network(150),
             ..spec(20)
         };
-        let end = s.session_end();
+        let end = s.session_end().unwrap();
         let mut late_fills = 0;
         for seed in 0..30 {
             let o = run_path(
@@ -1377,12 +1614,12 @@ pub(crate) mod tests {
         // The running bound takes the peak from the high values and the
         // trough from the low ones.
         let mut r = Drawdown::new(0);
-        r.observe(100);
-        r.observe_range(40, 300);
-        r.observe(250);
+        r.observe(100).unwrap();
+        r.observe_range(40, 300).unwrap();
+        r.observe(250).unwrap();
         // The range itself counts: 300 - 40, not only peak to later trough.
         assert_eq!((r.max, r.bound_max, r.bound()), (0, 260, Some(260)));
-        r.observe_range(-10, 20);
+        r.observe_range(-10, 20).unwrap();
         assert_eq!(r.bound(), Some(310));
         r.bounded = false;
         assert_eq!(r.bound(), None);
@@ -1414,10 +1651,10 @@ pub(crate) mod tests {
                 let low = pick(2_001) - 1_000;
                 if pick(3) == 0 {
                     let high = low + pick(500);
-                    d.observe_range(low, high);
+                    d.observe_range(low, high).unwrap();
                     points.push((low, high));
                 } else {
-                    d.observe(low);
+                    d.observe(low).unwrap();
                     points.push((low, low));
                 }
             }
@@ -1470,7 +1707,7 @@ pub(crate) mod tests {
             (0, 0, 0)
         );
         assert_eq!(p.operating_cost_atoms, 70);
-        assert_eq!(p.twice_net(), 2 * flat.wealth.net);
+        assert_eq!(p.twice_net().unwrap(), 2 * flat.wealth.net);
         let (mut quoting, mut directional) = (0i128, 0i128);
         for seed in 0..4 {
             let o = run_path(
@@ -1482,7 +1719,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             let p = &o.decomposition;
-            assert_eq!(p.twice_net(), 2 * o.wealth.net);
+            assert_eq!(p.twice_net().unwrap(), 2 * o.wealth.net);
             assert_eq!(p.maker_fees_atoms, o.wealth.fees);
             assert_eq!(p.funding_atoms, o.wealth.funding);
             quoting += p.quoting_half_atoms;
@@ -1496,7 +1733,7 @@ pub(crate) mod tests {
         let mut held = 0i128;
         for seed in 0..4 {
             let o = run_path(&rally.path, &a, &mut HoldLong, seed, seed + 9).unwrap();
-            assert_eq!(o.decomposition.twice_net(), 2 * o.wealth.net);
+            assert_eq!(o.decomposition.twice_net().unwrap(), 2 * o.wealth.net);
             held += o.decomposition.directional_half_atoms;
         }
         assert!(held > 0, "{held}");
@@ -1570,13 +1807,13 @@ pub(crate) mod tests {
     fn drawdown_is_measured_from_the_running_peak() {
         let mut d = Drawdown::new(0);
         for w in [0, 3_000, 500] {
-            d.observe(w);
+            d.observe(w).unwrap();
         }
         assert_eq!(d.peak, 3_000);
         assert_eq!(d.max, 2_500);
         let mut below = Drawdown::new(100);
         for w in [40, 70, 10, 90] {
-            below.observe(w);
+            below.observe(w).unwrap();
         }
         assert_eq!((below.peak, below.max), (100, 90));
         // On simulated paths: at least the fall from the peak to the end,
@@ -1615,8 +1852,8 @@ pub(crate) mod tests {
         for at in [
             SimTime(0),
             SimTime(s.warmup_ns - 1),
-            s.session_end(),
-            SimTime(s.session_end().0 + 1),
+            s.session_end().unwrap(),
+            SimTime(s.session_end().unwrap().0 + 1),
         ] {
             let mut bad = s.clone();
             bad.funding.push(FundingEvent {
