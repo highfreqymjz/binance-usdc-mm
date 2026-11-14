@@ -36,6 +36,9 @@ def main():
     laws = f["fill"][0]["laws"]
     hk = f.get("hawkes")
     close_ticks = f["close_ticks"][0]["ticks_per_lot"]
+    # Passive-exit terminal (template after 08521f1): only the taker share
+    # of the exit pays the taker fee; absent: a full taker close.
+    taker_share = f["close_ticks"][0].get("taker_share", 1.0)
     disp = {}
     for x in cal.get("adverse_selection", []):
         disp[x["side"]] = x["displacement_bp"]
@@ -59,7 +62,7 @@ def main():
         k = 0 if side > 0 else 1
         mark0, mark1 = w["mark0"] / scale, w["mark1"] / scale
         pos = w["position"] / w["lot"]
-        close = abs(pos) * a.quantity * (close_ticks * tick + mark1 * a.taker_fee_bp * 1e-4)
+        close = abs(pos) * a.quantity * (close_ticks * tick + taker_share * mark1 * a.taker_fee_bp * 1e-4)
         realized = w["wealth_marked_usdc"] - close
         e = w["coordinates"][k]
         law = laws[k]
@@ -72,7 +75,7 @@ def main():
         # Model value of a fill at decision: the order's edge plus the
         # adverse displacement on the post-fill inventory, less the close.
         fill_value_model = a.quantity * (e * tick + disp.get(side, 0.0) * 1e-4 * mark0) \
-            - a.quantity * (close_ticks * tick + mark0 * a.taker_fee_bp * 1e-4)
+            - a.quantity * (close_ticks * tick + taker_share * mark0 * a.taker_fee_bp * 1e-4)
         bid, ask = w.get("bid"), w.get("ask")
         spread = (ask[0] - bid[0]) // w["tick"] if bid and ask else None
         imb = (bid[1] - ask[1]) / (bid[1] + ask[1]) if bid and ask and bid[1] + ask[1] > 0 else 0.0

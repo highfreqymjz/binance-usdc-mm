@@ -714,6 +714,7 @@ impl Default for Point {
             max_post_minus_w: f64::NEG_INFINITY,
             max_post_minus_v: f64::NEG_INFINITY,
             post_minus_w: vec![],
+            gate_would_admit: 0,
         }
     }
 }
@@ -779,6 +780,7 @@ impl Point {
             unsupported: self.unsupported,
             reviews: self.reviews,
             positive_reviews: self.positive_reviews,
+            gate_would_admit: self.gate_would_admit,
             max_post_minus_w: self.max_post_minus_w,
             max_post_minus_v: self.max_post_minus_v,
             post_minus_w_quantiles: {
@@ -875,6 +877,12 @@ pub struct RunReport {
 pub struct ReleaseRun {
     pub decisions: u64,
     pub choices: BTreeMap<String, u64>,
+    /// Decisions by the gate's bound: `epsilon_unknown` (an unknown error
+    /// term: no new risk) or `epsilon_known`; and the range of the known
+    /// bound B_V + B_W (USDC).
+    pub gate: BTreeMap<String, u64>,
+    pub epsilon_min: Option<f64>,
+    pub epsilon_max: Option<f64>,
     /// The engine ledger's trading wealth change at the last mark (USDC),
     /// before the close: the cross-check of the venue's account.
     pub engine_wealth_usdc: Option<f64>,
@@ -1001,6 +1009,8 @@ struct Point {
     max_post_minus_v: f64,
     /// Q̂ − Ŵ of the best post per review (all reviews with a post).
     post_minus_w: Vec<f64>,
+    /// Reviews where the best post also passes the gate's known bound.
+    gate_would_admit: u64,
 }
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PointReport {
@@ -1010,6 +1020,7 @@ pub struct PointReport {
     pub unsupported: u64,
     pub reviews: u64,
     pub positive_reviews: u64,
+    pub gate_would_admit: u64,
     pub max_post_minus_w: f64,
     pub max_post_minus_v: f64,
     /// Quantiles 1/5/50/95/99 % of the best post's Q̂ − Ŵ per review.
@@ -1537,6 +1548,9 @@ impl ReleaseState {
             if b - w > 0.0 {
                 p.positive_reviews += 1;
             }
+            if decision.epsilon_a.is_some_and(|e| b - w - e > 0.0) {
+                p.gate_would_admit += 1;
+            }
         }
         let Some((q, id)) = best else { return };
         let side = if id.contains("bid") { 1i8 } else { -1 };
@@ -1584,6 +1598,14 @@ impl ReleaseState {
     }
     fn note_decision(&mut self) {
         if let Some(last) = &self.engine.state().last_continuous {
+            match last.decision.epsilon_a {
+                None => count(&mut self.stats.gate, "epsilon_unknown"),
+                Some(e) => {
+                    count(&mut self.stats.gate, "epsilon_known");
+                    self.stats.epsilon_min = Some(self.stats.epsilon_min.map_or(e, |m| m.min(e)));
+                    self.stats.epsilon_max = Some(self.stats.epsilon_max.map_or(e, |m| m.max(e)));
+                }
+            }
             let key = format!("{:?}", last.decision.choice);
             let key = key.split('(').next().unwrap_or("").to_owned()
                 + match &last.decision.choice {
