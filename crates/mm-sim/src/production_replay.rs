@@ -1984,6 +1984,7 @@ fn l3_private_fill(binding: &Binding, report: &Report, receive_ns: u64) -> Resul
         order_type,
         time_in_force,
         reduce_only,
+        maker,
         fee,
         fee_residual,
         total,
@@ -2047,14 +2048,15 @@ fn l3_private_fill(binding: &Binding, report: &Report, receive_ns: u64) -> Resul
             "t": trade_id.to_string(),
             "b": "0",
             "a": "0",
-            "m": *side < 0,
+            "m": maker,
             "R": reduce_only,
+            "ot": order_type,
             "wt": "CONTRACT_PRICE",
             "ps": "BOTH",
             "cp": false,
             "rp": "0",
-            "V": "EXPIRE_MAKER",
-            "er": expiry_reason
+            "V": "NONE",
+            "er": expiry_reason.to_string()
         }
     });
     serde_json::to_string(&payload).map_err(|error| error.to_string())

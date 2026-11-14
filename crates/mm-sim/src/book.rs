@@ -381,7 +381,7 @@ impl Book {
                 let n = left.min(order.remaining);
                 order.remaining -= n;
                 left -= n;
-                seq += 1;
+                seq = seq.checked_add(1).ok_or("book fill sequence overflow")?;
                 fills.push(Fill {
                     seq,
                     time,

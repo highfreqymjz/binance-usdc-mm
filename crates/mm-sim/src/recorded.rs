@@ -141,6 +141,7 @@ pub enum Report {
         order_type: &'static str,
         time_in_force: &'static str,
         reduce_only: bool,
+        maker: bool,
         fee: i128,
         fee_residual: i128,
         total: i64,

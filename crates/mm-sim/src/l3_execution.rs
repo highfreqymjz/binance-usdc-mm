@@ -756,6 +756,7 @@ impl L3Execution {
             order_type,
             time_in_force,
             reduce_only,
+            maker: liquidity == Liquidity::Maker,
             fee,
             fee_residual,
             total,
