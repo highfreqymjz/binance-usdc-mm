@@ -33,7 +33,13 @@
 //! quantized signature it supports to a label of its observation law
 //! (`batch_labels`); an unlisted one is refused, as before. Finer bins mean
 //! more labels to release and more data per label to fit.
-use crate::{Result, engine::State, input::Fact};
+use crate::{
+    Result,
+    engine::{CommandStatus, State},
+    input::Fact,
+    joint::control::Action,
+    orders::Pending,
+};
 use serde::{Deserialize, Serialize};
 
 /// Released quantization. An empty edge list leaves that token out of the
@@ -86,6 +92,10 @@ pub struct Content {
     pub imbalance: Option<f64>,
     /// Index 0 bid, 1 ask.
     pub queue: [Option<Queue>; 2],
+    /// A pending command may have changed the venue queue in a way that is
+    /// not established by exchange facts. This is distinct from no own order.
+    #[serde(default)]
+    pub queue_unknown: [bool; 2],
     /// Always None: no external reference source feeds the kernel.
     pub external_deviation_ticks: Option<f64>,
 }
@@ -170,28 +180,67 @@ pub fn content(before: &State, facts: &[Fact]) -> Result<Content> {
         _ => None,
     };
     let mut queue: [Option<Queue>; 2] = [None, None];
-    for o in before.orders.values() {
+    let mut queue_unknown = [false; 2];
+    for (order_id, o) in &before.orders {
         if o.order.terminal || o.order.total <= o.order.filled {
             continue;
         }
         let i = side_index(o.order.side)?;
+        let intent = before
+            .commands
+            .values()
+            .rev()
+            .find(|intent| match &intent.command.action {
+                Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => {
+                    key.id == *order_id
+                }
+                Action::Reduce { .. } => intent.command.id == *order_id,
+            });
+        let status = intent.map(|intent| intent.status);
+        let (price, uncertain) = match o.order.pending {
+            Pending::Place => match status {
+                Some(CommandStatus::Waiting | CommandStatus::Prepared) => continue,
+                _ => (o.price, true),
+            },
+            Pending::UnknownPlace | Pending::UnknownCancel | Pending::UnknownAmend { .. } => {
+                (o.price, true)
+            }
+            Pending::Cancel => match status {
+                Some(CommandStatus::Waiting | CommandStatus::Prepared) => (o.price, false),
+                _ => (o.price, true),
+            },
+            Pending::Amend { .. } => match status {
+                Some(CommandStatus::Waiting | CommandStatus::Prepared) => (
+                    intent.and_then(|i| i.previous_price).unwrap_or(o.price),
+                    false,
+                ),
+                _ => (o.price, true),
+            },
+            Pending::None => (o.price, false),
+        };
+        if uncertain {
+            queue_unknown[i] = true;
+            continue;
+        }
         let (best, book) = if i == 0 {
             (best_bid, &before.book.bids)
         } else {
             (best_ask, &before.book.asks)
         };
         let Some((best, _)) = best else { continue };
-        let offset_ticks = if i == 0 {
-            best - o.price
+        let offset = if i == 0 {
+            best.checked_sub(price)
         } else {
-            o.price - best
-        } / tick;
-        let depth_lots = book.get(&o.price).copied().unwrap_or(0) / lot;
+            price.checked_sub(best)
+        }
+        .ok_or("own queue price distance overflow")?;
+        let offset_ticks = offset / tick;
+        let depth_lots = book.get(&price).copied().unwrap_or(0) / lot;
         let own = (o.order.total - o.order.filled) / lot;
         let candidate = Queue {
             offset_ticks,
             depth_lots,
-            ahead_lots: (depth_lots - own).max(0),
+            ahead_lots: depth_lots.saturating_sub(own),
         };
         if queue[i]
             .as_ref()
@@ -206,6 +255,7 @@ pub fn content(before: &State, facts: &[Fact]) -> Result<Content> {
         fills,
         imbalance,
         queue,
+        queue_unknown,
         external_deviation_ticks: None,
     })
 }
@@ -273,18 +323,22 @@ impl Schema {
             });
         }
         if !self.queue_lots.is_empty() {
-            for (name, q) in ["qb", "qa"].iter().zip(&c.queue) {
-                tokens.push(match q {
-                    Some(q) => format!(
-                        "{name}=o{}:a{}",
-                        if q.offset_ticks >= 3 {
-                            "3+".to_string()
-                        } else {
-                            q.offset_ticks.max(0).to_string()
-                        },
-                        bin(&self.queue_lots, &q.ahead_lots)
-                    ),
-                    None => format!("{name}=-"),
+            for (i, (name, q)) in ["qb", "qa"].iter().zip(&c.queue).enumerate() {
+                tokens.push(if c.queue_unknown[i] {
+                    format!("{name}=unknown")
+                } else {
+                    match q {
+                        Some(q) => format!(
+                            "{name}=o{}:a{}",
+                            if q.offset_ticks >= 3 {
+                                "3+".to_string()
+                            } else {
+                                q.offset_ticks.max(0).to_string()
+                            },
+                            bin(&self.queue_lots, &q.ahead_lots)
+                        ),
+                        None => format!("{name}=-"),
+                    }
                 });
             }
         }
