@@ -542,10 +542,15 @@ fn value_change(
     other: &qvi::ValueFunction,
     points: &[qvi::State],
 ) -> Result<Option<(f64, usize)>> {
-    let mut largest: f64 = 0.0;
-    let mut compared = 0;
-    for slice in &base.slices {
-        for point in points {
+    // Every (slice, point) pair, split across threads (`qvi::split_range`);
+    // max and count do not depend on the split.
+    let pairs = base.slices.len() * points.len();
+    let parts = qvi::split_range(pairs, 128, &|range| {
+        let mut largest: f64 = 0.0;
+        let mut compared = 0;
+        for k in range {
+            let slice = &base.slices[k / points.len()];
+            let point = &points[k % points.len()];
             let a = base.value(slice.time, point, &base.model_version);
             let b = other.value(slice.time, point, &other.model_version);
             match (a, b) {
@@ -567,6 +572,13 @@ fn value_change(
                 (Err(e), _) | (_, Err(e)) => return Err(e),
             }
         }
+        Ok((largest, compared))
+    })?;
+    let mut largest: f64 = 0.0;
+    let mut compared = 0;
+    for (part_largest, part_compared) in parts {
+        largest = largest.max(part_largest);
+        compared += part_compared;
     }
     Ok((compared > 0).then_some((largest, compared)))
 }

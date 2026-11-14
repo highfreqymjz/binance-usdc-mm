@@ -1417,7 +1417,7 @@ impl ExitBound {
 /// amplitude there); the budget term is `probability × amplitude`, valid
 /// wherever P_x ≤ `probability` (`ErrorBudget::covers`).
 pub fn exit_bound(
-    model: &impl InformationModel,
+    model: &(impl InformationModel + Sync),
     value: &ValueFunction,
 ) -> Result<Option<ExitBound>> {
     let domain = &value.domain;
@@ -1483,9 +1483,18 @@ pub fn exit_bound(
             axis.upper_sealed = false;
         }
     };
-    for slice in value.slices.iter().skip(1) {
-        let time = slice.time;
-        for node in &nodes {
+    // Every (slice after the terminal, node) pair, split across threads;
+    // each range accumulates its own maxima, minima and flags, combined
+    // exactly (max, min, and, or do not depend on the split).
+    let pairs = (value.slices.len() - 1) * nodes.len();
+    let template = axes.clone();
+    let parts = split_range(pairs, PARALLEL_NODES, &|range| {
+        let mut axes = template.clone();
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for k in range {
+            let time = value.slices[1 + k / nodes.len()].time;
+            let node = &nodes[k % nodes.len()];
             if !model.viable(time, node, false)? || model.boundary(time, node)?.is_some() {
                 continue;
             }
@@ -1556,6 +1565,19 @@ pub fn exit_bound(
                 }
             }
         }
+        Ok((axes, low, high))
+    })?;
+    for (part, part_low, part_high) in parts {
+        low = low.min(part_low);
+        high = high.max(part_high);
+        for (axis, other) in axes.iter_mut().zip(part) {
+            axis.drift_up = axis.drift_up.max(other.drift_up);
+            axis.drift_down = axis.drift_down.max(other.drift_down);
+            axis.variance = axis.variance.max(other.variance);
+            axis.lower_sealed &= other.lower_sealed;
+            axis.upper_sealed &= other.upper_sealed;
+            axis.controlled |= other.controlled;
+        }
     }
     let mut bound = ExitBound {
         end,
@@ -1563,12 +1585,17 @@ pub fn exit_bound(
         probability: 0.0,
         axes,
     };
-    let mut largest: f64 = 0.0;
-    for slice in value.slices.iter().skip(1) {
-        for node in &nodes {
-            largest = largest.max(bound.probability_at(slice.time, node));
+    let bound_ref = &bound;
+    let largest = split_range(pairs, PARALLEL_NODES, &|range| {
+        let mut largest: f64 = 0.0;
+        for k in range {
+            let time = value.slices[1 + k / nodes.len()].time;
+            largest = largest.max(bound_ref.probability_at(time, &nodes[k % nodes.len()]));
         }
-    }
+        Ok(largest)
+    })?
+    .into_iter()
+    .fold(0.0_f64, f64::max);
     bound.probability = largest.min(EXIT_PROBABILITY_LIMIT);
     bound.validate()?;
     Ok(Some(bound))
@@ -2502,7 +2529,7 @@ impl ValueFunction {
     /// when nothing was compared.
     pub fn online_step_change(
         &self,
-        model: &impl InformationModel,
+        model: &(impl InformationModel + Sync),
         review: f64,
     ) -> Result<Option<(f64, usize)>> {
         if !review.is_finite() || review <= 0.0 {
@@ -2530,23 +2557,35 @@ impl ValueFunction {
             if until <= time {
                 continue;
             }
-            for state in &nodes {
-                if !model.viable(time, state, false)? || model.boundary(time, state)?.is_some() {
-                    continue;
-                }
-                match self.value(time, state, &version) {
-                    Ok(_) => {}
-                    Err(error) if error.contains("value support") => continue,
-                    Err(error) => return Err(error),
-                }
-                let coarse = self.hold_values(model, &version, time, state, until, false)?;
-                let fine = self.hold_values(model, &version, time, state, until, true)?;
-                for ((_, a), (_, b)) in coarse.iter().zip(&fine) {
-                    if let (Some(a), Some(b)) = (a, b) {
-                        largest = largest.max(finite((a - b).abs())?);
-                        compared += 1;
+            // Nodes split across threads; max and count do not depend on
+            // the split.
+            let parts = split_range(nodes.len(), PARALLEL_NODES, &|range| {
+                let mut largest: f64 = 0.0;
+                let mut compared = 0;
+                for state in &nodes[range] {
+                    if !model.viable(time, state, false)? || model.boundary(time, state)?.is_some()
+                    {
+                        continue;
+                    }
+                    match self.value(time, state, &version) {
+                        Ok(_) => {}
+                        Err(error) if error.contains("value support") => continue,
+                        Err(error) => return Err(error),
+                    }
+                    let coarse = self.hold_values(model, &version, time, state, until, false)?;
+                    let fine = self.hold_values(model, &version, time, state, until, true)?;
+                    for ((_, a), (_, b)) in coarse.iter().zip(&fine) {
+                        if let (Some(a), Some(b)) = (a, b) {
+                            largest = largest.max(finite((a - b).abs())?);
+                            compared += 1;
+                        }
                     }
                 }
+                Ok((largest, compared))
+            })?;
+            for (part_largest, part_compared) in parts {
+                largest = largest.max(part_largest);
+                compared += part_compared;
             }
         }
         Ok((compared > 0).then_some((largest, compared)))
