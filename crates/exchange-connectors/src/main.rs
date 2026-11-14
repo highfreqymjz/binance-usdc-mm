@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[derive(Parser)]
-#[command(about = "Kraken Futures / Binance USD-M connections and deterministic replay")]
+#[command(about = "Binance USD-M market data, execution and offline analysis")]
 struct Cli {
     #[arg(long, value_enum)]
     venue: Venue,
