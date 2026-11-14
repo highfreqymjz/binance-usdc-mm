@@ -1915,13 +1915,15 @@ fn confirmable_l3_receipt(
             )
         }
         Action::Reduce { side, limit, .. } => {
-            let order = state
+            state
                 .engine
                 .state()
                 .orders
                 .get(&command_id)
                 .ok_or("L3 reduce receipt has no managed order")?;
-            (command_id, *side, limit.unwrap_or(order.price))
+            // The mark stored on a market Reduce is Core bookkeeping only;
+            // Binance reports p=0 for MARKET orders.
+            (command_id, *side, limit.unwrap_or(0))
         }
     };
     let status = if receipt.terminal {
