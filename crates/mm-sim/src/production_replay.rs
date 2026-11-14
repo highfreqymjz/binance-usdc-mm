@@ -347,8 +347,10 @@ impl ReleaseState {
     /// reconciliation (an empty account), before the first decision.
     fn bootstrap(&mut self, now: u64) -> Result<()> {
         // An empty account snapshot is recovery evidence, not an observation
-        // batch. Sending an empty private frame through Session would create
-        // an unsupported model label before any production decision.
+        // batch. Mark the private transport alive without creating a model
+        // label; the first actual private fact will advance its own source.
+        self.session
+            .transport_at(&mut self.engine, true, now, now)?;
         let dims: Vec<(String, u64)> = self
             .engine
             .state()
@@ -680,13 +682,10 @@ fn service<V: CommandSink>(
             .find(|c| r.engine.state().safety_sendable(*c, now));
         let work = match safety {
             Some(command_id) => Work::Submit { command_id },
-            None => match r.engine.next_work(now, id) {
-                Ok(w) => w,
-                Err(e) => {
-                    count(&mut r.stats.refused, &format!("next_work: {e}"));
-                    return Ok(());
-                }
-            },
+            None => r
+                .engine
+                .next_work(now, id)
+                .map_err(|error| format!("Core work scheduling failed: {error}"))?,
         };
         let name = format!("{work:?}");
         count(
@@ -695,17 +694,10 @@ fn service<V: CommandSink>(
         );
         match work {
             Work::Submit { command_id } => {
-                let command =
-                    match r
-                        .engine
-                        .take_command(command_id, now, ReleaseState::accounting(now))
-                    {
-                        Ok(c) => c,
-                        Err(e) => {
-                            count(&mut r.stats.refused, &format!("take_command: {e}"));
-                            return Ok(());
-                        }
-                    };
+                let command = r
+                    .engine
+                    .take_command(command_id, now, ReleaseState::accounting(now))
+                    .map_err(|error| format!("Core command admission failed: {error}"))?;
                 let lot = r.engine.state().config.contract.units().lot;
                 let tick = r.engine.state().config.contract.units().tick;
                 let trace_command = command.clone();
@@ -773,17 +765,14 @@ fn service<V: CommandSink>(
                 {
                     return Ok(());
                 }
-                if let Err(e) = r.health(now) {
-                    count(&mut r.stats.refused, &format!("health: {e}"));
-                    return Ok(());
-                }
+                r.health(now)
+                    .map_err(|error| format!("simulated account health refresh failed: {error}"))?;
                 clock.tick()?;
             }
             Work::RenewDeadman => {
-                if let Err(e) = r.engine.apply(Event::DeadmanRequested { now_ns: now }) {
-                    count(&mut r.stats.refused, &format!("deadman: {e}"));
-                    return Ok(());
-                }
+                r.engine
+                    .apply(Event::DeadmanRequested { now_ns: now })
+                    .map_err(|error| format!("simulated deadman request failed: {error}"))?;
                 let generation = r
                     .engine
                     .state()
