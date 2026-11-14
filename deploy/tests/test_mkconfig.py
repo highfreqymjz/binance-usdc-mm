@@ -155,10 +155,13 @@ class PublicOnlyTest(unittest.TestCase):
 
     def test_an_existing_config_is_not_overwritten(self):
         run = Run(self)
-        p, _, out = run("binance", "BTCUSDC", BINANCE_DOC, BINANCE_EXAMPLE)
+        # This is a USDC fixture contract, so the instruments file must list
+        # BTCUSDC rather than pass through the unrelated BLZUSDT source sample.
+        instruments = run.write("i.json", binance_usdc())
+        p, _, out = run("binance", "BTCUSDC", instruments, BINANCE_EXAMPLE)
         self.assertEqual(p.returncode, 0, p.stderr)
         before = read(os.path.join(out, "config.json"))
-        p, _, _ = run("binance", "BTCUSDC", BINANCE_DOC, BINANCE_EXAMPLE)
+        p, _, _ = run("binance", "BTCUSDC", instruments, BINANCE_EXAMPLE)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("exists", p.stderr)
         self.assertEqual(read(os.path.join(out, "config.json")), before)

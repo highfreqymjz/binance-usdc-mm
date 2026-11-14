@@ -70,7 +70,7 @@ class InstallTest(unittest.TestCase):
         self.assertNotIn("/opt/mm", unit.replace("file:///opt/mm", ""))
         with open(os.path.join(d["units"], "mm-census.service")) as f:
             census_unit = f.read()
-        self.assertIn("collect.py --hours ${CENSUS_HOURS} --out %s/census" % d["state"], census_unit)
+        self.assertIn("collect.py --symbols ${CENSUS_SYMBOLS} --hours ${CENSUS_HOURS} --out %s/census" % d["state"], census_unit)
         self.assertNotIn("--venue", census_unit)
         self.assertNotIn("%i", census_unit)
         self.assertTrue(os.path.isdir(os.path.join(d["state"], "census")))
