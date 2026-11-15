@@ -1197,6 +1197,11 @@ impl Artifact {
                 .as_ref()
                 .and_then(|value| value.value.error.total())
                 .is_some();
+        let excluded = self.value.off_mesh_exclusions.saturating_add(
+            self.gated_value
+                .as_ref()
+                .map_or(0, |gated| gated.value.off_mesh_exclusions),
+        );
         let value = if risk_increasing && self.clock.is_some() {
             ReadinessConclusion::Blocked {
                 reason: "rolling/receding clock is not a fixed absolute T".into(),
@@ -1204,6 +1209,12 @@ impl Artifact {
         } else if risk_increasing && !terminal_matches_expiry {
             ReadinessConclusion::Unknown {
                 reason: "released terminal T and authorization expiry are not identical".into(),
+            }
+        } else if risk_increasing && excluded > 0 {
+            ReadinessConclusion::Unknown {
+                reason: format!(
+                    "action-domain gap: {excluded} interventions were left out of the value off the mesh, with no value bound"
+                ),
             }
         } else if risk_increasing && !complete_errors {
             ReadinessConclusion::Unknown {
