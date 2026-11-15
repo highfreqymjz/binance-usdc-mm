@@ -498,7 +498,6 @@ pub fn run_with_clock(
                 )?;
             }
             let mut _subscriptions: BTreeSet<String> = BTreeSet::new();
-            let mut book_ready = private;
             let mut last_renew = time.now();
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
@@ -513,9 +512,6 @@ pub fn run_with_clock(
                 }
                 if listen_key.is_some() {
                     wake = wake.min(last_renew + tuning.listen_key_renewal);
-                }
-                if !book_ready {
-                    wake = wake.min(connected + tuning.silence_timeout);
                 }
                 let read_timeout = if backlog {
                     Duration::ZERO
@@ -597,20 +593,6 @@ pub fn run_with_clock(
                                         emit(attempt, "public_heartbeat", v, None, receive_ns)?;
                                         continue;
                                     }
-                                    if !book_ready && v["feed"] == "book_snapshot" {
-                                        book_ready = true;
-                                        ready_at = Some(time.now());
-                                        for name in ["trade", "ticker"] {
-                                            let request = serde_json::json!({"event":"subscribe","feed":name,"product_ids":[cli.symbol]});
-                                            send(
-                                                feed,
-                                                tungstenite::Message::Text(
-                                                    request.to_string().into(),
-                                                ),
-                                                &options.broker,
-                                            )?;
-                                        }
-                                    }
                                 }
                                 emit(
                                     attempt,
@@ -661,12 +643,9 @@ pub fn run_with_clock(
                         return Err("websocket heartbeat timeout".into());
                     }
                 }
-                // Acknowledgements and heartbeats do not restart the connection,
-                // so a snapshot that never comes must.
-                if !book_ready && now.saturating_duration_since(connected) > tuning.silence_timeout
-                {
-                    return Err("book snapshot timeout".into());
-                }
+                // The public book is ready once the REST snapshot above has
+                // been emitted (a failed snapshot already ended the attempt);
+                // Binance streams are named in the URL, nothing to subscribe.
                 for link in &mut links {
                     if now.saturating_duration_since(link.last_ping) > tuning.ping_interval {
                         match send(
