@@ -6,9 +6,11 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-/// Error of an interpolation outside the mesh along a hard (not truncated)
-/// axis.
+/// Error of an interpolation at a finite state outside the mesh range.
 pub const OUTSIDE_SUPPORT: &str = "continuous state outside value support";
+/// Error of an interpolation at a NaN or infinite coordinate: a numerical
+/// fault, never an action that is merely unavailable.
+pub const NON_FINITE_STATE: &str = "non-finite continuous state";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Domain {
@@ -113,6 +115,16 @@ pub trait InformationModel {
     /// stays unsupported.
     fn exit_value(&self, _time: f64, _state: &State) -> Result<Option<f64>> {
         Ok(None)
+    }
+    /// Whether an intervention with a finite outcome outside the mesh is
+    /// unavailable at that node (true) or fails the solve (false). Dropping
+    /// an action can only lower a value, so it is allowed where a lower
+    /// value is the conservative side (the full and gated values). The
+    /// no-new-risk baseline Ŵ ([`Restricted`]) must not be underestimated,
+    /// or the gate `Q - Ŵ` would admit too much: there it fails, and the
+    /// mesh has to be widened.
+    fn drops_off_mesh_interventions(&self) -> bool {
+        true
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,7 +523,10 @@ impl Domain {
             .zip(&state.coordinates)
             .skip(self.simplex_prefix)
         {
-            if !x.is_finite() || *x < axis[0] || *x > axis[axis.len() - 1] {
+            if !x.is_finite() {
+                return Err(NON_FINITE_STATE.into());
+            }
+            if *x < axis[0] || *x > axis[axis.len() - 1] {
                 return Err(OUTSIDE_SUPPORT.into());
             }
             let upper = axis.partition_point(|v| v < x);
@@ -1909,6 +1924,7 @@ pub fn solve(
                     }
                 }
             }
+            let drops_off_mesh = model.drops_off_mesh_interventions();
             for &i in &closure_order {
                 if boundaries[i].is_some() || !model.viable(at, &states[i], false)? {
                     continue;
@@ -1933,10 +1949,18 @@ pub fn solve(
                         if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
                             return Err("invalid intervention outcome".into());
                         }
-                        // An outcome off the mesh cannot be valued without
-                        // extrapolation: the action is not available here.
+                        // A finite outcome off the mesh cannot be valued
+                        // without extrapolation: where the model allows it
+                        // the action is not available here; otherwise (the
+                        // no-new-risk baseline) the mesh is too small.
                         let stencil = match domain.weights_on_valid_mesh(&destination) {
                             Ok(stencil) => stencil,
+                            Err(error) if error == OUTSIDE_SUPPORT && !drops_off_mesh => {
+                                return Err(format!(
+                                    "intervention {} leaves the value mesh in the no-new-risk problem; widen the mesh",
+                                    intervention.id
+                                ));
+                            }
                             Err(error) if error == OUTSIDE_SUPPORT => {
                                 mass += probability;
                                 supported_outcomes = false;
@@ -2808,6 +2832,9 @@ pub struct Restricted<'a, M> {
 impl<M: InformationModel> InformationModel for Restricted<'_, M> {
     fn version(&self) -> Result<String> {
         self.model.version()
+    }
+    fn drops_off_mesh_interventions(&self) -> bool {
+        false
     }
     fn viable(&self, time: f64, state: &State, terminal: bool) -> Result<bool> {
         self.model.viable(time, state, terminal)
