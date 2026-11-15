@@ -6,6 +6,10 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
+/// Error of an interpolation outside the mesh along a hard (not truncated)
+/// axis.
+pub const OUTSIDE_SUPPORT: &str = "continuous state outside value support";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Domain {
     pub axes: Vec<Vec<f64>>,
@@ -508,7 +512,7 @@ impl Domain {
             .skip(self.simplex_prefix)
         {
             if !x.is_finite() || *x < axis[0] || *x > axis[axis.len() - 1] {
-                return Err("continuous state outside value support".into());
+                return Err(OUTSIDE_SUPPORT.into());
             }
             let upper = axis.partition_point(|v| v < x);
             let (lo, hi, w) = if upper < axis.len() && axis[upper] == *x {
@@ -1929,7 +1933,17 @@ pub fn solve(
                         if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
                             return Err("invalid intervention outcome".into());
                         }
-                        let stencil = domain.weights_on_valid_mesh(&destination)?;
+                        // An outcome off the mesh cannot be valued without
+                        // extrapolation: the action is not available here.
+                        let stencil = match domain.weights_on_valid_mesh(&destination) {
+                            Ok(stencil) => stencil,
+                            Err(error) if error == OUTSIDE_SUPPORT => {
+                                mass += probability;
+                                supported_outcomes = false;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
                         if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
                             return Err(
                                 "instantaneous control cycle or missing resource-state augmentation"
@@ -2378,12 +2392,20 @@ impl ValueFunction {
                 {
                     return Err("invalid online intervention law/rank".into());
                 }
-                for (node, _) in self.domain.weights(&destination)? {
+                mass += probability;
+                let stencil = match self.domain.weights(&destination) {
+                    Ok(stencil) => stencil,
+                    Err(error) if error == OUTSIDE_SUPPORT => {
+                        supported = false;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                for (node, _) in stencil {
                     if model.intervention_rank(&self.domain.point(node)?)? >= rank {
                         return Err("interpolated intervention creates resource cycle".into());
                     }
                 }
-                mass += probability;
                 match self.value(time, &destination, version) {
                     Ok(next) => candidate += probability * (reward + next),
                     Err(error) if error.contains("value support") => supported = false,
