@@ -1,121 +1,82 @@
-# 运行、保护与版本交接
+# 运行手册：当前可执行入口与最终生产要求
 
-本文是操作手册；运行合同见[最终设计15.7–15.8](FINAL_SYSTEM_DESIGN.md)，配置与 CLI 见下文，当前验收见[实施状态](IMPLEMENTATION_STATUS.md)。合成示例用于离线验证，不代表真实账户规则或资金授权。
+**目标规范**：[FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) §2、§9、§12–17。**代码状态**：[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)。首版仅 Binance USDⓈ-M 单市场，产品运行模式只有 **Shadow Run** 与 **Real Run**。Recorder、Capture、Query、Stop、Watchdog、预热和显式发布是辅助职责，不另成策略模式。
 
-
-## 公开只读
+## 当前真实只读命令（不是正式 Real）
 
 ```sh
-cargo run -p exchange-connectors -- --venue binance --environment live --symbol BTCUSDC query instruments
-cargo run -p exchange-connectors -- --venue binance --environment live --symbol BTCUSDC capture --seconds 5 --output /tmp/binance-book.ndjson
-cargo run -p exchange-connectors -- --venue binance --symbol BTCUSDC serve --config examples/binance-service.json
+cargo build --locked --release -p exchange-connectors
+BIN=target/release/exchange-connectors
+
+$BIN --venue binance --environment live --symbol BTCUSDC query instruments --state-dir /tmp/mm-public
+$BIN --venue binance --environment live --symbol BTCUSDC capture --seconds 5 --output /tmp/mm-public.ndjson --state-dir /tmp/mm-public
+$BIN --venue binance --environment live --symbol BTCUSDC serve --config examples/binance-service.json
 ```
 
-BTCUSDC 是命令示例。最终交易对必须根据 Binance 真实录制数据选择并冻结。公开模式不加载凭据。检入的 service/shadow 配置使用合成规则、关闭交易能力，不能直接用于实盘。
+以上 `BTCUSDC` 仅是语法示例，产品/账户权限/可访问地区须另行确认。`serve` 加公开示例当前执行的是 **Recorder**，不是有完整模型的 Decision Shadow。`shadow --config /absolute/path/config.json` 是已有 no-send 决策入口，但要求配置携带 SHA256 绑定的合格 `model_release_file`；缺失时当前代码**会拒绝启动**，不是无条件进入完整 Shadow。最终应将只读采集与有模型的决策收敛为一个 Shadow：模型缺失时继续真实事实采集并显示 `ModelUnavailable`，不启用简化交易策略。
 
-## 账户与执行边界
+## API 权威数据与配置
 
-Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提供，不写入配置、Git 或日志。账户只读与执行需要对应授权，不由公开连接推定。
+- 启动从 Binance 真实 `exchangeInfo`、Server Time 等获取产品/合约状态、Tick、Step、交易能力和请求限额；公开 WS/REST 使用 Depth Snapshot + Delta、BBO、aggTrade、mark/index/reference、Funding及必要的实际源。严格依数据有效期和缺口合同处理。
+- **获授权账户**分别从实际 API 查询 `commissionRate`、账户/逐仓/持仓、保证金/杠杆档位、真实全部活动订单（含适用条件/Algo）、User Trades、Income/Funding、私有事件/当前限额。不能用示例费用、初始化现金或旧规则假装当前账户事实。
+- Real 首单之前，实际 Maker 费率必须严格为零，产品/账户/地区资格、模型 Release、风险委托、可达库存、WAL/fencing、可用保护预算、独立 watchdog 和已生效的交易所 dead-man 都须核验；关键事实未知或过期禁止新风险。
+- `examples/` JSON 是**当前接口的合成工程夹具**，不能改一个 `trade=true` 或执行开关当作真实交易配置。交易所事实由 Connector 动态查询，风险委托来自用户明确授权，参数来自校准过的冻结 Release。
+- 凭据只通过有严格文件权限的 `BINANCE_API_KEY`/`BINANCE_API_SECRET` 或明确允许的凭据引用；不写入代码、Git、日志/incident，也不得赋予提现或转账权限。受限地区/451/403 直接锁定，不切 host 绕过。
 
-`execution::Binding` 是唯一执行绑定，负责绑定环境、账户、产品、精确单位、规则和部署身份。活动部署只注册 Binance USD-M adapter；协议相关的成本、错误与字段映射均由 Binance adapter/协议模块拥有。Session、Driver 处理规范化事实和 Core Effects，不选择经济动作。
+## Shadow 预热及冻结模型
 
-查询账户、持仓、活动订单和历史是恢复的不同证据；HTTP ACK 不替代账户终态。发送结果不明保留 UNKNOWN，不自动重发变更。恢复与普通请求共用持久准入和实际请求成本预算。
+1. Bootstrap：获取规则、时钟、市场有效性，构造原始来源与 canonical 事实。
+2. Warmup：真实行情维持 L2、Hawkes 记忆、联合后验、观测年龄与因果时间推进。
+3. 没有合格 Release 时只做无发送采集及非热路径的真实样本统计/显式构建；短预热不足以证明 Hawkes/自有执行核已识别，不允许模板数值填充。需要长期训练证据时独立保留可溯源样本，**不要把 60 秒 Debug 环当成模型数据集**。
+4. Release 包绑定样本/参数、联合财富与成交量控制核、继续价值、风险/动作支持、误差及 hash；经过明确的审核发布后加载。Real 重启**只加载批准的冻结模型**，不后台训练或自动晋级。
 
-## 服务配置
+目前代码仍含 `mm-sim-replay` 与 `exchange-offline build-release/verify-release` 的旧独立校准/发布工具；这些只是未清理的**过渡实现**，目标将必要能力收敛到两 crate 的 Shadow 非热预热/显式发布流程。不能把旧工具输出自动提升为可交易 Release。
 
-`daemon::ConfigFile` 拒绝未知字段，结构以 `crates/exchange-connectors/src/daemon.rs` 为准。
+## 真实执行、故障撤单与恢复
 
-| 配置 | 语义 |
+**本仓库尚未交付已验证的“一键 Real”部署。** 本次文档修改不授予任何账户写操作。最终启动必须：
+
+1. 验证 Linux 发布身份、配置/模型/真实规则、资产、账户/委托权限；取得独占发送 term，校验并恢复 WAL/私有/REST 重叠事实，确认未知与外部订单。
+2. 在任何新增风险订单之前由交易所 API 成功建立 `countdownCancelAll`，并确认健康许可的续期。独立 watchdog 的 fencing 和紧急 Cancel All/查询权限必须事先验证。
+3. 新单必须取得精确资金/限额预留、风险与模型有效性及 **durable-before-send** 凭证；发送结果不明必须保留 UNKNOWN，不凭超时重发。
+4. 正常 stop、程序卡死、信号、WAL/磁盘/网络/行情/私有账户失效都要 `FreezeNewRisk → FenceSender → CancelAll(ordinary + applicable algo/conditional) → Query/Reconcile → Approved ReduceOnly Exit → Verify Clean/Unclean`。没有真实查询/最终成交证据不得宣称无挂单。
+5. 独立 watchdog 不能在主程序失效后一直续期 dead-man，也不可以扩大敞口、启动第二策略或盲目平仓未知方向。交易所不可达时继续标注 `ExchangeUnreachable / ResidualOrders / ResidualPosition / Unclean`。
+
+**取消全部活动订单不等于净仓位为零**；适用的 reduceOnly/MARKET/IOC、资金及退出成本须由用户委托和真实交易规则批准。软件版本回滚也不会撤销已经成交的交易。
+
+## 日志、误差分析和延迟
+
+| 数据 | 要求 |
 |---|---|
-| `binding` / `core` | 一致的市场、单位、规则、风险及请求预算 |
-| `core_wal` / `evidence_wal` | 独立路径，事实与原始证据持久化 |
-| `stop_file` | 请求停止；是否干净退出以实际撤单、仓位和核账结果为准 |
-| `queue_capacity` / `maximum_record_bytes` | 有界队列和单记录容量 |
-| `private` | 私有 worker；公开示例为 false |
-| `execution` | 可选执行 Driver；应急模式不具有正常报价权限 |
-| `control_socket` | 可选本地 owner 接口，不能替代正式发布和执行许可 |
-| `model_release` | 固定、版本化的模型发布包，需身份、支持域、时限和误差证据 |
+| 每次模型决策的时间链 | `t_receive / decode / book / observe / belief / qvi / proposal / admit / durable / send / ack / private / reconciled`，本地耗时用单调时钟，外部时钟保留偏差/不确定区间 |
+| 正常全量 Debug | **默认 60 秒**、可配置 30–60 秒；另有条数/字节/磁盘界，避免无限数据平台。若磁盘全坏，停止新增并交独立保护 |
+| WAL/资金事实 | Durable Intent、订单/成交/费用/Funding、账户/UNKNOWN、保护授权/恢复水位，按未决状态及合规留存；**不受 60 秒覆盖** |
+| Incident Bundle | 自动冻结模型预测残差、支持外、订单竞态、WS 缺口、尾延迟、WAL/磁盘/预算错误的事前/事后窗口及可疑层级 |
+| 性能 | 目标 Receive→Proposal P99.9 ≤5ms；Receive→Admitted Send P99.9 ≤10ms，**均未证实已达标**；还需 ACK/私有/核账、WAL、模型分阶段直方图 |
 
-`examples/binance-demo-execution.json` 是合成 demo 应急示例，`emergency_only=true`，不代表真实账户或完整报价配置。
+事故报告保存 `incident_id`、实际证据、模型/代码/规则/账户身份、第一处分歧、预测/观测与错误/风险边界；报告的怀疑原因不等于已修复，禁止自动更改策略和参数。所有日志必须去除密钥、签名 URL 和账户隐私。
 
-## 离线工具
+## Linux 构建、安装、升级
 
-- `wal-verify`、`wal-checkpoint`、`evidence-report`、`wal-bench`：证据与状态检查，由 `exchange-offline` 提供。Capture 格式的逐事件 Session 诊断由 `market_replay` 示例提供。
-- `export-training`：经生产 Session/内核重放录制行情或证据 WAL 并导出已观测批次；不能从公开行情推断自有订单成交，也不能重建未记录的私有回报、账户初态和 timer tick。
-- `mm-sim-replay calibrate-release`：唯一拟合编排入口，`--plan` 只接受通用 `release_calibration::Plan`，目标可包括 diffusion、mean-reverting/OU、Hawkes、延迟与观测似然，输出 `ReleaseBuild` 和拟合报告。
-- `core-model`、`core-kernel`、`mm-sim-replay` 与 `account-economics`：无账户网络权限的离线工具；经济评价二进制由 `mm-sim` 包构建。
+在本地完成开发审查和 Mathematica 数学推导；使用匹配目标架构/ABI 的 Linux 构建环境与锁定 Rust 工具链/Cargo.lock 产生不可变 Release。上传版本目录、验证二进制和模型 SHA、原子切换 `current`，目标服务器只做真实 Shadow、手动批准 Real、保护/恢复；不在繁忙交易主机编译、不建 CI 或 Kubernetes。
 
-`mm-sim-replay calibrate-release` 执行通用 Plan 显式列出的 diffusion、mean-reverting/OU、Hawkes、延迟和观测似然拟合；不再用公开行情推断的假设队列成交校准 adverse selection。Plan 未声明的参数沿用模板输入，不能据此宣称完整校准。旧 quote-edge 构造器只在 `offline-tools + test` 下作为执行管线夹具，不是模型入口。`build-release` 读取 `ReleaseBuild` 并调用 `ReleaseBuild::build()` / `Program::compile_release()` 生成 `ModelRelease`；`verify-release` 校验或重建制品。设计 §16.3 的完整模型、动作条件财富/转移核、误差证据及时间外验证仍未全部闭合，当前源码和数据尚未证明目标生产发布条件。
+建议路径布局（目标，当前安装器**未**全部实现）：
 
-连接器 WAL/证据与发布制品检查通过单独构建的 `exchange-offline` 执行（`cargo build --locked --release -p exchange-connectors --features offline-tools --bin exchange-offline`）；录制事件导出、模型校准及账户经济评价由 `mm-sim` 包提供（显式启用 `offline-replay` 构建 `mm-sim-replay`，另构建 `account-economics`）。市场生成、虚拟撮合、假设成交估计和模拟收益工作流已从该 crate 移除。live `exchange-connectors` 不包含研究或模拟命令；参数见 `crates/mm-sim/src/bin/`。
+```text
+/opt/mm/releases/<build-sha>/        immutable binary + manifest
+/opt/mm/current                      symlink to approved release
+/etc/mm/                             instance + credentials, restricted
+/var/lib/mm/model/                   approved model release
+/var/lib/mm/state/                   durable WAL/checkpoints
+/var/lib/mm/logs/rolling/            bounded 60-second debug
+/var/lib/mm/logs/incidents/          retained failure bundles
+/var/lib/mm/logs/reports/            metrics and true-account reports
+```
 
-## 部署与凭据
+**当前** `deploy/bin/mm-install.sh` 仍会安装 Recorder 与 Decision Shadow 两套 unit/launcher，并依赖过渡的 `mm-sim` 经济二进制；它不是最终生产安装器。迁移任务应收敛为单 Shadow launcher/unit、受限 Real 主服务、fenced watchdog、不可变发布/回滚及清理旧二进制/服务。旧文件/服务删除前必须先处理现有 WAL/订单与真实账户归属。
 
-目标部署只有 Binance 单个 USDC 永续市场的做市主进程及真实资金无人值守所需的独立保护进程。当前 deploy 脚本只交付公开只读采集，不代表实盘主服务/watchdog 已交付。按设计，只读诊断可跟随实时事件或回放数据；正式评分和经济报告使用封口数据。训练、拟合与参考求解在交易进程外完成。主/应急进程使用独立证据与core WAL；authority和部署epoch须一致，owner不同。
+## 最小人工验收记录
 
-生产 Binance 凭据使用 BINANCE_API_KEY/BINANCE_API_SECRET。仅授必要读取/交易权限，不授转账/提现。凭据通过环境注入，不写配置、Git、原始归档或日志。查询费用资格的独立权限不能扩大交易密钥权限。
+不跑 GitHub CI、不新增大型测试系统。每个关键变更在目标 Linux 上按影响范围留下 **真实执行过的** 记录：提交 SHA、模型/配置 SHA、主机/内核/CPU、时间、实际 Binance 公开或获授权私有事实、命令、接收/决策/发送延迟、账务/UNKNOWN 与 Cancel/Watchdog 结果、人工权限与未验证项。数学证明、历史模拟或代码浏览不等于实网状态机已核验。
 
-启动并允许新增风险前须验证账户实际 maker 费率恰为零且仍有效；当前自动检查的缺口见[实施状态](IMPLEMENTATION_STATUS.md)。启动前检查规则/账户/结算币/能力、请求成本与scope、独占预算依据、服务器时间误差、退出权限、发布包来源及有效期。真实资金配置必须由真实账户信息构建；公共service示例不能改一个开关就作为实盘或watchdog配置。
-
-## 启动和恢复
-
-1. 校验身份、schema、不可变发布包及其合约/模型/支持域/证据hash和期限。
-2. 检查stop文件不存在、日志路径互不覆盖、磁盘预算与权限，取得唯一authority。
-3. 创建新WAL或持锁完整验证原WAL；续写不截断、不修复撕裂尾部。
-4. 建立预算基线、连接、私有流锚点及账户/活动单/历史重叠对账。
-5. 保护、市场支持、账户事实和模型都有效后才允许新增风险。
-
-恢复使用原始两份WAL与原配置；checkpoint不是账户真相。缺失私有流、迟到费用、UNKNOWN和外部订单必须明确保留，不通过control注入健康绕过。
-
-## 停机和故障
-
-用配置stop_file或受支持管理操作进入受控退出。返回报告中的clean标记及未决/残仓才是退出结果；进程结束、断连接或触发stop都不单独证明已经撤单平仓。
-
-| 情况 | 必须检查的结果 |
-|---|---|
-| 正常停止 | 新增停止，撤单/减仓受原预算与authority约束，最后核对订单、仓位、UNKNOWN和费用 |
-| 退出截止到达 | unclean记录和残余风险保留，保护进程按权限继续处理 |
-| 行情/私有流/账户失效 | 新增风险关闭，恢复与保护仍有预算和调度机会 |
-| 模型过期/越域/不支持批次 | 真实事实继续落账，模型单独失效，不补零或换另一套策略 |
-| 网络超时/丢结果 | 已发送保留UNKNOWN，按证据查询，不按目标重发 |
-| 限流/地域拒绝 | 记录分类/冷却，不切换环境或绕过访问限制 |
-| WAL/磁盘故障 | 不发未持久准入的新命令；保留原证据；独立应急存储与fencing须事先演练 |
-| 主进程失去租约 | 旧owner不得恢复发送；watchdog先取得新term再复制验证证据 |
-
-保护进程仅Cancel/Reduce，不能Post/Amend或扩大资本。它需要私有/执行配置、独立日志、有效预算和可核验reduceOnly能力。禁止用公共示例假装应急可用。
-
-## 存储与升级
-
-WAL单条大小、队列和总日志预算分别配置；到达边界停止新增并按故障流程处理，不靠无界缓冲继续运行。归档只处理封口日志；校验压缩前后内容hash及恢复结果后，才可按留存策略移除本地副本。UNKNOWN、活跃订单和迟到事件仍引用的证据不得提前丢弃。
-
-升级前停止新增、完成账户核对和兼容检查。发布交接绑定二进制/配置/模型/规则/风险/预算/schema版本与hash；运行缓存不进入制品身份。旧版含缓存的制品hash不可假定与修复版兼容，须重新离线构建验证。软件回滚不会回滚订单和资金，禁止重放旧版本后重发历史动作。
-
-每个版本在对应发布记录中保存实际命令、数据来源、过滤/忽略项和非作者审核。真实连接、真实账户执行和经济有效分开验收。
-
-## 执行故障验收矩阵
-
-| 对象 | 注入/反例 | 通过条件 |
-|---|---|---|
-| 公共行情 | 快照桥接、序列缺口/旧epoch、重复乱序、交叉/容量超限、单侧delta | 整批原子，完整coverage与BBO正确；失效后不报价，不能用ticker/mark补造L2 |
-| 观测及时间 | 多事件同帧、越支持域、不同出队延迟、缓存冷热 | 原始receive保持不变，apply/send分别记录；事实不因模型失败丢失；模型锁存可追溯 |
-| 私有与账务 | 快照/增量竞态、迟到费用、重复/冲突成交、陌生订单、现金冲突、溢出 | 成交数量先入账，费用未知保留；去重稳定；原子失败，不假造零仓位/零钱 |
-| 命令状态 | 旧代际ACK、拒绝改单/撤单、取消期间成交、部分发送、ACK前崩溃 | 事实轴/命令轴分离，UNKNOWN保留全可达敞口，不按目标重发，不误释放原单 |
-| 币安协议 | 不支持能力、参数/签名错误、HTTP2xx内业务拒绝、429/418/451/5xx、响应超限 | 对照官方manifest逐项分类；能力不降级，明确拒绝与UNKNOWN区分，不规避限制 |
-| 请求预算 | 真实共享作用域、窗口跨界、token补充、保护额度、未知扣费、重启 | 连接/查询/续期/变更统一付费；UNKNOWN不退款；保护优先；独占bootstrap假设可证明 |
-| 发送门 | WAL前/后失效、准备到写入过期、fencing term改变、重复代际 | 无持久证据不发送；最终期限/权限重检；旧owner不可再次发变更 |
-| 恢复 | 活动单早于history窗口、页数/保留不足、前后账户变化、流重叠缺口 | 独立活动订单+历史/现金/成交覆盖，查询非原子时锁存；not-found不当作未成交 |
-| 调度 | 持续行情、慢REST、队列满、私有成交与续期并发 | 单写者不阻塞网络等待；保护/租约/超时有截止服务；丢帧不能静默继续 |
-| deadman | 续期UNKNOWN/旧代际/延迟ACK/超时/重启/关闭值 | 不把未确认当有效保护；到期不推定仓位退出或额度释放，继续对账 |
-| 风险与模型 | 任意命令前缀、路径内强平、缺费率、未知误差、过期模型/mark | 同一硬风险门；未知不填零；应急不依赖策略预测，新增风险保持锁定 |
-| WAL与磁盘 | 短写/fsync失败、撕裂尾/篡改、锁冲突、磁盘满 | 不返回伪durable ACK；拒绝不合法续写；正常新增停止，应急独立存储按预验收路径执行 |
-| 独立watchdog | primary挂起/复活、旧lease、复制期间租约变化、应急存储失败 | 新term先fence；有界复制独立WAL；只Cancel/Reduce；主/应急不双报价 |
-| 停机与退出 | stop、信号、剩单、部分退出/dust、断网、未知方向 | 停新增、撤单/查询、可确认仓位reduceOnly、最后核账；未解决报unclean和残余风险 |
-| 发布与运维 | 错规则/账户/模型、坏配置、错误权限、升级/回滚不兼容 | 启动前拒绝；不重放历史动作；证据/检查点可恢复；密钥不入日志/Git |
-
-故障矩阵须覆盖 币安 adapter、录制回放与模拟执行边界；算法/模拟测试、loopback网络、独立进程与真实交易所分别列结果。真实账户实验需要明确授权，不能由工程任务推定。
-
-## 验收记录格式
-
-每项记录：设计条款、源码SHA、适配器/环境/账户模式、输入fixture及hash、注入点、命令、预期不变量、实际结果、残余风险、审核者。状态使用未开始/实现中/待审核/实测待验收/验收通过，不把“库内测试曾覆盖类似对象”当成生产矩阵通过。
-
-不使用 GitHub Actions、定时 CI、Dependabot 或云端冒烟。操作者在目标 Linux 服务器按变更影响手动运行必要的 Rust 构建、协议/数学/风险/执行故障检查与公开行情 Shadow；发布前核验实际 release 二进制和启动/停止/恢复。依赖审计按需手动执行；每次记录 SHA、命令、运行环境、结果和未验证项。任何真实下单都需要独立明确授权，不能以验收命令暗中触发。
+对于故障语义，只核对确实可能损失资金的最小必要项：快照缺口、事实/费用不确定、撤单期间成交、ACK/UNKNOWN、部分成交、WAL 前后断电、fencing 接管、失联时交易所 dead-man 与最终活动订单核对。无法证明则让 Real 维持禁止新增状态，不用真钱赌未知行为。
