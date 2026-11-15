@@ -6,11 +6,13 @@
 
 - **Linux Release Build**：本地开发；在与目标服务器 CPU/ABI 一致的 Linux 构建环境使用锁定 Rust toolchain / Cargo.lock / Release profile 产生不可变二进制。不能把 macOS 可执行文件直接上传到 Linux；也不能在繁忙 Real 服务器上边编译边交易。
 - **双 crate、双运行模式**：最终只安装 `mm-core` 嵌入的 `exchange-connectors` 主二进制。**一套 Shadow unit / launcher**：真实公共数据、完整模型时的 no-send QVI，否则只读 `ModelUnavailable`。**一套经授权 Real unit / launcher**：相同 Core，真实私有账户和发送能力。独立 fenced watchdog 只负责撤单/核账/必要减险，不是第三策略。
-- **不可变 Release**：二进制 SHA、代码提交、配置 schema、联合后验/参数/净财富继续价值一致的模型 SHA、风险及学习委托、Binance 最新规则/费率身份与权限共同构成发布 manifest；交易所事实必须在启动时重新从 API 获取，不因 manifest 就认定永久有效。
+- **不可变 Release**：二进制 SHA、代码提交、配置 schema、不可变模型语义/后验表示/认证域与净财富继续价值一致的 SHA、绝对授权 T/处置 g、方向/持有时限及风险/学习委托、Binance 最新规则/费率身份与权限共同构成发布 manifest；交易所事实必须在启动时重新从 API 获取，不因 manifest 就认定永久有效。
 - **部署目录**：`/opt/mm/releases/<sha>/`、`/opt/mm/current`、`/etc/mm/`、`/var/lib/mm/model/`、`/var/lib/mm/state/`、`/var/lib/mm/logs/{rolling,incidents,reports}`；凭据最小权限，不入 Git 或日志。
 - **保护**：Real 首单前启用 Binance 交易所 `countdownCancelAll`，独立 watchdog 已可接管/Cancel All/查询；停止后必须核验普通及适用条件/Algo 订单和真实仓位。`Clean` 只有真实核账才可声明，无法联系交易所则保留 `Unclean`。
 - **日志**：正常完整 Debug 默认 60 秒（可 30–60 秒）有界循环；关键交易 WAL 与异常前后证据独立留存。分段记录 Receive→Proposal→Send/ACK、因果和交易所时间，真实 P99.9 目标不是当前实测。
-- **升级**：先 Freeze 新风险→撤单/核账→核验剩余仓位/UNKNOWN、模型和 WAL 兼容→上传不可变版本→目标机 Shadow→单独人工授权 Real。软件回滚不会撤销真实订单。
+- **升级**：先 Freeze 新风险→撤单/核账→核验剩余仓位/UNKNOWN、旧新模型后验迁移、继续价值和 WAL 兼容、实际已消耗 r→上传不可变版本→目标机 Shadow→单独人工授权 Real。模型回退与软件回滚不会撤销真实订单/账户变动或恢复已消耗预算。
+- **正常后验状态变化不发布**：同一 M 合同下真实 Fill/未成交/新消息只更新 b 并评价已认证域内 V^M；模型语义/适用域/终点/风险合同改变时才需要新相容价值版本。
+- **绝对终点**：到用户声明 T 时停止正常 Maker 新风险，执行 g 撤单/核账/处置；T 后可能仍有未决确认、费用或退出失败，继续真实账务与保护而非立即宣告 Clean。
 - **不运行 CI/模拟场**：Linux 服务器上的真实 Shadow 和必要安全/性能检查按风险人工执行；没有 GitHub Actions、策略 Replay、虚拟订单或盈利回测。
 
 ## 当前安装器实际行为（不是最终验收）
