@@ -5,7 +5,7 @@ use crate::{
     Result,
     contracts::Contract,
     joint::control::{Action, Command, Delivered, Plan},
-    journal::{Class, Format, Journal, TailPolicy, TornTail},
+    journal::{Class, Journal, TailPolicy, TornTail},
     ledger::{Ledger, Trade},
     orders::{Order, Pending},
     risk::RiskMandate,
@@ -3537,7 +3537,7 @@ pub struct ChainReport {
 /// already says: the identity (always the configured one, or the event is
 /// refused), absent options, and receive times equal to the frame's.
 /// `unwire` restores each from the same state, so replay sees the event.
-fn wire(state: Option<&State>, _format: Format, event: &Event) -> Result<serde_json::Value> {
+fn wire(state: Option<&State>, event: &Event) -> Result<serde_json::Value> {
     let mut payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
     let configured = match (state, event) {
         (Some(state), Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)) => {
@@ -3572,7 +3572,7 @@ fn wire(state: Option<&State>, _format: Format, event: &Event) -> Result<serde_j
     Ok(payload)
 }
 /// Inverse of `wire`, given the state the event was applied to.
-fn unwire(state: Option<&State>, _format: Format, payload: &serde_json::Value) -> Result<Event> {
+fn unwire(state: Option<&State>, payload: &serde_json::Value) -> Result<Event> {
     if frame_ref(payload).is_some() {
         let mut payload = payload.clone();
         let frame = frame_mut(&mut payload).ok_or("evidence frame missing")?;
@@ -3641,7 +3641,6 @@ fn timed_fact(fact: &mut serde_json::Value) -> Option<&mut Object> {
 /// checkpoint. A refusal it records in `mismatch` means the checkpoint does
 /// not belong to this chain; any other error is the journal's.
 struct Replay {
-    format: Format,
     /// Checkpoint sequence and chain hash.
     base: Option<(u64, [u8; 32])>,
     state: Option<State>,
@@ -3650,26 +3649,24 @@ struct Replay {
     replayed: u64,
     mismatch: Option<String>,
     /// Re-encode each applied event for a journal of this format.
-    target: Option<Format>,
+    target: bool,
 }
 impl Replay {
-    fn scratch(format: Format) -> Self {
+    fn scratch() -> Self {
         Self {
-            format,
             base: None,
             state: None,
             expected: 1,
             linked: true,
             replayed: 0,
             mismatch: None,
-            target: None,
+            target: false,
         }
     }
-    fn from(format: Format, checkpoint: crate::checkpoint::Checkpoint) -> Result<Self> {
+    fn from(checkpoint: crate::checkpoint::Checkpoint) -> Result<Self> {
         let hash = checkpoint.chain_hash()?;
         let sequence = checkpoint.header.sequence;
         Ok(Self {
-            format,
             base: Some((sequence, hash)),
             state: Some(checkpoint.state),
             expected: sequence
@@ -3678,7 +3675,7 @@ impl Replay {
             linked: false,
             replayed: 0,
             mismatch: None,
-            target: None,
+            target: false,
         })
     }
     fn refuse(&mut self, reason: String) -> String {
@@ -3711,10 +3708,11 @@ impl Replay {
             )));
         }
         let result = (|| {
-            let event = unwire(self.state.as_ref(), self.format, &record.payload)?;
-            let payload = match self.target {
-                Some(format) => wire(self.state.as_ref(), format, &event)?,
-                None => serde_json::Value::Null,
+            let event = unwire(self.state.as_ref(), &record.payload)?;
+            let payload = if self.target {
+                wire(self.state.as_ref(), &event)?
+            } else {
+                serde_json::Value::Null
             };
             match (&mut self.state, &event) {
                 (None, Event::Initialize(config)) => {
@@ -3789,7 +3787,6 @@ impl Engine {
         max_record: usize,
         through: Option<u64>,
     ) -> Result<OfflineCheckpoint> {
-        let format = Journal::reader(path, max_record)?.format();
         let mut skipped = Vec::new();
         for (sequence, candidate) in crate::checkpoint::list(path)? {
             if through.is_some_and(|t| sequence > t) {
@@ -3802,7 +3799,7 @@ impl Engine {
                     continue;
                 }
             };
-            let mut replay = Replay::from(format, checkpoint)?;
+            let mut replay = Replay::from(checkpoint)?;
             match replay_through(path, max_record, &mut replay, through) {
                 Ok((state, at, hash)) => {
                     let replayed = replay.replayed;
@@ -3831,7 +3828,7 @@ impl Engine {
                 gap.describe(path)
             ));
         }
-        let mut replay = Replay::scratch(format);
+        let mut replay = Replay::scratch();
         let at = replay_through(path, max_record, &mut replay, through)?;
         let replayed = replay.replayed;
         write_offline(path, at, None, replayed, skipped)
@@ -3846,11 +3843,10 @@ impl Engine {
         max_record: usize,
         full_replay: bool,
     ) -> Result<ChainReport> {
-        let format =
-            Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?.format();
+        let _ = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
         let gap = crate::journal::gap(path)?;
         let mut report = ChainReport {
-            format: format!("{format:?}"),
+            format: "BMMWAL02".into(),
             state_version: STATE_VERSION,
             instrument: None,
             head_sequence: 0,
@@ -3907,7 +3903,7 @@ impl Engine {
                     report.instrument.get_or_insert_with(|| {
                         checkpoint.state.config.contract.identity.instrument.clone()
                     });
-                    let mut replay = Replay::from(format, checkpoint)?;
+                    let mut replay = Replay::from(checkpoint)?;
                     let outcome = pass(&mut replay, None)
                         .and_then(|(next, hash, _)| replay.finish((next, hash)));
                     match outcome {
@@ -3933,7 +3929,7 @@ impl Engine {
                 .map(|c| c.sequence)
                 .collect();
             let mut found = BTreeMap::new();
-            let mut replay = Replay::scratch(format);
+            let mut replay = Replay::scratch();
             let mut at = |sequence: u64, state: &State| -> Result<()> {
                 if wanted.contains(&sequence) {
                     found.insert(sequence, crate::checkpoint::digest(state)?);
@@ -4293,7 +4289,7 @@ impl Engine {
             event => event,
         };
         let class = self.journal_class(&event);
-        let payload = wire(Some(&self.state), self.journal.format(), &event)?;
+        let payload = wire(Some(&self.state), &event)?;
         let sequence = if self.deferrable(&event) {
             self.journal.append_deferred(&payload, class)?
         } else {
@@ -4408,7 +4404,7 @@ impl Engine {
                 }
             };
             let mut reader = Journal::reader(path, max_record)?;
-            let mut replay = Replay::from(reader.format(), checkpoint)?;
+            let mut replay = Replay::from(checkpoint)?;
             let attempt: Result<()> = reader.try_for_each(|record| {
                 let record = record?;
                 replay.visit(&record)?;
@@ -4425,7 +4421,7 @@ impl Engine {
         }
 
         let mut reader = Journal::reader(path, max_record)?;
-        let mut replay = Replay::scratch(reader.format());
+        let mut replay = Replay::scratch();
         let replayed: Result<()> = reader.try_for_each(|record| {
             let record = record?;
             replay.visit(&record)?;
@@ -4478,8 +4474,7 @@ impl Engine {
             };
             let sequence = checkpoint.header.sequence;
             // The format is the journal's own; a mismatch fails the replay.
-            let format = Journal::reader(path, max_record)?.format();
-            let mut replay = Replay::from(format, checkpoint)?;
+                let mut replay = Replay::from(checkpoint)?;
             let attempt = Journal::resume_with_policy(path, max_record, policy, |record| {
                 replay.visit(record).map(|_| ())
             });
@@ -4529,8 +4524,7 @@ impl Engine {
                 gap.describe(path)
             ));
         }
-        let format = Journal::reader(path, max_record)?.format();
-        let mut replay = Replay::scratch(format);
+        let mut replay = Replay::scratch();
         // Replay inside the visitor: a repair happens only after every complete
         // record has been accepted by the state machine.
         let (journal, torn) = Journal::resume_with_policy(path, max_record, policy, |record| {
@@ -4890,7 +4884,7 @@ impl Engine {
         if source == destination || maximum_records == 0 {
             return Err("invalid emergency journal bounds".into());
         }
-        let format = Journal::reader_with_policy(source, max_record, policy)?.format();
+        let _ = Journal::reader_with_policy(source, max_record, policy)?;
         // Every source row read counts against the takeover bound.
         let mut pass = |replay: &mut Replay,
                         sink: &mut Option<Journal>|
@@ -4916,7 +4910,7 @@ impl Engine {
             let Ok(checkpoint) = crate::checkpoint::load(&candidate) else {
                 continue;
             };
-            let mut replay = Replay::from(format, checkpoint.clone())?;
+            let mut replay = Replay::from(checkpoint.clone())?;
             let verified = pass(&mut replay, &mut None)
                 .and_then(|(next, hash, _)| replay.finish((next, hash)).map(|_| ()));
             match verified {
@@ -4936,14 +4930,14 @@ impl Engine {
                 let journal = Journal::create_at(destination, max_record, sequence + 1, hash)?;
                 let bytes = crate::checkpoint::encode(&checkpoint.state, sequence, hash)?;
                 crate::checkpoint::write_with(destination, sequence, &bytes, &mut |_| Ok(()))?;
-                (Replay::from(format, checkpoint)?, journal)
+                (Replay::from(checkpoint)?, journal)
             }
             None => (
-                Replay::scratch(format),
+                Replay::scratch(),
                 Journal::create(destination, max_record)?,
             ),
         };
-        replay.target = Some(journal.format());
+        replay.target = true;
         let mut sink = Some(journal);
         let (next, hash, torn) = pass(&mut replay, &mut sink)?;
         let base = replay.base;
@@ -5135,7 +5129,7 @@ mod wire_tests {
     fn v2_frames_leave_out_what_the_state_or_frame_already_says() {
         let state = state();
         let event = applied(frame(&state, 1_000, 1_000));
-        let compact = wire(Some(&state), Format::V2, &event).unwrap();
+        let compact = wire(Some(&state), &event).unwrap();
         let text = compact.to_string();
         for absent in [
             "identity",
@@ -5148,27 +5142,26 @@ mod wire_tests {
         }
         assert_eq!(text.matches("receive_ns").count(), 1, "{text}");
         assert!(text.len() + 200 < serde_json::to_string(&event).unwrap().len());
-        let back = unwire(Some(&state), Format::V2, &compact).unwrap();
+        let back = unwire(Some(&state), &compact).unwrap();
         assert!(same(&back, &event));
         // Values that differ are kept and come back as they were.
         let mut other = frame(&state, 7, 6);
         other.exchange_time_ns = Some(5);
         other.identity.account = "someone-else".into();
         let event = Event::EvidenceFrame(Box::new(other));
-        let compact = wire(Some(&state), Format::V2, &event).unwrap();
+        let compact = wire(Some(&state), &event).unwrap();
         let text = compact.to_string();
         assert!(text.contains("identity") && text.contains("wall_time_ns"));
         assert_eq!(text.matches("receive_ns").count(), 2, "{text}");
         assert!(same(
-            &unwire(Some(&state), Format::V2, &compact).unwrap(),
+            &unwire(Some(&state), &compact).unwrap(),
             &event
         ));
         // Without a state there is no identity to restore.
         assert!(
             unwire(
                 None,
-                Format::V2,
-                &wire(Some(&state), Format::V2, &event).unwrap()
+                &wire(Some(&state), &event).unwrap()
             )
             .is_err()
         );
