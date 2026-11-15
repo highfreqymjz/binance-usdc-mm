@@ -176,7 +176,7 @@ fn exported_labels_clock_and_features_match_the_live_session() {
         maximum_market_age_ns: 100_000_000,
         recovery: None,
         errors: serde_json::from_value(test_only_errors()).unwrap(),
-        observation_schema: Some(schema()),
+        observation_schema: schema(),
     }
     .build()
     .unwrap();
@@ -373,7 +373,7 @@ fn template(engine: &Engine) -> ReleaseBuild {
         maximum_market_age_ns: 100_000_000,
         recovery: None,
         errors: serde_json::from_value(test_only_errors()).unwrap(),
-        observation_schema: Some(schema()),
+        observation_schema: schema(),
     }
 }
 fn exported(dir: &std::path::Path) -> Vec<u8> {
