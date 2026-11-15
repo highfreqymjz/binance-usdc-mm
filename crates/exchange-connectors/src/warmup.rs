@@ -58,15 +58,14 @@ use crate::{
     training_export::Dataset,
 };
 use mm_core::{
-    contracts::{
-        Contract, Evaluation, ModelRecovery, Qualification, ReleaseBuild, SupportDomain,
-    },
+    contracts::{Contract, Evaluation, ModelRecovery, Qualification, ReleaseBuild, SupportDomain},
+    engine::CommandStatus,
     joint::{
         belief_qvi::{Affine, FlowSpec, InterventionSpec, MarkedObservation, Nonlinear, Reset},
         compile::{
             AdverseSelection, AdverseSelectionReset, DeclaredBound, EdgeAccounting, EdgeFill,
-            EdgePath, EdgeWealthAttachment, ErrorEstimation, Estimate, MemoryAttachment,
-            ModeSpec, Perturbation, Program,
+            EdgePath, EdgeWealthAttachment, ErrorEstimation, Estimate, MemoryAttachment, ModeSpec,
+            Perturbation, Program,
         },
         control::Plan,
         fitting::{self, DiffusionRequest},
@@ -80,7 +79,6 @@ use mm_core::{
         qvi_runtime::{Binding, Clock, Feature, FeatureObservation},
         wealth::Liquidity,
     },
-    engine::CommandStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -715,7 +713,15 @@ fn program(i: &Inputs) -> Result<Program> {
                     };
                     for &offset in &i.offsets {
                         actions.push((
-                            format!("post-{}{}", tag(side), if offset == 0 { String::new() } else { format!("{offset:+}") }),
+                            format!(
+                                "post-{}{}",
+                                tag(side),
+                                if offset == 0 {
+                                    String::new()
+                                } else {
+                                    format!("{offset:+}")
+                                }
+                            ),
                             TemplateCommand {
                                 action: TemplateAction::Post {
                                     side,
@@ -860,7 +866,11 @@ fn program(i: &Inputs) -> Result<Program> {
 fn mesh(values: &mut [f64], points: usize) -> Result<Vec<f64>> {
     let lo = quantile(values, 0.01).ok_or("empty axis data")?;
     let hi = quantile(values, 0.99).ok_or("empty axis data")?;
-    let (lo, hi) = if hi > lo { (lo, hi) } else { (lo - 1.0, lo + 1.0) };
+    let (lo, hi) = if hi > lo {
+        (lo, hi)
+    } else {
+        (lo - 1.0, lo + 1.0)
+    };
     let n = points.max(2);
     Ok((0..n)
         .map(|k| lo + (hi - lo) * k as f64 / (n - 1) as f64)
@@ -871,6 +881,17 @@ fn mesh(values: &mut [f64], points: usize) -> Result<Vec<f64>> {
 /// (an `export-training` dataset with [`export_features`]), the service
 /// contract (it must carry the fee schedule the release values fills
 /// with) and the mandate.
+/// One build stage on stderr with elapsed time and resident memory.
+fn stage(what: &str) {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    eprintln!(
+        "warmup-build: {what} (t={:.0}s rss_mb={})",
+        start.elapsed().as_secs_f64(),
+        mm_core::joint::qvi::resident_bytes().map_or(-1, |b| (b >> 20) as i64)
+    );
+}
 pub fn build(
     dataset_bytes: &[u8],
     contract: Contract,
@@ -944,9 +965,7 @@ pub fn build(
     let mut bin_quantities = Vec::new();
     let mut bin_means = Vec::new();
     for bin in &observed.bin_lots {
-        let mean = |v: &Vec<f64>| {
-            (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
-        };
+        let mean = |v: &Vec<f64>| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
         let q = [mean(&bin[0]), mean(&bin[1])];
         bin_means.push([q[0].unwrap_or(0.0), q[1].unwrap_or(0.0)]);
         bin_quantities.push([
@@ -962,7 +981,13 @@ pub fn build(
             .map(|s| {
                 s.received
                     .iter()
-                    .filter_map(|r| r.features.get(feature).copied().flatten().map(|x| (r.end, x)))
+                    .filter_map(|r| {
+                        r.features
+                            .get(feature)
+                            .copied()
+                            .flatten()
+                            .map(|x| (r.end, x))
+                    })
                     .collect()
             })
             .collect()
@@ -979,7 +1004,9 @@ pub fn build(
             1.0,
         )?;
         if fit.status == fitting::NO_DATA {
-            return Err(format!("quote edge {f}: no data for its mean-reverting law"));
+            return Err(format!(
+                "quote edge {f}: no data for its mean-reverting law"
+            ));
         }
         ou[f] = (fit.kappa, fit.theta, fit.variance);
         edge_ou.push(fit);
@@ -1010,7 +1037,12 @@ pub fn build(
     let mut displacement_bp = [0.0; 2];
     let mut displacement_report = [None, None];
     for (side, aggressor) in [(0usize, 1usize), (1, 0)] {
-        let d = displacement(&observed, aggressor, ahead[side] as f64, mandate.displacement_seconds);
+        let d = displacement(
+            &observed,
+            aggressor,
+            ahead[side] as f64,
+            mandate.displacement_seconds,
+        );
         displacement_report[side] = d;
         displacement_bp[side] = match d {
             Some((mean, se, _)) => (mean - 2.0 * se).min(0.0),
@@ -1079,10 +1111,7 @@ pub fn build(
     {
         return Err("latency evidence must be positive seconds".into());
     }
-    let calibration_version = format!(
-        "warmup-v1:dataset={}:split={split}",
-        &dataset_sha256[..16]
-    );
+    let calibration_version = format!("warmup-v1:dataset={}:split={split}", &dataset_sha256[..16]);
     let inputs = Inputs {
         contract: contract.clone(),
         hawkes: parameters.clone(),
@@ -1102,6 +1131,7 @@ pub fn build(
     };
     let base = program(&inputs)?;
     // Error terms by re-solving moved programs against the base solve.
+    stage("base solve");
     let compiled = base.compile()?;
     let mut errors = BTreeMap::new();
     let variant = |f: &dyn Fn(&mut Inputs)| -> Result<Program> {
@@ -1113,21 +1143,30 @@ pub fn build(
         variant(&|i| i.ahead = [0, 0])?,
         variant(&|i| i.ahead = ahead_high)?,
     ];
+    stage("belief_compression re-solves (queue ahead extremes)");
     let belief = base.resolve_change(&compiled, &queue, "belief_compression")?;
     errors.insert("belief_compression".to_string(), belief);
     let lat = [
         variant(&|i| i.latency = (i.latency.0 * 0.5, i.latency.1 * 0.5, i.latency.2 * 0.5))?,
         variant(&|i| i.latency = (i.latency.0 * 2.0, i.latency.1 * 2.0, i.latency.2 * 2.0))?,
     ];
+    stage("structural re-solves (latency halved and doubled)");
     let structural = base.resolve_change(&compiled, &lat, "structural")?;
     errors.insert("structural".to_string(), structural);
     let wider = [variant(&|i| i.offsets = vec![0, -1])?];
+    stage("action_restriction re-solve (one tick behind the touch)");
     let action = base.resolve_change(&compiled, &wider, "action_restriction")?;
+    stage("error terms computed");
     errors.insert("action_restriction".to_string(), action);
     let evidence = sha256(
-        serde_json::to_string(&(&dataset_sha256, &queue_ahead_lots, &mandate.latency, &errors))
-            .map_err(|e| e.to_string())?
-            .as_bytes(),
+        serde_json::to_string(&(
+            &dataset_sha256,
+            &queue_ahead_lots,
+            &mandate.latency,
+            &errors,
+        ))
+        .map_err(|e| e.to_string())?
+        .as_bytes(),
     );
     let declared = |money: f64, description: &str| {
         Estimate::Declared(DeclaredBound {
@@ -1180,7 +1219,9 @@ pub fn build(
             .collect();
         if kinds.split('+').any(|k| k == "trade") {
             if trade.len() != 1 {
-                caveats.push(format!("unsupported batch signature (two aggressor sides): {signature}"));
+                caveats.push(format!(
+                    "unsupported batch signature (two aggressor sides): {signature}"
+                ));
                 continue;
             }
             let (name, rest) = trade[0].split_once('=').ok_or("bad trade token")?;
@@ -1193,12 +1234,17 @@ pub fn build(
     // Real-evidence qualification: Hawkes against Poisson on held-out trades,
     // the mark's diffusion on held-out increments.
     let mut evaluations = vec![];
-    if let (Some(ll), true) = (hawkes_fit.holdout_log_likelihood, hawkes_fit.holdout_events > 0) {
+    if let (Some(ll), true) = (
+        hawkes_fit.holdout_log_likelihood,
+        hawkes_fit.holdout_events > 0,
+    ) {
         evaluations.push(Evaluation {
             target: "hawkes:aggressor-trades".into(),
             holdout_samples: hawkes_fit.holdout_events as u64,
             holdout_log_likelihood: ll,
-            baseline: hawkes_fit.holdout_poisson_log_likelihood.map(|_| "poisson".into()),
+            baseline: hawkes_fit
+                .holdout_poisson_log_likelihood
+                .map(|_| "poisson".into()),
             baseline_log_likelihood: hawkes_fit.holdout_poisson_log_likelihood,
         });
     }

@@ -723,24 +723,22 @@ fn qualification(report: &Report) -> Result<mm_core::contracts::Qualification> {
         .split_time
         .ok_or("calibration has no train/held-out split; nothing qualifies the release")?;
     let mut evaluations = Vec::new();
-    let mut push = |target: String,
-                    samples: usize,
-                    ll: Option<f64>,
-                    baseline: Option<(&str, Option<f64>)>| {
-        if let (true, Some(ll)) = (samples > 0, ll) {
-            let (name, value) = match baseline {
-                Some((name, Some(v))) => (Some(name.to_string()), Some(v)),
-                _ => (None, None),
-            };
-            evaluations.push(Evaluation {
-                target,
-                holdout_samples: samples as u64,
-                holdout_log_likelihood: ll,
-                baseline: name,
-                baseline_log_likelihood: value,
-            });
-        }
-    };
+    let mut push =
+        |target: String, samples: usize, ll: Option<f64>, baseline: Option<(&str, Option<f64>)>| {
+            if let (true, Some(ll)) = (samples > 0, ll) {
+                let (name, value) = match baseline {
+                    Some((name, Some(v))) => (Some(name.to_string()), Some(v)),
+                    _ => (None, None),
+                };
+                evaluations.push(Evaluation {
+                    target,
+                    holdout_samples: samples as u64,
+                    holdout_log_likelihood: ll,
+                    baseline: name,
+                    baseline_log_likelihood: value,
+                });
+            }
+        };
     for (feature, fit) in &report.diffusion {
         push(
             format!("diffusion:{feature}"),

@@ -840,6 +840,23 @@ pub fn with_retention<T>(until: Option<f64>, f: impl FnOnce() -> T) -> T {
 pub fn retention() -> Option<f64> {
     RETAIN_UNTIL.with(|c| c.get())
 }
+/// Resident memory of this process in bytes (Linux), for offline progress.
+pub fn resident_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages * 4096)
+}
+/// Offline solve progress on stderr when `MM_SOLVE_PROGRESS` is set (the
+/// warm-up build runs for hours on a small host; this shows where).
+#[cfg(any(feature = "offline-model-tools", test))]
+fn solve_progress(what: std::fmt::Arguments) {
+    if std::env::var_os("MM_SOLVE_PROGRESS").is_some() {
+        eprintln!(
+            "solve: {what} rss_mb={}",
+            resident_bytes().map_or(-1, |b| (b >> 20) as i64)
+        );
+    }
+}
 #[cfg(any(feature = "offline-model-tools", test))]
 fn retain_before_push(slices: &mut Vec<Slice>, time: f64) {
     if let Some(until) = retention()
@@ -862,7 +879,9 @@ struct Row {
     rate: f64,
     reward: f64,
     destinations: Vec<(f64, State)>,
-    /// Interpolation stencil of each destination, in the same order.
+    /// Interpolation stencil of each destination, in the same order (the
+    /// offline solver's cache; online lookups interpolate directly).
+    #[cfg(any(feature = "offline-model-tools", test))]
     stencils: Vec<Vec<(usize, f64)>>,
     /// Moves out of the mesh through a truncated end (rate, destination):
     /// valued with the model's exit value, never interpolated.
@@ -1159,6 +1178,7 @@ fn row(
     if destinations.len() + exits.len() > capacity {
         return Err("generator stencil capacity exceeded".into());
     }
+    #[cfg(any(feature = "offline-model-tools", test))]
     let stencils = destinations
         .iter()
         .map(|(_, s)| domain.weights(s))
@@ -1168,6 +1188,7 @@ fn row(
         rate: finite(rate)?,
         reward: finite(reward)?,
         destinations,
+        #[cfg(any(feature = "offline-model-tools", test))]
         stencils,
         exits,
     })
@@ -1693,7 +1714,22 @@ pub fn solve(
     // emitted as slices so restricted and released models share one mesh.
     let mut previous_slice: Option<Slice> = None;
     let mut computed_steps = 0usize;
+    solve_progress(format_args!(
+        "start nodes={n} intervals={} horizon=[{}, {}] retain={:?}",
+        times.len() - 1,
+        options.start,
+        options.end,
+        retention()
+    ));
     for k in 0..times.len() - 1 {
+        if k % 1000 == 0 && k > 0 {
+            solve_progress(format_args!(
+                "interval {k}/{} time={} slices={} steps={computed_steps}",
+                times.len() - 1,
+                times[k],
+                output.slices.len()
+            ));
+        }
         let end_time = times[k];
         let start_time = times[k + 1];
         let dt_fixed = end_time - start_time;
@@ -2004,6 +2040,10 @@ pub fn solve(
         }
     }
 
+    solve_progress(format_args!(
+        "done slices={} steps={computed_steps}",
+        output.slices.len()
+    ));
     Ok(output)
 }
 impl ValueFunction {
