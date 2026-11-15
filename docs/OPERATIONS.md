@@ -32,6 +32,12 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 
 离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些**当前命令**不会把输出自动提升为可交易 Release；目前仍需手写完整 `ReleaseBuild` 模板，从真实自身订单反馈到完整联合后验与原子模型/净财富价值发布尚未实现。最终必须实现，不作为下一阶段可选功能。
 
+## 按动作 Readiness 与统计状态恢复（最终要求；旧代码迁移未完成）
+
+最终设计 §9.7–9.9 不允许用“启动/重连后等满 warmup_ns”证明统计成熟。应分别核验实际观察、联合信念/缺失历史价值误差、当前 M/T/g 的价值域、具体动作支持和真实权限；没有来源与适用界则明确 Unknown，仅阻断受影响新增风险，继续保护取消/核账。故障次数不代替故障解除；行情/账户新鲜度、保护 deadline 和退出时限仍保留。
+
+重启应保留可核验的模型/β身份、后验与每个参数假设的 Hawkes 记忆、交付/标签成熟水位、真实订单/资金/已用资源和原绝对 T/g。兼容时恢复并补消费真实遗漏观察；不能把停机无记录当作无消息生存。模型/表示/β/时钟不兼容或缺口影响未知时先安全拒绝，再重过滤/显式重建，不默默丢掉统计状态。权限、私有健康、发送租约/deadman 与旧 Proposal 不从 checkpoint 自动恢复。当前 `ModelRecovery` 固定时间门及 `Restart` 清空后验仍是必须改造的实现缺口，本段不是已部署证据。
+
 ## 绝对经济时钟、模型迁移和零新单原因（最终要求；当前入口未必实现）
 
 - **T/g**：用户 RiskMandate 声明本次经营的绝对截止 T、撤单/核账/库存清算及失败/延迟分支 g。T 后不得正常新增 Maker 风险；终端资金、未知订单与费用确认可以晚于 T。没有 g 的清算合同，不得用滚动期限代替。

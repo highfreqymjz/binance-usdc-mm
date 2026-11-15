@@ -44,6 +44,14 @@
 - [草稿 PR #115](https://github.com/highfreqymjz/binance-usdc-mm/pull/115) 截至本次核查为 **Draft／Open／未合并**。PR 描述的结构硬门删除与部分真实留出评分仅属于该分支及指定分量；不能在 main 状态表中按已合并计，也不能由单一市场/延迟分量资格推导自身多档 Fill/条件价格/完整资金与动作域资格。
 - 分别验收市场统计资格、实际自有订单/主动取消条件删失/条件 markout 的真实动作覆盖、可清算财富及方向风险、候选内部值差误差和候选外未知 scope gap。无新增单须区分 `EconomicWait / ModelUnavailable / OutOfDomain / AuthorizationDenied / ProtectiveActionRequired`，不能统一解释为没有盈利机会。
 
+## 2026-11-15 Readiness／恢复合同补充与实现缺口
+
+最终设计 §9.7–9.9 已补充用户确认的按动作 Readiness、未知历史价值误差、联合参数/β记忆一致性、版本兼容统计状态恢复及同模型内无需重发 Release。绝对 T/g、真实资金授权和所有安全边界不变。
+
+当前 main 仍由 `session::warm` 比较 `continuous_since_ns + warmup_ns`；`Event::Restart` 清空 continuous_state/time/batch_time/since。不能称这两处已实现动态 Readiness 或兼容后验恢复。正常后验更新不等于完整 Θ 学习，公共行情也不提供真实自身订单标签。后续实现必须绑定代码 SHA，并分别核验未决订单/UNKNOWN、交付水位、缺失历史与时钟，不以删除等待字段或保留几个数值冒充完整恢复。
+
+清理审计基准 main@e6a6795：两 crate 源目录共59,363物理行（含内嵌单测/注释/空行），独立Rust测试5,473行，Rust共64,836行；受Git跟踪的文本70,339行，不含二进制/构建产物/Git历史。对比 aac3794 文本111,542行，净减41,203行。`mm-sim`、venue_double、重复Shadow、旧Replay/Oracle/CI已移除；#91包含的固定特征/结构硬门/模式上限和真实学习/恢复/发布闭环仍未闭合，不能以代码量下降判完成。
+
 ## 证据声明
 
 开发分支 `fix/54-statistical-restart-20261115` 已实现重启前的非激活统计快照：保存模型/制品身份、后验坐标（含模型内记忆）、模型时间、Core 来源水位、似然和风险余额；重启后仍清空活动后验/旧 Proposal/私有健康，Attempted 仍变为 UNKNOWN，仍需核账。保留的 Core 来源水位不自动证明模型已消费每条消息，更不证明停机期间没有事件。Session 与 Core 的旧先验重置入口不能绕过此待验证恢复。退出报告如实显示 ModelUnavailable。
