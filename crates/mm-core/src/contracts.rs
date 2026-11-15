@@ -588,7 +588,13 @@ pub fn batch_signature(facts: &[Fact]) -> String {
 #[serde(deny_unknown_fields)]
 pub struct ComponentQualification {
     pub component: String,
+    /// The evidence chain the score came from: the exported real dataset,
+    /// the calibration plan and the fit report (`calibrate-release`).
+    /// `verify-release --dataset --plan` recomputes the calibration and
+    /// requires the same report and qualifications.
     pub dataset_sha256: String,
+    pub plan_sha256: String,
+    pub report_sha256: String,
     /// Model time (s) of the train / held-out split.
     pub split_time: f64,
     pub holdout_samples: u64,
@@ -597,6 +603,14 @@ pub struct ComponentQualification {
     pub baseline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_log_likelihood: Option<f64>,
+}
+/// Components whose fit has a declared simpler law to beat: their
+/// qualification must carry the baseline score (a missing one is Unknown,
+/// not a pass).
+pub fn declares_baseline(component: &str) -> bool {
+    component == "market:hawkes"
+        || component == "market:observed_program"
+        || component.starts_with("delivery:latency:")
 }
 impl ComponentQualification {
     /// A real data identity equal to the release's prior evidence, real
@@ -611,6 +625,16 @@ impl ComponentQualification {
         if !hex64(&self.dataset_sha256) || self.dataset_sha256.bytes().all(|b| b == b'0') {
             return Err(format!(
                 "component qualification {what}: dataset sha256 is not a real data identity"
+            ));
+        }
+        if !hex64(&self.plan_sha256) || !hex64(&self.report_sha256) {
+            return Err(format!(
+                "component qualification {what}: no calibration plan/report identity"
+            ));
+        }
+        if declares_baseline(what) && self.baseline_log_likelihood.is_none() {
+            return Err(format!(
+                "component qualification {what}: its declared baseline has no held-out score (Unknown)"
             ));
         }
         if self.dataset_sha256 != prior_evidence_hash {
@@ -875,6 +899,28 @@ impl ModelRelease {
         }
         if self.qualifications.is_empty() {
             return Err("release admission: no held-out real-data component qualification".into());
+        }
+        // One calibration made every qualification, and the released
+        // calibration identity names it (`fit-v3:dataset=..:plan=..:report=..`).
+        let first = &self.qualifications[0];
+        let named = |field: &str, sha: &str| {
+            self.program
+                .calibration_version
+                .contains(&format!("{field}={}", &sha[..sha.len().min(16)]))
+        };
+        if self.qualifications.iter().any(|q| {
+            q.dataset_sha256 != first.dataset_sha256
+                || q.plan_sha256 != first.plan_sha256
+                || q.report_sha256 != first.report_sha256
+        }) || first.plan_sha256.len() != 64
+            || first.report_sha256.len() != 64
+            || !named("dataset", &first.dataset_sha256)
+            || !named("plan", &first.plan_sha256)
+            || !named("report", &first.report_sha256)
+        {
+            return Err(
+                "release admission: component qualifications do not come from the release's one calibration".into(),
+            );
         }
         let mut components = std::collections::BTreeSet::new();
         for qualification in &self.qualifications {

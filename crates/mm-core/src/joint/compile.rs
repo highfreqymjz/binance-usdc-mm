@@ -1886,6 +1886,7 @@ impl Program {
             clock: self.clock.clone(),
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
+            qualified_cache: std::sync::OnceLock::new(),
         };
         // The gate's no-new-risk baseline (T06 defect 2): the same problem
         // with only the actions that add no risk, solved on the released

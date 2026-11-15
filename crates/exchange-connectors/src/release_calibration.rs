@@ -706,9 +706,39 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         &report_sha256[..16]
     );
     build.program.calibration_version = report.calibration_version.clone();
-    build.qualifications = qualifications(&report)?;
+    build.qualifications = qualifications(&report, &report_sha256)?;
     build.prior_evidence_hash = dataset_sha256;
     Ok((build, report))
+}
+
+/// The evidence chain of a release's statistical qualification (final
+/// design §9.4): recomputes the calibration from the dataset and plan and
+/// requires the release to carry exactly its result: the same data
+/// identity, calibration identity, fitted program and component
+/// qualifications (so a hand-written or edited score is refused). Offline
+/// and deterministic; the live service checks the release identity only.
+pub fn verify_calibration(
+    release: &mm_core::contracts::ModelRelease,
+    plan: &Plan,
+    dataset_bytes: &[u8],
+) -> Result<()> {
+    use mm_core::joint::controller::fingerprint;
+    let (build, _) = calibrate(plan, dataset_bytes)?;
+    if build.prior_evidence_hash != release.prior_evidence_hash {
+        return Err("calibration evidence: the dataset is not the release's prior evidence".into());
+    }
+    if build.program.calibration_version != release.program.calibration_version {
+        return Err("calibration evidence: plan or fit report differs from the release's".into());
+    }
+    if build.qualifications != release.qualifications {
+        return Err(
+            "calibration evidence: component qualifications differ from the recomputed ones".into(),
+        );
+    }
+    if fingerprint(&build.program)? != fingerprint(&release.program)? {
+        return Err("calibration evidence: fitted program differs from the release's".into());
+    }
+    Ok(())
 }
 
 /// The release's component qualifications (final design §9.4), from the
@@ -720,12 +750,16 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
 /// worse than its baseline fails the calibration here, before a release
 /// is built. Public data cannot qualify own-order execution; that is the
 /// per-action qualification, which this calibration never writes.
-fn qualifications(report: &Report) -> Result<Vec<mm_core::contracts::ComponentQualification>> {
+pub fn qualifications(
+    report: &Report,
+    report_sha256: &str,
+) -> Result<Vec<mm_core::contracts::ComponentQualification>> {
     use mm_core::contracts::ComponentQualification;
     let split_time = report
         .split_time
         .ok_or("calibration has no train/held-out split; no component can qualify")?;
     let mut out = Vec::new();
+    let mut unknown = Vec::new();
     let mut push = |component: String,
                     samples: usize,
                     score: Option<f64>,
@@ -733,11 +767,19 @@ fn qualifications(report: &Report) -> Result<Vec<mm_core::contracts::ComponentQu
         if let (true, Some(score)) = (samples > 0, score) {
             let (baseline, baseline_log_likelihood) = match baseline {
                 Some((name, Some(value))) => (Some(name.to_string()), Some(value)),
-                _ => (None, None),
+                // A declared baseline without a held-out score is Unknown:
+                // the component cannot qualify by omitting the comparison.
+                Some((name, None)) => {
+                    unknown.push(format!("{component} (baseline {name})"));
+                    return;
+                }
+                None => (None, None),
             };
             out.push(ComponentQualification {
                 component,
                 dataset_sha256: report.dataset_sha256.clone(),
+                plan_sha256: report.plan_sha256.clone(),
+                report_sha256: report_sha256.to_string(),
                 split_time,
                 holdout_samples: samples as u64,
                 holdout_log_likelihood: score,
@@ -777,6 +819,12 @@ fn qualifications(report: &Report) -> Result<Vec<mm_core::contracts::ComponentQu
             fit.holdout_log_likelihood,
             Some(("template", fit.holdout_template_log_likelihood)),
         );
+    }
+    if !unknown.is_empty() {
+        return Err(format!(
+            "calibration: declared baselines without a held-out score (Unknown): {}",
+            unknown.join(", ")
+        ));
     }
     for q in &out {
         q.admit(&report.dataset_sha256)?;
