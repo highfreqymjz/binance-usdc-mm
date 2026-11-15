@@ -1,12 +1,22 @@
-# 项目协作与交接
+# 项目协作规则：最终设计是唯一目标
 
-先读[最终设计](docs/FINAL_SYSTEM_DESIGN.md)和[实施状态](docs/IMPLEMENTATION_STATUS.md)。设计 §16.3 规定必要计算，§16.4 规定交付顺序。任务认领和依赖在 GitHub issue 维护。**只从最新 main 创建开发分支；已关闭的 PR/旧 P12 分支是历史资料，不得直接批量合入。**
+**必须首先阅读 [FINAL_SYSTEM_DESIGN.md](docs/FINAL_SYSTEM_DESIGN.md)**。目标、数学、授权、安全、经济和部署以此为唯一规范；[IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) 只描述代码现状和缺口，[OPERATIONS.md](docs/OPERATIONS.md) 只记录实际运行步骤。旧 issue/PR、测试夹具或过渡源代码不能覆盖最终规范。
 
-- 统筹维护共享目录、共享接口及合并次序。实现者先核对主线和相关 PR，在 issue 评论认领，写明设计条款、基准 SHA、文件归属、输入输出、单位和验收条件，再建立独立 worktree。一个任务一个分支和 PR。
-- 修改共享接口先与调用双方确认。不得覆盖其他贡献者的未合并工作或强推他人分支。设计变更先更新最终设计，能力与缺口变化更新实施状态。
-- PR 记录变更行为、实际执行的检查、命令、环境、数据来源与未验证项，由非作者审核。数值或故障修复须有能识别原缺陷的独立依据。发布检查范围见[运行手册](docs/OPERATIONS.md#验收记录格式)。
-- **不维护 CI：** GitHub Actions 工作流、Dependabot 和云端自动测试已退役。只在目标 Linux 服务器按改动风险手动执行相应验证并留证；不以取消 CI 为理由删除仅有的数值 Oracle、订单竞态、WAL、账务、风险或 fencing 不变量检查。
-- **真实证据优先且不做模拟盈利：** 禁止新增或恢复合成市场生成、虚拟 L2/L3 策略撮合、假定成交/排队的策略收益回测、模拟 PnL/Sharpe 以及根据这些数值决定实盘可用性。经济验证只认连续真实账户成交、费用、资金费、退出和实际风险。历史真实事件仅可用于数据/事件复现与离线校准，不能对从未执行的订单编造 Fill。
-- **安全证明不可删除：** 保留协议的最小固定测试向量、数值/概率守恒与 Bellman 独立 Oracle，以及确定性 ACK/cancel/fill/UNKNOWN/WAL/fencing 故障反例。这些是数学与执行正确性测试，不是市场模拟数据、收益回测或第二交易策略。不得为精简代码而删除安全不变量的唯一测试。
-- **参数与实时状态分离：** 运行时依据真实事件更新 Hawkes 记忆、联合队列/执行后验、库存、资源与候选动作；校准只能使用可溯源真实证据，在独立离线作业中生成候选 Release，经过完整验证与明确发布后启用。禁止启动时自动训练完成即开放下单、24/7 在线调参及无需复验的热更新。缺失合格 Release 时只读采集并报告 ModelUnavailable。
-- 真实账户访问及资金实验须有对应授权。凭据、私钥、原始行情和账户日志保存在受控位置。仓库可保存来源标识、散列和**明确仅供软件测试的固定协议/数值向量**；严禁将这些向量用于市场统计或经济结果。分别报告工程检查、真实账户执行和经济证据。
+## 冻结的产品边界
+
+- 目标 Rust workspace **恰好两个 crate**：`mm-core` 负责唯一 canonical 状态、QR-Hawkes、Joint Bayesian、QVI、联合报价、风险、账务、WAL/FSM/恢复；`exchange-connectors` 负责 Binance 实际 WS/REST/私有数据、账户/规则/手续费、传输、部署和独立保护。整个 `mm-sim` 及其回放、模拟、Oracle 和假盈利工具必须退出。
+- 只有 **Shadow Run**（真实 Binance 数据、无下单权限、模型不合格则 `ModelUnavailable`）和 **Real Run**（相同 Core，真实账户/订单执行，资金及退出委托单独批准）。Recorder、Query、Stop、Warmup、Watchdog 不是额外策略模式。
+- 同一受约束 QVI 联合自适应决定双侧层数、每层价格、数量、存活/复核 TTL、撤改和库存；安全及保守净经济可行性内争取高成交量。禁止固定 spread/TTL 的简化策略、独立库存/TTL 控制器或一状态空模型 fallback。
+- **凡 Binance 可权威提供的动态事实必须直接从真实官方 API 或私有流获取**：真实 Maker/Taker、资金费、合约/订单规则、限额、资金、持仓、订单和公开行情。必须带来源、有效期与失效动作；API 不提供的队列位置、未来成交和实际生效时间需真实证据模型估计并标未知，不能硬编码。
+- Real 必需 dead-man、fenced watchdog、主动撤销全部适用订单类型、真实订单/仓位核账、WAL durable-before-send、UNKNOWN 和必要 reduceOnly 退出。进程退出或 Cancel 请求发出不等于真实零残单；未核对必须写 `Unclean`。
+- 正常完整 Debug 默认滚动 60 秒（可配置 30–60 秒）；真实订单/费用/风险 WAL 和 Incident Bundle 独立保留。分段记录 receive、book、belief、QVI、proposal、durable、send、ACK、实际订单状态与尾延迟。
+- **不新增 CI、GitHub Actions、Dependabot、测试框架、模拟交易所、虚拟 Fill/账户、策略 Backtest、独立 Replay/数值 Oracle/Fault Harness。** Mathematica 只处理尚未证明的核心数学命题；不能删除真实资金所必需的 Core 安全不变量或 WAL 恢复。
+
+## 实施与验收规则
+
+1. 从最新 `main` 出发，先核对真实调用图、现有 PR、目标设计 §17 和真实运行证据。所有工作都从[唯一总控 Issue #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 的子任务开展，避免重复 roadmap。
+2. Issue 必须写清设计条款、修改和删除的确切路径、输入输出和所有权、前置依赖、失效语义与完成判据。修改共享 Core/Connector 接口须审查双方调用；先迁移真实必需能力，再删除旧包，不保留永久兼容壳。
+3. 一个任务一个短生命周期 PR；不得合并过时分支、覆盖其他贡献者工作、以 CI 通过或新增测试数量替代交付。**不运行 CI**；只在目标 Linux 按改动风险手动检查真实 Shadow、必要账务/数值不变量、保护和恢复，保存命令、环境、代码/模型 SHA、结果及未验证项。
+4. 数学公式的适用条件、实际参数的统计识别、生产 Rust 实现的安全正确性和真实账户的经济表现必须分别记录。源码存在≠已完成，Shadow≠实盘 Fill，ACK≠交易所订单终态，停止进程≠零挂单或零仓位。
+5. **真实交易绝不由 Issue、合并、Shadow 成功或自动脚本授权。** 账户、交易对、动作、资本/敞口、最大可接受损失和退出政策必须由用户额外明确批准；禁止规避地区和交易所访问限制。
+6. 目标变更先修改最终设计，再同步 Issue、实现状态、操作说明和代码。只有对应源码/真实证据齐全才可关闭任务；未知记录 `NotVerified` 而非填零。
