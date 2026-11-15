@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
-# Pre-launch checks of a server for the public shadow and census, one PASS/FAIL
+# Pre-launch checks of a server for the shadow service, one PASS/FAIL
 # line each; exit 1 if any check fails.
 #
 # usage: mm-preflight.sh [--bin BIN] [--offline-bin BIN] [--repo DIR] [--state-root /var/lib/mm]
-#          [--instances 1] [--gb-per-instance 70] [--census-gb 2]
-#          [--bench-records 100000] [--require-records-per-s 6400] [--skip-smoke]
+#          [--instances 1] [--gb-per-instance 70] [--census-gb 0]
+#          [--bench-records 100000] [--require-records-per-s 6400]
 #          [--user mm] [--prefix /opt/mm]
 #
 # Run it with sudo from the repository. As root it only reads system state and
-# switches user: smoke runs as the user who called sudo (never a repository
-# script as root); wal-bench runs as the service user --user, with the installed
-# offline binary when present. Without root both run as the caller.
+# switches user: wal-bench runs as the service user --user, with the installed
+# offline binary when present. Without root it runs as the caller.
 #
 #   time       chronyc tracking (leap status normal, |offset| <= 0.1 s) or, without
 #              chrony, timedatectl NTPSynchronized=yes
@@ -19,9 +18,8 @@
 #              archive caps, see deploy/README.md)
 #   fds        hard open-file limit >= 4096 and fs.file-max >= 65536 (the unit sets
 #              LimitNOFILE=65536)
-#   python3    >= 3.9 (census, mm-mkconfig, mm-report, the wrappers)
-#   smoke      scripts/smoke.sh BIN OFFLINE_BIN in --repo (offline; build the mm-sim
-#              account-economics binary so it sits beside BIN)
+#   python3    >= 3.9 (mm-mkconfig, mm-report, the wrappers)
+#   binaries   BIN and OFFLINE_BIN start on this host (--help, no network)
 #   wal-bench  exchange-offline wal-bench on --state-root, the disk the WALs will use; it must
 #              reach --require-records-per-s (default 6400: twice the 3 200/s bursts
 #              historically observed on a different venue; remeasure for Binance) and it removes its files afterwards
@@ -34,10 +32,9 @@ offline_bin_explicit=0
 state_root=/var/lib/mm
 instances=1
 gb_per_instance=70
-census_gb=2
+census_gb=0
 bench_records=100000
 require_rate=6400
-skip_smoke=0
 user=mm
 prefix=/opt/mm
 while (($#)); do
@@ -51,7 +48,6 @@ while (($#)); do
     --census-gb) census_gb=$2; shift ;;
     --bench-records) bench_records=$2; shift ;;
     --require-records-per-s) require_rate=$2; shift ;;
-    --skip-smoke) skip_smoke=1 ;;
     --user) user=$2; shift ;;
     --prefix) prefix=$2; shift ;;
     -h | --help) sed -n '2,30p' "$0"; exit 0 ;;
@@ -134,29 +130,13 @@ else
   fail python3 "python3 >= 3.9 not found (got '${version:-none}')"
 fi
 
-# smoke
-if ((skip_smoke)); then
-  echo "SKIP  smoke     --skip-smoke"
-elif [[ ! -x $repo/scripts/smoke.sh || ! -x $bin || ! -x $offline_bin ]]; then
-  fail smoke "need $repo/scripts/smoke.sh, live binary $bin, and offline binary $offline_bin (pass --repo/--bin/--offline-bin)"
-elif ((EUID == 0)) && [[ -z ${SUDO_USER:-} || ${SUDO_USER:-} == root ]]; then
-  # The smoke script belongs to whoever owns the checkout: never run it as root.
-  fail smoke "not run as root: call this script through sudo from your own user, or pass --skip-smoke"
+# binaries: both start and print their command list (no network)
+if [[ ! -x $bin || ! -x $offline_bin ]]; then
+  fail binaries "need live binary $bin and offline binary $offline_bin (pass --bin/--offline-bin)"
+elif "$bin" --help >/dev/null 2>&1 && "$offline_bin" --help >/dev/null 2>&1; then
+  pass binaries "$bin and $offline_bin start"
 else
-  if ((EUID == 0)); then
-    out=$(cd "$repo" && as_user "$SUDO_USER" ./scripts/smoke.sh "$bin" "$offline_bin" 2>&1)
-    rc=$?
-    who=$SUDO_USER
-  else
-    out=$(cd "$repo" && ./scripts/smoke.sh "$bin" "$offline_bin" 2>&1)
-    rc=$?
-    who=$(id -un)
-  fi
-  if ((rc == 0)); then
-    pass smoke "$(tail -1 <<<"$out") (as $who)"
-  else
-    fail smoke "as $who: $(tail -3 <<<"$out" | tr '\n' ' ')"
-  fi
+  fail binaries "$bin or $offline_bin does not start on this host"
 fi
 
 # wal-bench: the explicitly offline operator binary, as the user that writes

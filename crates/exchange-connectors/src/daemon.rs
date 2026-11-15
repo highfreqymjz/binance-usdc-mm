@@ -802,6 +802,9 @@ pub struct Report {
     pub core_sequence: u64,
     pub position: i64,
     pub halted: Vec<String>,
+    /// `ModelReady <artifact hash>`, `ModelUnavailable: <why>` or
+    /// `ModelFault: <why>` at exit.
+    pub model: String,
 }
 impl ConfigFile {
     /// (soft, reserved) distances below `maximum_core_wal_bytes`.
@@ -1287,10 +1290,8 @@ pub(crate) fn run_stoppable(
             "Decision Shadow requires private=false and no execution or control socket".into(),
         );
     }
-    if decision_shadow && config.model_release.is_none() {
-        return Err(
-            "Decision Shadow requires a complete calibrated ModelRelease; use serve for public recording".into(),
-        );
+    if decision_shadow && config.runlog.is_none() {
+        return Err("Shadow requires a runlog: it is the only candidate/model trace".into());
     }
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
@@ -1422,6 +1423,12 @@ pub(crate) fn run_stoppable(
     {
         return Err("execution requires private evidence and a fixed model release".into());
     }
+    // Shadow without a release is public read-only collection: the model
+    // is reported unavailable, never replaced by another decision path.
+    let model_status = match &config.model_release {
+        Some(release) => format!("ModelReady {}", release.artifact_hash),
+        None => "ModelUnavailable: no ModelRelease configured".to_string(),
+    };
     let (runlog, runlog_guard) = crate::runlog::open(
         config.runlog.as_ref(),
         origin,
@@ -1454,6 +1461,13 @@ pub(crate) fn run_stoppable(
     );
     watch.observe(&runlog, engine.state(), base_ns);
     alert_watch.observe(&alerts, engine.state());
+    if decision_shadow && config.model_release.is_none() {
+        runlog.emit(
+            Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
+                .detail("ModelUnavailable: shadow has no ModelRelease; public read-only collection, no candidates"),
+        );
+        eprintln!("shadow: {model_status}; public read-only collection");
+    }
     if let Some(origin) = &resumed_from {
         for reason in &origin.rejected {
             runlog.emit(Log::new(Category::Wal, Reason::CheckpointRejected).detail(reason));
@@ -2462,6 +2476,10 @@ pub(crate) fn run_stoppable(
             core_sequence: engine.state().sequence,
             position: engine.state().ledger.position,
             halted: engine.state().halted.iter().cloned().collect(),
+            model: match &engine.state().model_fault {
+                Some(fault) => format!("ModelFault: {fault}"),
+                None => model_status.clone(),
+            },
         })
     })();
     compressor.finish();
@@ -5472,32 +5490,3 @@ mod operator_halt_clear_tests {
     }
 }
 
-#[cfg(test)]
-mod decision_shadow_admission_tests {
-    use super::{ConfigFile, VenueIo, run_stoppable, wall_ns};
-    use std::sync::Arc;
-
-    #[test]
-    fn decision_shadow_refuses_recorder_config_without_release() {
-        let config: ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/binance-shadow.json")).unwrap();
-        let error = run_stoppable(
-            config,
-            false,
-            None,
-            None,
-            Arc::new(crate::registry::AdapterRegistry::new()),
-            None,
-            &wall_ns,
-            None,
-            VenueIo::production(),
-            true,
-        )
-        .err()
-        .expect("missing ModelRelease must refuse Decision Shadow");
-        assert!(
-            error.contains("requires a complete calibrated ModelRelease"),
-            "{error}"
-        );
-    }
-}

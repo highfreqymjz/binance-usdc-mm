@@ -1,4 +1,4 @@
-//! Offline reader of a `tools/market-census/record_l2.py` Binance USD-M
+//! Offline reader of a former `tools/market-census/record_l2.py` (removed; the Shadow service now collects) Binance USD-M
 //! recording (`--bn`): the `bn` source (`/public` connection: `depth@100ms`,
 //! `bookTicker`, and the REST depth snapshots as `snapshot` markers) and
 //! the `bm` source (`/market` connection: `aggTrade`, `markPrice@1s`),

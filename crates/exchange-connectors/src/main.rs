@@ -122,8 +122,10 @@ enum Mode {
         #[arg(long)]
         input: Option<PathBuf>,
     },
-    /// Run the single-writer public/private evidence service until stop-file.
-    Serve {
+    /// Real Run: the single-writer public/private evidence and execution
+    /// service until stop-file (alias `serve`).
+    #[command(alias = "serve")]
+    Real {
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -134,8 +136,9 @@ enum Mode {
         #[arg(long)]
         seconds: Option<u64>,
     },
-    /// Run a fixed released policy on public Binance data; never submits or
-    /// creates order lifecycle state, even when a candidate plan is nonempty.
+    /// Shadow Run on public Binance data; never submits or creates order
+    /// lifecycle state. With a ModelRelease it logs no-send QVI candidates;
+    /// without one it collects read-only and reports ModelUnavailable.
     Shadow {
         #[arg(long)]
         config: PathBuf,
@@ -494,7 +497,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             let reply = exchange_connectors::control::request(socket, &request, cli.maximum_bytes)?;
             write_json(&mut std::io::stdout().lock(), &reply)
         }
-        Mode::Serve {
+        Mode::Real {
             config,
             resume,
             tail_policy,

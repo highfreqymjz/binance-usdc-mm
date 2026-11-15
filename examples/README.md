@@ -4,9 +4,7 @@
 
 ## 模型文件的用途边界
 
-`observed-local-model.json` 与 `fit-observed-local.json` 是 Core 模型解析、诊断和训练管线使用的合成工程夹具：标识为 `synthetic-example-only`，不含从市场数据拟合出的参数，不代表可交易策略，也不是标准发布模板。`scripts/smoke.sh` 对它执行的 `compile-diagnostic` 只检查诊断命令链路；这不构成 `ModelRelease` 的生产验收。测试目录中的 `synthetic-release-build.json` 同样只供工程管线测试。
-
-当前尚无满足[最终设计](../docs/FINAL_SYSTEM_DESIGN.md)的完整联合模型发布样例。生产装载仍须使用基于冻结数据校准、完成独立验证并绑定账户/合约身份的正式发布包；在该发布链和证据完成前，不得把上述夹具复制为生产模型或据此开放新增风险。
+本目录不含模型发布包。Shadow 没有 `model_release_file` 时只读采集并报告 `ModelUnavailable`；模型由 `exchange-offline export-training` → `calibrate-release` → `build-release` → `verify-release` 从真实数据生成（见[运行手册](../docs/OPERATIONS.md)）。
 
 ## 控制请求和 watchdog 示例
 
@@ -221,7 +219,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC wal-checkpoint --wal /t
 $BIN --venue binance --environment live --symbol BTCUSDC wal-verify --wal /tmp/binance-shadow/core.wal
 ```
 
-  5. `serve --resume` 启动；之后新检查点写成新版本，已覆盖的段照常归档。
+  5. `real --resume`（或 `shadow --resume`）启动；之后新检查点写成新版本，已覆盖的段照常归档。
 - `wal-verify`：只读。逐个检查点校验并重放到链头，报告 `verified` / `incompatible` / `invalid` / `not_in_chain`、缺段、隔离文件和遗留临时文件；`--full-replay` 再从第 1 条全量重放，逐个比较检查点所在序号和链头的状态摘要（需要所有段在原位，长 WAL 很慢）。无法恢复或摘要不一致时退出码非零。
 - `wal-bench`：离线测一块盘的 WAL 写入能力（服务自己的写入路径和组提交参数），见部署包中的 `mm-preflight.sh`。
 - `evidence-report`：离线、只读的 evidence WAL 数据质量报告（哈希链含 `archive/`、计数、断连原因、盘口序号缺口、静默与速率、交易所时间差）。
@@ -314,7 +312,3 @@ driver 启动时测一次服务器时钟偏移（`GET /fapi/v1/time`），偏移
 - 恢复：锁存后，本次运行内不会解除，之后测量正常也不解除。重启后 driver 启动时重新测量（不合格就拒绝启动），通过后，该次运行的第一次完整对账清除这个 halt。
 
 私有流过载，或者公开流连续过载导致停机时，先按内核的紧急计划尽力撤单，再停机。撤单走 driver 已有的路径：发送前落盘、请求预算、fencing，总时长不超过一个 `timeout_ms`。没撤完的，交给交易所的 deadman。
-
-## 有限参考求解样例
-
-`finite-belief.json` 和 `observable-smdp.json` 是 `core-model job` 支持的离线参考求解输入，分别对应有限信念 oracle 与可观测 SMDP。输出明确标为 `reference_only`，不能作为生产策略、正式模型制品或资金准入证据。它们保留为独立算法/过滤语义的样例，不进入 live 服务。

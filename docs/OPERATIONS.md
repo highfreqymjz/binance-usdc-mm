@@ -8,7 +8,7 @@
 ```sh
 cargo run -p exchange-connectors -- --venue binance --environment live --symbol BTCUSDC query instruments
 cargo run -p exchange-connectors -- --venue binance --environment live --symbol BTCUSDC capture --seconds 5 --output /tmp/binance-book.ndjson
-cargo run -p exchange-connectors -- --venue binance --symbol BTCUSDC serve --config examples/binance-service.json
+cargo run -p exchange-connectors -- --venue binance --environment live --symbol BTCUSDC shadow --config <由 mm-mkconfig 生成的 config.json>
 ```
 
 BTCUSDC 是命令示例。最终交易对必须根据 Binance 真实录制数据选择并冻结。公开模式不加载凭据。检入的 service/shadow 配置使用合成规则、关闭交易能力，不能直接用于实盘。
@@ -40,18 +40,18 @@ Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提�
 
 ## 离线工具
 
-- `wal-verify`、`wal-checkpoint`、`evidence-report`、`wal-bench`：证据与状态检查，由 `exchange-offline` 提供。Capture 格式的逐事件 Session 诊断由 `market_replay` 示例提供。
-- `export-training`：经生产 Session/内核重放录制行情或证据 WAL 并导出已观测批次；不能从公开行情推断自有订单成交，也不能重建未记录的私有回报、账户初态和 timer tick。
-- `mm-sim-replay calibrate-release`：唯一拟合编排入口，`--plan` 只接受通用 `release_calibration::Plan`，目标可包括 diffusion、mean-reverting/OU、Hawkes、延迟与观测似然，输出 `ReleaseBuild` 和拟合报告。
-- `core-model`、`core-kernel`、`mm-sim-replay` 与 `account-economics`：无账户网络权限的离线工具；经济评价二进制由 `mm-sim` 包构建。
+`exchange-offline` 单独构建（`cargo build --locked --release -p exchange-connectors --no-default-features --features offline-tools --bin exchange-offline`），不含订单发送入口，命令前缀 `--venue binance --symbol <symbol>`：
 
-`mm-sim-replay calibrate-release` 执行通用 Plan 显式列出的 diffusion、mean-reverting/OU、Hawkes、延迟和观测似然拟合；不再用公开行情推断的假设队列成交校准 adverse selection。Plan 未声明的参数沿用模板输入，不能据此宣称完整校准。旧 quote-edge 构造器只在 `offline-tools + test` 下作为执行管线夹具，不是模型入口。`build-release` 读取 `ReleaseBuild` 并调用 `ReleaseBuild::build()` / `Program::compile_release()` 生成 `ModelRelease`；`verify-release` 校验或重建制品。设计 §16.3 的完整模型、动作条件财富/转移核、误差证据及时间外验证仍未全部闭合，当前源码和数据尚未证明目标生产发布条件。
+- `evidence-report`、`wal-verify`、`wal-checkpoint`、`wal-bench`：证据与状态检查。
+- `export-training`：经生产 Session/内核读取 Shadow 的 evidence WAL（或旧 Binance 录制格式）并导出已观测批次；不能从公开行情推断自有订单成交，也不重建未记录的私有回报、账户初态和 timer tick。
+- `calibrate-release`：按通用 `release_calibration::Plan` 拟合 diffusion、OU、Hawkes、延迟与观测似然，输出 `ReleaseBuild` 和拟合报告。Plan 未声明的参数沿用模板输入，不能据此宣称完整校准。
+- `build-release` / `verify-release`：由 `ReleaseBuild` 生成冻结 `ModelRelease`，校验或重建制品。
 
-连接器 WAL/证据与发布制品检查通过单独构建的 `exchange-offline` 执行（`cargo build --locked --release -p exchange-connectors --features offline-tools --bin exchange-offline`）；录制事件导出、模型校准及账户经济评价由 `mm-sim` 包提供（显式启用 `offline-replay` 构建 `mm-sim-replay`，另构建 `account-economics`）。市场生成、虚拟撮合、假设成交估计和模拟收益工作流已从该 crate 移除。live `exchange-connectors` 不包含研究或模拟命令；参数见 `crates/mm-sim/src/bin/`。
+这些是 Shadow 预热的显式发布步骤（设计 §9.2），不在 Real 热路径运行。设计 §16.3 的完整联合模型、动作条件财富/转移核、误差证据及时间外验证尚未全部闭合，见[实施状态](IMPLEMENTATION_STATUS.md)。
 
 ## 部署与凭据
 
-目标部署只有 Binance 单个 USDC 永续市场的做市主进程及真实资金无人值守所需的独立保护进程。当前 deploy 脚本只交付公开只读采集，不代表实盘主服务/watchdog 已交付。按设计，只读诊断可跟随实时事件或回放数据；正式评分和经济报告使用封口数据。训练、拟合与参考求解在交易进程外完成。主/应急进程使用独立证据与core WAL；authority和部署epoch须一致，owner不同。
+目标部署只有 Binance 单个 USDC 永续市场的做市主进程及真实资金无人值守所需的独立保护进程。当前 deploy 只交付 Shadow Run（`mm-shadow@`，无模型时只读采集并报告 ModelUnavailable），不代表 Real 主服务/watchdog 已交付。按设计，只读诊断可跟随实时事件或回放数据；正式评分和经济报告使用封口数据。训练、拟合与参考求解在交易进程外完成。主/应急进程使用独立证据与core WAL；authority和部署epoch须一致，owner不同。
 
 生产 Binance 凭据使用 BINANCE_API_KEY/BINANCE_API_SECRET。仅授必要读取/交易权限，不授转账/提现。凭据通过环境注入，不写配置、Git、原始归档或日志。查询费用资格的独立权限不能扩大交易密钥权限。
 

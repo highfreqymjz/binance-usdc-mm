@@ -1,6 +1,6 @@
 //! Real recorded public messages through the production session (T01).
 //!
-//! The fixtures are verbatim excerpts of `tools/market-census/record_l2.py`
+//! The fixtures are verbatim excerpts of former `tools/market-census/record_l2.py` (removed; the Shadow service now collects)
 //! recordings (Binance USD-M; see `fixtures/recorded/SOURCES.md`). Every message is fed as the
 //! raw bytes the venue sent to `Session::public_at` / `transport_at`, the
 //! calls the daemon makes for a public stream record. The committed kernel
