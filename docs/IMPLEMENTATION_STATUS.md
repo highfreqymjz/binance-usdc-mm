@@ -14,7 +14,7 @@
 | Real 执行 | 真实 Binance 下单接口、账户/私有流、命令 FSM、WAL/fencing、watchdog 与部分恢复代码 | 实际账户手续费、限制、真实自有成交/取消竞态、Deadman、全面 Cancel All/条件订单、UNKNOWN、重启、独立保护与残余仓位退出未获端到端验收 |
 | 延迟和日志 | 原始证据和运行日志/WAL、目标主机部署脚手架 | 全阶段 receive→proposal→send/ACK 计时、P99/P99.9、60 秒滚动 Debug、独立 Incident Bundle/自动误差归因未完成 |
 | 部署 | 单 Shadow launcher/unit；`mm-install.sh` 只装 `exchange-connectors`、`exchange-offline` 与脚本；`mm-mkconfig.py` 可写入标明为运维假设的 Shadow 费率表 | 受权 Real、不可变版本包、独立 watchdog 安装升级闭环未完成 |
-| 代码清理 | 已删除 `mm-sim`、`venue_double`、虚拟执行 E2E/kill 测试、合成 Release fixture 及其测试、数值 Oracle 测试、`core-kernel`/`core-model`、合成示例、`scripts/`、`deploy/tests/`、`tools/market-census`、`RUNTIME_BOUNDARIES.md` | 剩余旧测试与 `examples/binance-service.json` 等合成夹具按 §17 继续清理 |
+| 代码清理 | 已删除 `mm-sim`、`venue_double`、虚拟执行 E2E/kill 测试、合成 Release fixture 及其测试、数值 Oracle 测试、`core-kernel`/`core-model`、合成示例、`scripts/`、`deploy/tests/`、`tools/market-census`、`RUNTIME_BOUNDARIES.md`；回环/合成场景测试（bounded_recovery、stream loopback、reconnect budget、egress_halt、session_ingest、replay_acceptance、hot_path_performance、observed_kernel）；旧格式兼容（`BMMWAL01` WAL、checkpoint state-v1..v11、无 schema Release、旧 CTMC 包装、`observation_bridge` 与旧 `batch_signature`，取自 PR #105） | 保留：官方文档协议帧、真实录制帧、WAL/journal 恢复、费率合同、出站门控、safe_exit 等 Core 安全不变量；`examples/binance-service.json` 等合成配置仍被源码内单元检查引用 |
 
 ## 不得使用的验收替代品
 
@@ -46,5 +46,6 @@
 - 安装：`mm-install.sh --no-build`；`mm-preflight.sh` 全部 PASS（chrony 偏移 2 µs；wal-bench 19 034 records/s，commit p99 10.4 ms）。
 - 实例 `binance-SOLUSDC`：配置由真实 `exchangeInfo`（sha256 `8707139a…`）生成；`mm-shadow@binance-SOLUSDC` 运行 `shadow`，无 Release，runlog `gate_blocked_model_unavailable`，退出报告 `"model":"ModelUnavailable: no ModelRelease configured"`、`failures: 0`、`clean_shutdown: true`。
 - 发现并修复：公开流每 45–55 s 误判"book snapshot timeout"断线重连（Binance 快照走 REST，`book_ready` 却只认旧 Kraken 格式的 WS 帧）。修复后 5 分钟内单连接、无重连。启动时偶发一次 `snapshot bridge missing`（REST 快照落后于 WS 流），重连后恢复。
+- 恢复修复：带 `RepairTorn` 的 resume 原先在只读身份检查处就被撕裂尾记录拒绝，永远走不到修复（main 上 `daemon_wal` 已失败）；`Engine::inspect_state` 改为按配置的尾策略只读到最后完整记录。
 - 本机内核处理延迟（runlog `latency_session_apply`，10 s 窗口）：p50 0.13 ms、p99 4.2 ms；这不是 Receive→Proposal 全链路，没有模型时也没有 Proposal。
 - 存储：约 10 GB/天；配置上限约 36 GB（archive 32 GiB + 在位 WAL 2+2 GiB + runlog 256 MiB）。

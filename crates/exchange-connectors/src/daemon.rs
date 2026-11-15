@@ -24,7 +24,7 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
     #[serde(default)]
-    pub model_release: Option<crate::observation_bridge::ModelRelease>,
+    pub model_release: Option<mm_core::contracts::ModelRelease>,
     /// The release in its own file, named by sha256 ([`ReleaseFile`]):
     /// [`load`] reads it under its own byte bound, checks the hash and
     /// fills `model_release`. The service config then stays small
@@ -1297,7 +1297,11 @@ pub(crate) fn run_stoppable(
     // Inspect it read-only before recovery can repair a torn tail, quarantine
     // checkpoint files, append Restart, create evidence WALs, or arm egress.
     if resume {
-        let state = Engine::inspect_state(&config.core_wal, config.maximum_record_bytes)?;
+        let state = Engine::inspect_state(
+            &config.core_wal,
+            config.maximum_record_bytes,
+            config.wal_tail_policy,
+        )?;
         config.binding.check_state(&state)?;
     }
     // Before WALs are created and before any worker can resolve or connect.
@@ -2916,7 +2920,7 @@ pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
         if crate::hash(&release) != file.sha256 {
             return Err("model release file does not match its sha256".into());
         }
-        let release: crate::observation_bridge::ModelRelease =
+        let release: mm_core::contracts::ModelRelease =
             serde_json::from_slice(&release).map_err(|e| e.to_string())?;
         release.validate()?;
         config.model_release = Some(release);

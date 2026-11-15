@@ -376,7 +376,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         #[cfg(feature = "offline-tools")]
         Mode::BuildRelease { input, output } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
-            let request: exchange_connectors::observation_bridge::ReleaseBuild =
+            let request: mm_core::contracts::ReleaseBuild =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             write_json(&mut create(output)?, &request.build()?)
         }
@@ -386,7 +386,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             structural_only,
         } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
-            let release: exchange_connectors::observation_bridge::ModelRelease =
+            let release: mm_core::contracts::ModelRelease =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             let started = std::time::Instant::now();
             if *structural_only {

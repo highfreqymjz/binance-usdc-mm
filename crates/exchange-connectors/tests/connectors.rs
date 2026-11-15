@@ -669,24 +669,24 @@ fn model_projection_preserves_index_mark_and_canonical_book_identity() {
             3,
         )
         .unwrap();
-    let d = observation_bridge::delivered(e.state(), 3, &Default::default(), 100).unwrap();
+    let d = mm_core::contracts::delivered(e.state(), 3, &Default::default(), 100).unwrap();
     assert_eq!(e.state().official_mark.as_ref().unwrap().price_atoms, 1005);
     assert_eq!(d.reference, 1004. / 5.);
     assert_eq!(d.bids.keys().next_back(), Some(&198));
     assert_eq!(d.asks.keys().next(), Some(&202));
-    let support = observation_bridge::SupportDomain {
+    let support = mm_core::contracts::SupportDomain {
         maximum_inventory_lots: 0,
         maximum_order_lots: 0,
         ..Default::default()
     };
     assert!(support.validate().is_err());
-    let support = observation_bridge::SupportDomain {
+    let support = mm_core::contracts::SupportDomain {
         maximum_order_lots: 10,
         maximum_spread_ticks: 1,
         ..Default::default()
     };
-    assert!(observation_bridge::delivered(e.state(), 3, &support, 100).is_err());
-    assert!(observation_bridge::delivered(e.state(), 1000, &Default::default(), 10).is_err());
+    assert!(mm_core::contracts::delivered(e.state(), 3, &support, 100).is_err());
+    assert!(mm_core::contracts::delivered(e.state(), 1000, &Default::default(), 10).is_err());
 }
 #[test]
 fn complete_batch_signature_retains_multiplicity_without_mark_fallback() {
@@ -698,14 +698,12 @@ fn complete_batch_signature_retains_multiplicity_without_mark_fallback() {
         price_atoms: 9,
         receive_ns: 1,
     });
-    let b = binding(Venue::Binance);
-    let state = State::new(config(&b)).unwrap();
     assert_eq!(
-        observation_bridge::batch_signature(&state, &[mark.clone(), reference], None).unwrap(),
+        mm_core::contracts::batch_signature(&[mark.clone(), reference]),
         "mark+reference"
     );
     assert_eq!(
-        observation_bridge::batch_signature(&state, &[mark.clone(), mark], None).unwrap(),
+        mm_core::contracts::batch_signature(&[mark.clone(), mark]),
         "mark+mark"
     );
 }
