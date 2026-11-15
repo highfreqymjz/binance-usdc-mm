@@ -29,7 +29,7 @@ Binance 实际公共多档盘口/成交/mark/index/funding + 经许可的私有�
 1. 两个 Rust crate：`mm-core`（唯一状态、统计/学习、QVI、账务、风控、FSM、WAL）、`exchange-connectors`（Binance 真实 API/WS/账户、发送、部署与独立保护）。只有 Shadow Run 与 Real Run 两种模式；`mm-sim`、Replay/Paper/虚拟 Fill/PnL、第二策略/独立模型平台、CI 不在最终目标。
 2. 完整保留真实可获得的多档 L2、事件、订单和账户因果历史。固定八维特征不得阻断子模型所需信息；同时不可伪称 Binance L2 为原始 L3。特定子模型只允许使用可证明充分或经前瞻预测损失界检验的状态压缩。
 3. Hawkes 保留、统计资格必须由真实预测验证；Bayesian 的隐藏状态数不是硬性准入数字。执行状态 Z 和未知参数 Θ 用**联合**后验更新，不得把同一真实证据独立计两次。
-4. 同一已批准模型合同 `𝒜` 下，真实 Fill、未成交/删失和行情使联合后验 `b(Z,Θ)` 在原价值函数的支持域内移动，**无需逐笔重发 ModelRelease/QVI**。观察/漂移/后验表示或经济终端/风险合同等语义变化才需要新资格、兼容继续价值或误差界并安全原子切换；非热统计评估不阻塞热路径。
+4. 同一已批准模型合同 `\mathcal M` 下，真实 Fill、未成交/删失和行情使联合后验 `b(Z,Θ)` 在原价值函数的支持域内移动，**无需逐笔重发 ModelRelease/QVI**。观察/漂移/后验表示或经济终端/风险合同等语义变化才需要新资格、兼容继续价值或误差界并安全原子切换；非热统计评估不阻塞热路径。
 5. 做市新增风险只由被动 post-only 合法订单产生；主动吃单仅限已授权的减险、处置和紧急退出。即使全为 Maker 订单，方向敞口及持仓期限仍受明确授权。无已校准支持/风险/数值资格的普通新增风险订单不能发送，缺失报告 `ModelUnavailable/Unsupported`；破除冷启动的真实学习订单需要用户**独立明确**批准资金、损失、敞口及可识别范围，不冒充已经证实盈利。
 6. 真实费用、Funding、库存处置、延期成交及账户现金仅计一次。交易所 dead-man、独立 watchdog、CancelAll、WAL/UNKNOWN 和核账不可删除；交易所不可达不得报告物理零残单。
 7. Rolling Debug 默认 60 秒；真实执行 WAL、长期学习证据、事故归档独立持久化。Linux 不可变构建，目标主机人工真实验收，不新增 CI/回测/模拟平台。
@@ -674,15 +674,15 @@ Connector 对每个输入保存原始证据引用、连接/序列 epoch、socket
 
 ## 16. 一次性完整实现与统一验收：无阶段性产品
 
-**所有能力必须作为一个完整交付在当前 main 上实现，不存在“先做第一版、第二版再补模型”“先只允许一手/冻结参数/单薄盘口特征”的阶段性完成标准。** Issue 是可并行认领的代码责任划分，而非 P0–P5 产品分期；可以按真实共享接口/资金安全安排提交与集成先后，但**最终系统必须全部通过共同验收才是完成**，不能独立将某项 Issue 完成声明为可投产。
+**最终只有一个完整产品，一次性统一验收；不允许把简化一手/冻结参数/固定 TTL/单薄盘口特征的临时实现当正式生产完成。** Issue 与短生命周期 PR 可以分工、分批集成和实施最小必要确定性安全核验；这属于开发组织，不是 P0–P5 阶段性可上市产品。最终的代码、数学、前瞻预测、真实账户和保护证据全部满足本节后才算完成。保持无 CI、无交易模拟器/虚拟成交/策略回测；但不禁止 §14.3 已允许的真实协议 fixture、固定输入 Core 不变量、WAL/账户恢复验证。
 
 | 唯一责任 Issue | 同一次完整交付必须具备的能力 |
 |---|---|
 | **#91** | 仅两 crate、清理 `mm-sim`/旧 Replay/Paper/CI/冗余，保留并归并真正的模型持续学习/完整发布/真实 WAL 恢复 |
 | **#108** | 真实 Binance 动态规则/实际 Maker 费率/账户与全部可得多档盘口/成交/时间/低频来源，附源和有效性 |
 | **#55** | 单一 Raw→Canonical 完整市场与自身订单事件→同一联合观察/后验入口，不压缩所需盘口深度 |
-| **#96** | QR-Marked Hawkes + 可选局部隐藏 Queue/Execution + `b(Z,\Theta)`，动作条件市场/部分 Fill/价格/账户联合核，真实生存/删失反馈、前瞻资格、新参数与 continue value 的受控原子发布 |
-| **#110** | 单一净财富 Semi-Markov Bellman/QVI，联合整个多档/多量/双侧订单、最优存活/撤改/减仓、学习信息价值、完整风险/数值误差，解决目录模式爆炸而非降级一手 |
+| **#96** | QR-Marked Hawkes + 必要局部隐藏 Queue/Execution + 联合 `b(Z,\Theta)`；同一模型下持续真实过滤无需逐笔发布；模型语义/资格变化才执行前瞻证据、后验迁移与相容净财富 continue value 的原子发布；当前草稿 PR 不能顶替完整动作资格 |
+| **#110** | 固定绝对授权 T、到期清算 g、被动 Maker 做市域 `\Pi_MM` 和唯一净财富 Bellman/QVI；联合多档/多量、动态存活/撤改、跨期风险/学习预算，分别给候选内部误差与外部 scope gap，解决目录模式爆炸而非降级一手 |
 | **#109** | 唯一真实实时 no-send Shadow 主进程、完整市场学习与候选/`ModelUnavailable`，不造自有真实成交 |
 | **#54** | 真实 Binance 执行/WAL/部分成交/UNKNOWN/Funding/账户闭环、deadman/独立 watchdog/CancelAll/真实撤险与恢复 |
 | **#111** | 60 秒 Debug、不可覆盖的关键 WAL、长期真实订单训练/删失/成熟标签、事故证据和全链路阶段延迟 |
@@ -696,11 +696,11 @@ Connector 对每个输入保存原始证据引用、连接/序列 epoch、socket
 1. workspace 只有 `mm-core` 与 `exchange-connectors`，只有 Shadow Run 和 Real Run；无旧仿真策略/Replay/Paper PnL/CI/双状态机；只有一套真实 Canonical、经济价值及资金/订单核心。
 2. 每项真实可得市场/账户信息保留因果来源与完整多档基础；模型可选择经证明充分或带可量化预测损失的条件表示，不接受一套固定八维盘口作为全系统瓶颈。
 3. 一条共享 Hawkes/市场+自身生存/隐藏执行+价格+资金/路径风险的联合 K；对 `Z,Θ` 的联合后验、未成交/部分成交/撤单/通知与同路径财富严格可解释，禁重复似然/账务计数。准入不强制隐藏数≥2/HawkesMark/Queue，但绝不放行未校准空模型。
-4. **真实自身订单学习闭环**：冻结前瞻预测→真实观察/删失/费用/成熟价格→联合统计/参数更新→与同一净财富 continue value/误差/风险相容的自动受控原子发布。Shadow 公开数据不能顶替真实自身 Fill。
-5. 一个净财富 Bellman/QVI 同时选双侧完整订单价量、层数、Keep/Cancel/Amend/Replace、复核/减险，考虑所有可达库存/资金/风险/学习预算；没有独立 `Q_V`、成交量/TTL/数量控制器；真实多 lot 及部分成交不会因 4096 模式上限而被删除。
-6. 真实有期限授权的普通订单与**明确单独授权**的风险受限真实学习订单严格区分；没有资金许可就不能产生真实订单；模型或误差不支持的新增风险 fail closed。
-7. durable-before-send、真实订单/费用/Funding/仓位/UNKNOWN、独立 deadman+watchdog、CancelAll/适用条件单和真正核账、交易所不可达 `Unclean`；真实学习证据不会被 60 秒 Debug 覆盖。
-8. 与服务器 ABI 匹配的不可变 Linux 版本、一个硬 no-send Shadow、经单独许可的 Real、完整阶段耗时与安全/模型资格；Receive→Proposal P99.9≤5ms 和 Receive→Authorized Send P99.9≤10ms **仅是需实测的性能目标**，不可宣称已通过。
+4. **真实自身订单学习闭环**：冻结事前预测→真实观察/未成交/撤单条件删失/费用/成熟价格→同一 `\mathcal M` 内即时更新 `b(Z,Θ)`，在已认证值函数域内直接使用 `V^M` 而**不逐笔重发**；语义/支持域/风险终端变化时才执行新联合核/后验迁移及相容 continue value 原子发布。Shadow 公共观察不能顶替真实自身 Fill。
+5. 一个固定授权期限的净财富 Bellman/QVI，在合法 Maker 被动做市经营边界内联合选择整组订单价量/层数、Keep/Cancel/Amend/Replace、复核/授权减险；真实方向敞口/持仓时间/资本/路径与学习预算同步受限。固定 T 与数值滚动 H 不混淆；候选内部与范围外误差分别报告、非全球最优不得称全域最优。没有 `Q_V` 或成交量/独立 TTL/数量控制器，真实多 lot/部分成交不因 4096 模式上限而消失。
+6. 真实期限 T 与处置 g、账户 Maker=0、方向敞口/持仓期、资金/最坏可达订单及学习损失授权必须已明确且有真实可核验硬门；新风险为合法被动 Post-only。普通经济订单与**另行授权**的识别订单分开；ModelUnavailable/DecisionUnidentified/OutOfDomain/AuthorizationDenied/EconomicWait/ProtectiveActionRequired 的无新增单原因可区分，安全强制撤险不得因模型不识别而停摆。
+7. durable-before-send、真实订单/费用/Funding/仓位/UNKNOWN、独立 deadman+watchdog、CancelAll/适用条件单、到 T 的所有未决处置和真正核账；模型切换与软件回滚**不能**回退订单、账户、WAL、真实已消费预算，交易所不可达标 `Unclean`。真实学习证据不受 60 秒 Debug 覆盖。
+8. 与服务器 ABI 匹配的不可变 Linux 版本、硬 no-send Shadow、经单独许可的 Real、真实 Binance 模型分量与完整动作资格的证据、绝对经济时钟及保护语义；保留 §14.3 最小确定性 Core/协议/WAL 不变量核验，不建 CI/回测。Receive→Proposal P99.9≤5ms、Receive→Authorized Send P99.9≤10ms **只为需实测目标**；某个 WAL p99 或无 Proposal 时的 session_apply p99 不直接代表全链路 P99.9。
 9. `EngineeringOperational`、`ModelSupported` 与 `EconomicPositive` 分别报告；代码完成/ModelRelease 发布不证明真实净盈利，不能编造经济结果。每项验收附最新 code/model/source/风险授权身份、目标机真实事实与明确 `NotVerified`。
 
 总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 与其全部未关闭子 Issue 使用上述同一合同；历史 P0–P5 标题只作遗留索引，不表示允许阶段性实施。本文是唯一数学/经济/产品架构权威，[实施状态](IMPLEMENTATION_STATUS.md)、[运行手册](OPERATIONS.md)、[AGENTS.md](../AGENTS.md) 不得覆盖。
@@ -734,7 +734,7 @@ Real:
 
 ### 17.3 数据/权限/失败接口
 
-- `RawReceive → CanonicalFrame → JointObservation → b(Z,Θ) → Joint Net-Wealth Proposal → Admission/NoSend → DurableIntent → Sent/Unknown → PrivateFact/REST → Ledger → Real-Outcome Learning → consistent Model/Posterior/Continue-Value Release` 为唯一闭环；模型/事实/资金/权限身份随全过程绑定。
+- `RawReceive → CanonicalFrame → JointObservation → b(Z,Θ),r → fixed-T Net-Wealth Proposal → Admission/NoSend → DurableIntent → Sent/Unknown → PrivateFact/REST → Ledger → b' (same M, immediate re-decision)` 为唯一在线事实/学习闭环；另有**非热且仅在模型语义/认证域改变时**的 `Real Evidence → Model Qualification → Belief Migration + matched Continue Value → Atomic Release`。这不是第二套交易策略，不要求每笔成交都发布新版本；模型/事实/资金/期限/权限身份贯穿全过程。
 - Core 输入可包含真实 WS、REST 与定时推进，但不能读取未来数据、未经验证来源、虚构私有 fills。Connector 不插手经济价值比较；Core 不发起签名 HTTP。
 - Shadow 使用没有真实发送能力的 `ExecutionCapability::Disabled`，即使配置错误或程序误调用也必须无法创建风险订单。Real 的单一临界发送门再次核验所有权限及最新状态。
 - 任何协议/序列/账户/时间/模型/费用/磁盘/权限错误显式成 typed failure；UNKNOWN 不变成成功/拒绝猜测。失败不回滚已经真实发生的账户与成交事实。
@@ -750,7 +750,7 @@ Real:
 | 固定八维 `market.features()` 作为所有模型唯一条件输入 | 取消强制性；完整真实 L2 多档及历史进入共同观察基础，特定模型压缩须有资格 |
 | `hidden_states>=2`、强制 `HawkesMark/Nonlinear::Queue` 验收 | 换成真实 joint kernel、前瞻预测校准、动作覆盖、参数/数值/风险误差和 ModelRelease+继续价值一致性准入；空模型仍不合格 |
 | 每侧一槽、1 lot、4096 模式上限作为最终功能限制 | 更改状态/求解表示，合法真实多 lot/多层/部分成交及共享资金和风险不可丢失 |
-| `Q_V/A_V/U_volume`、成交量主目标、冻结参数永不更新规则 | 删除；成交量仅作 KPI，真实学习与配套净财富继续价值是系统核心 |
+| `Q_V/A_V/U_volume`、成交量主目标、冻结参数永不更新规则 | 删除；成交量仅 KPI，同一模型语义内 b/Theta 后验持续更新无需逐笔重发，模型语义变化时才与相容净财富继续价值一起审查发布 |
 | 真正订单/私有成交、长期训练证据、真实费用/Funding、WAL/UNKNOWN、deadman/watchdog/CancelAll | 唯一 owner，**必须保留且真实验收**，不因清理代码而删去学习闭环与保护能力 |
 
 ### 17.5 文件、部署与文档的关闭条件
@@ -782,9 +782,11 @@ Real:
 | R13 | [Market Maker's Dilemma](https://arxiv.org/html/2502.18625v2) | 成交概率/成交后收益的权衡；费用、期间、残仓口径不能迁移假设 |
 | R14 | [Order Placement under SD Hawkes](https://arxiv.org/html/2610.37324v1) | 需求与动态规划连接；二次库存和实验比较不证明本系统优越 |
 | R15 | [Hawkes Impulse Control](https://arxiv.org/abs/2510.26438) | 高维 QVI 与数值困难；模拟 Sharpe 不代表实盘 |
-
 | R16 | [Time-uniform confidence sequences](https://arxiv.org/abs/1810.08240) | 适用条件下允许持续查看与可选停止；不自动覆盖自适应重尾交易收益 |
-| R17 | [The Good, the Bad, and Latency](https://doi.org/10.1080/14697688.2025.2515933) | Bybit/Binance 主动执行的延迟选择效应；不能直接证明 币安被动排队收益 |
+| R17 | [The Good, the Bad, and Latency](https://doi.org/10.1080/14697688.2025.2515933) | Bybit/Binance 主动执行的延迟选择效应；不能直接证明 Binance 被动排队收益 |
+| R18 | [Bayes-Adaptive POMDPs](https://papers.nips.cc/paper/3333-bayes-adaptive-pomdps) | 未知参数后验作为状态；不意味着神经网络 RL 或每次观察都重发价值函数 |
+| R19 | [Estimating Fill Probabilities](https://arxiv.org/abs/2306.05479) | 真实限价单成交时间、生存分析与条件删失；未尝试动作的反事实不可当观察 |
+| R20 | [Online Market Making and the Value of Observing the Order Book](https://proceedings.mlr.press/v336/maran26a.html) | 动作依赖观察与学习的理论边界；成立于其特定反馈模型，不保证 Binance 实盘盈利 |
 
 既有文献只为数学结构与工程约束提供依据，不构成真实账户收益证明。Binance 端点、订单类别、请求限额与费用必须在发布时再次确认；本规范不复制静态响应示例作为运行真值。
 
@@ -818,7 +820,7 @@ P(\Delta t)=e^{-\nu\Delta t}\sum_{n=0}^\infty(\nu\Delta t)^n R^n/n!,\quad \nu\ge
 
 复用预计算的稀疏转移结构与模型参数、原子/定长容器、已分配的工作区和公共候选积分；不在每个行情事件 clone 全模型、对所有数据反复 hash、构造巨大矩阵或做无界全组合搜索。数值界、状态压缩与候选搜索范围独立记录。先以 §12 真实服务器阶段耗时定位瓶颈，再决定具体容器、解析器或 CPU 优化；不为理论极限性能引入 DPDK/GPU/microservice。
 
-生产不可依赖 `mm-sim`、数据仓库、Mathematica、仿真求解器或回测库。真实市场预热、长期自身订单统计/删失和成熟标签、持续参数更新、联合 posterior 与净财富 continue value 的重建/原子发布必须作为两个 crate 的完整生产功能；非热计算不得占用 Real 的行情/私有消息/紧急保护预算。`Criterion/proptest/loom/数值 Oracle` 等不再是必须维护的独立项目模块或上线证据替身；必要的实现安全不变量仍应在目标服务器直接验证。
+生产不可依赖 `mm-sim`、数据仓库、Mathematica、仿真求解器或回测库。真实市场预热、长期自身订单统计/删失和成熟标签、同一模型内部的持续联合 posterior 更新，以及**模型语义/支持域改变时才必要**的价值重建与原子发布，是两个 crate 内的完整生产能力；非热计算不得占用 Real 的行情/私有消息/紧急保护预算。`Criterion/proptest/loom/数值 Oracle` 等不再是必须维护的独立项目模块或上线证据替身；必要的实现安全不变量仍应在目标服务器直接验证。
 
 完整系统性能目标：Receive→Proposal P99.9 ≤5ms、Receive→Authorized Send P99.9 ≤10ms；关键安全期限错过、无记录订单丢失、静默私有消息缺口为不可接受。所有指标需真实服务器实测，不能以人工事件生成器的结果宣布达标。
 
