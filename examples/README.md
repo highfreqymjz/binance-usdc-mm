@@ -18,7 +18,7 @@
 
 实际账户/合约/交易对信息必须来自官方 API：`exchangeInfo`（规则/TIF/过滤器/限额）、`commissionRate`（本账户真实 Maker/Taker）、Account/Position/SymbolConfig/LeverageBracket（仓位和保证金）、Open Orders/User Trades/Income（自有订单/费用与 Funding）、Depth WS+REST、aggTrade、mark/index/reference、其他可用的低频流。每项有来源/时间/有效期及明确缺失处置；不能将本文件中任何 `tick`、`stepSize`、`min_notional`、`fee` 或余额数值复制为动态生产常量。
 
-RiskMandate（允许的资本、损失、退出等）是人为声明，ModelRelease（统计与继续价值）是经过证据验证的冻结结果；它们不是由 Binance API 自动赋予的资金授权。
+RiskMandate（允许的资本、损失、退出等）是人为声明，ModelRelease（联合参数后验与净财富继续价值）是经过真实证据验证、原子发布的不可变**单个版本**；运行中可受控发布一致新版本；它们不是由 Binance API 自动赋予的资金授权。
 
 ## 当前只读入口
 
