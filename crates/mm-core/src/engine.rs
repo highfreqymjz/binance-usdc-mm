@@ -1010,7 +1010,7 @@ impl State {
         self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
         Ok(())
     }
-    fn check_risk(&self, now: u64) -> Result<()> {
+    pub(crate) fn check_risk(&self, now: u64) -> Result<()> {
         let h = self.marked(self.healthy(now)?)?;
         let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
         if active.len() > self.config.maximum_orders {
@@ -3185,7 +3185,7 @@ impl State {
                 {
                     return Err("continuous readiness certificate mismatch".into());
                 }
-                if proposal.readiness.can_trade() {
+                if proposal.readiness.admits_send() {
                     return Err("authorized proposal cannot be recorded as a refusal".into());
                 }
                 self.check_delivered(delivered, proposal.now_ns)?;

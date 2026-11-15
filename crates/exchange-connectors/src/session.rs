@@ -440,7 +440,7 @@ impl Session {
                         Some(engine.observe_continuous(received, now_ns)?);
                 } else {
                     let assessment = engine.assess_continuous(&received, now_ns)?;
-                    if assessment.readiness.can_trade() {
+                    if assessment.readiness.admits_send() {
                         engine.decide_continuous(received, now_ns)?;
                     } else {
                         engine.record_continuous_assessment(assessment, received)?;

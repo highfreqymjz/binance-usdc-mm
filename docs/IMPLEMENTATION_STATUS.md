@@ -36,6 +36,17 @@
 - [#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) + [#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111)：真实执行/FSM/WAL/Watchdog/全面撤险，长期真实订单学习样本、60 秒 Debug 与事故/延迟。
 - [#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) + [#56](https://github.com/highfreqymjz/binance-usdc-mm/issues/56) + [#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58)：完整 Linux 发布与模型版本安全、数学/真实协议验收、实际净财富与学习资金账务。
 
+## 2026-11-15 晚：准入、数值证书、恢复与发送门（#121–#125 及本 PR）
+
+源码状态，不是目标机或真实账户证据；未部署、未访问账户、未下单。
+
+- **统一准入（#121）**：构建、`verify-release`、Shadow/Real 安装只用 Core `ModelRelease::admit`。分量资格绑定原始证据清单、数据集、校准计划和拟合报告的 sha256；`verify-release --dataset --plan` 重算校准要求一致；Hawkes 需留出期时间重标检验（均值在 1 的两个标准误内）；声明基线却无基线分数即 Unknown。任一风险动作缺真实自身订单资格的 Release 只做诊断，运行时不开新增风险。
+- **网格外动作（#122）**：非有限数值一律报错；Ŵ 不丢动作（越界即失败，需扩网格）；V/Û 只丢风险动作并计数，有排除即该候选价值 Unknown；Û 的动作集包含 Ŵ 的动作集。
+- **会话残差账本（#123）**：内核状态记录本授权期已用的 Σρ⁺，每次复核只能用剩余的 D = B_V + B_W；重启、同一 T 下换模型不清零。
+- **恢复（#124，待合并）**：Shadow 有保留统计快照时按已有的验证流程（身份、因果覆盖、历史重滤、原子激活）自行重新激活，失败即 ModelUnavailable 并冻结，不从先验重来；Real 仍须先干净核账。`ReplaceObservedModel` 的投影与历史重滤迁移在内核核验前一律拒绝。
+- **同一模型时间（#125，待合并）**：Core、在线、重滤、导出、评分共用 `evidence_step`：有事件标签的同时刻观测做零时间条件更新，无事件的零长度区间跳过，不再因同时刻观测判模型故障。
+- **发送三条通道（本 PR）**：`admits_send` 取代 `can_trade`：新增风险需五项全部就绪；不发命令的等待必须让现有活动/在途/未知订单的可达敞口仍在硬风险合同内，否则判 ProtectiveActionRequired；撤单/减仓只要求整组计划的合法执行前缀和已核对仓位。
+
 ## 2026-11-15 最终数学定稿与 PR 分支边界
 
 - [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 已明确用户授权的**绝对终点 T、清算 g、Post-only/Maker 被动经营边界、方向/持仓时限与风险余额 r**。这些是数学与目标要求，**不是**本仓库已经在目标服务器实现或验收的事实。
