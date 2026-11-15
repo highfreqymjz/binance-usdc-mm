@@ -1388,9 +1388,9 @@ impl Program {
     /// What a release that can add risk must carry (final design §4.2,
     /// §6.4, §9.4): an explicit joint b(Z,Theta) hypothesis set, structured
     /// execution modes, a fixed absolute terminal T (no rolling clock) whose
-    /// value slice is the authorization expiry, and real own-order execution
-    /// qualification of every risk action from the value window start
-    /// through T. The same check runs when the release is built and when a
+    /// value slice is the authorization expiry, and any released per-action
+    /// own-order qualification covering the value window through T. The
+    /// same check runs when the release is built and when a
     /// service installs it (`ModelRelease::admit`). Nothing to check for a
     /// release whose actions add no risk.
     pub fn check_risk_release(&self, artifact: &qvi_runtime::Artifact) -> Result<()> {
@@ -1417,35 +1417,25 @@ impl Program {
                         .into(),
                 );
             }
-            let qualification_time = self
-                .expires_ns
-                .checked_sub(1)
-                .ok_or("risk-capable release has zero authorization expiry")?;
-            for (mode_index, mode) in artifact.model.modes.iter().enumerate() {
-                for action_id in mode
-                    .flows
-                    .iter()
-                    .map(|flow| flow.id.as_str())
-                    .chain(mode.interventions.iter().map(|action| action.id.as_str()))
+            // Per-action real own-order qualification is decided per
+            // candidate at run time (`ReadinessCertificate::action`): a risk
+            // action without one is `ModelUnavailable`, never sent, and the
+            // release still carries its value so Shadow can show the
+            // unidentified candidate (final design §6.4, §9.4). A
+            // qualification that is released must cover the value window
+            // from its start, so it cannot lapse inside the solved horizon
+            // before T.
+            if self.expires_ns == 0 {
+                return Err("risk-capable release has zero authorization expiry".into());
+            }
+            for qualification in &artifact.action_qualifications {
+                if qualification.valid_from_ns as f64 / 1_000_000_000.0 > self.numerical.start
+                    || qualification.valid_until_ns < self.expires_ns
                 {
-                    if artifact.adds_risk_offline(mode_index, action_id)? {
-                        let Some(qualification) = artifact.action_qualification(
-                            mode_index,
-                            action_id,
-                            qualification_time,
-                        ) else {
-                            return Err(format!(
-                                "risk action {mode_index}:{action_id} lacks real own-order execution qualification through T"
-                            ));
-                        };
-                        if qualification.valid_from_ns as f64 / 1_000_000_000.0
-                            > self.numerical.start
-                        {
-                            return Err(format!(
-                                "risk action {mode_index}:{action_id} qualification does not cover the value window start"
-                            ));
-                        }
-                    }
+                    return Err(format!(
+                        "action qualification {}:{} does not cover the value window through T",
+                        qualification.mode, qualification.action_id
+                    ));
                 }
             }
             let terminal = artifact
