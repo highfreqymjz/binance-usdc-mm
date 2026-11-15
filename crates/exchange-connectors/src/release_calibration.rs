@@ -706,9 +706,30 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         &report_sha256[..16]
     );
     build.program.calibration_version = report.calibration_version.clone();
-    build.qualifications = qualifications(&report, &report_sha256)?;
+    let source_sha256 =
+        crate::hash(&serde_json::to_vec(&dataset.inputs).map_err(|e| e.to_string())?);
+    build.qualifications = qualifications(
+        &report,
+        &report_sha256,
+        &source_sha256,
+        holdout_span(&dataset, split_time)?,
+    )?;
     build.prior_evidence_hash = dataset_sha256;
     Ok((build, report))
+}
+
+/// Model time (s) from the train/held-out split to the last record.
+fn holdout_span(dataset: &Dataset, split_time: Option<f64>) -> Result<f64> {
+    let split = split_time.ok_or("calibration has no train/held-out split")?;
+    let last = dataset
+        .sequences
+        .iter()
+        .flat_map(|sequence| sequence.received.iter().map(|r| r.end))
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !(last.is_finite() && last > split) {
+        return Err("calibration has no held-out records after its split".into());
+    }
+    Ok(last - split)
 }
 
 /// The evidence chain of a release's statistical qualification (final
@@ -753,11 +774,18 @@ pub fn verify_calibration(
 pub fn qualifications(
     report: &Report,
     report_sha256: &str,
+    source_sha256: &str,
+    holdout_seconds: f64,
 ) -> Result<Vec<mm_core::contracts::ComponentQualification>> {
     use mm_core::contracts::ComponentQualification;
     let split_time = report
         .split_time
         .ok_or("calibration has no train/held-out split; no component can qualify")?;
+    let rescaled = report
+        .hawkes
+        .as_ref()
+        .and_then(|fit| fit.holdout_calibration.as_ref())
+        .map(|c| (c.mean, c.standard_error));
     let mut out = Vec::new();
     let mut unknown = Vec::new();
     let mut push = |component: String,
@@ -775,11 +803,19 @@ pub fn qualifications(
                 }
                 None => (None, None),
             };
+            let holdout_rescaled_mean = if component == "market:hawkes" {
+                rescaled
+            } else {
+                None
+            };
             out.push(ComponentQualification {
                 component,
                 dataset_sha256: report.dataset_sha256.clone(),
                 plan_sha256: report.plan_sha256.clone(),
                 report_sha256: report_sha256.to_string(),
+                source_sha256: source_sha256.to_string(),
+                holdout_seconds,
+                holdout_rescaled_mean,
                 split_time,
                 holdout_samples: samples as u64,
                 holdout_log_likelihood: score,

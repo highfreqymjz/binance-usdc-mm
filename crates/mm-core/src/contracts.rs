@@ -595,6 +595,20 @@ pub struct ComponentQualification {
     pub dataset_sha256: String,
     pub plan_sha256: String,
     pub report_sha256: String,
+    /// sha256 of the dataset's list of raw evidence inputs (path, bytes and
+    /// sha256 of each evidence WAL or recording it was exported from): the
+    /// immutable source the dataset says it came from. `export-training`
+    /// is deterministic, so re-exporting those inputs gives the dataset back.
+    pub source_sha256: String,
+    /// Model time span (s) of the held-out data.
+    pub holdout_seconds: f64,
+    /// For a point process: the held-out time-rescaling check (compensator
+    /// increments are Exp(1) under the fitted law): their mean and its
+    /// standard error. Required for `market:hawkes`; the mean must be within
+    /// two standard errors of 1, or the fitted law is rejected on its own
+    /// held-out data whatever its likelihood against the baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_rescaled_mean: Option<(f64, f64)>,
     /// Model time (s) of the train / held-out split.
     pub split_time: f64,
     pub holdout_samples: u64,
@@ -631,6 +645,29 @@ impl ComponentQualification {
             return Err(format!(
                 "component qualification {what}: no calibration plan/report identity"
             ));
+        }
+        if !hex64(&self.source_sha256)
+            || !(self.holdout_seconds.is_finite() && self.holdout_seconds > 0.0)
+        {
+            return Err(format!(
+                "component qualification {what}: no raw evidence identity or held-out span"
+            ));
+        }
+        if what == "market:hawkes" {
+            match self.holdout_rescaled_mean {
+                Some((mean, se)) if mean.is_finite() && se.is_finite() && se > 0.0 => {
+                    if (mean - 1.0).abs() > 2.0 * se {
+                        return Err(format!(
+                            "component qualification {what}: held-out time-rescaled mean {mean} is not within two standard errors ({se}) of 1; the fitted law is rejected"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "component qualification {what}: no held-out time-rescaling check (Unknown)"
+                    ));
+                }
+            }
         }
         if declares_baseline(what) && self.baseline_log_likelihood.is_none() {
             return Err(format!(
@@ -920,6 +957,34 @@ impl ModelRelease {
         {
             return Err(
                 "release admission: component qualifications do not come from the release's one calibration".into(),
+            );
+        }
+        if self
+            .qualifications
+            .iter()
+            .any(|q| q.source_sha256 != first.source_sha256)
+        {
+            return Err(
+                "release admission: component qualifications name different raw evidence".into(),
+            );
+        }
+        // The components the released model depends on must each be
+        // qualified: a Hawkes memory with received marks needs the Hawkes
+        // fit's qualification; one passing component does not qualify the
+        // rest of the kernel.
+        let uses_hawkes = self
+            .program
+            .memory
+            .iter()
+            .any(|memory| !memory.received_marks.is_empty());
+        if uses_hawkes
+            && !self
+                .qualifications
+                .iter()
+                .any(|q| q.component == "market:hawkes")
+        {
+            return Err(
+                "release admission: the model uses a Hawkes memory but has no market:hawkes qualification".into(),
             );
         }
         let mut components = std::collections::BTreeSet::new();
