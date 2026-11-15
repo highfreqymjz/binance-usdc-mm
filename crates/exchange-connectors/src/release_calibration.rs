@@ -706,8 +706,166 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         &report_sha256[..16]
     );
     build.program.calibration_version = report.calibration_version.clone();
+    let source_sha256 =
+        crate::hash(&serde_json::to_vec(&dataset.inputs).map_err(|e| e.to_string())?);
+    build.qualifications = qualifications(
+        &report,
+        &report_sha256,
+        &source_sha256,
+        holdout_span(&dataset, split_time)?,
+    )?;
     build.prior_evidence_hash = dataset_sha256;
     Ok((build, report))
+}
+
+/// Model time (s) from the train/held-out split to the last record.
+fn holdout_span(dataset: &Dataset, split_time: Option<f64>) -> Result<f64> {
+    let split = split_time.ok_or("calibration has no train/held-out split")?;
+    let last = dataset
+        .sequences
+        .iter()
+        .flat_map(|sequence| sequence.received.iter().map(|r| r.end))
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !(last.is_finite() && last > split) {
+        return Err("calibration has no held-out records after its split".into());
+    }
+    Ok(last - split)
+}
+
+/// The evidence chain of a release's statistical qualification (final
+/// design §9.4): recomputes the calibration from the dataset and plan and
+/// requires the release to carry exactly its result: the same data
+/// identity, calibration identity, fitted program and component
+/// qualifications (so a hand-written or edited score is refused). Offline
+/// and deterministic; the live service checks the release identity only.
+pub fn verify_calibration(
+    release: &mm_core::contracts::ModelRelease,
+    plan: &Plan,
+    dataset_bytes: &[u8],
+) -> Result<()> {
+    use mm_core::joint::controller::fingerprint;
+    let (build, _) = calibrate(plan, dataset_bytes)?;
+    if build.prior_evidence_hash != release.prior_evidence_hash {
+        return Err("calibration evidence: the dataset is not the release's prior evidence".into());
+    }
+    if build.program.calibration_version != release.program.calibration_version {
+        return Err("calibration evidence: plan or fit report differs from the release's".into());
+    }
+    if build.qualifications != release.qualifications {
+        return Err(
+            "calibration evidence: component qualifications differ from the recomputed ones".into(),
+        );
+    }
+    if fingerprint(&build.program)? != fingerprint(&release.program)? {
+        return Err("calibration evidence: fitted program differs from the release's".into());
+    }
+    Ok(())
+}
+
+/// The release's component qualifications (final design §9.4), from the
+/// held-out part of this calibration's own fits: every fitted component
+/// with a held-out log-likelihood, against its declared baseline where the
+/// fit has one (Hawkes: the Poisson rates; a delay hazard: its prior; the
+/// observed program: the template). Mean-reverting fits report held-out
+/// coverage, not a likelihood, and are not listed. A component that scores
+/// worse than its baseline fails the calibration here, before a release
+/// is built. Public data cannot qualify own-order execution; that is the
+/// per-action qualification, which this calibration never writes.
+pub fn qualifications(
+    report: &Report,
+    report_sha256: &str,
+    source_sha256: &str,
+    holdout_seconds: f64,
+) -> Result<Vec<mm_core::contracts::ComponentQualification>> {
+    use mm_core::contracts::ComponentQualification;
+    let split_time = report
+        .split_time
+        .ok_or("calibration has no train/held-out split; no component can qualify")?;
+    let rescaled = report
+        .hawkes
+        .as_ref()
+        .and_then(|fit| fit.holdout_calibration.as_ref())
+        .map(|c| (c.mean, c.standard_error));
+    let mut out = Vec::new();
+    let mut unknown = Vec::new();
+    let mut push = |component: String,
+                    samples: usize,
+                    score: Option<f64>,
+                    baseline: Option<(&str, Option<f64>)>| {
+        if let (true, Some(score)) = (samples > 0, score) {
+            let (baseline, baseline_log_likelihood) = match baseline {
+                Some((name, Some(value))) => (Some(name.to_string()), Some(value)),
+                // A declared baseline without a held-out score is Unknown:
+                // the component cannot qualify by omitting the comparison.
+                Some((name, None)) => {
+                    unknown.push(format!("{component} (baseline {name})"));
+                    return;
+                }
+                None => (None, None),
+            };
+            let holdout_rescaled_mean = if component == "market:hawkes" {
+                rescaled
+            } else {
+                None
+            };
+            out.push(ComponentQualification {
+                component,
+                dataset_sha256: report.dataset_sha256.clone(),
+                plan_sha256: report.plan_sha256.clone(),
+                report_sha256: report_sha256.to_string(),
+                source_sha256: source_sha256.to_string(),
+                holdout_seconds,
+                holdout_rescaled_mean,
+                split_time,
+                holdout_samples: samples as u64,
+                holdout_log_likelihood: score,
+                baseline,
+                baseline_log_likelihood,
+            });
+        }
+    };
+    for (feature, fit) in &report.diffusion {
+        push(
+            format!("market:diffusion:{feature}"),
+            fit.holdout_increments,
+            fit.holdout_log_likelihood,
+            None,
+        );
+    }
+    if let Some(fit) = &report.hawkes {
+        push(
+            "market:hawkes".into(),
+            fit.holdout_events,
+            fit.holdout_log_likelihood,
+            Some(("poisson", fit.holdout_poisson_log_likelihood)),
+        );
+    }
+    for (id, fit) in &report.latency {
+        push(
+            format!("delivery:latency:{id}"),
+            fit.holdout_samples,
+            fit.holdout_log_likelihood,
+            Some(("prior", fit.holdout_prior_log_likelihood)),
+        );
+    }
+    if let Some(fit) = &report.observed {
+        push(
+            "market:observed_program".into(),
+            fit.holdout_records,
+            fit.holdout_log_likelihood,
+            Some(("template", fit.holdout_template_log_likelihood)),
+        );
+    }
+    if !unknown.is_empty() {
+        return Err(format!(
+            "calibration: declared baselines without a held-out score (Unknown): {}",
+            unknown.join(", ")
+        ));
+    }
+    for q in &out {
+        q.admit(&report.dataset_sha256)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

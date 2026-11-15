@@ -55,13 +55,22 @@ enum Mode {
     /// Verify a fixed release without running the service: hashes, schema,
     /// support, provenance of every error term, and (unless
     /// `--structural-only`) a full rebuild from the release's own program
-    /// and error inputs that must give the same artifact hash.
+    /// and error inputs that must give the same artifact hash, and a
+    /// recomputation of its calibration from `--dataset` and `--plan` that
+    /// must give the same component qualifications, fitted program and
+    /// data identity.
     #[cfg(feature = "offline-tools")]
     VerifyRelease {
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
         structural_only: bool,
+        /// The exported dataset the release was calibrated on.
+        #[arg(long, required_unless_present = "structural_only")]
+        dataset: Option<PathBuf>,
+        /// The calibration plan it was calibrated with.
+        #[arg(long, required_unless_present = "structural_only")]
+        plan: Option<PathBuf>,
     },
     /// Offline: fit declared release parameters from a compatible exported
     /// dataset (`release_calibration::Plan` + `export-training` Dataset).
@@ -384,19 +393,32 @@ fn run_cli(cli: Cli) -> Result<()> {
         Mode::VerifyRelease {
             input,
             structural_only,
+            dataset,
+            plan,
         } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
             let release: mm_core::contracts::ModelRelease =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             let started = std::time::Instant::now();
-            if *structural_only {
-                release.validate()?;
-            } else {
+            release.admit()?;
+            if !*structural_only {
+                let (Some(dataset), Some(plan)) = (dataset, plan) else {
+                    return Err("verify-release needs --dataset and --plan".into());
+                };
+                let plan: exchange_connectors::release_calibration::Plan =
+                    serde_json::from_slice(&read_bounded(plan, cli.maximum_bytes)?)
+                        .map_err(|e| format!("{}: {e}", plan.display()))?;
+                exchange_connectors::release_calibration::verify_calibration(
+                    &release,
+                    &plan,
+                    &read_bounded(dataset, cli.maximum_bytes)?,
+                )?;
                 release.verify_rebuild()?;
             }
             write_json(
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({"validated": true, "rebuilt": !structural_only,
+                    "calibration_recomputed": !structural_only,
                     "seconds": started.elapsed().as_secs_f64(),
                     "artifact_hash": release.artifact_hash,
                     "unknown_error_terms": release.artifact.unknown_value_errors()}),

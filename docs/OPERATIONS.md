@@ -38,9 +38,9 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 
 重启应保留可核验的模型/β身份、后验与每个参数假设的 Hawkes 记忆、交付/标签成熟水位、真实订单/资金/已用资源和原绝对 T/g。兼容时恢复并补消费真实遗漏观察；不能把停机无记录当作无消息生存。模型/表示/β/时钟不兼容或缺口影响未知时先安全拒绝，再重过滤/显式重建，不默默丢掉统计状态。权限、私有健康、发送租约/deadman 与旧 Proposal 不从 checkpoint 自动恢复。本分支已删除固定统计等待/次数准入和先验重置；重启快照单独保留且不激活。完整重过滤/已核验迁移/重新激活仍未实现，保持 ModelUnavailable。本段不是已部署证据。
 
-输入格式为 State schema 15 / Release schema 3。旧 checkpoint 或携带 warmup_ns/maximum_rewarms 的发布合同须明确拒绝，不可手改版本号继续使用；保留全部旧 WAL/制品与真实资金证据，另行按相容历史重建。Frame.wall_time_ns=0 表示来源未记录墙钟，不可用于计算交易所到本机延迟。status 的 public_sources/gap/history_incomplete、missing_public_sources、missing_authority_sources、last_action_readiness 与 readiness_disposition 明示缺失和最近一次候选结论；None 有效期并非永久合格。
+输入格式为 State schema 15 / Release schema 4（schema 4 起 Release 携带真实数据分量资格，安装与构建同用 `ModelRelease::admit`）。旧 checkpoint 或携带 warmup_ns/maximum_rewarms 的发布合同须明确拒绝，不可手改版本号继续使用；保留全部旧 WAL/制品与真实资金证据，另行按相容历史重建。Frame.wall_time_ns=0 表示来源未记录墙钟，不可用于计算交易所到本机延迟。status 的 public_sources/gap/history_incomplete、missing_public_sources、missing_authority_sources、last_action_readiness 与 readiness_disposition 明示缺失和最近一次候选结论；None 有效期并非永久合格。
 
-#115 保持开发分支，不直接 merge、不运行自动重载/安装脚本。通用 export-training → build-release → verify-release 能力保留，但文件可重建、分量留出评分或数值检查不代替完整动作域、联合参数/执行/财富资格、固定 T/g 与真实权限。统一完整 Shadow 验收前不部署此分支。
+#115 已过时（单槽、滚动时钟、固定延迟假设），不合并、不运行其自动重载/安装脚本。通用 export-training → build-release → verify-release 能力保留，但文件可重建、分量留出评分或数值检查不代替完整动作域、联合参数/执行/财富资格、固定 T/g 与真实权限。统一完整 Shadow 验收前不部署此分支。
 
 ## 绝对经济时钟、模型迁移和零新单原因（最终要求；当前入口未必实现）
 

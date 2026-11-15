@@ -376,6 +376,9 @@ pub struct Artifact {
     /// evidence ([`Artifact::propagation_model`]); derived, ephemeral.
     #[serde(skip)]
     pub propagation_cache: std::sync::OnceLock<Model>,
+    /// [`Artifact::risk_actions_qualified`], computed once; ephemeral.
+    #[serde(skip)]
+    pub qualified_cache: std::sync::OnceLock<bool>,
 }
 /// The session's charged Bellman residuals (final design §7.4; review of
 /// 2026-11-15): Σ ρ_k^+ over every applied review under the authorization
@@ -633,6 +636,53 @@ impl Artifact {
                 && at_ns < qualification.valid_until_ns
         })
     }
+    /// Whether every action of the model that can add risk carries a real
+    /// own-order qualification over the whole value window, from its first
+    /// slice through T. The continuation value counts on every action the
+    /// model can take later, so a release with an unqualified risk action
+    /// overstates the value of the qualified ones too (V over all model
+    /// actions is not V over the qualified actions): such a release is
+    /// diagnostic only and admits no new risk at all (final design §6.4,
+    /// §7.4, §9.4). Computed once per artifact.
+    pub fn risk_actions_qualified(&self) -> Result<bool> {
+        if let Some(cached) = self.qualified_cache.get() {
+            return Ok(*cached);
+        }
+        let start_ns = self
+            .value
+            .slices
+            .last()
+            .map(|slice| slice.time * 1_000_000_000.0)
+            .ok_or("missing value slices")?;
+        let first_ns = if start_ns.is_finite() && start_ns >= 0.0 {
+            start_ns.ceil() as u64
+        } else {
+            return Err("invalid value window start".into());
+        };
+        let last_ns = self.expires_ns.saturating_sub(1);
+        let mut qualified = true;
+        'modes: for (mode_index, mode) in self.model.modes.iter().enumerate() {
+            for action_id in mode
+                .flows
+                .iter()
+                .map(|flow| flow.id.as_str())
+                .chain(mode.interventions.iter().map(|action| action.id.as_str()))
+            {
+                if self.adds_risk_offline(mode_index, action_id)?
+                    && (self
+                        .action_qualification(mode_index, action_id, first_ns)
+                        .is_none()
+                        || self
+                            .action_qualification(mode_index, action_id, last_ns)
+                            .is_none())
+                {
+                    qualified = false;
+                    break 'modes;
+                }
+            }
+        }
+        Ok(*self.qualified_cache.get_or_init(|| qualified))
+    }
     /// The artifact's identity hash (without the ephemeral caches) and its
     /// model's version, computed once.
     pub fn identity(&self) -> Result<(String, String)> {
@@ -642,6 +692,7 @@ impl Artifact {
         let identity = Self {
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
+            qualified_cache: std::sync::OnceLock::new(),
             ..self.clone()
         };
         let computed = (
@@ -1240,7 +1291,12 @@ impl Artifact {
         let qualified = self
             .action_qualification(information.mode, selected, now_ns)
             .is_some();
-        let action = if risk_increasing && !structured {
+        let diagnostic = risk_increasing && !self.risk_actions_qualified()?;
+        let action = if diagnostic {
+            ReadinessConclusion::Blocked {
+                reason: "diagnostic release: its continuation value counts risk actions without real own-order qualification, so it admits no new risk".into(),
+            }
+        } else if risk_increasing && !structured {
             ReadinessConclusion::Unknown {
                 reason: "candidate lacks calibrated multi-slot execution/FSM support".into(),
             }

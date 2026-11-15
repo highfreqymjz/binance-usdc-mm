@@ -42,7 +42,7 @@ workspace 已只剩 `mm-core` 与 `exchange-connectors`；`mm-sim`、虚拟 venu
 
 **仍未完成**：真实长期自身订单学习、联合 b(Z,Θ) 和持续模型/继续价值一致发布、真实多 lot 多档模式支持（现有数值目录上限）、从真实数据自动生成完整联合 Release 的标准链（目前需手写 `ReleaseBuild` 模板）、固定 T/g 的 Bellman 与 Clock 匹配、Maker 被动经营/方向持仓授权与自身动作覆盖、Real 的目标账户验收、60 秒滚动日志与 incident 报告、全链路延迟实测。详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
 
-**实施注意：**草稿 PR #115 针对结构硬门的修改尚未合并到 main；单分量留出分数不能证明完整多档自身执行的经济/风险资格。详情见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
+**模型准入**：构建、`verify-release`、Shadow/Real 安装都调用同一个 Core `ModelRelease::admit`：必须有真实数据的分量留出资格、全部已知误差项；能增加风险的 Release 还要有联合 b(Z,Θ)、结构化执行模式、固定 T 和逐动作真实自身订单资格。不再检查隐藏状态个数或是否有 Hawkes/Queue 项。分量资格必须来自同一次校准（数据、计划、拟合报告的 sha256 写在资格里），`verify-release --dataset --plan` 重新计算校准并要求结果完全一致；声明了基线却没有基线分数的分量算 Unknown。只要有一个能加风险的动作缺少自身订单资格，整个 Release 只能做诊断 Shadow，不开任何新增风险（继续价值里算进了不合格动作）。分量资格只证明该分量，不是完整多档自身执行的经济/风险资格。草稿 PR #115 已过时、不合并。详情见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
 
 ## 公开只读示例
 

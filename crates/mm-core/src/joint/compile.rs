@@ -1386,6 +1386,74 @@ impl Program {
         }
         Ok(())
     }
+    /// What a release that can add risk must carry (final design §4.2,
+    /// §6.4, §9.4): an explicit joint b(Z,Theta) hypothesis set, structured
+    /// execution modes, a fixed absolute terminal T (no rolling clock) whose
+    /// value slice is the authorization expiry, and any released per-action
+    /// own-order qualification covering the value window through T. The
+    /// same check runs when the release is built and when a
+    /// service installs it (`ModelRelease::admit`). Nothing to check for a
+    /// release whose actions add no risk.
+    pub fn check_risk_release(&self, artifact: &qvi_runtime::Artifact) -> Result<()> {
+        if artifact.can_add_risk()? {
+            if !artifact.model.joint_parameter_belief_ready() {
+                return Err(
+                    "risk-capable release requires an explicit joint b(Z,Theta) hypothesis set"
+                        .into(),
+                );
+            }
+            if !artifact
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.catalog.as_ref())
+                .is_some_and(super::parametric::Catalog::structured)
+            {
+                return Err(
+                    "risk-capable release requires calibrated structured execution modes".into(),
+                );
+            }
+            if self.clock.is_some() {
+                return Err(
+                    "risk-capable release requires a fixed absolute terminal T, not a rolling clock"
+                        .into(),
+                );
+            }
+            // Per-action real own-order qualification is decided per
+            // candidate at run time (`ReadinessCertificate::action`): a risk
+            // action without one is `ModelUnavailable`, never sent, and the
+            // release still carries its value so Shadow can show the
+            // unidentified candidate (final design §6.4, §9.4). A
+            // qualification that is released must cover the value window
+            // from its start, so it cannot lapse inside the solved horizon
+            // before T.
+            if self.expires_ns == 0 {
+                return Err("risk-capable release has zero authorization expiry".into());
+            }
+            for qualification in &artifact.action_qualifications {
+                if qualification.valid_from_ns as f64 / 1_000_000_000.0 > self.numerical.start
+                    || qualification.valid_until_ns < self.expires_ns
+                {
+                    return Err(format!(
+                        "action qualification {}:{} does not cover the value window through T",
+                        qualification.mode, qualification.action_id
+                    ));
+                }
+            }
+            let terminal = artifact
+                .value
+                .slices
+                .first()
+                .ok_or("risk-capable release has no terminal value slice")?
+                .time;
+            if terminal != self.expires_ns as f64 / 1_000_000_000.0 {
+                return Err(
+                    "risk-capable release terminal value slice must equal its absolute authorization expiry"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
     /// The release path: compile, then attach the error budget estimated by
     /// [`estimate_errors`]. Every term is then known and carries its source.
     ///
@@ -1428,75 +1496,7 @@ impl Program {
         }
         self.check_adverse_selection_coverage()?;
         let mut compiled = self.compile()?;
-        if compiled.artifact.can_add_risk()? {
-            if !compiled.artifact.model.joint_parameter_belief_ready() {
-                return Err(
-                    "risk-capable release requires an explicit joint b(Z,Theta) hypothesis set"
-                        .into(),
-                );
-            }
-            if !compiled
-                .artifact
-                .execution
-                .as_ref()
-                .and_then(|execution| execution.catalog.as_ref())
-                .is_some_and(super::parametric::Catalog::structured)
-            {
-                return Err(
-                    "risk-capable release requires calibrated structured execution modes".into(),
-                );
-            }
-            if self.clock.is_some() {
-                return Err(
-                    "risk-capable release requires a fixed absolute terminal T, not a rolling clock"
-                        .into(),
-                );
-            }
-            let qualification_time = self
-                .expires_ns
-                .checked_sub(1)
-                .ok_or("risk-capable release has zero authorization expiry")?;
-            for (mode_index, mode) in compiled.artifact.model.modes.iter().enumerate() {
-                for action_id in mode
-                    .flows
-                    .iter()
-                    .map(|flow| flow.id.as_str())
-                    .chain(mode.interventions.iter().map(|action| action.id.as_str()))
-                {
-                    if compiled.artifact.adds_risk_offline(mode_index, action_id)? {
-                        let Some(qualification) = compiled.artifact.action_qualification(
-                            mode_index,
-                            action_id,
-                            qualification_time,
-                        ) else {
-                            return Err(format!(
-                                "risk action {mode_index}:{action_id} lacks real own-order execution qualification through T"
-                            ));
-                        };
-                        if qualification.valid_from_ns as f64 / 1_000_000_000.0
-                            > self.numerical.start
-                        {
-                            return Err(format!(
-                                "risk action {mode_index}:{action_id} qualification does not cover the value window start"
-                            ));
-                        }
-                    }
-                }
-            }
-            let terminal = compiled
-                .artifact
-                .value
-                .slices
-                .first()
-                .ok_or("risk-capable release has no terminal value slice")?
-                .time;
-            if terminal != self.expires_ns as f64 / 1_000_000_000.0 {
-                return Err(
-                    "risk-capable release terminal value slice must equal its absolute authorization expiry"
-                        .into(),
-                );
-            }
-        }
+        self.check_risk_release(&compiled.artifact)?;
         let simple = |e: &Estimate| -> Estimate {
             match e {
                 Estimate::Computed { .. } | Estimate::Perturbation { .. } => Estimate::Unknown {
@@ -1887,6 +1887,7 @@ impl Program {
             clock: self.clock.clone(),
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
+            qualified_cache: std::sync::OnceLock::new(),
         };
         // The gate's no-new-risk baseline (T06 defect 2): the same problem
         // with only the actions that add no risk, solved on the released

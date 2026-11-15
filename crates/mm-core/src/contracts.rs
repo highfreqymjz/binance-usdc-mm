@@ -575,6 +575,133 @@ pub fn batch_signature(facts: &[Fact]) -> String {
     names.join("+")
 }
 
+/// Prediction-before-outcome evaluation of one fitted model component on
+/// real data (final design §6.4, §9.4: `ModelSupported(component, domain)`).
+/// The component was fitted on the records of `dataset_sha256` up to
+/// `split_time` and scored on the records after it. `baseline` names the
+/// declared simpler law it is compared with (Poisson rates for Hawkes, the
+/// prior hazard for a delay, the template for the observed program) when
+/// the fit has one. Written by the calibration from its own fits, never by
+/// hand. It qualifies only this component on this data; it is not an action
+/// qualification and grants no new risk by itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentQualification {
+    pub component: String,
+    /// The evidence chain the score came from: the exported real dataset,
+    /// the calibration plan and the fit report (`calibrate-release`).
+    /// `verify-release --dataset --plan` recomputes the calibration and
+    /// requires the same report and qualifications.
+    pub dataset_sha256: String,
+    pub plan_sha256: String,
+    pub report_sha256: String,
+    /// sha256 of the dataset's list of raw evidence inputs (path, bytes and
+    /// sha256 of each evidence WAL or recording it was exported from): the
+    /// immutable source the dataset says it came from. `export-training`
+    /// is deterministic, so re-exporting those inputs gives the dataset back.
+    pub source_sha256: String,
+    /// Model time span (s) of the held-out data.
+    pub holdout_seconds: f64,
+    /// For a point process: the held-out time-rescaling check (compensator
+    /// increments are Exp(1) under the fitted law): their mean and its
+    /// standard error. Required for `market:hawkes`; the mean must be within
+    /// two standard errors of 1, or the fitted law is rejected on its own
+    /// held-out data whatever its likelihood against the baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_rescaled_mean: Option<(f64, f64)>,
+    /// Model time (s) of the train / held-out split.
+    pub split_time: f64,
+    pub holdout_samples: u64,
+    pub holdout_log_likelihood: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_log_likelihood: Option<f64>,
+}
+/// Components whose fit has a declared simpler law to beat: their
+/// qualification must carry the baseline score (a missing one is Unknown,
+/// not a pass).
+pub fn declares_baseline(component: &str) -> bool {
+    component == "market:hawkes"
+        || component == "market:observed_program"
+        || component.starts_with("delivery:latency:")
+}
+impl ComponentQualification {
+    /// A real data identity equal to the release's prior evidence, real
+    /// held-out samples, finite scores, and a held-out score no worse than
+    /// the declared baseline.
+    pub fn admit(&self, prior_evidence_hash: &str) -> Result<()> {
+        let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let what = &self.component;
+        if what.trim().is_empty() {
+            return Err("component qualification without a component name".into());
+        }
+        if !hex64(&self.dataset_sha256) || self.dataset_sha256.bytes().all(|b| b == b'0') {
+            return Err(format!(
+                "component qualification {what}: dataset sha256 is not a real data identity"
+            ));
+        }
+        if !hex64(&self.plan_sha256) || !hex64(&self.report_sha256) {
+            return Err(format!(
+                "component qualification {what}: no calibration plan/report identity"
+            ));
+        }
+        if !hex64(&self.source_sha256)
+            || !(self.holdout_seconds.is_finite() && self.holdout_seconds > 0.0)
+        {
+            return Err(format!(
+                "component qualification {what}: no raw evidence identity or held-out span"
+            ));
+        }
+        if what == "market:hawkes" {
+            match self.holdout_rescaled_mean {
+                Some((mean, se)) if mean.is_finite() && se.is_finite() && se > 0.0 => {
+                    if (mean - 1.0).abs() > 2.0 * se {
+                        return Err(format!(
+                            "component qualification {what}: held-out time-rescaled mean {mean} is not within two standard errors ({se}) of 1; the fitted law is rejected"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "component qualification {what}: no held-out time-rescaling check (Unknown)"
+                    ));
+                }
+            }
+        }
+        if declares_baseline(what) && self.baseline_log_likelihood.is_none() {
+            return Err(format!(
+                "component qualification {what}: its declared baseline has no held-out score (Unknown)"
+            ));
+        }
+        if self.dataset_sha256 != prior_evidence_hash {
+            return Err(format!(
+                "component qualification {what}: dataset differs from the release prior evidence"
+            ));
+        }
+        if !self.split_time.is_finite()
+            || self.holdout_samples == 0
+            || !self.holdout_log_likelihood.is_finite()
+            || self.baseline.is_some() != self.baseline_log_likelihood.is_some()
+            || self.baseline_log_likelihood.is_some_and(|b| !b.is_finite())
+        {
+            return Err(format!(
+                "component qualification {what}: no real held-out samples or a non-finite score"
+            ));
+        }
+        if let Some(baseline) = self.baseline_log_likelihood
+            && self.holdout_log_likelihood < baseline
+        {
+            return Err(format!(
+                "component qualification {what}: predicts the held-out data worse than its baseline {} ({} < {baseline})",
+                self.baseline.as_deref().unwrap_or("?"),
+                self.holdout_log_likelihood
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// 已发布模型制品：绑定交易所、产品、市场、校准窗口、特征/schema、规则与模型版本；
 /// Proposal 通过同一安全和持久门。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +735,11 @@ pub struct ModelRelease {
     /// Required content quantization for current released observation law.
     /// Missing schema is not a release and cannot silently use fact-type tags.
     pub observation_schema: crate::observation::Schema,
+    /// Held-out real-data qualification of each fitted component
+    /// ([`ComponentQualification`]); [`ModelRelease::admit`] requires at
+    /// least one and every one to pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualifications: Vec<ComponentQualification>,
 }
 /// Protection while the model cannot decide. Recovery requires compatible
 /// posterior/history evidence; elapsed waiting and outage counts grant nothing.
@@ -626,7 +758,10 @@ pub struct ModelRecovery {
 ///   release can be rebuilt and compared. Error inputs may be unknown.
 /// - 3: no elapsed/statistical rewarm admission; recovery policy carries
 ///   protection only. Old reset/wait releases require explicit rebuilding.
-pub const RELEASE_SCHEMA_VERSION: u32 = 3;
+/// - 4: held-out real-data component qualifications; admission
+///   ([`ModelRelease::admit`]) no longer depends on the model's structure
+///   (hidden-state count, Hawkes or queue terms).
+pub const RELEASE_SCHEMA_VERSION: u32 = 4;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -642,6 +777,7 @@ impl ModelRelease {
             recovery: self.recovery.clone(),
             errors: self.errors.clone(),
             observation_schema: self.observation_schema.clone(),
+            qualifications: self.qualifications.clone(),
         }
     }
     /// Rebuilds the release from its own program and error inputs (every
@@ -778,6 +914,115 @@ impl ModelRelease {
         }
         Ok(())
     }
+    /// The one admission of a release (final design §9.4), the same when it
+    /// is built, verified, installed by a service or resumed: it is
+    /// well-formed ([`Self::validate`]); its calibration has an identity;
+    /// every fitted component passed its held-out real-data comparison;
+    /// every value error term is known; and, when an action can add risk,
+    /// it carries the joint belief, structured execution modes, fixed
+    /// terminal T and per-action real own-order qualification
+    /// (`Program::check_risk_release`) plus the no-new-risk and gated
+    /// values the decision gate compares against. The model's structure
+    /// (number of hidden states, Hawkes or queue terms) is not a criterion.
+    /// Passing admits the release, not any action: per-candidate Readiness
+    /// still decides each proposal.
+    pub fn admit(&self) -> Result<()> {
+        self.validate()?;
+        let model = &self.artifact.model;
+        if self.program.calibration_version.trim().is_empty()
+            || model.calibration_version.trim().is_empty()
+        {
+            return Err("release admission: empty calibration_version".into());
+        }
+        if self.qualifications.is_empty() {
+            return Err("release admission: no held-out real-data component qualification".into());
+        }
+        // One calibration made every qualification, and the released
+        // calibration identity names it (`fit-v3:dataset=..:plan=..:report=..`).
+        let first = &self.qualifications[0];
+        let named = |field: &str, sha: &str| {
+            self.program
+                .calibration_version
+                .contains(&format!("{field}={}", &sha[..sha.len().min(16)]))
+        };
+        if self.qualifications.iter().any(|q| {
+            q.dataset_sha256 != first.dataset_sha256
+                || q.plan_sha256 != first.plan_sha256
+                || q.report_sha256 != first.report_sha256
+        }) || first.plan_sha256.len() != 64
+            || first.report_sha256.len() != 64
+            || !named("dataset", &first.dataset_sha256)
+            || !named("plan", &first.plan_sha256)
+            || !named("report", &first.report_sha256)
+        {
+            return Err(
+                "release admission: component qualifications do not come from the release's one calibration".into(),
+            );
+        }
+        if self
+            .qualifications
+            .iter()
+            .any(|q| q.source_sha256 != first.source_sha256)
+        {
+            return Err(
+                "release admission: component qualifications name different raw evidence".into(),
+            );
+        }
+        // The components the released model depends on must each be
+        // qualified: a Hawkes memory with received marks needs the Hawkes
+        // fit's qualification; one passing component does not qualify the
+        // rest of the kernel.
+        let uses_hawkes = self
+            .program
+            .memory
+            .iter()
+            .any(|memory| !memory.received_marks.is_empty());
+        if uses_hawkes
+            && !self
+                .qualifications
+                .iter()
+                .any(|q| q.component == "market:hawkes")
+        {
+            return Err(
+                "release admission: the model uses a Hawkes memory but has no market:hawkes qualification".into(),
+            );
+        }
+        let mut components = std::collections::BTreeSet::new();
+        for qualification in &self.qualifications {
+            if !components.insert(qualification.component.as_str()) {
+                return Err(format!(
+                    "release admission: duplicate component qualification {}",
+                    qualification.component
+                ));
+            }
+            qualification.admit(&self.prior_evidence_hash)?;
+        }
+        let unknown = self.artifact.unknown_value_errors();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "release admission: unknown value error terms {unknown:?}; the decision gate has no error bound"
+            ));
+        }
+        self.program.check_risk_release(&self.artifact)?;
+        if self.artifact.can_add_risk()? {
+            if self.artifact.restricted_value.is_none() {
+                return Err(
+                    "release admission: risk-capable release has no no-new-risk value".into(),
+                );
+            }
+            match &self.artifact.gated_value {
+                Some(gated)
+                    if gated.admission_bound.is_finite() && gated.admission_bound >= 0.0 => {}
+                _ => {
+                    return Err(
+                        "release admission: risk-capable release has no gated value with a finite admission bound"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
         self.artifact.validate()?;
         self.support.validate_release(&self.artifact, None)?;
@@ -896,6 +1141,9 @@ pub struct ReleaseBuild {
     pub errors: crate::joint::compile::ErrorEstimation,
     /// Required observation quantization; no legacy default.
     pub observation_schema: crate::observation::Schema,
+    /// Component qualifications written by the calibration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualifications: Vec<ComponentQualification>,
 }
 impl ReleaseBuild {
     #[cfg(feature = "offline-model-tools")]
@@ -934,8 +1182,9 @@ impl ReleaseBuild {
             maximum_market_age_ns: self.maximum_market_age_ns,
             recovery: self.recovery,
             observation_schema: self.observation_schema,
+            qualifications: self.qualifications,
         };
-        release.validate()?;
+        release.admit()?;
         Ok(release)
     }
 }

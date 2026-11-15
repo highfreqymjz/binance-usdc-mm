@@ -170,12 +170,14 @@ impl Session {
         release: ModelRelease,
         production_admission: bool,
     ) -> Result<()> {
-        release.validate()?;
-        // Reject an incomplete release before it can ever gate a production
-        // decision. Startup fails closed; it does not silently install a
-        // reduced model or claim that a Recorder is a Decision Shadow.
+        // Production admission is the Core's (`ModelRelease::admit`, the
+        // same check the release was built and verified with). Startup
+        // fails closed; it does not install a reduced model or claim that a
+        // Recorder is a Decision Shadow.
         if production_admission {
-            Self::reject_incomplete_release(&release)?;
+            release.admit()?;
+        } else {
+            release.validate()?;
         }
         if release.artifact.contract_hash.as_ref()
             != Some(&mm_core::joint::controller::fingerprint(
@@ -209,137 +211,6 @@ impl Session {
         Ok(())
     }
 
-    /// Reject an incomplete release before installation. This is a structural
-    /// admission floor, not evidence that the release is empirically calibrated.
-    fn reject_incomplete_release(release: &ModelRelease) -> Result<()> {
-        let artifact = &release.artifact;
-        let model = &artifact.model;
-
-        // A single hidden state (hidden_states == 1) is the test-fixture
-        // shape: no posterior coordinates beyond the trivial mass, so it is
-        // not a usable joint belief model for production decisions.
-        if model.hidden_states == 1 {
-            return Err("refusing incomplete release: hidden_states == 1 is a test fixture, not a production belief model".into());
-        }
-
-        if release.program.memory.is_empty() {
-            return Err("refusing incomplete release: program.memory is empty; QR-Hawkes memory is required".into());
-        }
-        let (has_hawkes, has_queue_belief) = Self::release_has_joint_components(&release.program);
-        if !has_hawkes {
-            return Err(
-                "refusing incomplete release: observation law has no QR-Hawkes mark term".into(),
-            );
-        }
-        if !has_queue_belief {
-            return Err(
-                "refusing incomplete release: observation law has no queue-belief term".into(),
-            );
-        }
-        if release
-            .program
-            .execution
-            .as_ref()
-            .and_then(|e| e.catalog.as_ref())
-            .is_none()
-        {
-            return Err("refusing incomplete release: execution catalog is absent; order lifecycle belief is not represented".into());
-        }
-        if release.program.calibration_version.trim().is_empty()
-            || model.calibration_version.trim().is_empty()
-        {
-            return Err("refusing incomplete release: empty calibration_version".into());
-        }
-
-        // Numerical error terms that the solver cannot compute must all be
-        // declared (known) before a release admits decisions; unknown
-        // interpolation / time-discretization / truncation errors mean the
-        // decision gate has no bound and must not admit new risk.
-        let unknown = artifact.unknown_value_errors();
-        if !unknown.is_empty() {
-            return Err(format!(
-                "refusing incomplete release: unknown value error terms {unknown:?}; the decision gate has no error bound"
-            ));
-        }
-
-        // A release that can increase risk needs a no-new-risk floor
-        // (restricted_value) and a gated value (gated_value) whose admission
-        // bound is finite; without them every risk-increasing action is
-        // unsupported and the model must not be installed.
-        if artifact.restricted_value.is_none() {
-            return Err("refusing incomplete release: no restricted (no-new-risk) value; every action is treated as risk-increasing".into());
-        }
-        if artifact.gated_value.is_none() {
-            return Err("refusing incomplete release: no gated value; risk-increasing actions cannot be admitted".into());
-        }
-        if let Some(gated) = &artifact.gated_value
-            && (!gated.admission_bound.is_finite() || gated.admission_bound < 0.0)
-        {
-            return Err(
-                "refusing incomplete release: gated value has no finite admission bound".into(),
-            );
-        }
-
-        Ok(())
-    }
-
-    fn release_has_joint_components(program: &mm_core::joint::compile::Program) -> (bool, bool) {
-        use mm_core::joint::belief_qvi::{Affine, Nonlinear};
-        fn visit(value: &Affine, hawkes: &mut bool, queue: &mut bool) {
-            for term in &value.nonlinear {
-                match term {
-                    Nonlinear::Queue { .. } => *queue = true,
-                    Nonlinear::HawkesMark { .. } => *hawkes = true,
-                    Nonlinear::Product { left, right }
-                    | Nonlinear::Quotient {
-                        numerator: left,
-                        denominator: right,
-                    } => {
-                        visit(left, hawkes, queue);
-                        visit(right, hawkes, queue);
-                    }
-                    Nonlinear::Hazard { features, .. } => {
-                        for feature in features {
-                            visit(feature, hawkes, queue);
-                        }
-                    }
-                    Nonlinear::Exponential { field, .. } | Nonlinear::Logistic { field, .. } => {
-                        visit(field, hawkes, queue)
-                    }
-                }
-            }
-        }
-        fn visit_matrix(matrix: &[Vec<Affine>], hawkes: &mut bool, queue: &mut bool) {
-            for value in matrix.iter().flatten() {
-                visit(value, hawkes, queue);
-            }
-        }
-        let mut hawkes = false;
-        let mut queue = false;
-        for mode in &program.modes {
-            for flow in &mode.flows {
-                for matrix in [&flow.hidden_rates, &flow.hidden_wealth] {
-                    visit_matrix(matrix, &mut hawkes, &mut queue);
-                }
-                for vector in [&flow.drift, &flow.variance, &flow.wealth_rate] {
-                    for value in vector {
-                        visit(value, &mut hawkes, &mut queue);
-                    }
-                }
-                for observation in &flow.observations {
-                    visit_matrix(&observation.kernel, &mut hawkes, &mut queue);
-                    visit_matrix(&observation.wealth, &mut hawkes, &mut queue);
-                }
-                if let Some(scheduled) = &flow.scheduled {
-                    for observation in &scheduled.observations {
-                        visit_matrix(&observation.kernel, &mut hawkes, &mut queue);
-                        visit_matrix(&observation.wealth, &mut hawkes, &mut queue);
-                    }
-                }
-            }
-        }
-        (hawkes, queue)
-    }
     /// Binance: the private transport is up.
     pub fn private_ready(&self) -> bool {
         self.last_private_transport_ns != 0
