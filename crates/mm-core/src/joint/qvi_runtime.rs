@@ -377,6 +377,19 @@ pub struct Artifact {
     #[serde(skip)]
     pub propagation_cache: std::sync::OnceLock<Model>,
 }
+/// The session's charged Bellman residuals (final design §7.4; review of
+/// 2026-11-15): Σ ρ_k^+ over every applied review under the authorization
+/// ending at `expires_ns`. Kept in the kernel state (WAL and checkpoint),
+/// so a restart, more reviews within one numerical step or a model switch
+/// under the same T cannot reset it; only a new authorization (another
+/// expiry) starts a new one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidualLedger {
+    pub expires_ns: u64,
+    pub consumed: f64,
+    pub reviews: u64,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionQualification {
@@ -863,7 +876,10 @@ impl Artifact {
             value_time,
             &information,
             self.maximum_review_seconds,
-            &self.gate(&increases_risk),
+            &self.gate(
+                &increases_risk,
+                self.residual_remaining(state.residual_ledger.as_ref()),
+            ),
         )?;
         if self.clock.is_some() {
             // Back onto the kernel clock: the review is the same span after
@@ -962,7 +978,11 @@ impl Artifact {
     /// The release's decision gate (what `propose` decides with): the
     /// baseline action, the value budget total and the restricted value
     /// with its budget total.
-    pub fn gate<'a>(&'a self, increases_risk: &'a dyn Fn(&str) -> Result<bool>) -> qvi::Gate<'a> {
+    pub fn gate<'a>(
+        &'a self,
+        increases_risk: &'a dyn Fn(&str) -> Result<bool>,
+        residual_remaining: Option<f64>,
+    ) -> qvi::Gate<'a> {
         let value_bound = self.value.error.total();
         let restricted = self
             .restricted_value
@@ -982,7 +1002,20 @@ impl Artifact {
                     .map(|u| &u.value)
             }),
             increases_risk,
+            residual_remaining,
         }
+    }
+    /// What is left of the session residual budget D = B_V + B_W for this
+    /// artifact's authorization, after the residuals the kernel's ledger
+    /// has charged (`State::residual_ledger`). A ledger of another
+    /// authorization (another expiry T) does not apply; a model switch
+    /// under the same T keeps the charges. None when D is unknown.
+    pub fn residual_remaining(&self, ledger: Option<&ResidualLedger>) -> Option<f64> {
+        let budget = self.gated_bound()?;
+        let consumed = ledger
+            .filter(|ledger| ledger.expires_ns == self.expires_ns)
+            .map_or(0.0, |ledger| ledger.consumed);
+        Some(budget - consumed)
     }
     /// B_V + B_W, the gate bound, when both budgets are known.
     fn gated_bound(&self) -> Option<f64> {

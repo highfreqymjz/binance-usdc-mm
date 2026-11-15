@@ -656,6 +656,11 @@ pub struct State {
     pub continuous_likelihood: Option<LikelihoodRecord>,
     #[serde(default)]
     pub continuous_sources: Option<FilteredSources>,
+    /// Charged Bellman residuals of this authorization
+    /// (`qvi_runtime::ResidualLedger`); absent until the first applied
+    /// decision charges one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_ledger: Option<crate::joint::qvi_runtime::ResidualLedger>,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -757,6 +762,7 @@ impl State {
             retained_continuous: None,
             continuous_likelihood: None,
             continuous_sources: None,
+            residual_ledger: None,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -3102,6 +3108,27 @@ impl State {
                 }
                 self.check_delivered(delivered, proposal.now_ns)?;
                 self.prepare(&proposal.plan, proposal.now_ns, proposal.expires_ns)?;
+                // Charge this review's residual to the authorization's
+                // session budget (the proposal was just recomputed from this
+                // state, so replay charges the same amount).
+                if let Some(rho) = proposal.decision.residual {
+                    if !rho.is_finite() {
+                        return Err("non-finite Bellman residual".into());
+                    }
+                    let ledger = match self.residual_ledger.take() {
+                        Some(ledger) if ledger.expires_ns == proposal.expires_ns => ledger,
+                        _ => crate::joint::qvi_runtime::ResidualLedger {
+                            expires_ns: proposal.expires_ns,
+                            consumed: 0.0,
+                            reviews: 0,
+                        },
+                    };
+                    self.residual_ledger = Some(crate::joint::qvi_runtime::ResidualLedger {
+                        expires_ns: ledger.expires_ns,
+                        consumed: ledger.consumed + rho.max(0.0),
+                        reviews: ledger.reviews.saturating_add(1),
+                    });
+                }
                 let artifact = self
                     .continuous
                     .as_ref()
